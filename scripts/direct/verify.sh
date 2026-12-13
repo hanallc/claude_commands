@@ -871,8 +871,7 @@ else
 fi
 
 # Save exported values before script variables replace caller names.
-# The --env rule refuses the VERIFY_ prefix. env -0 works in every bash build;
-# a bash built without programmable completion has no compgen.
+# The --env rule refuses the VERIFY_ prefix.
 VERIFY_CALL_ENVIRONMENT=()
 while IFS= read -r -d '' VERIFY_ENV_ENTRY; do
     case "$VERIFY_ENV_ENTRY" in VERIFY_*) continue ;; esac
@@ -1430,22 +1429,11 @@ verify_helper() {
                 [[ "$2" == "${BUILDLOG_MEM_ADMIT_SCRIPT:-}" || "$2" == "${BUILDLOG_QUEUE_PLACE_SCRIPT:-}" ]]; then
             export VERIFY_HELPER_STDERR_PATH="/proc/${BASHPID:-$$}/fd/2"
         fi
-        # Read caller values before local variables can replace them.
-        if [[ ! -v verify_helper_names && ! -v verify_helper_name && ! -v verify_helper_environment ]] &&
-                compgen -V verify_helper_names -e 2>/dev/null; then
-            verify_helper_environment=()
-            for verify_helper_name in "${verify_helper_names[@]}"; do
-                [[ -v "$verify_helper_name" && "${!verify_helper_name@a}" != *[aA]* ]] || continue
-                verify_helper_environment+=("$verify_helper_name=${!verify_helper_name}")
-            done
-            verify_helper_environment+=("")
-        else
-            # Bash opens the stream before it declares the array.
-            {
-                local -a verify_helper_environment=()
-                mapfile -d '' -t verify_helper_environment
-            } < <(command env -0 && printf '\0')
-        fi
+        # Bash starts env before the local array can hide a caller value.
+        {
+            local -a verify_helper_environment=()
+            mapfile -d '' -t verify_helper_environment
+        } < <(command env -0 && printf '\0')
     fi
     local input="" helper_mode=$1 status output errors entry
     local forwarded=()
@@ -4466,7 +4454,11 @@ save_verify_wait_state() (
     set +u
     local variable
     local -a variables=()
-    while IFS= read -r variable; do
+    # Use name expansion to include variables without the export attribute.
+    for variable in "${!A@}" "${!B@}" "${!C@}" "${!D@}" "${!E@}" "${!F@}" "${!G@}" \
+                    "${!H@}" "${!I@}" "${!J@}" "${!K@}" "${!L@}" "${!M@}" "${!N@}" \
+                    "${!O@}" "${!P@}" "${!Q@}" "${!R@}" "${!S@}" "${!T@}" "${!U@}" \
+                    "${!V@}" "${!W@}" "${!X@}" "${!Y@}" "${!Z@}"; do
         [[ "$variable" =~ ^[A-Z][A-Z0-9_]*$ ]] || continue
         case "$variable" in
             BASH|BASH_*|BASHOPTS|BASHPID|DIRSTACK|VERIFY_WAIT_GATE_READ|VERIFY_WAIT_GATE_WRITE|EPOCHREALTIME|EPOCHSECONDS|EUID|FUNCNAME|GROUPS|HISTCMD|LINENO|OLDPWD|OPTIND|PIPESTATUS|PPID|RANDOM|SECONDS|SHELLOPTS|SHLVL|SRANDOM|UID|WAIT_RESUME|WAIT_END|WAIT_HELD_FDS)
@@ -4474,7 +4466,7 @@ save_verify_wait_state() (
         esac
         [[ "${!variable@a}" != *r* ]] || continue
         variables+=("$variable")
-    done < <(compgen -v)
+    done
     {
         printf 'verify_wait_owner=%s\n# verify_wait_start=%s\n' "$$" "${VERIFY_WAIT_OWNER_START:-}"
         declare -p exit_diagnostics "${variables[@]}"
