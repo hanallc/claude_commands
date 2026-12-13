@@ -12,7 +12,7 @@ from typing import TypedDict, cast, final, override
 from unittest.mock import patch
 
 from scripts.agents.test_support import linux_process_fixture, ShutdownSendLeaf, ShutdownTestCase, write_machine_config
-from scripts.agents import remote
+from scripts.agents import remote, status_entry
 from scripts.accounts import role_map
 from scripts.production import staff
 
@@ -120,12 +120,12 @@ raise SystemExit(int(os.environ.get("SHUTDOWN_TEST_SSH_STATUS", "0")))
         self.assertIn("status claude2 --json", command)
         self.assertTrue(command.endswith('; printf "rc=%s\\n" $?'))
 
-        authority = staff.PeerStatusAuthority(staff.snapshot(), role_map.RoleMap({"units": "claude2"}, "codex1"))
+        authority = status_entry.PeerStatusAuthority(staff.snapshot(), role_map.RoleMap({"units": "claude2"}, "codex1"))
         result = remote.run_remote(["status", "claude2", "--json", "--here"], stdin=authority.encode())
         self.assertEqual(result, (status, output))
         called = self.invocation()
         self.assertTrue(called["arguments"][3].startswith("AGENTS_STATUS_STAFF_STDIN=1 "))
-        self.assertEqual(staff.decode_peer_status_authority(called["stdin"]), authority)
+        self.assertEqual(status_entry.decode_peer_status_authority(called["stdin"]), authority)
 
     def test_missing_remote_status_line_is_unreachable(self) -> None:
         _ = os.environ.pop("SHUTDOWN_TEST_REMOTE_STATUS", None)

@@ -328,7 +328,8 @@ done
                         self.assertIsInstance(record.runs_on, step_record.AnyTarget)
                         self.assertEqual(len(mac_idle.waiting_calls(self.paths, live)), 1)
                         mac_idle.call_path(self.paths, self.call.call_id).with_suffix(".cases").unlink(missing_ok=True)
-                        with mock.patch.object(mac_idle, "record_case") as report:
+                        with (mock.patch.object(mac_idle, "record_case") as report,
+                              mock.patch.object(mac_idle, "notify_showrunner", return_value=True)):
                             mac_idle.watch_once(self.paths, 1180)
                         self.assertTrue(report.called)
                     else:
@@ -1615,7 +1616,14 @@ done
 
     def test_routing_wait_requires_a_child_with_the_call_id(self) -> None:
         self.admission.end_fixture_owner(124)
-        self.process(124, 123, "457", (sys.executable, "/scripts/direct/local_release_wait.py", "15", self.call.call_id))
+        self.process(124, 123, "457", (sys.executable, "/scripts/direct/local_release_wait.py", self.call.call_id))
+        with mock.patch.object(mac_idle, "notify_showrunner", return_value=True):
+            self.two_passes()
+        self.assertEqual([row["wait"] for row in self.rows()], ["routing"])
+
+    def test_routing_wait_sleep_names_its_call_in_its_environment(self) -> None:
+        self.admission.end_fixture_owner(124)
+        self.process(124, 123, "457", ("sleep", "1"), {"BUILDLOG_ROUTING_WAIT": self.call.call_id})
         with mock.patch.object(mac_idle, "notify_showrunner", return_value=True):
             self.two_passes()
         self.assertEqual([row["wait"] for row in self.rows()], ["routing"])

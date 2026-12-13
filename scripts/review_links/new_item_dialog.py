@@ -9,7 +9,7 @@ import json
 import re
 import sys
 import zlib
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from enum import Enum, StrEnum
@@ -431,12 +431,109 @@ class DefaultSubmissionNotice(StrEnum):
 
 
 @dataclass(frozen=True)
+class StaffFiler:
+    staff_id: staff.StaffId
+
+
+@dataclass(frozen=True)
+class SessionFiler:
+    session_id: str
+
+    @property
+    def label(self) -> str:
+        return self.session_id + NO_STAFF_ROW
+
+
+NO_STAFF_ROW = " (no staff row)"
+UNKNOWN_FILING_SESSION = "unknown session"
+COMMAND_SOURCE = " via /new_item"
+NATE_WORDS_SOURCE = " (nate's words)"
+
+
+class FilingWords(StrEnum):
+    NATE = "nate"
+    FILER = "filer"
+
+
+@dataclass(frozen=True)
+class CommandFiling:
+    filer: StaffFiler | SessionFiler
+    words: FilingWords
+
+    @property
+    def source(self) -> str:
+        filer = self.filer.staff_id if isinstance(self.filer, StaffFiler) else self.filer.label
+        return filer + COMMAND_SOURCE + (NATE_WORDS_SOURCE if self.words is FilingWords.NATE else "")
+
+
+class NoCommandFiling(StrEnum):
+    RECORDED = "no recorded command filer"
+
+
+def valid_filing_session(value: str) -> bool:
+    return value == UNKNOWN_FILING_SESSION or re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value) is not None
+
+
+def read_command_filing(value: object) -> CommandFiling:
+    fields = _mapping(value, "Command filing")
+    words = fields.get("words")
+    if fields.keys() != {"filer", "words"} or not isinstance(words, str) or words not in FilingWords:
+        raise SubmissionError("Invalid command filing source.")
+    filer = _mapping(fields["filer"], "Command filer")
+    if filer.keys() == {"staff_id"} and isinstance(identity := filer["staff_id"], str):
+        try:
+            return CommandFiling(StaffFiler(staff.native_id(identity)), FilingWords(words))
+        except staff.StaffRefused:
+            pass
+    if filer.keys() == {"session_id"} and isinstance(session := filer["session_id"], str) and valid_filing_session(session):
+        return CommandFiling(SessionFiler(session), FilingWords(words))
+    raise SubmissionError("Invalid command filing source.")
+
+
+def command_filing_source(source: str) -> CommandFiling | NoCommandFiling:
+    """Recover the filer and words author from an Added source."""
+    reference = source.removesuffix(NATE_WORDS_SOURCE)
+    if not reference.endswith(COMMAND_SOURCE):
+        return NoCommandFiling.RECORDED
+    words = FilingWords.FILER if reference == source else FilingWords.NATE
+    filer = reference.removesuffix(COMMAND_SOURCE)
+    if filer.endswith(NO_STAFF_ROW):
+        session = filer.removesuffix(NO_STAFF_ROW)
+        if valid_filing_session(session):
+            return CommandFiling(SessionFiler(session), words)
+    try:
+        return CommandFiling(StaffFiler(staff.native_id(filer)), words)
+    except staff.StaffRefused:
+        return NoCommandFiling.RECORDED
+
+
+@dataclass(frozen=True)
 class SubmissionNotice:
     kind: SubmissionKind | Literal["feedback", "efficiency"] | ListKind
     from_command: bool = False
+    filing: CommandFiling | NoCommandFiling = NoCommandFiling.RECORDED
+
+    def fields(self) -> dict[str, object]:
+        fields: dict[str, object] = {"kind": self.kind, "from_command": self.from_command}
+        if isinstance(self.filing, CommandFiling):
+            fields["filing"] = asdict(self.filing)
+        return fields
 
 
 type Notice = SubmissionNotice | DefaultSubmissionNotice
+
+
+def command_filing(notice: Notice) -> CommandFiling | NoCommandFiling:
+    return notice.filing if isinstance(notice, SubmissionNotice) else NoCommandFiling.RECORDED
+
+
+def filing_source(notice: Notice, *, legacy_command: bool = False) -> str:
+    filing = command_filing(notice)
+    if isinstance(filing, CommandFiling):
+        return filing.source
+    if isinstance(notice, SubmissionNotice):
+        legacy_command = legacy_command or notice.from_command
+    return "nate via /new_item" if legacy_command else "nate via New item"
 
 
 @dataclass(frozen=True)
@@ -840,13 +937,20 @@ def _read_notice(value: object) -> Notice:
     from_command = fields.get("from_command", False)
     if not isinstance(from_command, bool):
         raise SubmissionError("Invalid submission notice source.")
+    filing = fields.get("filing", NoCommandFiling.RECORDED)
+    if "filing" in fields and filing != NoCommandFiling.RECORDED:
+        if not from_command:
+            raise SubmissionError("Invalid command filing source.")
+        filing = read_command_filing(filing)
+    else:
+        filing = NoCommandFiling.RECORDED
     if kind == "feedback":
-        return SubmissionNotice("feedback", from_command)
+        return SubmissionNotice("feedback", from_command, filing)
     if kind == "efficiency":
-        return SubmissionNotice("efficiency", from_command)
+        return SubmissionNotice("efficiency", from_command, filing)
     if (listed := list_kind(kind)) is not None:
-        return SubmissionNotice(listed, from_command)
-    return SubmissionNotice(read_kind(kind), from_command)
+        return SubmissionNotice(listed, from_command, filing)
+    return SubmissionNotice(read_kind(kind), from_command, filing)
 
 
 def read_request(value: object, *, has_capture: bool = False, limits: NewItemLimits | None = None) -> NewItemRequest:
@@ -925,6 +1029,8 @@ def stored_submission(details: ReviewSubmission) -> dict[str, object]:
         _ = fields.pop("image_digests")
     if isinstance(details.notice, DefaultSubmissionNotice):
         _ = fields.pop("notice")
+    else:
+        fields["notice"] = details.notice.fields()
     _ = fields.pop("assignment")
     if isinstance(details.assignment, ChosenAssignee):
         fields["assignee_id"] = details.assignment.id
@@ -970,6 +1076,21 @@ def read_submission(value: object) -> ReviewSubmission:
     data = read_evidence(row["page_state_data"]) if row.get("page_state_data") is not None else None
     if data is not None and not isinstance(data, PageDataEvidence):
         raise SubmissionError("Invalid page data in Review submission.")
+    revision = read_reply_wait_revision(row)
+    page_state: BugPageState | NoBugPageState = NoBugPageState()
+    if row.get("page_state") is not None:
+        url_chars = conf.read("review_links").whole_upper_bound("new_item.max_page_url_chars")
+        page_state = read_bug_page_state(row["page_state"], url_chars) or NoBugPageState()
+    return ReviewSubmission(
+        read_request_id(row.get("request_id")), _text(row.get("request_digest"), "Request digest", 64),
+        read_evidence(row.get("evidence")), images, page_state, data,
+        capture_intent=_read_capture_intent(row["capture_intent"]) if "capture_intent" in row else NoDeferredCapture.ABSENT,
+        reply_wait_revision=revision,
+        image_digests=tuple(image_digests),
+        notice=_read_notice(row.get("notice")), assignment=_read_assignment(row.get("assignee_id")))
+
+
+def read_reply_wait_revision(row: Mapping[str, object]) -> reply_proofs.ReplyWaitRevision:
     revision = row.get("reply_wait_revision", reply_proofs.INITIAL_REPLY_WAIT)
     if not isinstance(revision, str):
         raise SubmissionError("Invalid reply wait revision.")
@@ -979,17 +1100,15 @@ def read_submission(value: object) -> ReviewSubmission:
                 raise ValueError
         except ValueError:
             raise SubmissionError("Invalid reply wait revision.") from None
-    page_state: BugPageState | NoBugPageState = NoBugPageState()
-    if row.get("page_state") is not None:
-        url_chars = conf.read("review_links").whole_upper_bound("new_item.max_page_url_chars")
-        page_state = read_bug_page_state(row["page_state"], url_chars) or NoBugPageState()
-    return ReviewSubmission(
-        read_request_id(row.get("request_id")), _text(row.get("request_digest"), "Request digest", 64),
-        read_evidence(row.get("evidence")), images, page_state, data,
-        capture_intent=_read_capture_intent(row["capture_intent"]) if "capture_intent" in row else NoDeferredCapture.ABSENT,
-        reply_wait_revision=reply_proofs.ReplyWaitRevision(revision),
-        image_digests=tuple(image_digests),
-        notice=_read_notice(row.get("notice")), assignment=_read_assignment(row.get("assignee_id")))
+    return reply_proofs.ReplyWaitRevision(revision)
+
+
+def saved_submission_proof_identity(value: str, number: str) -> reply_proofs.SubmissionIdentity | None:
+    """Find the proof path without reading the saved submission evidence."""
+    if not value:
+        return None
+    row = _mapping(cast(object, json.loads(value)), "Review submission")
+    return reply_proofs.SubmissionIdentity(number, read_request_id(row.get("request_id")), read_reply_wait_revision(row))
 
 
 def decode_submission(value: str) -> SubmissionOrigin:
@@ -1040,12 +1159,14 @@ MOCKUP_FIRST = ("Mockup first: register one dark desktop picture for this item o
 NO_MOCKUP = "No mockup."
 
 
-def request_words(request: NewItemRequest, maximum: int) -> str:
+def request_words(request: NewItemRequest, maximum: int, *, nate_requested: bool = True) -> str:
     """Check the words, then add the Enhancement prefix and the mockup choice of a Bug or Enhancement."""
     words = read_words(request.words, "Your words", maximum, kind=request.kind)
     if request.kind != SubmissionKind.BUG and request.kind != "enhancement":
         return words
-    return f"{words.rstrip()}\n\n{MOCKUP_FIRST if request.mockup_first else NO_MOCKUP}"
+    if not request.mockup_first:
+        return f"{words.rstrip()}\n\n{NO_MOCKUP}"
+    return f"{words.rstrip()}\n\n{MOCKUP_FIRST}" if nate_requested else words
 
 
 def optional_feedback(words: str) -> str:
@@ -1119,12 +1240,12 @@ def read_scheduled_request(fields: dict[str, object]) -> ScheduledSubmission:
 
 
 KINDS = ((SubmissionKind.BUG, "Bug", "bug"),
-         (SubmissionKind.QUESTION, "Question", "circle-help"),
-         (SubmissionKind.PROPOSAL, "Proposal", "lamp"),
-         (SubmissionKind.INVESTIGATION, "Investigation", "microscope"),
          ("enhancement", "Enhancement", "sparkles"),
-         ("task", "Task", "list-checks"),
-         (SCHEDULED_KIND, "Scheduled", "clock-alert"))
+         (SubmissionKind.INVESTIGATION, "Investigation", "microscope"),
+         (SubmissionKind.PROPOSAL, "Proposal", "lamp"),
+         (SubmissionKind.QUESTION, "Question", "circle-help"),
+         (SCHEDULED_KIND, "Scheduled", "clock-alert"),
+         ("task", "Task", "list-checks"))
 
 
 NEW_ITEM_PATH = '/console/review/new-item'
@@ -1157,9 +1278,9 @@ def render_dialog(endpoint: str, *, studio_endpoint: str = "") -> str:
     """Render the dialog for the page owner and Builds row buttons."""
     settings = read_new_item_limits()
     chips = "".join(
-        f'<label class="new-item-chip" data-kind="{kind}"><input type="radio" name="kind" value="{kind}">'
-        + f'<span data-button-face>{page_frame.icon_svg(icon)}'
-        + f'<span data-kind-label>{label}</span></span></label>'
+        f'<label class="new-item-chip" data-kind="{kind}" title="{label}">'
+        + f'<input type="radio" name="kind" value="{kind}" aria-label="{label}">'
+        + f'<span data-button-face>{page_frame.icon_svg(icon)}</span></label>'
         for kind, label, icon in KINDS)
     limits = json.dumps({"types": list(IMAGE_FORMATS), "images": settings.images,
                          "imageBytes": settings.image_bytes, "captureBytes": settings.capture.compressed_bytes,
@@ -1293,6 +1414,7 @@ PASTE_IMAGE_PREVIEW_STYLE = '''
 STYLE = '''
 /* Keep the page at the same scroll position when a save adds a row. */
 :root[data-new-item-open] { overflow-anchor: none; }
+:is(#review-new-item,[data-new-item-draft]) { --console-dialog-width-limit: 700px; }
 :is(#review-new-item,[data-new-item-draft]) button:where(:not([data-close], .paste-image-remove)) { margin: 0; min-height: 0; font: inherit; cursor: pointer; }
 :is(#review-new-item,[data-new-item-draft]) button:disabled { opacity: .55; cursor: default; }
 :is(#review-new-item,[data-new-item-draft]) button:where(:not(.paste-image-remove)):focus-visible,
@@ -1316,6 +1438,13 @@ STYLE = '''
  display: flex; align-items: center; gap: 7px; padding: 7px 14px; border-radius: 999px;
  border: 1px solid var(--line, #34332f); color: var(--ink-2, #c3c2b7);
  font-size: 14px; overflow-wrap: anywhere; cursor: pointer;
+}
+:is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind] > span { min-height: 36px; }
+:is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind]:has(input:focus-visible)::after {
+ content: attr(title) / ""; position: absolute; z-index: 1; inset-block-start: calc(100% + 3px);
+ inset-inline-start: 50%; transform: translateX(-50%); pointer-events: none;
+ padding: 6px 10px; border: 1px solid #a0a0a0; white-space: nowrap;
+ background: light-dark(#fff, #000); color: light-dark(#000, #fff); font: 13px/19px system-ui, sans-serif;
 }
 :is(#review-new-item,[data-new-item-draft]) .new-item-chip input:checked + span,
 :is(#review-new-item,[data-new-item-draft]) button[type="submit"] {

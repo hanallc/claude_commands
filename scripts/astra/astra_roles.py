@@ -13,7 +13,6 @@ except FileNotFoundError:
 import argparse
 import fcntl
 import json
-import os
 import sys
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -23,12 +22,15 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict, cast
 
+from scripts.astra.design_roles import census_state_root
 from scripts.lib import process_start
 from scripts.agents import worker_lifecycle
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import staff
 from scripts.herdr import worker_panes
 from scripts.usage import agents_log
+
+state_root = census_state_root
 
 AstraRole = Literal["designer", "reviewer"]
 RoleState = Literal["busy", "idle", "unknown"]
@@ -93,10 +95,6 @@ class RoleArguments(argparse.Namespace):
     staff_id: str = ""
     pid: int = 0
     json: bool = False
-
-
-def state_root() -> Path:
-    return Path(os.environ.get("ASTRA_ROLES_STATE") or "~/.local/state/astra/roles").expanduser()
 
 
 @contextmanager

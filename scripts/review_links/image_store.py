@@ -3,21 +3,25 @@ from __future__ import annotations
 
 import html
 import json
+import os
 import re
 import secrets
 import shutil
 import stat
+import sys
 import tempfile
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from dataclasses import dataclass
 from enum import Enum
+from functools import lru_cache
 from hashlib import file_digest, sha256
 from pathlib import Path
 from typing import NotRequired, TypedDict, cast
 
 from scripts.lib import atomic_file, file_lock
 from scripts.lib.process_group import run_process_group
+from scripts.message.send_result import HandoffWait
 from scripts.production import change_routing, delivery_state
 from scripts.review_links import question_record
 
@@ -74,6 +78,10 @@ class ImageAnswer(TypedDict):
     answered: list[str]
     recipients: list[str]
     confirmed: list[str]
+    owner_feedback: NotRequired[bool]
+    pending: NotRequired[bool]
+    waits: NotRequired[dict[str, HandoffWait]]
+    redirected: NotRequired[dict[str, str]]
 
 
 class ImageAnswers(ImageReference):
@@ -128,17 +136,24 @@ def is_removed(folder: Path) -> bool:
     return True
 
 
-def deleted_answer_ids(directory: Path, *, include_removed: bool = False) -> Iterator[str]:
-    """Find saved answers for missing records and, if requested, removed pictures."""
-    for path in sorted(directory.glob(f"{_ANSWERS_PREFIX}*.json")):
-        identity = path.stem.removeprefix(_ANSWERS_PREFIX)
+def saved_answer_ids(directory: Path) -> Iterator[str]:
+    try:
+        with os.scandir(directory) as listing:
+            identities = [entry.name[len(_ANSWERS_PREFIX):-len(".json")] for entry in listing
+                          if entry.name.startswith(_ANSWERS_PREFIX) and entry.name.endswith(".json")
+                          and not entry.is_symlink()]
+    except FileNotFoundError:
+        return
+    yield from sorted(identity for identity in identities if IDENTITY.fullmatch(identity))
+
+
+def deleted_answer_ids(directory: Path) -> Iterator[str]:
+    """Find saved answers for missing records."""
+    for identity in saved_answer_ids(directory):
         folder = directory / identity
-        if not IDENTITY.fullmatch(identity) or path.is_symlink() or folder.is_symlink():
+        if folder.is_symlink():
             continue
         try:
-            if include_removed and is_removed(folder):
-                yield identity
-                continue
             _ = (folder / RECORD).lstat()
         except FileNotFoundError:
             yield identity
@@ -191,8 +206,38 @@ def read_answers(directory: Path, identity: str) -> ImageAnswers:
             if not isinstance(words, str):
                 raise ValueError(f"{identity}: invalid image answer words")
             saved["words"] = words
+        if fields.get("owner_feedback") is True:
+            saved["owner_feedback"] = True
+        if fields.get("pending") is True:
+            saved["pending"] = True
+        if "redirected" in fields:
+            redirected = fields["redirected"]
+            if not isinstance(redirected, dict) or not all(
+                    isinstance(recipient, str) and isinstance(reason, str)
+                    for recipient, reason in cast(dict[object, object], redirected).items()):
+                raise ValueError(f"{identity}: invalid image answer routes")
+            saved["redirected"] = cast(dict[str, str], redirected)
+        if "waits" in fields:
+            waits = fields["waits"]
+            if not isinstance(waits, dict):
+                raise ValueError(f"{identity}: invalid image answer waits")
+            saved["waits"] = {recipient: HandoffWait(wait) for recipient, wait in cast(dict[str, str], waits).items()}
         answers["attempts"][key] = saved
     return answers
+
+
+def read_page_answers(directory: Path, identity: str) -> ImageAnswers:
+    """Reuse the page's view of an unchanged answer file."""
+    info = _answers_path(directory, identity).stat(follow_symlinks=False)
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"{identity}: not a regular image answer record")
+    stamp = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    return _read_page_answers(directory, identity, stamp)
+
+
+@lru_cache(maxsize=2048)
+def _read_page_answers(directory: Path, identity: str, _stamp: tuple[int, ...]) -> ImageAnswers:
+    return read_answers(directory, identity)
 
 
 @dataclass(frozen=True)
@@ -206,6 +251,10 @@ class PictureUnavailable(Enum):
 
 class PictureRecordReadError(OSError):
     """An existing picture has an unreadable record."""
+
+    def __init__(self, folder: Path) -> None:
+        super().__init__(f"Cannot read the picture record in {folder}.")
+        self.identity: str = folder.name
 
 
 def picture_replacement_chain(directory: Path, identity: str) -> Iterator[str]:
@@ -229,12 +278,14 @@ def picture_link_destination(directory: Path, identity: str) -> LivePicture | Pi
             mode = folder.lstat().st_mode
         except FileNotFoundError:
             continue
+        except OSError as error:
+            raise PictureRecordReadError(folder) from error
         try:
             if not stat.S_ISDIR(mode):
                 raise ValueError("Expected a picture folder.")
             _ = read_record(folder)
-        except (OSError, ValueError, RecursionError) as error:
-            raise PictureRecordReadError(f"Cannot read the picture record in {folder}.") from error
+        except (OSError, ValueError, TypeError, KeyError, RecursionError) as error:
+            raise PictureRecordReadError(folder) from error
         return LivePicture(current)
     return PictureUnavailable.DELETED
 
@@ -515,3 +566,38 @@ def capture_output(output: Path) -> RegisteredOutput:
         run_process_group([*chrome, f"--window-size={width},{window_height}", f"--screenshot={shot}", page.as_uri()],
                           timeout=30).check_returncode()
         return RegisteredOutput(register_change(shot), sha256(data).hexdigest())
+
+
+def images_root(root: Path) -> Path:
+    return root / IMAGES_FOLDER
+
+
+def records(root: Path, *, include_removed: bool = False,
+            unavailable: set[str] | None = None, unreadable: set[str] | None = None) -> list[ImageRecord]:
+    """Read registered images in order. Report unreadable records and skip them."""
+    folder = images_root(root)
+    found: list[ImageRecord] = []
+    try:
+        with os.scandir(folder) as listing:
+            entries = sorted(listing, key=lambda entry: entry.name)
+    except FileNotFoundError:
+        return found
+    except OSError:
+        if unavailable is None:
+            raise
+        unavailable.add('image records')
+        return found
+    for entry in entries:
+        try:
+            if IDENTITY.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False):
+                picture = Path(entry.path)
+                if include_removed or not is_removed(picture):
+                    found.append(read_record(picture))
+        except (OSError, ValueError, TypeError, KeyError, RecursionError) as error:
+            print(f"review-links images: {error}", file=sys.stderr)
+            if unreadable is not None and not isinstance(error, FileNotFoundError):
+                unreadable.add(entry.name)
+            if unavailable is not None:
+                unavailable.add(f'image {entry.name}')
+    # A new image goes to the end, so the cards above it keep their places.
+    return sorted(found, key=lambda record: record["registered_at"])

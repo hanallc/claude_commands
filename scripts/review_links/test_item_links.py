@@ -52,6 +52,24 @@ class ItemLinkTests(unittest.TestCase):
                 self.assertEqual(re.findall(r'<a [^>]+>([^<]+)</a>', linked), ["#2461"])
                 self.assertEqual(re.sub(r'<a [^>]+>([^<]+)</a>', r'\1', linked), markup)
 
+    def test_hash_words_link_only_known_tags_outside_code_and_addresses(self) -> None:
+        markup = ("<p>Same GPU work as #GPUhana and #2461. See #other, x.test/a#gpuhana, &#x27;"
+                  " and <code>#gpuhana</code>.</p>")
+        item = item_links.ItemLinkTarget("keeper", 2461, "Item 2461", False)
+
+        def tag_lookup(tag: str) -> str | None:
+            return list_page.list_tag_fragment(tag) if tag == "gpuhana" else None
+
+        self.assertEqual(tuple(item_links.reference_tags(markup)), ("gpuhana", "other"))
+        linked = item_links.link_html(markup, {2461: item}.get, item_links.ItemLinkLocation.STUDIO_DIALOG, tag_lookup)
+        self.assertEqual(re.findall(r'<a [^>]+>([^<]+)</a>', linked), ["#GPUhana", "#2461"])
+        self.assertIn(('<a class="list-number-reference" data-list-tag-link'
+                       ' href="#tag=%5B%22gpuhana%22%5D">#GPUhana</a>'), linked)
+        self.assertEqual(re.sub(r'<a [^>]+>([^<]+)</a>', r'\1', linked), markup)
+        self.assertEqual(item_links.link_html(markup, {2461: item}.get, item_links.ItemLinkLocation.STUDIO_DIALOG),
+                         item_links.link_html(markup, {2461: item}.get, item_links.ItemLinkLocation.STUDIO_DIALOG,
+                                              lambda _: None))
+
     def test_css_property_names_do_not_hide_list_references_in_prose(self) -> None:
         for words, number in (
             ("Background: the page broke after #2461 merged", 2461),

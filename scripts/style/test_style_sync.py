@@ -33,7 +33,7 @@ from scripts.style.style_child_test_support import unqueued_style_children
 from scripts.style.add_style import NoStyleProduction, standing_style_production
 from scripts.copies import copies
 from scripts.copies.copies_test_support import copies_environment
-from scripts.lib import scratch
+from scripts.lib import scratch, folder_publication
 from scripts.style import style_ledger
 from scripts.style import style_rules
 from scripts.lib import build_folders, git_files, removal_guard
@@ -54,11 +54,11 @@ from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 
-from scripts.style.style_reader_test_support import oracle_reader
+from scripts.style.style_reader_test_support import python_reader
 
 
 def setUpModule() -> None:
-    _ = unittest.enterModuleContext(oracle_reader())
+    _ = unittest.enterModuleContext(python_reader())
 
 
 INITIAL_FILES = {
@@ -1399,7 +1399,7 @@ if arguments[:2] == ["+nightly", "fmt"] and "--version" not in arguments:
         def report_mount(descriptor: int) -> str:
             return "nested mount" if os.path.samestat(mounted, os.fstat(descriptor)) else mount_id(descriptor)
 
-        with (mock.patch.object(build_folders, "_linux_mount_points", return_value={Path("/"), sibling}),
+        with (mock.patch.object(folder_publication, "linux_mount_points", return_value={Path("/"), sibling}),
               mock.patch.object(removal_guard, "mount_id", side_effect=report_mount)):
             self.assertFalse(style_sync.remove_lint_dir(self.repo, directory))
         self.assertTrue(checkout.is_dir())

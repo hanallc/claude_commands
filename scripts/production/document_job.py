@@ -16,6 +16,7 @@ from scripts.agents import remote
 from scripts.astra import astra_work, design_roles
 from scripts.herdr import herdr, herdr_types, pane_launch, worker_panes
 from scripts.lib import atomic_file, conf, file_lock, models_registry, process_start, transcripts
+from scripts.message import session_send
 from scripts.production import staff, worker_admission
 from scripts.production.development_roles import is_test_role
 from scripts.whoami import quota_state
@@ -93,14 +94,15 @@ def document_job_launch_options(job: astra_work.DocumentJob, folder: Path) -> tu
             options.extend(("-c", f"model_instructions_file={json.dumps(str(context_path))}"))
         arguments = member_launch.codex_command(options, settings=settings, sandbox=sandbox,
                                                   trust_folder=checkout).arguments
-    return {key: str(home), astra_work.JOB_ENV: str(folder)}, arguments
+    return {key: str(home), member_launch.DOCUMENT_JOB_ENV: str(folder)}, arguments
 
 
 def verify_document_job_policy(job: astra_work.DocumentJob, folder: Path, account_home: str, environment: dict[str, str],
                                arguments: list[str]) -> None:
+    from scripts.agents import member_launch
     profile = job.profile
     key = "CLAUDE_CONFIG_DIR" if profile.family == "claude" else "CODEX_HOME"
-    if environment.get(key) != account_home or environment.get(astra_work.JOB_ENV) != str(folder):
+    if environment.get(key) != account_home or environment.get(member_launch.DOCUMENT_JOB_ENV) != str(folder):
         raise ValueError("The native client did not select the saved account home.")
     required = {"--model": profile.model}
     if profile.family == "codex":
@@ -603,9 +605,11 @@ def _deliver_document_job_notice(folder: Path, job: astra_work.DocumentJob,
     host = job.launch.host if isinstance(job.launch, astra_work.DocumentJobClient) else remote.local_machine()
     text = f"Document job {outcome.status}. Retry the original request to read the reply. The brief is at {host}:{folder}."
     options = ["--delivery-id", outcome.notice_id] if isinstance(target, staff.StaffOwner) else []
-    done = subprocess.run([str(script / "lib/py"), str(script / "message/send.py"),
+    command = session_send.send_argv(
         "--to", caller, "--recipient-kind", target.row.kind, "--from", job.name, "--text", text,
-        "--key", outcome.notice_id, "--once-per-key", *options], capture_output=True, text=True, check=False)
+        "--key", outcome.notice_id, "--once-per-key", *options, urgent=False,
+        send_script=script / "message/send.py", python_interpreter=script / "lib/py")
+    done = subprocess.run(command, capture_output=True, text=True, check=False)
     if isinstance(target, staff.StaffOwner):
         return staff.delivery_recorded(caller, outcome.notice_id)
     return done.returncode == 0 and done.stdout.startswith(("SENT:", "SKIPPED:"))

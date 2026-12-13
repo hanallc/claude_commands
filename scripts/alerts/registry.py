@@ -47,6 +47,20 @@ class LinuxAlias:
     after: str = ""
 
 
+@dataclass(frozen=True)
+class ConfigText:
+    file: str
+    key: str
+
+
+@dataclass(frozen=True)
+class DutyRoute:
+    """The existing setting that names the duty for this alert."""
+
+    file: str
+    key: str
+
+
 class Switch(enum.Enum):
     ON = "On"
     LOCKED = "Locked"
@@ -75,7 +89,7 @@ class Alert:
     name: str
     starts: str | LinuxAlias
     threshold: tuple[Part, ...]
-    goes_to: str | LinuxAlias
+    goes_to: str | LinuxAlias | ConfigText | DutyRoute
     repeats: tuple[Part, ...]
     clears: str
     program: str
@@ -118,9 +132,15 @@ class Configs:
         return next((entry.alias for entry in workstations if entry.platform == "linux"), "—")
 
 
-def row_text(value: str | LinuxAlias, configs: Configs) -> str:
+def row_text(value: str | LinuxAlias | ConfigText, configs: Configs) -> str:
     if isinstance(value, LinuxAlias):
         return value.before + configs.linux_alias + value.after
+    if isinstance(value, ConfigText):
+        settings = configs.file(value.file)
+        if settings is None:
+            return "—"
+        found = settings.origin(value.key, str)
+        return "—" if isinstance(found, conf.UnavailableValue) else found.value
     return value
 
 
@@ -236,6 +256,9 @@ SECTIONS: tuple[Section, ...] = (
               "/etc/nixos/modules/linux/gpu-watch.nix"),
         Alert(8, "Setup check", "A setup step nix cannot declare fails", _fixed("Every 24 h · Mac 8 h"), "Desktop",
               _fixed("When the list changes"), "Check passes", "/etc/nixos/modules/common/setup-check.nix"),
+        Alert(71, "Mac leftovers", "A Mac cleanup leaves processes that did not end", NONE,
+              LINUX_ALIAS, _fixed("Once per set of processes"), "A person ends them",
+              "scripts/mac_test/leftover_alert.py"),
         Alert(9, "Mac battery", "No alert exists", NONE, "—", NONE, "—", "—",
               Missing("No program watches the Mac battery.", "A Mac on battery runs down with no notice.",
                       "Add a battery check with a phone notice to the Mac setup check."), Switch.LOCKED),
@@ -305,7 +328,7 @@ SECTIONS: tuple[Section, ...] = (
               "Recovered", ADMISSION),
         Alert(59, "Source refusal", "Admission refuses a source", NONE, "bob", _fixed("Once per key"), "—", ADMISSION),
         Alert(60, "Memory stop", "earlyoom or the OOM killer stops build steps", NONE, "bob, builds",
-              _fixed("Once per boot"), "—", "scripts/buildlog/memory_stop.py"),
+              _fixed("Each stop"), "—", "scripts/buildlog/memory_stop.py"),
         Alert(61, "Gate memory stop", "A gate module is stopped for memory", NONE, "sdlc", _fixed("Each stop"), "—",
               GATE),
         Alert(62, "Gate time limit", "A gate run reaches its time limit", NONE, "Run owner", _fixed("Once per repo"),
@@ -321,7 +344,7 @@ SECTIONS: tuple[Section, ...] = (
         Alert(21, "Spending limit", "Spend reaches a limit, and new work drains",
               (Setting("aws_target", "daily_limit_usd", Unit.USD, after="/day"),
                Setting("aws_target", "monthly_limit_usd", Unit.USD, after="/month")),
-              "builds", _fixed("Once per day"), "Next day", LEDGER),
+              DutyRoute("aws_target", "notification_recipient"), _fixed("Once per day"), "Next day", LEDGER),
         Alert(22, "AWS Budget", "Monthly spend passes a step",
               (Setting("aws_target", "budget_notice_low_percent", Unit.PERCENT),
                Setting("aws_target", "budget_notice_high_percent", Unit.PERCENT),
@@ -332,10 +355,12 @@ SECTIONS: tuple[Section, ...] = (
               (Setting("aws_target", "billed_hours_gap_max_ratio", Unit.RATIO),), "bob", _fixed("Once per day"), "—",
               "scripts/aws_target/aws_target.py"),
         Alert(25, "Cost read limit", "Paid Cost Explorer reads reach the cap",
-              (Setting("aws_target", "paid_calls.cost_explorer.daily_limit", Unit.COUNT, after="/day"),), "bob",
+              (Setting("aws_target", "paid_calls.cost_explorer.daily_limit", Unit.COUNT, after="/day"),),
+              DutyRoute("aws_target", "cost_explorer_change_recipient"),
               _fixed("Once per day"), "Next UTC day", LEDGER),
         Alert(26, "Settled cost changed", "A settled day amount changes",
-              (Setting("aws_target", "cost_explorer_unchanged_reads", Unit.COUNT, after=" reads"),), "bob",
+              (Setting("aws_target", "cost_explorer_unchanged_reads", Unit.COUNT, after=" reads"),),
+              DutyRoute("aws_target", "cost_explorer_change_recipient"),
               _fixed("Per change"), "—", LEDGER),
         Alert(27, "Snapshot failed", "AWS refuses the hourly snapshot",
               (_seconds("aws_target", "snapshot_notification_timeout_s"),), "Phone", _fixed("Once per streak"),
@@ -349,6 +374,13 @@ SECTIONS: tuple[Section, ...] = (
               (_seconds("aws_target", "cpu_gate_image_check_interval_s", "Check every "),), "bob",
               (_seconds("aws_target", "cpu_gate_image_alert_repeat_s", "Every "),),
               "All gate regions have current images", "scripts/aws_target/aws_target.py"),
+        Alert(69, "AWS page read failed", "An AWS read on the page fails", NONE,
+              DutyRoute("aws_target", "notification_recipient"), _fixed("One group per publish"), "Next good read",
+              "scripts/alerts/aws_reads.py"),
+        Alert(70, "AWS launch problem", "AWS refuses a test run for a cause other than no capacity",
+              NONE, DutyRoute("aws_target", "notification_recipient"), _fixed("Once per open cause"),
+              "bob clears the line",
+              "scripts/aws_target/launch_watch.py"),
     )),
     Section("Accounts and keys", (
         Alert(29, "Low quota", "An account is near its limit", (Setting("showrunners", "threshold_percent", Unit.PERCENT),),
@@ -383,12 +415,16 @@ SECTIONS: tuple[Section, ...] = (
               "scripts/agents/stop_resume.py"),
         Alert(41, "Refused or needs go", "A session is refused or waits for a go", NONE, "Phone",
               _fixed("Once per subject"), "Answered", SEND),
-        Alert(42, "Unrouted review row", "A review row has no route", NONE, LINUX_ALIAS, _fixed("Once per row"),
+        Alert(42, "Unrouted review row", "A review row has no route", NONE,
+              DutyRoute("review_links", "unrouted_alert_recipient"), _fixed("Once per row"),
               "Routed", "scripts/production/unrouted_alert.py"),
-        Alert(43, "Production backup", "The production backup fails", NONE, "linus", _fixed("Every 24 h"),
+        Alert(43, "Production backup", "The production backup fails", NONE,
+              DutyRoute("production_backup", "failure_alert_recipient"), _fixed("Every 24 h"),
               "Next backup", "scripts/production/log_backup.py"),
-        Alert(44, "Prompt ledger", "A prompt ledger fault", NONE, "sdlc", NONE, "—", "scripts/lib/prompt_ledger.py"),
-        Alert(45, "Local settings key", "A local-only settings key changes", NONE, "Session", _fixed("Per change"),
+        Alert(44, "Prompt ledger", "A prompt ledger fault", NONE, DutyRoute("prompt_ledger", "alert_to"),
+              NONE, "—", "scripts/lib/prompt_ledger.py"),
+        Alert(45, "Local settings key", "A local-only settings key changes", NONE,
+              DutyRoute("settings", "local_key_notice_to"), _fixed("Per change"),
               "—", "scripts/settings/local_key_notices.py"),
         Alert(46, "Repeat guard", "One message is sent too often",
               (Setting("send_repeat_guard", "repeat_count", Unit.COUNT, after=" copies"),

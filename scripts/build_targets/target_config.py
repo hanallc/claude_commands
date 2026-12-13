@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from enum import Enum, auto
+from enum import Enum, StrEnum, auto
 from pathlib import Path
 import os
 from typing import Literal
@@ -79,7 +79,7 @@ class LocalRequired:
 
 Routing = AnyEligibleTarget | LocalRequired
 ANY_ELIGIBLE_TARGET = AnyEligibleTarget()
-# verify.sh --local pins a step to natedev.
+# A producer's natedev pin runs a step on natedev.
 LOCAL_CALLER = LocalRequired("local caller")
 # A step that writes the tree runs on natedev.
 WRITES_TREE = LocalRequired("step writes the tree")
@@ -87,37 +87,108 @@ WRITES_TREE = LocalRequired("step writes the tree")
 
 @dataclass(frozen=True)
 class MacOnly:
-    """verify.sh --mac-only: the step runs only on the Mac."""
+    """A producer's Mac pin: the step runs only on the Mac."""
 
 
 @dataclass(frozen=True)
 class PinnedTarget:
-    """verify.sh --target or --mac: the step runs only on the named target."""
+    """A producer's pin to a named target: the step runs only on that target."""
 
     target: str
 
 
-# The Mac target. The Mac queue route pins each Mac command to it.
+def cargo_words(command: Sequence[str]) -> list[str] | None:
+    """The words after cargo and its toolchain, past a leading env; None when the command is not cargo."""
+    words = list(command)
+    if words[:1] == ["env"]:
+        words = words[1:]
+        while words and ("=" in words[0] or words[0] == "-u"):
+            words = words[2:] if words[0] == "-u" else words[1:]
+    if words[:1] != ["cargo"]:
+        return None
+    words = words[1:]
+    if words[:1] and words[0].startswith("+"):
+        words = words[1:]
+    return words
+
+
+def command_writes_tree(command: Sequence[str]) -> bool:
+    """cargo fmt, or cargo mend or clippy with --fix, writes the tree; the same rule as step_writes_tree in verify.sh."""
+    words = cargo_words(command)
+    if words is None:
+        return False
+    if words[:1] == ["fmt"]:
+        return True
+    if words[:1] not in (["mend"], ["clippy"]):
+        return False
+    options = words[1:]
+    return "--fix" in (options[:options.index("--")] if "--" in options else options)
+
+
+def command_is_lint(command: Sequence[str]) -> bool:
+    """cargo clippy or cargo mend that only checks: the queue reads a lint step from its command, not its kind (List 2602)."""
+    words = cargo_words(command)
+    return words is not None and words[:1] in (["mend"], ["clippy"]) and not command_writes_tree(command)
+
+
+def command_is_nextest(command: Sequence[str]) -> bool:
+    """cargo nextest: the only command that a Mac copy of a natedev test step runs (List 2602)."""
+    words = cargo_words(command)
+    return words is not None and words[:1] == ["nextest"]
+
+
+# The Mac target, when the registry names no macOS target.
 MAC_TARGET = "mac"
 
 
-@dataclass(frozen=True)
-class MacQueueRoute(PinnedTarget):
-    """mac_queue_run.py --mac-queue: the Mac queue route of a Mac command.
+class StepFact(StrEnum):
+    """What a step needs, with no machine name; the queue derives the place (List 2602)."""
 
-    It places as a pin to the Mac target. List 845 lets it pass with no showrunner only when the
-    nightly service (claude-nightly.service) runs the installed mac_queue_run.py on the caller's chain.
-    """
+    MACOS = "macos"
+    LINUX_ONLY = "linux-only"
+
+
+# The reason each fact gives when it keeps a step on this host.
+STEP_FACT_LOCAL_REASONS = {StepFact.LINUX_ONLY: "the package has Linux-only code"}
+
+
+def step_fact_local_reason(facts: frozenset[StepFact]) -> str:
+    """The local reason of the facts that keep a step on this host, or empty."""
+    return "; ".join(reason for fact, reason in STEP_FACT_LOCAL_REASONS.items() if fact in facts)
+
+
+def local_reason_from_facts(reason: str) -> bool:
+    """True when step facts made this local reason: the code chose the place, not the caller (List 2602)."""
+    return bool(reason) and set(reason.split("; ")) <= set(STEP_FACT_LOCAL_REASONS.values())
+
+
+def step_fact(route: StepRoute) -> StepFact | None:
+    """The step fact that a route claims: a Mac-only step needs macOS, and a local reason of facts needs Linux (List 2602)."""
+    if isinstance(route, MacOnly):
+        return StepFact.MACOS
+    if isinstance(route, LocalRequired) and local_reason_from_facts(route.reason):
+        return StepFact.LINUX_ONLY
+    return None
+
+
+def macos_target(registry: conf.ConfigRead) -> str:
+    """The configured macOS target, which a step that needs macOS uses."""
+    return next((target.name for target in read_targets(configuration=registry, purpose=RegistryRead.PLACEMENT)
+                 if target.platform == "macos"), MAC_TARGET)
+
+
+def gpu_test_targets(registry: conf.ConfigRead) -> tuple[str, ...]:
+    """The configured targets of a GPU-only test step; the configuration names them, never the caller (List 2602)."""
+    return registry.words("gpu_test_targets")
 
 
 # Where a step can run, as the caller asked. The placement request carries it to the queue's waiter record.
-StepRoute = AnyEligibleTarget | LocalRequired | MacOnly | PinnedTarget | MacQueueRoute
+StepRoute = AnyEligibleTarget | LocalRequired | MacOnly | PinnedTarget
 MAC_ONLY = MacOnly()
 
 
-def step_route(*, local: bool, mac_only: bool, target: str, writes_tree: bool, local_reason: str = "",
-               mac_queue: bool = False) -> StepRoute:
-    """Apply the placement client's order: tree writes and --local stay on natedev, then --mac-only, then a pin."""
+def step_route(*, local: bool, mac_only: bool, target: str, writes_tree: bool, local_reason: str = "") -> StepRoute:
+    """Apply the placement client's order: tree writes and a natedev pin stay on natedev, then a Mac pin, then a named pin."""
     if local_reason:
         return LocalRequired(local_reason)
     if writes_tree:
@@ -126,8 +197,6 @@ def step_route(*, local: bool, mac_only: bool, target: str, writes_tree: bool, l
         return LOCAL_CALLER
     if mac_only:
         return MAC_ONLY
-    if mac_queue:
-        return MacQueueRoute(MAC_TARGET)
     if target:
         return PinnedTarget(target)
     return ANY_ELIGIBLE_TARGET
@@ -420,6 +489,12 @@ def pinned_target_names(configuration: conf.ConfigRead) -> tuple[str, ...]:
     return tuple(name for item in pinned.split(",") if (name := item.strip()))
 
 
+def machine_names(configuration: conf.ConfigRead) -> tuple[str, ...]:
+    """Every machine a producer can pin a run to: the registered targets and the pinned-only targets (List 2602)."""
+    names = _registry_value(configuration, "targets", _target_names, RegistryRead.REQUIRE_SETTINGS_FILES)
+    return tuple(dict.fromkeys((*names, *pinned_target_names(configuration))))
+
+
 def read_targets(path: Path | None = None, *, selected: str = "", target_name: str = "",
                  purpose: RegistryRead = RegistryRead.REQUIRE_SETTINGS_FILES,
                  configuration: conf.ConfigRead | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT
@@ -427,6 +502,14 @@ def read_targets(path: Path | None = None, *, selected: str = "", target_name: s
     """Read the targets that local and SSH commands can use."""
     return tuple(target for target in read_registered_targets(path, selected=selected, target_name=target_name,
         purpose=purpose, configuration=configuration) if not isinstance(target, ScalerTarget))
+
+
+def local_target() -> LocalTarget:
+    """Return the one local target: the home machine, which runs the build queue."""
+    local = tuple(target for target in read_targets() if isinstance(target, LocalTarget))
+    if len(local) != 1:
+        raise ConfigError(f"targets: expected one local target, found {len(local)}")
+    return local[0]
 
 
 def read_registered_targets(path: Path | None = None, *, selected: str = "", target_name: str = "",
@@ -485,13 +568,12 @@ def read_execution_transport(target: SshTarget, *,
     return SshCommandTransport(target.settings)
 
 
-def command_target_name(given: str | None) -> str:
-    """Resolve a positional target for clear, drain, or release."""
+def configured_hold_target(given: str | None) -> Target:
+    """Select a configured machine that has a build queue."""
     configuration = conf.read_or_repository("build_targets")
     selected = given if given is not None else configuration.text("default_target")
-    configured = read_targets(selected="" if selected == "all" else selected, configuration=configuration)
-    names = {target.name for target in configured}
-    names.update(key.removeprefix("sync.hosts.") for key in configuration.values() if key.startswith("sync.hosts."))
-    if selected != "all" and selected not in names:
-        raise ConfigError(f"unknown target {selected}")
-    return selected
+    targets = read_targets(configuration=configuration)
+    for target in targets:
+        if target.name == selected:
+            return target
+    raise ConfigError(f"unknown hold target {selected}; valid targets: {', '.join(target.name for target in targets)}")

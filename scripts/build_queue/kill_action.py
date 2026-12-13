@@ -790,12 +790,15 @@ def resolved_target(run: KillCandidate | VerifiedVerifyCall, members: staff.Staf
 
 
 def detached_watcher(pid: int, processes: dict[int, memory_admit.ProcessIdentity]) -> bool:
-    """A detached run's copies.py keeps the PID of its gate shell, so the shell's supervisor watcher is its child."""
+    """Recognize the gate shell that a live legacy detached run left under copies.py."""
     process = processes.get(pid)
     if process is None:
         return False
     arguments = live_process_arguments(PROC / str(pid), process.start)
-    return isinstance(arguments, list) and arguments[1:3] == ["-c", detached_runs.COMMAND_GATE]
+    if not isinstance(arguments, list) or arguments[:2] != ["/bin/sh", "-c"] or len(arguments) < 6:
+        return False
+    return (arguments[3] == "detached-command" and Path(arguments[5]).name == "detached_runs.py"
+            and arguments[2].startswith("read -r ready || exit 125; watcher_python=$1 watcher_script=$2;"))
 
 
 def gate_child_route(run: GateRunCandidate, processes: dict[int, memory_admit.ProcessIdentity],
@@ -1242,7 +1245,7 @@ def deliver(action: SavedKillAction) -> DeliveryState | RetryNotice:
         return DeliveryState.OFF
     options = review_send_options(f"builds-kill:{action.id}", f"staff:{action.recipient}")
     response = subprocess.run(session_send.send_argv("--to", f"staff:{action.recipient}", "--from", "nate",
-                                                     *options, "--text", action.message),
+                                                     *options, "--text", action.message, urgent=False),
                               capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL,
                               timeout=send_budget.seconds(), check=False)
     output = response.stdout

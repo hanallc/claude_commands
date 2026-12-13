@@ -17,7 +17,6 @@ from unittest import mock
 
 from scripts.aws_target import cloud_gate, ledger
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT
-from scripts.aws_target.gate_pin import NO_PIN
 from scripts.build_hold import build_hold
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.build_queue import admission_client, admission_records, admission_wire, execution_identity, first_step, placement, progress_profile
@@ -157,7 +156,7 @@ class GateRouteSuitesTests(GateSuitesFixture):
             self.checkout, mode=SuiteMode.TARGETED, full=False,
             module_time_limit_s=gate.DEFAULT_MODULE_TIME_LIMIT_S, selected=TreeSelection(paths, tree),
             gate_job=gate_job, type_dirs=(), assignment=self.aws_assignment().assignment,
-            daily_limit=COUNTED_IN_DAILY_LIMIT, pin=NO_PIN)
+            daily_limit=COUNTED_IN_DAILY_LIMIT)
 
     def checkout_source_key(self) -> execution_identity.SourceKeyKnown:
         key = treekey.tree_key(str(self.checkout))
@@ -165,7 +164,7 @@ class GateRouteSuitesTests(GateSuitesFixture):
         return execution_identity.SourceKeyKnown(key)
 
     def gate_assignment(self, target: str, *,
-                        provider: Literal["ssh", "scaler"] = "ssh") -> placement.PlacementAssignment:
+                        provider: Literal["local", "ssh", "scaler"] = "ssh") -> placement.PlacementAssignment:
         pid = os.getpid()
         start = admission_records.process_start_time(pid)
         assert start is not None
@@ -445,7 +444,7 @@ class GateRouteSuitesTests(GateSuitesFixture):
     def test_a_gate_leaves_an_unused_reservation_to_its_caller(self) -> None:
         argv = ["--repo", str(self.checkout), "--merge-branch", "integration", "--unit-branch", "unit-phase",
                 "--checkpoint", "checkpoint", "--previous-checkpoint", "previous", "--unit", "fixture",
-                "--phase", "phase-2", "--production", "quiet"]
+                "--phase", "l2", "--production", "quiet"]
         waits: list[placement.AssignmentState] = []
         with placement_fixture.PlacementFixture() as queue, mock.patch.dict(os.environ):
             def wait_until_free() -> None:
@@ -954,11 +953,13 @@ class GateRouteSuitesTests(GateSuitesFixture):
         local.assert_not_called()
 
     @gate_suites("lib")
-    def test_unassigned_gate_cli_runs_all_modules_locally(self) -> None:
+    def test_local_gate_cli_runs_all_modules(self) -> None:
         self.commit_one_affected_module(LIB_FIRST)
         script = str(gate.__file__)
-        with (mock.patch.dict(os.environ, {"BUILDLOG_PREPARED_COPY": str(self.checkout)}),
-              mock.patch.object(copies, "take_prepared_gate_handoff", return_value=True),
+        assignment = self.gate_assignment("natedev", provider="local")
+        path = self.write_gate_assignment(assignment)
+        self.set_placement_status(assignment, placement.CurrentAssignment())
+        with (mock.patch.dict(os.environ, {"BUILDLOG_PLACEMENT_FILE": str(path)}),
               mock.patch.object(mac_linux, "route") as guest,
               mock.patch.object(sys, "argv", [script, "--tests-only", "--repo", str(self.checkout)]),
               self.assertRaises(SystemExit) as exited):
@@ -969,10 +970,12 @@ class GateRouteSuitesTests(GateSuitesFixture):
         self.cloud_route.assert_not_called()
 
     @gate_suites("lib")
-    def test_unassigned_targeted_test_cli_runs_the_whole_selection_locally(self) -> None:
+    def test_local_targeted_test_cli_runs_the_whole_selection(self) -> None:
         self.commit_one_affected_module(LIB_FIRST)
-        with (mock.patch.dict(os.environ, {"BUILDLOG_PREPARED_COPY": str(self.checkout)}),
-              mock.patch.object(copies, "take_prepared_gate_handoff", return_value=True),
+        assignment = self.gate_assignment("natedev", provider="local")
+        path = self.write_gate_assignment(assignment)
+        self.set_placement_status(assignment, placement.CurrentAssignment())
+        with (mock.patch.dict(os.environ, {"BUILDLOG_PLACEMENT_FILE": str(path)}),
               mock.patch.object(mac_linux, "route") as guest):
             status = gate.main(["--affected", "--repo", str(self.checkout)])
         self.assertEqual(status, 0, self.output.getvalue())
@@ -1056,7 +1059,7 @@ class GateRouteSuitesTests(GateSuitesFixture):
             self.checkout, mode=SuiteMode.TARGETED, full=True,
             module_time_limit_s=gate.DEFAULT_MODULE_TIME_LIMIT_S, selected=gate.ALL_MODULES,
             gate_job=GATE_JOB_NOT_RECORDED, type_dirs=(), assignment=aws.assignment,
-            daily_limit=COUNTED_IN_DAILY_LIMIT, pin=NO_PIN)
+            daily_limit=COUNTED_IN_DAILY_LIMIT)
         self.assertEqual(self.module_events(), [])
 
     @gate_suites("lib")

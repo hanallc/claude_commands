@@ -128,9 +128,70 @@ cat "$cgroup/io.stat" > "$0.io.stat" 2>/dev/null || true
 cat "$cgroup/memory.peak" "$cgroup/memory.pressure" > "$0" 2>/dev/null
 exit $s'
 BUILDLOG_SCOPE_SH="${BUILDLOG_SCOPE_SH//@BUILD_OOM_SCORE_ADJ@/$BUILD_OOM_SCORE_ADJ}"
+# A unit gets only fds 0 to 2 (systemd-run --pipe), so its wrapper leaves stderr where it is.
+BUILDLOG_UNIT_SH=${BUILDLOG_SCOPE_SH/'exec 2>&3 3>&-'/:}
 source "$BUILD_HELPER_ROOT/lint/memory_gate.sh" || {
     printf 'invoke.sh: cannot load admission and hold checks; step refused\n' >&2
     return 2
+}
+
+# List 2681: a local lint grant names a transient unit. The step runs as that unit, so the queue
+# reads the unit's argv and exit status from systemd, not a status that this shell reports. The unit
+# gets this shell's folder and its exported variables (-E NAME imports the value). --pipe passes only
+# fds 0 to 2, so the wrapper keeps stderr on fd 2. A signal to systemd-run does not stop the unit:
+# the trap stops it and then ends this shell with the same signal. The queue removes the ended unit.
+# The failed stop-post command keeps the ended unit loaded as failed, so the queue can read its exit.
+# RemainAfterExit=yes keeps it too, but then the unit stays active and systemd-run --wait never returns.
+# systemd-run then exits 1 for every step, so the shell reads the step status from the unit.
+BUILDLOG_UNIT_KEEP='ExecStopPost=/bin/sh -c "exit 1"'
+buildlog_exec_unit() {
+    local unit=$BUILDLOG_STEP_UNIT name status=0 saved_traps
+    local -a imports=()
+    # env -0 works in every bash build; the bash of nix develop has no compgen. An exported function
+    # (BASH_FUNC_name%%) is no variable name, so it stays out.
+    while IFS= read -r -d '' name; do
+        name=${name%%=*}
+        [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && imports+=(-E "$name")
+    done < <(command env -0)
+    saved_traps=$(trap -p INT TERM HUP)
+    trap 'buildlog_stop_unit INT' INT
+    trap 'buildlog_stop_unit TERM' TERM
+    trap 'buildlog_stop_unit HUP' HUP
+    BUILDLOG_RUNNING_UNIT=$unit
+    systemd-run --user --pipe --wait --quiet --same-dir --expand-environment=no -p "$BUILDLOG_UNIT_KEEP" \
+        --unit="$unit" --slice="${DETACHED_RUN_SLICE:-builds.slice}" "${imports[@]}" -- \
+        /bin/sh -c "$BUILDLOG_UNIT_SH" "$BUILDLOG_PEAK" "$@" || status=$?
+    BUILDLOG_RUNNING_UNIT=""
+    trap - INT TERM HUP
+    eval "$saved_traps"
+    if [[ -e "$BUILDLOG_PEAK" ]]; then
+        buildlog_unit_status "$unit" "$status"
+        return
+    fi
+    # The unit never ran the step (no user manager): run it plainly; the queue then records no result.
+    "$@"
+}
+
+# buildlog_unit_status UNIT FALLBACK: the main exit status of the ended unit, as systemd saw it.
+buildlog_unit_status() {
+    local line code="" main=""
+    while IFS= read -r line; do
+        case "$line" in
+            ExecMainCode=*) code=${line#*=} ;;
+            ExecMainStatus=*) main=${line#*=} ;;
+        esac
+    done < <(systemctl --user show -p ExecMainCode -p ExecMainStatus -- "$1" 2>/dev/null)
+    case "$code" in
+        1) return "$main" ;;
+        2 | 3) return $((128 + main)) ;;
+    esac
+    return "$2"
+}
+
+buildlog_stop_unit() {
+    systemctl --user stop -- "$BUILDLOG_RUNNING_UNIT" 2>/dev/null || true
+    trap - INT TERM HUP
+    kill -s "$1" "${BASHPID:-$$}"
 }
 
 buildlog_now() {
@@ -191,6 +252,10 @@ buildlog_exec() {
     fi
     if [[ -z "${BUILDLOG_PEAK:-}" ]]; then
         "$@"
+        return
+    fi
+    if [[ -n "${BUILDLOG_STEP_UNIT:-}" ]]; then
+        buildlog_exec_unit "$@"
         return
     fi
     local status=0
@@ -256,6 +321,7 @@ buildlog_sample_anon() {
     local phase_file=${4:-} sampling_context=${5:-} phase_context="" phase_started=null phase_peak=null
     local phase_temporary="$phase_file.tmp.${BASHPID:-$$}" membership pid executable
     local proc=${BUILDLOG_PROC:-/proc} nextest=0 test_flag
+    local progress_log="${sidecar%.cgroup}.progress.log" log_read=0 log_size
     if [[ ${OSTYPE:-} == linux* && ${6:-} == cargo && ${7:-} == nextest && ${8:-} == run ]]; then
         nextest=1
     fi
@@ -323,6 +389,16 @@ buildlog_sample_anon() {
                                         break
                                     fi
                                 done < <(readlink "${executables[@]}" 2>/dev/null)
+                            fi
+                            # A short run can start and end its tests between two ticks; its log still says so.
+                            if [[ "$phase_started" == null ]] && (( nextest )) \
+                                && log_size=$(stat -L -c %s -- "$progress_log" 2>/dev/null) && (( log_size > log_read )); then
+                                # Read the new bytes again from 256 bytes back, for a line split across two ticks.
+                                if grep -qaE $'Starting([[:space:]]|\e\\[[0-9;]*m)+[0-9]+([[:space:]]|\e\\[[0-9;]*m)+tests?' \
+                                    < <(tail -c +$(( log_read > 256 ? log_read - 255 : 1 )) -- "$progress_log" 2>/dev/null); then
+                                    phase_started=$sampled_at
+                                fi
+                                log_read=$log_size
                             fi
                             # nextest_tokens.py wrote its width before the tests started.
                             if [[ "$phase_started" != null && -n "${LINT_NEXTEST_WIDTH_FILE:-}" ]]; then
@@ -527,7 +603,7 @@ run_step_attempt() {
         tty=1
         set +e
         buildlog_exec_with_progress ${LINT_PREBUILD_PREFIX[@]+"${LINT_PREBUILD_PREFIX[@]}"} \
-            ${holder[@]+"${holder[@]}"} "$@" 9>&-
+            ${holder[@]+"${holder[@]}"} "$@"
         status=$?
     else
         # $RANDOM too: a background sweep's run() shares this shell's $$.
@@ -538,7 +614,7 @@ run_step_attempt() {
         # Keep output streaming for heartbeat_watch.sh and the watching worker.
         set +e
         buildlog_exec_with_progress ${LINT_PREBUILD_PREFIX[@]+"${LINT_PREBUILD_PREFIX[@]}"} \
-            ${holder[@]+"${holder[@]}"} "$@" 9>&- 2>&1 | tee -a "$log" | without_progress_frames
+            ${holder[@]+"${holder[@]}"} "$@" 2>&1 | tee -a "$log" | without_progress_frames
         status=${PIPESTATUS[0]}
     fi
     set -e
@@ -825,20 +901,17 @@ lint_prebuild_prefix() {
     done < "$manifest"
 }
 
-# A test can need a program that the workspace's flake development shell
-# declares (SpacetimeDB for hana_catalyst). verify.sh on natedev runs inside
-# that shell; the Mac route and a bare lint call do not. Outside a nix shell,
-# dev_shell.py prints the shell's program folders, and the step adds them to
-# the END of PATH, so every tool the host has stays first. A workspace without
-# flake.nix, or a step inside a nix shell, starts no process. The evaluation
-# is cached per flake input change; a failed one fails the step.
+# Use the current workspace shell when it supplies the test programs.
+# Otherwise, add the workspace shell's cached program folders after the host tools.
 lint_dev_shell_path() {
-    local root=${LINT_WORKSPACE_MANIFEST:-$PWD/Cargo.toml} folders
+    local root=${LINT_WORKSPACE_MANIFEST:-$PWD/Cargo.toml} folders lib=${BUILD_FOLDERS_SCRIPT%/*}
     root=${root%/*}
-    [[ -z "${IN_NIX_SHELL:-}" && -f "$root/flake.nix" ]] || return 0
-    # On a failure the helper prints the one line that names the cause.
-    folders=$("${BUILD_FOLDERS_SCRIPT%/*}/py" "${BUILD_FOLDERS_SCRIPT%/*}/dev_shell.py" path --root "$root") ||
-        return 1
+    [[ -f "$root/flake.nix" ]] || return 0
+    if [[ -n "${IN_NIX_SHELL:-}" ]] &&
+            "$lib/py" -S -c 'import sys; from scripts.lib.nix_env import inherited_flake_shell; sys.exit(not inherited_flake_shell(sys.argv[1]))' "$root"; then
+        return 0
+    fi
+    folders=$("$lib/py" "$lib/dev_shell.py" path --root "$root") || return 1
     [[ -z "$folders" ]] || PATH="$PATH:$folders"
 }
 

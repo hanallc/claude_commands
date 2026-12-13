@@ -256,6 +256,16 @@ class MachineWatchTests(NotificationGuardedTestCase):
                 self.assertFalse((self.paths.state / f"{name}.json").exists())
                 self.assertTrue(mac_test.machine_switched_off(name))
 
+    def test_a_mac_that_is_off_sends_no_text_for_its_linux_guest(self) -> None:
+        _ = write_config_fixture(self.root / "config/build_targets.conf", "enabled.mac=off\n")
+        self.make_unusable("mac-linux")
+        self.step("waiting", step_record.StepState.WAITING_SSH, ("mac-linux",), selected="mac-linux")
+        for now in (START, START + HOUR, START + 2 * HOUR):
+            self.unusable_pass("mac-linux", now)
+        self.assertEqual(self.commands, [])
+        self.assertFalse((self.paths.state / "mac-linux.json").exists())
+        self.assertTrue(machine_watch.cleared("mac-linux", START))
+
     def test_a_blocked_machine_that_does_not_answer_is_reported(self) -> None:
         # A block stops work, not messages: with the switch on, an outage is an error (List 2531).
         since = datetime.fromtimestamp(START, timezone.utc)
@@ -528,7 +538,7 @@ class MachineWatchTests(NotificationGuardedTestCase):
                     with self.assertRaises(subprocess.TimeoutExpired):
                         _ = mac_linux.read_guest_main(guest, runner=ssh_answer)
                 elif case in ("authenticated answer", "answer then failure"):
-                    with mock.patch.object(mac_linux, "time_ns", return_value=int((after_retry - 0.5) * 1_000_000_000)):
+                    with mock.patch.object(offload, "probe_start_ns", return_value=int((after_retry - 0.5) * 1_000_000_000)):
                         _ = mac_linux.read_guest_main(guest, runner=ssh_answer)
                     if case == "answer then failure":
                         offload.write_backoff(after_retry + notice + 1, "mac-linux", strict=True)

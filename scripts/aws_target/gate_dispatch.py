@@ -1,7 +1,7 @@
 """Bind one queue claim to its AWS accounting folders and settle its dispatch from local evidence."""
 from __future__ import annotations
 
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass, replace
 import json
 from pathlib import Path
@@ -18,6 +18,10 @@ from scripts.lib import conf
 from scripts.lib.atomic_file import create_text_atomic, sync_folder, write_text_atomic
 from scripts.lib.file_lock import LockResult, exclusive
 from scripts.lib.process_stop import GateController
+
+from scripts.aws_target.controller_lock import ledger_writer
+
+LEDGER_WRITER_PROTOCOL = 3
 
 
 def gate_dispatch_binding_path(sidecar: Path) -> Path:
@@ -130,6 +134,17 @@ class GateDispatchJournal:
     def lock(self, *, wait: bool = True) -> AbstractContextManager[LockResult]:
         return exclusive(self.path.with_suffix('.lock'), wait=wait)
 
+    def remove(self) -> bool:
+        """Remove the journal and its lock file of a closed dispatch; False while another process holds the lock."""
+        lock_path = self.path.with_suffix('.lock')
+        with self.lock(wait=False) as access:
+            if access is LockResult.BUSY:
+                return False
+            self.path.unlink(missing_ok=True)
+            # exclusive() opens the path again when its holder removed the file, so the lock stays safe.
+            lock_path.unlink(missing_ok=True)
+        return True
+
     def register(self, claim: placement.ProviderClaimReference, holder: placement.ClaimHolderIdentity,
                  folder: Path) -> None:
         """Persist a service folder before the service can start."""
@@ -139,7 +154,11 @@ class GateDispatchJournal:
                 write_text_atomic(self.path, _gate_dispatch_text(replace(record, folders=(*record.folders, folder))))
 
     def previous_dispatch_closed(self, binding: GateDispatchBinding) -> bool:
-        record = self.read()
+        try:
+            record = self.read()
+        except FileNotFoundError:
+            # The queue removes a journal only after it forgets the closed episode.
+            return True
         if record.binding != binding:
             raise LedgerUnavailable('The saved AWS request names a different dispatch')
         if record.state == "prelaunch":
@@ -150,12 +169,13 @@ class GateDispatchJournal:
     def settle(self, claim: placement.ProviderClaimReference, holder: placement.ClaimHolderIdentity) -> GateDispatchSettlement | placement.DispatchPathPending:
         """Use only local evidence to close a dispatch and fence its workers."""
         try:
-            with self.lock(wait=False) as access:
+            with self.lock(wait=False) as access, ExitStack() as writers:
                 if access is LockResult.BUSY:
                     return placement.DispatchPathPending('The AWS worker holds the dispatch lock')
                 record = self.read()
                 if (record.binding.claim, record.holder) != (claim, holder):
                     raise LedgerUnavailable('The AWS journal names a different claim or caller')
+                _ = writers.enter_context(ledger_writer(record.binding.directory))
                 if record.state != "prelaunch":
                     sync_folder(self.path.parent)
                     return record.state
@@ -180,7 +200,8 @@ class GateDispatchJournal:
                         except FileNotFoundError:
                             launch = {}
                         if reservation is not None and gate_is_open(reservation):
-                            if not isinstance(reservation.state, GateLaunchPending) or 'arguments' in launch or 'instance' in launch:
+                            if (not isinstance(reservation.state, GateLaunchPending) or reservation.client_token
+                                    or 'arguments' in launch or 'instance' in launch):
                                 return placement.DispatchPathPending(f'AWS launch {folder.name} remains open')
                             request = mapping(cast(object, json.loads((folder / 'request.json').read_text())))
                             if request.get('attempt') != folder.name:
@@ -190,7 +211,9 @@ class GateDispatchJournal:
                                 lock_wait = LedgerLockDeadline(time.monotonic() + config.number('program_stop_seconds'),
                                                                config.number('program_sample_seconds'))
                             try:
-                                book.resolve_gate(folder.name, GateAbsent(int(time.time())), lock_wait=lock_wait)
+                                book.resolve_gate(folder.name, GateAbsent(int(time.time())),
+                                    expected_owner=reservation.owner, unsent_client_token='', lock_wait=lock_wait,
+                                    settings_path=record.binding.account_settings)
                             except LedgerLockBusy as error:
                                 return placement.DispatchPathPending(f'AWS launch {folder.name} remains open. {error}')
                         if reservation is not None and isinstance(reservation.state, GateTerminated):

@@ -75,8 +75,25 @@ def record_field_names(schema: type) -> tuple[str, ...]:
     return tuple(member.name for member in fields(schema))
 
 
+def old_machine_permission(record: dict[str, object]) -> dict[str, object]:
+    """Read a machine permission saved before the one-machine pin (List 2602).
+
+    The old record has no end time, so its grant time is its end.
+    An unused one ends at its next read; a taken one keeps its run until the run ends.
+    """
+    machines = record.get("machines")
+    granted = record.get("granted_at")
+    if not isinstance(machines, list) or len(cast(list[object], machines)) != 1 or not isinstance(granted, int | float):
+        raise ValueError(f"old machine permission of {record.get('member')} names {machines!r}, not one machine")
+    kept = {name: value for name, value in record.items() if name not in ("machines", "granted_at")}
+    return {**kept, "machine": cast(list[object], machines)[0], "until": float(granted)}
+
+
 def wire_record(schema: type, record: dict[str, object], *, writing: bool) -> dict[str, object]:
     """Keep existing wire fields compatible with the pinned client."""
+    if (not writing and schema.__module__ == "scripts.build_queue.admission_wire"
+            and schema.__name__ == "MachinePermission" and "machines" in record):
+        record = old_machine_permission(record)
     if writing and "job" in record and record["job"] == {"kind": "GateJobNotRecorded"}:
         del record["job"]
     if (schema.__module__ == "scripts.build_queue.placement"
@@ -387,7 +404,8 @@ MACHINE_CHOICE_SUFFIX = "_machine_choice"
 LEGACY_WAIT_SUFFIXES = (GPU_SLOT_SUFFIX, HOME_HOLD_SUFFIX, OLD_HOME_HOLD_SUFFIX, CARGO_FOLDER_SUFFIX, BUILD_SPACE_SUFFIX,
                         RUN_LIMIT_SUFFIX, MACHINE_CHOICE_SUFFIX)
 # Records written before List 846 carry the old kind of a renamed record class.
-OLD_RECORD_KINDS = {"NatedevHeld": "HomeHeld"}
+# A Mac queue run saved before List 2602 named the Mac; it now asks for any macOS target.
+OLD_RECORD_KINDS = {"NatedevHeld": "HomeHeld", "MacQueueRoute": "MacOnly"}
 
 
 @lru_cache(maxsize=None)

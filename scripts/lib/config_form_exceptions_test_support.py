@@ -158,16 +158,32 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "The uploader and cost calculation use the same fixed 128 MiB part size.",
     ),
     InternalLiteral(
+        "scripts/aws_target/gate_fork_server.py", "REQUEST_LIMIT_BYTES",
+        "Bound the size of one fork request from a waiter.",
+    ),
+    InternalLiteral(
         "scripts/aws_target/gpu_size_trial.py", "GPU_CLOSURE_COPY_PART_BYTES",
         "The regional copy uses 1 GiB parts, raised to stay within the 10,000-part S3 limit.",
     ),
     InternalLiteral(
-        "scripts/aws_target/ledger.py", "_GATE_JOURNAL_TAIL_BYTES",
-        "Use a fixed sample of the previous journal tail to check for an append.",
+        "scripts/aws_target/launch_watch.py", "ANCHOR_WINDOW_BYTES",
+        "The journal anchor uses a fixed hash window in the saved format.",
     ),
     ExternalLiteral(
         "scripts/aws_target/ledger.py", "SPOT_PLACEMENT_AWS_24_HOUR_CONFIGURATION_LIMIT",
         "AWS sets the daily Spot placement configuration limit.",
+    ),
+    InternalLiteral(
+        "scripts/aws_target/ledger.py", "_GATE_START_TARGET_BYTES",
+        "Use the fixed 32 KiB size target for the compact gate record.",
+    ),
+    InternalLiteral(
+        "scripts/aws_target/ledger.py", "_JOURNAL_BLOCK_BYTES",
+        "Read the gate journal in 1 MiB blocks to bound the memory of one read.",
+    ),
+    InternalLiteral(
+        "scripts/aws_target/ledger.py", "_GATE_INDEX_SEGMENT_BYTES",
+        "Start a new gate index segment at 4 MiB to bound the bytes that one append rewrites.",
     ),
     ExternalLiteral(
         "scripts/aws_target/plan_run.py", "INLINE_TEMPLATE_LIMIT",
@@ -184,6 +200,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
     ExternalLiteral(
         "scripts/build_hold/build_hold.py", "RELEASE_NOTICE_RUN_LIMIT",
         "Linux limits one argv string to 128 KiB; 500 run lines keep one release notice under it.",
+    ),
+    InternalLiteral(
+        "scripts/buildlog/store.py", "_READ_BLOCK_BYTES",
+        "Read build log rows in 1 MiB blocks to bound the memory of one read.",
     ),
     InternalLiteral(
         "scripts/build_queue/admission_records.py", "FAMILY_LIMIT",
@@ -210,6 +230,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Read a progress log in fixed chunks.",
     ),
     InternalLiteral(
+        "scripts/build_queue/scheduled_runs.py", "MAX_LOG_LINE",
+        "Cap each displayed service log line at a fixed length.",
+    ),
+    InternalLiteral(
         "scripts/buildlog/index.py", "MARK_BYTES",
         "Use a fixed sample to identify an unchanged log prefix.",
     ),
@@ -234,11 +258,11 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "A direct test run outside the queue runs one test function (List 286).",
     ),
     InternalLiteral(
-        "scripts/lib/python_startup/sitecustomize.py", "_GATE_ANCESTOR_LIMIT",
+        "scripts/lib/python_startup/runtime_test_proof.py", "_GATE_ANCESTOR_LIMIT",
         "Bound the gate ancestor scan during Python startup.",
     ),
     InternalLiteral(
-        "scripts/lib/python_startup/sitecustomize.py", "_GATE_ENVIRONMENT_LIMIT",
+        "scripts/lib/python_startup/runtime_test_proof.py", "_GATE_ENVIRONMENT_LIMIT",
         "Bound environment reads during Python startup.",
     ),
     InternalLiteral(
@@ -274,8 +298,16 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Copy command output in fixed chunks.",
     ),
     InternalLiteral(
+        "scripts/production/merge_bisect.py", "SUBSET_CANDIDATE_LIMIT",
+        "Cap the subset candidates checked. The subset run limit awaits Nate's approval of merge_groups.subset_run_limit.",
+    ),
+    InternalLiteral(
         "scripts/production/merge_checkpoint.py", "BATCH_RESUME_MAX_BYTES",
         "Bound the bytes read from a saved batch record while the origin ledger is locked.",
+    ),
+    InternalLiteral(
+        "scripts/production/merge_group_record.py", "_DONE_LIMIT",
+        "Keep the 300 most recent completed merge groups, as specified in the List 2467 plan.",
     ),
     InternalLiteral(
         "scripts/production/the_list.py", "LIST_POST_MAX_BYTES",

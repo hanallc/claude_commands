@@ -15,8 +15,9 @@ import json
 import os
 import subprocess
 import sys
+from pathlib import Path
 from typing import TypedDict, cast
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 
 from scripts.agents import pane_record  # noqa: E402
 from scripts.herdr import herdr, herdr_types, pane_launch
@@ -105,7 +106,39 @@ def _record_codex(payload: HookInput, pane: str, environment: Mapping[str, str])
     pane_record.write(session, session_staff.record_membership(launch))
 
 
+def restore_private_claude_role() -> None:
+    import io
+    import runpy
+
+    from scripts.hooks.direct_run import active_run
+
+    source = sys.stdin
+    payload = cast(object, json.load(source))
+    if isinstance(payload, dict):
+        fields = cast(dict[str, object], payload)
+        session = fields.get("session_id")
+        if fields.get("source") == "compact" and isinstance(session, str) and session:
+            row = staff.local_by_current_session(session)
+            if row is not None and row.kind == "unit" and isinstance(row.run, staff.OpenRun) and active_run(session) is None:
+                # Restore the unit instructions for a session with no active run.
+                fields["source"] = ""
+    restore = runpy.run_path(str(Path(__file__).with_name("session-start-direct-resume.py")))
+    main = cast(Callable[[], None], restore["main"])
+    try:
+        sys.stdin = io.StringIO(json.dumps(payload))
+        main()
+    finally:
+        sys.stdin = source
+
+
 def main() -> None:
+    if sys.argv[1:] == ["--restore-role"]:
+        # A context hook can fail without interrupting the session.
+        try:
+            restore_private_claude_role()
+        except Exception:
+            pass
+        return
     environment = dict(os.environ)
     raw = cast(object, json.load(sys.stdin))
     if not isinstance(raw, dict):

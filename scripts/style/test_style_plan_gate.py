@@ -37,6 +37,38 @@ from scripts.style.style_plan_test_support import StylePlanFixture, unit_staff_i
 
 @final
 class StylePlanTests(StylePlanFixture):
+    def test_gate_proves_a_bare_inline_module_rename(self) -> None:
+        path = "crates/alpha/src/crates_io.rs"
+        reference = self.sources[0]
+        source = "#[cfg(test)]\npub(crate) mod crates_io_tests {}\n"
+        caller = "mod crates_io;\n#[cfg(test)]\nuse crate::crates_io::crates_io_tests;\n"
+        self.write(path, source)
+        self.write(reference, caller)
+        self.commit_to_every_checkout()
+        rule = self.rule("split-by-type-ownership", "tier: D\nfamily: modules\ninput_scope: file\n")
+        issue = self.approved_decision(rule, (), "rename")
+        ledger = self.ledger()
+        blob = next(item.blob for item in rules.load_rules(self.repo) if item.rule_id == rule)
+        judging = ledger.next_ticket_id()
+        ledger.ticket_add(judging, ticket_owner_id("judging"), "read", "modules", ".", [path], [rule])
+        ledger.ticket_assign(judging, "main")
+        _ = ledger.ticket_base(judging)
+        finding = ledger.hold(rule, path, 2, "The inline test module is named crates_io_tests.", "rename",
+                              "crates_io_tests", "tests", blob, judging)
+        ledger.file_held(finding.finding_id, issue)
+        ledger.ticket_drop(judging)
+        ticket = ledger.next_ticket_id()
+        ledger.ticket_add(ticket, ticket_owner_id("names"), "proposal", "modules", "crates/alpha", [path], [rule],
+                          proposal=str(issue), finding_ids=(finding.finding_id,))
+        ledger.ticket_assign(ticket, "main")
+        _ = ledger.ticket_base(ticket)
+
+        self.write(path, source.replace("crates_io_tests", "tests"))
+        self.assertEqual(self.reference_gate(ticket),
+                         (1, f"review: {finding.finding_id}: crates_io_tests still occurs in {reference}\n"))
+        self.write(reference, caller.replace("crates_io_tests", "tests"))
+        self.assertEqual(self.reference_gate(ticket), (0, "approved proposal\n"))
+
     def test_gate_and_checkpoint_use_only_current_parameter_blockers(self) -> None:
         from scripts.style.test_approved_renames import PARAMETER_CHANGES
         for label, source, current, blocked in PARAMETER_CHANGES:

@@ -50,6 +50,10 @@ PRIVATE_START_CLAIM = 'private-pane-start'
 DESIGN_GENERATION_ENV = 'DESIGN_BINDING_GENERATION'
 
 
+def census_state_root() -> Path:
+    return Path(os.environ.get("ASTRA_ROLES_STATE") or "~/.local/state/astra/roles").expanduser()
+
+
 class AstraCensusProjection(Protocol):
     def HeldDesignRole(self, design_id: str, role_id: str) -> object: ...
     def hold(self, role: Literal['designer', 'reviewer'], lifetime: object, staff_id: str) -> object: ...
@@ -1101,11 +1105,9 @@ def open_role(repository: str, document: str, role: Role, area: str, *,
     """Reserve identity before creation; retries never make a replacement thread."""
     _allow_new_roles()
     if _private_start(state_root()):
-        from scripts.astra import astra_roles
-
         _ = _private_start(Path.home())
         _ = _private_start(ownership_root())
-        _ = _private_start(astra_roles.state_root())
+        _ = _private_start(census_state_root())
         if staff_file := os.environ.get('STAFF_FILE'):
             _ = _private_start(Path(staff_file))
     host = host or local_host()

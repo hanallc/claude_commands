@@ -397,6 +397,11 @@ class ClaudeOwnerMismatch(SocketUnavailable):
 
 
 @dataclass(frozen=True)
+class ClaudeSocketPeerMismatch(ClaudeOwnerMismatch):
+    """The connected socket belongs to a different process."""
+
+
+@dataclass(frozen=True)
 class ClaudeSocketAbsent(SocketUnavailable):
     """The connection did not reach any listener."""
 
@@ -476,8 +481,11 @@ class CheckedSocketOwner:
 def validate_claude_connection(connection: socket.socket, pid: int, started: str) -> CheckedSocketOwner | SocketUnavailable:
     """Validate the peer PID and process start on an existing connection."""
     try:
-        if _peer_pid(connection) != pid:
-            return ClaudeOwnerMismatch("the messaging socket peer is not the Claude owner")
+        peer = _peer_pid(connection)
+        if peer <= 0:
+            return SocketUnavailable("the messaging socket peer PID is unreadable")
+        if peer != pid:
+            return ClaudeSocketPeerMismatch("the messaging socket peer is not the Claude owner")
         observed_start = sessions.process_start(pid)
         if not observed_start:
             return SocketUnavailable("the Claude owner process start is unreadable")

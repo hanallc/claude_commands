@@ -405,7 +405,10 @@ class BuildLogIsolatedTest(unittest.TestCase):
         super().setUp()
         self.scratch = Path(tempfile.mkdtemp(prefix="hana-shot-fixture-")).resolve()
         self.addCleanup(shutil.rmtree, self.scratch)
-        settings = "capture_timeout_seconds=1\nhost=127.0.0.1\ndirty_path_limit=10\n"
+        # List 2628: a fake screenshot answer can take more than 1 s on a loaded host. Only the test of a
+        # screenshot that never answers waits for the capture limit, so only it keeps the short limit.
+        capture = 1 if self._testMethodName == "test_timed_out_screenshot_is_never_resent" else 60
+        settings = f"capture_timeout_seconds={capture}\nhost=127.0.0.1\ndirty_path_limit=10\n"
         if self._testMethodName == "test_screenshot_busy_past_the_resend_limit_fails":
             settings += "resend_seconds=0.05\n"
         _ = write_config_fixture(self.scratch / "config/hana_shot.conf", settings)

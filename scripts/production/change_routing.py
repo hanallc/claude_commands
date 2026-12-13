@@ -18,7 +18,7 @@ from typing import cast
 
 from scripts.agents import remote
 from scripts.lib import conf
-from scripts.production import delivery_state, record_store, staff, unrouted_alert
+from scripts.production import delivery_state, duty_alert, record_store, staff, unrouted_alert
 from scripts.production.issues import source_paths
 from scripts.production.production_doc import Refusal, production_field
 
@@ -309,8 +309,20 @@ class StaffRouting:
 
     @cached_property
     def _root(self) -> staff.StaffRow | None:
-        name = routing_setting("review_links", "unrouted_alert_recipient", sources=self.sources)
-        return self.runners_by_name.get(name)
+        if not self.runners:
+            return None
+        key = "unrouted_alert_recipient"
+        duty = duty_alert.parse(key, routing_setting("review_links", key, sources=self.sources))
+        try:
+            holder = staff.duty_holder(self.record, duty)
+            if isinstance(holder, staff.StaffRow) and holder.kind == "showrunner":
+                return holder
+            owner = routing_setting("console", "owner.default", sources=self.sources)
+        except (conf.Unusable, staff.StaffRefused) as error:
+            print(f"staff: {error}", file=sys.stderr)
+            return None
+        member = self.record.resolve_member_reference(owner)
+        return self.runners.get(member.id) if isinstance(member, staff.StaffRow) else None
 
     @cached_property
     def document_lines(self) -> dict[Path, list[str]]:
@@ -405,12 +417,12 @@ class StaffRouting:
                 return UnroutedChange(note + "; no message goes out")
             identity = staff.StaffId(producer)
 
-            def still_unrouted() -> bool:
+            def still_unrouted() -> staff.StaffSnapshot | bool:
                 try:
                     fresh = staff.authority_snapshot()
                 except staff.StaffUnreadable:
                     return True
-                return isinstance(_route_producer(fresh, identity), UnroutedChange)
+                return fresh if isinstance(_route_producer(fresh, identity), UnroutedChange) else False
 
             member = self.record.by_id(identity)
             names = (member.name if member is not None else producer,)

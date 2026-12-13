@@ -1,11 +1,11 @@
 """Check and remove finished build output."""
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Generator, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from functools import lru_cache, partial
+from functools import cache, lru_cache, partial
 import fcntl
 import json
 import math
@@ -17,20 +17,32 @@ import subprocess
 import sys
 import time
 from typing import TYPE_CHECKING, Literal, TypeGuard, cast, overload, override
-from urllib.parse import unquote, urlsplit
 
-from scripts.buildlog.repository import build_repository_name, checkout_git_environment
-from scripts.lib import build_copies, build_folder_lock, build_folders, conf, copy_record, git_files, machines, removal_guard
+from scripts.agents import staff_folders
+from scripts.buildlog.filesystem import folder_file_blocks as folder_file_blocks
+from scripts.lib import (
+    build_copies, build_folder_lock, build_folders, checkout_safety, conf, copy_record, git_files, machines, removal_guard,
+)
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.cargo_output import (
+    FINGERPRINT_DIR as FINGERPRINT_DIR, RUSTC_INFO as RUSTC_INFO, build_trees,
+    find_build_trees as find_build_trees, is_cargo_target as is_cargo_target,
+)
 from scripts.lib.cargo_target_config import (
     NoCargoManifest, cargo_build_folder, cargo_folder_settings, cargo_home_folder, cargo_workspace_manifest,
 )
 from scripts.lib.conf import UseConfiguredValue
 from scripts.lib.display_text import display_field
+from scripts.lib.output_sweep_request import (
+    ALL_SWEEP_FOLDERS as ALL_SWEEP_FOLDERS,
+    AllSweepFolders as AllSweepFolders,
+    RepositorySweep as RepositorySweep,
+    SweepScope as SweepScope,
+    submit_unused_folder_sweep as submit_unused_folder_sweep,
+)
 from scripts.lib.process_start import ProcessStart, proc_table_start
 from scripts.lib.sizes import gib
 from scripts.mac_test.mirror_root import MacMirrorRoot
-from scripts.production import staff
 from scripts.worktree import worktree_records
 
 if TYPE_CHECKING:
@@ -47,106 +59,9 @@ MAC_TARGET_ARGUMENT = re.compile(r"(?:^|\s)--target-dir(?:=|\s+)(\S+)")
 DOC_DIR = "doc"
 DOC_LOCK_NAME = ".lock"
 LOCK_NAMES = (".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock")
-FINGERPRINT_DIR = ".fingerprint"
-RUSTC_INFO = ".rustc_info.json"
 HASHED_DIRS = (".fingerprint", "build", "deps", "examples")
 INCREMENTAL_DIR = "incremental"
 DAY_SECONDS = 86_400
-
-
-@dataclass(frozen=True)
-class AllSweepFolders:
-    """The sweep covers all managed repositories."""
-
-
-@dataclass(frozen=True)
-class RepositorySweep:
-    checkout: Path
-    word: str = field(init=False)
-
-    def __post_init__(self) -> None:
-        word = build_folders.repo_word(self.checkout)
-        configured = worktree_records.main_checkout_path(word)
-        dot_git = self.checkout / ".git"
-        if (configured.is_symlink() or configured.resolve() != self.checkout or not dot_git.is_dir()
-                or git_files.at(self.checkout).common_dir != dot_git.resolve()):
-            raise ValueError(f"{self.checkout}: expected the configured main checkout")
-        object.__setattr__(self, "word", word)
-
-
-ALL_SWEEP_FOLDERS = AllSweepFolders()
-SweepScope = AllSweepFolders | RepositorySweep
-
-
-@dataclass(frozen=True)
-class SweepOrigin:
-    """The path in an origin URL and the destination it names."""
-
-    url_path: str
-    destination: Path | str
-
-    @classmethod
-    def from_url(cls, checkout: Path, url: str) -> SweepOrigin:
-        if "://" in url:
-            parsed = urlsplit(url)
-            if parsed.scheme == "file" and not parsed.netloc:
-                return cls(parsed.path, (checkout / unquote(parsed.path)).resolve())
-            return cls(parsed.path, url)
-        if remote := re.match(r"(?:[^/:]*\[[^\]]+\]|[^/:]+):", url):
-            return cls(url[remote.end():], url)
-        return cls(url, (checkout / Path(url).expanduser()).resolve())
-
-
-def origin_urls(checkout: Path, *, push: bool) -> list[str]:
-    """Read the effective origin URLs that Git uses for this checkout."""
-    arguments = ("--push", "--all") if push else ()
-    reply = subprocess.run(["git", "remote", "get-url", *arguments, "origin"],
-                           cwd=checkout, capture_output=True, text=True, check=True,
-                           env=None if push else checkout_git_environment(),
-                           timeout=build_folders.repository_git_timeout())
-    return reply.stdout.splitlines()
-
-
-def _submit_repository_sweep(repository: Path) -> None:
-    script = Path(__file__).resolve().parents[1] / "lint/sweep.py"
-    command = [sys.executable, "-u", str(script), "--unused-folders", "--repo", str(repository)]
-    if sys.platform == "linux":
-        _ = subprocess.run(["systemd-run", "--user", "--collect", "--no-block", "--quiet", "--", *command],
-                           check=True, timeout=build_folders.repository_git_timeout())
-    else:
-        folder = Path.home() / removal_guard.LIST_DIRECTORY
-        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with (folder / "unused-folders.log").open("a", encoding="utf-8") as log:
-            _ = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log,
-                                 stderr=subprocess.STDOUT, start_new_session=True, cwd=repository)
-
-
-def submit_unused_folder_sweep(source: Path) -> None:
-    """Submit a sweep for each managed repository that an origin push URL names."""
-    try:
-        checkout = git_files.locate(source).toplevel
-        urls = origin_urls(checkout, push=True)
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
-        print(f"lint sweep: submission failed: {removal_guard.single_line(error)}", file=sys.stderr, flush=True)
-        return
-    submitted: set[Path] = set()
-    for url in urls:
-        try:
-            origin = SweepOrigin.from_url(checkout, url)
-            name = origin.url_path.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
-            word = build_repository_name(name)
-            configured = worktree_records.main_checkout_path(word)
-            if not (configured / ".git").is_dir() or configured.is_symlink():
-                continue
-            repository = RepositorySweep(configured.resolve()).checkout
-            if repository in submitted or not any(
-                    origin.destination == SweepOrigin.from_url(repository, candidate).destination
-                    for candidate in origin_urls(repository, push=False)):
-                continue
-            _submit_repository_sweep(repository)
-            submitted.add(repository)
-        except (OSError, ValueError, subprocess.SubprocessError, worktree_records.Refused) as error:
-            print(f"lint sweep: submission failed: {removal_guard.single_line(error)}", file=sys.stderr, flush=True)
 
 
 class SweepFailureKind(Enum):
@@ -461,67 +376,6 @@ def mac_process_table_use(processes: MacProcessTable | BuildProcessScanUnavailab
     return NoBuildProcessUse()
 
 
-def build_trees(root: str, *, lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
-                check_cancelled: Callable[[], None] = lambda: None) -> list[str]:
-    """Directories under root that hold a .fingerprint/ dir."""
-    if isinstance(lint_settings, UseConfiguredValue):
-        lint_settings = conf.read("lint")
-    return find_build_trees(root, lint_settings.whole("sweep_max_tree_depth"),
-                            lint_settings=lint_settings, check_cancelled=check_cancelled)
-
-
-def find_build_trees(root: str, depth: int, *,
-    lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
-    check_cancelled: Callable[[], None],
-    profile_markers: tuple[str, ...] = (FINGERPRINT_DIR,),
-) -> list[str]:
-    if isinstance(lint_settings, UseConfiguredValue):
-        lint_settings = conf.read("lint")
-    trees: list[str] = []
-    frontier = [root]
-    for _ in range(depth + 1):
-        next_frontier: list[str] = []
-        for directory in frontier:
-            check_cancelled()
-            if directory != root and is_cargo_target(directory, lint_settings=lint_settings, check_cancelled=check_cancelled):
-                continue
-            if any(os.path.isdir(os.path.join(directory, marker)) for marker in profile_markers):
-                trees.append(directory)
-                continue
-            try:
-                with os.scandir(directory) as entries:
-                    next_frontier.extend(
-                        entry.path for entry in entries if entry.is_dir(follow_symlinks=False)
-                    )
-            except OSError:
-                continue
-        frontier = next_frontier
-    return trees
-
-
-def has_cargo_tag(directory: str) -> bool:
-    """Check whether the cache tag identifies Cargo output."""
-    from scripts.lib import scratch
-
-    try:
-        with open(os.path.join(directory, scratch.CACHE_TAG), "rb") as handle:
-            return scratch.CARGO_TAG_LINE in handle.read(512).decode("utf-8").splitlines()
-    except (OSError, UnicodeDecodeError):
-        return False
-
-
-def is_cargo_target(directory: str, *,
-    lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
-    check_cancelled: Callable[[], None] = lambda: None,
-) -> bool:
-    """Check whether Cargo built output in this directory."""
-    from scripts.lib import scratch
-
-    return (os.path.isfile(os.path.join(directory, RUSTC_INFO))
-            or (os.path.isfile(os.path.join(directory, scratch.CACHE_TAG)) and has_cargo_tag(directory)
-                and bool(build_trees(directory, lint_settings=lint_settings, check_cancelled=check_cancelled))))
-
-
 @dataclass(frozen=True)
 class TargetLocksAcquired:
     held: list[int]
@@ -719,29 +573,6 @@ def build_hold_targets(targets: Sequence[str], known_trees: dict[str, list[str]]
     return protected
 
 
-InodeKey = tuple[int, int]
-
-
-def folder_file_blocks(directory: str, excluded: Collection[str] = ()) -> Iterator[tuple[InodeKey, int]]:
-    frontier = [directory]
-    while frontier:
-        try:
-            with os.scandir(frontier.pop()) as entries:
-                listed = list(entries)
-        except OSError:
-            continue
-        for entry in listed:
-            try:
-                info = entry.stat(follow_symlinks=False)
-            except OSError:
-                continue
-            if stat.S_ISDIR(info.st_mode):
-                if entry.path not in excluded:
-                    frontier.append(entry.path)
-            else:
-                yield (info.st_dev, info.st_ino), info.st_blocks * 512
-
-
 def _folder_file_bytes(directory: str) -> int:
     """Count each file inode once."""
     return sum(dict(folder_file_blocks(directory)).values())
@@ -912,19 +743,28 @@ def form_folder_use(path: Path, guard: removal_guard.RemovalGuard,
         if path.relative_to(guard.root).parts[0] in claims.repositories or claims.holds(
                 target, floor_claims.mirror_local_path(MacMirrorRoot.read(settings).relative)):
             return "a Mac claim protects this folder"
-    elif check_hold(target):
-        return "a build hold protects this folder"
-    if not process_paths_checked and (use := tmp_sweep.live_entry_use(path)):
-        return use
-    if platform == "darwin":
         if process_paths_checked:
             return ""
+        if use := tmp_sweep.live_entry_use(path):
+            return use
         mac_use = read_mac_use(path)
         if isinstance(mac_use, BuildProcessScanUnavailable):
             return mac_use.reason
         if isinstance(mac_use, TargetUse):
             return f"pid {mac_use.pid} {mac_use.how}"
-    elif use := (read_linux_uses([target]) if uses is None else uses).get(target):
+        return ""
+    if check_hold(target):
+        return "a build hold protects this folder"
+    if not process_paths_checked:
+        root = path.resolve()
+        paths = tmp_sweep.removal_process_paths(str(root))
+        if failure := _build_process_scan_failure(paths, keep_kernel_hidden=True):
+            return removal_guard.single_line(failure)
+        assert isinstance(paths, tmp_sweep.ProcessUsesKnown)
+        for name, pid, how in paths.paths:
+            if Path(name).is_relative_to(root) and (pid != os.getpid() or how == tmp_sweep.WORKS_IN):
+                return f"pid {pid} {how} {name}"
+    if use := (read_linux_uses([target]) if uses is None else uses).get(target):
         return f"pid {use.pid} {use.how}"
     return ""
 
@@ -1234,15 +1074,13 @@ def managed_move_names() -> Iterator[build_folders.PublicationName]:
 
 def staff_home_outputs(root: Path) -> set[Path]:
     """Find protected output for discovery from the local replica."""
-    return _staff_home_outputs(root, staff.local_snapshot())
+    return _staff_home_outputs(root, staff_folders.local_published_folders())
 
 
-def _staff_home_outputs(root: Path, record: staff.StaffSnapshot) -> set[Path]:
-    from scripts.agents.remote import local_machine
-
+def _staff_home_outputs(root: Path, homes: Iterable[Path]) -> set[Path]:
     workspace = copy_record.worktree_root()
     protected: set[Path] = set()
-    for home in record.published_folders(local_machine()):
+    for home in homes:
         if home.is_relative_to(root):
             protected.add(home)
         if home.is_relative_to(workspace):
@@ -1276,43 +1114,50 @@ def _authority_output_use(paths: tuple[Path, ...], root: Path) -> str:
     names = tuple(build_folders.PublicationName(root, path) for path in paths)
     if reason := build_folders.publication_removal_use(names):
         return reason
-    record = staff.authority_snapshot()
-    if record.completeness is staff.StaffCompleteness.INCOMPLETE:
-        return "the staff authority snapshot is incomplete"
-    return _staff_output_use(paths, _staff_home_outputs(root, record))
+    return _staff_output_use(paths, _staff_home_outputs(root, staff_folders.authority_published_folders()))
 
 
 def staff_home_output_use(path: Path, root: Path) -> str:
     """Check the current staff homes while the caller holds the removal locks."""
     try:
         return _authority_output_use((path.resolve(),), root.resolve())
-    except (staff.StaffUnreadable, OSError, RuntimeError, ValueError) as error:
+    except (OSError, RuntimeError, ValueError) as error:
         return removal_guard.single_line(error)
 
 
-def _build_process_scan_failure(uses: tmp_sweep.ProcessUsesKnown | tmp_sweep.ProcessUsesUnavailable) -> str:
+def _build_process_scan_failure(uses: tmp_sweep.ProcessUsesKnown | tmp_sweep.ProcessUsesUnavailable, *,
+                                keep_kernel_hidden: bool = False) -> str:
     """Keep unreadable processes unless Linux confirms they exited."""
     from scripts.lint import tmp_sweep
 
     failure = tmp_sweep.removal_process_scan_failure(uses)
-    if not failure or sys.platform != "linux" or not isinstance(uses, tmp_sweep.ProcessUsesKnown):
+    if sys.platform != "linux" or not isinstance(uses, tmp_sweep.ProcessUsesKnown):
         return failure
+    unreadable = {
+        process.pid: f"{tmp_sweep.PROCESS_SCAN_INCOMPLETE}: pid {process.pid} ({process.comm}): the kernel denies access"
+        for process in (uses.kernel_hidden if keep_kernel_hidden else ())
+    }
+    if failure:
+        for pid in (*uses.unreadable_cwd_pids, *uses.unreadable_process_pids):
+            _ = unreadable.setdefault(pid, failure)
+    if not unreadable:
+        return ""
+
     # A PID from proc must name the same process in the caller's namespace.
     try:
         status = (Path(tmp_sweep.PROC_DIR) / "self/status").read_text(encoding="ascii", errors="replace").splitlines()
     except OSError:
-        return failure
+        status = []
     if not any(line.split() == ["NSpid:", str(os.getpid())] for line in status if line.startswith("NSpid:")):
-        return failure
-    unreadable = set(uses.unreadable_cwd_pids) | set(uses.unreadable_process_pids)
-    for pid in unreadable:
+        return next(iter(unreadable.values()))
+    for pid, reason in unreadable.items():
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
             continue
         except OSError:
             pass
-        return failure
+        return reason
     return ""
 
 
@@ -1339,7 +1184,7 @@ def copy_removal_use(paths: tuple[Path, ...], root: Path, held: ExitStack, ignor
     try:
         if reason := _authority_output_use(paths, root):
             return reason
-    except (staff.StaffUnreadable, OSError, RuntimeError, ValueError) as error:
+    except (OSError, RuntimeError, ValueError) as error:
         return removal_guard.single_line(error)
 
     owners = TargetOwnerIndex([str(path) for path in paths])
@@ -1389,17 +1234,30 @@ def _record_runner_use(owners: TargetOwnerIndex, uses: dict[str, TargetUse], pro
 
 def unprotected_output_folders(paths: tuple[Path, ...], root: Path, *,
                                report_use: Collection[Path] = (),
+                               report_checkouts: Mapping[Path, Path] | None = None,
                                read_runner_uses: Callable[[str, int], None] | None = None) -> tuple[Path, ...]:
-    """Keep staff home outputs and folders that a process uses."""
+    """Keep staff home outputs and folders that a process uses.
+
+    A folder in report_use, or a checkout location in report_checkouts, gets a "kept" line that names the process.
+    """
     from scripts.lint import tmp_sweep
-    from scripts.production import staff
+
+    checkouts = report_checkouts or {}
+    reported: set[Path] = set()
+
+    def report(path: Path, process: str) -> None:
+        if path in report_use:
+            print(f"kept {str(path)!r}: {process}")
+        elif (copy := checkouts.get(path)) is not None and copy not in reported:
+            reported.add(copy)
+            print(f"kept {str(copy)!r}: {checkout_safety.WorktreeKeepReason.IN_USE.value} ({process})")
 
     if not paths:
         return ()
     root = root.resolve()
     try:
         protected = {folder for home in staff_home_outputs(root) for folder in (home, *home.parents)}
-    except (staff.StaffUnreadable, OSError, RuntimeError, ValueError) as error:
+    except (OSError, RuntimeError, ValueError) as error:
         print(f"kept, not listed: {root} ({removal_guard.single_line(error)})", file=sys.stderr)
         return ()
     candidates = {resolved: path for path in paths if (resolved := path.resolve()) not in protected}
@@ -1407,7 +1265,7 @@ def unprotected_output_folders(paths: tuple[Path, ...], root: Path, *,
         return ()
 
     uses = tmp_sweep.removal_process_paths(str(root) + os.sep, read_runner_uses=read_runner_uses)
-    if failure := _build_process_scan_failure(uses):
+    if failure := _build_process_scan_failure(uses, keep_kernel_hidden=True):
         print(f"kept, not listed: {root} ({removal_guard.single_line(failure)})", file=sys.stderr)
         return ()
     assert isinstance(uses, tmp_sweep.ProcessUsesKnown)
@@ -1415,8 +1273,8 @@ def unprotected_output_folders(paths: tuple[Path, ...], root: Path, *,
         location = Path(name)
         for parent in (location, *location.parents):
             path = candidates.pop(parent, None)
-            if path in report_use:
-                print(f"kept {str(path)!r}: pid {pid} {how} {name}")
+            if path is not None:
+                report(path, f"pid {pid} {how} {name}")
     if sys.platform == "darwin" and candidates:
         processes = read_mac_process_table()
         for location in tuple(candidates):
@@ -1425,14 +1283,16 @@ def unprotected_output_folders(paths: tuple[Path, ...], root: Path, *,
                 print(f"kept, not listed: {root} ({use.reason})", file=sys.stderr)
                 return ()
             if isinstance(use, TargetUse):
-                path = candidates.pop(location)
-                if path in report_use:
-                    print(f"kept {str(path)!r}: pid {use.pid} {use.how}")
+                report(candidates.pop(location), f"pid {use.pid} {use.how}")
     return tuple(candidates.values())
 
 
 def ignore_sweep_path(_path: Path) -> None:
     """Discard path data when the caller makes no sweep notices."""
+
+
+def ignore_kept_checkout(_path: Path, _reason: checkout_safety.WorktreeKeepReason) -> None:
+    """Discard a kept checkout when the caller makes no sweep notices."""
 
 
 def scoped_build_units(root: Path, scope: RepositorySweep) -> Iterator[Path]:
@@ -1461,11 +1321,26 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
                            cutoff: float, *, scope: SweepScope = ALL_SWEEP_FOLDERS,
                            on_assess: Callable[[Path], None] = ignore_sweep_path,
                            on_failure: Callable[[Path, SweepFailure], None] = ignore_sweep_failure,
+                           on_kept: Callable[[Path, checkout_safety.WorktreeKeepReason], None] = ignore_kept_checkout,
                            remove_copies: bool = False) -> FinishedBuildFolders:
     """List saved copy removals and expired folders for review, and assess finished worktree output.
 
-    With remove_copies, a numbered copy is listed for removal only; it gets no "kept" line and no manual row.
+    A numbered copy that fails a check gets a "kept" line. With remove_copies, a copy that passes is listed for
+    removal only; it gets no manual row.
     """
+    read_directories = cache(checkout_safety.process_directories)
+
+    def keeps_checkout(path: Path, locations: tuple[Path, ...]) -> bool:
+        try:
+            for location in locations:
+                # Only a staged checkout shows a started delete; the checkout at its own path gets the Git checks.
+                check_numbered_checkout(path, location, on_kept, delete_started=location != path,
+                                        read_directories=read_directories)
+        except CopyCheckoutKept as error:
+            print(f"kept {str(path)!r}: {error}")
+            return True
+        return False
+
     if isinstance(scope, AllSweepFolders):
         records = build_folders.numbered_copy_records()
         forms = build_folders.form_folders(root, removal_guard.PROTECTED_TOP)
@@ -1504,13 +1379,17 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
     owners = TargetOwnerIndex([str(path) for path in finished])
     runner_uses: dict[str, TargetUse] = {}
 
+    copy_locations = {location: path for path, locations in saved.items() for location in locations}
+    copy_locations.update((path, path) for path in old if isinstance(expiry_candidates[path], build_folders.BuildCopy))
     unused = frozenset(unprotected_output_folders(
         (*old, *finished, *sorted(saved_locations)), root, report_use=frozenset(finished),
+        report_checkouts=copy_locations,
         read_runner_uses=partial(_record_runner_use, owners, runner_uses) if finished else None,
     ))
     copy_paths: set[Path] = set()
     for path, locations in saved.items():
-        if locations and unused.issuperset(locations):
+        if (locations and unused.issuperset(locations)
+                and not keeps_checkout(path, tuple(location for location in locations if os.path.lexists(location)))):
             copy_paths.add(path)
             list_copy(plan, path, root, "saved numbered copy removal", remove=remove_copies)
     finished = [path for path in finished if path in unused]
@@ -1518,6 +1397,8 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
         if path not in unused:
             continue
         if isinstance(expiry_candidates[path], build_folders.BuildCopy):
+            if keeps_checkout(path, (path,)):
+                continue
             copy_paths.add(path)
             if remove_copies:
                 list_copy(plan, path, root, "expired build folder", remove=True)
@@ -1566,16 +1447,56 @@ def assess_finished_numbered_copy(row: FinishedNumberedCopy, on_failure: Callabl
         pass
 
 
+class CopyCheckoutKept(build_copies.BuildFolderInUse):
+    """The sweep cannot prove the copy checkout is safe to remove."""
+
+
+# A copy kept for one of these reasons holds work that only a person can save or drop.
+PERSON_KEEP_REASONS = frozenset({
+    checkout_safety.WorktreeKeepReason.DIRTY,
+    checkout_safety.WorktreeKeepReason.AWAITING_MAIN,
+    checkout_safety.WorktreeKeepReason.IGNORED_FILES,
+})
+
+
+def check_numbered_checkout(path: Path, location: Path,
+                            on_kept: Callable[[Path, checkout_safety.WorktreeKeepReason], None], *, delete_started: bool,
+                            read_directories: checkout_safety.ProcessDirectoryScan | None = None,
+                            ) -> None:
+    """Keep a copy checkout that Git or the process scan cannot prove safe to remove.
+
+    A started delete renamed the checkout to its stage and can have deleted files in it.
+    So a staged checkout gets only the process check. A saved removal with no started delete gets every check:
+    the hand command and the unit release save a removal with no Git check.
+    """
+    read = read_directories or checkout_safety.process_directories
+    if delete_started:
+        reason = checkout_safety.checkout_use_reason(location, read_directories=read)
+    else:
+        reason = checkout_safety.checkout_keep_reason(
+            location, read_directories=read, generated=("target/", build_folders.COPY_USE_STAMP))
+    if reason is not None:
+        if reason in PERSON_KEEP_REASONS:
+            on_kept(path, reason)
+        raise CopyCheckoutKept(reason.value)
+
+
 def remove_finished_numbered_copy(row: FinishedNumberedCopy, *, cutoff: float,
-                                  on_failure: Callable[[Path, SweepFailure], None] = ignore_sweep_failure) -> int:
+                                  on_failure: Callable[[Path, SweepFailure], None] = ignore_sweep_failure,
+                                  on_kept: Callable[[Path, checkout_safety.WorktreeKeepReason], None]
+                                  = ignore_kept_checkout) -> int:
     """Use the numbered copy claim to check a listed copy again before removal."""
     path = str(row.path)
     checkout_present = os.path.lexists(row.path)
     size = 0
+
+    def check_checkout(location: Path, *, delete_started: bool) -> None:
+        check_numbered_checkout(row.path, location, on_kept, delete_started=delete_started)
+
     try:
         size = _folder_file_bytes(path)
-        _ = build_copies.remove_numbered_copy(row.path, unused_before=cutoff)
-    except build_copies.CopyNoLongerExpired as error:
+        _ = build_copies.remove_numbered_copy(row.path, unused_before=cutoff, check_checkout=check_checkout)
+    except (build_copies.CopyNoLongerExpired, CopyCheckoutKept) as error:
         print(f"kept {path!r}: {error}")
         return 0
     except (build_copies.BuildFolderInUse, build_copies.CopyGitFailure, OSError, ValueError,

@@ -202,7 +202,9 @@ def _prepare_launch(turn: ClaudeTurn, environment: dict[str, str], *,
         model = turn.model
     if model and not isinstance(configuration, models_registry.UnreadableLaunchModelConfiguration):
         model = models_registry.claude_model(model, configuration.environment(loaded.env))
-    window = models_registry.compact_window_arguments("worker", configuration=configuration)
+    window = models_registry.compact_window_arguments(
+        "worker", configuration=configuration, instance=turn.staff_id,
+        worker_kind=role.value if isinstance(role, staff.KnownWorkerRole) else "")
     return PreparedClaudeLaunch(model, environment, loaded, tuple(window), role)
 
 
@@ -344,7 +346,8 @@ def _deliver(turn: ClaudeTurn, native_id: str, environment: Mapping[str, str]) -
             print("agents_log: " + " ".join(str(error).splitlines()), file=sys.stderr)
     script = environment.get("CLAUDE_WORKER_SEND_SCRIPT") or str(session_send.SEND_SCRIPT)
     result = subprocess.run(session_send.send_argv("--to", f"session:{native_id}", "--from", "launcher",
-                             "--file", str(turn.prompt), send_script=Path(script), python_interpreter=session_send.PYTHON_LAUNCHER),
+                             "--file", str(turn.prompt), send_script=Path(script), python_interpreter=session_send.PYTHON_LAUNCHER,
+                             urgent=False),
                             env=environment, text=True, stdout=subprocess.PIPE, check=False)
     if result.returncode:
         raise _LaunchFailed(2)

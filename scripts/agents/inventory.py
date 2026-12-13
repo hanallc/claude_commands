@@ -26,10 +26,11 @@ from scripts.whoami import account
 from scripts.agents import remote
 from scripts.lib import unit_runs
 from scripts.lib.probe_session import PROBE_ENV
+from scripts.lib.showrunner_state import Showrunner
 from scripts.herdr import herdr
 from scripts.message import sessions
 from scripts.message.sessions import process_start as _process_start
-from scripts.production import showrunners, staff, session_staff
+from scripts.production import staff, session_staff
 from scripts.direct.worker_state import worker_status_path
 from scripts.lib.resume_message import ClaudeChildResume, Resumable, Idle, Unavailable, WorkerResume
 from scripts.production import unit_lookup
@@ -362,7 +363,7 @@ def showrunner_registrations() -> ShowrunnerRegistrations:
 def unregistered_showrunners(
     listed: Sequence[ListedSession] | Literal["read sessions"] = "read sessions", *,
     registrations: ShowrunnerRegistrations | Literal["read timers"] = "read timers",
-) -> list[showrunners.Showrunner]:
+) -> list[Showrunner]:
     """Return registrations whose target session is absent from the live inventory."""
     try:
         timers = showrunner_registrations() if isinstance(registrations, str) else registrations
@@ -370,7 +371,7 @@ def unregistered_showrunners(
     except OSError:
         return []
     live_ids = {entry.session_id for entry in entries}
-    return [showrunners.Showrunner(name=timer.name, doc=timer.doc, session="", socket="", zone="")
+    return [Showrunner(name=timer.name, doc=timer.doc, session="", socket="", zone="")
             for timer in timers.entries if timer.session_id not in live_ids]
 
 

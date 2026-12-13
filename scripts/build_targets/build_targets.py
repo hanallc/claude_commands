@@ -34,11 +34,16 @@ from scripts.build_hold import owning_session as session_owner
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_hold import override_guard
 from scripts.mac_test import claim_state
+from scripts.mac_test.eligibility import local_command_eligibility
 from scripts.build_targets.execution_transport import HanaGpuNextestTransport, SshCommandTransport
-from scripts.lib import cancellation, conf
+from scripts.lib import cancellation, conf, process_lineage
 from scripts.lib.display_text import display_field
+from scripts.lib.process_lineage import (
+    CallerLineage as CallerLineage, ConfirmedCallerLineage as ConfirmedCallerLineage,
+    UnavailableCallerLineage as UnavailableCallerLineage,
+)
 from scripts.build_queue.placement import (
-    MAC_RUN_KINDS, CommandKind, ConfiguredProviderSettings, ExplicitProviderSettings, ProviderSettings,
+    HAND_MADE_KIND, MAC_RUN_KINDS, CommandKind, ConfiguredProviderSettings, ExplicitProviderSettings, ProviderSettings,
 )
 
 CONFIGURED_PROVIDER_SETTINGS = ConfiguredProviderSettings()
@@ -74,7 +79,7 @@ class CliArguments(argparse.Namespace):
         self.caller: str = ""
         self.reservation_file: str = ""
         self.target: str = ""
-        self.gpu_test_targets: str = ""
+        self.gpu_targets: bool = False
         self.new_step: bool = False
         self.recovery_fd: int = -1
         self.probe_marks_file: str = ""
@@ -128,8 +133,9 @@ def parser() -> argparse.ArgumentParser:
     _ = gpu.add_argument("--package", required=True)
     _ = gpu.add_argument("--result-file", required=True)
     _ = gpu.add_argument("--kind", default="test")
-    _ = gpu.add_argument(BOX_TYPE_FLAG, dest="box_type", default="")
-    _ = gpu.add_argument(REGION_FLAG, dest="region", default="")
+    # The Builds page uses this parser to read older runner commands.
+    _ = gpu.add_argument(BOX_TYPE_FLAG, dest="box_type", default="", help=argparse.SUPPRESS)
+    _ = gpu.add_argument(REGION_FLAG, dest="region", default="", help=argparse.SUPPRESS)
     _ = gpu.add_argument(OUTSIDE_DAILY_LIMIT_FLAG, dest="daily_limit_words", default="")
     _ = gpu.add_argument("argv", nargs=argparse.REMAINDER)
     stop_gpu = commands.add_parser("stop-hana-gpu")
@@ -174,7 +180,7 @@ def parser() -> argparse.ArgumentParser:
     _ = eligible.add_argument("--kind", choices=("check", "lint", "doc", "test", "build", "example", "final"), default="")
     _ = eligible.add_argument("--local", dest="local_reason", default="")
     _ = eligible.add_argument("--target", default="")
-    _ = eligible.add_argument("--gpu-test-targets", default="")
+    _ = eligible.add_argument("--gpu-targets", action="store_true")
     _ = eligible.add_argument("--mac", dest="mac_only", action="store_true")
     _ = eligible.add_argument("--remote-kinds-file", default="")
     _ = eligible.add_argument("--natedev-followup-file", default="")
@@ -209,6 +215,8 @@ from scripts.build_targets.target_config import (
     RegistryRead,
     SshTarget,
     WRITES_TREE,
+    StepRoute,
+    local_target,
     read_targets,
 )
 from scripts.direct.step_selection import Pinned, ROUTED, TargetSelection
@@ -384,7 +392,7 @@ def command_status(probe: bool = False) -> int:
     if alert is not None:
         print(f"\033[1;31m{alert}\033[0m" if sys.stdout.isatty() else alert)
     for name, state in states:
-        guest = guest_slot_status(state, labels) if name == "mac-linux" else ""
+        guest = guest_slot_status(state, labels) if name == "mac-linux" and not isinstance(state, Held) else ""
         if guest:
             print(guest)
             continue
@@ -453,10 +461,6 @@ def step_routing_rule(kind: CommandKind, routing: Routing = ANY_ELIGIBLE_TARGET,
     return AnyTarget()
 
 
-# The command kind of a hand made run. The Mac takes it as a Mac run, and the guest line takes it as a gate step.
-HAND_MADE_KIND: CommandKind = "run"
-
-
 def mac_run_bypasses_repository_policy(target: LocalTarget | SshTarget, kind: str) -> bool:
     """A Mac run has no repository step policy."""
     return isinstance(target, SshTarget) and target.platform == "macos" and kind in MAC_RUN_KINDS
@@ -500,6 +504,43 @@ def fixed_placement_constraints(
         command_kind=kind)
 
 
+def current_fixed_eligibility(constraints: placement.PlacementConstraints, route: StepRoute,
+                              *, local_from_configuration: bool = False
+                              ) -> dict[str, placement.AllowedHost | placement.FixedExclusion]:
+    """Read the fixed eligibility of each target again from the live configuration (List 2602).
+
+    A waiting request keeps only the set of places it can use. The queue calls this at each pass, so a
+    configuration change reaches a waiting step at the next pass. An empty answer keeps the saved reading.
+    """
+    from scripts.build_queue import placement
+    from scripts.build_targets import target_config
+
+    repo_root = Path(constraints.repository)
+    kind = constraints.command_kind
+    if not repo_root.is_absolute() or not repo_root.is_dir() or isinstance(kind, placement.CommandKindNotSent):
+        return {}
+    selection = constraints.selection
+    # The client turns the route local when every remote candidate was excluded at the ask; that route is a reading too.
+    # A route that the caller chose (--local, a step fact, a tree write) stays.
+    routing = ANY_ELIGIBLE_TARGET if local_from_configuration or not isinstance(route, LocalRequired) else route
+    try:
+        pinned = (selection.target if isinstance(selection, placement.PinnedHost) else
+                  target_config.macos_target(target_config.read_registry())
+                  if isinstance(selection, placement.MacOnlyHost) else "")
+        fresh = fixed_placement_constraints(repo_root, constraints.package, kind,
+            constraints.command, constraints.session, constraints.source_key, routing,
+            Pinned(pinned) if pinned else ROUTED, writes_tree=route == WRITES_TREE)
+        # A Hana GPU candidate comes from the caller's command, repository and region at the ask; it keeps that reading.
+        from scripts.aws_target import hana_placement
+        hana_gpu = {target.name for target in read_targets(selected=pinned, purpose=RegistryRead.PLACEMENT)
+                    if not isinstance(target, LocalTarget)
+                    and isinstance(hana_placement.read_execution_transport(target), HanaGpuNextestTransport)}
+    except (OSError, conf.Unusable, ConfigError, ValueError):
+        return {}
+    return {candidate.destination.target: candidate.eligibility for candidate in fresh.candidates
+            if candidate.destination.target not in hana_gpu}
+
+
 def fixed_remote_candidates(
     target: SshTarget, settings: ProviderSettings, repository: eligibility.RepositoryIdentity,
     repo_root: Path, package: str, kind: CommandKind, command: tuple[str, ...], rule: AnyTarget | NatedevOnly,
@@ -524,7 +565,7 @@ def fixed_remote_candidates(
             if isinstance(rule, NatedevOnly):
                 policy = placement.FixedExclusion(rule.reason)
             elif not isinstance(selection, Pinned) or selection.target != target.name:
-                policy = placement.FixedExclusion('This target requires --target hana-gpu')
+                policy = placement.FixedExclusion("This target requires a producer's hana-gpu permission")
             else:
                 # The adapter loads the Hana box module, so only a Hana target imports it.
                 from scripts.aws_target import hana_placement_adapter
@@ -601,7 +642,7 @@ def fixed_mac_linux_candidate(target: SshTarget, settings: ProviderSettings, rep
     return placement.PlacementCandidate(destination, policy, settings)
 
 
-def natedev_followup_targets(constraints: placement.PlacementConstraints, eligible_targets: Mapping[str, LocalTarget | SshTarget],
+def local_followup_targets(constraints: placement.PlacementConstraints, eligible_targets: Mapping[str, LocalTarget | SshTarget],
                             repo_root: Path, package: str) -> list[str]:
     """List the Mac targets whose compile step also needs a Linux compile."""
     from scripts.mac_test import eligibility
@@ -714,7 +755,7 @@ def command_constraints(args: CliArguments) -> int:
         inspect_followup = (args.natedev_followup_file and kind in ("check", "lint")
                             and selection == ROUTED and routing == ANY_ELIGIBLE_TARGET)
         constraints = fixed_placement_constraints(repo_root, args.package, kind, (), session, source, routing, selection,
-            gpu_test_targets=tuple(args.gpu_test_targets.split()))
+            gpu_test_targets=target_config.gpu_test_targets(registry) if args.gpu_targets else ())
         for candidate in constraints.candidates:
             name = candidate.destination.target
             target = targets.get(name)
@@ -727,7 +768,7 @@ def command_constraints(args: CliArguments) -> int:
             try:
                 eligible_targets = {name: result.target for name, result in results.items()
                                     if isinstance(result, EligibleTarget)}
-                followup = natedev_followup_targets(constraints, eligible_targets, repo_root, args.package)
+                followup = local_followup_targets(constraints, eligible_targets, repo_root, args.package)
             except (OSError, ValueError, conf.Unusable) as error:
                 print(f"build targets: cannot check Linux-only package coverage: {error}", file=sys.stderr)
                 return 2
@@ -904,7 +945,7 @@ def command_probe_backoff(name: str, *, probe: bool) -> int:
     # A target without an offload probe keeps its backoff until its own route clears it.
     if isinstance(config, ExcludedTarget):
         return 1
-    probe_started_ns = time.time_ns()
+    probe_started_ns = offload.probe_start_ns(name)
     if isinstance(offload.probe_reachability(offload.ProcessController(), config), offload.UnreachableHost):
         return 1
     offload.record_reachable(name, probe_started_ns=probe_started_ns)
@@ -1087,7 +1128,7 @@ def ssh_target_eligibility(target: SshTarget, repo_root: Path, package: str,
         if isinstance(routing, LocalRequired):
             return ExcludedTarget(target, routing.reason)
         if not isinstance(selection, Pinned) or selection.target != target.name:
-            return ExcludedTarget(target, 'This target requires --target hana-gpu')
+            return ExcludedTarget(target, "This target requires a producer's hana-gpu permission")
         identity = eligibility.repository_identity(repo_root)
         # The adapter loads the Hana box module, so only a Hana target imports it.
         from scripts.aws_target import hana_placement_adapter
@@ -1120,21 +1161,6 @@ def ssh_target_config(target: SshTarget) -> eligibility.OffloadConfig | Excluded
         return ExcludedTarget(target, 'Hana requires an exact queue assignment')
 
     return eligibility.read_config(target.settings, target=target.name)
-
-
-def local_command_eligibility(target: LocalTarget, repo_root: Path) -> EligibleTarget | ExcludedTarget:
-    """Read local eligibility without loading target status."""
-    from scripts.build_targets import target_config
-    from scripts.mac_test import eligibility
-
-    registry = target_config.read_registry()
-    if not target_config.target_enabled(registry, target.name):
-        return ExcludedTarget(target, "off")
-    repository = eligibility.repository_identity(repo_root)
-    if isinstance(repository, eligibility.KnownRepository) and isinstance(target_config.lane_limit(
-            registry, target.name, repository.policy_name), target_config.ClosedLane):
-        return ExcludedTarget(target, "repo")
-    return EligibleTarget(target)
 
 
 def command_pinned_eligible(args: CliArguments, routing: Routing) -> int:
@@ -1302,7 +1328,7 @@ def cleanup_refused_claims(target: SshTarget, args: CliArguments, *, session: Su
                         continue
                     return_claim = True
                 checked = offload.check_leftovers(config, record["remote_host"], mirror, target.name, mirror_number,
-                    saved_folder=saved_folder)
+                    saved_folder=saved_folder, identity=claim_state.claim_identity(record))
                 if isinstance(checked, offload.LeftoversEnded):
                     return_claim = mac_test.command_release(release, paths) != 0
             except copies.BusyRemoteMirror:
@@ -1670,14 +1696,6 @@ def wait_sleep(seconds: float) -> None:
     LOCAL_HOLD_WAIT.get().wait(seconds)
 
 
-def local_target() -> LocalTarget:
-    """Return the one local target: the home machine, which runs the build queue."""
-    local = tuple(target for target in read_targets() if isinstance(target, LocalTarget))
-    if len(local) != 1:
-        raise ConfigError(f"targets: expected one local target, found {len(local)}")
-    return local[0]
-
-
 # wait-local's status when its leave hook found another target free: the call
 # leaves natedev's queue and runs there. It is invoke.sh's LINT_LEFT_QUEUE_STATUS.
 LEFT_QUEUE_STATUS = 75
@@ -1716,34 +1734,12 @@ class NoBlockingHold:
     """No hold in force prevents this session from starting."""
 
 
-@dataclass(frozen=True)
-class ConfirmedCallerLineage:
-    """The caller identity matches the checked process lineage."""
-
-    processes: frozenset[build_hold.ProcessIdentity]
-
-
-@dataclass(frozen=True)
-class UnavailableCallerLineage:
-    """The caller lineage cannot grant permission through a keep list."""
-
-    reason: str
-
-
-CallerLineage = ConfirmedCallerLineage | UnavailableCallerLineage
-
-
 def read_caller_lineage(proc_root: Path, pid: int, start_time: str) -> CallerLineage:
-    """Read the lineage only while the checked caller identity matches."""
+    """Read the lineage for a local hold decision."""
     from scripts.build_hold import build_hold
 
-    if not start_time or build_hold.process_start_time(pid, proc_root) != start_time:
-        return UnavailableCallerLineage("the caller start time is unavailable or differs")
-    processes = build_hold.caller_processes(proc_root, pid)
-    if (build_hold.ProcessIdentity(pid, start_time) not in processes
-            or build_hold.process_start_time(pid, proc_root) != start_time):
-        return UnavailableCallerLineage("the caller lineage is unavailable or its identity changed")
-    return ConfirmedCallerLineage(processes)
+    return process_lineage.read_caller_lineage(
+        proc_root, pid, start_time, read_start=build_hold.process_start_time, read_processes=build_hold.caller_processes)
 
 
 def current_caller_lineage() -> CallerLineage:
@@ -2062,7 +2058,6 @@ def main() -> int:
         if args.command == "run-hana-gpu":
             from scripts.aws_target import hana_placement
             from scripts.aws_target.daily_limit import daily_limit_scope
-            from scripts.aws_target.gate_pin import gate_pin
             from scripts.build_queue import admission_wire as wire
 
             saved = wire.read_assignment(Path(args.assignment_file))
@@ -2070,7 +2065,6 @@ def main() -> int:
                 raise ValueError("The Hana GPU runner requires a remote assignment and a command")
             return hana_placement.run_gpu_assignment(saved.assignment, Path(args.repo_root), args.package,
                                       tuple(args.argv[1:]), Path(args.result_file), kind=args.kind,
-                                      pin=gate_pin(args.box_type, args.region),
                                       daily_limit=daily_limit_scope(args.daily_limit_words))
         if args.command == "assigned-info":
             from scripts.build_queue import admission_protocol as wire

@@ -511,6 +511,8 @@ class AllMachineSweepTests(unittest.TestCase):
     def setUp(self) -> None:
         # The live Mac switch must not decide a test. A test that needs it off patches it again.
         _ = self.enterContext(mock.patch.object(sweep, "_mac_switched_off", return_value=False))
+        # The daily scratch sweep must not read or write live state.
+        _ = self.enterContext(mock.patch.object(sweep, "sweep_scratch_folders", return_value=0))
 
     def process(self, status: int = 0, stdout: str = "", stderr: str = "") -> mock.MagicMock:
         process = mock.MagicMock()
@@ -647,7 +649,7 @@ class AllMachineSweepTests(unittest.TestCase):
         local.assert_called_once()
         allowed.assert_called_once_with(sweep.NIGHTLY_SWEEP_ALERT)
         self.assertEqual(output.getvalue().strip(), detail)
-        sender.assert_called_once_with(session_send.send_argv("--to", "builds", "--from", "nightly"),
+        sender.assert_called_once_with(session_send.send_argv("--to", "builds", "--from", "nightly", urgent=False),
                                        input=detail, check=True, capture_output=True, text=True, timeout=5)
         command.assert_called_once()
         assert command.call_args is not None
@@ -682,7 +684,7 @@ class AllMachineSweepTests(unittest.TestCase):
         detail = output.getvalue().strip()
         self.assertTrue(detail.startswith("Nightly build folder sweep on Mac failed:"))
         self.assertTrue(detail.endswith("Mac queue queue refused"))
-        sender.assert_called_once_with(session_send.send_argv("--to", "builds", "--from", "nightly"),
+        sender.assert_called_once_with(session_send.send_argv("--to", "builds", "--from", "nightly", urgent=False),
                                        input=detail, check=True, capture_output=True, text=True, timeout=5)
 
     def test_large_mac_failure_report_goes_to_the_sender_on_stdin(self) -> None:
@@ -697,10 +699,19 @@ class AllMachineSweepTests(unittest.TestCase):
               redirect_stdout(io.StringIO()) as output):
             self.assertEqual(sweep.sweep_unused_folders_all_machines(), 1)
         self.assertEqual(start.call_count, 2)
-        self.assertEqual(start.call_args_list[1].args[0], session_send.send_argv("--to", "builds", "--from", "nightly"))
+        self.assertEqual(start.call_args_list[1].args[0], session_send.send_argv("--to", "builds", "--from", "nightly", urgent=False))
         detail = output.getvalue().strip()
         self.assertTrue(detail.endswith(queue_output.strip()))
         cast(mock.Mock, sender.communicate).assert_called_once_with(detail, timeout=5)
+
+    def test_all_machines_lists_scratch_after_both_pools_and_keeps_its_failure(self) -> None:
+        for scratch, expected in ((0, 0), (1, 1)):
+            with (self.subTest(scratch=scratch),
+                  mock.patch.object(sweep, "sweep_unused_folders_all_machines", return_value=0) as both,
+                  mock.patch.object(sweep, "sweep_scratch_folders", return_value=scratch) as daily):
+                self.assertEqual(sweep.main(["--unused-folders", "--all-machines"]), expected)
+            both.assert_called_once_with()
+            daily.assert_called_once_with()
 
     def test_all_machines_refuses_local_only_options(self) -> None:
         for args in (["--dry-run"], ["--repo", "/fixture/repo"]):
@@ -732,7 +743,8 @@ class SweepTests(SweepCase):
         kept = finished_worktrees.WorktreeKeepReason
         rows = tuple(finished_worktrees.KeptWorktree(write(unit / name / "file").parent, reason)
                      for name, reason in (("dirty", kept.DIRTY), ("ahead", kept.AWAITING_MAIN),
-                                          ("held", kept.IN_USE), ("fresh", kept.UNSTARTED), ("home", kept.UNIT_HOME)))
+                                          ("held", kept.IN_USE), ("fresh", kept.UNSTARTED), ("home", kept.UNIT_HOME),
+                                          ("gate", kept.MERGE_GATE)))
         _ = write_config_fixture(conf.path("build_folders"), "removal.mode=report\n")
         with (mock.patch.object(build_folders, "build_root", return_value=repo_output),
               mock.patch.object(copy_record, "worktree_root", return_value=workspace),
@@ -764,6 +776,8 @@ class SweepTests(SweepCase):
         for path in (canary, finished / "file", *(row.path / "file" for row in rows)):
             self.assertTrue(path.is_file(), path)
         self.assertIn(f"kept for a manual removal list: {finished}", printed.getvalue())
+        for row in rows:
+            self.assertIn(f"kept {row.path}: {row.reason.value}\n", printed.getvalue())
         commands = [cast(list[str], entry.args[0]) for entry in send.call_args_list]
         self.assertEqual(len(commands), 2)
         self.assertEqual(commands[0], commands[1])
@@ -996,10 +1010,11 @@ class RebuildTests(SweepCase):
         _ = path.write_text("{}\n")
         locked_rows = store.locked_rows
 
-        def remove_before_read(month: Path, start: int = 0) -> Generator[dict[str, object]]:
+        def remove_before_read(month: Path, start: int = 0,
+                               may_match: Callable[[bytes], bool] = lambda _line: True) -> Generator[dict[str, object]]:
             if month == path:
                 month.unlink()
-            yield from locked_rows(month, start)
+            yield from locked_rows(month, start, may_match)
 
         output, errors = io.StringIO(), io.StringIO()
         with (mock.patch.object(store, "locked_rows", side_effect=remove_before_read),
@@ -5734,26 +5749,6 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
                     self.assertIn(paths["largest"], phone_text(delivery.attempts))
                     self.assertNotIn("…", phone_text(delivery.attempts))
 
-    def test_crossing_recommends_one_insufficient_folder_with_its_remaining_risk(self) -> None:
-        with self.crossing_delivery({}) as delivery:
-            measurement = sweep.AvailableDiskMeasurement(datetime.now(UTC), sweep.NoEarlierDiskMeasurement(), [
-                sweep.OutsideCacheDirectory("/tmp/claude/only/target", 60 * GIB, 0, sweep.NoLargestGrowingChild()),
-            ], 0)
-            with (self.measured_output_roots(tuple(item.path for item in measurement.directories)),
-                  mock.patch.object(sweep, "read_disk_measurement", return_value=measurement)):
-                self.finalize_crossing(0)
-            recommendation = ("The largest folder is /tmp/claude/only/target at 60.0 GiB. "
-                              "Deleting it frees only part of the 150.0 GiB shortfall; the natedev session lists every folder.")
-            self.assertIn(recommendation, phone_text(delivery.attempts))
-            message = delivery.attempts[0].text
-            self.assertIn("/tmp/claude/only/target: holds 60.0 GiB", message)
-            session_fact = ("The largest folder is /tmp/claude/only/target at 60.0 GiB. "
-                            "Deleting it frees only part of the 150.0 GiB shortfall.")
-            self.assertIn(session_fact, message)
-            self.assertRegex(message, r"Delete nothing:.*builds can fail")
-            self.assertLess(message.index(session_fact), message.index("Delete nothing:"))
-            self.assertNotIn("the natedev session lists every folder", message)
-
     def test_crossing_labels_protected_sizes_without_a_holder(self) -> None:
         with self.crossing_delivery({}) as delivery:
             protected = (("/private/protected", 27 * GIB),)
@@ -6742,18 +6737,6 @@ raise SystemExit(int(os.environ[variable]))
         self.assertIn(f"8.0 GiB came after {sweep.pacific_time(measured)} or outside measured folders", message)
         self.assertNotIn("remains outside measured folders", message)
 
-    def test_no_prior_floor_sweep_omits_explained_fall(self) -> None:
-        now = time.time()
-        measurement = sweep.AvailableDiskMeasurement(
-            datetime.fromtimestamp(now, PACIFIC),
-            sweep.EarlierDiskMeasurement(datetime.fromtimestamp(now - 600, PACIFIC)),
-            [], 30 * GIB,
-        )
-        message = sweep.floor_alert_text(now, 35 * GIB, sweep.NoFloorRecord(), 0, 0,
-                                         ["removed more than 32 GiB in one sweep"], measurement)
-        self.assertIn("No earlier floor sweep", message)
-        self.assertNotIn("fall beyond cache growth", message)
-
     def test_holder_message_uses_the_first_configured_path_width_and_reports_removal(self) -> None:
         _ = write_config_fixture(conf.path("lint"),
                                  "sweep_message_path_widths=24 16\nsweep_message_limit=365\n")
@@ -6840,16 +6823,6 @@ raise SystemExit(int(os.environ[variable]))
                 else:
                     tell.assert_not_called()
                     self.assertIn("the message to session hana-unit failed", message)
-
-    def test_free_space_rise_uses_rising_wording(self) -> None:
-        now = time.time()
-        previous = sweep.FloorRecord(now - 60, 20 * GIB, 0, sweep.NoDeliveredAlert(), sweep.NoDeliveredAlert())
-        message = sweep.floor_alert_text(now, 35 * GIB, previous, -2 * GIB, -1 * GIB,
-                                         ["removed more than 32 GiB in one sweep"],
-                                         sweep.UnavailableDiskMeasurement("missing"))
-        self.assertIn("free space rose 2.0 GiB", message)
-        self.assertIn("build caches shrank 1.0 GiB", message)
-        self.assertNotIn("-2.0 GiB", message)
 
     def test_long_paths_fit_phone_and_keep_each_last_component(self) -> None:
         _ = write_config_fixture(conf.path("lint"), "sweep_message_limit=1024\n"

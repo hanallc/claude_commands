@@ -20,7 +20,7 @@ from scripts.accounts import accounts
 from scripts.agents import pane_record, producer_transfer, remote, restart, shutdown
 from scripts.agents.test_stop_resume import ProducerAdmissionWorld, producer_first_fixture
 from scripts.herdr import herdr, pane_launch
-from scripts.lib import build_folders, models_registry
+from scripts.lib import build_folders, models_registry, folder_publication
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
 from scripts.lint.memory_test_support import write_config_fixture, write_private_build_roots
 from scripts.production import staff
@@ -152,11 +152,11 @@ class ProducerTransferTests(unittest.TestCase):
                     environment["HOME"] = str(account_home)
                     for context in (
                         patch.dict(os.environ, environment),
-                        patch.object(build_folders, "active_test_run_folder", return_value=None),
-                        patch.object(build_folders, "_publication_inherited_run", None),
-                        patch.object(build_folders, "pwd",
+                        patch.object(folder_publication, "active_test_run_folder", return_value=None),
+                        patch.object(folder_publication, "_publication_inherited_run", None),
+                        patch.object(folder_publication, "pwd",
                                      SimpleNamespace(getpwuid=Mock(return_value=SimpleNamespace(pw_dir=str(account_home))))),
-                        patch("scripts.lib.python_startup.sitecustomize.within_test_limit", return_value=False),
+                        patch("scripts.lib.python_startup.runtime_test_proof.within_test_limit", return_value=False),
                     ):
                         _ = cast(object, scope.enter_context(context))
                 old = workspace / "former"
@@ -183,8 +183,7 @@ class ProducerTransferTests(unittest.TestCase):
                 self.assertEqual(moved.current_session, world.identity)
                 self.assertIn("remains unresolved", build_folders.publication_removal_use(former_names))
                 if not managed:
-                    state = cast(Callable[[tuple[Path, ...]], Path], getattr(build_folders, "_publication_state"))
-                    invalid = state(()) / "pending" / "unrelated.json"
+                    invalid = folder_publication.publication_state(()) / "pending" / "unrelated.json"
                     invalid.parent.mkdir(parents=True)
                     _ = invalid.write_text("invalid journal", encoding="utf-8")
                 with patch.object(staff, "_store", side_effect=AssertionError("transfer wrote the row again")):

@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast
 from uuid import uuid4
 
-from scripts.lib import atomic_file, conf
+from scripts.lib import atomic_file, conf, folder_publication
 
 if TYPE_CHECKING:
     from scripts.message import session_records
@@ -391,15 +391,15 @@ def legacy_publication_paths(root: Path) -> tuple[Path, ...]:
 @contextmanager
 def hold_folder_publication(root: Path, folders: Iterable[Path], *, migrate: bool = False) -> Generator[None]:
     """Hold session folders and their records before taking the root lock."""
-    from scripts.lib import build_folders
-
     boundary = root.resolve()
     legacy = legacy_publication_paths(root) if migrate else ()
     paths = tuple(boundary / path.relative_to(root) for path in (*folders, *legacy, root / HOLDS, root / INDEX, root / LOCK))
-    selected = build_folders.path_change_names(paths)
+    selected = folder_publication.path_change_names(paths)
     known = {name.path for name in selected}
-    names = (*selected, *(build_folders.PublicationName(boundary, path) for path in dict.fromkeys(paths) if path not in known))
-    with build_folders.hold_publication_names(names, extend=True, wait=True):
+    fallback = (folder_publication.PublicationName(boundary, path)
+                for path in dict.fromkeys(paths) if path not in known)
+    names = (*selected, *fallback)
+    with folder_publication.hold_publication_names(names, extend=True, wait=True):
         if root.resolve() != boundary:
             raise OSError(f"{root}: the session root changed")
         if migrate and set(legacy_publication_paths(root)).difference(legacy):
@@ -766,12 +766,10 @@ def restore(session_id: str) -> None:
                         return
         folder = former_folder(session_id)
         if not os.path.lexists(folder):
-            from scripts.lib import build_folders
-
             boundary = folder.parent.resolve()
             path = boundary / folder.name
-            names = build_folders.path_change_names((path,)) or (build_folders.PublicationName(boundary, path),)
-            with build_folders.hold_publication_names(names, extend=True):
+            names = folder_publication.path_change_names((path,)) or (folder_publication.PublicationName(boundary, path),)
+            with folder_publication.hold_publication_names(names, extend=True):
                 folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     except OSError:
         pass

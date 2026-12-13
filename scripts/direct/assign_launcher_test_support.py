@@ -144,7 +144,7 @@ threshold_percent=2
 repeat_minutes=30
 # range: 0..
 stall_minutes=5
-faults_to=00000000-0000-4000-8000-000000000001
+faults_to=showrunner-faults
 always=00000000-0000-4000-8000-000000000001
 """,
 }

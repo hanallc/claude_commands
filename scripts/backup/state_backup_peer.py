@@ -24,11 +24,11 @@ import subprocess
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from scripts.accounts import moves
 from scripts.agents import remote
-from scripts.agents.profile_switch_journal import ProfileSwitchJournal, ProfileSwitchStep
+from scripts.agents.profile_switch_journal import ProfileSwitchJournal, ProfileSwitchStep, saved_switch_pane
 from scripts.agents.stop_results import shutdown_state_root
 from scripts.agents.staff_record import valid_staff_id
 from scripts.backup.state_backup import (SHA256, BackupRefused, archive_checksum, checksum_path, extract_archive,
@@ -40,6 +40,10 @@ from scripts.lib.atomic_file import sync_folder, write_bytes_atomic
 from scripts.mac_test import eligibility
 from scripts.production import staff, worker_admission
 from scripts.production.development_roles import is_test_role
+
+
+if TYPE_CHECKING:
+    from scripts.agents.restart import ProfileSwitchPane
 
 
 PEER_ARCHIVE = re.compile(r"test-roles-([0-9]{12})\.tar\.gz")
@@ -852,11 +856,9 @@ def _switch_journal(row: staff.StaffRow, operation: str) -> ProfileSwitchJournal
     return ProfileSwitchJournal.read(path, row)
 
 
-def _foreground_account(pane: str, destination: staff.StaffId, family: staff.NativeFamily) -> str:
+def _foreground_account(pane: ProfileSwitchPane, destination: staff.StaffId, family: staff.NativeFamily) -> str:
     client = herdr.Herdr(herdr.shared_session())
-    launch = client.foreground_launch(pane, family)
-    if launch.process.current_identity != destination:
-        raise BackupRefused("the switch pane holds a different native conversation")
+    launch = pane.observe(client, family, native=destination)
     variable = "CODEX_HOME" if family == "codex" else "CLAUDE_CONFIG_DIR"
     return launch.process.environment.get(variable, "")
 
@@ -866,32 +868,32 @@ import json
 from pathlib import Path
 import sys
 sys.path.insert(0, str(Path.home() / ".claude"))
-from scripts.herdr import herdr
+from scripts.agents.restart import ProfileSwitchPane
+from scripts.backup.state_backup_peer import _foreground_account
 
-pane, destination, family = sys.argv[1:]
-launch = herdr.Herdr(herdr.shared_session()).foreground_launch(pane, family)
-if launch.process.current_identity != destination:
-    sys.exit(1)
-variable = "CODEX_HOME" if family == "codex" else "CLAUDE_CONFIG_DIR"
-print(json.dumps(launch.process.environment.get(variable, "")))
+session, pane, terminal, destination, family = sys.argv[1:]
+print(json.dumps(_foreground_account(ProfileSwitchPane(session, pane, terminal), destination, family)))
 """
 
 
-def _observe_switch_home(pane: str, destination: staff.StaffId, proof: staff.NativeOwnerStart) -> staff.SessionHome:
+def _observe_switch_home(journal: ProfileSwitchJournal, row: staff.StaffRow, destination: staff.StaffId,
+                         proof: staff.NativeOwnerStart) -> staff.SessionHome:
+    try:
+        pane = saved_switch_pane(journal, row, proof.family)
+    except ValueError as error:
+        raise BackupRefused(f"{destination}: {error}") from error
     host = staff.worktree_host(proof.host)
-    if not pane:
-        raise BackupRefused(f"{destination}: the switch journal has no destination pane")
     if host == staff.worktree_host(remote.local_machine()):
         try:
             value = _foreground_account(pane, destination, proof.family)
-        except herdr_types.HerdrFailure as error:
-            raise BackupRefused(f"{destination}: the destination is not proved live") from error
+        except (ValueError, herdr_types.HerdrFailure) as error:
+            raise BackupRefused(f"{destination}: the destination is not proved live: {error}") from error
     else:
         workstation = next((item for item in machines.workstations() if item.platform == "darwin"), None)
         if workstation is None or host != workstation.alias:
             raise BackupRefused(f"{destination}: the destination host has no peer route")
-        command = '"$HOME/.claude/scripts/lib/py" ' + shlex.join(["-c", PEER_SWITCH_ACCOUNT, pane,
-                                                                  destination, proof.family])
+        command = '"$HOME/.claude/scripts/lib/py" ' + shlex.join(["-c", PEER_SWITCH_ACCOUNT, pane.session, pane.pane,
+                                                                  pane.terminal, destination, proof.family])
         observed = subprocess.run(ssh_command(peer_destination().connection, command), stdin=subprocess.DEVNULL,
                                   capture_output=True, timeout=30, check=False)
         if observed.returncode:
@@ -912,7 +914,7 @@ def _prove_restore_owner(row: staff.StaffRow, operation: str) -> ProvedRestoreOw
         raise BackupRefused(f"{row.id}: the switch has no proved destination")
     family: staff.NativeFamily = "codex" if owner.family == "claude" else "claude"
     proof = staff.NativeOwnerStart(family, owner.host, journal.started)
-    return ProvedRestoreOwner(row, destination, proof, _observe_switch_home(journal.pane, destination, proof))
+    return ProvedRestoreOwner(row, destination, proof, _observe_switch_home(journal, row, destination, proof))
 
 
 def _operation_generations(scope: Mapping[str, object], assignments: tuple[progress_history.SavedAssignment, ...]
@@ -1049,6 +1051,12 @@ def _recheck_recovery_claims(fence: PeerRecoveryFence) -> None:
 def _publish_recovery_owner(owner: ProvedRestoreOwner, fence: PeerRecoveryFence) -> None:
     with _lock_local_recovery_members((owner.row.id,)):
         _recheck_recovery_claims(fence)
+        if not _matches_switch_destination(owner.row, fence.operation, owner.destination, proof=owner.proof):
+            raise BackupRefused("the proved destination changed")
+        journal = _switch_journal(owner.row, fence.operation)
+        if _observe_switch_home(journal, owner.row, owner.destination, owner.proof) != owner.home:
+            raise BackupRefused("the live destination account home differs from the proved home")
+        _recheck_recovery_claims(fence)
         _ = staff.publish_switch_owner(owner.row, owner.destination, owner.proof, home=owner.home)
 
 
@@ -1105,9 +1113,6 @@ def _restore_under_claim(recovery: VerifiedRecovery, run: Path, paths: Mapping[P
             proved = tuple(_prove_restore_owner(row, fence.operation) for row in _verified_operation_members(revision, fence).rows
                            if isinstance(row.ownership, staff.RecordedOwnership) and row.ownership.fenced)
             for owner in proved:
-                journal = _switch_journal(owner.row, fence.operation)
-                if _observe_switch_home(journal.pane, owner.destination, owner.proof) != owner.home:
-                    raise BackupRefused("the live destination account home changed")
                 _publish_recovery_owner(owner, fence)
         except BackupRefused as error:
             return progress_history.UncertainDispatch(str(error))
@@ -1419,7 +1424,6 @@ def restore_for_switch(*, member: staff.StaffId, destination: staff.StaffId, nat
             row = next(row for row in members.rows if row.id == member)
             if not _matches_switch_destination(row, operation, destination, proof=proof):
                 raise BackupRefused("the proved destination changed")
-            journal = _switch_journal(row, operation)
             home = staff.SessionHome(account_home)
             if not isinstance(row.ownership, staff.RecordedOwnership):
                 raise BackupRefused("the proved destination owner changed")
@@ -1440,8 +1444,6 @@ def restore_for_switch(*, member: staff.StaffId, destination: staff.StaffId, nat
                         if (other.id != row.id and isinstance(other.ownership, staff.RecordedOwnership)
                                 and other.ownership.fenced):
                             _ = _prove_restore_owner(other, operation)
-                if _observe_switch_home(journal.pane, destination, proof) != home:
-                    raise BackupRefused("the live destination account home differs from the proved home")
                 _publish_recovery_owner(ProvedRestoreOwner(row, destination, proof, home), fence)
     except (OSError, ValueError, RuntimeError, KeyError, tarfile.TarError, subprocess.TimeoutExpired,
             staff.StaffRefused) as error:

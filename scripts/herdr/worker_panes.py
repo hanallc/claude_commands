@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING, NamedTuple, Protocol, Literal, cast, final
 from scripts.accounts import moves, role_map, session_state
 from scripts.herdr import herdr, pane_launch
 from scripts.herdr import herdr_types
-from scripts.lib import conf, file_lock, models_registry, nix_env, unit_runs
+from scripts.lib import conf, file_lock, models_registry, nix_env, registry_rows, unit_runs
 from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.lib.transcripts import uncompressed_path
 from scripts.whoami import note_file, quota_state
@@ -640,6 +640,12 @@ def _uncertain(row: staff.StaffRow, reason: str) -> UncertainWorker:
     return UncertainWorker(row, reason)
 
 
+def _worker_reuse_reason(pane: herdr.UnknownPane) -> str:
+    if pane.codex_identity_pending:
+        return f"{pane.pane}: {herdr.PaneSessionsStarting.CODEX_IDENTITY.value}"
+    return pane.reason
+
+
 def agent_name(owner: staff.StaffRow, name: str) -> str:
     """Use the owner name to distinguish workers on the shared server."""
     prefix = f"{owner.name}-"
@@ -707,6 +713,8 @@ def _parent_evidence(parent: StaffId, record: staff.StaffSnapshot,
         if launch_owners.get(_text(pane, "pane_id")) == parent
         and not any(pane in found for owner, found in scan.found.items() if owner != parent)]
     parent_tabs = {_text(pane, "tab_id") for pane in parent_panes} - {""}
+    blocking = [item for item in scan.unknown if item.tab in parent_tabs]
+    incomplete = any(not (item.starting or item.changing) for item in blocking)
     # Only a worker that launched a pane in a parent tab can recover one.
     launched_here = {launch_owners[pane_id] for pane in panes
                      if (pane_id := _text(pane, "pane_id")) in launch_owners and _text(pane, "tab_id") in parent_tabs}
@@ -739,7 +747,8 @@ def _parent_evidence(parent: StaffId, record: staff.StaffSnapshot,
         if related_unknown:
             unknown = related_unknown[0]
             location = next(pane for pane in panes if _text(pane, "pane_id") == unknown.pane)
-            states.append(ProcessUnknownWorker(row, unknown.pane, _text(location, "terminal_id"), unknown.reason))
+            states.append(ProcessUnknownWorker(row, unknown.pane, _text(location, "terminal_id"),
+                                               _worker_reuse_reason(unknown)))
         elif len(recovery) > 1:
             states.append(_uncertain(row, "multiple recovery panes"))
         elif recovery:
@@ -753,8 +762,15 @@ def _parent_evidence(parent: StaffId, record: staff.StaffSnapshot,
                 states.append(_uncertain(row, "recovery pane belongs to another native session"))
                 continue
             states.append(StoppedWorker(row, identity, terminal))
-        elif not isinstance(selection, SelectedWorkers) and any(item.tab in parent_tabs for item in scan.unknown):
-            states.append(_uncertain(row, "pane evidence is incomplete; absence is unproved"))
+        elif not isinstance(selection, SelectedWorkers) and blocking:
+            if incomplete:
+                states.append(_uncertain(row, "pane evidence is incomplete; absence is unproved"))
+            elif any(item.changing for item in blocking):
+                states.append(UncertainWorker(row, "a pane is changing; absence is unproved"))
+            else:
+                pending_codex = next((item for item in blocking if item.codex_identity_pending), None)
+                cause = "a pane is starting" if pending_codex is None else _worker_reuse_reason(pending_codex)
+                states.append(UncertainWorker(row, f"{cause}; absence is unproved"))
         else:
             states.append(ClosedWorker(row))
     terminals: frozenset[str] = frozenset()
@@ -875,10 +891,50 @@ def parent_run_roots() -> tuple[Path, ...]:
     return unit_runs.ASTRA_RUN_ROOT, design_root
 
 
-def parent_run_index(record: staff.StaffSnapshot) -> dict[str, list[str]]:
+def parent_run_index(record: staff.StaffSnapshot, *,
+                     read: Callable[[Path], dict[str, object]] | None = None,
+                     includes: Callable[[Path], bool] | None = None) -> dict[str, list[str]]:
     """Read the launcher's run roots once for all parent sessions."""
-    return unit_runs.held_by_session(os.environ.get("ROSTER_RUN_ROOT"), record=record,
-                                     additional_roots=parent_run_roots())
+    root_override = os.environ.get("ROSTER_RUN_ROOT")
+    roots = parent_run_roots()
+    if read is None and includes is None:
+        return unit_runs.held_by_session(root_override, record=record, additional_roots=roots)
+    read = run_state if read is None else read
+    seen: set[str] = set()
+    folders: list[Path] = []
+    for root in (root_override, *roots):
+        for directory in unit_runs.run_roots(root):
+            try:
+                with os.scandir(directory) as entries:
+                    names = sorted((entry.name, entry.is_symlink()) for entry in entries if entry.is_dir())
+            except OSError:
+                continue
+            real = os.path.realpath(directory)
+            for name, linked in names:
+                folder = os.path.join(real, name)
+                if linked:
+                    folder = os.path.realpath(folder)
+                if folder not in seen:
+                    seen.add(folder)
+                    folders.append(directory / name)
+    found: dict[str, list[str]] = {}
+    for folder in folders:
+        if (includes is not None and not includes(folder)) or not (folder / unit_runs.STATE_FILE).is_file():
+            continue
+        try:
+            fields = read(folder)
+            owner = unit_runs.recorded_run_owner(fields, record)
+        except (OSError, ValueError):
+            session = unit_runs.director(folder, record=record)
+        else:
+            if isinstance(owner, staff.StaffRow):
+                session = owner.current_session
+            elif isinstance(owner, unit_runs.RunOwnerRetired):
+                session = ""
+            else:
+                session = unit_runs.director(folder, record=record)
+        found.setdefault(session, []).append(str(folder))
+    return found
 
 
 def run_state(run: Path) -> dict[str, object]:
@@ -894,32 +950,80 @@ class ParentRuns:
 def worker_run_directories(record: staff.StaffSnapshot, *, scanned: dict[str, list[str]] | None = None,
                            read: Callable[[Path], dict[str, object]] | None = None) -> unit_runs.LauncherRunDirectories:
     """Resolve each worker through the launcher and retain its candidate directories."""
+    return _worker_run_directories(record, scanned=scanned, read=read)
+
+
+def worker_detached_directories(record: staff.StaffSnapshot) -> unit_runs.LauncherRunDirectories:
+    """Find where detached work can run without selecting a worker's primary pass."""
+    def has_detached_directory(run: Path) -> bool:
+        try:
+            _ = (run / worker_lifecycle.DETACHED_RUNS_DIR).lstat()
+        except FileNotFoundError:
+            return False
+        except OSError:
+            # Let the detached reader report errors in this directory.
+            pass
+        return True
+
+    return _worker_run_directories(record, detached_only=has_detached_directory)
+
+
+def _worker_run_directories(record: staff.StaffSnapshot, *, scanned: dict[str, list[str]] | None = None,
+                            read: Callable[[Path], dict[str, object]] | None = None,
+                            detached_only: Callable[[Path], bool] | None = None) -> unit_runs.LauncherRunDirectories:
     workers = record.find(kind="worker")
     if not workers:
         return unit_runs.LauncherRunDirectories({}, {})
 
-    scanned = parent_run_index(record) if scanned is None else scanned
+    if read is None:
+        read = cache(run_state)
+        if scanned is None:
+            scanned = parent_run_index(record, read=read, includes=detached_only)
+    elif scanned is None:
+        scanned = parent_run_index(record)
     linked = progress_history.recorded_dispatch_runs(row.id for row in workers)
-    read = cache(run_state) if read is None else read
+    held_for_session = unit_runs.held_lookup(scanned, record=record)
+
+    @cache
+    def newest_by_worker(run: Path) -> dict[StaffId, dict[str, object]]:
+        return _index_worker_passes(_run_state(run, read), record)
+
+    @cache
+    def selected_runs(runs: ParentRuns, linked_run: Path | None) -> dict[StaffId, Path]:
+        candidates = dict.fromkeys((*runs.pass_candidates,
+                                    *(() if linked_run is None else (linked_run,)), runs.default_run))
+        latest: dict[StaffId, tuple[float, Path]] = {}
+        for run in candidates:
+            for worker, passed in newest_by_worker(run).items():
+                started = _pass_started_at(passed)
+                if worker not in latest or started > latest[worker][0]:
+                    latest[worker] = (started, run)
+        return {worker: run for worker, (_, run) in latest.items()}
+
     parents: dict[StaffId, tuple[ParentRuns, tuple[Path, ...]]] = {}
     found: dict[StaffId, tuple[Path, ...]] = {}
     for row in workers:
         parent = record.parent_of(row) or row
         if parent.id not in parents:
-            held = unit_runs.held(str(parent.current_session), record=record, scanned=scanned)
+            held = held_for_session(str(parent.current_session))
             fallback = worker_fallback_run(parent, record=record)
             runs = _parent_runs(parent, held, read=read)
             parents[parent.id] = (runs, (*runs.pass_candidates, fallback))
         runs, shared = parents[parent.id]
         dispatched = linked[row.id].directory if row.id in linked else None
+        candidates = (*shared, *((dispatched,) if dispatched is not None else ()))
+        if detached_only is not None:
+            found[row.id] = tuple(dict.fromkeys(candidates))
+            continue
         try:
-            selected = (_worker_run_in(row, runs, dispatched, record=record, read=read) if parent is not row
+            selected = (selected_runs(runs, dispatched).get(row.id, runs.default_run)
+                        if parent is not row
                         else worker_run(row, record=record, scanned=scanned))
         except recorder_state.OldRecorderState as error:
             print(error, file=sys.stderr)
             # Detached records prove their worker by staff id.
             selected = runs.default_run
-        found[row.id] = tuple(dict.fromkeys((selected, *shared, *((dispatched,) if dispatched is not None else ()))))
+        found[row.id] = tuple(dict.fromkeys((selected, *candidates)))
     return unit_runs.LauncherRunDirectories(found, scanned)
 
 
@@ -1018,7 +1122,7 @@ def worker_run(member: staff.StaffRow, *,
 
     dispatched = progress_history.recorded_dispatch_run(member.id)
     linked = dispatched.directory if isinstance(dispatched, progress_history.RecordedDispatchRun) else None
-    return _worker_run_in(member, runs, linked, record=record, read=read)
+    return _worker_run_in(runs, linked, lambda run: _pass_in(member, _run_state(run, read), record))
 
 
 def _parent_runs(parent: staff.StaffRow, held: list[str], *, read: Callable[[Path], dict[str, object]]) -> ParentRuns:
@@ -1037,11 +1141,11 @@ def _parent_runs(parent: staff.StaffRow, held: list[str], *, read: Callable[[Pat
     return ParentRuns(tuple(runs), first)
 
 
-def _worker_run_in(member: staff.StaffRow, runs: ParentRuns, linked: Path | None, *,
-                   record: staff.StaffSnapshot, read: Callable[[Path], dict[str, object]]) -> Path:
+def _worker_run_in(runs: ParentRuns, linked: Path | None,
+                   newest_pass: Callable[[Path], dict[str, object]]) -> Path:
     """Select the parent run or linked run that holds the worker's newest pass."""
     candidates = dict.fromkeys((*runs.pass_candidates, *(() if linked is None else (linked,)), runs.default_run))
-    passes = [(run, passed) for run in candidates if (passed := _pass_in(member, _run_state(run, read), record))]
+    passes = [(run, passed) for run in candidates if (passed := newest_pass(run))]
     return max(passes, key=lambda item: _pass_started_at(item[1]))[0] if passes else runs.default_run
 
 
@@ -1061,6 +1165,26 @@ def _passes(state: dict[str, object]) -> list[dict[str, object]]:
 def _pass_started_at(item: dict[str, object]) -> float:
     value = item.get("started_at")
     return value if isinstance(value, (int, float)) else float("-inf")
+
+
+def _index_worker_passes(fields: dict[str, object], record: staff.StaffSnapshot) -> dict[StaffId, dict[str, object]]:
+    """Index the newest pass for each worker of the recorded owner."""
+    owner = unit_runs.run_owner(fields, record)
+    newest: dict[StaffId, dict[str, object]] = {}
+    if not isinstance(owner, staff.StaffRow):
+        return newest
+    parent = staff.ReportsTo(owner.id)
+    for item in reversed(_passes(fields)):
+        worker_id = item.get("worker_id")
+        if not isinstance(worker_id, str):
+            continue
+        worker = record.by_id(staff.StaffId(worker_id))
+        if worker is None or worker.kind != "worker" or worker.parent != parent:
+            continue
+        previous = newest.get(worker.id)
+        if previous is None or _pass_started_at(item) > _pass_started_at(previous):
+            newest[worker.id] = item
+    return newest
 
 
 def worker_pass(row: staff.StaffRow, run: Path, *,
@@ -1545,7 +1669,7 @@ def can_close(worker: OpenWorker | StoppedWorker | ClosedWorker, *,
             completion = _completed_turn(worker.row, state.dispatch_id)
     elif state is ReleasedWorkerPass.ENDED:
         passed = worker_pass(worker.row, directory)
-        if passed.get("status") == "canceled":
+        if passed.get("status") in ("canceled", "interrupted"):
             if isinstance(worker, OpenWorker) and not worker.status.idle:
                 return Kept(f"agent state is {worker.status.value}")
             return CloseAllowed()
@@ -1581,20 +1705,26 @@ def role_launch_settings(role: WorkerRole, family: Literal["claude", "codex", "a
 
 
 def launch_policy(role: WorkerRole, family: Literal["claude", "codex", "assigned"] = "assigned", *,
-                  configuration: models_registry.LaunchModelConfiguration | None = None) -> LaunchPolicy:
+                  configuration: models_registry.LaunchModelConfiguration | None = None,
+                  member: staff.StaffRow | None = None) -> LaunchPolicy:
     """Read the launch policy for the selected worker role and family."""
     from scripts.astra import design_roles
     configuration = models_registry.launch_snapshot() if configuration is None else configuration
-    settings = role_launch_settings(role, family, configuration)
+    if member is not None and registry_rows.approved_role_form(configuration.text) and not role.startswith("astra-"):
+        settings = models_registry.resolve_profile(
+            "worker", member.name, "", member.id, role, configuration, requested_family=family).settings
+    else:
+        settings = role_launch_settings(role, family, configuration)
     sandbox = READ_ONLY_SANDBOX if role in REVIEW_ROLES else WORKER_SANDBOX
     if role == "astra-designer":
         sandbox = design_roles.DESIGNER_SANDBOX
-    return _launch_policy(settings, sandbox, configuration)
+    return _launch_policy(settings, sandbox, configuration, member=member, role=role)
 
 
 def checked_role_policy(role: WorkerRole | WorkerRoleUnavailable,
                         family: Literal["claude", "codex", "assigned"] = "assigned", *,
-                        configuration: models_registry.LaunchModelConfiguration | None = None
+                        configuration: models_registry.LaunchModelConfiguration | None = None,
+                        member: staff.StaffRow | None = None,
                         ) -> CheckedRolePolicy | StartRefused:
     """Read the role policy or give the reason it cannot start a worker."""
     if isinstance(role, WorkerRoleUnavailable):
@@ -1602,7 +1732,7 @@ def checked_role_policy(role: WorkerRole | WorkerRoleUnavailable,
     if role not in staff.WORKER_ROLES:
         return StartRefused(StartRefusal.UNKNOWN_ROLE, str(role))
     try:
-        return CheckedRolePolicy(role, launch_policy(role, family, configuration=configuration))
+        return CheckedRolePolicy(role, launch_policy(role, family, configuration=configuration, member=member))
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         return StartRefused(StartRefusal.INVALID_ROLE_CONFIGURATION, f"{role}: {error}")
 
@@ -1613,7 +1743,7 @@ def checked_worker_policy(role: WorkerRole | WorkerRoleUnavailable, existing: st
     """Use the saved launch policy if it still applies to this worker role."""
     saved = _checked_resume_policies.get({}).get(existing.current_session) if existing is not None else None
     return (saved if saved is not None and saved.role == role
-            else checked_role_policy(role, configuration=configuration))
+            else checked_role_policy(role, configuration=configuration, member=existing))
 
 
 def resume_launch_kind(role: WorkerRole | WorkerRoleUnavailable, existing: staff.StaffRow | None, *,
@@ -1648,7 +1778,10 @@ def bind_worker_launch(record: staff.StaffSnapshot, owner: staff.StaffRow, name:
             raise ValueError("the worker launch family changed")
         if isinstance(policy, UseRolePolicy):
             sandbox = READ_ONLY_SANDBOX if role in REVIEW_ROLES else WORKER_SANDBOX
-            policy = _launch_policy(settings, sandbox, configuration)
+            policy = _launch_policy(settings, sandbox, configuration, member=row, role=role)
+        elif registry_rows.approved_role_form(configuration.text):
+            resolved = _launch_policy(settings, policy.sandbox, configuration, member=row, role=role)
+            policy = replace(policy, compact_window=resolved.compact_window)
         policy = replace(policy, settings=settings, configuration=configuration)
         slot = worker_admission.ExistingWorkerSlot(row) if row is not None else worker_admission.NewWorkerSlot()
         bound = WorkerLaunchBinding(owner.id, name, role, slot, policy, configuration, configured)
@@ -1704,7 +1837,7 @@ def parked_launch_policy(row: staff.StaffRow, passed: dict[str, object]
             or saved.thread != row.current_session):
         return progress_history.ParkedLaunchUnavailable.MISSING
     settings = models_registry.LaunchSettings(saved.family, saved.model, saved.effort, saved.service_tier)
-    return replace(_launch_policy(settings, saved.sandbox), permission=saved.permission)
+    return replace(_launch_policy(settings, saved.sandbox, member=row), permission=saved.permission)
 
 
 def astra_review_policy(model: str, effort: str) -> LaunchPolicy:
@@ -1719,12 +1852,14 @@ def worker_policy(settings: models_registry.LaunchSettings) -> LaunchPolicy:
 
 
 def _launch_policy(settings: models_registry.LaunchSettings, sandbox: str,
-                   configuration: models_registry.LaunchModelConfiguration | None = None) -> LaunchPolicy:
+                   configuration: models_registry.LaunchModelConfiguration | None = None, *,
+                   member: staff.StaffRow | None = None, role: str = "") -> LaunchPolicy:
     permission = "plan" if sandbox == READ_ONLY_SANDBOX else "bypassPermissions"
     if settings.kind == "codex":
         return LaunchPolicy(settings, sandbox, permission, ())
     configuration = models_registry.optional_launch_snapshot() if configuration is None else configuration
-    window = models_registry.compact_window_arguments("worker", configuration=configuration)
+    window = models_registry.compact_window_arguments(
+        "worker", configuration=configuration, member=member, worker_kind=role)
     return LaunchPolicy(settings, sandbox, permission, tuple(window), configuration)
 
 
@@ -2241,7 +2376,10 @@ def _destination(parent: staff.StaffRow, name: str, evidence: PaneEvidence,
     if not isinstance(pane, herdr.NoPane):
         identity, terminal = str(pane["pane_id"]), str(pane["terminal_id"])
         if not isinstance(client.pane_activity(identity), herdr.PaneAtShell):
-            return StartRefused(StartRefusal.PANE_NOT_AT_SHELL, "interrupted recovery pane is live")
+            reason = next((_worker_reuse_reason(item) for item in evidence.scan.unknown if item.pane == identity
+                           and (item.codex_identity_pending or not (item.starting or item.changing))),
+                          "interrupted recovery pane is live")
+            return StartRefused(StartRefusal.PANE_NOT_AT_SHELL, reason)
         return herdr.ExistingPane(identity, terminal)
     ratio = conf.read("direct").number("worker_split_ratio")
     workers = {item.pane for item in evidence.states if isinstance(item, (OpenWorker, StoppedWorker))
@@ -2558,7 +2696,7 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
                     info = herdr.json_object(client.result("pane", "process-info", "--pane", identity).get("process_info"),
                                              "recovery process info")
                     if not (policy.settings.kind == "codex" and herdr.codex_without_session(info)):
-                        return ProcessUnknownWorker(owner, identity, _text(pane, "terminal_id"), unknown.reason)
+                        return ProcessUnknownWorker(owner, identity, _text(pane, "terminal_id"), _worker_reuse_reason(unknown))
             except (worker_admission.AdmissionRefused, herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
                 return ProcessUnknownWorker(owner, identity, _text(pane, "terminal_id"), str(error))
             if not isinstance(activity, herdr.PaneAtShell):

@@ -308,6 +308,7 @@ class ListPageDeliveryTests(ListPageFixture):
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_answer_alerts_the_team_without_a_delivery_line(self) -> None:
+        _ = staff.move_duty(staff.Duty.UNROUTED_ALERTS, OWNER.id)
         item = self.studio_team_question()
         alerted = threading.Event()
 
@@ -318,7 +319,6 @@ class ListPageDeliveryTests(ListPageFixture):
             alerted.set()
 
         with (patch.object(change_page, "send_to_staff", side_effect=send),
-              patch.object(change_page, "review_alert_showrunners", return_value=(OWNER.id,)),
               self.studio_review_server() as origin):
             self.open_studio_review_fixture(origin, "#show=question")
             self.studio_review_check(r"""
@@ -385,6 +385,7 @@ class ListPageDeliveryTests(ListPageFixture):
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_overlay_hides_delivery_failure_after_form_reload(self) -> None:
+        _ = staff.move_duty(staff.Duty.UNROUTED_ALERTS, OWNER.id)
         item = self.studio_team_question()
         source = self.add("Read the linked question", number=2)
         _ = the_list.update(MORTY.id, source.id, {"related_to": (item.number,)}, source="morty")
@@ -397,7 +398,6 @@ class ListPageDeliveryTests(ListPageFixture):
             alerted.set()
 
         with (patch.object(change_page, "send_to_staff", side_effect=send),
-              patch.object(change_page, "review_alert_showrunners", return_value=(OWNER.id,)),
               self.studio_review_server() as origin):
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
@@ -2238,12 +2238,11 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
  submit(ACTION);
  const body=words=>'<p>'+words+'</p>'+html;
  const fresh=(revision,words)=>{
-  const page=document.createElement('template');
-  page.innerHTML=list().outerHTML;
-  const fresh=page.content.querySelector('[data-list-item]');
+  const page=list().cloneNode(true);
+  const fresh=page.querySelector('[data-list-item]');
   fresh.dataset.detailRevision=revision;
   recordDetails(fresh).innerHTML=body(words);
-  return page.innerHTML;
+  return studioFixtureMarkup(page);
  };
  const ask=ACTION==='question';
  const savedBody='Saved '+(ask ? 'question' : 'feedback')+'.';
@@ -2428,6 +2427,52 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 self.assertEqual(retry.call_args.kwargs["key"], previous_key)
                 self.assertIn("Nate's words:\nCheck the notes.", cast(str, retry.call_args.args[2]))
                 self.assertIs(the_list.load(MORTY.id, item.id).parked_until, the_list.NoTimestamp.UNSET)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_redraw_keeps_the_pressed_link(self) -> None:
+        target = self.add("Check the menu", number=2)
+        source = self.add("Check the menu layout", number=3)
+        closed = self.add("Finish the old menu check", number=4)
+        _ = the_list.close(MORTY.id, closed.id, "The menu check passed.", source="morty")
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (target.number,)}, source="morty")
+        row = f"""document.querySelector('[data-list] [data-number="{source.number}"]')"""
+        link = f"""recordDetails({row})?.querySelector('[data-list-linked-card]')"""
+        overlay = f"""document.querySelector('[data-list-review-dialog][open] [data-list-linked-overlay] [data-number="{target.number}"]')"""
+        closed_row = f"""document.querySelector('[data-list] [data-closed-row][data-number="{closed.number}"]')"""
+        new_step = "Review the current menu."
+        full_redraw = "const facts=pageRefreshFacts(page);"
+        closed_redraw = "await firstContentfulPaint();"
+        self.assertIn(full_redraw, list_page.SCRIPT)
+        self.assertIn(closed_redraw, list_page.SCRIPT)
+        script = list_page.SCRIPT.replace(full_redraw, "window.studioRefreshReady=true;\n " + full_redraw, 1)
+        script = script.replace(closed_redraw, closed_redraw + """
+  await new Promise(resolve=>{window.releaseClosedRows=resolve;});
+  window.studioRefreshReady=true;
+""", 1)
+
+        with patch.object(list_page, "SCRIPT", script), self.studio_review_server() as origin:
+            for redraw in ("full page", "Closed rows"):
+                with self.subTest(redraw=redraw):
+                    self.open_studio_review_fixture(origin)
+                    self.studio_click(f'{row}?.querySelector(".list-toggle")')
+
+                    def before_release() -> None:
+                        if redraw == "full page":
+                            _ = the_list.update(MORTY.id, source.id, {"next_step": new_step}, source="morty")
+                            _ = self.studio_evaluate("document.dispatchEvent(new Event('review-item-created'))")
+                        else:
+                            self.studio_wait("Boolean(window.releaseClosedRows)")
+                            _ = self.studio_evaluate("window.releaseClosedRows()")
+                        self.studio_wait("window.studioRefreshReady===true")
+
+                    self.studio_click(link, before_release=before_release)
+                    self.studio_wait(overlay)
+                    if redraw == "Closed rows":
+                        self.studio_wait(closed_row)
+                    else:
+                        self.studio_click("document.querySelector('[data-list-review-dialog] [data-close]')")
+                        next_step = f"""{row}?.querySelector('[data-label="Next step"]')?.textContent"""
+                        self.studio_wait(f'{next_step}?.includes({json.dumps(new_step)})')
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_closed_bug_offers_retry_after_works_words_fail(self) -> None:

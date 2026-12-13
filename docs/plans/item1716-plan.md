@@ -179,43 +179,25 @@ wednesday phase 1 supplies the encoded row writer and public CLI. pugsley phase 
 
 gomez phase 2 supplies the shared controller. Phase 4 supplies the form, its request fields and its tests.
 
-#### Work Order
+#### As-built
 
-**Goal:** Submit all move actions through the normal Accounts HTTP endpoint.
-
-**Test roles.** Unit director and worker with a member override in two private HTTP deployments.
-
-**Spec:**
-
-1. Wire preview and submit to the gomez phase 2 controller in `serve.py:4246,4296`. Accept account, profile, combined and explicit `remove_override` actions through the Phase 4 form. Preserve current account scheduling and clear-next-move fields.
-   Serve the member, account and profile data through the normal Accounts GET in place of the private fixture adapter (`accounts_page.py:2800`; `serve.py:1899` serves cached HTML). Refresh the data after each submit. Add a selector for a named ad hoc profile such as `reviewer.layout`; the form renders only `designer` and `reviewer` now (`accounts_page.py:2156`).
-2. Validate the action before mutation. For a continuing member, require its ID, preview ID and original request ID. For a named ad hoc profile, use its exact role key and the same request IDs. Allow an idle ad hoc profile to resolve without a staff row. Reject profile or account fields on removal. Return the inherited source, desired and actual values, revision and operation ID.
-   The registry revision is an opaque digest (`ConfigurationSources.revision` is SHA-256), but the form orders integer revisions (`accounts_page.py:3256`). Give the published revision its own type and compare it for equality only. A newer server snapshot supersedes a saved receipt.
-3. Use native proof to clear a continuing member’s pending move. A saved ad hoc profile applies to the next fresh job. Test a stale preview, delayed proof and retry through HTTP.
-   Give the form three submit outcomes: a stale preview that the server did not admit (refuse and clear the preview; `accounts_page.py:3441` now keeps the draft), an admitted request whose reply was lost (retry with the same preview ID and request ID), and a saved result. After a reload, restore pending and earlier results from the authoritative record; `accounts_page.py:2813` seeds receipts once now. Test the two-host integration in isolated deployments. Use a private copy of the published schema for the HTTP proof.
-4. Remove an override through HTTP. Restart the reader and verify the row is absent. Change the role default and verify the next launch inherits it. Confirm an account schedule and another member’s override survive.
-7. Before Phase 6 starts, rename the private design fixture variable `HELD_DESIGN_TEST_ROOT` (`design_roles.py:48`, `codex_hooks.py:1369`) to a name that states its role, and update its tests.
-8. Test that the Accounts page shows the anomaly when a test pin cleanup fails. gomez phase 2 owns the CLI and controller tests.
+- `scripts/review_links/serve.py` sends Accounts JSON preview and submit to the shared controller. The normal Accounts GET serves member, account and named profile data for test roles; the live page keeps its account-only form.
+- `scripts/review_links/console.py` validates each action before mutation: member ID, preview ID and original request ID, the exact role key for a named profile, and no profile or account fields on removal. The published revision is an opaque digest, compared for equality only. Preview and submit have their own request types and share one receipt encoder with the controller.
+- A continuing member's move stays pending until native proof. A combined worker move also waits for the authority to confirm completion. A same-family profile edit publishes its request record in the same commit, so a second listener restores the original operation.
+- After a reload, the form keeps pending moves, Retry removal for a named profile, and a pending worker's destination account.
+- Removing an override makes the next launch use the role default; another member's override and the account schedule stay.
+- The private design fixture variable is `HELD_DESIGN_FIXTURE_STATE_ROOT`.
+- Accounts shows a failed test pin cleanup and its retry command; a successful retry clears it.
 
 **Files:**
+- `scripts/review_links/serve.py`, `scripts/review_links/console.py`, `scripts/review_links/accounts_page.py` — endpoint, validation and form state.
+- `scripts/agents/set_model.py`, `scripts/accounts/accounts.py` — test-member move proof and cleanup log.
+- `scripts/astra/design_roles.py`, `scripts/hooks/codex_hooks.py` — fixture variable.
+- `scripts/review_links/test_serve.py`, `scripts/review_links/test_accounts_page.py`, `scripts/hooks/test_codex_hooks.py` — regressions.
 
-- `scripts/review_links/serve.py` — impl owns routing and field validation.
-- `scripts/review_links/console.py` — impl owns actual and desired state.
-- `scripts/review_links/accounts_page.py` — impl owns the form controls, styles and receipt words.
-- `scripts/review_links/test_accounts_page.py` — test owns shared form and receipt assertions.
-- `scripts/review_links/test_serve.py` — test owns HTTP integration regressions.
-- `docs/as-built/accounts.md` — impl owns the as-built lines for the page options when the form goes live.
-- `scripts/astra/design_roles.py`, `scripts/hooks/codex_hooks.py`, `scripts/hooks/test_codex_hooks.py` — test owns the fixture variable rename.
-
-**Workers:** 2 writers
-
-- `impl` — hub: `scripts/review_links/serve.py`. Own endpoint and console integration.
-- `test` — opens as impl. Own the browser checks, control table, and HTTP regression tests.
-
-**Constraints from prior phases:** Use the controller from gomez phase 2 and the shared form from Phase 4. Their request and proof fields form the integration boundary. These are on `familyplan-worktree` before this phase starts: gomez phase 2.
-Phase 4 renders the job rows from the legacy `assignments` and `design_roles` sections (`accounts_page.py:2159`); Phase 8 removes that read. `test_accounts_page.py` imports `assert_shared_switches` from `scripts/review_links/setting_controls_test_support.py`.
-
-**Acceptance gate:** Run `./scripts/lib/py -m unittest scripts.review_links.test_serve scripts.review_links.test_accounts_page` and the affected gate. Exercise every target and the existing account-only submission through HTTP. Test the normal Accounts GET with and without the move controls. Test failed, unconfirmed and proved rows after a reload, including proof for the wrong account, profile or revision. Test an intervening registry edit after a next-job save and after override removal. Test an idle named profile through Accounts and the CLI, and verify that a running job keeps its original profile. Recheck the full control table on one revision through the private HTTP deployments, with evidence for every row. Before any form change, shoot the live Accounts card and move dialog on the phase start revision as the baseline for existing account controls. Name the location of the control table and shots in the checkpoint notice; Phase 6 uses that table.
+**Binds later work:**
+- Phase 10 builds the move form and adds the request record to the family-switch path.
+- The control table and before shots are in the phase 5 run folder (`control_table.md`, `mockup/`).
 
 ### Phase 6 — Run the six-role acceptance pilot  · status: todo
 
@@ -471,6 +453,10 @@ Phase 5 connects the endpoint and its recovery. This phase changes the live page
 **Files:** `scripts/review_links/accounts_page.py`, `scripts/review_links/test_accounts_page.py`, `scripts/review_links/test_serve.py`, `scripts/agents/set_model.py`, `scripts/agents/stop_resume.py`, `docs/as-built/accounts.md`.
 
 **Acceptance gate:** Run `./scripts/lib/py -m unittest scripts.review_links.test_serve scripts.review_links.test_accounts_page` and the affected gate. Recheck the full control table at 1400 × 900 against the approved mockup.
+
+### Phase 9 — Write the pilot launch code  · status: todo
+
+The code of wednesday Phase 7, specs 2, 3, 4, 5, 8, 9 and 11 (part F, showrunner ruling Dec 7 10:09). The Work Order is in `docs/plans/item1716-plan-wednesday.md` Phase 7. It runs on branch `morticia-pf` from wednesday's Phase 5 join `c6b6802660`. wednesday keeps the live pilot.
 
 ## Sequencing
 

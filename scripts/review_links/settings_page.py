@@ -407,13 +407,13 @@ def render(root: Path, config: conf.ConfigRead, token: str) -> bytes:
 
 
 def _document(content: str, script: str = "") -> bytes:
-    return ('''<!doctype html><html lang="en"><head><meta charset="utf-8">
+    return page_frame.complete_detail(('''<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Settings</title><style>'''
             + console_theme.CSS + page_frame.STYLE + '</style>' + record_table.STYLE + '<style>'
             + setting_controls.STYLE + STYLE
             + '</style></head><body><main><h1 class="page-title">Settings</h1>'
             + content + '</main><script>' + script
-            + page_frame.CONSOLE_READY_SCRIPT + '</script></body></html>').encode("utf-8")
+            + page_frame.CONSOLE_READY_SCRIPT + '</script></body></html>').encode("utf-8"))
 
 
 STYLE = '''
@@ -568,7 +568,7 @@ SCRIPT = r'''
 })();
 '''
 
-UNLOCK_SCRIPT = r'''
+UNLOCK_SCRIPT = page_frame.DETAIL_END_SCRIPT + r'''
 (() => {
  const root=document.getElementById('github-unlock-days'), go=document.getElementById('github-unlock-go');
  if(!root || !go) return;
@@ -580,7 +580,7 @@ UNLOCK_SCRIPT = r'''
   try{
    const response=await fetch(location.href,{cache:'no-store'});
    if(!response.ok) throw new Error('Settings could not be read.');
-   const page=new DOMParser().parseFromString(await response.text(),'text/html');
+   const page=new DOMParser().parseFromString(await readCompleteDetail(response,'Settings could not be read.'),'text/html');
    const machines=page.querySelector('#github-unlock .unlock-machines');
    if(!machines) throw new Error('GitHub unlock could not be read.');
    if(read===newestRead) card.querySelector('.unlock-machines').replaceWith(machines);

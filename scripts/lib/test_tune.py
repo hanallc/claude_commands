@@ -18,7 +18,7 @@ from unittest import mock
 from scripts.lib import conf, live_settings, main_publish, main_push_lock, models_registry, tune, waiting_rows
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_main_publish import PublicationTestCase, pending_rows
-from scripts.production import promotion, staff
+from scripts.production import change_review, promotion, staff
 
 SCRIPT = Path(__file__).with_name("tune.py")
 
@@ -634,9 +634,11 @@ class TuneTests(PublicationTestCase):
         with mock.patch.dict(os.environ, repo.env, clear=True), \
                 mock.patch.object(live_settings, "publish", side_effect=publish_under_hold), \
                 mock.patch.object(models_registry, "publish_pending", return_value=False), \
+                mock.patch.object(change_review, "git_step_timeout", return_value=300.0), \
                 redirect_stdout(io.StringIO()) as output:
             tip = repo.head()
-            published = promotion.publish_legacy_main(repo.checkout, tip, lambda _approved: None)
+            published = promotion.publish_legacy_main(repo.checkout, tip, lambda _approved: None,
+                                                      repo.checkout / "production.md")
         self.assertEqual(published, promotion.PublishedMain(tip))
         self.assertEqual(contended, [True])
         self.assertIn("settings: ok — main: pushed; mac: pulled", output.getvalue())
@@ -651,8 +653,10 @@ class TuneTests(PublicationTestCase):
         with mock.patch.dict(os.environ, repo.env, clear=True), \
                 mock.patch.object(live_settings, "publish", side_effect=main_publish.Refusal("main: rejected")), \
                 mock.patch.object(models_registry, "publish_pending", return_value=False), \
+                mock.patch.object(change_review, "git_step_timeout", return_value=300.0), \
                 redirect_stdout(io.StringIO()) as output:
-            published = promotion.publish_legacy_main(repo.checkout, tip, lambda _approved: None)
+            published = promotion.publish_legacy_main(repo.checkout, tip, lambda _approved: None,
+                                                      repo.checkout / "production.md")
         self.assertEqual(published, promotion.PublishedMain(tip))
         self.assertIn("settings: warning — settings not on main yet: main: rejected; the notes timer tries again",
                       output.getvalue())

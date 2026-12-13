@@ -96,7 +96,7 @@ On December 4, 33 account moves succeeded, with a 31.9-second median and a 116.1
 - Conditional edits: `prepare_profile_edit(role, owner, task, snapshot, replacement)` and `apply_profile_edit(edit, current_owner)`; `prepare_group_profile_edit(targets, snapshot, changes, *, role)` and `apply_group_profile_edit(edit)`. They check row values, fallbacks and owner under the registry lock. Group edits also check named override rows (`is_named_profile_key(key, role)`). A retry confirms an already published edit. A running merge returns an unconfirmed result and writes nothing.
 - `agents set-model ROLE MODEL [EFFORT]` accepts `--member`, `--account`, `--request-id`, `--preview-id`, `--dry-run` and `--remove-override`. A dry run makes zero writes, publications, native actions or sends. The preview ID binds scope, request ID, the selected key, the stable owner identity (staff ID or ad hoc name) and the frozen revisions; a retry reuses the same request and preview IDs. In both formats, `--request-id`, `--preview-id` or `--dry-run` selects the preview path and the conditional save; a plain group edit uses the ordinary save.
 - Preview reads the workers pool authority in memory with `read_authoritative_role_map()`, without the cache write or cached fallback. An unreachable authority reports an unverified account and refuses submission. `profile_preview_account` checks an explicit label against the authority’s selection.
-- `quota_alert.codex_work(assignments, *, switchable_only=False)` counts canonical `[roles]` workers as Codex work; the automatic switch passes `switchable_only=True`.
+- `quota_alert.codex_work(assignments)` counts canonical `[roles]` workers as Codex work. List 2399 removed the automatic switch and its `switchable_only` argument.
 
 **Files:**
 - `scripts/lib/models_registry.py` — snapshots, owner types, resolvers and conditional edits.
@@ -374,7 +374,7 @@ Phase 5 supplies named launch and clone readers. morticia phase 2 protects named
 
 **Constraints from prior phases:** Phases 1 and 5 and morticia phase 2 already consume the approved structure. Use Phase 1’s compare-and-swap API and morticia phase 2’s rename and transfer protection. These are on `familyplan-worktree` before this phase starts: morticia phase 2.
 
-- **Quota switch.** `codex_work(assignments, *, switchable_only=False)` at `scripts/whoami/quota_alert.py:1117` counts canonical `[roles]` workers as Codex work. The automatic switch at line 1239 passes `switchable_only=True`, so canonical-only work never starts a switch. Spec 1 replaces that switch with manual family selection.
+- **Quota switch.** List 2399 removed the automatic Codex-to-Claude switch. `codex_work(assignments)` in `scripts/whoami/quota_alert.py` counts canonical `[roles]` workers as Codex work. A role moves family only by hand.
 - **Readers.** Phase 1 readers already accept `[roles]` rows. Live `config/models.conf` has no `[roles]` section before this phase publishes.
 - **Group edits.** `prepare_group_profile_edit(targets, snapshot, changes, *, role)` checks named override rows under the registry lock (`is_named_profile_key`). In both formats, `--request-id`, `--preview-id` or `--dry-run` selects the preview path and the conditional save; a plain group edit uses the ordinary save.
 - **Native effort.** Phase 5 adds the role profile type with an explicit native-default effort. Worker launches use it.
@@ -523,3 +523,66 @@ Phase 1 reads both registry formats. This phase needs no code from Phase 5, mort
 **Constraints from prior phases:** Phase 6 spec 16 later moves the operator writers to `[roles]` and `[role_service_tiers]` after migration. This phase changes only what a write does while a `[roles]` row decides. No merged change may alter how live roles work.
 
 **Acceptance gate:** In a private `[roles]` configuration, run each write form: bare family, bare agent, function family, function family with agent, `function.subtask` pair in the same and the other family, and a tier. After each write, require the resolved profile to match the reported result, or require a refusal that names the deciding row. Run the same forms in the installed format and require output and file bytes identical to `origin/main`. Run `bash scripts/agents/test_models_config.sh`, `./scripts/lib/py -m unittest scripts.accounts.test_refusal_watch` and the affected gate.
+
+### Phase 10 — Role settings file in nate's approved form  · status: in progress
+
+**Depends on:** List 2399 "form ok" (nate, 2026-12-08 12:28 PST). Approved page: http://100.103.14.30:8765/610b9a/role-settings-file-draft.html
+**Waits for:** 10b waits for pugsley 6e (removal of the automatic Codex-to-Claude move) on main. 10a does not wait.
+**Replaces:** the Phase 6 `role.model` form (`[roles] role[.instance].setting`). Phase 6 parts 6d, 6e and 6f are cancelled (List 2399, 08:49 PST). Do not build the publication candidate on the `role.model` form.
+
+**The approved form.**
+
+```ini
+[roles]
+producer=claude:fable:medium, codex:astra:medium
+showrunner=claude:opus:high, codex:sol:high
+unit=claude:opus:medium
+worker=codex:sol:high, claude:opus:high
+designer=codex:astra:xhigh
+design_reviewer=codex:astra:xhigh
+
+[compact_windows]
+producer=383000
+showrunner=283800
+unit=283800
+```
+
+The model catalogs, `[claude.context]` and `[producer_creations]` stay. These leave the file: `[assignments]`, `[producer_defaults]`, `[production.*]`, `[design_roles.codex]`, `[direct.*]`.
+
+#### Work Order 10a — grammar, reader, migration and writers
+
+**Goal:** Read and write the approved form. Convert both installed forms. Remove the `role.model` reader.
+
+**Spec:**
+
+1. **Row keys in `[roles]`.** `role` is the default. `role.<name>` is one named instance; encode the name as main does today, with one literal slash between a namesake unit's parent and name. A worker has no name: `worker.<staff id>` is one worker. `worker.<kind>` (`implement`, `test`, `fix`, `review`) is an exception row; the file has none now.
+2. **Row values.** One entry `family:model:effort`, or two entries separated by a comma. The two entries have different families. The first entry is in use.
+3. **Resolution.** A named row, then the role row. For a worker: the staff ID row, then the kind row, then `worker`. An absent row inherits.
+4. **Settings sections.** `[compact_windows]` and `[service_tiers]` use the `[roles]` keys and the same resolution. A compact window applies to a Claude entry. A service tier applies to a Codex entry.
+5. **CLI family.** `cli.conf` gets one `<tool>.family=claude|codex` row per tool that has family model rows. It replaces `[assignments] cli`.
+6. **Move to the other family.** With two entries, the move puts the other entry first. With one entry, the move puts the new entry first and keeps the old entry second. The new entry comes from the model the move names. When the move names no model, do what main does today for an absent alternate-family row. Add no new refusal of a move.
+7. **Writers.** `/default_models`, `agents set-model`, `/showrunner:effort` and `agents rename` write the approved form when the installed file has it. On an installed file in the old `[assignments]` form, writers keep that form until publication. No merged change may alter how live roles work.
+8. **Rename.** `agents rename` renames the `role.<name>` rows of the member. Add a test that fails when the rename leaves the old row.
+9. **Migration.** One pure converter from each installed form to the approved form: the old `[assignments]` form with `cli.conf`, and the Dec 8 `role.model` form. Values equal the input values. Kinds that differ from the shared worker value become exception rows. The publication (needs nate's own go) applies the two approved value edits: the Codex entries for producer and showrunner, and the drop of the Claude review effort `xhigh`.
+10. **Remove the `role.model` reader completely.** Only the converter reads that form. Remove `[role_service_tiers]` and the `.model`, `.service_tier` and `.compact_window` key suffixes from every reader and writer.
+11. **Tests.** Use private fixtures only. No test reads `config/models.conf` or `config/cli.conf` of the repository. Cover each key form, both value forms, resolution, both moves, rename, both converters and the old-form byte equality with `origin/main`.
+12. **Docs.** Make `config/README.md`, `docs/as-built/agent-registry.md`, `commands/default_models.md` and `commands/set_model.md` state the approved form.
+
+**Files:**
+
+- `scripts/lib/registry_rows.py`, `scripts/lib/models_registry.py`, `scripts/agents/models_config.sh` — key grammar, reader, converter and writers.
+- `scripts/agents/default_models.sh`, `scripts/agents/set_model.py`, `scripts/agents/member_launch.py`, `scripts/agents/session_types.py` — writers and launch readers.
+- `scripts/lib/autocompact.py`, `scripts/lib/live_settings.py`, `scripts/production/staff.py`, `scripts/production/add_unit.py`, `scripts/production/add_showrunner.py`, `scripts/astra/astra_roles.py`, `scripts/astra/design_roles.py`, `scripts/review_links/accounts_page.py`, `scripts/accounts/accounts.py` — other readers.
+- Their tests and `scripts/lib/fixtures/role_migration/`.
+- `config/README.md`, `docs/as-built/agent-registry.md`, `commands/default_models.md`, `commands/set_model.md`.
+- `config/models.conf` and `config/cli.conf` do not change. Publication is a separate step with nate's go.
+
+**Acceptance gate:** Both converters give the approved form from private copies of today's live files and of the Dec 8 form. Every role and worker kind resolves to the same family, model, effort, tier and window before and after conversion. Old-form output and file bytes equal `origin/main`. `bash scripts/agents/test_models_config.sh` and the affected gate pass.
+
+#### Work Order 10b — quota readers after the removal
+
+**Goal:** After pugsley 6e is on main, merge main and make the remaining quota readers (`scripts/whoami/quota_alert.py`) read the approved form. Same tests and gate as 10a.
+
+**Workers:** 1 writer (`impl`), 1 read-only reviewer.
+
+**End time:** 23:00 PST 2026-12-08 for 10a and 10b, gated and reviewed, if 6e is on main by 19:00 PST.

@@ -31,7 +31,7 @@ from threading import Lock
 from typing import cast
 
 from scripts.astra import astra_work, design_roles  # noqa: E402
-from scripts.herdr import herdr, herdr_types, pane_launch
+from scripts.herdr import herdr, herdr_types, pane_launch, worker_panes
 from scripts.lib import file_lock, unit_runs
 from scripts.agents import remote
 from scripts.production import staff, worker, worker_admission
@@ -240,7 +240,8 @@ def run_review(review: Path, prompt: str, log: Path, *, cwd: Path | None = None,
             documents += evidence.documents
         return fresh_review(folder, prompt, (cwd or Path.cwd()).resolve(), route, documents=documents)
     target = "consultation-pane"
-    if isinstance(caller, staff.StaffRow) and caller.kind in ("unit", "showrunner"):
+    if (isinstance(caller, staff.StaffRow) and caller.kind in ("unit", "showrunner")
+            and isinstance(worker_panes.enrolled_worker_owner(caller), worker_panes.OrdinaryWorkerOwner)):
         target = "staff-worker"
     write_text_atomic(log.parent / "prompt.md", prompt)
     # Staff assign returns after submission. Consultation assign waits for the reply.

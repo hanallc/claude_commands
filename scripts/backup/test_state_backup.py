@@ -3,15 +3,17 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import chdir, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, chdir, closing, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from hashlib import sha256
 from io import BytesIO, StringIO
 import json
 import os
 import shutil
 from pathlib import Path
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -23,13 +25,15 @@ import unittest
 from unittest.mock import patch
 
 from scripts.accounts import accounts, moves, pane_moves, role_map, unit_watchdog
-from scripts.agents import catch_up, pane_record, stop_resume
+from scripts.agents import catch_up, pane_record, remote, restart, stop_resume
 from scripts.agents.stop_results import ClaudeUp, shutdown_state_root
+from scripts.aws_target import ledger
+from scripts.aws_target.ledger_test_support import install_cost_settings
 from scripts.backup import state_backup, state_backup_peer
 from scripts.backup.state_backup import ALERT_KEY, READ_BLOCK_SIZE, LastBackup, checksum_path
 from scripts.direct import pass_record, phase_reservation, progress_history
 from scripts.herdr import herdr, worker_panes
-from scripts.lib.atomic_file import prepared_replacement
+from scripts.lib.atomic_file import AtomicPublicationFailed, prepared_replacement
 from scripts.production import showrunners, staff, worker
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE
 
@@ -70,6 +74,38 @@ def submit_recovery_fixture(command: list[str], env: dict[str, str], *, capture:
     if check:
         completed.check_returncode()
     return completed
+
+
+class SwitchDestinationProofTests(unittest.TestCase):
+    def test_peer_publication_requires_saved_pane_proof(self) -> None:
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        operation = uuid4().hex
+        member, native, destination = (staff.StaffId(str(uuid4())) for _ in range(3))
+        row = staff.StaffRow(member, "producer", "i1716-gomez-8-peer-proof", staff.STAFF_ROOT,
+                             current_session=native, ownership=staff.RecordedOwnership(1, "claude", "natedev", fenced=True))
+        proof = staff.NativeOwnerStart("codex", "natedev", datetime.now(UTC))
+        owner = state_backup_peer.ProvedRestoreOwner(row, destination, proof, staff.SessionHome(directory))
+        fence = state_backup_peer.PeerRecoveryFence(operation, {member: 1}, frozenset())
+        journal = stop_resume.ProfileSwitchJournal(row, proof.started_at, stop_resume.ProfileSwitchStep.DESTINATION_PROVED,
+            pane="w1:p1", destination=destination, herdr_session="fixture", terminal_id="saved")
+        path = directory / "profile-switches" / moves.native_row_key(operation) / moves.native_row_key(member)
+        with (patch.object(state_backup_peer, "shutdown_state_root", return_value=directory),
+              patch.object(state_backup_peer, "_lock_local_recovery_members", return_value=nullcontext()),
+              patch.object(state_backup_peer, "_recheck_recovery_claims"),
+              patch.object(remote, "local_machine", return_value="natedev"),
+              patch.object(herdr, "shared_session", return_value="fixture"),
+              patch.object(herdr.Herdr, "command_terminal", return_value="replacement") as terminal,
+              patch.object(herdr.Herdr, "foreground_launch") as foreground,
+              patch.object(staff, "publish_switch_owner") as publish):
+            replace(journal, version=0).save(path)
+            with self.assertRaisesRegex(state_backup.BackupRefused, "no proved destination pane"):
+                state_backup_peer._publish_recovery_owner(owner, fence)  # pyright: ignore[reportPrivateUsage]
+            terminal.assert_not_called()
+            journal.save(path)
+            with self.assertRaisesRegex(state_backup.BackupRefused, "terminal does not match"):
+                state_backup_peer._publish_recovery_owner(owner, fence)  # pyright: ignore[reportPrivateUsage]
+        foreground.assert_not_called()
+        publish.assert_not_called()
 
 
 @final
@@ -156,11 +192,11 @@ remote = shlex.split(sys.argv[-1])
 if remote == ["true"]:
     sys.exit(0)
 if remote[:2] == ["$HOME/.claude/scripts/lib/py", "-c"]:
-    pane, native, family = remote[-3:]
+    session, pane, terminal, native, family = remote[-5:]
     fixtures = json.loads(Path(os.environ["FIXTURE_PEER_PROCESSES"]).read_text())
     proof = fixtures.get(pane)
-    assert "foreground_launch" in remote[2]
-    if proof is None or proof[:2] != [native, family]:
+    assert "ProfileSwitchPane" in remote[2]
+    if session != "fixture" or terminal != "terminal-" + pane or proof is None or proof[:2] != [native, family]:
         sys.exit(1)
     print(json.dumps(proof[2]))
     sys.exit(0)
@@ -207,6 +243,11 @@ with open(os.environ["FIXTURE_SEND_LOG"], "a", encoding="utf-8") as log:
         path = self.source / name
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_bytes(contents)
+
+    def put_ledger(self, description: str = "fixture") -> None:
+        book = ledger.CostLedger(self.source)
+        book.record_inventory(ledger.ResourceInventory(
+            0, (ledger.PricedResource("storage", Decimal(0)),), description))
 
     def replace_setting(self, name: str, old_line: str, new_line: str) -> None:
         path = self.root / "config" / name
@@ -264,8 +305,9 @@ with open(os.environ["FIXTURE_SEND_LOG"], "a", encoding="utf-8") as log:
             "cost-ledger.json", "charges/2026-01-15.json", "gate-trial-id.txt", "affinity/zone",
             "release-evidence/region/day/value", "hana/executions/id.txt", "paired-trials/day/run/result.json",
         )
-        for name in included + ("notes.txt", "charges/day/nested.json", "other/cost-ledger.json"):
+        for name in included[1:] + ("notes.txt", "charges/day/nested.json", "other/cost-ledger.json"):
             self.put(name)
+        self.put_ledger()
         self.put("paired-trials/day/run/launch.json", b"X-Amz-Signature=excluded")
         self.put("hana/executions/id.json", b"X-Amz-Credential=excluded")
         outside = self.root / "outside"
@@ -278,7 +320,7 @@ with open(os.environ["FIXTURE_SEND_LOG"], "a", encoding="utf-8") as log:
 
     def test_excluded_provider_locks_logs_and_markers_do_not_refuse_backup(self) -> None:
         self.replace_setting("state_backup.conf", "include.patterns = cost-ledger.json", "include.patterns = ** cost-ledger.json")
-        self.put("cost-ledger.json")
+        self.put_ledger()
         self.put("hana/unlisted.txt")
         for name in ("hana/provider/x.json", "release-evidence/worker.lock", "paired-trials/a/b/worker.log",
                      "worker.lock", "worker.log", "up", "gate-up", "unreachable_until"):
@@ -297,11 +339,111 @@ with open(os.environ["FIXTURE_SEND_LOG"], "a", encoding="utf-8") as log:
             self.assertEqual(set(self.backup()["manifest"]["files"]), {"paired-trials/a/b/result.json"})
         self.assertFalse(self.send_log.exists())
 
+    def test_backup_and_restore_pair_the_ledger_with_the_sqlite_snapshot(self) -> None:
+        now = int(datetime(2026, 1, 15, tzinfo=UTC).timestamp())
+        legacy = ledger.CostLedger(self.root / "legacy")
+        settings = self.root / "config" / "aws_target.conf"
+        install_cost_settings(settings)
+        legacy.record_inventory(ledger.ResourceInventory(now, (ledger.PricedResource("storage", Decimal(0)),), "fixture"))
+        request = ledger.GateReservation("closed", now, now + 3600, Decimal(1), Decimal(0),
+                                         ledger.GateRunning("i-closed"), region="us-east-2", instance_type="m7a.4xlarge")
+        with legacy.transaction() as state:
+            state.gate_reservations.extend((request, replace(request, attempt="pending", state=ledger.GateRunning("i-pending"))))
+        legacy.stage_gate_start(self.source, settings, now)
+        book = ledger.CostLedger(self.source)
+        name = ledger.GATE_BOOKING_HISTORY_NAME
+        replace_file = os.replace
+
+        def stop_ledger_replacement(source: Path, target: Path) -> None:
+            if target == book.path:
+                raise OSError("fixture publication stopped")
+            replace_file(source, target)
+
+        with closing(sqlite3.connect(self.source / name)) as live:
+            self.assertEqual(live.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
+            live.execute("BEGIN").close()
+            self.assertEqual(live.execute("SELECT count(*) FROM bookings").fetchone(), (0,))
+            book.resolve_gate("closed", ledger.GateTerminated(now + 600, "i-closed"), settings_path=settings)
+            before = book.path.read_bytes()
+            with patch.object(os, "replace", side_effect=stop_ledger_replacement):
+                with self.assertRaisesRegex(AtomicPublicationFailed, "fixture publication stopped"):
+                    book.resolve_gate("pending", ledger.GateTerminated(now + 600, "i-pending"), settings_path=settings)
+            self.assertEqual(book.path.read_bytes(), before)
+            self.assertGreater((self.source / (name + "-wal")).stat().st_size, 0)
+            last = self.backup()
+        self.assertEqual(set(last["manifest"]["files"]), {name, book.path.name})
+        directory = self.root / "restored"
+        result = self.command("restore", str(self.mac_folder / last["archive"]), "--into", str(directory))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        restored = ledger.CostLedger(directory)
+        self.assertEqual(restored.read_snapshot(), book.read_snapshot())
+        self.assertEqual([row.attempt for row in restored.read_open_gate_evidence().gate_reservations], ["pending"])
+        self.assertEqual(restored.read_gate_booking("closed"), book.read_gate_booking("closed"))
+        with closing(sqlite3.connect(directory / name)) as saved:
+            self.assertEqual(saved.execute("SELECT attempt FROM bookings ORDER BY booking_number").fetchall(),
+                             [("closed",), ("pending",)])
+
+        incomplete = self.root / "incomplete.tar.gz"
+        with tarfile.open(incomplete, "w:gz") as bundle:
+            bundle.add(book.path, arcname=book.path.name)
+        self.write_checksum(incomplete)
+        missing_history = self.root / "missing-history"
+        result = self.command("restore", str(incomplete), "--into", str(missing_history))
+        self.assertIn("the gate ledger and history do not match", result.stderr)
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse(missing_history.exists())
+
+    def test_restore_rejects_sqlite_history_from_another_ledger(self) -> None:
+        now = int(datetime(2026, 1, 15, tzinfo=UTC).timestamp())
+        legacy = ledger.CostLedger(self.root / "legacy")
+        settings = self.root / "config" / "aws_target.conf"
+        install_cost_settings(settings)
+        legacy.record_inventory(ledger.ResourceInventory(now, (ledger.PricedResource("storage", Decimal(0)),), "fixture"))
+        legacy.observe(ledger.InstanceObservation(now, "terminated", "fixture"))
+        legacy.stage_gate_start(self.source, settings, now)
+        other = self.root / "other"
+        legacy.stage_gate_start(other, settings, now)
+        name = ledger.GATE_BOOKING_HISTORY_NAME
+        archive = self.root / "wrong-history.tar.gz"
+        with tarfile.open(archive, "w:gz") as bundle:
+            bundle.add(self.source / legacy.path.name, arcname=legacy.path.name)
+            bundle.add(other / name, arcname=name)
+        self.write_checksum(archive)
+        destination = self.root / "wrong-history"
+        result = self.command("restore", str(archive), "--into", str(destination))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("the gate ledger and history do not match", result.stderr)
+        self.assertFalse(destination.exists())
+
+    def test_unreadable_ledger_cannot_hide_history_or_enter_a_restore(self) -> None:
+        book = ledger.CostLedger(self.source)
+        history = self.source / ledger.GATE_BOOKING_HISTORY_NAME
+        self.put(book.path.name, b'{"version": 3,')
+        with closing(sqlite3.connect(history)) as db:
+            db.execute("CREATE TABLE fixture(id INTEGER)").close()
+        result = self.command("run")
+        self.check_run_failed(result, "the cost ledger is unreadable")
+        archive = self.root / "unreadable.tar.gz"
+        with tarfile.open(archive, "w:gz") as bundle:
+            bundle.add(book.path, arcname=book.path.name)
+        self.write_checksum(archive)
+        destination = self.root / "restore"
+        result = self.command("restore", str(archive), "--into", str(destination))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("the cost ledger is unreadable", result.stderr)
+        self.assertFalse(destination.exists())
+
+    def test_backup_refuses_a_truncated_ledger_without_history(self) -> None:
+        self.put("cost-ledger.json", b'{"version": 3,')
+        self.check_run_failed(self.command("run"), "the cost ledger is unreadable")
+        self.assertFalse(self.ssh_log.exists())
+        self.assertFalse(self.last_path.exists())
+
     def test_second_run_is_unchanged_and_status_lists_last_copy(self) -> None:
         # The empty status starts the script itself, so the command line start keeps its test.
         empty = self.command_line("status")
         self.assertEqual((empty.returncode, empty.stdout, empty.stderr), (0, "no saved backup\n", ""))
-        self.put("cost-ledger.json")
+        self.put_ledger()
         last = self.backup()
         result = self.command("run")
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "unchanged\n", ""))
@@ -313,7 +455,7 @@ with open(os.environ["FIXTURE_SEND_LOG"], "a", encoding="utf-8") as log:
         self.assertEqual(status.stdout, f"{last['time']} {last['archive']} (1 archived)\n")
 
     def test_destination_changes_send_an_unchanged_manifest(self) -> None:
-        self.put("cost-ledger.json")
+        self.put_ledger()
         original = self.backup()
         self.replace_setting("state_backup.conf", "mac.folder = ~/backup folder/aws-state", "mac.folder = ~/new backup")
         new_folder = self.backup()
@@ -333,7 +475,7 @@ with open(os.environ["FIXTURE_SEND_LOG"], "a", encoding="utf-8") as log:
         self.assertEqual(self.ssh_log.read_text(encoding="utf-8").splitlines(), ["ssh", "ssh", "ssh"])
 
     def test_legacy_manifest_without_destination_sends_a_new_copy(self) -> None:
-        self.put("cost-ledger.json")
+        self.put_ledger()
         legacy = self.backup()
         del legacy["destination"]
         _ = self.last_path.write_text(json.dumps(legacy), encoding="utf-8")
@@ -371,12 +513,12 @@ with open(os.environ["FIXTURE_SEND_LOG"], "a", encoding="utf-8") as log:
             self.assertEqual(alert[alert.index("--key") + 1], ALERT_KEY)
 
     def test_lowercase_key_ids_do_not_match_the_exact_patterns(self) -> None:
-        self.put("cost-ledger.json", b"akia" + b"0" * 16 + b" ASIA" + b"a" * 16)
+        self.put_ledger("akia" + "0" * 16 + " ASIA" + "a" * 16)
         self.assertIn("cost-ledger.json", self.backup()["manifest"]["files"])
         self.assertFalse(self.send_log.exists())
 
     def test_mac_refuses_a_symlink_in_a_parent_folder(self) -> None:
-        self.put("cost-ledger.json")
+        self.put_ledger()
         redirected = self.root / "outside/aws-state"
         redirected.mkdir(parents=True)
         redirected.chmod(0o755)
@@ -387,7 +529,7 @@ with open(os.environ["FIXTURE_SEND_LOG"], "a", encoding="utf-8") as log:
         self.assertEqual(stat.S_IMODE(redirected.stat().st_mode), 0o755)
 
     def test_interrupt_before_archive_rename_leaves_only_the_checksum(self) -> None:
-        self.put("cost-ledger.json")
+        self.put_ledger()
         self.write_program(self.root / "bin/mv", """
 import os
 import signal
@@ -424,7 +566,7 @@ os.execvp("mv", sys.argv)
         self.assertFalse(self.last_path.exists())
 
     def test_mac_checksum_mismatch_alerts_without_saving_last_and_success_retires_alert(self) -> None:
-        self.put("cost-ledger.json")
+        self.put_ledger()
         self.env["FIXTURE_BAD_MAC_DIGEST"] = "1"
         self.env["FIXTURE_REQUIRE_PENDING_ALERT"] = "1"
         self.check_run_failed(self.command("run"), "the Mac SHA-256 does not match")
@@ -440,11 +582,12 @@ os.execvp("mv", sys.argv)
         self.assertFalse((self.state / "alert-pending").exists())
 
     def test_changed_run_keeps_earlier_archives(self) -> None:
-        self.put("cost-ledger.json", b"first")
+        self.put_ledger("first")
         first = self.backup()
         previous = self.mac_folder / first["archive"]
         earlier_contents = {path: path.read_bytes() for path in (previous, checksum_path(previous))}
-        self.put("cost-ledger.json", b"second")
+        ledger.CostLedger(self.source).record_inventory(ledger.ResourceInventory(
+            1, (ledger.PricedResource("storage", Decimal(1)),), "second"))
         second = self.backup()
         self.assertNotEqual(first["archive"], second["archive"])
         self.assertEqual({path.name for path in self.mac_folder.iterdir()}, {
@@ -513,7 +656,8 @@ os.execvp("mv", sys.argv)
         self.assertEqual(list(self.source.iterdir()), [])
 
     def test_restore_round_trip_matches_manifest_and_keeps_files_private(self) -> None:
-        self.put("cost-ledger.json", b"ledger data")
+        inventory = ledger.ResourceInventory(0, (ledger.PricedResource("storage", Decimal(0)),), "fixture")
+        ledger.CostLedger(self.source).record_inventory(inventory)
         self.put("charges/2026-01-15.json", b"\x00line\n")
         last = self.backup()
         archive = self.mac_folder / last["archive"]
@@ -743,14 +887,14 @@ os.execvp("mv", sys.argv)
         self.assertFalse(self.send_log.exists())
 
     def test_aws_reports_ssh_status_five_as_a_transport_error(self) -> None:
-        self.put("cost-ledger.json")
+        self.put_ledger()
         self.env["FIXTURE_SSH_EXIT"] = "5"
         result = self.command("run")
         self.check_run_failed(result, "SSH to fixture-mac failed with status 5")
         self.assertEqual(result.stderr, "state_backup: SSH to fixture-mac failed with status 5\n")
 
     def test_aws_run_does_not_load_peer_recovery(self) -> None:
-        self.put("cost-ledger.json")
+        self.put_ledger()
         result = subprocess.run([sys.executable, "-c", """
 import sys
 from scripts.backup import state_backup
@@ -985,7 +1129,7 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
                 fenced = staff.authority_snapshot().by_id(row.id)
                 assert fenced is not None
                 stop_resume.ProfileSwitchJournal(fenced, now, stop_resume.ProfileSwitchStep.DESTINATION_PROVED,
-                    pane=row.id, destination=destinations[row.id]).save(switch / moves.native_row_key(row.id))
+                    pane=row.id, destination=destinations[row.id], herdr_session="fixture", terminal_id=f"terminal-{row.id}").save(switch / moves.native_row_key(row.id))
 
             real_import = progress_history.restore_assignment
             real_publish = staff.publish_switch_owner
@@ -1115,7 +1259,7 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
         assert row is not None
         path = shutdown_state_root() / "profile-switches" / moves.native_row_key(operation) / moves.native_row_key(member)
         stop_resume.ProfileSwitchJournal(row, started, stop_resume.ProfileSwitchStep.DESTINATION_PROVED,
-                                        pane=member, destination=destination).save(path)
+            pane=member, destination=destination, herdr_session="fixture", terminal_id=f"terminal-{member}").save(path)
         return path
 
     def stop_switch_fixture(self, operation: str, started: datetime, members: tuple[staff.StaffRow, ...]) -> None:
@@ -1374,7 +1518,8 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
                     self.assertEqual((owner.native_session, owner.generation), (destination, 2))
                     if not crosses_hosts:
                         self.assertFalse(self.ssh_log.exists())
-                        foreground.assert_called_once_with(row.id, destination, proof.family)
+                        pane = restart.ProfileSwitchPane("fixture", row.id, f"terminal-{row.id}")
+                        foreground.assert_called_once_with(pane, destination, proof.family)
                     else:
                         self.assertTrue(self.ssh_log.is_file())
                         self.assertEqual(foreground.call_count, 1)
@@ -1651,7 +1796,8 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
 
         started_move = ClaudeUp(unrelated.current_session, "private-move-pane", "claude2")
 
-        def start_private_move(move: pane_moves.WorkerMove, hold: worker_panes.WorkerLockHold, *, test_move: bool) -> ClaudeUp:
+        def start_private_move(move: pane_moves.WorkerMove, hold: worker_panes.WorkerLockHold,
+                               _claim_renewals: ExitStack, *, test_move: bool) -> ClaudeUp:
             self.assertTrue(test_move)
             self.assertEqual(move.row.id, unrelated.id)
             self.assertTrue(hold.owns(unrelated))
@@ -1963,10 +2109,11 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
             unit_destination = staff.StaffId(str(uuid4()))
             switch = shutdown_state_root() / "profile-switches" / moves.native_row_key(operation)
             journal = stop_resume.ProfileSwitchJournal(current, now, stop_resume.ProfileSwitchStep.DESTINATION_PROVED,
-                                                       pane="review-pane", destination=destination)
+                pane="review-pane", destination=destination, herdr_session="fixture", terminal_id="terminal-review-pane")
             journal.save(switch / moves.native_row_key(reviewer.id))
             stop_resume.ProfileSwitchJournal(director, now, stop_resume.ProfileSwitchStep.DESTINATION_PROVED,
-                pane="director-pane", destination=unit_destination).save(switch / moves.native_row_key(unit.id))
+                pane="director-pane", destination=unit_destination,
+                herdr_session="fixture", terminal_id="terminal-director-pane").save(switch / moves.native_row_key(unit.id))
             shutil.rmtree(source)
             archive = self.peer_archive(2)
             revision = state_backup_peer.read_revision(archive)
@@ -2031,9 +2178,10 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
 
             destination_observed = False
 
-            def observe_destination(pane: str, _destination: staff.StaffId, _family: staff.NativeFamily) -> str:
+            def observe_destination(pane: restart.ProfileSwitchPane, _destination: staff.StaffId,
+                                    _family: staff.NativeFamily) -> str:
                 nonlocal destination_observed
-                if pane == journal.pane:
+                if pane.pane == journal.pane:
                     destination_observed = True
                 return str(home)
 
@@ -2167,7 +2315,8 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
                 fenced = membership.by_id(member.id)
                 assert fenced is not None
                 stop_resume.ProfileSwitchJournal(fenced, datetime.now(UTC), stop_resume.ProfileSwitchStep.DESTINATION_PROVED,
-                    pane=member.id, destination=staff.StaffId(str(uuid4()))).save(switch / moves.native_row_key(member.id))
+                    pane=member.id, destination=staff.StaffId(str(uuid4())),
+                    herdr_session="fixture", terminal_id=f"terminal-{member.id}").save(switch / moves.native_row_key(member.id))
             imported = self.command(*restore)
             self.assertEqual(imported.returncode, 0, imported.stderr)
             self.assertIn("prepared", imported.stdout)

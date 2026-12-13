@@ -512,6 +512,11 @@ class SnapshotCodecTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             _ = codec.parse_snapshot_value({**saved, "kind": "NatedevHeld"}, records.BehindHead)
 
+    def test_a_saved_mac_queue_route_reads_as_a_macos_route(self) -> None:
+        # A nightly Mac run that waits across the List 2602 reload saved this route; it must still read.
+        saved: dict[str, object] = {"kind": "MacQueueRoute", "target": "mac"}
+        self.assertEqual(codec.parse_snapshot_value(saved, target_config.StepRoute), target_config.MAC_ONLY)
+
     def test_gpu_capacity_wait_keeps_its_shape_in_a_field_with_no_wait_behind_the_head(self) -> None:
         waiting = wait_reply(records.NeedsMemory()).snapshot
         decision = replace(waiting.decision, gpu=records.GpuSlotWait(1, 1))

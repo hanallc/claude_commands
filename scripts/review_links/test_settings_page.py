@@ -32,7 +32,7 @@ UNLOCK_REFRESH_PROBE = b"""<script>
    if(url===location.href){
     requested=options.cache;
     return {ok:true,text:async()=>'<section id="github-unlock"><ul class="unlock-machines">'
-     +'<li><time datetime="2026-12-06">Dec 6</time></li></ul></section>'};
+     +'<li><time datetime="2026-12-06">Dec 6</time></li></ul></section>'+studioDetailEnd};
    }
    if(options?.method==='POST'){
     const choice=new URLSearchParams(options.body).get('value');

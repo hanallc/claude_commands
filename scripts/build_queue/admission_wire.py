@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Literal, TypeVar, cast
 from scripts.build_queue import snapshot_codec as codec
 from scripts.build_queue.execution_identity import RunIdentity as RunIdentity
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.build_queue.admission_jobs import (GATE_JOB_NOT_RECORDED, GateJobNotRecorded, NotVerifyCall,
+from scripts.build_queue.admission_jobs import (GATE_JOB_NOT_RECORDED, GateJobNotRecorded, ItemRecord, NotVerifyCall,
     StepJob, VerifyStep)
 from scripts.build_targets import target_config
 
@@ -185,6 +185,7 @@ class RunPlace:
     # The caller of the run's first step. A kept place of the run names it.
     session_id: str = field(default="", kw_only=True)
     folder: str = field(default="", kw_only=True)
+    item: ItemRecord | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -201,6 +202,7 @@ class Identity:
     gate_targets: placement.GateTargets | None = field(default=None, kw_only=True)
     # The waiting runs of the unit that this new run replaces; it takes the earliest of their places (List 590).
     replaces: tuple[RunIdentity, ...] = field(default=(), kw_only=True)
+    item: ItemRecord | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -291,6 +293,7 @@ class ServiceEstimateRequest(CallerCode):
     route: target_config.StepRoute = field(default_factory=lambda: records.DIRECT_CARGO, kw_only=True)
     # An older client sends no job start, and the service reads that as NoJobStart.
     job_start: records.CiJobStart = field(default_factory=_no_job_start, kw_only=True)
+    item: ItemRecord | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -421,6 +424,53 @@ class ServiceReloadRequest(CallerCode):
     request_id: str
     session: str
     words: str
+
+
+@dataclass(frozen=True)
+class MachinePermissionRequest(CallerCode):
+    """A producer pins the next run of one staff member to one machine until a time (List 2602)."""
+    request_id: str
+    member: str
+    machine: str
+    until: float
+    words: str
+
+
+@dataclass(frozen=True)
+class MachinePinRequest(CallerCode):
+    """verify.sh asks which machine a producer pinned the caller's next run to (List 2602)."""
+    request_id: str
+
+
+@dataclass(frozen=True)
+class MachinePermission:
+    """A producer pins one run of a staff member to one machine (List 2602).
+
+    The next run of the member takes the permission before `until`. Later steps of that run keep the pin until the run ends.
+    """
+    member_id: str
+    member: str
+    producer: str
+    machine: str
+    words: str
+    until: float
+    run: RunIdentity | NoRun = NO_RUN
+
+
+@dataclass(frozen=True)
+class StepResult:
+    """A completed step of a run: its command kind, its target, and its exit status (List 2602)."""
+    step: str
+    target: str
+    macos: bool
+    status: int
+
+
+@dataclass(frozen=True)
+class RunSteps:
+    """The completed steps of one run. The queue reads them to prove a step fact (List 2602)."""
+    run: RunIdentity
+    steps: tuple[StepResult, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -562,12 +612,29 @@ REPLACED_REASON = "a newer run of this unit took its place"
 # A withdrawn run records itself as the run that took its place, so this reason needs no saved field (List 590).
 WITHDRAWN_REASON = "its unit withdrew this waiting run"
 # A refusal under the List 845 rule starts with this text; the client prints it as a rule, not an outage.
-NAMED_MACHINES_RULE = "List 845: a named machine needs a showrunner."
+# nate via bob, Dec 9 08:44 HKT (List 2602): one line, first, so the refusal never reads as a missing argument.
+NAMED_MACHINES_RULE = "You may not ask for a machine; only a producer can authorize a named machine."
 
 
 @dataclass(frozen=True)
 class Ok:
     """The reply confirms that the request succeeded."""
+
+
+@dataclass(frozen=True)
+class MachinePermissionGranted:
+    """The reply names the member, the machine and the time at which the permission ends if no run uses it."""
+    member: str
+    machine: str
+    until: float
+
+
+@dataclass(frozen=True)
+class MachinePin:
+    """The machine a producer pinned the caller's next run to; empty when no permission waits (List 2602)."""
+    machine: str
+    producer: str = ""
+    words: str = ""
 
 
 @dataclass(frozen=True)
@@ -612,6 +679,9 @@ class PlacementRequest(CallerCode):
     # Where the caller lets the step run. The queue stores it on the waiter for the Builds page.
     route: target_config.StepRoute = target_config.ANY_ELIGIBLE_TARGET
     plan: records.StepPlan | records.NoStepPlan = field(default_factory=lambda: records.NoStepPlan(), kw_only=True)
+    # True when the caller asked for any machine and the route is local only because the configuration excluded
+    # every other machine at the ask. The queue reads those machines again at each pass (List 2602).
+    local_from_configuration: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -780,6 +850,7 @@ class Assignment:
     provider_diagnostics: tuple[placement.BusyProviderDiagnostic, ...] = ()
     mac_disk_exclusions: tuple[str, ...] = ()
     hana_image_stale: bool = False
+    item: ItemRecord | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -790,6 +861,7 @@ class LocalPlacementGranted:
     provider_diagnostics: tuple[placement.BusyProviderDiagnostic, ...] = ()
     mac_disk_exclusions: tuple[str, ...] = ()
     hana_image_stale: bool = False
+    item: ItemRecord | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -798,6 +870,7 @@ class FirstAuthorization:
     assignment: placement.PlacementAssignment
     claim: placement.ProviderClaimReference
     sidecar: str = ""
+    item: ItemRecord | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -814,12 +887,12 @@ Request = (VerifyRunSlotRequest | ServiceEstimateRequest | AdmitRequest | Launch
            | ReleaseRequest | WidthRequest | ParentGateTargets | ViewRequest
            | BuildHistoryRequest | ExplainRequest | MineRequest | PrioritySetRequest | PriorityClearRequest
            | QueueMoveRequest | QueueUndoRequest | KeptPlaceEndRequest | ServiceReloadRequest | RunWithdrawRequest
-           | TokenWaitRequest | EndStepPlanRequest
+           | MachinePermissionRequest | MachinePinRequest | TokenWaitRequest | EndStepPlanRequest
            | PlacementRequest | PlacementStatusRequest | ClaimFailure | ConsumePermission | ExecutionReport
            | SettlementRequest | PrerequisiteReport | CancelPlacement)
 
 Reply = (VerifyRunSlotWaiting
-         | Wait | RunnerAdmitted | Admitted | LaunchAdmitted | Refused | Ok | BuildHistoryReply
+         | Wait | RunnerAdmitted | Admitted | LaunchAdmitted | Refused | Ok | MachinePermissionGranted | MachinePin | BuildHistoryReply
          | PlacementWait | Assignment | LocalPlacementGranted | FirstAuthorization | DispatchStatus | PlacementStatusReply
          | QueueMoved | QueueMoveConflict)
 
@@ -832,6 +905,7 @@ _REQUESTS: dict[str, type] = {
     "build_history": BuildHistoryRequest, "mine": MineRequest,
     "queue_move": QueueMoveRequest, "queue_undo": QueueUndoRequest, "kept_place_end": KeptPlaceEndRequest,
     "service_reload": ServiceReloadRequest, "run_withdraw": RunWithdrawRequest,
+    "machine_permission": MachinePermissionRequest, "machine_pin": MachinePinRequest,
     "end_step_plan": EndStepPlanRequest,
     "priority_set": PrioritySetRequest, "priority_clear": PriorityClearRequest, "token_wait": TokenWaitRequest,
     "placement": PlacementRequest, "placement_status": PlacementStatusRequest, "claim_failure": ClaimFailure,
@@ -844,6 +918,7 @@ REPLY_TYPES: dict[str, type] = {
     "wait": Wait, "runner_admitted": RunnerAdmitted, "admitted": Admitted, "launch_admitted": LaunchAdmitted,
     "queue_moved": QueueMoved, "queue_move_conflict": QueueMoveConflict,
     "build_history": BuildHistoryReply, "refused": Refused, "ok": Ok,
+    "machine_permission_granted": MachinePermissionGranted, "machine_pin": MachinePin,
     "placement_wait": PlacementWait, "assignment": Assignment,
     "first_authorization": FirstAuthorization, "dispatch_status": DispatchStatus,
     "local_placement_granted": LocalPlacementGranted, "placement_status": PlacementStatusReply,
@@ -906,10 +981,15 @@ def _write_wire_record(value: object) -> object:
               for key, item in cast(dict[str, object], value).items()}
     if "gate_targets" in record and record["gate_targets"] is None:
         del record["gate_targets"]
+    if "item" in record and record["item"] is None:
+        del record["item"]
     if record.get("kind") not in _WIRE_SHAPED_KINDS:
         return record
     if record.get("plan") == {"kind": "NoStepPlan"}:
         del record["plan"]
+    # An older reader has no List 2602 mark; a route that the caller chose leaves it out.
+    if record.get("kind") == "PlacementRequest" and record.get("local_from_configuration") is False:
+        del record["local_from_configuration"]
     if (record.get("kind") in ("AdmitRequest", "ServiceEstimateRequest")
             and record.get("route") == codec.snapshot_value(records.DIRECT_CARGO)):
         del record["route"]

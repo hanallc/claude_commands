@@ -504,6 +504,8 @@ class UnitPhasesTests(unittest.TestCase):
         def capacity_stop() -> subprocess.CompletedProcess[str]:
             from scripts.whoami import quota_state
 
+            faults = fixture_member("showrunner", name="fixture-faults")
+            _ = staff.move_duty(staff.Duty.SHOWRUNNER_FAULTS, faults.id)
             output, errors = io.StringIO(), io.StringIO()
             opened = worker_panes.OpenWorker(worker, "pane-1", "terminal-1", herdr.AgentStatus.WORKING)
             closed = worker_panes.ClosedWorker(worker)
@@ -521,13 +523,12 @@ class UnitPhasesTests(unittest.TestCase):
                   patch.object(worker_panes, "forget_restart"),
                   patch.object(message_send, "send", return_value=message_send.Result("sent", "fixture")),
                   patch.object(worker_capacity, "_send", return_value=True) as send,
-                  patch.object(showrunners, "load_settings_from", return_value={"faults_to": "fixture-faults"}),
                   contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors)):
                 code = worker_capacity.main(arguments)
             if code == 1:
                 stop_row.assert_not_called()
                 self.assertEqual(observed.call_count, 1)
-                self.assertEqual(send.call_args_list, [call(member.id, ANY), call("fixture-faults", ANY)])
+                self.assertEqual(send.call_args_list, [call(member.id, ANY), call(f"staff:{faults.id}", ANY)])
                 self.assertIn(refusal.strip(), str(send.call_args_list))
             else:
                 stop_row.assert_called_once_with(worker, ANY, deadline=ANY)
@@ -1829,7 +1830,7 @@ class UnitPhasesTests(unittest.TestCase):
                 row: dict[str, object] = {"commit": "b" * 40, "production": "sdlc", "unit": "other", "phase": "delivery",
                     "landed": True, "step": "push", "state": "done", "detail": "", "time": recorded}
                 _ = path.write_text(json.dumps(row) + "\n")
-                self.assertIn("b" * 40, land_runs.last_results())
+                self.assertEqual(land_runs.last_results()["b" * 40]["time"], "")
                 rendered = self.blocks([member], {})
                 self.assertIn(("Now", "Delivery (delivery)",
                     "Checkpoint aaaaaaaaa at time not recorded; not in sdlc's merge line"), detail_rows(rendered, member.name))
@@ -2820,6 +2821,8 @@ class UnitPhasesTests(unittest.TestCase):
     def test_anomaly_keys_follow_the_joined_text_and_use_the_configured_window(self) -> None:
         config = self.root / "table-conf/production.conf"
         _ = write_config_fixture(config, "units_anomaly_repeat_minutes=2.5\n")
+        holder = fixture_member("producer", name="anomaly-recipient")
+        _ = staff.move_duty(staff.Duty.UNIT_ANOMALIES, holder.id)
         messages = (("anomaly: census took longer than 10 s", "anomaly: café unreadable"),
                     ("anomaly: census took longer than 10 s", "anomaly: café unreadable"),
                     ("anomaly: census took longer than 11 s", "anomaly: café unreadable"))
@@ -2860,11 +2863,12 @@ class UnitPhasesTests(unittest.TestCase):
         doc = self.root / "production.md"
         _ = doc.write_text("# Production\n- **Merge branch:** main\n")
         owner = fixture_member("showrunner", name="anomaly-owner", doc=staff.LiveDoc("natedev", doc))
+        _ = staff.move_duty(staff.Duty.UNIT_ANOMALIES, owner.id)
         member = fixture_member("unit", name="member", parent=owner.id)
         config = self.root / "config"
         config.mkdir()
         _ = write_config_fixture(config / "production.conf",
-                                 "unit_anomalies_to=fixture-director\nunits_anomaly_repeat_minutes=60\n")
+                                 "unit_anomalies_to=unit-anomalies\nunits_anomaly_repeat_minutes=60\n")
         _ = write_config_fixture(config / "user_zone.conf")
         def observed(*, record: staff.StaffSnapshot, running: object = None) -> tuple[session_staff.LabeledSession, ...]:
             self.assertEqual(record.by_id(member.id), member)
@@ -2906,7 +2910,7 @@ class UnitPhasesTests(unittest.TestCase):
         call = sender.call_args
         assert call is not None
         command = cast(list[str], call.args[0])
-        self.assertEqual(command[command.index("--to") + 1], "fixture-director")
+        self.assertEqual(command[command.index("--to") + 1], f"staff:{owner.id}")
         self.assertRegex(command[command.index("--key") + 1], r"^unit-anomalies:[0-9a-f]{12}$")
         self.assertEqual(command[command.index("--repeat-minutes") + 1], "60")
         message = command[command.index("--text") + 1]
@@ -2916,7 +2920,7 @@ class UnitPhasesTests(unittest.TestCase):
         self.assertEqual(len(extra), 1 if send_code else 0, output.getvalue())
         if send_code:
             self.assertEqual(extra, [
-                "anomaly: could not send unit anomalies to fixture-director: "
+                f"anomaly: could not send unit anomalies to staff:{owner.id}: "
                 + "stderr: fixture send failed fixture failure detail stdout: fixture delivery detail"
             ])
         self.assertEqual(staff.by_id(member.id), member)
@@ -2947,6 +2951,7 @@ class UnitPhasesTests(unittest.TestCase):
         doc = self.root / "production.md"
         _ = doc.write_text("# Production\n- **Merge branch:** main\n")
         owner = fixture_member("showrunner", name="failed-owner", doc=staff.LiveDoc("natedev", doc))
+        _ = staff.move_duty(staff.Duty.UNIT_ANOMALIES, owner.id)
         _ = fixture_member("unit", name="member", parent=owner.id)
         from scripts.production import session_staff
 
@@ -2971,6 +2976,8 @@ class UnitPhasesTests(unittest.TestCase):
         self.assertEqual([line for line in lines if line.startswith("anomaly:")],
                          ["anomaly: census took longer than 10 s"])
         sender.assert_called_once()
+        arguments = cast(list[str], sender.call_args.args[0])
+        self.assertEqual(arguments[arguments.index("--to") + 1], f"staff:{owner.id}")
 
     def production_document(self, doc: Path) -> None:
         _ = self.git("init", "-q", "-b", "main")

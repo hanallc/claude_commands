@@ -20,7 +20,7 @@ from typing import Literal, cast, override
 from unittest.mock import patch
 
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
-from scripts.lib.test_models_registry import registry_text, write_registry
+from scripts.lib.test_models_registry import write_registry
 
 
 from scripts.whoami import note_file
@@ -41,6 +41,23 @@ from scripts.whoami.credit_accounts_test_support import hold_credit_accounts, se
 from scripts.whoami.quota_alert_test_support import REGISTRY, complete_worker_moves, worker_mode_broadcasts, write_quota_cli_fixture
 
 CURRENT_READING_AGE = timedelta()
+APPROVED_WORKER_REGISTRY = """\
+[roles]
+worker=codex:gpt-6-sol:high, claude:opus:high
+worker.implement=claude:sonnet:high
+worker.test=codex:gpt-6-sol:medium
+design_reviewer=claude:opus:high
+
+[service_tiers]
+worker=fast
+
+[codex.agents]
+gpt-6-sol=low,medium,high,xhigh,max
+
+[claude.agents]
+opus=low,medium,high,xhigh,max
+sonnet=low,medium,high
+"""
 
 
 def setUpModule() -> None:
@@ -71,8 +88,10 @@ class CodexAccountAlertTests(unittest.TestCase):
         _ = self.enterContext(patch.object(accounts, "_launch_worker_moves", return_value=None))
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         settings = self.enterContext(scratch_accounts_config()) / "accounts.conf"
-        _ = config_environment(settings.parent)
-        _ = write_config_fixture(settings, "usage_stale_minutes=10\ncodex_workers.move_to_claude=on\n")
+        registry = settings.with_name("models.conf")
+        _ = write_registry(registry, base_text=REGISTRY)
+        write_quota_cli_fixture(registry.with_name("cli.conf"))
+        _ = write_config_fixture(settings, "usage_stale_minutes=10\n")
         self.credits = hold_credit_accounts(self)
         self.now = datetime.now(timezone.utc).replace(microsecond=0)
         self.sent = []
@@ -81,6 +100,7 @@ class CodexAccountAlertTests(unittest.TestCase):
         _ = self.enterContext(patch.object(role_map, "is_role_map_host", return_value=True))
         _ = self.enterContext(patch.object(role_map, "ssh_role_map", side_effect=AssertionError("unexpected ssh")))
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
+            **config_environment(settings.parent),
             **interpreter_cache_environment(self.root / "cache"), "HOME": str(self.root), "AGENT_NOTES_DIR": str(self.root),
             "CODEX_CONFIG_FILE": str(self.root / "absent"),
             "CODEX_MODELS_CACHE_FILE": str(self.root / "absent"),
@@ -96,12 +116,9 @@ class CodexAccountAlertTests(unittest.TestCase):
 threshold_percent=1
 # range: 0..
 stall_minutes=5
-faults_to=director
+faults_to=showrunner-faults
 always=director
 """))
-        registry = conf.path("models")
-        _ = write_registry(registry, base_text=REGISTRY)
-        write_quota_cli_fixture(registry.with_name("cli.conf"))
         _ = self.enterContext(patch.object(quota_alert, "STATE", self.root / "alerts.json"))
         _ = self.enterContext(patch.object(quota_alert, "recipients", return_value=["director"]))
         _ = self.enterContext(patch.object(quota_alert, "relay", side_effect=self.relay))
@@ -229,7 +246,7 @@ always=director
                 self.assertEqual(rendered.body, "")
                 self.assertEqual(rendered.action, NoActionRequired())
 
-    def test_scheduled_codex_move_fires_once_consumes_entry_and_keeps_auto_role_reason(self) -> None:
+    def test_scheduled_codex_move_fires_once_and_keeps_operator_attribution(self) -> None:
         source, target = self.account(1), self.account(2)
         readings = self.readings(source, self.report(source), self.report(target, 80))
         entry = next_moves.add_next_move("workers", 1, "codex2")
@@ -239,14 +256,30 @@ always=director
         self.assertEqual(next_moves.read_next_moves(), ())
         requests = [row for row in moves.read_moves() if row["kind"] == "requested"]
         self.assertEqual([(row.get("cause"), row["why"], row["to"]) for row in requests],
-                         [("auto", f"auto: {entry.id}", "codex2")])
+                         [("auto", f"nate: queued workers move {entry.id}", "codex2")])
         roles = [cast(dict[str, object], json.loads(line))
                  for line in accounts.roles_history_file().read_text().splitlines()]
-        self.assertEqual((roles[-1]["cause"], roles[-1]["why"]), ("auto", f"auto: {entry.id}"))
+        self.assertEqual((roles[-1]["cause"], roles[-1]["why"]), ("auto", f"nate: queued workers move {entry.id}"))
         returned = self.readings(source, self.report(source), self.report(target, 80))
         _ = quota_alert.alert([self.note(1, "active", 1)], self.now, codex_readings=returned)
         self.assertEqual(agent_accounts.workers_home(), source.home)
         self.assertEqual(len([row for row in moves.read_moves() if row["kind"] == "requested"]), 1)
+
+    def test_queued_move_returns_from_claude_to_the_mapped_codex_account(self) -> None:
+        source = self.account(1)
+        readings = self.readings(source, self.report(source, 1))
+        _ = write_registry(conf.path("models"), {"assignments": {"direct": "claude"}}, base_text=REGISTRY)
+        entry = next_moves.add_next_move("workers", 1, source.label)
+
+        _ = quota_alert.run_workers_next_moves(readings, self.now)
+        _ = complete_worker_moves(readings, self.now)
+
+        self.assertEqual(quota_alert.registry_assignments()["direct"], "codex")
+        self.assertEqual(agent_accounts.workers_home(), source.home)
+        self.assertEqual(next_moves.read_next_moves(), ())
+        request, = (row for row in moves.read_moves() if row["kind"] == "requested")
+        self.assertEqual((request.get("request_id"), request.get("cause"), request["to"]),
+                         (entry.id, "auto", source.label))
 
     def test_refused_scheduled_swap_keeps_entry_and_records_failure_then_can_retry(self) -> None:
         source, target = self.account(1), self.account(2)
@@ -282,34 +315,166 @@ always=director
         self.assertEqual(next_moves.read_next_moves(), ())
         self.assertEqual(len([row for row in moves.read_moves() if row["kind"] == "requested"]), 1)
 
-    def test_failed_routing_append_preserves_the_scheduled_hold_and_recovery(self) -> None:
-        """F001: a journal error must not strand assignments on Claude."""
+    def test_failed_routing_append_retries_the_queued_claude_receipt(self) -> None:
         source, target = self.account(1), self.account(2)
         readings = self.readings(source, self.report(source), self.report(target, 80))
-        _ = next_moves.add_next_move("workers", 1, "claude")
-        reset = self.now + timedelta(days=2)
-        with patch.object(moves, "append_routing", side_effect=OSError("fixture routing append failed")) as append:
+        entry = next_moves.add_next_move("workers", 1, "claude")
+        append_move = moves.append_move
+        before = registry_view()
+
+        def append_or_fail(row: moves.MoveWriteEntry) -> None:
+            if row["kind"] == "confirmed":
+                raise OSError("fixture confirmation append failed")
+            append_move(row)
+
+        with patch.object(moves, "append_move", side_effect=append_or_fail):
             _ = quota_alert.run_workers_next_moves(readings, self.now)
-        self.assertTrue(append.called)
         self.assertEqual(quota_alert.registry_assignments()["direct"], "claude")
+        self.assertEqual(registry_view(), before.replace("direct=codex\n", "direct=claude\n"))
+        self.assertEqual(next_moves.read_next_moves(), (entry,))
         with quota_alert.state_file() as state:
-            fallback = state["fallback"]
-            self.assertIsInstance(fallback, quota_alert.AccountCodexQuotaFallback)
-            assert isinstance(fallback, quota_alert.AccountCodexQuotaFallback)
-            self.assertEqual(fallback.hold, quota_alert.ScheduledMoveHold(reset))
-            self.assertIn("direct", fallback.moved)
+            pending = state.get("pending_claude_workers_move")
+            assert pending is not None
+            self.assertEqual(pending["request"].get("request_id"), entry.id)
+
         later = self.now + timedelta(minutes=2)
-        fresh = quota_alert.CodexAlertPassReadings(readings.workers, source,
-            (quota_alert.CodexHomeReading(source.home, self.report(source, 80), later),))
-        _ = quota_alert.alert([self.note(1, "active", 80)], later, codex_readings=fresh)
-        self.assertEqual(quota_alert.registry_assignments()["direct"], "claude")
-        refilled = self.report(source, 80)
-        refilled.quotas = [Quota("Weekly", 20, reset + timedelta(days=7))]
-        refilled.five_hour = Quota("5-hour", 0, reset + timedelta(hours=5))
-        fresh = quota_alert.CodexAlertPassReadings(readings.workers, source,
-            (quota_alert.CodexHomeReading(source.home, refilled, reset),))
-        _ = quota_alert.alert([self.note(1, "active", 80)], reset, codex_readings=fresh)
+        with patch.object(quota_alert, "edit_registry") as edit:
+            _ = quota_alert.run_workers_next_moves(readings, later)
+        edit.assert_not_called()
+        self.assertEqual(next_moves.read_next_moves(), ())
+        request, = (row for row in moves.read_moves() if row["kind"] == "requested")
+        self.assertEqual((request.get("request_id"), request.get("cause"), request["why"]),
+                         (entry.id, "by hand", f"nate: queued workers move {entry.id}"))
+        self.assertEqual([row["kind"] for row in moves.read_moves()], ["requested", "confirmed"])
+
+    def test_operator_codex_move_sets_family_selects_account_and_records_its_initiator(self) -> None:
+        source, target = self.account(1), self.account(2)
+        _ = self.readings(source, self.report(source), self.report(target, 80))
+        _ = write_registry(conf.path("models"), {"assignments": {"direct": "claude"}}, base_text=REGISTRY)
+        before = registry_view()
+        role_map.write_role_map(role_map.WorkersClaudeRouteChange(
+            role_map.NamedWorkersClaudeAccount("claude4", quota_alert.OPERATOR_CLAUDE_ROUTE_END), "fixture",
+            self.now.isoformat()))
+
+        quota_alert.move_workers_now("codex2", "nate")
+
         self.assertEqual(quota_alert.registry_assignments()["direct"], "codex")
+        self.assertEqual(registry_view(), before.replace("direct=claude\n", "direct=codex\n"))
+        routes = role_map.read_role_map()
+        self.assertEqual(routes.workers, "codex2")
+        self.assertEqual(routes.workers_claude, role_map.DEFAULT_WORKERS_CLAUDE_ACCOUNT)
+        request, = (row for row in moves.read_moves() if row["kind"] == "requested")
+        self.assertEqual((request.get("cause"), request["why"], request["from"], request["to"]),
+                         ("by hand", "nate", "claude4", "codex2"))
+        self.assertNotIn("request_id", request)
+
+    def test_unusable_codex_credits_setting_propagates_without_a_move_failure(self) -> None:
+        _ = self.account(2)
+        reset_registry(APPROVED_WORKER_REGISTRY.replace(
+            "worker=codex:gpt-6-sol:high, claude:opus:high", "worker=claude:opus:high, codex:gpt-6-sol:high"))
+        error = conf.Unusable("codex_credit_accounts has no usable value")
+
+        with (patch.object(agent_accounts, "codex_credit_accounts", side_effect=error),
+              self.assertRaises(conf.Unusable) as caught):
+            quota_alert.move_workers_now("codex2", "nate")
+
+        self.assertIs(caught.exception, error)
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
+        self.assertEqual([row["kind"] for row in moves.read_moves()], ["requested"])
+        with quota_alert.state_file() as state:
+            self.assertFalse(state.get("pending_move_failures"))
+
+    def test_approved_quota_reads_the_worker_default_and_role_exceptions(self) -> None:
+        reset_registry(APPROVED_WORKER_REGISTRY)
+
+        self.assertEqual(quota_alert.registry_assignments(), {
+            "worker": "codex", "worker.implement": "claude", "worker.test": "codex",
+            "design_reviewer": "claude",
+        })
+        self.assertEqual(quota_alert._worker_family(), "codex")  # pyright: ignore[reportPrivateUsage]
+
+    def test_operator_moves_swap_only_the_approved_worker_default(self) -> None:
+        source, target = self.account(1), self.account(2)
+        _ = self.readings(source, self.report(source), self.report(target, 80))
+        reset_registry(APPROVED_WORKER_REGISTRY)
+        before = registry_view()
+        cli = conf.path("models").with_name("cli.conf")
+        cli_before = cli.read_bytes()
+
+        quota_alert.move_workers_now("claude", "nate")
+
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "claude")
+        self.assertEqual(registry_view(), before.replace(
+            "worker=codex:gpt-6-sol:high, claude:opus:high", "worker=claude:opus:high, codex:gpt-6-sol:high"))
+
+        quota_alert.move_workers_now("codex2", "nate")
+
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
+        self.assertEqual(registry_view(), before)
+        self.assertEqual(cli.read_bytes(), cli_before)
+        self.assertEqual(role_map.read_role_map().workers, "codex2")
+        self.assertEqual([row["to"] for row in moves.read_moves() if row["kind"] == "requested"], ["claude", "codex2"])
+
+    def test_failed_codex_request_write_keeps_the_approved_claude_worker_row(self) -> None:
+        row = "  worker = claude:opus:high , codex:gpt-6-sol:high  # worker default"
+        registry = conf.path("models")
+        before = APPROVED_WORKER_REGISTRY.replace("worker=codex:gpt-6-sol:high, claude:opus:high", row).encode()
+        _ = registry.write_bytes(before)
+
+        with (patch.object(moves, "append_move", side_effect=OSError("fixture request write failed")),
+              patch.object(accounts, "swap") as swap,
+              self.assertRaisesRegex(OSError, "fixture request write failed")):
+            quota_alert.move_workers_now("codex2", "nate")
+
+        swap.assert_not_called()
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "claude")
+        self.assertEqual(registry.read_bytes(), before)
+
+    def test_failed_claude_route_write_keeps_the_approved_codex_worker_row(self) -> None:
+        row = "  worker = codex:gpt-6-sol:high , claude:opus:high  # worker default"
+        registry = conf.path("models")
+        before = APPROVED_WORKER_REGISTRY.replace("worker=codex:gpt-6-sol:high, claude:opus:high", row).encode()
+        _ = registry.write_bytes(before)
+
+        with (patch.object(role_map, "write_role_map", side_effect=OSError("fixture route write failed")),
+              self.assertRaisesRegex(accounts.AccountsError, "fixture route write failed")):
+            quota_alert.move_workers_now("claude", "nate")
+
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
+        self.assertEqual(registry.read_bytes(), before)
+        request, failure = moves.read_moves()
+        self.assertEqual((request["kind"], failure["kind"]), ("requested", "failed"))
+        self.assertEqual(failure["move_id"], request["move_id"])
+        self.assertEqual(failure.get("reason"), "fixture route write failed")
+
+    def test_approved_move_without_an_alternate_keeps_the_worker_default(self) -> None:
+        reset_registry(APPROVED_WORKER_REGISTRY.replace(", claude:opus:high", ""))
+        before = registry_view()
+
+        before_route = role_map.read_role_map()
+        output = io.StringIO()
+        with (redirect_stdout(output), patch.object(role_map, "write_role_map", wraps=role_map.write_role_map) as route):
+            quota_alert.move_workers_now("claude", "nate")
+        route.assert_not_called()
+        self.assertIn("# kept [roles] worker on codex: no claude pair for direct.impl", output.getvalue())
+        self.assertEqual(registry_view(), before)
+        self.assertEqual(role_map.read_role_map(), before_route)
+        self.assertEqual(moves.read_moves(), [])
+        with quota_alert.state_file() as state:
+            self.assertNotIn("pending_claude_workers_move", state)
+
+    def test_approved_moves_keep_claude_without_a_codex_alternate(self) -> None:
+        reset_registry(APPROVED_WORKER_REGISTRY.replace("codex:gpt-6-sol:high, claude:opus:high", "claude:opus:high"))
+        before = registry_view()
+        before_route = role_map.read_role_map()
+        output = io.StringIO()
+        with (redirect_stdout(output), patch.object(role_map, "write_role_map", wraps=role_map.write_role_map) as route):
+            quota_alert.move_workers_now("codex2", "nate")
+        route.assert_not_called()
+        self.assertIn("# kept [roles] worker on claude: no codex pair for direct.impl", output.getvalue())
+        self.assertEqual(registry_view(), before)
+        self.assertEqual(role_map.read_role_map(), before_route)
+        self.assertEqual(moves.read_moves(), [])
 
     def test_failed_failure_append_does_not_consume_a_refused_workers_entry(self) -> None:
         """F002: an unrecorded refusal must remain retryable after restart."""
@@ -392,19 +557,6 @@ always=director
             _ = quota_alert.alert([self.note(1, "active", left, "20")], at, codex_readings=fresh)
             self.assertEqual(len([push for push in self.pushes if push.id == "quota.codex_next_move"]), 1)
         self.assertEqual(agent_accounts.workers_home(), source.home)
-
-    def test_scheduled_routing_notice_names_the_source_weekly_reset_deadline(self) -> None:
-        """F005: allowance recovery cannot end the scheduled hold early."""
-        source = self.account(1)
-        readings = self.readings(source, self.report(source))
-        entry = next_moves.add_next_move("workers", 1, "claude")
-        _ = quota_alert.run_workers_next_moves(readings, self.now)
-        with quota_alert.state_file() as state:
-            text = "\n".join(state.get("unseen", []))
-        self.assertIn(f"auto: {entry.id}", text)
-        self.assertIn("weekly reset", text)
-        self.assertIn(quota_alert.local_time((self.now + timedelta(days=2)).isoformat()), text)
-        self.assertNotIn("move back when Codex recovers", text)
 
     def test_engine_swap_replaces_zero_source_reading_before_the_default_zero_move(self) -> None:
         source, target, other = self.account(1), self.account(2), self.account(3)
@@ -492,7 +644,7 @@ always=director
         _ = complete_worker_moves(readings, self.now)
         self.assertEqual(next_moves.read_next_moves(), ())
         self.assertEqual([row["why"] for row in moves.read_moves() if row["kind"] == "requested"],
-                         [f"auto: {entry.id}"])
+                         [f"nate: queued workers move {entry.id}"])
 
     def test_workers_engine_requires_host_fresh_readings_target_room_and_resolved_refusal(self) -> None:
         source, target = self.account(1), self.account(2)
@@ -514,54 +666,6 @@ always=director
                 self.assertEqual(agent_accounts.workers_home(), source.home)
                 self.assertEqual(next_moves.read_next_moves(), (entry,))
                 self.assertEqual(moves.read_moves(), [])
-
-    def test_scheduled_claude_route_holds_until_source_reset_even_with_positive_allowance(self) -> None:
-        source, target = self.account(1), self.account(2)
-        readings = self.readings(source, self.report(source), self.report(target, 80))
-        entry = next_moves.add_next_move("workers", 1, "claude")
-        reset = self.now + timedelta(days=2)
-        _ = quota_alert.alert([self.note(1, "active", 1)], self.now, codex_readings=readings)
-        self.assertEqual(next_moves.read_next_moves(), ())
-        self.assertIn("direct=claude", registry_view())
-        with quota_alert.state_file() as state:
-            fallback = state["fallback"]
-            self.assertIsInstance(fallback, quota_alert.AccountCodexQuotaFallback)
-            assert isinstance(fallback, quota_alert.AccountCodexQuotaFallback)
-            self.assertEqual(fallback.hold, quota_alert.ScheduledMoveHold(reset))
-        route = [row for row in moves.read_journal() if row["kind"] == "routed to claude"]
-        self.assertEqual([(row["cause"], row["why"]) for row in route], [("auto", f"auto: {entry.id}")])
-        for at in (self.now + timedelta(minutes=2), reset - timedelta(seconds=1)):
-            fresh = quota_alert.CodexAlertPassReadings(readings.workers, source,
-                (quota_alert.CodexHomeReading(source.home, self.report(source, 80), at),
-                 quota_alert.CodexHomeReading(target.home, self.report(target, 80), at)))
-            _ = quota_alert.alert([self.note(1, "active", 80)], at, codex_readings=fresh)
-            self.assertIn("direct=claude", registry_view())
-            self.assertEqual(agent_accounts.workers_home(), source.home)
-        refilled = self.report(source, 80)
-        refilled.quotas = [Quota("Weekly", 20, reset + timedelta(days=7))]
-        refilled.five_hour = Quota("5-hour", 0, reset + timedelta(hours=5))
-        fresh = quota_alert.CodexAlertPassReadings(readings.workers, source,
-            (quota_alert.CodexHomeReading(source.home, refilled, reset),))
-        _ = quota_alert.alert([self.note(1, "active", 80)], reset, codex_readings=fresh)
-        self.assertIn("direct=codex", registry_view())
-
-    def test_scheduled_hold_suppresses_low_phone_push_and_survives_state_reload(self) -> None:
-        source = self.account(1)
-        readings = self.readings(source, self.report(source))
-        _ = next_moves.add_next_move("workers", 1, "claude")
-        _ = quota_alert.alert([self.note(1, "active", 1)], self.now, codex_readings=readings)
-        self.assertEqual(self.pushes, [])
-        with quota_alert.state_file() as state:
-            fallback = state["fallback"]
-            assert isinstance(fallback, quota_alert.AccountCodexQuotaFallback)
-            self.assertEqual(fallback.hold, quota_alert.ScheduledMoveHold(self.now + timedelta(days=2)))
-            self.assertEqual(state["episodes"]["codex1"].get("push"), "due")
-        later = self.now + timedelta(minutes=32)
-        fresh = quota_alert.CodexAlertPassReadings(readings.workers, source,
-            (quota_alert.CodexHomeReading(source.home, self.report(source), later),))
-        _ = quota_alert.alert([self.note(1, "active", 1)], later, codex_readings=fresh)
-        self.assertEqual(self.pushes, [])
-        self.assertIn("direct=claude", registry_view())
 
     def test_workers_head_targeting_current_account_blocks_successors_and_reports_once(self) -> None:
         source, first, second = self.account(1), self.account(2), self.account(3)
@@ -594,12 +698,12 @@ always=director
         readings = self.readings(source, self.report(source), self.report(target, 80))
         with patch.object(accounts, "swap", wraps=accounts.swap) as swap:
             returned = quota_alert.run_workers_next_moves(readings, self.now)
-        swap.assert_called_once_with("workers", "codex2", why=f"auto: {head.id}", cause="auto", worker_moves="detach",
+        swap.assert_called_once_with("workers", "codex2", why=f"nate: queued workers move {head.id}", cause="auto", worker_moves="detach",
             worker_move_journal=moves.read_moves())
         self.assertEqual(returned.workers, accounts.CodexWorkersAccount(target.label, target.home))
         _ = complete_worker_moves(readings, self.now)
         self.assertEqual(next_moves.read_next_moves(), (later,))
-        self.assertEqual([row["why"] for row in moves.read_moves() if row["kind"] == "requested"], [f"auto: {head.id}"])
+        self.assertEqual([row["why"] for row in moves.read_moves() if row["kind"] == "requested"], [f"nate: queued workers move {head.id}"])
 
     def test_workers_head_target_at_or_below_its_own_threshold_stays_queued_and_is_reported(self) -> None:
         source, target = self.account(1), self.account(2)
@@ -644,12 +748,12 @@ always=director
         head = next_moves.add_next_move("workers", 1, "codex2")
         with patch.object(accounts, "swap", wraps=accounts.swap) as swap:
             returned = quota_alert.run_workers_next_moves(readings, self.now)
-        swap.assert_called_once_with("workers", "codex2", why=f"auto: {head.id}", cause="auto", worker_moves="detach",
+        swap.assert_called_once_with("workers", "codex2", why=f"nate: queued workers move {head.id}", cause="auto", worker_moves="detach",
             worker_move_journal=moves.read_moves())
         self.assertEqual(returned.workers, accounts.CodexWorkersAccount(target.label, target.home))
         _ = complete_worker_moves(readings, self.now)
         self.assertEqual(next_moves.read_next_moves(), ())
-        self.assertEqual([row["why"] for row in moves.read_moves() if row["kind"] == "requested"], [f"auto: {head.id}"])
+        self.assertEqual([row["why"] for row in moves.read_moves() if row["kind"] == "requested"], [f"nate: queued workers move {head.id}"])
 
     def test_queued_workers_head_still_records_the_brief_five_hour_refusal_wait(self) -> None:
         source, target = self.account(1), self.account(2)
@@ -659,7 +763,7 @@ always=director
         readings = self.readings(source, report, self.report(target, 80))
         head = next_moves.add_next_move("workers", 1, "codex2")
         with (patch.object(accounts, "swap", wraps=accounts.swap) as swap,
-              patch.object(accounts, "pick", side_effect=AssertionError("brief wait picked fallback"))):
+              patch.object(accounts, "pick", return_value=accounts.NoAccountWithRoom(accounts.NoResetKnown(), ()))):
             for _attempt in range(2):
                 _ = quota_alert.blocked([self.note(1, "active", 80)], source, self.now,
                     selection=readings, window=refusals.KnownWindow("five_hour"))
@@ -694,7 +798,7 @@ always=director
             report.quotas = [Quota("Weekly", 20, reset)]
         readings = self.readings(source, report, self.report(target, 80))
         head = next_moves.add_next_move("workers", 1, "codex2")
-        with (patch.object(accounts, "pick", side_effect=AssertionError("queued reset wait picked an account")),
+        with (patch.object(accounts, "pick", return_value=accounts.NoAccountWithRoom(accounts.NoResetKnown(), ())),
               patch.object(accounts, "swap", side_effect=AssertionError("queued reset wait moved workers"))):
             lines = quota_alert.blocked([self.note(1, "active", 80)], source, self.now,
                 selection=readings, window=refusals.KnownWindow(window)).lines
@@ -756,7 +860,7 @@ always=director
         self.assertEqual(agent_accounts.workers_home(), soon.home)
         self.assertIn("direct=codex", registry_view())
 
-    def test_each_stopped_worker_refusal_tells_only_its_director_even_with_an_open_fallback(self) -> None:
+    def test_each_stopped_worker_refusal_tells_only_its_director(self) -> None:
         source = self.account(1)
         readings = self.readings(source, self.report(source, 0))
         note = self.note(1, "active", 0)
@@ -768,7 +872,7 @@ always=director
                     stopped=quota_alert.StoppedWorker(director, worker)).lines
                 self.assertIn(f"quota relay {worker} -> {director}: sent", log)
                 with quota_alert.state_file() as state:
-                    self.assertIsInstance(state["fallback"], quota_alert.AccountCodexQuotaFallback)
+                    self.assertTrue(state.get("no_worker_mode", False))
             self.assertEqual(relay.call_count, 2)
             for call, (director, worker) in zip(relay.call_args_list, workers):
                 recipient, text, key = cast(tuple[str, str, str | None], call.args)
@@ -869,11 +973,11 @@ always=director
                         yield state
                 with (patch.object(quota_alert, "state_file", side_effect=change_before_lock),
                       patch.object(accounts, "swap", wraps=accounts.swap) as swap,
-                      patch.object(quota_alert, "switch_to_claude") as fallback):
+                      patch.object(quota_alert, "edit_registry") as editor):
                     _ = quota_alert.blocked([self.note(1, "active", 0)], old, self.now,
                         selection=readings, window=window)
                 swap.assert_not_called()
-                fallback.assert_not_called()
+                editor.assert_not_called()
                 self.assertEqual(agent_accounts.workers_home(), current.home)
                 self.assertEqual(moves.read_moves(), [])
                 self.assertIn("direct=codex", registry_view())
@@ -940,7 +1044,7 @@ always=director
         self.assertEqual(refusals.load()[refusals.key("codex", old.login)].window, refusals.KnownWindow("five_hour"))
         self.assertEqual([entry["kind"] for entry in moves.read_moves()], ["waited"])
 
-    def test_failed_account_swap_opens_claude_fallback_and_keeps_failed_request(self) -> None:
+    def test_failed_account_swap_preserves_family_and_keeps_failed_request(self) -> None:
         old, target = self.account(1), self.account(2)
         self.save_room(old, 0)
         self.save_room(target, 1)
@@ -948,33 +1052,23 @@ always=director
         with patch.object(accounts, "swap", side_effect=accounts.AccountsError("destination unavailable")):
             log = quota_alert.blocked([self.note(1, "active", 0)], old, self.now, selection=readings).lines
         self.assertEqual(agent_accounts.workers_home(), old.home)
-        self.assertIn("direct=claude", registry_view())
+        self.assertIn("direct=codex", registry_view())
         self.assertTrue(any("workers could not move" in text and "destination unavailable" in text for text in log))
         entries = moves.read_moves()
         self.assertEqual([entry["kind"] for entry in entries], ["requested", "failed"])
         self.assertEqual(entries[0]["move_id"], entries[1]["move_id"])
-
-    def test_failed_refusal_move_with_a_codex_pick_sends_no_phone_push(self) -> None:
-        old, target = self.account(1), self.account(2)
-        readings = self.readings(old, self.report(old, 0), self.report(target, 50))
-        with (patch.object(accounts, "swap", side_effect=accounts.AccountsError("fixture move failed")) as swap,
-              patch.object(quota_alert, "edit_registry", return_value="fixture switch failed")):
-            log = quota_alert.blocked([self.note(1, "active", 0)], old, self.now, selection=readings).lines
-        self.assertEqual(swap.call_args.args[:2], ("workers", "codex2"))
-        self.assertTrue(any("fixture switch failed" in line for line in log), log)
-        self.assertEqual(self.pushes, [])
 
     def test_weekly_refusal_moves_workers_to_picked_home_and_records_request_not_confirmation(self) -> None:
         old, target = self.account(1), self.account(2)
         self.save_room(old, 0)
         self.save_room(target, 1)
         readings = self.readings(old, self.report(old, 0), self.report(target, 1))
-        with (patch.object(quota_alert, "switch_to_claude") as fallback,
+        with (patch.object(quota_alert, "edit_registry") as editor,
               patch.object(accounts, "swap", wraps=accounts.swap) as swap):
             log = quota_alert.blocked([self.note(1, "active", 0)], old, self.now,
                 selection=readings, window=refusals.KnownWindow("weekly"),
                 stopped=quota_alert.StoppedWorker("director-a", "impl")).lines
-        fallback.assert_not_called()
+        editor.assert_not_called()
         self.assertEqual(self.pushes, [])
         self.assertEqual(self.relayed, [quota_alert.stopped_worker_relay("impl", quota_alert.WorkersMoved("codex2"))])
         swap.assert_called_once()
@@ -1101,32 +1195,6 @@ always=director
                                  refusals.UnknownWindow())
                 self.assertEqual(agent_accounts.workers_home(), target.home)
 
-    def test_no_room_fallback_waits_for_a_changed_reset_before_using_positive_usage(self) -> None:
-        old, target = self.account(1), self.account(2)
-        self.save_room(old, 0)
-        self.save_room(target, 0)
-        readings = self.readings(old, self.report(old, 0), self.report(target, 0))
-        _ = quota_alert.blocked([self.note(1, "active", 0)], old, self.now,
-            selection=readings, window=refusals.KnownWindow("weekly"))
-        self.assertIn("direct=claude", registry_view())
-        self.assertEqual(self.relayed, [])
-        self.assertTrue(any(row["kind"] == "routed to claude" for row in moves.read_journal()))
-        self.assertEqual([entry["kind"] for entry in moves.read_moves()], ["no room"])
-        later = self.now + timedelta(minutes=1)
-        same_reset = quota_alert.CodexAlertPassReadings(readings.workers, old,
-            (quota_alert.CodexHomeReading(old.home, self.report(old, 80), later),))
-        _ = quota_alert.alert([self.note(1, "active", 80)], later, codex_readings=same_reset)
-        self.assertIn("direct=claude", registry_view())
-        renewed = self.report(old, 80)
-        renewed.quotas = [Quota("Weekly", 20, self.now + timedelta(days=9))]
-        recovered = quota_alert.CodexAlertPassReadings(readings.workers, old,
-            (quota_alert.CodexHomeReading(old.home, renewed, later + timedelta(seconds=1)),))
-        _ = quota_alert.alert([self.note(1, "active", 80)], later + timedelta(seconds=1), codex_readings=recovered)
-        self.assertTrue(refusals.resolved(refusals.load()[refusals.key("codex", old.login)],
-            refusals.stored_reading("codex", old.login, later + timedelta(seconds=1)), later + timedelta(seconds=1)))
-        self.assertIn("direct=codex", registry_view())
-        self.assertEqual([entry["kind"] for entry in moves.read_moves()], ["no room", "room again"])
-
     def test_zero_reading_moves_workers_to_room_before_spending_credits(self) -> None:
         old, target = self.account(1), self.account(2)
         self.save_room(old, 0)
@@ -1163,8 +1231,6 @@ always=director
         failures = [entry for entry in moves.read_moves() if entry["kind"] == "failed"]
         self.assertTrue(failures)
         self.assertTrue(all("no included usage left" in entry["reason"] for entry in failures))
-        with quota_alert.state_file() as state:
-            self.assertIsInstance(state["fallback"], quota_alert.NoCodexQuotaFallback)
 
     def test_failed_workers_swap_records_failure_with_request_id_and_never_confirms(self) -> None:
         old, target = self.account(1), self.account(2)
@@ -1182,29 +1248,7 @@ always=director
         failed = entries[1]
         assert failed["kind"] == "failed"
         self.assertIn("fixture workers role write failed", failed["reason"])
-        self.assertIn("direct=claude", registry_view())
-
-    def test_no_room_fallback_restores_on_another_account_when_it_regains_room(self) -> None:
-        old, target = self.account(1), self.account(2)
-        self.save_room(old, 0)
-        self.save_room(target, 0)
-        readings = self.readings(old, self.report(old, 0), self.report(target, 0))
-        _ = quota_alert.blocked([self.note(1, "active", 0)], old, self.now,
-            selection=readings, window=refusals.KnownWindow("weekly"))
-        self.assertIn("direct=claude", registry_view())
-        later = self.now + timedelta(minutes=1)
-        recovered = quota_alert.CodexAlertPassReadings(readings.workers, old,
-            (quota_alert.CodexHomeReading(old.home, self.report(old, 0), later),
-             quota_alert.CodexHomeReading(target.home, self.report(target, 1), later)))
-        _ = quota_alert.alert([self.note(1, "active", 0), self.note(2, "inactive", 1)], later,
-                              codex_readings=recovered)
         self.assertIn("direct=codex", registry_view())
-        self.assertEqual(agent_accounts.workers_home(), target.home)
-        entries = moves.read_moves()
-        recovered_entries = [entry for entry in entries if entry["kind"] == "room again"]
-        self.assertEqual(len(recovered_entries), 1)
-        self.assertEqual(recovered_entries[0]["label"], "codex2")
-        self.assertEqual(entries[0]["move_id"], recovered_entries[0]["move_id"])
 
     def test_low_account_phone_reminder_does_not_repeat_after_swap_away_and_back(self) -> None:
         a, b = self.account(1), self.account(2)
@@ -1343,43 +1387,7 @@ always=director
                 lines = quota_alert.blocked([self.note(1, "inactive", 0), self.note(2, "active", 90)],
                     refusing, self.now, selection=readings).lines
                 self.assertIn("codex", " ".join(lines).lower())
-                with quota_alert.state_file() as state:
-                    self.assertIsInstance(state["fallback"], quota_alert.NoCodexQuotaFallback)
                 self.assertIn("direct=codex", registry_view())
-
-    def test_selected_refusal_owns_fallback_and_credits_restore_only_after_refusal_reset(self) -> None:
-        a = self.account(1)
-        readings = self.readings(a, self.report(a, 0))
-        _ = quota_alert.blocked([self.note(1, "active", 0)], a, self.now, selection=readings, window=refusals.KnownWindow("weekly"))
-        with quota_alert.state_file() as state:
-            fallback = state["fallback"]
-            self.assertIsInstance(fallback, quota_alert.AccountCodexQuotaFallback)
-            assert isinstance(fallback, quota_alert.AccountCodexQuotaFallback)
-            self.assertEqual(fallback.owner, a)
-        self.assertIsNone(quota_alert.edit_registry("agents_set_assignment", "design_roles", "codex"))
-        self.now += timedelta(days=3)
-        funded = self.readings(a, self.report(a, 0, "19", five_left=0))
-        _ = quota_alert.alert([self.note(1, "active", 0, "19")],
-                              self.now + timedelta(minutes=1), codex_readings=funded)
-        with quota_alert.state_file() as state:
-            self.assertIsInstance(state["fallback"], quota_alert.NoCodexQuotaFallback)
-        registry = registry_view()
-        self.assertIn("direct=codex", registry)
-        self.assertIn("design_roles=codex", registry)
-
-    def test_missing_and_old_fallback_records_decode_named_states_and_recover(self) -> None:
-        with quota_alert.state_file() as state:
-            self.assertIsInstance(state["fallback"], quota_alert.NoCodexQuotaFallback)
-        reset_registry(registry_text({"assignments": {"direct": "claude"}}, base_text=REGISTRY))
-        _ = quota_alert.STATE.write_text(json.dumps({"episodes": {}, "switch": {
-            "at": self.now.isoformat(), "moved": ["direct"],
-        }}))
-        with quota_alert.state_file() as state:
-            self.assertIsInstance(state["fallback"], quota_alert.UnknownOwnerCodexQuotaFallback)
-        a = self.account(1)
-        readings = self.readings(a, self.report(a, 90))
-        _ = quota_alert.alert([self.note(1, "active", 90)], self.now, codex_readings=readings)
-        self.assertIn("direct=codex", registry_view())
 
     def test_shared_account_identity_matches_logins_without_regard_to_case(self) -> None:
         a = self.account(1)
@@ -1419,14 +1427,17 @@ always=director
         note = self.note(1, "active", 1)
         async def live(home: Path) -> Report:
             return self.report(a if home == a.home else b, 1 if home == a.home else 80)
-        with patch.object(quota_alert, "codex_live", side_effect=live):
+        with patch.object(quota_alert, "codex_live", side_effect=live) as read:
             _ = quota_alert.alert([note])
             self.assertEqual([push.title for push in self.pushes], ["codex1 has 1% left; codex2 next"])
             self.assertEqual(self.relayed, [])
             quota_alert.STATE.unlink(missing_ok=True)
             self.sent.clear()
-            _ = quota_alert.refresh([note], None)
-            self.assertEqual(len(self.pushes), 2)
+            read.reset_mock()
+            lines = quota_alert.refresh([note], None)
+            self.assertGreater(read.await_count, 0)
+            self.assertTrue(any(line.startswith("codex1: 1% left") for line in lines), lines)
+            self.assertEqual(len(self.pushes), 1)
             self.assertFalse(any(text.startswith("Quota alert:") for text in self.relayed))
 
     def test_refusals_create_no_weekly_episodes_or_false_recovery_notices(self) -> None:
@@ -1468,31 +1479,7 @@ always=director
             lines = quota_alert.blocked([self.note(1, "inactive", 0)], a, self.now, selection=readings).lines
         push.assert_not_called()
         self.assertEqual(self.sent, [])
-        self.assertIn("quota status codex1: Codex refused work on codex1, the outgoing account. Nothing switched to Claude.", lines)
-
-    def test_failed_restoration_is_attempted_and_reported_once(self) -> None:
-        a = self.account(1)
-        _ = quota_alert.blocked([self.note(1, "active", 0)], a, self.now,
-            selection=self.readings(a, self.report(a, 0)))
-        self.now += timedelta(seconds=1)
-        funded = self.readings(a, self.report(a, 90))
-        self.sent.clear()
-        with patch.object(quota_alert, "edit_registry", return_value="editor refused") as edit:
-            _ = quota_alert.alert([self.note(1, "active", 90)], self.now, codex_readings=funded)
-            count = edit.call_count
-            self.assertEqual(count, 2)
-            messages = len(self.sent)
-            with quota_alert.state_file() as state:
-                unseen = list(state.get("unseen", []))
-            _ = quota_alert.alert([self.note(1, "active", 90)], self.now, codex_readings=funded)
-            self.assertEqual(edit.call_count, count * 2)
-            self.assertEqual(len(self.sent), messages)
-        with quota_alert.state_file() as state:
-            fallback = state["fallback"]
-            self.assertIsInstance(fallback, quota_alert.AccountCodexQuotaFallback)
-            assert isinstance(fallback, quota_alert.AccountCodexQuotaFallback)
-            self.assertEqual(fallback.moved, ("direct", "design_roles"))
-            self.assertEqual(state.get("unseen"), unseen)
+        self.assertIn("codex1 refused work for quota on the outgoing account", lines)
 
     def test_unknown_refusal_logs_without_telling_any_session(self) -> None:
         a = self.account(1)
@@ -1505,7 +1492,7 @@ always=director
         with quota_alert.state_file() as state:
             self.assertEqual(state["episodes"], {})
 
-    def test_refusal_after_credit_recovery_keeps_the_new_move_without_session_or_phone_delivery(self) -> None:
+    def test_refusal_after_credit_recovery_pushes_once_and_keeps_the_family(self) -> None:
         a = self.account(1)
         note = self.note(1, "active", 0)
         low = self.readings(a, self.report(a, 0))
@@ -1514,8 +1501,6 @@ always=director
         self.now += timedelta(days=3)
         funded = self.readings(a, self.report(a, 0, "19", five_left=0))
         _ = quota_alert.alert([note], self.now, codex_readings=funded)
-        with quota_alert.state_file() as state:
-            self.assertIsInstance(state["fallback"], quota_alert.NoCodexQuotaFallback)
         self.assertIn("direct=codex", registry_view())
         self.sent.clear()
         low = self.readings(a, self.report(a, 0))
@@ -1523,11 +1508,12 @@ always=director
                 quota_alert, "tell_user", wraps=self.push) as push:
             _ = quota_alert.blocked([note], a, self.now, selection=low)
             relay.assert_not_called()
-            push.assert_not_called()
+            push.assert_called_once()
             _ = quota_alert.blocked([note], a, self.now, selection=low)
             relay.assert_not_called()
-            push.assert_not_called()
-        self.assertIn("direct=claude", registry_view())
+            push.assert_called_once()
+            self.assertEqual(cast(RenderedPush, push.call_args.args[0]).id, "quota.codex_refused")
+        self.assertIn("direct=codex", registry_view())
 
     def test_outgoing_refusal_does_not_silence_a_later_selected_move(self) -> None:
         a, b = self.account(1), self.account(2)
@@ -1547,26 +1533,6 @@ always=director
             push.assert_not_called()
         self.assertIn("direct=codex", registry_view())
         self.assertEqual(agent_accounts.workers_home(), b.home)
-
-    def test_switch_failure_phone_pushes_repeat_only_for_a_new_failure(self) -> None:
-        a = self.account(1)
-        readings = self.readings(a, self.report(a, 0))
-        note = self.note(1, "active", 0)
-        with patch.object(quota_alert, "edit_registry", side_effect=[
-                "editor unavailable", "editor unavailable", "registry is read only",
-                "registry is read only", "editor unavailable"]), patch.object(quota_alert, "relay", wraps=self.relay) as relay, patch.object(
-                quota_alert, "tell_user", wraps=self.push) as push:
-            for count, attempted_failure in ((1, "editor unavailable"), (1, "editor unavailable"),
-                                        (2, "registry is read only"), (2, "registry is read only"),
-                                        (2, "editor unavailable")):
-                log = quota_alert.blocked([note], a, self.now, selection=readings).lines
-                relay.assert_not_called()
-                self.assertEqual(push.call_count, count)
-                self.assertEqual(cast(RenderedPush, push.call_args.args[0]).id, "quota.codex_refused")
-                self.assertIn("the work is paused", cast(RenderedPush, push.call_args.args[0]).body)
-                self.assertNotIn(attempted_failure, cast(RenderedPush, push.call_args.args[0]).body)
-                self.assertTrue(any(attempted_failure in line for line in log), log)
-        self.assertIn("direct=codex", registry_view())
 
     def test_consumers_share_the_one_account_module(self) -> None:
         for consumer in (quota_alert, accounts):

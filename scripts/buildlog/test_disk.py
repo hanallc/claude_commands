@@ -20,6 +20,7 @@ from unittest import mock
 
 from scripts.buildlog import cli, disk, filesystem, report
 from scripts.buildlog import store
+from scripts.lib import cargo_output
 from scripts.lint import sweep
 from scripts.buildlog import test_index
 from scripts.message.session_send_test_support import forbid_real_sender
@@ -509,7 +510,7 @@ class DiskTests(unittest.TestCase):
             return 1_000.0
 
         with (
-            mock.patch.object(sweep, "directory_blocks", side_effect=walk),
+            mock.patch.object(filesystem, "directory_blocks", side_effect=walk),
             mock.patch.object(time, "time", side_effect=now),
         ):
             result = disk.measure([("first", "first"), ("second", "second")], usage, None)
@@ -551,7 +552,7 @@ class DiskTests(unittest.TestCase):
                 mock.patch.object(disk, "read_floor", return_value=None),
                 mock.patch.object(disk, "read_snapshot", return_value=previous),
                 mock.patch.object(disk, "datetime", wraps=datetime, now=clock),
-                mock.patch.object(sweep, "directory_blocks", side_effect=walk),
+                mock.patch.object(filesystem, "directory_blocks", side_effect=walk),
                 mock.patch.object(filesystem, "filesystem_usage", side_effect=usage),
             ):
                 events.clear()
@@ -876,9 +877,9 @@ class DiskTests(unittest.TestCase):
                 with (
                     self.subTest(age=elapsed, request_age=request_age),
                     mock.patch.object(disk, "mapped_output_paths", side_effect=AssertionError("unexpected walk")),
-                    mock.patch.object(sweep, "target_dirs", side_effect=AssertionError("unexpected walk")),
+                    mock.patch.object(cargo_output, "target_dirs", side_effect=AssertionError("unexpected walk")),
                     mock.patch.object(disk, "read_cargo_output_roots", side_effect=AssertionError("unexpected walk")),
-                    mock.patch.object(sweep, "directory_blocks", side_effect=AssertionError("unexpected walk")),
+                    mock.patch.object(filesystem, "directory_blocks", side_effect=AssertionError("unexpected walk")),
                     mock.patch.object(disk, "outside_directory_bytes", side_effect=AssertionError("unexpected walk")),
                     mock.patch.object(disk, "read_floor", return_value=42),
                     mock.patch.object(filesystem, "filesystem_usage", side_effect=capacity),

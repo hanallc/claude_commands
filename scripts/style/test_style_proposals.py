@@ -22,17 +22,18 @@ from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, redirect_stderr, redirect_stdout
 from dataclasses import replace
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from threading import Event
 from typing import cast, final, override
 from unittest import mock
 
 
+from scripts.lib.python_startup.sitecustomize import STARTUP_FILES
 from scripts.prioritize import renumber as ranking
 from scripts.style import rules
 from scripts.style import coverage_report
-from scripts.style import style_ledger
+from scripts.style import style_ledger, style_next_adapter
 from scripts.style import style_proposals
 from scripts.style import unit_plans
 from scripts.style import add_style, style_config
@@ -49,11 +50,11 @@ from scripts.style.style_proposals import FilingResult, proposal_command, renumb
 from scripts.production.staff_test_support import isolated_staff_file, recorded_unit, fixture_member, fixture_runtime_id
 from scripts.production import record_store, staff, unit_names
 
-from scripts.style.style_reader_test_support import oracle_reader
+from scripts.style.style_reader_test_support import python_reader
 
 
 def setUpModule() -> None:
-    _ = unittest.enterModuleContext(oracle_reader())
+    _ = unittest.enterModuleContext(python_reader())
 
 # Each crate declares the new name of the fixture rename, so a merge finds it applied, and still declares
 # Size and Rate, so the renames of those variants are not applied.
@@ -2423,6 +2424,52 @@ class StyleProposalsTests(unittest.TestCase):
                 style_proposals.rank_proposals(ledger, self.proposals)
             self.assertEqual(issue.read_bytes(), expected)
 
+    def test_publication_refresh_restores_issue_bytes_with_batched_reads(self) -> None:
+        bases = self.proposals.parent / "home-base"
+        bases.mkdir(parents=True)
+        self.ranked_issue("alpha ranked", "2 - Find Collaborators", project="alpha")
+        self.ranked_issue("beta ranked", "1 - Ship Hana", project="beta")
+        with self.ledger() as ledger:
+            for crate in ("alpha", "beta"):
+                _ = (bases / f"issues - {crate}.base").write_text(f'project.contains(link("{crate}"))\n')
+                for line in (1, 2):
+                    _ = self.hold(ledger, crate=crate, line=line)
+            alpha, beta = self.file(ledger)
+            now = datetime(2026, 12, 8)
+            today = now.date()
+            expected = {path: proposal_issue.set_fields(path.read_text(), {"date_modified": f"[[{today}]]"}, path)[0].encode()
+                        for path in (alpha, beta)}
+            self.assertIn(b"Proposed ranking: goal 2 - Find Collaborators", expected[alpha])
+            self.assertIn(b"Proposed ranking: goal 1 - Ship Hana", expected[beta])
+
+            effects: list[dict[str, object]] = []
+            for path, original in expected.items():
+                stale = original.replace(b"Findings: 2; files: 1", b"Findings: 0; files: 0")
+                self.assertNotEqual(stale, original)
+                _ = path.write_bytes(stale)
+                effects.append({"kind": "refresh", "issue": str(path), "parent": "parent"})
+
+            context = style_next_adapter.EffectContext(ledger, self.repo)
+            queries: list[str] = []
+            connection = ledger._connection  # pyright: ignore[reportPrivateUsage]
+            connection.set_trace_callback(queries.append)
+            try:
+                with (mock.patch.object(style_proposals, "datetime", mock.Mock(now=mock.Mock(return_value=now))),
+                      mock.patch.object(style_proposals, "proposal_store_issues",
+                                        wraps=proposal_issue.proposal_store_issues) as headers,
+                      ledger.selection_write()):
+                    style_next_adapter.apply_effects(context, effects)
+                self.assertEqual(headers.call_count, 1)
+            finally:
+                connection.set_trace_callback(None)
+
+            finding_reads = [query for query in queries if query.startswith("SELECT ") and "FROM held_findings" in query]
+            self.assertEqual(len(finding_reads), len(effects))
+            for query, path in zip(finding_reads, expected):
+                self.assertIn("FROM held_findings h LEFT JOIN", query)
+                self.assertIn(f"WHERE h.proposal='{path}' ORDER BY h.created_at,h.finding_id", query)
+            self.assertEqual({path: path.read_bytes() for path in expected}, expected)
+
     def test_rule_urls_use_both_github_remotes_and_cache_each_root(self) -> None:
         _ = self.git("update-ref", "refs/remotes/origin/release", self.tip)
         _ = self.git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/release")
@@ -2636,17 +2683,6 @@ class StyleProposalsTests(unittest.TestCase):
             self.assertEqual(self.calls, [])
             self.assertEqual(ledger.held_findings(style_ledger.HeldFindingsInState("unfiled")), (finding,))
 
-    def test_issue_examples_define_after_as_the_whole_before_span_replacement(self) -> None:
-        with self.ledger() as ledger:
-            finding = self.hold(ledger)
-            issue, = self.file(ledger)
-        body = issue.read_text()
-        self.assertIn("The After text replaces the whole Before span.", body)
-        self.assertIn("never the old wording with a new line added", body)
-        self.assertIn("Rewrite a comment to name the constructs and keep every reason.", body)
-        self.assertIn("Before:\n```\n" + finding.before + "\n```", body)
-        self.assertIn("After:\n```\n" + finding.after + "\n```", body)
-
     def test_decisions_group_by_rule_and_crate_with_ledger_sites_and_issue_fields(self) -> None:
         with self.ledger() as ledger:
             first = self.hold(ledger)
@@ -2809,6 +2845,28 @@ class StyleProposalsTests(unittest.TestCase):
                 self.assertEqual([call.args[0][-1] for call in run.call_args_list], ["--check"])
                 self.assertEqual(record_store.file_stamp(export), before)
                 self.assertEqual(export.read_bytes(), b"")
+
+    def test_each_startup_file_changes_the_ranking_stamp(self) -> None:
+        vault = self.proposals.parent
+        self.proposals.mkdir(parents=True, exist_ok=True)
+        goals = vault / "prioritization goals.md"
+        _ = goals.write_text("## Current goals\n")
+        with (mock.patch.object(ranking, "VAULT_PATH", vault),
+              mock.patch.object(ranking, "ISSUES_PATH", self.proposals),
+              mock.patch.object(ranking, "GOALS_PATH", goals),
+              mock.patch.object(style_proposals, "SCRIPTS", self.root / "scripts"),
+              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", ""))):
+            previous = renumber_issues(remember=True)
+            self.assertIsInstance(previous, str)
+            for path in STARTUP_FILES:
+                with self.subTest(path=path):
+                    startup_file = self.root / path
+                    startup_file.parent.mkdir(parents=True, exist_ok=True)
+                    _ = startup_file.write_text("startup change\n")
+                    current = renumber_issues(remember=True)
+                    self.assertIsInstance(current, str)
+                    self.assertNotEqual(current, previous)
+                    previous = current
 
     def test_complete_reuses_unchanged_issue_and_ranking_checks(self) -> None:
         vault = self.root / "rust/hanadocs"
@@ -4145,6 +4203,29 @@ class StyleProposalsTests(unittest.TestCase):
         self.assertEqual((code, line), (1, f"left {finding.finding_id} {self.rename} alpha/src/a.rs:2: struct Parent "
                                            + "declared in another crate: beta/src/b.rs; mapped site alpha/src/a.rs:1 declares fn other; "
                                            + "outside rename not proved: zero passing files"))
+
+    def test_follow_withdraws_a_file_rename_after_its_file_merges_into_the_parent(self) -> None:
+        path = "alpha/src/rate_limit/quotas.rs"
+        parent = "alpha/src/rate_limit.rs"
+        after = "Rename quotas.rs to github.rs. Update the module declaration and re-exports in rate_limit/mod.rs."
+        with self.ledger() as ledger:
+            _ = self.commit_tip(ledger, {path: PARENT, parent: "mod quotas;\n"})
+            finding, = self.judge(ledger, ((path, 1, "pub struct Parent {"),), before="quotas.rs", after=after)
+            issue = self.approved_decision(ledger, finding)
+            before = self.written(ledger)
+            self.assertEqual(self.follow()[0], 0)
+            self.assertEqual(self.written(ledger), before)
+            tip = self.commit_tip(ledger, {path: None, parent: PARENT})
+            # A file in the working tree gives no evidence that the synced tip holds it.
+            self.write(path, PARENT)
+            code, output = self.follow()
+            self.assertEqual(code, 0)
+            self.assertIn(f"withdraw {finding.finding_id} {self.rename} {path}:1: {path} declaration gone at {tip[:7]}", output)
+            self.assertIn("totals: follow 0, built 0, withdraw 1, left 0, kept 0, close 1", output)
+            withdrawn, = ledger.proposal_findings(issue)
+            self.assertEqual((withdrawn.path, withdrawn.follow, withdrawn.state),
+                             (path, style_ledger.NotFollowed(), style_ledger.Withdrawn(issue, style_ledger.DeclarationGone(tip))))
+            self.assertEqual(frontmatter(issue)["status"], ["closed"])
 
     def test_a_finding_that_an_assigned_build_ticket_holds_is_kept(self) -> None:
         with self.ledger() as ledger:

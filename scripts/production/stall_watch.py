@@ -170,6 +170,8 @@ class LiveCodexInspection(NamedTuple):
 class ShowrunnerPromptInspection(NamedTuple):
     row: staff.StaffRow
     place: unit_lookup.Place
+    # The live Claude process, or 0 when the session runs another agent.
+    pid: int
 
 
 class PaneWorkersUnread(NamedTuple):
@@ -449,12 +451,9 @@ def login_limited(pid: int, session_id: str, pattern: re.Pattern[str]) -> LoginV
             return LoginVerdict.CLEAR
     except OSError:
         return LoginVerdict.UNKNOWN
-    try:
-        record = cast(SessionLoginLifetime, json.loads((sessions.sessions_dir() / f"{pid}.json").read_text()))
-        if record["sessionId"] == session_id and record["startedAt"] / 1000 > failed_at:
-            return LoginVerdict.CLEAR
-    except (OSError, ValueError, KeyError, TypeError):
-        pass
+    started = claude_started(pid, session_id)
+    if started is not None and started > failed_at:
+        return LoginVerdict.CLEAR
     try:
         folder = account.process_config_dir(pid)
         if not isinstance(folder, account.ConfiguredClaudeFolder):
@@ -555,21 +554,36 @@ def pending_tool(session_id: str) -> PendingTool | None:
     return max(calls, key=lambda call: call.started, default=None)
 
 
-def own_call_waits(session_id: str) -> bool:
-    """Whether the session's own transcript ends with a tool call that has no result.
+def claude_started(pid: int, session_id: str) -> float | None:
+    """When the session's live Claude process started, from its session record; None when the record does not say."""
+    try:
+        record = cast(SessionLoginLifetime, json.loads((sessions.sessions_dir() / f"{pid}.json").read_text()))
+        return record["startedAt"] / 1000 if record["sessionId"] == session_id else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def own_call_waits(session_id: str, pid: int) -> bool:
+    """Whether the session's own transcript ends with a tool call that the live Claude process made and has no result.
 
     A helper's call is left out: a helper in the background runs its tools while the session is idle.
+    A call made before the live process started belongs to a process that ended, so no prompt holds it
+    (rca 261211-1: a restart stopped a session at a call, and its resumed process sat idle at the composer).
     """
     try:
         main = sessions.latest_transcript(session_id, PROJECTS_DIR)
     except OSError:
         return False
-    return main is not None and transcript_pending(main) is not None
+    call = transcript_pending(main) if main is not None else None
+    if call is None:
+        return False
+    started = claude_started(pid, session_id)
+    return started is None or call.started >= started
 
 
-def prompt_waits_offscreen(state: herdr.AgentStatus, session_id: str, *, claude: bool = True) -> bool:
+def prompt_waits_offscreen(state: herdr.AgentStatus, session_id: str, pid: int, *, claude: bool = True) -> bool:
     """A scrolled pane can appear idle while its session waits at a tool call."""
-    return state == BLOCKED or (claude and state in AT_REST and own_call_waits(session_id))
+    return state == BLOCKED or (claude and state in AT_REST and own_call_waits(session_id, pid))
 
 
 def transcript_pending(transcript: Path) -> PendingTool | None:
@@ -909,7 +923,7 @@ def finish_cancellations(requests: list[PromptCancellation]) -> None:
 
 
 def retire_key(path: Path, key: str) -> Delivery:
-    return Delivery(path, "retire", session_send.send_argv(*push_texts.user_retire_argv(SENDER, key)[2:], send_script=SEND))
+    return Delivery(path, "retire", push_texts.user_retire_argv(SENDER, key, send_script=SEND))
 
 
 def end_prompt(watch: WatchedUnit | WatchedShowrunner) -> Delivery | None:
@@ -1246,7 +1260,7 @@ def prompt_owner(watch: WatchedUnit | WatchedShowrunner, recipient: PromptRecipi
         text = f"{watch.name} on {machine_name()} waits at a permission prompt: {request}."
     key = f"{watch.prompt_key}:owner:{prompt['tool'] or prompt['since']}"
     return Delivery(watch.prompt_path, "prompt-owner", session_send.send_argv(
-        "--to", recipient.address, "--from", SENDER, "--key", key, "--text", text, send_script=SEND))
+        "--to", recipient.address, "--from", SENDER, "--key", key, "--text", text, send_script=SEND, urgent=False))
 
 
 def queue_prompt(watch: WatchedUnit | WatchedShowrunner, recipient: PromptRecipient | NoPromptRecipient,
@@ -1306,7 +1320,7 @@ def delivery(path: Path, kind: str, socket: str, key: str, text: str, *, generat
     qualification = ("--owner-generation", str(generation)) if generation else ()
     receipt = ("--delivery-id", key) if address.startswith("staff:") else ()
     return Delivery(path, kind, session_send.send_argv("--to", address, "--from", "stall-watch",
-                                 "--key", key, "--text", text, *qualification, *receipt, send_script=SEND))
+                                 "--key", key, "--text", text, *qualification, *receipt, send_script=SEND, urgent=False))
 
 
 def _showrunner_route(configured: showrunners.Showrunner, record: staff.StaffSnapshot) -> str:
@@ -1450,7 +1464,9 @@ def showrunner_prompt_work(record: staff.StaffSnapshot, observed: session_staff.
         else:
             owner = observed.checked_conversation(row.current_session)
         if isinstance(owner, session_staff.ProvedLiveUnit) and isinstance(owner.owner, session_staff.LabeledSession):
-            work.append(ShowrunnerPromptInspection(row, owner.owner.place))
+            claude = owner.owner.claude
+            work.append(ShowrunnerPromptInspection(row, owner.owner.place,
+                                                   claude.pid if isinstance(claude, unit_lookup.LiveClaude) else 0))
         elif not isinstance(owner, session_staff.UnknownUnit) and time.monotonic() < deadline:
             watch = watched_showrunner(row, record)
             try:
@@ -1477,7 +1493,7 @@ def watch_showrunner_prompt(inspection: ShowrunnerPromptInspection, watch: Watch
         return
     claude = (not is_test_role(row.name) or not isinstance(row.ownership, staff.RecordedOwnership)
               or row.ownership.family == "claude")
-    blocked = prompt_waits_offscreen(state, row.current_session, claude=claude)
+    blocked = prompt_waits_offscreen(state, row.current_session, inspection.pid, claude=claude)
     if not pane_budget_left(row.name, deadline):
         return
     if not blocked:
@@ -1700,7 +1716,7 @@ def watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list[
                 if time.monotonic() >= inspection_deadline:
                     continue
             # herdr's state can miss a prompt for hours while the pane shows it: the screen decides too.
-            blocked = prompt_on_screen(pane) or prompt_waits_offscreen(state, session_id, claude=claude)
+            blocked = prompt_on_screen(pane) or prompt_waits_offscreen(state, session_id, pid, claude=claude)
             if not pane_budget_left(name, inspection_deadline):
                 continue
             if blocked:

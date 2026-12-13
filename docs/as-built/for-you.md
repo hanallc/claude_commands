@@ -38,6 +38,8 @@ An identical request keeps the existing record.
 The refusal scan runs every minute on natedev.
 It sends one message per refusal to the unit and its showrunner.
 The message gives the command, the permission check reason, the refusal ID, and the commands for the unit.
+A Tool line names the tool when it is not Bash.
+A cut line follows the command when the command is cut.
 The scan releases its locks before it sends messages.
 The stall watch also reports unresolved permission stops through its existing report.
 
@@ -52,15 +54,49 @@ Run the following command from the staff session.
 
 ```sh
 ~/.claude/scripts/lib/py -m scripts.production.refused_actions file <refusal-id> \
-  --action "<action>" --why "<why>" \
+  --question "<question?>" --action "<action>" --why "<why>" \
   --answer "<answer>: <effect>" --answer "<answer>: <effect>"
 ```
 
-Each card gives the command, the permission check reason, the unit's reason, and the effects of the answers.
-Each open card has an Open question link that opens its Studio item in a dialog.
-Escape closes the dialog and restores focus to the link.
-Studio sends the answer to the unit.
+The card title asks one question. The paragraph below it gives why the unit tried the action, then the action.
+Each answer button sends its label to the unit. The text below the button gives the effect.
+Write the question, the action, the why and each effect as plain sentences.
+Refused command is closed by default. Open it to see the permission check reason, the tool and the command.
+Copy copies the command. The command and the reason show nowhere else on the card.
+A card filed before the card fields keeps its command in the same closed detail.
+Review and the Studio question card, log row and answered card also keep the command in the closed detail.
+`--stopped` and `--cause` are older names of `--action` and `--why`. Filing accepts both names.
+The scan cuts a command after `refusal_command_chars` characters or `refusal_command_lines` lines in `config/stall_watch.conf`.
+The defaults are 2000 characters and 40 lines.
+A cut command shows "The command is cut. N more characters are not shown." below Refused command (with "1 more character is" for one), also when the section is closed.
+Below the card, For you shows the time of the request and the Close item.
+When a send fails, the card stays and shows the delivery warning after each load.
+Ask question and Later open the right control on the Studio card.
+Escape closes the dialog and restores focus to the control in For you.
 The `owner.default` setting in `config/console.conf` assigns standalone questions to `sdlc`.
+
+Filing refuses a second card while a card for the refusal is open.
+Filing refuses a card after a card for the refusal has an answer, or after nate closed it.
+After a withdrawal by the unit or its producer, the unit can file a new card.
+
+### Unreadable refusal questions
+
+Filing stops when it cannot read the saved question or an older question that can cover the refusal.
+The showrunner gets a refusal notice with the file path.
+The filing command also prints the path and the read error to stderr.
+
+On natedev, the default folder is `~/.local/state/showrunner/<owner-id>/questions/`.
+If set, `SHOWRUNNER_STATE_DIR` replaces `~/.local/state/showrunner/`.
+Check `questions/archive/` and `<owner-id>/archive/` for archived questions.
+The file name starts with `question-<asker-id>-refusal-`.
+
+1. Use the path and read error to identify the file.
+2. Check that the file is a regular file or has a readable link target.
+3. Restore read access to the file and search access to its parent directories if permissions are the cause.
+4. Restore a damaged file from backup, or move a known obsolete file outside the question and archive folders.
+5. Run the same `refused_actions file` command again from the staff session.
+
+### Refusal scan state
 
 The watch starts when the job or a command first reads a member state without a cutoff.
 The scan reads local Claude main and helper transcripts.

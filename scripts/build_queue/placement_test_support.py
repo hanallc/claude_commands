@@ -373,6 +373,11 @@ class ManualEvidenceWorker(service.HostEvidenceWorker):
     def _read(self) -> None:
         return
 
+    def probe_key(self, key: placement.HostEvidenceKey) -> None:
+        with self.lock:
+            subscription = self.subscriptions[key]
+        _ = self._probe(key, subscription)
+
     def probe_mac_cycle(self) -> None:
         if not self._probe_mac_cycle(self.key):
             raise AssertionError("the Mac probe stopped")

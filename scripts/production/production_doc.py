@@ -19,7 +19,7 @@ from scripts.agents import remote
 from scripts.lib import conf, git_files
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.user_zone import user_zone
-from scripts.production import staff, showrunners
+from scripts.production import staff
 from scripts.production.production_names import (
     BACKUP_CHECKOUT, BACKUP_ROOT, LIVE_DOCUMENT_SUFFIX, MERGE_CHECKOUT_FIELD, NOTES_DIRECTORY,
 )
@@ -200,7 +200,7 @@ def with_merge_checkout(lines: list[str], checkout: Path, *, newline: str = "") 
 def read_production(reference: str | staff.StaffRow, record: staff.StaffSnapshot | None = None) -> Production:
     """Read the document from the showrunner row."""
     try:
-        row = reference if isinstance(reference, staff.StaffRow) else showrunners.owner_for(reference, record)
+        row = reference if isinstance(reference, staff.StaffRow) else staff.showrunner_owner(reference, record)
         if not isinstance(row.doc, (staff.LiveDoc, staff.WrappedDoc)):
             raise Refusal(f"{row.name}: no production document")
         document = read_new_production(row.doc.path, row.name, log=row.showrunner_log)

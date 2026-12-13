@@ -22,6 +22,7 @@ from scripts.whoami.agent_accounts import KnownCodexAccount, UnknownCodexAccount
 from scripts.whoami import five_hour
 from scripts.whoami.agent_accounts import CodexHomeSource, CodexRateLimits, Quota, Report
 from scripts.accounts import accounts, role_map
+from scripts.production import staff
 from scripts.production.staff_test_support import isolated_staff_file, recorded_showrunner, fixture_member, fixture_runtime_id
 
 from scripts.message import escalate  # five_hour puts scripts/message on the path
@@ -34,7 +35,7 @@ from scripts.notify.user_action import NoActionRequired
 
 NOW = datetime(2026, 10, 15, 18, 20, tzinfo=timezone.utc)
 RESETS = NOW.replace(hour=21)
-CONFIG = Config(threshold_percent=2, stall_minutes=5, faults_to="hana", always=["natedev"])
+CONFIG = Config(threshold_percent=2, stall_minutes=5, faults_to=staff.Duty.SHOWRUNNER_FAULTS, always=["natedev"])
 SHOWRUNNERS = [Showrunner(session="hana", socket="/hana.sock", name="hana", zone="America/Los_Angeles", doc="")]
 NATE_ID = fixture_runtime_id("producer::natedev")
 RUNNER_ID = fixture_runtime_id("showrunner::hana")

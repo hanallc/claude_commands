@@ -125,9 +125,9 @@ class MacTokenAlertTests(support.SeededQuotaReminderFixture):
             "token_expiry_alerts": {"mac_fallback/30": pending},
         }), encoding="utf-8")
         with quota_alert.state_file() as state:
-            state["unseen"] = []
+            state["workers_move_notices"] = {"fixture": "delivered"}
         saved = cast(quota_alert.StoredState, json.loads(quota_alert.STATE.read_text(encoding="utf-8")))
-        self.assertEqual(saved.get("unseen"), [])
+        self.assertEqual(saved.get("workers_move_notices"), {"fixture": "delivered"})
         self.assertEqual(saved.get("token_expiry_alerts"), {"mac_fallback/30": delivered})
         _ = self.alert([], self.now)
         self.assertEqual(self.noted, [])

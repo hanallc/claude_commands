@@ -83,6 +83,8 @@ class HeadStall:
     holders: tuple[Holder, ...]
     compiler_scan: CompilerScan
     build_space: records.BuildSpaceHold | records.NoBuildSpaceHold = records.NoBuildSpaceHold()
+    # With no step of ours running, the memory that agent sessions hold, working set plus swap (List 2671).
+    agents: int | None = None
 
 
 @dataclass(frozen=True)
@@ -149,11 +151,14 @@ def last_admission(times: Path, settings: conf.ConfigRead) -> float:
             row = cast(object, json.loads(line))
         except ValueError:
             continue
-        if isinstance(row, dict):
-            fields = cast(dict[str, object], row)
-            value, need = fields.get("admitted_at"), fields.get("need")
-            if isinstance(value, (int, float)) and isinstance(need, int) and need > 0:
-                return float(value)
+        if not isinstance(row, dict):
+            continue
+        fields = cast(dict[str, object], row)
+        if fields.get("kind") != "admitted":
+            continue
+        value, need = fields.get("admitted_at"), fields.get("need")
+        if isinstance(value, (int, float)) and isinstance(need, int) and need > 0:
+            return float(value)
     return 0.0
 
 
@@ -188,21 +193,23 @@ def _compiler_scan(running: tuple[records.RunningStep, ...]) -> CompilerScan:
     return CompilerScanCountUnavailable()
 
 
-def find_stall(snapshot: QueueSnapshot, admitted: float, now: float, limit: float) -> HeadStall | NoStall:
+def find_stall(snapshot: QueueSnapshot, admitted: float, now: float, limit: float,
+               agents: records.MeasuredMemory | records.ReadingUnavailable | None = None) -> HeadStall | NoStall:
+    """A head that waits with no step of ours running stalls on memory held outside the queue (List 2671)."""
     inputs = snapshot.inputs
     running = tuple(step for step in inputs.running if step.promise > 0)
-    ordered = inputs.ordered
+    local_rows = (row for _, row in inputs.ordered if gate.can_use_natedev(row))
     disk_hold = inputs.build_space
     if isinstance(disk_hold, records.BuildSpaceHold):
-        local = gate.first_queued_waiter((row for _, row in ordered if gate.can_use_natedev(row)
-            and records.waiter_owner(row) not in inputs.pending_remote_starts), frozenset())
+        local = gate.first_queued_waiter((row for row in local_rows
+            if records.waiter_owner(row) not in inputs.pending_remote_starts), frozenset())
         if not isinstance(local, gate.QueuedWaiter):
             return NoStall()
         head = local.waiter
     else:
-        if not ordered or not running:
+        head = next(local_rows, None)
+        if head is None or not running and not isinstance(agents, records.MeasuredMemory):
             return NoStall()
-        _, head = ordered[0]
     waited = now - head["since"]
     last_start = max((admitted, *(step.started_at for step in running))) or head["since"]
     quiet = now - last_start
@@ -212,8 +219,11 @@ def find_stall(snapshot: QueueSnapshot, admitted: float, now: float, limit: floa
                            attributed.use.bytes if isinstance(attributed.use, records.AnonymousRunUse) else attributed.use,
                            max(0.0, now - step.started_at) if step.started_at > 0 else HolderAdmissionUnavailable())
                     for _, step, attributed in gate.attributed_step_uses(inputs) if step.promise > 0)
+    outside = (agents.bytes + agents.swap_bytes
+               if not running and isinstance(agents, records.MeasuredMemory) and not isinstance(disk_hold, records.BuildSpaceHold)
+               else None)
     return HeadStall(last_start, head.get("step", "step"), head.get("folder", ""),
-                     head["pid"], head["need"], waited, quiet, holders, _compiler_scan(inputs.running), disk_hold)
+                     head["pid"], head["need"], waited, quiet, holders, _compiler_scan(inputs.running), disk_hold, outside)
 
 
 def find_space_hold(snapshot: QueueSnapshot) -> SpaceHold | NoSpaceHold:
@@ -242,7 +252,8 @@ def stall_in(paths: StallPaths, snapshot: QueueSnapshot | None, now: float, sett
     if snapshot is None:
         return NoStall()
     admitted = last_admission(paths.admission / "queue_times.jsonl", settings)
-    return find_stall(snapshot, admitted, now, settings.number("head_stall_alert_minutes") * 60)
+    agents = gate.agents_memory() if not any(step.promise > 0 for step in snapshot.inputs.running) else None
+    return find_stall(snapshot, admitted, now, settings.number("head_stall_alert_minutes") * 60, agents)
 
 
 def current_stall(paths: StallPaths, now: float) -> HeadStall | NoStall:
@@ -259,6 +270,10 @@ def builds_text(stall: HeadStall) -> str:
              f"Head: {stall.step} in {_folder_name(stall.folder)} (pid {stall.pid}) needs {gib(stall.need)}."]
     if isinstance(stall.build_space, records.BuildSpaceHold):
         lines.append(records.build_space_text(stall.build_space) + ".")
+        return "\n".join(lines)
+    if stall.agents is not None:
+        lines.append(f"natedev memory is held outside the build queue: {gib(stall.agents)} in agent sessions.")
+        lines.append("The head starts when the agent sessions free memory.")
         return "\n".join(lines)
     scan = stall.compiler_scan
     if isinstance(scan, UnreadableCompilers):
@@ -360,7 +375,7 @@ def send_alert(stall: HeadStall, state: Path, now: float, run: Callable[[list[st
 def _send_command(recipient: AlertRecipient, key: str) -> list[str]:
     from scripts.message.session_send import session_send_argv
 
-    command = session_send_argv(recipient, sender=SENDER)
+    command = session_send_argv(recipient, sender=SENDER, urgent=False)
     command.extend(["--key", key])
     return command
 

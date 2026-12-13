@@ -20,7 +20,7 @@ from scripts.lib import conf
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.message import repeat_guard, send_budget, session_send
 from scripts.message.send_result import ConfirmedSendOutcome, send_outcome
-from scripts.production import staff
+from scripts.production import duty_alert, staff
 
 
 RECORD_FILE = "failed_lookups.json"
@@ -59,19 +59,20 @@ class NoticeOutcome(Enum):
     FAILED = "failed"
 
 
-def configured_owners() -> dict[str, str]:
-    """Read sender=owner pairs from the send configuration."""
-    owners: dict[str, str] = {}
-    for entry in shlex.split(conf.read("send").values().get("failed_lookup_owners", "")):
-        sender, separator, owner = entry.partition("=")
-        if not separator or not sender or not owner:
-            raise ValueError("failed_lookup_owners requires sender=owner pairs")
-        owners[sender] = owner
-    return owners
+def configured_duties() -> dict[str, staff.Duty]:
+    """Read sender=duty pairs from the send configuration."""
+    duties: dict[str, staff.Duty] = {}
+    key = "failed_lookup_owners"
+    for entry in shlex.split(conf.read("send").values().get(key, "")):
+        sender, separator, value = entry.partition("=")
+        if not separator or not sender:
+            raise ValueError(f"{key}={entry!r}: expected sender=duty")
+        duties[sender] = duty_alert.parse(key, value)
+    return duties
 
 
-def notice_owner(sender: str) -> str:
-    """Select the sender's director, parent showrunner, or configured owner."""
+def notice_owner(sender: str) -> staff.StaffId | duty_alert.Recipient:
+    """Select the sender's director, parent showrunner, or duty holder."""
     membership = staff.snapshot()
     reference = sender.removeprefix("session:").removeprefix("codex:")
     member = membership.by_member_reference(reference) or membership.by_path(sender)
@@ -84,20 +85,20 @@ def notice_owner(sender: str) -> str:
             raise ValueError(f"ambiguous sender staff row for {sender!r}")
         member = next(iter(matches), None)
     if member is None:
-        owner = configured_owners().get(sender)
-        if owner:
-            return owner
+        duty = configured_duties().get(sender)
+        if duty is not None:
+            return duty_alert.recipient(duty, membership)
     else:
         parent = membership.parent_of(member)
         if member.kind == "worker" and parent is not None:
-            return str(parent.id)
+            return parent.id
         visited = {member.id}
         while parent is not None and parent.id not in visited:
             if parent.kind == "showrunner":
-                return str(parent.id)
+                return parent.id
             visited.add(parent.id)
             parent = membership.parent_of(parent)
-    return conf.read("production").text("unit_anomalies_to")
+    return duty_alert.configured(conf.read("production"), "unit_anomalies_to", membership)
 
 
 def caller_command_line() -> str:
@@ -207,7 +208,7 @@ def _finish_notice(sender: str, failed_name: str, started_at: float, reported_co
 def send_notice(owner: str, text: str) -> None:
     """Send through the normal path without changing the failed send's output."""
     result = subprocess.run(
-        session_send.send_argv("--to", owner, "--from", "send.py", "--text", text),
+        session_send.send_argv("--to", owner, "--from", "send.py", "--text", text, urgent=False),
         capture_output=True, text=True, check=False, timeout=send_budget.seconds(),
     )
     outcome = send_outcome(result.returncode, result.stdout)
@@ -244,7 +245,11 @@ def report(sender: str, failed_name: str, reason_line: str = "") -> None:
                          f"Failed name: {failed_name}", f"Failures since the last notice: {count}", f"Caller: {caller}"]
                 lines.extend(f"Config file: {config}" for config in configuration_files(caller))
                 lines.append(f"Reason: {reason}")
-                send_notice(owner, "\n".join(lines))
+                text = "\n".join(lines)
+                if isinstance(owner, duty_alert.Recipient):
+                    send_notice(owner.address, owner.message(text))
+                else:
+                    send_notice(owner, text)
             except (Exception, SystemExit):
                 _finish_notice(sender, failed_name, at, count, NoticeOutcome.FAILED)
                 raise

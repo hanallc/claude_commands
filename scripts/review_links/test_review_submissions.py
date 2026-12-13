@@ -109,7 +109,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         members = staff.StaffSnapshot((
             staff.StaffRow(OWNER, "showrunner", "builds", staff.StaffRoot(),
                            current_session=OWNER, doc=staff.LiveDoc(local_machine(), self.doc),
-                           showrunner_log=staff.ShowrunnerLog(Path("log.md"))),
+                           showrunner_log=staff.ShowrunnerLog(Path("log.md")), duties=(staff.Duty.UNROUTED_ALERTS,)),
             staff.StaffRow(PRODUCER, "producer", "producer", staff.StaffRoot(), current_session=PRODUCER)))
         self.members = members
         _ = self.enterContext(patch.object(submissions, "_identify_image", autospec=True,
@@ -152,7 +152,7 @@ class ReviewSubmissionTests(unittest.TestCase):
     def test_scheduled_alert_asks_the_showrunner_to_relay_the_notice_after_retry(self) -> None:
         _ = write_config_fixture(conf.path("review_links"),
             "review_attachments_root=attachments\ndelivery_tries=1\ndelivery_pause_seconds=0\n"
-            + "unrouted_alert_recipient=builds\nunrouted_alert_retry_seconds=5\n")
+            + "unrouted_alert_recipient=unrouted-alerts\nunrouted_alert_retry_seconds=5\n")
         root = self.root / "review"
         draft = new_item_dialog.ScheduledDraftId("s1-" + "a" * 32)
         notice = submissions.ListAssignmentNotice(PRODUCER, "producer", "Check the scheduled build.")
@@ -183,7 +183,7 @@ class ReviewSubmissionTests(unittest.TestCase):
             submissions.deliver_list_notices(root, draft, offline)
         send.assert_called_once()
         recipient, _, message = cast(tuple[str, str, str], send.call_args.args)
-        self.assertEqual(recipient, "builds")
+        self.assertEqual(recipient, f"staff:{OWNER}")
         self.assertIn("Check the scheduled build.", message)
         self.assertIn(f"The assignment notice to {PRODUCER} could not be delivered.", message)
         self.assertIn(f"Pass the notice on to {PRODUCER}.", message)
@@ -1697,7 +1697,8 @@ class ReviewSubmissionTests(unittest.TestCase):
         row = self.members.by_id(OWNER)
         assert row is not None
         identity = staff.native_id(fixture_runtime_id("review-wrap-recovery"))
-        row = replace(row, id=identity, current_session=identity, doc=staff.LiveDoc(local_machine(), active_doc))
+        row = replace(row, id=identity, current_session=identity, doc=staff.LiveDoc(local_machine(), active_doc),
+                      duties=())
         active = staff.StaffSnapshot((row,))
         _ = self.enterContext(patch.object(staff, "snapshot", return_value=active))
         _ = self.enterContext(patch.object(staff, "authority_snapshot", return_value=active))
