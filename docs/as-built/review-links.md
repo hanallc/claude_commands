@@ -1574,6 +1574,7 @@ Investigations close or replace their open request.
 Proposals replace their review mark; efficiencies also clear a deferred ledger state.
 The primary button comes first.
 The shared sender handles all five types, including retries, owner alerts and startup recovery.
+Startup recovery and owner alerts skip a delivery file that does not hold one JSON object. They print the file name and continue with the next file.
 Send feedback sends the words to the owner.
 It finishes the item for questions, investigations, proposals and efficiencies.
 It transfers a change to the showrunner until the showrunner records what they did.

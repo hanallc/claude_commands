@@ -3758,6 +3758,28 @@ class ChangePageTests(unittest.TestCase):
         self.assertIn("Keep it", self.messages[0][2])
         self.assertFalse(status.review_save_receipt(delivery.page, delivery.row).exists())
 
+    def test_a_delivery_file_that_holds_a_list_does_not_stop_answer_recovery(self) -> None:
+        key = self.file_user_question("Keep the answer past a bad file")
+        status = change_page.DeliveryStatus(self.root)
+        browser = change_page.ReviewBrowser("private", kind="questions")
+        question = next(item for item in change_browser.prepare(browser, status).questions if item.key == key)
+        write_slots = status.write_slots
+
+        def write(page: change_page.ReviewPage, row: str, slots: change_page.DeliverySlots) -> None:
+            if (isinstance(page, change_page.UserQuestionPage) and page.saved["saved"]
+                    and isinstance(slots.verdict, change_page.DeliveryIntent)):
+                raise OSError("fixture saved mark failed")
+            write_slots(page, row, slots)
+
+        with patch.object(status, "write_slots", new=write):
+            _ = change_browser.submit_question(question, "answer", "Keep it", status)
+        bad = self.root / (change_page.DELIVERY_PREFIX + "list")
+        _ = bad.write_text("[]")
+        with redirect_stderr(StringIO()) as errors:
+            change_page.recover_question_answers(change_page.DeliveryStatus(self.root))
+        self.assertEqual([recipient for recipient, _, _ in self.messages], [self.unit.name])
+        self.assertIn(f"review-links recovery {bad.name}: Expected a delivery record object.", errors.getvalue())
+
     def test_a_failed_question_log_write_preserves_the_answer_delivery(self) -> None:
         key = self.file_user_question("Keep the answer if its log fails")
         status = change_page.DeliveryStatus(self.root)
