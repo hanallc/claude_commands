@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from scripts.lib.process_supervisor import launch as launch_process
 
+import fcntl
 import io
 import json
 import os
@@ -19,7 +20,7 @@ from contextlib import closing, contextmanager, redirect_stderr
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import cast, final, override
+from typing import IO, cast, final, override
 from unittest import mock
 from zoneinfo import ZoneInfo
 
@@ -403,6 +404,31 @@ done
     def begin_outage(self, since: float = 1000) -> None:
         self.unreachable()
         mac_idle.watch_once(self.paths, since)
+
+    def test_watch_releases_the_lock_while_a_duplicate_descriptor_is_open(self) -> None:
+        lock_path = self.paths.state / "watch.lock"
+        alert = self.paths.state / "alert.json"
+        flock = fcntl.flock
+        inherited: list[int] = []
+
+        def keep_descriptor(lock: int | IO[str] | IO[bytes], operation: int) -> None:
+            flock(lock, operation)
+            descriptor = lock if isinstance(lock, int) else lock.fileno()
+            if operation == fcntl.LOCK_EX | fcntl.LOCK_NB and os.path.samestat(
+                    os.fstat(descriptor), lock_path.stat()):
+                # A child can keep the same open file description across the end of a pass.
+                duplicate = os.dup(descriptor)
+                self.addCleanup(os.close, duplicate)
+                inherited.append(duplicate)
+
+        with mock.patch.object(fcntl, "flock", side_effect=keep_descriptor):
+            mac_idle.watch_once(self.paths, 1180)
+        self.assertEqual(len(inherited), 1)
+        alert.unlink()
+        self.step(state=step_record.StepState.LOCAL_NONCOMPILING)
+        mac_idle.watch_once(self.paths, 1240)
+        saved = mac_idle.read_record(alert)
+        self.assertEqual((saved.get("written"), saved.get("waiting")), (1240, 0))
 
     def test_outage_starts_at_the_first_failed_reading_and_ends_on_a_good_reading(self) -> None:
         mac_idle.watch_once(self.paths, 1120)
