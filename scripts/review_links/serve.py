@@ -5972,7 +5972,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self._list_projection_lock: threading.Lock = threading.Lock()
         self._list_projection_thread: threading.Thread | None = None
         self.delivered_draft_keys: DeliveredDraftKeys = DeliveredDraftKeys()
-        self.next_list_projection_check: float = time.monotonic()
+        self.next_list_projection_check: float = time.monotonic() + 5
         self.bound_address: str = address[0]
         self.verified_tailscale_address: str = ""
         self._tailscale_address_lock: threading.Lock = threading.Lock()
@@ -6275,6 +6275,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         reviews = self.list_review_records()
         content = list_page.render(self.root, include_counts=live, defer_counts=True,
                                    status=self.delivery_status, query=query,
+                                   rows_from=list_page.StudioRows.PUBLISHED,
                                    held_unlinks=self.send_holds.sequence_unlinks(),
                                    review_records=(list_page.LinkedReviewRead.AFTER_RENDER
                                                    if reviews is list_page.LinkedReviewRead.FROM_DISK
@@ -6557,9 +6558,6 @@ class ReviewLinksServer(ThreadingHTTPServer):
     @override
     def service_actions(self) -> None:
         now = time.monotonic()
-        if now >= self.next_list_projection_check:
-            self.next_list_projection_check = now + 5
-            self.refresh_list_projections()
         if self.mode is ServerMode.LIST_FIXTURE:
             try:
                 present = self.root.samefile(self.store_folder)
@@ -6568,6 +6566,9 @@ class ReviewLinksServer(ThreadingHTTPServer):
             if not present:
                 raise FixtureStoreRemoved()
             return
+        if now >= self.next_list_projection_check:
+            self.next_list_projection_check = now + 5
+            self.refresh_list_projections()
         if now >= self.next_attachment_retry:
             self.next_attachment_retry = now + PAGE_ATTACHMENT_RETRY_SECONDS
             self.retry_page_attachments()

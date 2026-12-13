@@ -6339,6 +6339,8 @@ window.fetch=()=>new Promise(resolve=>{
                 _ = path.write_text(working.replace('state: "Working"\n', 'state: "Answered"\n', 1))
                 if set_type:
                     _ = the_list.update(row.keeper, identity, {"item_type": the_list.ItemType.QUESTION}, source="nate")
+                else:
+                    the_list.publish_list_replacements((path,))
                 current = the_list.load(row.keeper, identity)
                 self.assertFalse(list_page.waiting_updates(news))
                 shown = self.rendered_list_read(current, status)
@@ -6395,6 +6397,7 @@ window.fetch=()=>new Promise(resolve=>{
             identity = f"L{row.number}"
             path = the_list.folder(row.keeper) / f"{identity}.md"
             _ = path.write_text(path.read_text().replace('state: "Working"\n', 'state: "Answered"\n', 1))
+            the_list.publish_list_replacements((path,))
             current = the_list.load(row.keeper, identity)
             self.assertIs(current.state, the_list.ItemState.ANSWERED)
             self.assertFalse(list_page.waiting_updates(news))
@@ -9557,6 +9560,7 @@ document.body.append(result);
         _ = path.write_text(path.read_text().replace('state: "Working"', 'state: "bad"'))
         errors = io.StringIO()
         with redirect_stderr(errors):
+            the_list.publish_list_replacements((path,))
             body = self.render_card_fixture(self.root / "reviews").decode()
             news = list_page.waiting_updates(console.NewsRequest(self.root))
         self.assertIn('<strong>Valid item</strong>', body)
@@ -9604,6 +9608,7 @@ document.body.append(result);
         stored = path.read_text().replace('unread_since: ""\n', field, 1)
         self.assertIn(field, stored)
         _ = path.write_text(stored)
+        the_list.publish_list_replacements((path,))
         with patch.object(list_page, "counts_strip", return_value=""):
             markup = self.render_card_fixture(self.root / "reviews").decode()
         probe = '''<script>

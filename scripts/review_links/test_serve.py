@@ -16584,9 +16584,11 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         original = path.read_bytes()
         _ = path.write_bytes(b'---\n\xff\n')
         with patch.object(self.server, 'root', case.root):
+            self.server.publish_list_projections()
             response = self.request(studio_page.PAGE_PATH)
             updates = self.request(f'{list_page.PAGE_PATH}?{list_page.COUNTS_AND_LINKS_QUERY}')
             _ = path.write_bytes(original)
+            self.server.publish_list_projections()
             repaired = self.request(studio_page.PAGE_PATH)
         self.assertEqual(response.status, 200)
         self.assertIn(open_item.title.encode(), response.body)
@@ -24201,6 +24203,7 @@ class ReviewLinksConfigTests(unittest.TestCase):
         server.kill_actions = cast(kill_action.KillActions, Mock(spec=kill_action.KillActions))
         server.mode = serve.ServerMode.LIVE
         server.next_attachment_retry = 105.0
+        server.next_list_projection_check = 500.0
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         server.page_captures = serve.PageCaptures(root / "captures")
         server.send_holds = serve.StudioSendHolds(root / send_hold.HOLD_FOLDER, send_hold.replay_to("127.0.0.1", 1))

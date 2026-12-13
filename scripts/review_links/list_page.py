@@ -5056,9 +5056,13 @@ def list_changes(root: Path, entries: Iterable[ListRecord], members: staff.Staff
 
 def read_search_words() -> dict[str, tuple[str, str]]:
     """Read request text and Closed sort text only for a search or sort."""
+    return row_search_words(records(include_closed=True))
+
+
+def row_search_words(entries: Iterable[ListRecord]) -> dict[str, tuple[str, str]]:
     return {entry.key: (normalize_search_text(request_search_words(entry.item)),
                         entry.item.next_step.casefold() if entry.item.state is the_list.ItemState.CLOSED else "")
-            for entry in records(include_closed=True)}
+            for entry in entries}
 
 
 def closed_search_text(entry: ListRecord, owner_display: Callable[[the_list.ItemOwner], tuple[str, str, str]],
@@ -5320,11 +5324,16 @@ LIST_COLUMNS = ('<colgroup><col class="list-number-column"><col class="list-owne
                 '</colgroup>')
 
 
+class StudioRows(Enum):
+    RECORDS = "read the records for a standalone document"
+    PUBLISHED = "serve the published rows"
+
+
 @record_store.shared_record_folders()
 def render(root: Path, *, include_counts: bool = True, defer_counts: bool = False,
            status: change_page.DeliveryStatus | Literal["standalone"] = "standalone",
            review_records: ReviewRecords | LinkedReviewRead = LinkedReviewRead.FROM_DISK, query: str = "",
-           held_unlinks: HeldSequenceUnlinks | None = None) -> bytes:
+           held_unlinks: HeldSequenceUnlinks | None = None, rows_from: StudioRows = StudioRows.RECORDS) -> bytes:
     """Render the Studio page."""
     started, read_at = time.perf_counter(), time.time()
     pictures = PictureLinkStore(root)
@@ -5332,12 +5341,24 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     names = staff_names.StaffNames(members)
     folder_aliases: dict[Path, list[staff.StaffId]] = {}
     failures = record_store.RecordReadFailures()
-    scan = the_list.list_projections(sources=failures, aliases=folder_aliases)
-    projections = {row.summary.key: row for row in scan.rows}
-    snapshot = [ListRecord(row.summary.keeper, row.studio.display)
-                for row in sorted(scan.rows, key=lambda row: the_list.order(row.summary))]
-    facts = {key: row.studio.facts for key, row in projections.items()}
-    request_text = read_search_words() if parse_qs(query).get("q") else {}
+    if rows_from is StudioRows.PUBLISHED:
+        scan = the_list.list_projections(sources=failures, aliases=folder_aliases)
+        snapshot = [ListRecord(row.summary.keeper, row.studio.display)
+                    for row in sorted(scan.rows, key=lambda row: the_list.order(row.summary))]
+        facts = {row.summary.key: row.studio.facts for row in scan.rows}
+        folder_links = projected_folder_links(scan.rows, held_unlinks)
+        request_text = read_search_words() if parse_qs(query).get("q") else {}
+        search_url = f' data-row-search-url="{studio_page.PAGE_PATH}?{ROW_SEARCH_QUERY}"'
+        unindexed = scan.unindexed
+    else:
+        snapshot = records(include_closed=True, sources=failures, aliases=folder_aliases)
+        facts = {entry.key: project_studio_row(entry.keeper, entry.item,
+                                              hashlib.sha256(repr(entry.item).encode()).hexdigest())[0]
+                 for entry in snapshot}
+        folder_links = ListLinks.of_records(snapshot, held_unlinks)
+        request_text = row_search_words(snapshot)
+        search_url = ""
+        unindexed = False
     shared_folders = {keeper: keepers for keepers in folder_aliases.values() if len(keepers) > 1
                       for keeper in keepers}
     aliases = {f"{alias}/{entry.item.id}": entry.key for entry in snapshot
@@ -5350,7 +5371,6 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     items = [entry for entry in snapshot if entry.key not in hidden_closed_keys]
     targets = {(the_list.list_folder_identity(entry.keeper), number)
                for entry in snapshot for number in linked_numbers(entry.item)}
-    folder_links = projected_folder_links(scan.rows, held_unlinks)
     if status == "standalone":
         status = change_page.DeliveryStatus(root)
     reviews_by_row: dict[str, ReviewRecords] = {}
@@ -5524,7 +5544,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     elif include_counts:
         counts = counts_strip()
     unavailable = [f'List record {path.name}' for path in sorted(failures.unavailable)]
-    if scan.unindexed:
+    if unindexed:
         unavailable.append("List rows awaiting an index update")
     if review_links_unavailable or review_sources.notices:
         unavailable.append('linked Review records')
@@ -5549,7 +5569,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + f' data-closed-rows="{html.escape(closed_rows, quote=True)}"'
                + f' data-closed-version="{closed_version(closed_rows, today, pictures=pictures, closed=closed, facts=facts)}"'
                + f' data-row-search-version="{search_version}"'
-               + f' data-row-search-url="{studio_page.PAGE_PATH}?{ROW_SEARCH_QUERY}"'
+               + search_url
                + f' data-closed-rows-url="{studio_page.PAGE_PATH}?{CLOSED_ROWS_QUERY}"'
                + f' data-parking="{parking}" style="--list-log-max-height:{log_max_height}rem{producer_property}">'
                + page_frame.title(studio_page.TITLE, "studio", SCRIPT_VERSION, frozen_controls=frozen_controls,

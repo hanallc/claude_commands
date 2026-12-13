@@ -94,8 +94,7 @@ def rows_with_fixture_cards[**P](
         row = render(entry, names, today, index, secret, reviews, *args, **kwargs)
         # The browser fixture includes the detail that Studio reads when the row opens.
         fields = cast(FixtureCardFields, cast(object, kwargs))
-        item = the_list.load(entry.keeper, entry.item.id)
-        entry = list_page.ListRecord(entry.keeper, item)
+        item = entry.item
         links = fields["links"]
         schedule = fields["schedule"]
         parking_label = list_page.field_html("parked_until", item.parked_until, today, names) if fields["parked"] else ""

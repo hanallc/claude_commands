@@ -3832,9 +3832,12 @@ def _studio_display_item(store: record_store.NumberedRecords, data: _SavedListPr
             + record_store.section("Evidence") + record_store.section("Done when") + record_store.section("Log"))
     exchanges = list_exchange.decode(fields.get("filed_exchanges", "[]"))
     origin = _read_native_question(fields, exchanges) if "question_source_key" in fields else NoQuestionItem.ORDINARY
-    return _decode_item(store, fields, body, exchanges, origin,
+    item = _decode_item(store, fields, body, exchanges, origin,
                         keyless_kind=QuestionItemKind(fields["question_kind"])
                         if "question_kind" in fields and "question_source_key" not in fields else NoQuestionItem.ORDINARY)
+    # The full log determined the state and marks before publication.
+    return replace(item, state=ItemState(fields["state"]),
+                   marks=_read_marks(cast(object, json.loads(fields["marks"]))))
 
 
 
@@ -3864,8 +3867,9 @@ def _project_list_revision(store: record_store.NumberedRecords, path: Path,
             text = stream.read()
             fields, body = store.parse_text(path.stem, text)
             item = _read_item(store, path.stem, fields, body, allowance=allowance)
-        except (ValueError, RecursionError):
+        except (ValueError, RecursionError) as error:
             _projection_rejections[path] = (stamp, allowance_stamp, zone)
+            print(f"List projection {path}: {error}", file=sys.stderr)
             return
         if record_store.stat_stamp(os.fstat(stream.fileno())) != stamp:
             return
@@ -3949,8 +3953,11 @@ def _studio_display_fields(item: ListItem) -> dict[str, str]:
 
 def _publish_list_projection(store: record_store.NumberedRecords, path: Path) -> None:
     try:
+        zone = _kept_zone()
+        if zone is None:
+            return
         path = record_store.folder_identity(path.parent) / path.name
-        _project_list_revision(store, path, _projection_allowance_stamp(), user_zone().key)
+        _project_list_revision(store, path, _projection_allowance_stamp(), zone.key)
     except (OSError, ValueError, TypeError, KeyError, RecursionError) as error:
         print(f"List projection {path}: {error}", file=sys.stderr)
 
@@ -7976,19 +7983,55 @@ def require_new_item(number: int, keeper: staff.StaffId | None = None) -> None:
         raise new_item_answer.NewItemRefused(f"No List item L{number}.") from error
 
 
+@dataclass(frozen=True)
+class _FolderRow:
+    stamp: record_store.FileStamp
+    number: int
+    befores: tuple[int, ...]
+    related: tuple[int, ...]
+    sources: tuple[tuple[int, NewItemSource], ...]
+    tags: tuple[str, ...]
+
+
+_after_index_lock = threading.Lock()
+_after_indexes: dict[Path, dict[Path, _FolderRow]] = {}
+
+
+def _folder_rows(keeper: staff.StaffId) -> Iterable[_FolderRow]:
+    """Index the links of each item. A call reads again only the rows that changed."""
+    store = _store(keeper)
+    folder = store.folder()
+    with _after_index_lock:
+        known = _after_indexes.get(folder, {})
+        rows: dict[Path, _FolderRow] = {}
+        for path in folder.glob(f"{store.prefix}*.md"):
+            stamp = record_store.file_stamp(path)
+            row = known.get(path)
+            if row is None or row.stamp != stamp:
+                try:
+                    item = load(keeper, path.stem)
+                except (OSError, ListError, UnicodeError):
+                    continue
+                row = _FolderRow(stamp, item.number, after_numbers(item), item.related_to,
+                                 tuple(new_item_sources(keeper, item)), tuple(tag.text for tag in item.tags))
+            rows[path] = row
+        _after_indexes[folder] = rows
+    return rows.values()
+
+
 def folder_tags(keeper: staff.StaffId) -> frozenset[str]:
     """Give each tag in one List folder."""
-    return frozenset(tag for row in _projected_list_folder(keeper, repair=True).rows for tag in row.tags)
+    return frozenset(tag for row in _folder_rows(keeper) for tag in row.tags)
 
 
 def after_links(keeper: staff.StaffId) -> dict[int, tuple[int, ...]]:
     """Give the After numbers of each item that has any."""
-    return {row.number: row.befores for row in _projected_list_folder(keeper, repair=True).rows if row.befores}
+    return {row.number: row.befores for row in _folder_rows(keeper) if row.befores}
 
 
 def folder_links(keeper: staff.StaffId) -> tuple[dict[int, tuple[int, ...]], dict[int, NewItemSource]]:
     """Give the After numbers of each item and the answer that names each new item, from one folder read."""
-    rows = tuple(_projected_list_folder(keeper, repair=True).rows)
+    rows = tuple(_folder_rows(keeper))
     return ({row.number: row.befores for row in rows if row.befores},
             {number: source for row in sorted(rows, key=lambda row: row.number, reverse=True)
              for number, source in row.sources})
@@ -7996,11 +8039,11 @@ def folder_links(keeper: staff.StaffId) -> tuple[dict[int, tuple[int, ...]], dic
 
 def folder_sequence_links(keeper: staff.StaffId) -> tuple[SequenceLinkIndex, dict[int, NewItemSource]]:
     """Read the links for the Sequence and the sources of new items."""
-    rows = tuple(_projected_list_folder(keeper, repair=True).rows)
+    rows = tuple(_folder_rows(keeper))
     return _folder_sequence_links(rows)
 
 
-def _folder_sequence_links(rows: tuple[ListProjection, ...]) -> tuple[SequenceLinkIndex, dict[int, NewItemSource]]:
+def _folder_sequence_links(rows: tuple[ListProjection | _FolderRow, ...]) -> tuple[SequenceLinkIndex, dict[int, NewItemSource]]:
     links = SequenceLinkIndex(
         SequenceLink(row.number, target, order)
         for row in rows for order, targets in ((LinkOrder.AFTER, row.befores), (LinkOrder.RELATED, row.related))
