@@ -13001,6 +13001,40 @@ class ServiceTests(unittest.TestCase):
                     _ = fixture.server.handle_request(fixture.request())
                     self.assertGreater(write.call_count, 0)
 
+    def test_a_failed_state_write_keeps_the_state_in_memory_until_a_later_pass_writes_it(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.free(0)
+            fixture.hold_starts()
+            _ = fixture.server.handle_request(fixture.request())
+            before = fixture.state_text()
+            full = OSError(errno.ENOSPC, "No space left on device")
+            with (mock.patch.object(service, "write_text_atomic", side_effect=full) as write,
+                  redirect_stderr(io.StringIO()) as stderr):
+                replies = fixture.connect(fixture.request()).replies()
+                fixture.clock.advance(60)
+                fixture.server.run_once(0)
+            self.assertGreater(write.call_count, 1)
+            self.assertIsInstance(replies[0], wire.Refused)
+            self.assertEqual(fixture.state_text(), before)
+            self.assertIn("pass did not finish", stderr.getvalue())
+            with mock.patch.object(service, "write_text_atomic", wraps=write_text_atomic) as retry:
+                fixture.clock.advance(60)
+                _ = fixture.server.run_pass()
+            self.assertEqual(retry.call_count, 1)
+            self.assertNotEqual(fixture.state_text(), before)
+
+    def test_a_request_that_fails_on_a_full_disk_is_refused_and_the_service_keeps_serving(self) -> None:
+        with AdmissionFixture() as fixture:
+            full = OSError(errno.ENOSPC, "No space left on device")
+            with (mock.patch.object(fixture.server, "handle_request", side_effect=full),
+                  redirect_stderr(io.StringIO())):
+                replies = fixture.connect(fixture.request()).replies()
+            self.assertEqual(len(replies), 1)
+            refused = replies[0]
+            assert isinstance(refused, wire.Refused)
+            self.assertIn("No space left on device", refused.reason)
+            self.assertTrue(fixture.connect(wire.ViewRequest()).replies())
+
     def test_delivered_waits_leave_only_the_current_reply_and_no_pending_history(self) -> None:
         with AdmissionFixture() as fixture:
             fixture.free(0)
