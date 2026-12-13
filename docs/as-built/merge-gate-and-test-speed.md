@@ -1459,6 +1459,9 @@ A checkpoint with a returned ancestor stays held on that ancestor.
 A red main, a missing verdict or a search limit holds the undecided checkpoints.
 `land_queue.py return-member "<label>"` asks the claiming group to return one claimed checkpoint.
 The group returns it after its current step and tests the other rows again.
+A group stopped at `adding_entries` also returns it; the run removes the unpublished entries first.
+When the push validation fails and every file it names is an own file of one row, the group returns that row.
+The other rows are tested again. Any other push validation failure stops the group (group 52, Dec 13).
 A filing failure holds the undecided checkpoints before publication.
 The group records a return separately from a delivery.
 

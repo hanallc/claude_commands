@@ -452,6 +452,10 @@ class GroupRecord:
         """Save the refused input before reporting its return."""
         return self._begin_return(refusal.row, str(log), refusal.detail, requested=False, **changes)
 
+    def begin_validation_return(self, row: Row, log: str, detail: str) -> GroupRecord:
+        """Save the return of a row whose own files failed the push validation (group 52, Dec 13)."""
+        return self._begin_return(row, log, detail, requested=False)
+
     def begin_requested_return(self, row: Row, log: str) -> GroupRecord:
         """Save the return that the land line asked for before reporting it (group 8, Dec 12)."""
         return self._begin_return(row, log, "The land line asked the group to return this row.", requested=True)
