@@ -80,7 +80,7 @@ def profile_folders(target: Path) -> Iterator[Path]:
     for _ in range(PROFILE_DEPTH):
         level = [child for folder in level for child in _folders(folder)]
         for folder in level:
-            if any((folder / name).is_file() for name in finished_output.LOCK_NAMES):
+            if any(_is_file(folder / name) for name in finished_output.LOCK_NAMES):
                 yield folder
 
 
@@ -126,8 +126,15 @@ def _folders(path: Path) -> list[Path]:
     try:
         with os.scandir(path) as entries:
             return sorted(Path(entry.path) for entry in entries if entry.is_dir(follow_symlinks=False))
-    except (FileNotFoundError, NotADirectoryError):
+    except OSError:
         return []
+
+
+def _is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
 
 
 def _newest_entry(folder: Path) -> int:
