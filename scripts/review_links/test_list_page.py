@@ -6339,6 +6339,8 @@ window.fetch=()=>new Promise(resolve=>{
                 _ = path.write_text(working.replace('state: "Working"\n', 'state: "Answered"\n', 1))
                 if set_type:
                     _ = the_list.update(row.keeper, identity, {"item_type": the_list.ItemType.QUESTION}, source="nate")
+                else:
+                    the_list.publish_list_replacements((path,))
                 current = the_list.load(row.keeper, identity)
                 self.assertFalse(list_page.waiting_updates(news))
                 shown = self.rendered_list_read(current, status)
@@ -6381,6 +6383,7 @@ window.fetch=()=>new Promise(resolve=>{
             self.assertFalse(list_page.waiting_updates(news))
 
         _ = path.write_text(working)
+        the_list.publish_list_replacements((path,))
 
         with self.subTest(question="from nate"):
             key = "submission/question/read-field-updates"
@@ -6395,6 +6398,7 @@ window.fetch=()=>new Promise(resolve=>{
             identity = f"L{row.number}"
             path = the_list.folder(row.keeper) / f"{identity}.md"
             _ = path.write_text(path.read_text().replace('state: "Working"\n', 'state: "Answered"\n', 1))
+            the_list.publish_list_replacements((path,))
             current = the_list.load(row.keeper, identity)
             self.assertIs(current.state, the_list.ItemState.ANSWERED)
             self.assertFalse(list_page.waiting_updates(news))
@@ -9557,6 +9561,7 @@ document.body.append(result);
         _ = path.write_text(path.read_text().replace('state: "Working"', 'state: "bad"'))
         errors = io.StringIO()
         with redirect_stderr(errors):
+            the_list.publish_list_replacements((path,))
             body = self.render_card_fixture(self.root / "reviews").decode()
             news = list_page.waiting_updates(console.NewsRequest(self.root))
         self.assertIn('<strong>Valid item</strong>', body)
@@ -9604,6 +9609,7 @@ document.body.append(result);
         stored = path.read_text().replace('unread_since: ""\n', field, 1)
         self.assertIn(field, stored)
         _ = path.write_text(stored)
+        the_list.publish_list_replacements((path,))
         with patch.object(list_page, "counts_strip", return_value=""):
             markup = self.render_card_fixture(self.root / "reviews").decode()
         probe = '''<script>
@@ -14759,7 +14765,7 @@ document.body.append(result);
  check(closedRowReads===0,'The Working chip reads no Closed rows.');
  show('all');await settle();
  check(closedRowReads===0,'All reads no Closed rows before the reader reaches the end.');
- const firstFailure=FIRST_FAILURE,failFirst=Boolean(firstFailure);
+ const firstFailure=FIRST_FAILURE,failFirst=Boolean(firstFailure) && firstFailure!=='partial';
  if(failFirst){
   refreshMarkup=FIRST_PAGE;
   const initial=document.querySelector('[data-list]');
@@ -14768,6 +14774,7 @@ document.body.append(result);
   check(!initial.isConnected,'The full refresh sets the baseline for the unchanged read.');
  }
  const rows=closedRowsMarkup;
+ if(firstFailure==='partial') closedRowsMarkup=PARTIAL_ROWS;
  if(failFirst) closedRowsMarkup=firstFailure==='cut' ? rows.slice(0,-1) : undefined;
  document.querySelector('[data-closed-rows-end]').scrollIntoView();
  if(failFirst){
@@ -14788,15 +14795,23 @@ document.body.append(result);
   check(requested==='W/"closed"' && table===document.querySelector('[data-list]'),
    'The unchanged refresh keeps the table and sends its ETag.');
   check(closedRowReads===2 && closedRow() && !closedRow().hidden,'The unchanged refresh retries the Closed row.');
+ }else if(firstFailure==='partial'){
+  for(let tries=0;tries<50 && !closedRowReads;tries++) await new Promise(resolve=>setTimeout(resolve,20));
+  check(closedRowReads===1 && !closedRow(),'A partial read keeps the expected row pending.');
+  closedRowsMarkup=rows;
+  for(let tries=0;tries<100 && !closedRow();tries++) await new Promise(resolve=>setTimeout(resolve,20));
+  check(closedRowReads===2 && closedRow() && !closedRow().hidden,'The pending row arrives without a page change.');
  }else{
   for(let tries=0;tries<50 && !closedRow();tries++) await new Promise(resolve=>setTimeout(resolve,20));
   check(closedRowReads===1 && closedRow() && !closedRow().hidden,'The end of the open rows reads the Closed rows under All.');
  }
  check(count()==='41 of 41 items shown · 0 need you','All shows every item after the read: '+count());
 '''
-        for first_failure in ("", "refused", "cut"):
+        partial_rows = page_frame.complete_detail(b'<template data-closed-rows-pending></template>').decode()
+        for first_failure in ("", "refused", "cut", "partial"):
             with self.subTest(first_failure=first_failure):
                 self.browser_action_sequence(steps.replace("FIRST_FAILURE", json.dumps(first_failure)).replace(
+                    "PARTIAL_ROWS", json.dumps(partial_rows).replace("</", "<\\/")).replace(
                     "FIRST_PAGE", json.dumps(markup).replace("</", "<\\/")),
                     add_item=False, markup=markup, closed_rows=closed_rows)
 

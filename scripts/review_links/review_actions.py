@@ -220,7 +220,7 @@ def file_change_work(page: change_page.ReviewPage, row: dict[str, str],
         raise OSError(f'Cannot file {key} on the List: {error}') from error
 
 
-def linked_change_target(keeper: staff.StaffId, item: the_list.ListItem,
+def linked_change_target(keeper: staff.StaffId, item: the_list.ListItem | the_list.ListSummary,
                          change: review_items.ReviewItem) -> change_page.LinkedChange | None:
     source = change.source
     if (not isinstance(source, review_items.ChangeSource) or change.key not in item.reviews

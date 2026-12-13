@@ -92,7 +92,7 @@ def rows_with_fixture_cards[**P](
     def render_row(entry: list_page.ListRecord, names: staff_names.StaffNames, today: datetime, index: int,
                    secret: str, reviews: list_page.ReviewDisplay, /, *args: P.args, **kwargs: P.kwargs) -> str:
         row = render(entry, names, today, index, secret, reviews, *args, **kwargs)
-        # Use the same row data for the card, including deferred review links.
+        # The browser fixture includes the detail that Studio reads when the row opens.
         fields = cast(FixtureCardFields, cast(object, kwargs))
         item = entry.item
         links = fields["links"]
@@ -2321,6 +2321,7 @@ window.fixtureRefreshList=async()=>{
         # Item 753: only a record from before the type field has no type.
         path = the_list.folder(MORTY.id) / f"{item.id}.md"
         _ = path.write_text(re.sub(r"^item_type: .*\n", "", path.read_text(), count=1, flags=re.MULTILINE))
+        the_list.publish_list_replacements((path,))
         return the_list.load(MORTY.id, item.id)
 
     def fixture_items(self) -> list[the_list.ListItem]:

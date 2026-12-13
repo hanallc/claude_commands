@@ -133,13 +133,13 @@ class ListReviewKeys:
     closed: frozenset[ListReviewKey]
 
     @classmethod
-    def for_items(cls, items: Iterable[the_list.ListItem]) -> ListReviewKeys:
+    def for_items(cls, items: Iterable[the_list.ListItem], *, original_question: str | None = None) -> ListReviewKeys:
         open_keys: set[ListReviewKey] = set()
         closed_keys: set[ListReviewKey] = set()
         for item in items:
             keys = closed_keys if item.state is the_list.ItemState.CLOSED else open_keys
             report = item.report
-            for key in review_detail_keys(item):
+            for key in review_detail_keys(item, original_question=original_question):
                 if (isinstance(report, the_list.ListReport) and report.evidence_key == key
                         and report.submission_scope and key.startswith('investigation/')):
                     keys.add(ListReportReview(key, report.submission_scope))
@@ -1287,12 +1287,13 @@ def linked_review_keys(item: the_list.ListItem) -> tuple[str, ...]:
     return item.reviews
 
 
-def review_detail_keys(item: the_list.ListItem, *, change_keys: frozenset[str] = NO_LINKED_CHANGE_KEYS) -> tuple[str, ...]:
+def review_detail_keys(item: the_list.ListItem, *, change_keys: frozenset[str] = NO_LINKED_CHANGE_KEYS,
+                       original_question: str | None = None) -> tuple[str, ...]:
     keys = tuple(key for key in linked_review_keys(item) if key not in change_keys)
     native = item.native_question
     if isinstance(native, the_list.NativeQuestionItem):
         question_key = (native.source_key if native.kind is the_list.QuestionItemKind.TO_NATE
-                        else the_list.original_question_link(item))
+                        else the_list.original_question_link(item) if original_question is None else original_question)
         if question_key and question_key not in change_keys and question_key not in keys:
             keys = (*keys, question_key)
     report = item.report

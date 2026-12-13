@@ -187,6 +187,11 @@ def file_stamp(path: Path) -> FileStamp:
         status = path.stat()
     except (FileNotFoundError, NotADirectoryError):
         return MISSING_STAMP
+    return stat_stamp(status)
+
+
+def stat_stamp(status: os.stat_result) -> FileStamp:
+    """Give the same revision for a path and its open file."""
     return (status.st_mode, status.st_dev, status.st_ino, status.st_size,
             status.st_mtime_ns, status.st_ctime_ns)
 
