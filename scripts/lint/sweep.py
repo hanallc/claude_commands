@@ -4311,6 +4311,13 @@ class SearchedFloorTargets(tuple[str, ...]):
     """The filtered target search result, including a completed search with no targets."""
 
 
+class FloorPass(Enum):
+    """A cleanup pass can remove output. A check pass only measures free space and alerts."""
+
+    CLEANUP = "cleanup"
+    CHECK = "check"
+
+
 @dataclass(frozen=True)
 class FloorOutcome:
     assessment: tmp_sweep.SweepAssessment
@@ -4321,6 +4328,7 @@ class FloorOutcome:
     protected: tuple[tuple[str, int], ...] = ()
     held_targets: tuple[str, ...] = ()
     targets: SearchedFloorTargets | FloorTargetsNotSearched = FloorTargetsNotSearched()
+    floor_pass: FloorPass = FloorPass.CLEANUP
 
     @property
     def status(self) -> int:
@@ -4731,6 +4739,7 @@ def notify_floor_problem(outcome: FloorOutcome | tmp_sweep.SweepAssessment, *, l
     held_targets = outcome.held_targets if isinstance(outcome, FloorOutcome) else ()
     targets = outcome.targets if isinstance(outcome, FloorOutcome) else FloorTargetsNotSearched()
     removed = outcome.removed if isinstance(outcome, FloorOutcome) else 0
+    floor_pass = outcome.floor_pass if isinstance(outcome, FloorOutcome) else FloorPass.CLEANUP
     filesystem = FLOOR_FILESYSTEM.get()
     root_scope = scope is FloorFailureScope.FILESYSTEM and (
         not isinstance(filesystem, FilesystemFloor) or filesystem.root_device)
@@ -4810,7 +4819,8 @@ def notify_floor_problem(outcome: FloorOutcome | tmp_sweep.SweepAssessment, *, l
                 lines.extend([
                     f"Free disk space fell below the {gib(phone_floor)} alert line. {gib(free)} remains."
                     + (" This is the Mac disk." if machine is FloorMachine.MAC else ""),
-                    f"Cleanup removed {gib(removed)}." if removed else "The cleanup run freed nothing.",
+                    *([] if floor_pass is FloorPass.CHECK else
+                      [f"Cleanup removed {gib(removed)}." if removed else "The cleanup run freed nothing."]),
                     *folder_choice_lines(choices, shortfall, folder_count=folder_count),
                 ])
             if isinstance(failure, FailurePending):
@@ -4899,6 +4909,21 @@ def notify_floor_problem(outcome: FloorOutcome | tmp_sweep.SweepAssessment, *, l
             record_lock.close()
         except OSError as error:
             print(f"lint sweep: cannot close the notification record: {error}", file=sys.stderr)
+
+
+def check_floor(*, lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT) -> None:
+    """Alert natedev when the home disk falls below the alert line. This check removes nothing.
+
+    The floor pass sends the same alert, but no job runs that pass now: removal waits for nate's go.
+    buildlog disk calls this check after each measurement.
+    """
+    from scripts.lint import tmp_sweep
+
+    if isinstance(lint_settings, UseConfiguredValue):
+        lint_settings = conf.read("lint")
+    free = free_bytes(os.path.expanduser("~"))
+    notify_floor_problem(FloorOutcome(tmp_sweep.CompletedSweepAssessment(0), before=free, after=free,
+                                      floor_pass=FloorPass.CHECK), lint_settings=lint_settings)
 
 
 def _hold_floor_pass(floor: int, dry_run: bool, *,

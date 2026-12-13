@@ -5527,6 +5527,26 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
                 ]
                 self.assertEqual(message.splitlines(), lines)
 
+    def test_floor_check_alerts_once_without_a_cleanup_line(self) -> None:
+        unavailable = sweep.UnavailableDiskMeasurement("missing")
+        with (self.crossing_delivery({}) as delivery,
+              mock.patch.object(sweep, "read_disk_measurement", return_value=unavailable),
+              mock.patch.object(sweep, "free_bytes", return_value=140 * GIB)):
+            sweep.check_floor(lint_settings=conf.read("lint"))
+            sweep.check_floor(lint_settings=conf.read("lint"))
+        self.assertEqual(len(delivery.attempts), 2)
+        lines = delivery.attempts[0].text.splitlines()
+        self.assertEqual(lines[0], "Free disk space fell below the 150.0 GiB alert line. 140.0 GiB remains.")
+        self.assertNotIn("The cleanup run freed nothing.", lines)
+        self.assertEqual(lines[1], "Folder sizes are unknown.")
+        self.assertIn("In the natedev Claude session, reply measure or delete nothing.", phone_text(delivery.attempts))
+
+    def test_floor_check_above_the_line_sends_nothing(self) -> None:
+        with (self.crossing_delivery({}) as delivery,
+              mock.patch.object(sweep, "free_bytes", return_value=200 * GIB)):
+            sweep.check_floor(lint_settings=conf.read("lint"))
+        self.assertEqual(delivery.attempts, [])
+
     def test_crossing_recommends_one_measured_choice_that_frees_the_shortfall(self) -> None:
         for machine, links in (("natedev", "none"), ("Mac", "none"),
                                ("Mac", "external"), ("Mac", "internal"),
