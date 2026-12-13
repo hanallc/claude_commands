@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from collections.abc import Generator, Iterable
+from collections.abc import Collection, Generator, Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
@@ -22,6 +22,7 @@ from threading import Event, current_thread
 from typing import override
 from unittest.mock import patch
 from urllib.parse import urlencode
+from zoneinfo import ZoneInfo
 
 from scripts.console_text import check as console_text
 from scripts.console_text.test_support import accepting_console_text, settled_as_given
@@ -1367,12 +1368,14 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertNotIn(key, {entry["key"] for entry in repaired.entries})
         self.assertIn(row, repaired.source_stamps)
 
-        load = the_list.load
+        read_handoff = the_list.read_review_handoff
 
-        def unreadable(keeper: staff.StaffId, identity: str, *, sources: list[Path] | None = None) -> the_list.ListItem:
+        def unreadable(keeper: staff.StaffId, identity: str, zone: ZoneInfo, *,
+                       exchange_keys: Collection[str] = (), sources: list[Path] | None = None
+                       ) -> the_list.ReviewHandoffRow:
             if (keeper, identity) == (destination.keeper, row.stem):
                 raise PermissionError("The List row is unreadable.")
-            return load(keeper, identity, sources=sources)
+            return read_handoff(keeper, identity, zone, exchange_keys=exchange_keys, sources=sources)
 
         for fault in ("missing", "invalid", "unreadable", "broken link", "wrong source", "wrong kind"):
             with self.subTest(fault=fault):
@@ -1390,7 +1393,8 @@ class AnswerSourceTests(unittest.TestCase):
                         _ = row.write_text(record.replace(r'\"Question\"', r'\"Proposal\"'))
                     case "unreadable":
                         pass
-                read = patch.object(the_list, "load", side_effect=unreadable) if fault == "unreadable" else nullcontext()
+                read = (patch.object(the_list, "read_review_handoff", side_effect=unreadable)
+                        if fault == "unreadable" else nullcontext())
                 with read:
                     opened = review_items.read(self.review, members=MEMBERS, show="open")
                     self.assertEqual({card.key for card in opened}, {key, unrelated})

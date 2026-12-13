@@ -17857,9 +17857,10 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             'keeper': keeper, 'id': item.id, 'exchange_keys': ['page-owner/C1'], 'report_keys': []}}}
         cache = list_page.LinkedReviewCache()
         with (patch.object(the_list, '_current_handoff_index', return_value=index),
-              patch.object(the_list, 'load', side_effect=OSError('The List row is temporarily unavailable.')) as load):
+              patch.object(the_list, 'read_review_handoff',
+                           side_effect=OSError('The List row is temporarily unavailable.')) as read):
             self.assertIn('page-owner/C1', {item.key for item in cache.read(case.root, members)})
-            load.assert_called()
+            read.assert_called()
         self.assertIs(cache.projection, list_page.LinkedReviewRead.FROM_DISK)
         self.assertIn('page-owner/C1', {item.key for item in cache.read(case.root, members)})
         self.assertIsInstance(cache.projection, list_page.LinkedReviewProjection)

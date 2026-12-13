@@ -159,11 +159,8 @@ PROPOSALS_FIELD = "Proposals"
 def issues_folder(doc: Path, *, lines: list[str] | None = None) -> Path | None:
     """Return the configured folder, or None when the document has no proposals field."""
     try:
-        if lines is None:
-            with doc.open(encoding="utf-8") as stream:
-                field = production_field((line.rstrip('\n') for line in stream), PROPOSALS_FIELD)
-        else:
-            field = production_field(lines, PROPOSALS_FIELD)
+        lines = doc.read_text(encoding="utf-8").splitlines() if lines is None else lines
+        field = production_field(lines, PROPOSALS_FIELD)
     except Refusal:
         return None
     except UnicodeError as error:
@@ -1166,19 +1163,18 @@ class RecordEncoding(StrEnum):
 
 
 QUESTION_ENCODING_INDEX = 'question-encoding-v1'
-LARGE_QUESTION_BYTES = 65536
 
 
 _question_encoding: OrderedDict[tuple[Path, FileStamp], RecordEncoding] = OrderedDict()
 _question_encoding_lock = Lock()
 
 
-def _verify_question_encoding(path: Path, revision: FileStamp, stream: TextIO) -> None:
+def _verify_question_encoding(path: Path, revision: FileStamp, stream: TextIO, block_size: int) -> None:
     """Check selected Question text on the same open file as its header."""
     key = path, revision
     with _question_encoding_lock:
         result = _question_encoding.get(key)
-    if result is None and revision[3] >= LARGE_QUESTION_BYTES:
+    if result is None and revision[3] > block_size:
         saved = load_review_source_index(path, QUESTION_ENCODING_INDEX, revision)
         if saved == [RecordEncoding.VALID_UTF8.value]:
             result = RecordEncoding.VALID_UTF8
@@ -1200,15 +1196,16 @@ def _verify_question_encoding(path: Path, revision: FileStamp, stream: TextIO) -
 
 
 def prepare_question_encoding(path: Path) -> None:
-    """Publish encoding validation for a large Question after a native write."""
+    """Publish encoding validation for Questions larger than one I/O block."""
     try:
-        revision = file_stamp(path)
-        if revision[3] < LARGE_QUESTION_BYTES:
+        status = path.stat()
+        if status.st_size <= status.st_blksize:
             return
+        revision = stat_stamp(status)
         with path.open(encoding='utf-8', errors='surrogateescape', newline='') as stream:
             if stat_stamp(os.fstat(stream.fileno())) != revision:
                 return
-            _verify_question_encoding(path, revision, stream)
+            _verify_question_encoding(path, revision, stream, status.st_blksize)
         save_review_source_index(path, QUESTION_ENCODING_INDEX, revision, (RecordEncoding.VALID_UTF8.value,))
     except OSError:
         # A later read can validate the revision if the proof is unavailable.
@@ -1227,14 +1224,15 @@ def read_question_index_header(path: Path, sources: list[Path] | None, *, keys: 
         sources.append(path)
     try:
         with path.open(encoding='utf-8', errors='surrogateescape', newline='') as stream:
-            revision = stat_stamp(os.fstat(stream.fileno()))
+            status = os.fstat(stream.fileno())
+            revision = stat_stamp(status)
             header = issues.read_issue_header(stream)
             for line in header.lines:
                 _ = line.encode('utf-8')
             fields = header.decoded_fields(keys)
             if select is not None and not select(Issue(path, fields)):
                 return {}
-            _verify_question_encoding(path, revision, stream)
+            _verify_question_encoding(path, revision, stream, status.st_blksize)
             _verify_source_revision(path, revision, stream)
             return fields if select is None else header.decoded_fields()
     except UnicodeError as error:

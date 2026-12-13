@@ -4107,6 +4107,12 @@ def read_review_handoff(keeper: staff.StaffId, identity: str, zone: ZoneInfo, *,
         revision = stamps[path]
         item = projection.studio.display
         if all(exchange.source_key not in exchange_keys for exchange in item.filed_exchanges):
+            descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            try:
+                if record_store.stat_stamp(os.fstat(descriptor)) != revision:
+                    raise record_store.ReviewSourceRevisionChanged(str(saved))
+            finally:
+                os.close(descriptor)
             return ReviewHandoffRow(keeper, replace(item, filed_exchanges=()), revision)
         if (exchanges := _read_current_exchanges(path, revision, exchange_keys)) is not None:
             return ReviewHandoffRow(keeper, replace(item, filed_exchanges=exchanges), revision)
