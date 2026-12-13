@@ -8743,6 +8743,51 @@ class AwsGateReportingTests(unittest.TestCase):
             assert isinstance(granted, wire.LocalPlacementGranted), granted
             self.assertEqual(granted.assignment.destination, local.destination)
 
+    def test_a_gate_without_a_prepared_handoff_keeps_its_direct_targets_while_aws_is_on(self) -> None:
+        """builds, Dec 13 13:36 HKT (L2760 C2): gate.py and copies.py limit a gate without a prepared handoff to natedev or mac-linux.
+
+        The request says so with the no-handoff fact, so the queue adds no AWS target back from its registry.
+        """
+        from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, register_scaler
+        from scripts.build_targets import gate_targets
+        from scripts.build_targets.gate_targets import NO_HANDOFF_REASON, queue_gate_request
+
+        with PlacementFixture() as fixture, mock.patch.object(gate_targets, "is_claude_gate_source", return_value=True):
+            scaler = register_scaler(fixture)
+            fixture.free(12 * GIB)
+            local = local_candidate(fixture)
+            fixture.server.gate_request = queue_gate_request
+            request = self.gate_request(fixture, (local,), (("aws", "the client left it out"),))
+            request = replace(request, identity=replace(request.identity, facts=("no-handoff",)))
+            granted, = fixture.connect(request).replies()
+            assert isinstance(granted, wire.LocalPlacementGranted), granted
+            self.assertEqual(granted.assignment.destination, local.destination)
+            stored = fixture.server.placement_requests[request.episode].identity.gate_targets
+            assert stored is not None
+            self.assertNotIn(scaler.destination.target, stored.names)
+            self.assertEqual(dict(stored.exclusions).get("aws"), NO_HANDOFF_REASON)
+
+    def test_a_gate_without_a_prepared_handoff_is_refused_at_once_while_only_aws_is_on(self) -> None:
+        """builds, Dec 13 14:06 HKT: with natedev and Mac Linux off, a no-handoff gate refuses at once with its reason.
+
+        nate, Dec 12: a wait with no end is as bad as a kill.
+        """
+        from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, register_scaler
+        from scripts.build_targets import gate_targets
+        from scripts.build_targets.gate_targets import NO_HANDOFF_REASON, queue_gate_request
+
+        with PlacementFixture() as fixture, mock.patch.object(gate_targets, "is_claude_gate_source", return_value=True):
+            _ = register_scaler(fixture)
+            fixture.free(12 * GIB)
+            local = local_candidate(fixture)
+            _ = write_config_fixture(fixture.root / "build_targets.conf", f"enabled.{local.destination.target}=off\n")
+            fixture.server.gate_request = queue_gate_request
+            request = self.gate_request(fixture, (local,), (("aws", "the client left it out"),))
+            request = replace(request, identity=replace(request.identity, facts=("no-handoff",)))
+            refused, = fixture.connect(request).replies()
+            self.assertEqual(refused, wire.Refused(NO_HANDOFF_REASON.capitalize()))
+            self.assertNotIn(request.episode, fixture.server.placement_requests)
+
     def test_a_gate_asked_while_aws_is_off_goes_to_aws_at_the_next_pass_after_aws_turns_on(self) -> None:
         """bob, Dec 9 14:55 HKT: a request keeps every configured gate target, on or off; no restart is needed."""
         from scripts.build_queue.placement_test_support import (

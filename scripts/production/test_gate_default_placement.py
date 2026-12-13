@@ -452,11 +452,14 @@ class GateDefaultPlacementTests(unittest.TestCase):
                     environment['BUILDLOG_PREPARED_COPY'] = str(Path.cwd())
 
                 @contextmanager
-                def admit(command: Sequence[str], source: Path, *, targets: placement.GateTargets) -> Generator[first_step.FirstStepAdmission]:
+                def admit(command: Sequence[str], source: Path, *, targets: placement.GateTargets,
+                          no_handoff: bool) -> Generator[first_step.FirstStepAdmission]:
                     self.assertEqual(list(command), ['gate.py', *arguments])
                     self.assertEqual(source, Path.cwd())
                     self.assertEqual(targets, placement.GateTargets(
                         ('natedev', 'mac-linux'), (('aws', gate.DIRECT_GATE_TARGETS_ONLY),), caller_supplied=True))
+                    # The request says that the gate has no prepared handoff, so the queue adds no AWS target (L2760 C2).
+                    self.assertTrue(no_handoff)
                     calls.append('admit')
                     try:
                         yield inherited_admission(placed('natedev'))
@@ -920,7 +923,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                   mock.patch.object(gate, 'run_gate_suites', return_value=gate.GateRun((), 0, 0, tests_reused=True)) as run):
                 self.assertEqual(gate.nightly(args, clone), 0)
             admit.assert_called_once_with(command, clone, targets=placement.GateTargets(
-                ('mac-linux', 'natedev'), (('aws', gate.DIRECT_GATE_TARGETS_ONLY),)))
+                ('mac-linux', 'natedev'), (('aws', gate.DIRECT_GATE_TARGETS_ONLY),)), no_handoff=True)
             self.assertEqual(run.call_args.args[0], clone)
             self.assertEqual(run.call_args.kwargs['target'], gate.MacLinuxAssignment(assignment.assignment))
             publish.assert_not_called()
