@@ -47,6 +47,10 @@ Do all five checks for each path. If one check fails, keep the folder and tell t
      It matches each step's folder against the output names that Cargo recorded for that folder.
      An unreadable view keeps the path.
    - A path stays while a lease, a Cargo lock, a build hold or a live process uses it.
+   - A kept target folder also lists the parts that no later build reads (List 2798). The owner confirms each part.
+     - Kind 1: `deps/` and `.fingerprint/` of a profile folder, when its newest entry is older than the newest `build/<package>/<hash>/` unit. The newest build then used the new Cargo layout. `examples/` stays, because Cargo still copies example binaries there.
+     - Kind 2: a finished incremental session that is older than the newest finished session of its crate folder.
+   - A typed kind 1 or kind 2 part may go while its worktree exists. It stays while the folder is in use, a Cargo lock of its profile is held, or the list does not name it.
 
 ## The yes
 

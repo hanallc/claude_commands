@@ -15,6 +15,7 @@ Use --floor-only to omit workspace assessment.
 Use --dry-run to print the assessment without writing a list.
 Use rebuilds --days N to report cold rebuild costs from the recorded history.
 Use hand-check <path> before a removal by hand: exit 0 lets the path go, exit 1 prints why it stays.
+A kept target folder also lists its parts that no later build reads; hand-check each part before its removal.
 """
 
 from __future__ import annotations
@@ -70,7 +71,7 @@ from scripts.message import send_budget, send_result, session_send
 from scripts.message.session_send import session_send_argv
 from scripts.lib import file_lock, process_group
 from scripts.lib.file_lock import PROC_LOCKS as PROC_LOCKS
-from scripts.lib import build_folders, conf, finished_output, git_files, removal_guard
+from scripts.lib import build_folders, conf, finished_output, git_files, removal_guard, target_leftovers
 from scripts.production import duty_alert, staff
 from scripts.worktree import finished_worktrees, worktree_records, worktrees
 from scripts.lib.display_text import display_field
@@ -5519,11 +5520,36 @@ def hand_check_main(argv: list[str]) -> int:
     if os.path.realpath(path) != str(path):
         print(f"keep {path}: the path is not its real path")
         return 1
+    if target_leftovers.names_part(path):
+        return hand_check_part(path)
     if reason := finished_output.hand_removal_use(path):
         print(f"keep {path}: {reason}")
+        list_leftovers(path)
         return 1
     print(f"may remove {path}: no sweep check keeps it")
     return 0
+
+
+def hand_check_part(path: Path) -> int:
+    """Check one typed target folder part. A part goes only when no later build reads it."""
+    part = finished_output.output_folder_use(path) or target_leftovers.typed_leftover(path)
+    if isinstance(part, str):
+        print(f"keep {path}: {part}")
+        return 1
+    print(f"may remove {path}: {part.kind.value}, {gib(part.size)}")
+    return 0
+
+
+def list_leftovers(target: Path) -> None:
+    """Print the parts of a kept target folder that no later build reads, for the owner to confirm."""
+    parts = target_leftovers.leftovers(target)
+    if isinstance(parts, str):
+        print(f"no parts listed: {parts}")
+        return
+    for part in parts:
+        print(f"part {part.path}: {part.kind.value}, {gib(part.size)}")
+    if parts:
+        print(f"parts: {len(parts)}, {gib(sum(part.size for part in parts))}; check each part with hand-check")
 
 
 def rebuilds_main(argv: list[str]) -> int:

@@ -374,6 +374,7 @@ The sweep lists worktree output `<build root>/<repo>/<unit>/<short name>` at onc
 A worktree that exists keeps its output, because the next phase of the unit builds there.
 The sweep uses `finished_output.assess_whole_folder` to check finished folders and folders selected with `--target-dir`.
 `sweep.py hand-check <path>` runs the same checks on one path before a removal by hand, and removes nothing.
+For a kept target folder, it also lists the parts that no later build reads, from `target_leftovers` (`docs/as-built/removal-by-hand.md`, check 5).
 The removal guard, the worktree maker and the phase reservation read the approved repository names from `build_folders.verified_main_checkouts()`.
 The main checkouts are `~/.claude`, each Git checkout in `~/rust`, and each `main_checkout.<repo>` setting; a setting replaces the `~/rust` path.
 A checkout gives its name only when it is the main worktree of its repository and its origin gives the same repo word, with the configured alias.
