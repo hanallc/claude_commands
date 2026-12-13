@@ -259,8 +259,9 @@ def watch_once(host: str, now: float) -> None:
     active = [f"--file={path}" for path in active_journal_files()]
     entries = memory.journal_entries([*args, *active])
     if active and cursor and isinstance(entries, list) and (not entries or entries[0].cursor != cursor):
-        # A rotation moved the saved entry into an archived file. Read all files once.
-        entries = memory.journal_entries(args)
+        # A rotation moved the saved entry into an archived file. Read all system files once.
+        # --system keeps the saved cursor in a system file; a user journal cursor made each pass read all files.
+        entries = memory.journal_entries([*args, "--system"])
     if isinstance(entries, memory.JournalReadFailure):
         raise ValueError(entries.reason)
     entries = [entry for entry in entries if entry.cursor and entry.at.timestamp() <= now]
