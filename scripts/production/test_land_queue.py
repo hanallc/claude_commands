@@ -214,6 +214,38 @@ class LandQueueTests(unittest.TestCase):
         self.assertEqual(land_queue.take_bump(), "")
         self.assertEqual(list(self._rows()), ["builds fix"])
 
+    def _held_behind_a_red_fix(self) -> tuple[the_list.ListItem, the_list.ListItem]:
+        """Hold one row on a main-red item and one on another item; claim the red fix as a bump."""
+        self._private_list()
+        red = self._blocker("Main fails a test")
+        other = self._blocker("Main fails another test")
+        self._add_approved("builds held", "a" * 40)
+        self._add_approved("builds other", "b" * 40)
+        land_queue.hold_rows(["builds held"], [ListDestination(OTHER.id, red.number)])
+        land_queue.hold_rows(["builds other"], [ListDestination(OTHER.id, other.number)])
+        self._add_approved("builds fix", "c" * 40, item=red.id)
+        self.assertNotEqual(land_queue.take_bump(), "")
+        return red, other
+
+    def test_a_green_gate_of_a_red_fix_releases_the_rows_held_on_its_item(self) -> None:
+        """linus, Dec 13 (List 2467): a held row waited for the producer to close the item after the fix merged."""
+        red, other = self._held_behind_a_red_fix()
+
+        self.assertEqual(land_queue.release_red_fix_holds("c" * 40), f"{OTHER.id}/{red.id}")
+
+        rows = self._rows()
+        self.assertEqual(rows["builds held"].get("held_on"), [])
+        self.assertEqual(rows["builds other"].get("held_on"), [f"{OTHER.id}/{other.id}"])
+        self.assertIsNot(the_list.load(OTHER.id, red.id).state, the_list.ItemState.CLOSED)
+        self.assertEqual(land_queue.release_red_fix_holds("c" * 40), "")
+
+    def test_a_gate_of_another_commit_keeps_the_holds(self) -> None:
+        red, _other = self._held_behind_a_red_fix()
+
+        self.assertEqual(land_queue.release_red_fix_holds("d" * 40), "")
+
+        self.assertEqual(self._rows()["builds held"].get("held_on"), [f"{OTHER.id}/{red.id}"])
+
     def test_next_releases_a_row_only_when_both_items_close(self) -> None:
         self._private_list()
         first = self._blocker("Main fails the first test")

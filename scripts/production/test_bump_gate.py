@@ -13,7 +13,7 @@ from unittest import mock
 from scripts.copies import copies
 from scripts.lib import build_folders
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import bump_gate, checkpoint_gate, staff
+from scripts.production import bump_gate, checkpoint_gate, land_queue, staff
 
 
 GATE = ["python3", "scripts/production/gate.py", "--tests-only"]
@@ -78,6 +78,23 @@ class BumpGateTests(unittest.TestCase):
                     test_steps.assert_called_once()
                     self.assertEqual(test_steps.call_args.args[2], (tuple(GATE),))
                     complete.assert_called_once()
+
+    def test_a_green_gate_releases_the_holds_of_its_red_fix(self) -> None:
+        """linus, Dec 13 (List 2467): the green gate of a red fix frees the rows held on its item."""
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            record_path = root / "bump-gate.json"
+            for saved in (True, False):
+                with (self.subTest(saved=saved),
+                      mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "natedev"}),
+                      mock.patch.object(copies, "requested_source", return_value=nullcontext(root)),
+                      mock.patch.object(copies, "command_tree", return_value=nullcontext(root)),
+                      mock.patch.object(bump_gate, "run_checkpoint_test_steps", return_value="passed"),
+                      mock.patch.object(bump_gate, "complete_gate", return_value=saved),
+                      mock.patch.object(land_queue, "release_red_fix_holds", return_value="L7") as release):
+                    checkpoint_gate.save_record(record_path, bump_record(root))
+                    self.assertEqual(bump_gate.run_gate(record_path), 0)
+                    self.assertEqual(release.call_args_list, [mock.call("checkpoint")] if saved else [])
 
     def test_bump_gate_with_an_invalid_registry_records_and_sends_blocked(self) -> None:
         with TemporaryDirectory() as temporary:
