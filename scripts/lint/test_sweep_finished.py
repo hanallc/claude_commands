@@ -208,91 +208,84 @@ class FinishedFolderTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "linux", "requires Linux process data")
     def test_hidden_process_start_limits_finished_folder_removal(self) -> None:
-        folder = self.finished_output_for_removal()
+        newer = self.finished_output_for_removal()
         older = output(self.build, "older")
         second = 1_700_000_000
-        process = self.kernel_hidden_process(folder)
-        timestamps = {str(folder): f"{second}.500000000", str(older): f"{second - 60}.000000000"}
-
-        def read(args: Sequence[str] | str, **_options: object) -> object:
-            if not isinstance(args, str) and args[0] == "stat":
-                data = b"".join(
-                    os.fsencode(path) + b"\0" + f"{timestamps[path]}\0".encode()
-                    for path in args[3:]
-                )
-                return subprocess.CompletedProcess(args, 0, data)
-            return cast(object, mock.DEFAULT)
-
+        process = self.kernel_hidden_process(newer)
+        paths = (older, newer)
+        timestamps = {newer: f"{second}.500000000", older: f"{second - 60}.000000000"}
+        single_path_budget = max(len(os.fsencode(path)) + 9 for path in paths)
         refusal = "process use scan is incomplete: pid 17 (fixture-capable)"
         ticks = 10 * os.sysconf("SC_CLK_TCK")
-        with (self.unreadable_cwd(process), mock.patch.object(os, "kill", return_value=None),
-              mock.patch.object(subprocess, "run", wraps=subprocess.run, side_effect=read)):
-            scan = tmp_sweep.removal_process_paths(str(folder))
+        with self.unreadable_cwd(process), mock.patch.object(os, "kill", return_value=None):
+            scan = tmp_sweep.removal_process_paths(str(newer))
             assert isinstance(scan, tmp_sweep.ProcessUsesKnown)
             self.assertEqual(scan.kernel_hidden, (tmp_sweep.KernelHiddenProcess(17, "fixture-capable"),))
-            for case, start, keep in (
-                ("unreadable", None, True),
-                ("after", second + 1, True),
-                ("within one second", second, True),
-                ("clearly before", second - 3, False),
+            for case, start, permit_newer in (
+                ("unreadable start", None, False),
+                ("after", second + 1, False),
+                ("within one second", second, False),
+                ("clearly before", second - 3, True),
+                ("batch timeout", second - 3, True),
+                ("batch error", second - 3, True),
+                ("partial batch read", second - 3, True),
+                ("single read fails", second - 3, False),
+                ("birth time missing", second - 3, False),
+                ("split batch", second - 3, True),
             ):
-                with self.subTest(case=case), redirect_stderr(errors := io.StringIO()):
+                with self.subTest(case=case):
+                    if not newer.exists():
+                        _ = output(self.build, newer.name)
                     if start is not None:
                         _ = (self.proc / "stat").write_text(f"btime {start - 10}\n")
                         _ = (process / "stat").write_text("17 (fixture-capable) S 1" + " 0" * 17 + f" {ticks}\n")
-                    self.assessed.clear()
-                    _ = self.sweep()
-                    self.assertEqual(self.assessed, [] if keep else [(folder, finished_output.FINISHED_REASON)])
+                    reads: list[frozenset[Path]] = []
+
+                    def read(args: Sequence[str] | str, **_options: object) -> object:
+                        if isinstance(args, str) or args[0] != "stat":
+                            return cast(object, mock.DEFAULT)
+                        batch = frozenset(map(Path, args[3:]))
+                        reads.append(batch)
+                        if len(batch) > 1 and case == "batch timeout":
+                            raise subprocess.TimeoutExpired(args, 10)
+                        if len(batch) > 1 and case in ("batch error", "single read fails"):
+                            raise OSError(errno.E2BIG, "fixture argument limit")
+                        if batch == frozenset({newer}) and case == "single read fails":
+                            raise OSError(errno.EIO, "fixture birth time read failed")
+                        partial_read = len(batch) > 1 and case == "partial batch read"
+                        found = (older,) if partial_read else batch
+                        data = b"".join(
+                            os.fsencode(path) + b"\0"
+                            + ("0.000000000" if case == "birth time missing" else timestamps[path]).encode() + b"\0"
+                            for path in found
+                        )
+                        return subprocess.CompletedProcess(args, int(partial_read), data)
+
+                    budget = single_path_budget if case == "split batch" else finished_output.BIRTH_TIME_BATCH_BYTES
+                    with (mock.patch.object(subprocess, "run", wraps=subprocess.run, side_effect=read),
+                          mock.patch.object(finished_output, "BIRTH_TIME_BATCH_BYTES", budget),
+                          redirect_stderr(errors := io.StringIO())):
+                        self.assessed.clear()
+                        _ = self.sweep()
+                        sweep_reads = tuple(reads)
+                        reasons = {path: finished_worktrees.remove_output(path) for path in paths}
+                    expected = [(newer, finished_output.FINISHED_REASON)] if permit_newer else []
+                    self.assertEqual(self.assessed, expected, f"Direct removal returned {reasons}")
                     self.assertIn(refusal, errors.getvalue())
-                    self.assertIn(refusal, finished_worktrees.remove_output(older))
-                    reason = finished_worktrees.remove_output(folder)
-                    if keep:
-                        self.assertIn(refusal, reason)
+                    self.assertIn(refusal, reasons[older])
+                    self.assertTrue(older.is_dir())
+                    if permit_newer:
+                        self.assertEqual(reasons[newer], "")
                     else:
-                        self.assertEqual(reason, "")
-                    self.assertEqual(folder.is_dir(), keep)
-        self.assertTrue(older.is_dir())
-
-    @unittest.skipUnless(sys.platform == "linux", "requires Linux process data")
-    def test_failed_birth_time_reads_keep_the_same_folder_in_both_checks(self) -> None:
-        folder = self.finished_output_for_removal()
-        newer = output(self.build, "newer")
-        second = 1_700_000_000
-        process = self.kernel_hidden_process(folder, started_at=second)
-        budget = max(len(os.fsencode(path)) + 9 for path in (folder, newer))
-
-        for case in ("batch read failed", "birth time missing", "split batch"):
-            with self.subTest(case=case):
-                def read(args: Sequence[str] | str, **_options: object) -> object:
-                    if isinstance(args, str) or args[0] != "stat":
-                        return cast(object, mock.DEFAULT)
-                    paths = args[3:]
-                    if len(paths) > 1 and case != "birth time missing":
-                        raise OSError(errno.E2BIG, "fixture argument limit")
-                    data = b""
-                    for path in paths:
-                        birth = second + 60 if path == str(newer) else second - 60
-                        if case == "birth time missing":
-                            birth = 0
-                        timestamp = f"{birth}.000000000"
-                        if "%.9Z" in args[1]:
-                            timestamp += f" {second + 60}.000000000"
-                        data += os.fsencode(path) + b"\0" + timestamp.encode() + b"\0"
-                    return subprocess.CompletedProcess(args, 0, data)
-
-                with (self.unreadable_cwd(process), mock.patch.object(os, "kill", return_value=None),
-                      mock.patch.object(subprocess, "run", wraps=subprocess.run, side_effect=read),
-                      mock.patch.object(finished_output, "BIRTH_TIME_BATCH_BYTES",
-                                        budget if case == "split batch" else 64 * 1024, create=True),
-                      redirect_stderr(errors := io.StringIO())):
-                    self.assessed.clear()
-                    _ = self.sweep()
-                    reason = finished_worktrees.remove_output(folder)
-                expected = [(newer, finished_output.FINISHED_REASON)] if case == "split batch" else []
-                self.assertEqual(self.assessed, expected)
-                self.assertIn("pid 17 (fixture-capable)", reason)
-                self.assertIn(f"kept, not listed: {folder} ({reason})", errors.getvalue())
-                self.assertTrue(folder.is_dir())
+                        self.assertIn(refusal, reasons[newer])
+                    self.assertEqual(newer.is_dir(), not permit_newer)
+                    if case in ("batch timeout", "batch error", "single read fails"):
+                        self.assertEqual(sweep_reads[0], frozenset(paths))
+                        self.assertCountEqual(sweep_reads[1:], (frozenset({older}), frozenset({newer})))
+                    if case == "partial batch read":
+                        self.assertEqual(sweep_reads, (frozenset(paths), frozenset({newer})))
+                    if case == "split batch":
+                        self.assertCountEqual(sweep_reads, (frozenset({older}), frozenset({newer})))
 
     @unittest.skipUnless(sys.platform == "linux", "requires Linux process data")
     def test_sweep_and_removal_allow_a_folder_after_the_hidden_process_exits(self) -> None:

@@ -1160,7 +1160,7 @@ def _birth_time_batches(paths: Collection[Path], budget: int) -> Iterator[list[s
         yield batch
 
 
-def _read_folder_birth_times(batch: list[str], env: dict[str, str]) -> Iterator[tuple[Path, int]]:
+def _stat_folder_birth_times(batch: list[str], env: dict[str, str]) -> Iterator[tuple[Path, int]]:
     try:
         result = subprocess.run(
             ["stat", r"--printf=%n\0%.9W\0", "--", *batch],
@@ -1177,6 +1177,19 @@ def _read_folder_birth_times(batch: list[str], env: dict[str, str]) -> Iterator[
             continue
         if len(fraction) == 9 and birth > 0:
             yield Path(os.fsdecode(name)), birth
+
+
+def _read_folder_birth_times(batch: list[str], env: dict[str, str]) -> Iterator[tuple[Path, int]]:
+    """Retry unread birth times in smaller groups."""
+    times = dict(_stat_folder_birth_times(batch, env))
+    yield from times.items()
+    if len(batch) == 1:
+        return
+    missing = [str(path) for path in map(Path, batch) if path not in times and not _confirmed_absent(path)]
+    middle = (len(missing) + 1) // 2
+    for smaller in (missing[:middle], missing[middle:]):
+        if smaller:
+            yield from _read_folder_birth_times(smaller, env)
 
 
 def _folder_birth_times(paths: Collection[Path]) -> dict[Path, int | FolderTimeUnavailable]:
