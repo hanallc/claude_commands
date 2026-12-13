@@ -52,7 +52,8 @@ from scripts.production.delivery_state import (
     NoSavedListKeeper, NoQuestionSendOwner, NoQuestionSendReceipt, QuestionAttempt, QuestionAttemptMissing,
     QuestionSendOwner, QuestionSendReceipt, QuestionSendState, QuestionSource,
     AnsweredQuestion as AnsweredQuestion, DeliveryIntent as DeliveryIntent, DeliverySlots as DeliverySlots,
-    NoDelivery as NoDelivery, NoQuestion as NoQuestion, OpenQuestion as OpenQuestion,
+    FailedDelivery as FailedDelivery, NoDelivery as NoDelivery, NoFailedDelivery as NoFailedDelivery,
+    NoQuestion as NoQuestion, OpenQuestion as OpenQuestion,
     ValidationRequested as ValidationRequested,
 )
 from scripts.lib import atomic_file, conf, urgency
@@ -62,7 +63,7 @@ from scripts.feature_log import feature_log
 from scripts.review_links.question_path import AnswerTime, NO_ANSWER_TIME, answer_log_id
 from scripts.review_links.console_paths import CONSOLE_FOLDER as CONSOLE_FOLDER
 from scripts.review_links import (console_theme, delivery_stops, image_store, new_item_dialog, page_frame, picture_links,
-                                  question_record, review_events, reply_tokens, review_link, staff_names)
+                                  question_record, refusal_answer_index, review_events, reply_tokens, review_link, staff_names)
 from scripts.review_links.question_record import AnswerRefused as AnswerRefused
 from scripts.message.review_hold import REVIEW_ASK_LEAD as REVIEW_ASK_LEAD
 from scripts.review_links.review_keys import REVIEW_DELIVERY_KEY_PREFIX as REVIEW_DELIVERY_KEY_PREFIX
@@ -84,7 +85,7 @@ CURRENT_ASK_REPLY_HEADING = "\nAnswer the current question with this command:\n"
 SUPERSEDED_ASK_NOTICE = "\n\nA newer question superseded this question.\n"
 ASK_CLOSED_NOTICE = "\n\nThis question no longer accepts a reply."
 DELIVERY_ALERT_HANDOFF = "The user's answer is saved. Pass it on by hand."
-CLOSEOUT_PREFIX = ".review-link-closeout-alert-"
+CLOSEOUT_PREFIX = refusal_answer_index.CLOSEOUT_PREFIX
 IMAGE_QUESTION_ROW_PREFIX = "Images "
 # A question or words with Approved on a picture bring the changed picture when they imply a change.
 PICTURE_CHANGE_LINE = ("If the user's words imply a change, change the mockup and send the new picture with your answer. "
@@ -304,22 +305,6 @@ class StoredFailedDelivery(TypedDict):
     change_verdict: NotRequired[Literal[True]]
 
 
-@dataclass(frozen=True)
-class FailedDelivery:
-    """The last attempt failed after all retries. A later success clears this result."""
-
-    attempt: str
-    review_list: Path
-    row: str
-    last_error: str
-    change_verdict: bool = False
-
-
-@dataclass(frozen=True)
-class NoFailedDelivery:
-    """This row has no saved delivery failure."""
-
-
 NO_FAILED_DELIVERY = NoFailedDelivery()
 
 
@@ -516,6 +501,11 @@ class SavedVerdictDelivery(NoMessageDelivery):
 
 def studio_review_delivery(page: ReviewPage) -> bool:
     return isinstance(page, UserQuestionPage) and bool(page.saved.get("studio_delivery") or page.saved.get("studio_answer"))
+
+
+def _is_studio_refusal_answer(page: UserQuestionPage, row: str) -> bool:
+    return (page.saved.get("kind") == "answer" and page.saved.get("studio_delivery_row") == row
+            and page.review_list.match(refusal_answer_index.SOURCE_PATTERN))
 
 
 @dataclass(frozen=True)
@@ -1432,6 +1422,18 @@ class DeliveryStatus:
     def path(self, page: ReviewPage, row: str) -> Path:
         return change_routing.delivery_path(self.root, page.review_list, row)
 
+    def discard_studio_delivery(self, page: ReviewPage, row: str) -> None:
+        path = self.path(page, row)
+        if isinstance(page, UserQuestionPage) and _is_studio_refusal_answer(page, row):
+            with refusal_answer_index.track(path, page.review_list):
+                path.unlink(missing_ok=True)
+                try:
+                    atomic_file.sync_folder(path.parent)
+                except OSError as error:
+                    print(f"review-links refusal answer delivery {row}: {error}", file=sys.stderr)
+        else:
+            path.unlink(missing_ok=True)
+
     def previous_submission_source(self, request: str, current: Path) -> Path:
         """Find a delivery saved before moves retained their original paths."""
         for path in self.read_view().paths:
@@ -1486,8 +1488,7 @@ class DeliveryStatus:
         return NoImageQuestionDispatch()
 
     def closeout_path(self, page: ReviewPage, row: str) -> Path:
-        name = self.path(page, row).name.removeprefix(DELIVERY_PREFIX)
-        return self.root / (CLOSEOUT_PREFIX + name + ".json")
+        return refusal_answer_index.closeout_path(self.path(page, row))
 
     def review_save_receipt(self, page: ReviewPage, row: str, intent: DeliveryIntent | None = None) -> Path:
         name = self.path(page, row).name.removeprefix(DELIVERY_PREFIX)
@@ -1551,15 +1552,14 @@ class DeliveryStatus:
 
     def failed_delivery(self, page: ReviewPage, row: str) -> FailedDelivery | NoFailedDelivery:
         """Read a failure unless an earlier send may have reached the owner."""
-        failed = self.closeout_fields(page, row).get("failed_delivery")
-        if failed is None:
-            return NoFailedDelivery()
+        failed = delivery_state.decode_delivery_failure(self.closeout_fields(page, row))
+        if isinstance(failed, NoFailedDelivery):
+            return failed
         dispatch = self.image_question_dispatch(page, row)
         if not isinstance(dispatch, NoImageQuestionDispatch) and (
-                dispatch["state"] != "started" or dispatch["attempt"] != failed["attempt"]):
+                dispatch["state"] != "started" or dispatch["attempt"] != failed.attempt):
             return NoFailedDelivery()
-        return FailedDelivery(failed["attempt"], Path(failed["review_list"]), failed["row"], failed["last_error"],
-                              change_verdict=failed.get("change_verdict", False))
+        return failed
 
     def closeout_fields(self, page: ReviewPage, row: str) -> StoredDeliveryCloseout:
         try:
@@ -1569,7 +1569,12 @@ class DeliveryStatus:
 
     @staticmethod
     def write_closeout(path: Path, fields: StoredDeliveryCloseout) -> None:
-        atomic_file.write_bytes_atomic(path, (json.dumps(fields) + "\n").encode("utf-8"), mode=0o600)
+        question = Path(fields["review_list"])
+        row = fields["row"]
+        track = (refusal_answer_index.track(refusal_answer_index.delivery_path(path), question)
+                 if question.match(refusal_answer_index.SOURCE_PATTERN) and "/Studio/" in row else nullcontext())
+        with track:
+            atomic_file.write_bytes_atomic(path, (json.dumps(fields) + "\n").encode("utf-8"), mode=0o600)
 
     def start_review_dispatch_locked(self, delivery: MessageDelivery, slots: DeliverySlots,
                                      intent: DeliveryIntent, *, question: bool = False) -> bool:
@@ -1650,7 +1655,11 @@ class DeliveryStatus:
         else:
             _ = fields.pop("failed_delivery", None)
             if not fields["messages"] and dispatch is None and question is None and not fields.get("pending_alerts"):
-                path.unlink(missing_ok=True)
+                page, row = delivery.page, delivery.row
+                track = (refusal_answer_index.track(self.path(page, row), page.review_list)
+                         if isinstance(page, UserQuestionPage) and _is_studio_refusal_answer(page, row) else nullcontext())
+                with track:
+                    path.unlink(missing_ok=True)
                 return
         self.write_closeout(path, fields)
 
@@ -1770,7 +1779,7 @@ class DeliveryStatus:
                         self.write_closeout(path, fields)
         except FileNotFoundError:
             pass
-        except (OSError, ValueError, TypeError, KeyError) as error:
+        except (OSError, ValueError, TypeError, KeyError, RecursionError) as error:
             retry = retry or isinstance(error, OSError)
             print(f"review-links delivery alert {path.name}: {error}", file=sys.stderr)
         finally:
@@ -1875,6 +1884,7 @@ class DeliveryStatus:
         if saved_question is not None and isinstance(question, (OpenFeedback, CompletedFeedback)):
             saved_question["kind"] = "feedback"
         path = self.path(page, row)
+        refusal_answer = isinstance(page, UserQuestionPage) and _is_studio_refusal_answer(page, row)
         if fields and re.fullmatch(r"C\d+", row):
             saved_metadata = {} if new_handoff else saved_delivery_metadata(path)
             if new_handoff:
@@ -1894,10 +1904,14 @@ class DeliveryStatus:
                         fields["answered_by"] = saved_by
         published = False
         try:
-            if fields:
+            if refusal_answer and not isinstance(slots.verdict, DeliveryIntent):
+                # The unique answer file exists only while its verdict needs delivery.
+                self.discard_studio_delivery(page, row)
+            elif fields:
                 resume = (change_review.clear_change_later(page.review_list, row)
                           if new_handoff and "handed_at" in fields else nullcontext())
-                with resume:
+                track = refusal_answer_index.track(path, page.review_list) if refusal_answer else nullcontext()
+                with resume, track:
                     try:
                         atomic_file.write_bytes_atomic(path, (json.dumps(fields) + "\n").encode("utf-8"), mode=0o600)
                     except atomic_file.AtomicDurabilityUnconfirmed:
@@ -1966,7 +1980,7 @@ class DeliveryStatus:
     def finish_intent_locked(self, delivery: MessageDelivery, slots: DeliverySlots, intent: DeliveryIntent) -> None:
         page, row = delivery.page, delivery.row
         if isinstance(page, UserQuestionPage) and page.saved.get("studio_delivery_row") == row:
-            self.path(page, row).unlink(missing_ok=True)
+            self.discard_studio_delivery(page, row)
             self.remove_save_receipt(page, row, intent)
             return
         if intent.kind == "validation":
@@ -4108,7 +4122,7 @@ def recover_pending(status: DeliveryStatus, *,
                     show_delivery_result = intent.kind == "verdict" and test_delivery_recipient(routing.record, recipients)
                     deliver(MessageDelivery(page, row["#"], recipients, message, intent.attempt, alerts,
                                             show_delivery_result=show_delivery_result), status)
-            except (OSError, ValueError, KeyError, TypeError, StopIteration) as error:
+            except (OSError, ValueError, KeyError, TypeError, StopIteration, RecursionError) as error:
                 print(f"review-links recovery {path.name}: {error}", file=sys.stderr)
             finally:
                 status.release_owned_claims(recovered_attempts)
@@ -4175,7 +4189,7 @@ def recover_review_messages(status: DeliveryStatus) -> None:
             for intent in slots.intents():
                 deliver(MessageDelivery(page,row,intent.recipients,saved['message'],intent.attempt,
                                         (staff.StaffId(saved['owner']),)),status)
-        except (OSError,ValueError,KeyError,TypeError) as error:
+        except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
             print(f'review-links recovery {path.name}: {error}',file=sys.stderr)
         finally:
             status.release_owned_claims(claimed)
@@ -4236,7 +4250,7 @@ def recover_question_answers(status: DeliveryStatus) -> None:
                     if not studio_review_delivery(page):
                         raise
                     _defer_question_error(status, path, row, error, delivery=delivery)
-        except (OSError, ValueError, KeyError, TypeError, update_registration.RegistrationFailure,
+        except (OSError, ValueError, KeyError, TypeError, RecursionError, update_registration.RegistrationFailure,
                 update_registration.InputError) as error:
             print(f"review-links recovery {path.name}: {error}", file=sys.stderr)
         finally:

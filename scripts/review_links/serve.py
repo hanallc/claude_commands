@@ -54,7 +54,7 @@ from scripts.production.development_roles import is_test_role
 from scripts.review_links import accounts_page, alerts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, investigations_page, list_page, review_items, review_page
 from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, pasted_image, placement_disk, question_record, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
-from scripts.review_links import for_you_page, org_chart
+from scripts.review_links import for_you_page, org_chart, refusal_answer_index
 from scripts.whoami import agent_accounts, usage_store
 
 # A restart passes the listening socket to the new process in this variable.
@@ -1944,6 +1944,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if route.path == for_you_page.PAGE_PATH:
             if self.tailscale_refusal() or not self.same_origin():
                 self.send_error(403)
+                return None
+            if (reference := parse_qs(route.query, keep_blank_values=True).get("answer-failure")) is not None:
+                try:
+                    error = refusal_answer_index.failure_detail(server.delivery_status.root, reference[0])
+                except (OSError, ValueError, RecursionError):
+                    self.send_error(404)
+                else:
+                    self.json_response(200, {"error": error})
                 return None
             try:
                 with server.staff_read_scope():
@@ -5952,6 +5960,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self._tailscale_address_lock: threading.Lock = threading.Lock()
         self.news_items: console.NewsItemCache = console.NewsItemCache(self.root)
         self.delivery_status: change_page.DeliveryStatus = change_page.DeliveryStatus(self.root)
+        self.refusal_index: refusal_answer_index.RefusalAnswerIndexMaintenance = (
+            refusal_answer_index.RefusalAnswerIndexMaintenance(self.root))
         self._item_deliveries: dict[str, threading.Event] = {}
         self._repair_deliveries: dict[list_page.RepairFeedbackDelivery, Future[change_page.DeliveryOutcome]] = {}
         self._saved_repairs: dict[str, dict[str, object]] = {}
@@ -5972,6 +5982,10 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 tidy_wrapped.recover_review_moves(self.root)
             except (OSError, ValueError) as error:
                 print(f"review-links move recovery: {error}", file=sys.stderr)
+            try:
+                self.refusal_index.upgrade()
+            except (OSError, ValueError) as error:
+                print(f"review-links refusal answer index: {error}", file=sys.stderr)
         self.accounts_cache: AccountsPageCache = AccountsPageCache()
         self.review_cache: review_page.ReviewSnapshotCache = ConsoleReviewSnapshotCache(
             self.root, start_worker=False, initialize_on_start=initialize_review and mode is ServerMode.LIVE,
@@ -5993,6 +6007,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.image_answer_recovery: threading.Thread | None = None
         self.image_answer_retries: dict[tuple[str, str], images.FeedbackRetry] = {}
         self.alert_recovery: threading.Thread | None = None
+        self.refusal_index_recovery: threading.Thread | None = None
         self.next_code_check: float = time.monotonic() + settings.number("code_check_seconds")
         self.module_stamps: dict[Path, tuple[int, int] | ModuleStampUnavailable] = loaded_module_stamps()
         if mode is ServerMode.LIVE:
@@ -6539,6 +6554,10 @@ class ReviewLinksServer(ThreadingHTTPServer):
         if now >= self.next_code_check:
             settings = conf.read("review_links")
             self.next_code_check = now + settings.number("code_check_seconds")
+            if self.refusal_index_recovery is None or not self.refusal_index_recovery.is_alive():
+                self.refusal_index_recovery = threading.Thread(
+                    target=self.refusal_index.maintain, daemon=True)
+                self.refusal_index_recovery.start()
             if self.image_answer_recovery is None or not self.image_answer_recovery.is_alive():
                 self.image_answer_recovery = threading.Thread(
                     target=images.recover_answers, args=(self.root, self.image_answer_retries), daemon=True)
