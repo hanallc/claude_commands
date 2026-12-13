@@ -958,8 +958,8 @@ def discard_source_archive(folder: Path) -> None:
 
 def discard_settled_source_archive(folder: Path, book: ledger.CostLedger, attempt: str) -> None:
     try:
-        if (folder / gate_source.SOURCE_ARCHIVE).is_file() and any(
-                row.attempt == attempt and not ledger.gate_is_open(row) for row in book.read_snapshot().gate_reservations):
+        if ((folder / gate_source.SOURCE_ARCHIVE).is_file()
+                and (row := book.read_gate_booking(attempt)) is not None and not ledger.gate_is_open(row)):
             discard_source_archive(folder)
     except (OSError, ledger.LedgerUnavailable) as error:
         print(f'Gate source archive cleanup failed. {error}', file=sys.stderr)
@@ -972,7 +972,7 @@ def cleanup_requests(paths: Sequence[Path], worker: GateWorker) -> bool:
     for path in paths:
         try:
             attempt = ledger.text(read(path), 'attempt')
-            reservation = next((row for row in worker.book.read_snapshot().gate_reservations if row.attempt == attempt), None)
+            reservation = worker.book.read_gate_booking(attempt)
             if reservation is not None:
                 launch_path = path.parent / 'launch.json'
                 launch = (read(launch_path)

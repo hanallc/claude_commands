@@ -1,7 +1,8 @@
 """Check the published AWS table and quota case instructions."""
 
-from collections.abc import Mapping, Sequence
-from contextlib import redirect_stderr, redirect_stdout
+from collections.abc import Generator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -20,8 +21,8 @@ from unittest import mock
 
 from scripts.alerts import aws_reads
 from scripts.aws_target import (
-    aws_page, aws_target, cloud_gate, console_help, ledger, ledger_test_support, machines, quota_requests, run_cost, spot_table,
-    teardown,
+    aws_page, aws_target, cloud_gate, config as aws_config, console_help, ledger, ledger_test_support, machines,
+    quota_requests, run_cost, spot_table, teardown,
 )
 from scripts.aws_target import spend as aws_spend
 from scripts.aws_target.test_machines import machine_entries
@@ -149,6 +150,70 @@ lifetime_minutes=30
 # whole: 1..
 gpu_spot_quota_request_vcpus=32
 """)
+
+
+PUBLISH_AT = ledger_test_support.instant('2026-01-15T12:00:00Z')
+
+
+def seed_publish_history(root: Path, settings: Path) -> Path:
+    """Create a compact ledger and a launch index with old and recent rows."""
+    old = PUBLISH_AT - 120 * 86400
+    recent = PUBLISH_AT - 1800
+    size, region = 'c7a.8xlarge', 'us-east-2'
+    book = ledger.CostLedger(root / 'source')
+    with book.transaction() as evidence:
+        evidence.inventories.append(ledger.ResourceInventory(old, (), 'fixture', builder_removed=True))
+        for attempt, at in (('old', old), ('recent', recent)):
+            evidence.gate_reservations.append(ledger.GateReservation(attempt, at, at + 600, Decimal(1), Decimal(0),
+                ledger.GateTerminated(at + 600, f'i-{attempt}'), instance_type=size, region=region))
+    directory = root / 'compact'
+    book.stage_gate_start(directory, settings, PUBLISH_AT)
+    events = (
+        {'time': old, 'attempt': 'old', 'result': 'launched'},
+        {'time': recent, 'attempt': 'recent', 'result': 'launched'},
+        {'time': recent + 600, 'attempt': 'recent', 'result': 'finished', 'gate_s': 540},
+        {'time': recent + 900, 'attempt': 'refusal', 'result': 'refused', 'error_code': 'AuthFailure'},
+        {'time': recent + 960, 'attempt': 'old', 'result': 'fallback', 'error_code': 'Blocked'},
+    )
+    for event in events:
+        cloud_gate.append_launch(directory, {'mode': 'gate', 'region': region, 'instance_type': size, **event},
+                                 gate_job=StepJob('test-all'))
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        _ = worker.submit(ledger.GateSpendingReader(directory).read_pricing_launch_history).result()
+    cloud_gate.save(directory / 'gate-deployment.json', {'regions': [
+        {'region': region, 'subnets': [{'id': 'subnet-fixture', 'zone': region + 'a'}]},
+    ]})
+    ledger.write_spot_prices(directory, [ledger.RegionalSpotPrice(region, region + 'a', size, Decimal(1), PUBLISH_AT)])
+    return directory
+
+
+@contextmanager
+def require_bounded_publish() -> Generator[None]:
+    """Fail if a publisher scans the launch journal, launch index, or confirmed bookings."""
+    with (mock.patch.object(ledger._GateBookingHistory, 'read',  # pyright: ignore[reportPrivateUsage]
+                            side_effect=AssertionError('full confirmed booking history')),
+          mock.patch.object(ledger._GateJournalIndex, 'history',  # pyright: ignore[reportPrivateUsage]
+                            side_effect=AssertionError('full launch index')),
+          mock.patch.object(ledger._JournalAppend, 'rows',  # pyright: ignore[reportPrivateUsage]
+                            side_effect=AssertionError('full launch journal')),
+          mock.patch.object(ledger._JournalRows, 'spans_from',  # pyright: ignore[reportPrivateUsage]
+                            side_effect=AssertionError('all journal spans'))):
+        yield
+
+
+class AwsPageHistoryTests(PageCostFixture):
+    def test_publish_reads_only_the_history_needed_by_the_page(self) -> None:
+        self.configure_gate('spot_candidate_regions=us-east-2\n')
+        directory = seed_publish_history(self.root, self.settings)
+        with (require_bounded_publish(),
+              mock.patch.object(aws_config, 'cloud_gate_launch_switch', return_value=aws_page.GATE_SWITCH_ON)):
+            page = aws_page.publish(directory, PUBLISH_AT, self.root / 'page', settings_path=self.settings)
+        raw = page.read_text().split('<script id="aws-prices-data" type="application/json">', 1)[1]
+        data = cast(aws_page.PageData, json.loads(raw.split('</script>', 1)[0]))
+        state = data['launch_state']
+        assert state['kind'] == 'refused'
+        self.assertEqual((state['code'], state['count']), ('AuthFailure', 1))
+        self.assertEqual(data['spend']['unavailable'], '')
 
 
 class AwsImageStorageTests(PageCostFixture):
@@ -1257,7 +1322,7 @@ class AwsCombinedTableTests(PageCostFixture):
             bill_so_far=ledger.BillSoFar(Decimal('3.62'), Decimal(3)))
         spend = aws_spend.Spend((today, yesterday), Decimal(20), Decimal(400))
         limit_changes = (aws_spend.LimitChange(start - 3600, Decimal(70), Decimal(20)),)
-        with (mock.patch.object(aws_spend, 'read_spend', return_value=spend),
+        with (mock.patch.object(aws_page, '_read_spend', return_value=spend),
               mock.patch.object(aws_spend, 'daily_limit_changes', return_value=limit_changes)):
             self.run_browser_checks('', """
     const [today, yesterday, month] = document.querySelectorAll("#spend-tiles .tile");
