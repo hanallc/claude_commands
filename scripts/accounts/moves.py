@@ -593,7 +593,7 @@ def keep_member_move_claim_fresh(member: staff.StaffId, claim: MemberMoveClaim) 
                     return False
                 now = time.time()
                 os.utime(path, (now, now))
-        except (OSError, ValueError) as error:
+        except Exception as error:
             print(f"{member}: could not refresh the admitted move claim: {error}", file=sys.stderr)
         return True
 
@@ -4005,8 +4005,6 @@ def _resolve_journal_entries(journal: list[JournalEntry]) -> list[JournalEntry]:
         raw: dict[str, object] = dict(value)
         if raw["kind"] in ("routed to claude", "routed back", "routing not restored"):
             raw["owner"] = _routing_owner(raw["owner"])
-            if raw["kind"] == "routed to claude":
-                _ = raw.setdefault("why", raw["cause"])
             entries.append(cast(RoutingEntry, cast(object, raw)))
             continue
         entry = _canonical_entry(cast(MoveEntry, value))
