@@ -75,6 +75,13 @@ class TargetLeftoverTests(unittest.TestCase):
         self.assertEqual(target_leftovers.typed_leftover(old), parts[0])
         self.assertIsInstance(target_leftovers.typed_leftover(newest), str)
 
+    def test_an_unreadable_folder_lists_nothing_and_does_not_fail(self) -> None:
+        closed = self.target / "home"
+        _ = touch(closed / ".cargo-lock", 100)
+        closed.chmod(0)
+        self.addCleanup(closed.chmod, 0o755)
+        self.assertEqual(target_leftovers.leftovers(self.target), ())
+
     def test_a_held_cargo_lock_lists_nothing(self) -> None:
         self.old_layout(1000)
         self.new_layout(2000)
