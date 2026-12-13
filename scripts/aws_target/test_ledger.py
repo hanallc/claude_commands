@@ -208,9 +208,9 @@ class LedgerTests(CostFixture):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             price(target, state, readings, at)
 
+        with book.gate_launch_transaction(pending.attempt, 'us-west-2', self.settings) as launch:
+            self.assertEqual(launch.check_launch_booking(self.settings, pending.attempt, now + 1), '')
         with mock.patch.object(ledger.CostLedger, 'price_gates', price_before_lock):
-            with book.gate_launch_transaction(pending.attempt, 'us-west-2', self.settings) as launch:
-                self.assertEqual(launch.check_launch_booking(self.settings, pending.attempt, now + 1), '')
             book.resolve_gate(pending.attempt, ledger.GateTerminated(now + 1, 'i-open'), settings_path=self.settings)
             self.assertIsInstance(book.reserve_gate(
                 self.settings, replace(pending, attempt='next', at=now + 1)), ledger.GateReserved)
@@ -2407,7 +2407,22 @@ class LedgerTests(CostFixture):
         self.assertEqual([row.attempt for row in opened], [request.attempt])
         ended = book.read_gate_booking(closed.attempt)
         assert ended is not None
-        self.assertEqual(book.recheck_gate_booking(self.settings, request.attempt, request.at), 'daily_limit')
+        deliver = book.start_limit_notice_delivery
+
+        def dispatch_notice(settings: Path, now: float, *, daemon: bool) -> None:
+            for name in ('cost-ledger.lock', ledger.LAUNCH_JOURNAL_LOCK):
+                with (folder / name).open('a') as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            event, = book.read_snapshot().events
+            self.assertEqual(event.event_id, 'daily:2026-01-15')
+            self.assertIs(event.delivery, ledger.DeliveryState.PENDING)
+            deliver(settings, now, daemon=daemon)
+
+        with (book.gate_launch_transaction(request.attempt, request.region, self.settings) as launch,
+              mock.patch.object(book, 'start_limit_notice_delivery', side_effect=dispatch_notice) as dispatch):
+            self.assertEqual(launch.check_launch_booking(self.settings, request.attempt, request.at,
+                                                        close_before=lambda: False), 'daily_limit')
+        dispatch.assert_called_once()
         self.assertEqual(book.read_open_gate_evidence().gate_reservations, opened)
         self.assertEqual(book.read_gate_booking(closed.attempt), ended)
         event, = book.read_snapshot().events
