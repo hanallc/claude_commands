@@ -709,12 +709,14 @@ class AnswerMaintenance:
     def __init__(self) -> None:
         self.inspected: dict[str, AnswerInspection] = {}
 
-    def refresh(self, directory: Path) -> AnswerRetryScan:
+    def refresh(self, directory: Path, *, stopping: Callable[[], bool] = lambda: False) -> AnswerRetryScan:
         identities = frozenset(saved_answer_ids(directory))
         for identity in self.inspected.keys() - identities:
             del self.inspected[identity]
         retry_keys: dict[str, tuple[str, ...]] = {}
         for identity in sorted(identities):
+            if stopping():
+                break
             try:
                 self._inspect(directory, identity)
                 inspection = self.inspected[identity]

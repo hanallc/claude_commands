@@ -4811,12 +4811,14 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
     return change_page.FailedDelivery(go_id, source, item.id, failures[-1].error)
 
 
-def recover_goes(ledger: Path) -> None:
+def recover_goes(ledger: Path, *, stopping: Callable[[], bool] = lambda: False) -> None:
     """Retry unsent Go messages and unconfirmed words at server start.
 
     Remove each record whose item a read shows with no ask that holds its go id.
     """
     for go_id in go_ledger.unsent(ledger):
+        if stopping():
+            return
         try:
             with go_ledger.locked(ledger):
                 keeper, _, identity = go_ledger.read(ledger, go_id)["item"].partition("/")
@@ -4843,11 +4845,16 @@ def _go_sends_notice(ledger: Path, keeper: staff.StaffId, feedback: the_list.Pag
     return entry["sent"].get(recipient) is False or recipient in entry.get("words_unconfirmed", ())
 
 
-def recover_pending(ledger: Path, *, send_notice: Callable[[ListFeedbackDelivery], object] = deliver) -> None:
+def recover_pending(ledger: Path, *, send_notice: Callable[[ListFeedbackDelivery], object] = deliver,
+                    stopping: Callable[[], bool] = lambda: False) -> None:
     """Retry pending notices and unconfirmed words at server start."""
     status = change_page.DeliveryStatus(ledger)
     for entry in records(include_closed=True):
+        if stopping():
+            return
         for feedback in the_list.feedback_requests(entry.item).values():
+            if stopping():
+                return
             try:
                 if isinstance(feedback.priority, the_list.PriorityWordsRequest) and feedback.priority.save is the_list.PriorityWordsSave.PREPARED:
                     notice = the_list.recover_priority_words(entry.keeper, entry.item.id,

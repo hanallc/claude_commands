@@ -1403,11 +1403,13 @@ class DeliveryStatus:
         with self.deferred_delivery_lock:
             return bool(self.deferred_alerts)
 
-    def recover_deferred_alerts(self) -> None:
+    def recover_deferred_alerts(self, *, stopping: Callable[[], bool] = lambda: False) -> None:
         with self.deferred_delivery_lock:
             paths, self.deferred_alerts = self.deferred_alerts, set()
         for path in paths:
-            self.send_pending_alerts(path)
+            if stopping():
+                return
+            self.send_pending_alerts(path, stopping=stopping)
 
     def read_view(self) -> DeliveryReadView:
         return DeliveryReadView(self, frozenset(self.root.glob(DELIVERY_PREFIX + "*")))
@@ -1700,7 +1702,7 @@ class DeliveryStatus:
             return ()
         return tuple(fields.get("studio_alert_recipients", []))
 
-    def send_pending_alerts(self, path: Path) -> None:
+    def send_pending_alerts(self, path: Path, *, stopping: Callable[[], bool] = lambda: False) -> None:
         """Keep each alert until the sender confirms its result."""
         with self.deferred_delivery_lock:
             if path in self.sending_alerts:
@@ -1712,6 +1714,8 @@ class DeliveryStatus:
         try:
             saved = cast(StoredDeliveryCloseout, stored_record(path))
             for alert in saved.get("pending_alerts", []):
+                if stopping():
+                    return
                 message = alert["message"]
                 if "failed_recipient" in alert:
                     try:
@@ -3970,10 +3974,12 @@ def alert_delivery_failures(failures: list[DeliveryFailure], tries: int, *, sour
 
 
 def recover_verdict_cleanups(status: DeliveryStatus, intents: tuple[Path, ...],
-                             unreadable: set[Path]) -> set[Path]:
+                             unreadable: set[Path], *, stopping: Callable[[], bool] = lambda: False) -> set[Path]:
     """Finish each durable verdict and return the deliveries that must wait."""
     unready: set[Path] = set()
     for intent in intents:
+        if stopping():
+            break
         if intent.is_symlink():
             continue
         try:
@@ -4019,21 +4025,26 @@ def recover_verdict_cleanups(status: DeliveryStatus, intents: tuple[Path, ...],
 
 
 def recover_pending(status: DeliveryStatus, *,
-                    only: change_review.PendingVerdictCleanup | change_review.NoVerdictCleanup = change_review.NO_VERDICT_CLEANUP) -> None:
+                    only: change_review.PendingVerdictCleanup | change_review.NoVerdictCleanup = change_review.NO_VERDICT_CLEANUP,
+                    stopping: Callable[[], bool] = lambda: False) -> None:
     """Recover scratch cleanup before the saved deliveries."""
     targeted = isinstance(only, change_review.PendingVerdictCleanup)
     if not targeted:
         for path in status.root.glob(CLOSEOUT_PREFIX + "*.json"):
+            if stopping():
+                return
             if not path.is_symlink():
-                status.send_pending_alerts(path)
+                status.send_pending_alerts(path, stopping=stopping)
     intents = (only.intent,) if targeted else tuple(sorted(status.root.glob(change_review.VERDICT_CLEANUP_PREFIX+'*')))
     if not intents and not status.read_view().paths:
         return
     unreadable: set[Path] = set()
-    unready = recover_verdict_cleanups(status, intents, unreadable)
+    unready = recover_verdict_cleanups(status, intents, unreadable, stopping=stopping)
     if not targeted:
-        recover_question_answers(status)
-        recover_review_messages(status)
+        recover_question_answers(status, stopping=stopping)
+        recover_review_messages(status, stopping=stopping)
+    if stopping():
+        return
     if targeted:
         paths = frozenset({change_routing.delivery_path(status.root, only.path, only.row)})
         listings: Iterable[Path] = (only.path,)
@@ -4044,6 +4055,8 @@ def recover_pending(status: DeliveryStatus, *,
         return
     snapshots: dict[Path, change_review.ReviewListSnapshot] = {}
     for listing in listings:
+        if stopping():
+            return
         if listing in unreadable:
             continue
         try:
@@ -4053,6 +4066,8 @@ def recover_pending(status: DeliveryStatus, *,
     routing: change_routing.StaffRouting | None = None
     for listing, snapshot in snapshots.items():
         for row in (*snapshot.pending, *snapshot.reviewed):
+            if stopping():
+                return
             if targeted and row["#"] != only.row:
                 continue
             path = change_routing.delivery_path(status.root, listing, row["#"])
@@ -4102,6 +4117,8 @@ def recover_pending(status: DeliveryStatus, *,
                     raise ValueError("the production document is not available")
                 page = AssignedReviewPage(listing, assignment.production, (row["#"],), "", owner)
                 for intent in intents:
+                    if stopping():
+                        return
                     validation_question = intent.kind == "question" and decoded.validation_requested
                     recipients = intent.recipients
                     if not recipients and (intent.kind == "validation" or validation_question):
@@ -4133,9 +4150,11 @@ def stored_record(path: Path) -> object:
     return delivery_state.read_fields(path)
 
 
-def recover_deferred_questions(status: DeliveryStatus) -> None:
+def recover_deferred_questions(status: DeliveryStatus, *, stopping: Callable[[], bool] = lambda: False) -> None:
     """Retry the saved attempts after the current sender releases its claim."""
     for path, delivery in status.take_deferred_questions().items():
+        if stopping():
+            return
         try:
             if delivery is None:
                 record = _decode_question_for_recovery(delivery_state.read_fields(path))
@@ -4148,9 +4167,11 @@ def recover_deferred_questions(status: DeliveryStatus) -> None:
             _defer_question_error(status, path, path.name, error, delivery=delivery)
 
 
-def recover_review_messages(status: DeliveryStatus) -> None:
+def recover_review_messages(status: DeliveryStatus, *, stopping: Callable[[], bool] = lambda: False) -> None:
     """Restore Review messages through the existing claims, retries and alerts."""
     for path in status.read_view().paths:
+        if stopping():
+            return
         claimed: tuple[str,...] = ()
         try:
             fields = delivery_state.read_fields(path)
@@ -4192,6 +4213,8 @@ def recover_review_messages(status: DeliveryStatus) -> None:
                 for attempt in claimed:
                     status.request_attempts[attempt] = AttemptOwnership(path,'claimed')
             for intent in slots.intents():
+                if stopping():
+                    return
                 deliver(MessageDelivery(page,row,intent.recipients,saved['message'],intent.attempt,
                                         (staff.StaffId(saved['owner']),)),status)
         except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
@@ -4200,9 +4223,11 @@ def recover_review_messages(status: DeliveryStatus) -> None:
             status.release_owned_claims(claimed)
 
 
-def recover_question_answers(status: DeliveryStatus) -> None:
+def recover_question_answers(status: DeliveryStatus, *, stopping: Callable[[], bool] = lambda: False) -> None:
     """Recover saved user answers through the existing delivery claims and retry budget."""
     for path in status.read_view().paths:
+        if stopping():
+            return
         claimed: tuple[str, ...] = ()
         try:
             with status.locked():
@@ -4247,6 +4272,8 @@ def recover_question_answers(status: DeliveryStatus) -> None:
                 for attempt in claimed:
                     status.request_attempts[attempt] = AttemptOwnership(path, "claimed")
             for intent in intents:
+                if stopping():
+                    return
                 delivery = MessageDelivery(page, row, intent.recipients, saved["message"], intent.attempt,
                                            (staff.StaffId(saved["owner"]),))
                 try:

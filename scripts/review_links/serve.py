@@ -5979,6 +5979,11 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self._list_store_lock: threading.RLock = threading.RLock()
         self._list_projection_lock: threading.Lock = threading.Lock()
         self._list_projection_thread: threading.Thread | None = None
+        self._stopping: threading.Event = threading.Event()
+        self._shutdown_timeout: float = settings.whole("page_request_timeout_seconds")
+        self._startup_workers: list[threading.Thread] = []
+        self._capture_workers: set[threading.Thread] = set()
+        self._capture_workers_lock: threading.Lock = threading.Lock()
         self.delivered_draft_keys: DeliveredDraftKeys = DeliveredDraftKeys()
         self.next_list_projection_check: float = time.monotonic() + 5
         self.bound_address: str = address[0]
@@ -6068,9 +6073,12 @@ class ReviewLinksServer(ThreadingHTTPServer):
         recover_list = list_page.recover_pending
         recover_goes = list_page.recover_goes
         self.delivery_status.startup_recovery_pending.set()
+        stopping = self._stopping.is_set
 
         def recover_pending() -> None:
             def recover(name: str, operation: Callable[[], None]) -> None:
+                if stopping():
+                    return
                 try:
                     operation()
                 except Exception as error:
@@ -6078,21 +6086,27 @@ class ReviewLinksServer(ThreadingHTTPServer):
 
             with reply_tokens.serving(self.store_folder):
                 try:
-                    recover("List report", review_actions.recover_interrupted_list_reports)
-                    recover("delivery", partial(recover_changes, self.delivery_status))
+                    recover("List report", partial(review_actions.recover_interrupted_list_reports, stopping=stopping))
+                    recover("delivery", partial(recover_changes, self.delivery_status, stopping=stopping))
                     recover("first message", partial(
-                        review_actions.recover_submission_deliveries, self.delivery_status, review_page.PAGE_PATH))
+                        review_actions.recover_submission_deliveries, self.delivery_status, review_page.PAGE_PATH,
+                        stopping=stopping))
                 finally:
                     self.delivery_status.startup_recovery_pending.clear()
                 # Recover Go first because its message includes the producer's next-step notice.
-                recover("List Go", partial(recover_goes, self.store_folder))
-                recover("List feedback", partial(recover_list, self.store_folder, send_notice=self.deliver_list_notice))
-                recover("Scheduled notice", partial(new_item.recover_scheduled_notices, self.root))
-        threading.Thread(target=recover_pending, daemon=True).start()
+                recover("List Go", partial(recover_goes, self.store_folder, stopping=stopping))
+                recover("List feedback", partial(
+                    recover_list, self.store_folder, send_notice=self.deliver_list_notice, stopping=stopping))
+                recover("Scheduled notice", partial(new_item.recover_scheduled_notices, self.root, stopping=stopping))
+        startup_recovery = threading.Thread(target=recover_pending, name="Review startup recovery", daemon=True)
+        startup_recovery.start()
+        self._startup_workers.append(startup_recovery)
         self.review_cache.start()
         self.studio_cache.start()
         try:
-            threading.Thread(target=self.recover_page_captures, daemon=True).start()
+            capture_recovery = threading.Thread(target=self.recover_page_captures, name="Capture recovery", daemon=True)
+            capture_recovery.start()
+            self._startup_workers.append(capture_recovery)
         except (OSError, RuntimeError) as error:
             print(f"review-links capture recovery worker: {error}", file=sys.stderr)
 
@@ -6155,7 +6169,9 @@ class ReviewLinksServer(ThreadingHTTPServer):
     def recover_page_captures(self) -> None:
         """Recover capture work from committed native submissions."""
         try:
-            for target, intent, attached in review_submissions.committed_page_captures():
+            for target, intent, attached in review_submissions.committed_page_captures(stopping=self._stopping.is_set):
+                if self._stopping.is_set():
+                    return
                 self.process_committed_capture(target, intent, attached=attached)
         except (OSError, ValueError, RuntimeError) as error:
             print(f"review-links capture recovery: {error}", file=sys.stderr)
@@ -6163,7 +6179,11 @@ class ReviewLinksServer(ThreadingHTTPServer):
 
     def retry_page_attachments(self) -> None:
         """Schedule unfinished captures and attachments."""
+        if self._stopping.is_set():
+            return
         for key, capture, target in self.page_captures.bound_work():
+            if self._stopping.is_set():
+                return
             if isinstance(capture, PageCaptureToResume):
                 self.resume_page_capture(key)
             else:
@@ -6276,6 +6296,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
         with self._item_delivery_lock:
             retries, self._studio_notice_retries = self._studio_notice_retries, set()
         for delivery in retries:
+            if self._stopping.is_set():
+                return
             try:
                 _ = self.deliver_list_notice(delivery)
             except (OSError, ValueError, RuntimeError) as error:
@@ -6384,6 +6406,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
 
     def resume_page_capture(self, key: str) -> None:
         """Restart an unfinished capture when the dialog requests its key."""
+        if self._stopping.is_set():
+            return
         capture = self.page_captures.resume(key)
         if isinstance(capture, PageCaptureToResume):
             firefox = shutil.which("firefox")
@@ -6392,6 +6416,22 @@ class ReviewLinksServer(ThreadingHTTPServer):
             else:
                 _ = self.page_captures.complete(key, new_item_dialog.NO_PAGE_SCREENSHOT)
 
+    def start_capture_worker(self, name: str, operation: Callable[[], None]) -> bool:
+        def run() -> None:
+            try:
+                operation()
+            finally:
+                with self._capture_workers_lock:
+                    self._capture_workers.remove(threading.current_thread())
+
+        with self._capture_workers_lock:
+            if self._stopping.is_set():
+                return False
+            worker = threading.Thread(target=run, name=name, daemon=True)
+            worker.start()
+            self._capture_workers.add(worker)
+        return True
+
     def launch_page_capture(self, key: str, firefox: str, capture: new_item_dialog.LivePageCapture, *,
                             queued: bool = False) -> bool:
         """Start the capture worker with a reserved slot or wait for a slot."""
@@ -6399,22 +6439,27 @@ class ReviewLinksServer(ThreadingHTTPServer):
         base = f"http://{self.bound_address}:{self.server_port}{path}"
         worker = self.capture_queued_page if queued else self.capture_page
         try:
-            threading.Thread(target=worker, args=(key, firefox, base, capture), daemon=True).start()
+            started = self.start_capture_worker("Page capture", partial(worker, key, firefox, base, capture))
         except (OSError, RuntimeError) as error:
             if not queued:
                 self.capture_slot.release()
             _ = self.page_captures.complete(key, new_item_dialog.NO_PAGE_SCREENSHOT)
             print(f"review-links capture worker: {error}", file=sys.stderr)
             return False
-        return True
+        if not started and not queued:
+            self.capture_slot.release()
+        return started
 
     def capture_queued_page(self, key: str, firefox: str, base: str,
                             capture: new_item_dialog.LivePageCapture) -> None:
         """Use the capture slot when Firefox becomes free."""
-        if not self.capture_slot.acquire(timeout=PAGE_CAPTURE_TTL_SECONDS):
-            _ = self.page_captures.complete(key, new_item_dialog.NO_PAGE_SCREENSHOT)
+        if self._stopping.is_set():
             return
-        if not self.page_captures.queued(key):
+        if not self.capture_slot.acquire(timeout=PAGE_CAPTURE_TTL_SECONDS):
+            if not self._stopping.is_set():
+                _ = self.page_captures.complete(key, new_item_dialog.NO_PAGE_SCREENSHOT)
+            return
+        if self._stopping.is_set() or not self.page_captures.queued(key):
             self.capture_slot.release()
             return
         self.capture_page(key, firefox, base, capture)
@@ -6422,6 +6467,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
     def capture_page(self, key: str, firefox: str, base: str, capture: new_item_dialog.LivePageCapture) -> None:
         image: new_item_dialog.PageScreenshot | new_item_dialog.NoPageScreenshot = new_item_dialog.NO_PAGE_SCREENSHOT
         try:
+            if self._stopping.is_set():
+                return
             png = page_screenshot(firefox, base, capture)
             request = capture.request
             image = new_item_dialog.PageScreenshot(png, new_item_dialog.PageViewport(request.width, request.height, request.dark))
@@ -6431,8 +6478,11 @@ class ReviewLinksServer(ThreadingHTTPServer):
             print(f"review-links page capture: {error}", file=sys.stderr)
         finally:
             self.capture_slot.release()
-            saved = self.page_captures.complete(key, image)
-        if not isinstance(image, new_item_dialog.PageScreenshot):
+            if not self._stopping.is_set():
+                saved = self.page_captures.complete(key, image)
+            else:
+                saved = None
+        if self._stopping.is_set() or not isinstance(image, new_item_dialog.PageScreenshot):
             return
         if isinstance(saved, new_item_dialog.ScopedSubmissionKey):
             self.finish_bound_capture(key, saved, image)
@@ -6443,13 +6493,15 @@ class ReviewLinksServer(ThreadingHTTPServer):
                                 image: new_item_dialog.PageScreenshot) -> None:
         """Attach a ready screenshot outside the Send request."""
         try:
-            threading.Thread(target=self.finish_bound_capture, args=(key, target, image), daemon=True).start()
+            _ = self.start_capture_worker("Page attachment", partial(self.finish_bound_capture, key, target, image))
         except (OSError, RuntimeError) as error:
             print(f"review-links attachment worker: {error}", file=sys.stderr)
 
     def finish_bound_capture(self, key: str, target: new_item_dialog.ScopedSubmissionKey,
                              image: new_item_dialog.PageScreenshot) -> None:
         """Attach the screenshot to the item that Send bound to its key."""
+        if self._stopping.is_set():
+            return
         with self.page_captures.for_attachment(key, image) as claimed:
             if not claimed:
                 return
@@ -6504,10 +6556,20 @@ class ReviewLinksServer(ThreadingHTTPServer):
 
     @override
     def server_close(self) -> None:
+        self._stopping.set()
+        deadline = time.monotonic() + self._shutdown_timeout
+        with self._capture_workers_lock:
+            captures = tuple(self._capture_workers)
+        # Delivery recovery also writes receipts and closeout files.
+        for worker in (self.refusal_index_recovery, self._list_projection_thread, *self._startup_workers,
+                       self.image_answer_recovery, self.question_recovery, self.alert_recovery,
+                       self.studio_notice_recovery, *captures):
+            if worker is not None:
+                worker.join(max(0, deadline - time.monotonic()))
+                if worker.is_alive():
+                    print(f"review-links shutdown timeout: {worker.name}", file=sys.stderr)
         self.review_cache.close()
         self.studio_cache.close()
-        if self._list_projection_thread is not None:
-            self._list_projection_thread.join()
         super().server_close()
 
     @contextmanager
@@ -6555,7 +6617,9 @@ class ReviewLinksServer(ThreadingHTTPServer):
 
     def publish_list_projections(self) -> None:
         """Repair the index and publish draft keys only after a complete read."""
-        scan = the_list.refresh_list_projections()
+        scan = the_list.refresh_list_projections(stopping=self._stopping.is_set)
+        if self._stopping.is_set():
+            return
         ready = not scan.unindexed and not scan.unreadable
         if ready or not self.delivered_draft_keys.ready:
             self.delivered_draft_keys = DeliveredDraftKeys(frozenset(row.summary.key for row in scan.rows), ready)
@@ -6618,12 +6682,14 @@ class ReviewLinksServer(ThreadingHTTPServer):
             self.next_code_check = now + settings.number("code_check_seconds")
             if self.refusal_index_recovery is None or not self.refusal_index_recovery.is_alive():
                 self.refusal_index_recovery = threading.Thread(
-                    target=self.refusal_index.maintain, daemon=True)
+                    target=self.refusal_index.maintain, kwargs={"stopping": self._stopping.is_set},
+                    name="Refusal answer index repair", daemon=True)
                 self.refusal_index_recovery.start()
             if self.image_answer_recovery is None or not self.image_answer_recovery.is_alive():
                 self.image_answer_recovery = threading.Thread(
                     target=images.recover_answers,
-                    args=(self.root, self.image_answer_retries, self.image_answer_maintenance), daemon=True)
+                    args=(self.root, self.image_answer_retries, self.image_answer_maintenance),
+                    kwargs={"stopping": self._stopping.is_set}, name="Image answer recovery", daemon=True)
                 self.image_answer_recovery.start()
             stamps = loaded_module_stamps()
             for path, stamp in stamps.items():
@@ -6644,21 +6710,23 @@ class ReviewLinksServer(ThreadingHTTPServer):
                     and (self.question_recovery is None or not self.question_recovery.is_alive())):
                 def recover_questions() -> None:
                     with reply_tokens.serving(self.store_folder):
-                        change_page.recover_deferred_questions(self.delivery_status)
+                        change_page.recover_deferred_questions(self.delivery_status, stopping=self._stopping.is_set)
 
                 self.question_recovery = threading.Thread(
-                    target=recover_questions, daemon=True)
+                    target=recover_questions, name="Question recovery", daemon=True)
                 self.question_recovery.start()
             if (self.delivery_status.has_deferred_alerts()
                     and (self.alert_recovery is None or not self.alert_recovery.is_alive())):
                 self.alert_recovery = threading.Thread(
-                    target=self.delivery_status.recover_deferred_alerts, daemon=True)
+                    target=self.delivery_status.recover_deferred_alerts, kwargs={"stopping": self._stopping.is_set},
+                    name="Alert recovery", daemon=True)
                 self.alert_recovery.start()
             with self._item_delivery_lock:
                 studio_notices_pending = bool(self._studio_notice_retries)
             if (studio_notices_pending
                     and (self.studio_notice_recovery is None or not self.studio_notice_recovery.is_alive())):
-                self.studio_notice_recovery = threading.Thread(target=self.retry_studio_notices, daemon=True)
+                self.studio_notice_recovery = threading.Thread(
+                    target=self.retry_studio_notices, name="Studio notice recovery", daemon=True)
                 self.studio_notice_recovery.start()
 
 
