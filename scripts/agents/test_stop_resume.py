@@ -10767,11 +10767,13 @@ class MoveNowTests(unittest.TestCase):
                   "foreground_processes": [{"pid": 20, "name": "claude", "argv": ["claude"]}],
               }}) as socket_request,
               patch.object(staff, "runtime_id", side_effect=(alpha, beta)),
+              patch.object(pane_record, "read_strict", return_value={}),
               patch.object(herdr.Herdr, "scan_row_panes", side_effect=AssertionError("full scan for a known pane")),
               patch.object(stop_resume, "_tab_of", wraps=REAL_TAB_OF),
               patch.object(stop_resume, "running_on_account", return_value=sessions.SessionNotLive()) as account_read):
-            self.assertEqual(stop_resume.move_sessions([alpha, beta], "claude3", why="fixture", cause="auto"),
-                             [self.up(alpha), self.up(beta)])
+            results = stop_resume.move_sessions([alpha, beta], "claude3", why="fixture", cause="auto")
+        self.assertEqual(results, [self.up(alpha), self.up(beta)],
+                         [result.reason for result in results if isinstance(result, stop_resume.StopFailed)])
         panes.assert_called_once_with()
         self.assertEqual(socket_request.call_args_list, [
             call("pane.process_info", pane_id=f"pane-{alpha}"), call("pane.process_info", pane_id=f"pane-{beta}")])

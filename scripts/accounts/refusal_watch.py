@@ -36,7 +36,6 @@ from scripts.lib.transcripts import open_transcript, transcript_fields, transcri
 from scripts.lib.user_zone import user_zone
 from scripts.accounts import accounts, moves, next_moves, refusals, role_map
 from scripts.agents import stop_results
-from scripts.message import session_records
 from scripts.production import showrunners, staff
 from scripts.whoami import account
 from scripts.whoami import agent_accounts
@@ -899,7 +898,7 @@ def _refusal_owner_rows(only: frozenset[str]) -> list[tuple[sessions.SessionReco
     retired = {identity for row in membership.rows if isinstance(row.worktree, staff.RemovedWorktree)
                for identity in (str(row.id), str(row.current_session))}
     owners: list[tuple[sessions.SessionRecord, str]] = []
-    registry = session_records.read_registry()
+    registry = sessions.read_registry()
     for observation in sorted(registry.entries, key=lambda item: item.record["updatedAt"], reverse=True):
         session = observation.record
         identity = session["sessionId"]

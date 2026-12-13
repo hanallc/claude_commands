@@ -295,10 +295,7 @@ class RefusalWatchTests(unittest.TestCase):
         _ = self.enterContext(patch.object(accounts, "datetime", WatchTime))
         _ = self.enterContext(patch.object(sessions, "live_sessions",
             side_effect=lambda: self.running_registry_records(self.read_session_registry())))
-        _ = self.enterContext(patch.object(sessions, "live_session",
-            side_effect=lambda row: any((owner["session_id"], owner["pid"], owner["proc_start"])
-                                        == (row["sessionId"], row["pid"], row.get("procStart"))
-                                        for owner in self.owners)))
+        _ = self.enterContext(patch.object(sessions, "live_session", side_effect=self.prove_live_session))
         _ = self.enterContext(patch.object(status_sessions, "read_registry", side_effect=self.read_session_registry))
         _ = self.enterContext(patch.object(status_sessions, "running_sessions", side_effect=self.running_registry_sessions))
         _ = self.enterContext(patch.object(status_sessions, "running_records", side_effect=self.running_registry_records))
@@ -379,6 +376,10 @@ class RefusalWatchTests(unittest.TestCase):
     def process_dir(self, pid: int) -> account.ConfiguredClaudeFolder | account.ProcessEnvironmentUnread:
         found = next((owner for owner in self.owners if owner["pid"] == pid), None)
         return account.ConfiguredClaudeFolder(Path(found["config_dir"])) if found is not None and "config_dir" in found else account.ProcessEnvironmentUnread("fixture")
+
+    def prove_live_session(self, row: sessions.SessionRecord) -> bool:
+        return any((owner["session_id"], owner["pid"], owner["proc_start"])
+                   == (row["sessionId"], row["pid"], row.get("procStart")) for owner in self.owners)
 
     def process_account(self, pid: int, *, home_state: account.LegacyHomeLogin | account.ConfigOnlyHome) -> account.Account | None:
         directory = self.process_dir(pid)
