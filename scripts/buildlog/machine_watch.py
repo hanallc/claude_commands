@@ -13,6 +13,7 @@ except FileNotFoundError:
     pass
 
 import fcntl
+import json
 import math
 import os
 import re
@@ -252,6 +253,56 @@ def nate_repairs(transport: Transport) -> bool:
     return not isinstance(transport, HanaGpuNextestTransport | ScalerMachine)
 
 
+# A journal changed less than this long before the read is read again: an append in the same clock tick keeps its mtime.
+_SETTLED_NS = 2_000_000_000
+
+
+def _journal_stamp(path: Path) -> list[int] | None:
+    try:
+        status = path.stat()
+    except OSError:
+        return None
+    return [status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns, status.st_ctime_ns]
+
+
+def _saved_evidence(path: Path, stamp: list[int]) -> NoLaunchEvidence | LaunchesWorking | LaunchesRefused | None:
+    """The evidence saved for this journal stamp, or None."""
+    from scripts.aws_target.launch_evidence import LAUNCH_REFUSAL_REASONS, OtherLaunchRefusal
+
+    try:
+        saved = cast(object, json.loads(path.read_text()))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(saved, dict):
+        return None
+    fields = cast(dict[str, object], saved)
+    evidence = fields.get("evidence")
+    if fields.get("journal") != stamp or not isinstance(evidence, dict):
+        return None
+    row = cast(dict[str, object], evidence)
+
+    def moment(key: str) -> float | None:
+        value = row.get(key)
+        return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+    kind, latest, last_good = row.get("kind"), moment("latest_attempt_at"), moment("last_good_at")
+    if kind == "no-evidence":
+        return {"kind": "no-evidence"}
+    if kind == "working" and latest is not None and last_good is not None:
+        return {"kind": "working", "last_good_at": last_good, "latest_attempt_at": latest}
+    code, first, count = row.get("code"), moment("first_at"), row.get("count")
+    if (kind != "refused" or latest is None or first is None or type(count) is not int
+            or code not in tuple(OtherLaunchRefusal)):
+        return None
+    refusal = OtherLaunchRefusal(cast(str, code))
+    refused: LaunchesRefused = {"kind": "refused", "code": refusal, "latest_attempt_at": latest,
+                                "reason": LAUNCH_REFUSAL_REASONS.get(refusal, "The launch could not proceed."),
+                                "first_at": first, "count": count}
+    if last_good is not None:
+        refused["last_good_at"] = last_good
+    return refused
+
+
 def launch_evidence() -> NoLaunchEvidence | LaunchesWorking | LaunchesRefused:
     """Read the AWS launch evidence as the AWS page does, from the launch journal index.
 
@@ -259,15 +310,31 @@ def launch_evidence() -> NoLaunchEvidence | LaunchesWorking | LaunchesRefused:
     requested its attempt, and a request row can come before that launch, so the index names the requested attempts.
     A read of every row took 256 MB and 2 s each minute on natedev (List 2734, Dec 13).
     The reader checks only the index rows from the newest launch on, so a pass reads about 1 MB.
+    A pass saves its evidence with the journal stamp. When the journal has not changed, the next pass reads no journal
+    or index byte (List 2734).
     """
-    from scripts.aws_target import launch_evidence as evidence, ledger
+    from scripts.aws_target import launch_evidence as evidence, launch_watch, ledger
+    from scripts.lib.atomic_file import write_text_atomic
     from scripts.build_targets.target_config import ssh_target_state_directory
 
-    history = ledger.GateSpendingReader(ssh_target_state_directory("aws")).read_recent_launch_history()
+    directory = ssh_target_state_directory("aws")
+    journal = directory / launch_watch.JOURNAL
+    saved_path = state_dir() / "launch_evidence.json"
+    stamp = _journal_stamp(journal)
+    if stamp is not None and (saved := _saved_evidence(saved_path, stamp)) is not None:
+        return saved
+    history = ledger.GateSpendingReader(directory).read_recent_launch_history()
     newest = history.newest_launch_at()
     rows = [row for _, row in history.window(-math.inf if newest is None else newest, math.inf)]
     fallbacks = {attempt for row in rows if row.get("result") == "fallback" and isinstance(attempt := row.get("attempt"), str)}
-    return evidence.launch_evidence(rows, history.attempts_with_results(fallbacks, evidence.LAUNCH_REQUEST_RESULTS))
+    found = evidence.launch_evidence(rows, history.attempts_with_results(fallbacks, evidence.LAUNCH_REQUEST_RESULTS))
+    if stamp is not None and _journal_stamp(journal) == stamp and time.time_ns() - stamp[3] >= _SETTLED_NS:
+        try:
+            saved_path.parent.mkdir(parents=True, exist_ok=True)
+            write_text_atomic(saved_path, json.dumps({"journal": stamp, "evidence": found}, separators=(",", ":")))
+        except OSError as error:
+            print(f"Machine watch: AWS launch evidence not saved: {error}", file=sys.stderr)
+    return found
 
 
 def refused_credential() -> Outage | Usable:
