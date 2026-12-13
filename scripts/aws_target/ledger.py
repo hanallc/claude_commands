@@ -6714,6 +6714,19 @@ class GateLaunchHistory:
                 return
             after = cast(int, found[-1][1])
 
+    def newest_launch_at(self) -> float | None:
+        """Return the time of the newest launched row. None means no launched row has a time."""
+        found = self.records.store.rows("SELECT at FROM {rows} WHERE at IS NOT NULL AND result = 'launched' "
+                                        + 'ORDER BY at DESC LIMIT 1')
+        return cast(float, found[0][0]) if found else None
+
+    def attempts_with_results(self, attempts: Iterable[str], results: Iterable[str]) -> frozenset[str]:
+        """Return the given attempts that have a row of one of the results anywhere in the journal."""
+        return frozenset(cast(str, row[0]) for row in self.records.store.rows(
+            'SELECT DISTINCT attempt FROM {rows} WHERE attempt IN (SELECT value FROM json_each(:attempts)) '
+            + 'AND result IN (SELECT value FROM json_each(:results))',
+            {'attempts': _json_list(set(attempts)), 'results': _json_list(results)}))
+
     def window_attempts(self, since: float, through: float, results: Iterable[str]) -> frozenset[str]:
         """Return the attempts with a row of one of the results in the closed time window."""
         return frozenset(cast(str, row[0]) for row in self.records.store.rows(
