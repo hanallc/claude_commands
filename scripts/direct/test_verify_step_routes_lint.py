@@ -53,7 +53,9 @@ lint_config_enabled() {
         def refuse_judgment(request: wire.Request,
                             connection: service.Connection | service.NoConnection = service.NO_CONNECTION
                             ) -> list[wire.Reply]:
-            if isinstance(request, wire.PlacementRequest) and "--fail-on-warn" in request.constraints.command:
+            if (isinstance(request, wire.PlacementRequest)
+                    and "--fail-on-warn" in request.constraints.command
+                    and "--fix" not in request.constraints.command):
                 refused.append(request.constraints.selection)
                 holder.unlink()
                 return [wire.DispatchStatus(placement.UnknownAssignment(request.episode, ""),

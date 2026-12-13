@@ -7057,7 +7057,7 @@ run_mac_lint_fix() {
     local STEP_FORCE_MAC=1 LINT_MAC_FIX=1 status=0
     MAC_FIX_RESULT=""
     echo 'verify.sh: mend found findings on the Mac; running the fix pass there.'
-    VERIFY_STEP_CONTINUATION=finish_mac_lint_fix invoke_mend --workspace --fix "${FEATURE_FLAGS[@]}" || status=$?
+    VERIFY_STEP_CONTINUATION=finish_mac_lint_fix invoke_mend --workspace --fix --fail-on-warn "${FEATURE_FLAGS[@]}" || status=$?
     finish_mac_lint_fix "$status"
 }
 
@@ -7226,7 +7226,7 @@ run_lint_sequence() {
 
     run_lint_mend() {
         local status=0
-        VERIFY_STEP_CONTINUATION=finish_lint_mend lint_rewrite invoke_mend --workspace --fix "${FEATURE_FLAGS[@]}" || status=$?
+        VERIFY_STEP_CONTINUATION=finish_lint_mend lint_rewrite invoke_mend --workspace --fix --fail-on-warn "${FEATURE_FLAGS[@]}" || status=$?
         finish_lint_mend "$status"
     }
 
@@ -7245,8 +7245,12 @@ run_lint_sequence() {
             exit "$status"
         fi
         if (( status != 0 )); then
+            # Mend uses status 2 for warnings and some errors. Check the summary before returning edits.
             if grep -qiE 'rolled back|revert' "$MEND_LOG"; then
                 echo "verify.sh: cargo mend --fix rolled its rewrites back; stop and keep the tree for inspection" >&2
+            elif (( status == 2 )) && grep -qE '[[:blank:]][1-9][0-9]* mend warnings?([[:blank:]]|$)' "$MEND_LOG"; then
+                echo 'verify.sh: cargo mend left warnings with no automatic fix. See the output above.' >&2
+                lint_copy_return || true
             else
                 echo "verify.sh: cargo mend --fix failed; see the output above" >&2
             fi
@@ -7349,7 +7353,7 @@ run_lint_sequence() {
         lint_copy_begin
         run_lint_mend
     else
-        lint_config_skip_notice mend "cargo mend --all-targets --workspace --fix"
+        lint_config_skip_notice mend "cargo mend --all-targets --workspace --fix --fail-on-warn"
         format_lint_tree
     fi
 }

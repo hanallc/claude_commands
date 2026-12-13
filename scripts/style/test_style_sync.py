@@ -884,7 +884,7 @@ class StyleSyncTests(unittest.TestCase):
         self.assertEqual(fixture.calls("clippy"), [
             ["--workspace", "--all-targets", "--all-features", "--keep-going", "--", "-D", "warnings"],
         ])
-        self.assertEqual(fixture.calls("mend"), [["--all-targets", "--workspace", "--fix"]])
+        self.assertEqual(fixture.calls("mend"), [["--all-targets", "--workspace", "--fix", "--fail-on-warn"]])
         self.assertTrue(all(record.passed for record in style_sync.lint_records(result.stdout, fixture.root)))
 
     def test_workspace_check_reports_without_fixing_and_continues_after_a_tool_fails(self) -> None:
