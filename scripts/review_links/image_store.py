@@ -213,7 +213,7 @@ def _answers_path(directory: Path, identity: str) -> Path:
 
 
 def _page_answers_path(directory: Path, identity: str) -> Path:
-    return directory / f"{_PAGE_ANSWERS_PREFIX}{identity}.json"
+    return directory / f"{_PAGE_ANSWERS_PREFIX}{identity}.index"
 
 
 def is_removed(folder: Path) -> bool:
@@ -605,7 +605,7 @@ def _published_replacement(path: Path, revision: AnswerFileRevision) -> str | Re
 
 
 def _legacy_replacement_path(directory: Path, identity: str) -> Path:
-    return directory / f"{_LEGACY_REPLACEMENT_PREFIX}{identity}.json"
+    return directory / f"{_LEGACY_REPLACEMENT_PREFIX}{identity}.index"
 
 
 def _legacy_replacement(directory: Path, identity: str, revision: AnswerFileRevision) -> str:

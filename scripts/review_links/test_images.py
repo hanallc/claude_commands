@@ -4785,8 +4785,8 @@ function refreshImages() {
         retries: dict[tuple[str, str], images.FeedbackRetry] = {}
         maintenance = image_store.AnswerMaintenance()
         original = images.send_answer
-        first_index = directory / f".review-link-image-page-answers-{first['id']}.json"
-        second_index = directory / f".review-link-image-page-answers-{second['id']}.json"
+        first_index = directory / f".review-link-image-page-answers-{first['id']}.index"
+        second_index = directory / f".review-link-image-page-answers-{second['id']}.index"
         first_index.unlink()
         second_index.unlink()
         write_atomic = atomic_file.write_locked_atomic
@@ -4982,14 +4982,14 @@ function refreshImages() {
                 "message": "Old delivery words", "answered": [], "recipients": ["owner"], "confirmed": ["owner"],
             }
         source = directory / f".review-link-image-answers-{older}.json"
-        index = directory / f".review-link-image-page-answers-{older}.json"
-        replacement = directory / f".review-link-image-replacement-{older}.json"
+        index = directory / f".review-link-image-page-answers-{older}.index"
+        replacement = directory / f".review-link-image-replacement-{older}.index"
         studio = "/console/studio.html?" + urlencode({"item": f"{keeper.id}/{item.id}", "detail": "1"})
         counts = dict.fromkeys((source, index, replacement), 0)
         real_open = io.open
         maintenance = image_store.AnswerMaintenance()
         confirmed_source = directory / f".review-link-image-answers-{current['id']}.json"
-        confirmed_index = directory / f".review-link-image-page-answers-{current['id']}.json"
+        confirmed_index = directory / f".review-link-image-page-answers-{current['id']}.index"
 
         def track_open(file: int | str | Path, mode: str = "r", buffering: int = -1, encoding: str | None = None,
                        errors: str | None = None, newline: str | None = None, closefd: bool = True,
@@ -5057,6 +5057,7 @@ function refreshImages() {
             self.assertEqual(len(source.read_bytes()), counts[source])
         check_routes("legacy before repair", fallback=True, feedback=False)
         _ = maintenance.refresh(directory)
+        self.assertEqual(list(directory.glob(f"*{older}.json")), [source])
         check_routes("legacy after one repair pass")
         index.unlink()
         check_routes("legacy missing index", feedback=False)
@@ -5124,6 +5125,7 @@ function refreshImages() {
             }
             confirmed.append(draft.match_fields())
         image_store.write_answers(directory, history)
+        self.assertEqual(list(directory.glob(f"*{current['id']}.json")), [confirmed_source])
         self.assertGreater(confirmed_source.stat().st_size, 1_000_000)
         counts.update(dict.fromkeys((confirmed_source, confirmed_index), 0))
         check_routes("large confirmed drafts", fresh=True, confirmed=tuple(confirmed))
