@@ -1271,9 +1271,10 @@ def publish(directory: Path, now: int | None, folder: Path, *, settings_path: Pa
     with exclusive(folder / '.aws-page.lock'):
         at = int(time.time()) if now is None else now
         gate_configuration = cloud_gate.settings()
-        with machines.use_configuration(gate_configuration):
-            page_path = _publish(directory, at, folder, configuration, gate_configuration, settings_path,
-                                 image_api, force_image_read)
+        journal = ledger.GateSpendingReader(directory).read_page_launch_history()
+        with machines.use_configuration(gate_configuration), ledger.page_ledger_reads(directory):
+            page_path = _publish(directory, at, folder, configuration, gate_configuration, journal,
+                                 settings_path, image_api, force_image_read)
     if image_api is not None and not force_image_read:
         aws_reads.deliver(directory, configuration)
     return page_path
@@ -1290,44 +1291,45 @@ def _read_spend(settings_path: Path, directory: Path, now: int, today: str, jour
 
 
 def _publish(directory: Path, now: int, folder: Path, configuration: conf.ConfigRead, gate_configuration: conf.ConfigRead,
-             settings_path: Path | None, image_api: AwsCli | None, force_image_read: bool) -> Path:
+             journal: ledger.GateLaunchHistory, settings_path: Path | None, image_api: AwsCli | None,
+             force_image_read: bool) -> Path:
     started = time.perf_counter()
     today = datetime.fromtimestamp(now, UTC).date().isoformat()
     source = settings_path or conf.path('aws_target')
-    journal = ledger.GateSpendingReader(directory).read_report_launch_history()
-    read = _read_spend(source, directory, now, today, journal)
-    # One git log read of the settings file, about 50 ms: the daily limits of Yesterday (List 1042).
-    spend = spend_data(read, now, configuration.whole('spend_pace_days'), aws_spend.daily_limit_changes(source))
-    try:
-        spending = aws_config.read_settings(configuration)
-        watched = ledger.CostLedger(directory).read_charge_watch(spending, now)
-        limit_notes = late_limit_notes(watched, spending.daily_limit_usd)
-    except (OSError, ValueError):
-        watched, limit_notes = (), []
-    try:
-        placement = ledger.read_spot_placement_scores(directory)
-    except (OSError, ValueError, KeyError) as error:
-        print(f'aws_page: Spot placement scores unavailable: {type(error).__name__}', file=sys.stderr)
-        placement = ()
-    region_list = tuple(dict.fromkeys(gate_configuration.words('spot_candidate_regions')))
-    configured_regions = frozenset(region_list)
-    gate_pricing = run_cost.read_gate_pricing_inputs(directory, now, gate_configuration, configuration, journal=journal)
-    gate_switch = aws_config.cloud_gate_launch_switch()
-    next_size = (next_gate_size(directory, gate_pricing, now, gate_configuration, configuration)
-                 if isinstance(gate_switch, aws_config.AwsOn) else None)
-    spend['machine_sizes'] = machine_sizes_data(gate_pricing, gate_configuration, configuration, next_size)
-    tables = spot_table.spot_tables(directory, now, gate_configuration, configured_regions=region_list,
-                                   settings_path=settings_path, gate_pricing=gate_pricing)
-    try:
-        saved_amounts = quota_amounts.read(directory)
-    except (OSError, ValueError) as error:
-        print(f'aws_page: saved quota request amounts unavailable: {error}', file=sys.stderr)
-        saved_amounts = None
-    observed_reads: dict[str, str | None] | None = {} if image_api is not None else None
-    data = page_data(tables, spend, now, placement, configured_regions=configured_regions,
-                     launch_history=journal,
-                     limit_notes=limit_notes, late_bill=late_bill_data(watched),
-                     gate_switch=gate_switch, saved_amounts=saved_amounts, observed_reads=observed_reads)
+    with journal.report_queries():
+        read = _read_spend(source, directory, now, today, journal)
+        # One git log read of the settings file, about 50 ms: the daily limits of Yesterday (List 1042).
+        spend = spend_data(read, now, configuration.whole('spend_pace_days'), aws_spend.daily_limit_changes(source))
+        try:
+            spending = aws_config.read_settings(configuration)
+            watched = ledger.CostLedger(directory).read_charge_watch(spending, now)
+            limit_notes = late_limit_notes(watched, spending.daily_limit_usd)
+        except (OSError, ValueError):
+            watched, limit_notes = (), []
+        try:
+            placement = ledger.read_spot_placement_scores(directory)
+        except (OSError, ValueError, KeyError) as error:
+            print(f'aws_page: Spot placement scores unavailable: {type(error).__name__}', file=sys.stderr)
+            placement = ()
+        region_list = tuple(dict.fromkeys(gate_configuration.words('spot_candidate_regions')))
+        configured_regions = frozenset(region_list)
+        gate_pricing = run_cost.read_gate_pricing_inputs(directory, now, gate_configuration, configuration, journal=journal)
+        gate_switch = aws_config.cloud_gate_launch_switch()
+        next_size = (next_gate_size(directory, gate_pricing, now, gate_configuration, configuration)
+                     if isinstance(gate_switch, aws_config.AwsOn) else None)
+        spend['machine_sizes'] = machine_sizes_data(gate_pricing, gate_configuration, configuration, next_size)
+        tables = spot_table.spot_tables(directory, now, gate_configuration, configured_regions=region_list,
+                                       settings_path=settings_path, gate_pricing=gate_pricing)
+        try:
+            saved_amounts = quota_amounts.read(directory)
+        except (OSError, ValueError) as error:
+            print(f'aws_page: saved quota request amounts unavailable: {error}', file=sys.stderr)
+            saved_amounts = None
+        observed_reads: dict[str, str | None] | None = {} if image_api is not None else None
+        data = page_data(tables, spend, now, placement, configured_regions=configured_regions,
+                         launch_history=journal,
+                         limit_notes=limit_notes, late_bill=late_bill_data(watched),
+                         gate_switch=gate_switch, saved_amounts=saved_amounts, observed_reads=observed_reads)
     if image_api is not None:
         data['image_storage'] = image_storage(directory, now, region_list, configuration, image_api,
                                               force=force_image_read, observed_reads=observed_reads)

@@ -443,7 +443,12 @@ class RecordedGateOutcome:
 def recorded_gate_outcomes(journal: ledger.GateLaunchHistory, start: float, end: float,
                            home: str) -> Iterator[RecordedGateOutcome]:
     """Match recent outcomes to their launches, including launches before the window."""
-    for row, launch in journal.outcomes_with_launches(start, end, ('finished', EXPIRED_RESULT)):
+    return _recorded_outcomes(journal.outcomes_with_launches(start, end, ('finished', EXPIRED_RESULT)), home)
+
+
+def _recorded_outcomes(rows: Iterable[tuple[Mapping[str, object], Mapping[str, object]]],
+                       home: str) -> Iterator[RecordedGateOutcome]:
+    for row, launch in rows:
         step = recorded_gate_step(launch) or recorded_gate_step(row)
         size = launch.get('instance_type') or row.get('instance_type')
         if step not in ('test-all', 'test-affected', 'test-modules') or not isinstance(size, str) or not size:
@@ -652,6 +657,7 @@ class _RunHistoryRead:
     span: tuple[int, int]
     home: str
     history: GateRunHistory
+    outcomes: tuple[RecordedGateOutcome, ...] | None = None
 
 
 class _RunHistoryCache(local):
@@ -687,13 +693,34 @@ def read_placement_run_history(source: Path | ledger.GateLaunchHistory, now: flo
     end = datetime.fromtimestamp(now, UTC)
     start = end - timedelta(days=policy.whole('run_cost_days'))
     journal = ledger.GateSpendingReader(source).read_launch_history() if isinstance(source, Path) else source
-    span = journal.span(start.timestamp(), end.timestamp())
+    return _placement_facts(journal, now, values, _read_run_history(journal, start, end, home).history)
+
+
+def _read_run_history(journal: ledger.GateLaunchHistory, start: datetime, end: datetime, home: str, *,
+                      page: bool = False) -> _RunHistoryRead:
+    since, before = start.timestamp(), end.timestamp()
+    span = journal.span(since, before)
     saved = _run_history_cache.last
-    if saved is not None and saved.journal is journal and saved.span == span and saved.home == home:
-        history = saved.history
+    if (saved is not None and saved.journal is journal and saved.span == span and saved.home == home
+            and (saved.outcomes is not None) == page):
+        return saved
+    outcomes = None
+    if page:
+        rows, launches = journal.page_run_rows(since, before)
+        history = _gate_history(rows, launches, start, end, home, include_fallback_details=False)
+        ordered = sorted(((at, row) for at, row in rows if row.get('result') in ('finished', EXPIRED_RESULT)),
+                         key=lambda item: item[0])
+        outcomes = tuple(_recorded_outcomes(((row, launches.get(str(row.get('attempt', '')), {}))
+                                            for _, row in ordered), home))
     else:
         history = _window_history(journal, start, end, home)
-        _run_history_cache.last = _RunHistoryRead(journal, span, home, history)
+    read = _RunHistoryRead(journal, span, home, history, outcomes)
+    _run_history_cache.last = read
+    return read
+
+
+def _placement_facts(journal: ledger.GateLaunchHistory, now: float, values: conf.ConfigRead,
+                     history: GateRunHistory) -> PlacementRunHistory:
     maximum = values.whole('capacity_pause.maximum_seconds')
     pauses = _capacity_pauses(journal, now, values.whole('capacity_pause.initial_seconds'), maximum)
     interrupted = frozenset((str(row.get('region', '')), str(row.get('availability_zone', '')))
@@ -730,9 +757,16 @@ def read_gate_pricing_inputs(directory: Path, now: int, values: conf.ConfigRead,
     zone_prices = current_zone_prices(directory, now, policy.whole('price_max_age_seconds')) if deployed else {}
     if journal is None:
         journal = ledger.GateSpendingReader(directory).read_report_launch_history()
-    placement = read_placement_run_history(journal, now, values, policy, home)
     start = now - policy.whole('run_cost_days') * 86400
-    outcomes = tuple(recorded_gate_outcomes(journal, start, now, home))
+    if journal.use_saved_outcomes:
+        run_read = _read_run_history(journal, datetime.fromtimestamp(start, UTC), datetime.fromtimestamp(now, UTC),
+                                     home, page=True)
+        placement = _placement_facts(journal, now, values, run_read.history)
+        assert run_read.outcomes is not None
+        outcomes = run_read.outcomes
+    else:
+        placement = read_placement_run_history(journal, now, values, policy, home)
+        outcomes = tuple(recorded_gate_outcomes(journal, start, now, home))
     timing = _gate_timing(outcomes)
     recorded = timing.evidence
     history = placement.run_history
@@ -888,7 +922,7 @@ def _gate_history_from_rows(rows: Sequence[Mapping[str, object]], start: datetim
 
 def _gate_history(rows: Iterable[tuple[float, Mapping[str, object]]],
                   launch_rows: Mapping[str, Mapping[str, object]],
-                  start: datetime, end: datetime, home: str) -> GateRunHistory:
+                  start: datetime, end: datetime, home: str, *, include_fallback_details: bool = True) -> GateRunHistory:
     """Select outcomes in [start, end) and pair them with launches from any time."""
     runs: list[FinishedGateRun] = []
     fallbacks: list[tuple[datetime, dict[str, object]]] = []
@@ -917,7 +951,7 @@ def _gate_history(rows: Iterable[tuple[float, Mapping[str, object]]],
             omitted += 1
         if result == 'launched':
             launched[key] += 1
-        elif result == 'fallback':
+        elif result == 'fallback' and include_fallback_details:
             fallbacks.append((datetime.fromtimestamp(seconds, UTC), deepcopy(dict(row))))
         elif result in ('finished', EXPIRED_RESULT):
             launch = launch_rows.get(attempt)

@@ -1658,13 +1658,17 @@ They read newer rows from the journal and scan the journal if they cannot use th
 The AWS publisher checks the source record and the last indexed row.
 It queries launch counts and run evidence by time, and pricing facts by attempt ID.
 Spend days, gate timing and the launch alert use one journal snapshot for the publication.
-The timing reader opens the journal once for the selected outcomes and their matching launches.
-The price estimates, next gate size and machine size summary use the results of that read.
-The next publication checks the journal again for new rows.
+The `report_outcomes` table in the launch index stores the fields for gate timing and the saved source mark.
+The price estimates, next gate size and machine size summary use these fields.
+The publisher checks the saved mark and resumes at the saved byte offset when the journal grows.
+A replacement, truncation, tail digest mismatch or missing mark causes a full read and an index rebuild.
+The publisher uses one SQLite read transaction for its launch queries.
+Spend days, measurement and billed hours share the saved account and overlapping bookings during a publication.
+Settled bills supply the charges for counted gates that have no reserve or reconciliation adjustment to calculate.
 The launch alert reads request and fallback rows from the newest good launch on.
 It looks up earlier requests for the fallback attempts. Without a good launch, all recorded requests can affect the alert.
 The regular publish, Read now, and quota Save use these reads.
-Reports and the AWS page never write to the state directory when reading launch history.
+The AWS page can update the existing launch index. Other reports read it without writing to the state directory.
 The index selects recent rows by time and matches outcomes to launches by attempt ID.
 The index keeps one database row for each journal row, with its time, attempt, first launch and capacity fields.
 A read selects only the rows of its time window or its attempts through SQL.
