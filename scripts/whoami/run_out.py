@@ -6,7 +6,8 @@ import json
 import math
 import os
 import stat
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from bisect import bisect_left
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import Enum, auto
@@ -108,7 +109,7 @@ class AccountReadingHistory:
     fable: dict[str, list[FableReading]] = field(default_factory=dict)
 
 
-def _fable_reset(value: object) -> datetime | NoResetKnown:
+def _aware_time(value: object) -> datetime | NoResetKnown:
     if isinstance(value, str):
         try:
             reset = datetime.fromisoformat(value)
@@ -143,33 +144,108 @@ def _history_stamp(info: os.stat_result) -> list[int]:
     return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
 
 
+def page_history_start(at: datetime, lookback: timedelta, last_rise_reach: timedelta) -> datetime:
+    """Include the source window before a recent move and the span before a rise."""
+    return at - max(2 * lookback, last_rise_reach) - MAX_GAP
+
+
+def _page_history_path(path: Path) -> Path:
+    return path.with_suffix(".page-history-v1")
+
+
+def read_page_history(path: Path, since: datetime) -> AccountReadingHistory:
+    """Use the writer's snapshot if it still covers the requested window."""
+    try:
+        snapshot = _page_history_path(path)
+        if snapshot.is_file():
+            with snapshot.open("rb") as stream:
+                header = stream.readline(256)
+                start_text, separator, source_text = header.partition(b" ")
+                if separator and header.endswith(b"\n"):
+                    start = _aware_time(start_text.decode("ascii"))
+                    stamp = cast(object, json.loads(source_text))
+                    if isinstance(start, datetime) and start <= since and stamp == _history_stamp(path.stat()):
+                        return _decode_history_cache(cast(dict[str, object], json.load(stream)))
+    except (AttributeError, KeyError, OSError, RecursionError, TypeError, ValueError):
+        pass
+    return AccountReadingHistory({}, {})
+
+
+def _page_series[T](rows: list[T], since: datetime, *, at: Callable[[T], datetime],
+                    plateau: Callable[[T], float] | None = None) -> list[T]:
+    """Keep the previous time group and the start of the unchanged quota."""
+    previous = bisect_left(rows, since, key=at) - 1
+    if previous < 0:
+        return rows
+    kept = rows[bisect_left(rows, at(rows[previous]), hi=previous, key=at):]
+    if plateau is not None:
+        first = previous
+        used = plateau(rows[previous])
+        while first > 0 and plateau(rows[first - 1]) == used:
+            first -= 1
+        if at(rows[first]) < at(rows[previous]):
+            kept.insert(0, rows[first])
+    return kept
+
+
+def _page_fable_series(rows: list[FableReading], since: datetime) -> list[FableReading]:
+    by_reset: dict[datetime, list[FableReading]] = {}
+    for row in rows:
+        if isinstance(row.reset, datetime) and row.reset >= since and row.reset - WEEK <= row.reading.at:
+            by_reset.setdefault(row.reset, []).append(row)
+    return [entry for series in by_reset.values() for entry in _page_series(
+        series, since, at=lambda row: row.reading.at, plateau=lambda row: row.reading.used_percent)]
+
+
+def publish_page_history(path: Path, source: os.stat_result, records: Iterable[Mapping[str, object]],
+                         at: datetime, *, account_config: conf.ConfigRead) -> None:
+    """Save the recent history from the records in the new log."""
+    since = page_history_start(at, timedelta(minutes=account_config.whole("rate.lookback_minutes")),
+                               timedelta(minutes=account_config.whole("rate.last_rise_reach_minutes")))
+    full = _decode_reading_records(records)
+    history = AccountReadingHistory(
+        {label: _page_series(rows, since, at=lambda row: row.at, plateau=lambda row: row.used_percent)
+         for label, rows in full.weekly.items()},
+        {label: _page_series(rows, since, at=lambda row: row.at) for label, rows in full.credits.items()},
+        {label: _page_series(sorted(rows, key=lambda row: row.at), since, at=lambda row: row.at)
+         for label, rows in full.claude_spend.items()},
+        {label: _page_fable_series(rows, since) for label, rows in full.fable.items()},
+    )
+    stamp = json.dumps(_history_stamp(source), separators=(",", ":"))
+    document = json.dumps(_history_document(history), separators=(",", ":"))
+    atomic_file.write_text_atomic(_page_history_path(path), f"{since.isoformat()} {stamp}\n{document}\n", new_file_mode=0o600)
+
+
 def _read_history_cache(path: Path, stamp: list[int]) -> AccountReadingHistory | None:
     try:
         saved = cast(dict[str, object], json.loads(path.read_bytes()))
         if saved["source"] != stamp:
             return None
-        at = cache(datetime.fromisoformat)
-        weekly = cast(dict[str, list[tuple[str, float]]], saved["weekly"])
-        credits = cast(dict[str, list[tuple[str, float]]], saved["credits"])
-        spend = cast(dict[str, list[tuple[str, float, float]]], saved["spend"])
-        fable = cast(dict[str, list[tuple[str, float, str | None]]], saved["fable"])
-        reset = cache(_fable_reset)
-        return AccountReadingHistory(
-            {label: [Reading(at(time), value) for time, value in rows] for label, rows in weekly.items()},
-            {label: [CreditReading(at(time), value) for time, value in rows] for label, rows in credits.items()},
-            {label: [ClaudeSpendReading(at(time), ClaudeCreditSpend(limit_usd=limit, spent_usd=spent))
-                     for time, limit, spent in rows] for label, rows in spend.items()},
-            {label: [FableReading(Reading(at(time), value), reset(resets_at)) for time, value, resets_at in rows]
-             for label, rows in fable.items()},
-        )
+        return _decode_history_cache(saved)
     except (AttributeError, KeyError, OSError, RecursionError, TypeError, ValueError):
         return None
 
 
-def _save_history_cache(path: Path, stamp: list[int], history: AccountReadingHistory) -> None:
+def _decode_history_cache(saved: Mapping[str, object]) -> AccountReadingHistory:
+    at = cache(datetime.fromisoformat)
+    weekly = cast(dict[str, list[tuple[str, float]]], saved["weekly"])
+    credits = cast(dict[str, list[tuple[str, float]]], saved["credits"])
+    spend = cast(dict[str, list[tuple[str, float, float]]], saved["spend"])
+    fable = cast(dict[str, list[tuple[str, float, str | None]]], saved["fable"])
+    reset = cache(_aware_time)
+    return AccountReadingHistory(
+        {label: [Reading(at(time), value) for time, value in rows] for label, rows in weekly.items()},
+        {label: [CreditReading(at(time), value) for time, value in rows] for label, rows in credits.items()},
+        {label: [ClaudeSpendReading(at(time), ClaudeCreditSpend(limit_usd=limit, spent_usd=spent))
+                 for time, limit, spent in rows] for label, rows in spend.items()},
+        {label: [FableReading(Reading(at(time), value), reset(resets_at)) for time, value, resets_at in rows]
+         for label, rows in fable.items()},
+    )
+
+
+def _history_document(history: AccountReadingHistory) -> dict[str, object]:
     iso = cache(datetime.isoformat)
-    document = {
-        "source": stamp,
+    return {
         "weekly": {label: [(iso(row.at), row.used_percent) for row in rows] for label, rows in history.weekly.items()},
         "credits": {label: [(iso(row.at), row.credits) for row in rows] for label, rows in history.credits.items()},
         "spend": {label: [(iso(row.at), row.spend["limit_usd"], row.spend["spent_usd"]) for row in rows]
@@ -178,26 +254,39 @@ def _save_history_cache(path: Path, stamp: list[int], history: AccountReadingHis
                            iso(row.reset) if isinstance(row.reset, datetime) else None) for row in rows]
                   for label, rows in history.fable.items()},
     }
+
+
+def _save_history_cache(path: Path, stamp: list[int], history: AccountReadingHistory) -> None:
     try:
-        atomic_file.write_text_atomic(path, json.dumps(document, separators=(",", ":")), new_file_mode=0o600)
+        document = json.dumps({"source": stamp, **_history_document(history)}, separators=(",", ":"))
+        atomic_file.write_text_atomic(path, document, new_file_mode=0o600)
     except OSError:
         pass
 
 
 def _decode_readings(lines: Iterable[str]) -> AccountReadingHistory:
+    def records() -> Iterator[dict[str, object]]:
+        for line in lines:
+            try:
+                item = cast(object, json.loads(line))
+            except (ValueError, TypeError):
+                continue
+            if isinstance(item, dict):
+                yield cast(dict[str, object], item)
+
+    return _decode_reading_records(records())
+
+
+def _decode_reading_records(records: Iterable[Mapping[str, object]]) -> AccountReadingHistory:
     weekly: dict[str, list[Reading]] = {}
     credits: dict[str, list[CreditReading]] = {}
     claude_spend: dict[str, list[ClaudeSpendReading]] = {}
     fable: dict[str, list[FableReading]] = {}
     account_label = cache(canonical_label)
     reading_time = cache(datetime.fromisoformat)
-    fable_reset = cache(_fable_reset)
-    for line in lines:
+    fable_reset = cache(_aware_time)
+    for value in records:
         try:
-            item = cast(object, json.loads(line))
-            if not isinstance(item, dict):
-                continue
-            value = cast(dict[str, object], item)
             account_text, at_text = value.get("account"), value.get("at")
             if not isinstance(account_text, str) or not isinstance(at_text, str):
                 continue

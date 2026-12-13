@@ -7548,9 +7548,15 @@ class ReadStoredAccountUsageRates:
 READ_STORED_ACCOUNT_USAGE_RATES = ReadStoredAccountUsageRates()
 
 
+class RateHistorySource(Enum):
+    FULL = auto()
+    PAGE = auto()
+
+
 def read_account_usage_rate_inputs(rows: Sequence[StatusRow], now: datetime, *,
                                    account_config: conf.ConfigRead,
-                                   role_arrivals: Sequence[run_out.RoleArrival]) -> AccountUsageRateInputs:
+                                   role_arrivals: Sequence[run_out.RoleArrival],
+                                   history_source: RateHistorySource = RateHistorySource.FULL) -> AccountUsageRateInputs:
     latest: dict[str, run_out.RoleArrival] = {}
     for arrival in role_arrivals:
         if arrival.at <= now and (arrival.role not in latest or latest[arrival.role].at <= arrival.at):
@@ -7560,10 +7566,13 @@ def read_account_usage_rate_inputs(rows: Sequence[StatusRow], now: datetime, *,
                          and arrival.destination.label == row.label)
         for row in rows
     }
-    return AccountUsageRateInputs(now, timedelta(minutes=account_config.whole("rate.lookback_minutes")),
-                                  timedelta(minutes=account_config.whole("rate.last_rise_reach_minutes")),
-                                  {row.label: row for row in rows}, run_out.read_account_history(run_out.READINGS_LOG),
-                                  arrivals)
+    lookback = timedelta(minutes=account_config.whole("rate.lookback_minutes"))
+    reach = timedelta(minutes=account_config.whole("rate.last_rise_reach_minutes"))
+    if history_source is RateHistorySource.PAGE:
+        history = run_out.read_page_history(run_out.READINGS_LOG, run_out.page_history_start(now, lookback, reach))
+    else:
+        history = run_out.read_account_history(run_out.READINGS_LOG)
+    return AccountUsageRateInputs(now, lookback, reach, {row.label: row for row in rows}, history, arrivals)
 
 
 def _stored_claude_rate_rows(now: datetime, account_config: conf.ConfigRead,
