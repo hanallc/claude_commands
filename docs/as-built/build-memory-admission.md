@@ -2641,8 +2641,8 @@ A folder without a proven maker prints `maker unknown` and receives no message.
 
 Each machine keeps its crossing state in `${LINT_SWEEP_STATE_DIR:-~/.local/state/lint-sweep}/floor.json`.
 After a non-dry pass, natedev and the Mac use the same phone-floor crossing path.
-On natedev, `buildlog disk` calls `sweep.check_floor` every 600 s. The check reads free space on the home disk and uses the same crossing path.
-The check removes nothing. Its message has no cleanup line.
+On natedev, `buildlog disk` calls `sweep.check_floor` every 600 s. The check reads free space on the home disk and uses the same crossing record.
+The check removes nothing. It sends one notice per episode to the `machine-outage-alerts` duty holder, and no phone push. Its message has no cleanup line.
 A reading below `sweep_phone_floor_gib` opens an episode and sends a message to the `disk-floor-alerts` duty holder.
 The message names the Mac when its disk is low.
 A current `sweep.disk_floor` text approval also permits one phone push per episode.
