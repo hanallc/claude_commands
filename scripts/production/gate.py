@@ -5064,6 +5064,11 @@ def checked_gate_target(args: GateArguments) -> GateTarget:
     if flag is not None and not isinstance(placed, NoGateAssignment) and placed.assignment.destination.provider != "local":
         reason = local_only_reason(flag, first_step.local_gate_name())
         raise GateAssignmentRefused(f"{reason} and cannot take the {placed.assignment.destination.target} assignment")
+    if isinstance(target, NoGateAssignment) and args.prepared_copy and source is not None:
+        with suppress(build_folders.InvalidFolderForm):
+            if build_folders.repo_word(source) != "claude":
+                # Other repositories use the local copy admission.
+                return LocalGateTarget(placement.LOCAL_GATE_REASON_LABEL)
     return target
 
 

@@ -182,7 +182,7 @@ class MachineWatchTests(NotificationGuardedTestCase):
         owner = replace(OUTAGE_HOLDER, duties=())
         _ = write_config_fixture(conf.path("console"), f"owner.default={owner.id}\n")
         with mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((owner,))):
-            self.assertTrue(machine_watch.send_notice("hana-gpu", machine_watch.NoticeKind.MESSAGE,
+            self.assertTrue(machine_watch.send_notice(self.target("hana-gpu"), machine_watch.NoticeKind.MESSAGE,
                 machine_watch.StepsWait(1), START, START + 60))
         self.assertEqual(self.receivers(), [f"staff:{owner.id}"])
         self.assertTrue(self.texts[0].startswith("No staff row holds machine-outage-alerts;"))

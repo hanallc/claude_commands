@@ -39,7 +39,7 @@ from urllib.parse import unquote, urlsplit
 
 from scripts.agents import worker_lifecycle
 from scripts.lib import (
-    build_folders, cancellation, conf, conf_reads, copy_record, file_lock, git_files, machines, process_start,
+    build_folders, cancellation, conf, conf_reads, copy_record, file_lock, git_files, process_start,
 )
 from scripts.lib.boot_identity import boot_identity
 from scripts.lib.command_locks import COMMAND_LOCKS as COMMAND_LOCKS

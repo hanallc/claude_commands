@@ -39,7 +39,7 @@ from typing import TYPE_CHECKING, Callable, Literal, Protocol, cast, override
 
 from scripts.alerts import switch
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope, command_daily_limit
-from scripts.aws_target.gate_pin import NO_PIN, UNPINNED, GatePin, PinValue, Pinned
+from scripts.aws_target.gate_pin import NO_PIN, UNPINNED, GatePin, PinValue, Pinned, command_pin
 from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_queue import snapshot_codec as codec
@@ -10131,10 +10131,10 @@ done
     def _retry_declined_placement(self, assignment: placement.PlacementAssignment, reason: str, received_at: float,
                                   wait: float, kind: placement.DeclineKind) -> placement.RetryDecision:
         request = self.placement_requests.get(assignment.episode)
-        gate_pin = (request.constraints.aws_only if request.identity.gate_targets is not None
-                    else command_pin(request.constraints.command))
-        pin = (gate_pin if assignment.destination.provider == "scaler"
-               and request is not None else NO_PIN)
+        pin = NO_PIN
+        if assignment.destination.provider == "scaler" and request is not None:
+            pin = (request.constraints.aws_only if request.identity.gate_targets is not None
+                   else command_pin(request.constraints.command))
         return placement.retry_decision(assignment.destination, reason, received_at, wait, kind, gate_pin=pin)
 
     def _close_for_report(self, saved: records.SavedPlacementAssignment, report: placement.TerminalAttemptReport, *,

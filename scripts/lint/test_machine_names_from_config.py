@@ -18,6 +18,7 @@ import subprocess
 import tempfile
 import tokenize
 import unittest
+from contextlib import nullcontext
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from functools import cache
@@ -28,9 +29,9 @@ from unittest import mock
 from scripts.aws_target import cloud_gate
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.build_queue import admission_wire as wire, execution_identity, first_step, memory_feed, placement
-from scripts.build_queue.admission_client import OuterReservation
+from scripts.build_queue.admission_client import RESERVED_STEP_ENV, OuterReservation
 from scripts.build_queue.placement_test_support import PlacementFixture
-from scripts.build_targets import build_targets, mac_linux, target_config
+from scripts.build_targets import mac_linux, target_config
 from scripts.lib import build_folders, conf, machines
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.mac_test.claim_state import RepositoryScope
@@ -512,27 +513,31 @@ class GateRegistryContractTests(unittest.TestCase):
             (tests / "test_ok.py").touch()
             parent = OuterReservation("parent", os.getpid())
             result = gate.GateRun((), 0, 0, tests_reused=True)
-            with (mock.patch.object(gate, "checked_gate_target", return_value=gate.NO_GATE_ASSIGNMENT),
+            with (mock.patch.dict(os.environ, {RESERVED_STEP_ENV: "parent"}),
                   mock.patch.object(gate, "outer_reservation", return_value=parent),
+                  mock.patch.object(first_step, "report_parent_gate_targets", return_value=nullcontext()) as confirm,
                   mock.patch.object(first_step, "admitted_run") as admit,
-                  mock.patch.object(gate, "run_named_modules", return_value=result) as run):
+                  mock.patch.object(gate, "run_suites", return_value=result) as run):
                 self.assertEqual(gate.main(["--tests-only", "--repo", str(fixture.root),
                                             "--module", "fixture/test_ok.py"]), 0)
             admit.assert_not_called()
+            confirm.assert_called_once_with(parent)
             run.assert_called_once()
 
     def test_a_non_claude_gate_runs_locally_without_a_local_registration(self) -> None:
         with PlacementFixture() as fixture:
             _ = write_config_fixture(fixture.root / "build_targets.conf",
                 "targets=fixture-scaler\nkind.fixture-scaler=scaler\nsettings.fixture-scaler=cloud_gate.conf\n")
-            args = gate.GateArguments(tests_only=True, command=("gate.py", "--tests-only"))
+            args = gate.GateArguments(repo=str(fixture.root), tests_only=True, prepared_copy=True,
+                                      command=("gate.py", "--tests-only"))
             result = gate.GateRun((), 0, 0, tests_reused=True)
             with (mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": ""}),
                   mock.patch.object(build_folders, "repo_word", return_value="hana"),
+                  mock.patch.object(gate, "current_gate_placement", return_value=gate.NO_GATE_ASSIGNMENT),
                   mock.patch.object(cloud_gate, "working_tree", return_value=("tree", set())),
                   mock.patch.object(first_step, "admitted_run") as admit,
                   mock.patch.object(gate, "run_suites", return_value=result) as run):
-                with gate.gate_suite_target(args, fixture.root, gate.NO_GATE_ASSIGNMENT) as target:
+                with gate.gate_suite_target(args, fixture.root, gate.checked_gate_target(args)) as target:
                     assert isinstance(target, gate.LocalGateTarget), target
                     self.assertIs(gate.run_gate_suites(fixture.root, target=target), result)
             admit.assert_not_called()
