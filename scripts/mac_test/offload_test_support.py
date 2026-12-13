@@ -61,6 +61,14 @@ WORKING_TREE_SOURCE = offload.RepositoryWorkingTree()
 OFFLOAD_CLEANUP_SECS = 5
 
 
+def fixture_kind(verb: str) -> placement.CommandKind:
+    """The command kind of a fixture verb; each placement request sends one (List 2760)."""
+    for kind in placement.STEP_COMMAND_KINDS:
+        if kind == verb:
+            return kind
+    return "test"
+
+
 def hold_fixture_offload_folder(case: unittest.TestCase, path: Path) -> None:
     token = offload.offload_fixed_folder.set(offload.HeldOffloadFolder(path))
     case.addCleanup(offload.offload_fixed_folder.reset, token)
@@ -661,6 +669,19 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
         """Give command fixtures one real queue assignment before the adapter starts."""
         if "--assignment-file" in runner_options:
             return []
+        reply = self.fixture_placement(repository, verb, settings, runner_options, environment=environment, source=source)
+        if not isinstance(reply, wire.Assignment):
+            faulthandler.dump_traceback(all_threads=True)
+            self.fail(f"The command fixture could not obtain its assigned destination: {reply!r}")
+        assignment_file = self.root / f"assignment-{reply.assignment.episode}.json"
+        _ = assignment_file.write_text(wire.encode_reply(reply))
+        return ["--assignment-file", str(assignment_file)]
+
+    def fixture_placement(self, repository: Path, verb: eligibility.MacVerb,
+                          settings: Path | eligibility.DefaultMacSettings,
+                          runner_options: tuple[str, ...], *, environment: dict[str, str] | None = None,
+                          source: offload.MacSource = WORKING_TREE_SOURCE) -> wire.Reply:
+        """The queue's reply to the fixture's placement request: an assignment, or the reason it refuses."""
         admission = caller_admission(self, self.root, self.environment)
         with self.protect_wait("the fixture placement"):
             owner_start = process_identity.process_start(os.getpid())
@@ -684,7 +705,8 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
                                else execution_identity.SourceKeyUnavailable("the fixture has no tree key"))
             constraints = placement.PlacementConstraints(source_identity, ("cargo", verb), str(repository), "hana",
                 session_owner.owning_session(self.environment if environment is None else environment),
-                (placement.PlacementCandidate(destination),), placement.PinnedHost(target))
+                (placement.PlacementCandidate(destination),), placement.PinnedHost(target),
+                command_kind=fixture_kind(verb))
             request = wire.PlacementRequest(local.episode, placement.SubmittingOwner(admission.server.host, owner.pid, owner.start_time),
                 local.since, local.profile, constraints, identity=local.identity, code_version=local.code_version)
             # An earlier grant can hold the same Mac scope (List 519).
@@ -698,12 +720,7 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
                 if not isinstance(reply, wire.PlacementWait) or remaining <= 0:
                     break
                 time.sleep(min(0.01, remaining))
-            if not isinstance(reply, wire.Assignment):
-                faulthandler.dump_traceback(all_threads=True)
-                self.fail(f"The command fixture could not obtain its assigned destination: {reply!r}")
-            assignment_file = self.root / f"assignment-{local.episode}.json"
-            _ = assignment_file.write_text(wire.encode_reply(reply))
-            return ["--assignment-file", str(assignment_file)]
+            return reply
 
     def end_fixture_placements(self, *, keep: str = "") -> None:
         """Cancel waits and unused grants from fixture assignment files.

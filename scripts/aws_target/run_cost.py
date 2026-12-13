@@ -442,7 +442,7 @@ class RecordedGateOutcome:
 def recorded_gate_outcomes(journal: ledger.GateLaunchHistory, start: float, end: float,
                            home: str) -> Iterator[RecordedGateOutcome]:
     """Match recent outcomes to their launches, including launches before the window."""
-    for at, row in journal.window(start, end):
+    for at, row in journal.time_window(start, end):
         result = row.get('result')
         if at >= end or result not in ('finished', EXPIRED_RESULT):
             continue
@@ -686,8 +686,7 @@ def read_placement_run_history(source: Path | ledger.GateLaunchHistory, now: flo
     if saved is not None and saved.journal is journal and saved.span == span and saved.home == home:
         history = saved.history
     else:
-        rows = journal.run_window(start.timestamp(), end.timestamp())
-        history = _gate_history(rows, journal.run_launches, start, end, home)
+        history = _window_history(journal, start, end, home)
         _run_history_cache.last = _RunHistoryRead(journal, span, home, history)
     maximum = values.whole('capacity_pause.maximum_seconds')
     pauses = _capacity_pauses(journal, now, values.whole('capacity_pause.initial_seconds'), maximum)
@@ -810,9 +809,14 @@ class GateRunHistory:
 
 def read_gate_run_history(book: ledger.CostLedger, start: datetime, end: datetime, home: str) -> GateRunHistory:
     """Read the indexed outcomes and their launches."""
-    journal = ledger.GateSpendingReader(book.directory).read_launch_history()
-    return _gate_history(journal.run_window(start.timestamp(), end.timestamp()), journal.run_launches, start, end,
-                         home)
+    return _window_history(ledger.GateSpendingReader(book.directory).read_launch_history(), start, end, home)
+
+
+def _window_history(journal: ledger.GateLaunchHistory, start: datetime, end: datetime, home: str) -> GateRunHistory:
+    """Read the window rows and the launches of their outcomes. Keep no row outside the window."""
+    since, through = start.timestamp(), end.timestamp()
+    launches = journal.run_launches(journal.window_attempts(since, through, ('finished', EXPIRED_RESULT)))
+    return _gate_history(journal.run_window(since, through), launches, start, end, home)
 
 
 def run_evidence(rows: Sequence[Mapping[str, object]], start: datetime, end: datetime, home: str) -> RunEvidence:

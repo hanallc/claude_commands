@@ -296,7 +296,10 @@ class VerifyTokenHolderTests(VerifyTokenWaitFixture):
                                env=environment, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(lease.returncode, 0, lease.stderr)
         self.write_wait_sleep('''read -r caller < "$TEST_POLL_ROOT/caller-pid"
-if [ "$PPID" != "$caller" ]; then exec "$TEST_REAL_SLEEP" "$@"; fi
+if [ "$PPID" != "$caller" ]; then
+    set -- "$1" $(ps -p "$PPID" -o ppid=)
+    if [ "${2:-}" != "$caller" ]; then exec "$TEST_REAL_SLEEP" "$1"; fi
+fi
 if [ "$1" = 1 ] || [ "$1" = 3 ]; then
     count=0
     [ ! -f "$TEST_POLL_ROOT/passes" ] || read -r count < "$TEST_POLL_ROOT/passes"
@@ -632,7 +635,7 @@ class VerifyTargetWaitHolderTests(_RecordedHoldWaitFixture):
         _ = local_wait.write_text(f"""import sys
 sys.path.insert(0, {str(VERIFY.parents[2])!r})
 from scripts.direct.holder_wait_test_support import wait_for_target_holder
-wait_for_target_holder(sys.argv[3])
+wait_for_target_holder(sys.argv[2])
 """)
         self.fixture.environment.update({"BUILD_TARGETS_SCRIPT": str(VERIFY.parents[1] / "build_targets/build_targets.py"),
             "TEST_REAL_TARGETS": str(VERIFY.parents[1] / "build_targets/build_targets.py"),

@@ -185,6 +185,8 @@ class ReturnEntry:
     receipt: str = ""
     inputs: IntentInputs | None = None
     input_refusal: bool = False
+    # The land line asked for this return (land_queue.py return-member). It takes the input refusal route.
+    requested: bool = False
 
 
 @dataclass(frozen=True)
@@ -448,10 +450,17 @@ class GroupRecord:
 
     def begin_input_return(self, refusal: InputRefusal, log: Path, **changes: Unpack[_Update]) -> GroupRecord:
         """Save the refused input before reporting its return."""
-        member = next(member for member in self.members if member.row == refusal.row)
-        entry = ReturnEntry(member.row, member.item, (), str(log),
-                            datetime.now(timezone.utc).isoformat(timespec="seconds"), refusal.detail,
-                            inputs=self.intent_inputs(), input_refusal=True)
+        return self._begin_return(refusal.row, str(log), refusal.detail, requested=False, **changes)
+
+    def begin_requested_return(self, row: Row, log: str) -> GroupRecord:
+        """Save the return that the land line asked for before reporting it (group 8, Dec 12)."""
+        return self._begin_return(row, log, "The land line asked the group to return this row.", requested=True)
+
+    def _begin_return(self, row: Row, log: str, detail: str, *, requested: bool,
+                      **changes: Unpack[_Update]) -> GroupRecord:
+        member = next(member for member in self.members if member.row == row)
+        entry = ReturnEntry(member.row, member.item, (), log, datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                            detail, inputs=self.intent_inputs(), input_refusal=True, requested=requested)
         changes.update(returns=(*self.returns, entry), hold=None)
         return self.begin(Step.RETURNING, row=member.row, **changes)
 
@@ -1153,6 +1162,7 @@ class _ReturnJSON(TypedDict):
     receipt: str
     inputs: NotRequired[_IntentInputsJSON | None]
     input_refusal: NotRequired[bool]
+    requested: NotRequired[bool]
 
 
 class _DailyLimitUseJSON(TypedDict):
@@ -1280,7 +1290,8 @@ def _return_entry(data: _ReturnJSON) -> ReturnEntry:
     inputs = data.get("inputs")
     saved = IntentInputs(inputs["main"], tuple(Row(*row) for row in inputs["rows"])) if inputs is not None else None
     return ReturnEntry(Row(*data["row"]), data["item"], tuple(data["failures"]), data["log"], data["time"],
-                       data["detail"], data["receipt"], saved, data.get("input_refusal", False))
+                       data["detail"], data["receipt"], saved, data.get("input_refusal", False),
+                       data.get("requested", False))
 
 
 def _read(path: Path) -> GroupRecord:

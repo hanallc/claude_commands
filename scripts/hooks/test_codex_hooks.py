@@ -25,6 +25,7 @@ from uuid import uuid4
 
 from scripts.copies.test_copy_guard import argv_policy_cases, repair_policy_cases, shell_policy_cases, unresolved_policy_cases
 
+from scripts.agents import member_launch
 from scripts.astra import astra_work
 from scripts.hooks import codex_hooks
 from scripts.lib.git_test_support import fixture_git_environment
@@ -763,7 +764,7 @@ raise SystemExit(codex_hooks.main())
                 brief = astra_work.DocumentBrief(caller, f"{family}-{role}", role, "", str(checkout),
                     "Read the plan.", (astra_work.job_revision(checkout, plan.name),), (str(plan), str(linked)))
                 _ = astra_work.reserve_document_job(folder, brief, astra_work.JobProfile(family, "fixture", "high", "", "fixture"))
-                environment = {astra_work.JOB_ENV: str(folder)}
+                environment = {member_launch.DOCUMENT_JOB_ENV: str(folder)}
                 cases: list[tuple[str, dict[str, object], bool]] = [
                     ("Read", {"file_path": str(plan)}, True),
                     ("Read", {"file_path": str(linked)}, False),

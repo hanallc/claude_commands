@@ -28,7 +28,6 @@ from scripts.build_queue import (
 from scripts.build_queue.admission_jobs import StepJob
 from scripts.build_queue.admission_test_support import only_admitted
 from scripts.build_queue.queue_fixture import write_process
-from scripts.build_queue.queue_place import queue_place
 from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate
 from scripts.build_targets import target_config
 from scripts.build_targets.gate_targets import TARGET_NOT_CONFIGURED
@@ -40,10 +39,11 @@ from scripts.lib.build_steps import (
     GATE_MACHINE_FAILURE_STATUS, GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS, gate_job_from_process,
 )
 from scripts.lib.process_group import signal_descendant
+from scripts.lint import memory_admit
 from scripts.lint.memory_test_support import config_environment, write_config_fixture, write_private_build_roots
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.mac_test.claim_state import RepositoryScope
-from scripts.production import checkpoint_gate, merge_checkpoint
+from scripts.production import checkpoint_gate, gate, merge_checkpoint
 from scripts.production.gate_suites_test_support import GateSuitesFixture
 from scripts.production.production_doc import ProductionDocument
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file
@@ -380,7 +380,10 @@ class CheckpointGateTests(unittest.TestCase):
             requested = ""
 
             def grant(request: admission_wire.PlacementRequest) -> admission_wire.Assignment:
-                self.assertEqual(request.route, target_config.PinnedTarget("natedev"))
+                # The route names no machine; only BUILDLOG_GATE_TARGETS sets the asked field (List 2760).
+                self.assertEqual(request.route, target_config.ANY_ELIGIBLE_TARGET)
+                self.assertEqual(request.identity.asked, admission_wire.AskedMachines(("natedev",)) if requested
+                                 else admission_wire.NO_ASKED_MACHINE)
                 self.assertEqual(request.constraints.candidates, (local,))
                 self.assertEqual(request.identity.gate_targets, expected[requested])
                 return admission_wire.Assignment(placement.PlacementAssignment(request.episode, "attempt",
@@ -733,6 +736,35 @@ RED_OUTPUT = "  FAIL [  0.1s] (1/1) check known_flake\n--- lib/test_infrastructu
 
 
 class BatchProbeTests(GateSuitesFixture):
+    def test_red_names_ignores_gate_headings_in_module_output(self) -> None:
+        module = "hooks/test_first.py"
+        transcript = dedent(f"""\
+            --- fixture/test_first.py exit=1 ---
+              fixture first failure
+            --- end module failure ---
+            fixture: RED 0.01s
+            --- fixture/test_first.py rerun alone exit=1 ---
+              fixture first failure
+            --- {module} passed on rerun alone; first run exit=1 ---
+            """)
+        self.write(self.checkout / "scripts" / module, dedent(f"""\
+            import unittest
+
+            class Red(unittest.TestCase):
+                def test_red(self):
+                    print({transcript!r}, end="")
+                    self.fail("fixture failure")
+            """))
+
+        with mock.patch.dict(os.environ, self.environment), redirect_stdout(io.StringIO()) as output:
+            run = gate.run_suites(self.checkout, machine=gate.WholeMachine())
+
+        self.assertFalse(run.passed, output.getvalue())
+        names = frozenset({module})
+        self.assertEqual(checkpoint_gate.red_names(GATE, output.getvalue()), names)
+        self.assertEqual(checkpoint_gate.gate_rerun_red(GATE, output.getvalue()), frozenset())
+        self.assertTrue(checkpoint_gate.batch_probe_reproduced(GATE, output.getvalue(), names))
+
     def test_configured_merge_commands_probe_on_the_gate_targets(self) -> None:
         self.check_configured_merge_commands(under_parent=False)
 
@@ -940,6 +972,8 @@ class BatchProbeTests(GateSuitesFixture):
         previous = admission.reply_filter
         handle_request = admission.handle_request
         requests: list[admission_wire.PlacementRequest] = []
+        parent_confirmations: list[str] = []
+        expected_parent_confirmations: list[str] = []
         grants: list[admission_protocol.Reply] = []
 
         def observe_request(
@@ -948,6 +982,12 @@ class BatchProbeTests(GateSuitesFixture):
         ) -> list[admission_protocol.Reply]:
             if isinstance(request, admission_wire.PlacementRequest):
                 requests.append(request)
+            if isinstance(request, admission_wire.ParentGateTargets):
+                with mock.patch.object(self.admission.proc, "processes", side_effect=memory_admit.process_table):
+                    replies = handle_request(request, connection)
+                if replies == [admission_wire.Ok()]:
+                    parent_confirmations.append(request.reservation)
+                return replies
             return handle_request(request, connection)
 
         def observe(reply: admission_protocol.Reply) -> admission_protocol.Reply:
@@ -961,12 +1001,21 @@ class BatchProbeTests(GateSuitesFixture):
               mock.patch.object(admission, "handle_request", side_effect=observe_request),
               ExitStack() as reservation):
             if under_parent:
-                parent = reservation.enter_context(queue_place("gate", self.checkout))
-                _ = cast(object, reservation.enter_context(
-                    mock.patch.dict(os.environ, parent.child_environment(os.environ))))
-                self.assertEqual(len(grants), 1)
-                self.assertIsInstance(grants[0], admission_protocol.Admitted)
+                parent = reservation.enter_context(first_step.admitted_run(GATE, self.checkout, targets=("natedev",)))
+                owned = parent.grant
+                assert isinstance(owned, first_step.OwnedGatePlacement)
+                placed = owned.grant
+                assert isinstance(placed, admission_protocol.LocalPlacementGranted)
+                expected_parent_confirmations.append(placed.grant.reservation)
+                environment = dict(os.environ)
+                gate.LocalGateAssignment(placed.grant, placed.assignment.owner,
+                                         self.state / "parent.cgroup").mark_children(environment)
+                _ = cast(object, reservation.enter_context(mock.patch.dict(os.environ, environment)))
+                self.assertEqual(grants, [placed])
+                expected_request = replace(owned.request, code_version=admission_client.LOADED_ADMISSION_CODE_VERSION)
+                self.assertEqual(requests, [expected_request])
                 grants.clear()
+                requests.clear()
             for prefix in configured:
                 field = f"- **Merge tests:** `{prefix} --checkout . --tests-only`"
                 command, = merge_checkpoint.parse_merge_tests([field], self.checkout)
@@ -981,6 +1030,8 @@ class BatchProbeTests(GateSuitesFixture):
                         result, = merge_checkpoint.run_batch_probes(batch, (row,))
                         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                         self.assertEqual(observed.read_text(), expected)
+                        self.assertEqual(parent_confirmations, expected_parent_confirmations)
+                        parent_confirmations.clear()
                         if under_parent:
                             self.assertEqual(requests, [])
                             self.assertEqual(grants, [])

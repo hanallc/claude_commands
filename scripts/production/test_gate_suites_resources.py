@@ -88,7 +88,7 @@ class MergeGateResourcesTests(GateSuitesFixture):
         self.assertIn("peak memory 2.500 GiB exceeds the memory limit of 2 GiB", output.getvalue())
         messages = [call for call in self.calls() if call["tool"] == "send.py"]
         self.assertEqual(len(messages), 1)
-        self.assertEqual(messages[0]["args"][:2], ["--to", "sdlc"])
+        self.assertEqual(messages[0]["args"][:2], ["--to", self.gate_alert_address])
         text = messages[0]["args"][messages[0]["args"].index("--text") + 1]
         for detail in ("lib/test_first.py", "2.500 GiB", "limit 2 GiB", "gate", "integration", "runs again alone"):
             self.assertIn(detail, text)
@@ -156,19 +156,24 @@ class MergeGateResourcesTests(GateSuitesFixture):
                         held = False
 
                 def return_slot() -> None:
-                    self.assertTrue(waiting.wait(TEST_HANG_GUARD_SECS))
-                    self.assertEqual(self.module_events(), [])
-                    self.supply_jobserver(b"Q")
+                    try:
+                        self.assertTrue(waiting.wait(TEST_HANG_GUARD_SECS))
+                        self.assertEqual(blocking, [True])
+                        self.assertEqual(self.module_events(), [])
+                    finally:
+                        self.supply_jobserver(b"Q")
 
                 with ThreadPoolExecutor(max_workers=1) as executor, \
                         mock.patch.object(gate.SharedCPUPool, "acquire", acquire_slot), \
                         mock.patch.object(gate.BuildHoldWait, "admits", side_effect=lambda: not held), \
                         mock.patch.object(gate.BuildHoldWait, "wait_until_free", side_effect=release_hold):
                     released = executor.submit(return_slot)
-                    result = self.run_gate("--tests-only")
+                    try:
+                        result = self.run_gate("--tests-only")
+                    finally:
+                        waiting.set()
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     _ = released.result(timeout=TEST_HANG_GUARD_SECS)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertEqual(blocking, [True])
                 self.assertEqual(hold_waits, [True] if hold_during_wait else [])
                 self.assertEqual(result.stdout.count("waits for a CPU slot"), 1)
                 self.assertEqual(result.stdout.count("CPU slot wait ended after"), 1)

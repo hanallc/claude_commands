@@ -381,8 +381,7 @@ A query failure appears in `SavedAlert.admission_error` and stderr while indepen
 A later successful sample removes that error.
 Malformed numeric protocol values become `AdmissionUnavailable` at the admission boundary.
 
-The watch sends the builds showrunner one message after `alert_seconds` while eligible steps wait.
-It resolves the address with `showrunners.py address builds`.
+The watch sends the `build-queue-alerts` duty holder one message after `alert_seconds` while eligible steps wait.
 The message names the block, idle claim, free Mac, disk exclusion, or unreachable Mac.
 It lists the waiting steps and their wait evidence.
 The views place the same `MAC IDLE` alert first.
@@ -404,9 +403,8 @@ The failed probe mark keeps the same outage across retry deadlines.
 A successful probe clears the mark.
 A free Mac, an idle claim or a disk exclusion with waiting steps sends no phone push.
 `mac_idle` counts a waiting step only after `alert_seconds`.
-The machine watch sends one message to bob and the builds showrunner 600 s after it first sees the waiting steps.
-A block sends no phone push.
-These states keep the message to builds.
+The machine watch sends one message to the `machine-outage-alerts` duty holder 600 seconds after it first sees the waiting steps.
+A block sends no phone push. The Mac idle watch still sends its message to the `build-queue-alerts` duty holder.
 The machine switch `enabled.<machine>` in `build_targets.conf` is the one switch for machine messages (List 2531).
 With `enabled.mac=off`, no sender sends a phone push or a message about the Mac.
 `mac_test.machine_switched_off` holds this one rule for every machine message and takes any target name.
@@ -420,7 +418,7 @@ For a Mac with its switch on at send time, `send.py` stores the clear check as `
 `mac_test.py off-on-purpose` exits 0 when `enabled.mac` is off, and 1 otherwise. It accepts and ignores `--asking SESSION`, which clear checks stored before List 2531 pass.
 A `--machine natedev` forward does not change the check: the sending host keeps the caller's check without the off-check.
 Only the host that delivers the push asks; a `--machine natedev` forward asks on natedev and reads that skip as confirmed.
-The saved alert, the `MAC UNREACHABLE` line and the builds message stay.
+The saved alert, the `MAC UNREACHABLE` line, and the `build-queue-alerts` duty notice stay.
 When the switch is on again and the Mac is still unreachable, the push goes on the next pass.
 `mac_idle.push_retired` is the clear-check rule: the Mac switch is off, the saved state is not unreachable, or no step waits.
 `mac_idle.py cleared` exits 0 on this rule, and the push stops its repeats.
@@ -484,7 +482,7 @@ The watch reads each waiting call from its step record; `verify.sh` registers no
 A wait with no leave hook gets one `missing_leave_hook` row with action `recorded` and no message.
 The watch writes no marker file and repairs no temporary folder.
 The watch starts no build step.
-Other repair notices go to the builds showrunner.
+Other repair notices go to the `build-queue-alerts` duty holder.
 
 Buildlog schema 21 keeps one `mac_idle` row per cause per call.
 The `.cases` record prevents duplicate rows.
@@ -609,7 +607,7 @@ The remote claim stays available for recovery until the runner confirms cleanup.
   After success, the runner sends the full output and deletes the file.
   After failure, it reports the saved path and sends a tail of `nextest_failure_tail_bytes` bytes (65,536 by default).
   It also sends the last nextest Summary line, up to `nextest_failure_summary_bytes` bytes (1,024 by default).
-  The hourly Mac `tmp_sweep.py` job lists closed, owned logs for vetted manual removal after `nextest_failure_log_days` days (seven by default).
+  `tmp_sweep.py`, run by hand on the Mac, lists closed, owned logs for vetted manual removal after `nextest_failure_log_days` days (seven by default).
   It measures age from the failure time or, for an interrupted run, the last write time.
   On the Mac, read a saved log with `~/.claude/scripts/lib/py ~/.claude/scripts/mac_test/nextest_log.py read PATH`.
   The reader holds a shared lock until the copy ends.
@@ -955,7 +953,7 @@ Cleanup removes the token before `stop-checkout` scans the copy.
 The copy stays kept if `stop-checkout` cannot confirm it is clear.
 The Mac wrapper removes any old `status` file before it starts `copies.py run`.
 The file path is `<scratch root>/mac-smoke-<episode>/status` on the Mac.
-If SSH leaves the folder behind, the hourly scratch sweep lists it for vetted manual removal after its default lifetime.
+If SSH leaves the folder behind, `tmp_sweep.py` on the Mac lists it for vetted manual removal after its default lifetime.
 The test and cleanup read stdin from `/dev/null`.
 After remote cleanup, the worker reports readiness and holds the copy until it receives a newline after local cleanup.
 SSH EOF before the newline stops active work and prevents a zero exit code.

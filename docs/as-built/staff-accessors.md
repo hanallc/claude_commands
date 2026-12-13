@@ -48,6 +48,18 @@ The first line names the missing duty and gives the `agents duty move` command.
 | `settings-key-notices` | `settings.conf` `local_key_notice_to` |
 | `aws-spending-guard-alerts` | `send.conf` `failed_lookup_owners` entry for `aws-spending-guard` |
 | `vault-save-alerts` | Available for vault save alerts |
+| `account-launch-warnings` | Accounts page launch warnings |
+| `build-folder-sweep-alerts` | Build folder notices and nightly sweep failures |
+| `gate-alerts` | Gate memory stops |
+| `template-fix-notices` | Push template review failures that need a fix |
+| `quota-notices` | `showrunners.conf` `always` |
+| `aws-gate-faults` | AWS gate faults and CPU gate image alerts |
+| `build-queue-alerts` | Queue, admission, and Mac idle notices |
+| `machine-outage-alerts` | Machine outages and memory stops |
+| `disk-floor-alerts` | Disk floor and sweep alerts |
+| `no-worker-mode-notices` | `accounts.conf` `no_worker_mode_fyi` |
+| `go-copies` | Copies of List Go messages |
+| `change-record-alerts` | Reserved for change record alerts |
 | `build-reading-alerts` | The build queue alert for an unreadable memory reading |
 
 `Kind` is `Literal["showrunner", "unit", "worker", "producer", "session"]`.
@@ -287,6 +299,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/agents/staff_folders.py` | read | Reads published folders from the local replica for discovery. Requires a complete authority snapshot before removal. |
 | `scripts/agents/staff_record.py` | read | Defines the default staff file path and validates staff rows. Retains staff file contents during a guard read phase. |
 | `scripts/agents/test_agent_exec.sh` | read | staff.json (shell) |
+| `scripts/alerts/github_sign_in.py` | read | Uses `Duty.UNROUTED_ALERTS` and `duty_alert.recipient` to find the GitHub sign-in alert recipient. |
 | `scripts/astra/astra_review.py` | read and write | runtime_id, snapshot and reserve_document_job_host |
 | `scripts/astra/astra_roles.py` | write | local_snapshot, set_worker_role |
 | `scripts/astra/astra_work.py` | read | record_path locates the private job journals beside the selected staff file. |
@@ -295,19 +308,24 @@ The shared pane launch builder uses `set_home`.
 | `scripts/bevy_upgrade/bevy_upgrade.py` | read | snapshot |
 | `scripts/bevy_upgrade/cli_test_support.py` | write | native_id, update_current_session |
 | `scripts/bevy_upgrade/upgrade_schedule.py` | read | snapshot |
+| `scripts/aws_target/aws_target.py` | read | Duty selects the AWS cost and gate fault notices. |
+| `scripts/aws_target/cloud_gate.py` | read | Duty selects the AWS gate fault notices. |
 | `scripts/aws_target/config.py` | read | Duty is the type of the alert recipient settings. |
 | `scripts/build_targets/working_set.py` | read | local_snapshot |
 | `scripts/build_hold/build_hold.py` | read | snapshot, initial_snapshot, by_id, by_member_reference; holder keys are fixed staff ids, and the current name, session and message address come from the row |
 | `scripts/build_hold/owning_session.py` | read | local_snapshot, OpenRun; `run_resolution` matches the run folder to a row's open run and takes its current session |
+| `scripts/buildlog/mac_idle.py` | read | Duty selects the Mac idle and repair notices. |
 | `scripts/buildlog/mac_idle_test_support.py` | read | snapshot |
-| `scripts/buildlog/memory_stop.py` | read | Duty; an agent pane stop with no session goes to the unrouted-alerts holder through duty_alert.recipient |
+| `scripts/buildlog/machine_watch.py` | read | Duty selects the machine outage and idle block notices. |
+| `scripts/buildlog/memory_stop.py` | read | Duty selects the memory stop notices; an agent pane stop with no session goes to the unrouted-alerts holder through duty_alert.recipient |
 | `scripts/buildlog/vault_pull.py` | read | snapshot, showrunner_rows, StaffRoot, LiveDoc; a vault stop goes to the root showrunner whose production document is in this repository |
 | `scripts/copies/copies.py` | read | local_snapshot, caller_identity; current owner names by row id |
 | `scripts/build_queue/build_queue.py` | read | caller_identity |
 | `scripts/build_queue/admission_records.py` | read | caller_identity |
 | `scripts/build_queue/admission_client.py` | read | snapshot, by_id, StaffId; resolve BUILDLOG_OWNER_STAFF_ID only when the caller has no session identity |
 | `scripts/build_queue/admission_service.py` | read | local_snapshot, by_member_reference, unit_by_worktree, by_worktree; Duty names the build reading alert duty |
-| `scripts/build_queue/admission_test_support.py` | read | StaffId, StaffRow; the fixture holder of the build reading alert duty, and the fixture staff row that a machine permission test names (List 2602) |
+| `scripts/build_queue/admission_test_support.py` | read | Duty, StaffId, StaffSnapshot and StaffRow; the fixture holders of the build reading alert and queue alert duties, and the fixture staff row that a machine permission test names (List 2602) |
+| `scripts/build_queue/head_stall.py` | read | Duty selects the queue stall and space notices. |
 | `scripts/build_queue/named_machines.py` | read | local_snapshot, by_current_session, native_id, StaffRow; the staff kind of the Claude session on a queue caller's process chain (List 845) |
 | `scripts/build_queue/kill_action.py` | read | snapshot, by_current_session, parent_of. Find the run owner and the recipient for the Kill notice. |
 | `scripts/build_queue/memory_feed.py` | read | supplied_snapshot, StaffId, by_member_reference, by_id, unit_by_worktree, by_worktree |
@@ -513,6 +531,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/review_links/page_frame.py` | read | StaffRow and StaffSnapshot (types) carry the page owner and the staff rows that name it in the owner control. |
 | `scripts/review_links/page_question.py` | read | StaffId (type) identifies the question recipient. |
 | `scripts/review_links/question_record.py` | read | StaffId (type) identifies the saved recipient of a question. |
+| `scripts/review_links/repair_list_1669.py` | read | `snapshot` supplies the staff rows for proposal lookup and List filing. |
 | `scripts/review_links/review_items.py` | read | snapshot, by_id and parent_of resolve the Review owner and source unit |
 | `scripts/review_links/review_actions.py` | read | snapshot names the owner showrunner in a proposal or efficiency Approve outcome |
 | `scripts/review_links/review_save_bug.py` | read | snapshot and supplied_snapshot give the Review save Bug filer one staff record |
@@ -581,7 +600,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/worktree/worktrees.py` | read | snapshot, StaffSnapshot, StaffAbsent, StaffRefused |
 | `~/rust/cargo-liner-handler/crates/cargo-handler/src/census/hierarchy.rs` | read | StaffFileReader reads staff.json (Rust, direct) |
 
-The table has 293 accessor rows (50 write, 242 read, and 1 owner).
+The table has 320 accessor rows (55 write, 259 read, 4 read and write, 1 owner, and 1 types).
 
 ## Approved copies
 

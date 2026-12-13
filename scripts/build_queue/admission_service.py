@@ -5,7 +5,7 @@ try:
 except FileNotFoundError:
     pass
 
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Collection, Generator, Iterable, Mapping, Sequence
 from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -39,7 +39,7 @@ from typing import TYPE_CHECKING, Callable, Literal, Protocol, cast, override
 
 from scripts.alerts import switch
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope, command_daily_limit
-from scripts.aws_target.gate_pin import NO_PIN, UNPINNED, GatePin, PinValue, Pinned, command_pin
+from scripts.aws_target.gate_pin import NO_PIN, UNPINNED, GatePin, PinValue, Pinned
 from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_queue import snapshot_codec as codec
@@ -55,7 +55,9 @@ from scripts.build_queue import admission_records as records
 from scripts.build_queue import ci_job_start
 from scripts.build_queue import named_machines
 from scripts.build_queue import placement
+from scripts.build_queue import stack_sampler
 from scripts.build_queue import step_estimator
+from scripts.build_queue import step_unit
 from scripts.build_queue import progress_profile as progress
 from scripts.build_queue import remote_use
 from scripts.build_queue import memory_trace
@@ -74,7 +76,7 @@ from scripts.buildlog import repository, store
 from scripts.lib import test_phase
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNotRecorded, StepJob
 from scripts.build_queue.placement import MAC_LINUX_NO_ANSWER, MAC_LINUX_START_UNCONFIRMED
-from scripts.lib.build_steps import GATE_SCRIPTS, StepNames, command_program, gate_job_from_process, read_step_names
+from scripts.lib.build_steps import StepNames, gate_job_from_process, read_step_names
 
 from scripts.build_queue.scope_activity import (
     IdleService, LiveBuildRun, NoLiveBuildRun, NotServiceSlice, RunningServiceJob, WaitingServiceJob, UnmatchedServiceJob,
@@ -238,17 +240,24 @@ class InProcessScalerReader:
 
     def read(self, mode: SuiteMode, daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT,
              pin: GatePin = NO_PIN) -> ScalerEligibility:
-        return scaler_availability(mode, daily_limit, pin)
+        from scripts.build_queue.scaler_reading import start_limit_notice_delivery
+
+        answer = scaler_availability(mode, daily_limit, pin)
+        start_limit_notice_delivery(answer, time.time())
+        return answer
 
     def spending(self, bindings: tuple[gate_dispatch.GateDispatchBinding, ...], now: int, wake: Callable[[], None],
                  daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> Future[ScalerEligibility]:
         """Give the answer at once, so the pass that asks uses it and no wake is necessary."""
-        from scripts.build_queue.scaler_reading import aws_gate_spending
+        from scripts.build_queue.scaler_reading import aws_gate_spending, start_limit_notice_delivery
 
         _ = wake
 
         answer: Future[ScalerEligibility] = Future()
-        answer.set_result(aws_gate_spending(bindings, now, daily_limit=daily_limit))
+        started = time.monotonic()
+        eligibility = aws_gate_spending(bindings, now, daily_limit=daily_limit)
+        start_limit_notice_delivery(eligibility, now + (time.monotonic() - started))
+        answer.set_result(eligibility)
         return answer
 
     def close(self) -> None:
@@ -480,18 +489,30 @@ class SourceAlertJob:
 class AdmissionAlertSend:
     """Track the bounded sender without waiting for the ledger update."""
 
-    def __init__(self, launch_gate: offload.CaptureLaunchGate) -> None:
+    def __init__(self, launch_gate: offload.CaptureLaunchGate, *, urgent: bool = False) -> None:
         self.launch_gate: offload.CaptureLaunchGate = launch_gate
         self.active: threading.Lock = threading.Lock()
+        self.urgent: bool = urgent
 
     def send(self, recipient: str, message: str, once_key: str = "") -> bool:
         token = _ALERT_SEND.set(self)
         try:
+            if self.urgent:
+                return send_admission_alert(recipient, message, once_key=once_key, urgent=True)
+            # A plain alert keeps the calls that the alert tests patch.
             if once_key:
                 return send_admission_alert(recipient, message, once_key=once_key)
             return send_admission_alert(recipient, message)
         finally:
             _ALERT_SEND.reset(token)
+
+    def send_build_queue_alert(self, message: str, once_key: str = "") -> bool:
+        try:
+            recipient = duty_alert.recipient(staff.Duty.BUILD_QUEUE_ALERTS)
+        except (OSError, ValueError) as error:
+            print(f"memory admission: cannot route the build queue alert: {error}", file=sys.stderr)
+            return False
+        return self.send(recipient.address, recipient.message(message), once_key=once_key)
 
     def finish(self) -> None:
         """Wait for a sender that has started."""
@@ -535,14 +556,14 @@ NO_CLIENT_ALERT = 67
 NO_CLIENT_REFRESH_TIMES = 2
 
 
-def send_admission_alert(recipient: str, message: str, *, once_key: str = "") -> bool:
-    """Send an alert outside the admission pass."""
+def send_admission_alert(recipient: str, message: str, *, once_key: str = "", urgent: bool = False) -> bool:
+    """Send an alert outside the admission pass; an urgent alert is a due-time send (List 2760)."""
     from scripts.message import send_budget, send_result
     from scripts.message.session_send import session_send_argv
 
     try:
         settings = conf.read("lint")
-        command = session_send_argv(recipient, sender="build-admission", lint_settings=settings, once_key=once_key, urgent=False)
+        command = session_send_argv(recipient, sender="build-admission", lint_settings=settings, once_key=once_key, urgent=urgent)
         result = run_admission_sender(command, message=message,
                                       timeout=send_budget.seconds(settings.number("sweep_sender_timeout_seconds")))
         if result.returncode in (send_result.EXIT["sent"], send_result.EXIT["queued"]):
@@ -589,7 +610,8 @@ def deliver_source_refusal(alert: SourceAlert, *, send: Callable[[str, str], boo
         claimed = outage_alerts.claim(alert.key)
         if isinstance(claimed, outage_alerts.AlertClaim):
             try:
-                if not send("bob", source_refusal_delivery_message(alert.message)):
+                recipient = duty_alert.recipient(staff.Duty.BUILD_QUEUE_ALERTS)
+                if not send(recipient.address, recipient.message(source_refusal_delivery_message(alert.message))):
                     return False
                 outage_alerts.delivered(claimed, sent_at=now())
                 return True
@@ -1554,6 +1576,9 @@ class ServiceState:
     planned_slots: dict[str, records.BetweenStepsSlot] = field(default_factory=dict, kw_only=True)
     ended_step_plans: dict[str, wire.RunIdentity] = field(default_factory=dict, kw_only=True)
     machine_permissions: dict[str, wire.MachinePermission] = field(default_factory=dict, kw_only=True)
+    # The runs that ask for a machine and wait for the producer, and the producer refusals that they have not read (List 2760).
+    machine_asks: dict[str, wire.MachineAsk] = field(default_factory=dict, kw_only=True)
+    machine_refusals: dict[str, str] = field(default_factory=dict, kw_only=True)
     run_steps: dict[str, wire.RunSteps] = field(default_factory=dict, kw_only=True)
     # The hex digest of the bytes of each episode's first send; a reload keeps the repeat-send check (bob 00:54, point 3).
     placement_request_digests: dict[str, str] = field(default_factory=dict, kw_only=True)
@@ -3264,6 +3289,51 @@ def row_line_name(row: records.Waiter) -> str:
     return codec.wait_line_name(row.get("unit", ""), row.get("session_name", ""), row.get("folder", ""), what)
 
 
+type StepCandidates = Callable[[wire.PlacementRequest, str], tuple[placement.PlacementCandidate, ...] | str]
+type GateRequestMaker = Callable[[wire.PlacementRequest], wire.PlacementRequest | str]
+
+
+def _configured_candidates(request: wire.PlacementRequest, pin: str) -> tuple[placement.PlacementCandidate, ...] | str:
+    """The step's candidates from the queue's own configuration, or why the queue cannot read them (List 2760).
+
+    pin names the one machine that the step is pinned to, or is empty. A local route keeps the step's local reason.
+    """
+    from scripts.build_targets import build_targets
+    from scripts.direct import step_selection
+
+    constraints, route = request.constraints, request.route
+    kind = constraints.command_kind
+    if isinstance(kind, placement.CommandKindNotSent):
+        return "the request sends no command kind"
+    routing = (route if isinstance(route, target_config.LocalRequired) and route != target_config.WRITES_TREE
+               else target_config.ANY_ELIGIBLE_TARGET)
+    try:
+        gpu = target_config.gpu_test_targets(conf.read("build_targets")) if "gpu" in request.identity.facts else ()
+        built = build_targets.fixed_placement_constraints(Path(constraints.repository), constraints.package, kind,
+            constraints.command, constraints.session, constraints.source_key, routing,
+            step_selection.Pinned(pin) if pin else step_selection.ROUTED,
+            writes_tree=named_machines.writes_tree(request), gpu_test_targets=gpu)
+    except (OSError, conf.Unusable, target_config.ConfigError, ValueError) as error:
+        return str(error)
+    if gpu and not built.candidates:
+        return "no configured candidate matches gpu_test_targets"
+    return built.candidates
+
+
+def _configured_gate_request(request: wire.PlacementRequest) -> wire.PlacementRequest | str:
+    from scripts.build_targets.gate_targets import queue_gate_request
+
+    return queue_gate_request(request)
+
+
+def _member_producer(member_id: str) -> staff.StaffRow | None:
+    """The producer of a staff row's production: the producer map row or the producer on its owner chain (List 2760)."""
+    from scripts.production import producer_map
+
+    found = producer_map.producer_for(staff.StaffId(member_id), staff.local_snapshot())
+    return found.producer if isinstance(found, producer_map.MappedProducer) else None
+
+
 def _staff_member(reference: str) -> staff.StaffRow | None:
     """The staff row that a staff id, a current session id or one exact name gives (List 2602)."""
     row = staff.local_snapshot().resolve_member_reference(reference)
@@ -3346,7 +3416,9 @@ class AdmissionServer:
                  scaler_reader: ScalerReader | None = None,
                  caller_role: Callable[[int], named_machines.CallerRole] | None = None,
                  member_row: Callable[[str], staff.StaffRow | None] | None = None,
-                 linux_only_after_mac: Callable[[str, placement.PlacementConstraints], bool] | None = None) -> None:
+                 member_producer: Callable[[str], staff.StaffRow | None] | None = None,
+                 linux_only_after_mac: Callable[[str, placement.PlacementConstraints], bool] | None = None,
+                 step_candidates: StepCandidates | None = None, gate_request: GateRequestMaker | None = None) -> None:
         from scripts.mac_test import offload
 
         state_dir = state_dir.resolve()
@@ -3366,6 +3438,12 @@ class AdmissionServer:
         # List 2602: the staff row that a producer names to hold a machine permission.
         self.member_row: Callable[[str], staff.StaffRow | None] = (member_row if member_row is not None
             else _staff_member)
+        # List 2760: the producer that a staff row's machine ask goes to.
+        self.member_producer: Callable[[str], staff.StaffRow | None] = (member_producer if member_producer is not None
+            else _member_producer)
+        # List 2760: the queue builds each step's candidates and each gate's targets from its own configuration.
+        self.step_candidates: StepCandidates = step_candidates if step_candidates is not None else _configured_candidates
+        self.gate_request: GateRequestMaker = gate_request if gate_request is not None else _configured_gate_request
         # List 2602: the queue's own natedev-coverage check, which proves a Linux-only step after a Mac step.
         self.linux_only_after_mac: Callable[[str, placement.PlacementConstraints], bool] = (
             linux_only_after_mac if linux_only_after_mac is not None else _linux_only_after_mac)
@@ -3457,6 +3535,8 @@ class AdmissionServer:
         self.no_client_alert_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate)
         # List 2602: the producer hears when a pinned run stops at the permission's end.
         self.pin_end_alert_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate)
+        # List 2760: the producer hears each machine ask at once.
+        self.machine_ask_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate, urgent=True)
         # The notices sent for runs whose clients are still stopped; send.py keeps each key across restarts.
         self.no_client_notices: set[str] = set()
         self.reading_alert_needs_clear: bool = True
@@ -3465,11 +3545,16 @@ class AdmissionServer:
         self.configuration: gate.UsableAdmissionConfiguration | gate.UnusableAdmissionConfiguration = gate.UnusableAdmissionConfiguration("configuration not read")
         self.last_usable_configuration: records.MemoryConfig | NoPass = NoPass()
         self.request_slow_seconds: float = float("inf")
+        # Started at the first request that a finite slow limit times; it names where a slow request spends its time.
+        self.stack_sampler: stack_sampler.StackSampler | None = None
         self.caller_versions: dict[str, str] = {}
         self.slots: dict[str, records.RunSlot] = {}
         self.ended_step_plans: dict[str, wire.RunIdentity] = {}
         # List 2602: producer permissions to name machines, by the staff id that holds each one.
         self.machine_permissions: dict[str, wire.MachinePermission] = {}
+        # List 2760: the runs that ask for a machine, and the producer refusals that the runs have not read.
+        self.machine_asks: dict[str, wire.MachineAsk] = {}
+        self.machine_refusals: dict[str, str] = {}
         # List 2602: the completed steps of each live run, which prove a step fact.
         self.run_steps: dict[str, wire.RunSteps] = {}
         self.progress_history: progress.ProfileHistory = progress.ProfileHistory(state_dir / "progress_profiles")
@@ -3607,6 +3692,8 @@ class AdmissionServer:
             self.ended_step_plans = {key: run for key, run in state.ended_step_plans.items() if self._run_alive(run)}
             self.machine_permissions = {key: permission for key, permission in state.machine_permissions.items()
                                         if not isinstance(permission.run, wire.RunIdentity) or self._run_alive(permission.run)}
+            self.machine_asks = dict(state.machine_asks)
+            self.machine_refusals = dict(state.machine_refusals)
             self.run_steps = {key: steps for key, steps in state.run_steps.items() if self._run_alive(steps.run)}
             self.held_places = state.held_places
             self.verify_run_slots = saved_verify_run_slots(state)
@@ -3620,8 +3707,7 @@ class AdmissionServer:
                     self.lifecycle_outbox = (*self.lifecycle_outbox, pending)
             self.caller_versions = state.caller_versions
             self.placement_requests = {
-                key: self._current_gate_targets(replace(request,
-                    identity=self._named_identity(self._placement_identity(request), members=members)))
+                key: replace(request, identity=self._named_identity(self._placement_identity(request), members=members))
                 for key, request in state.placement_requests.items()}
             self.placement_request_digests = {episode: digest for episode, digest in state.placement_request_digests.items()
                                               if episode in self.placement_requests}
@@ -3689,7 +3775,7 @@ class AdmissionServer:
         if not switch.allowed(PLACEMENT_ALERT):
             return
         try:
-            thread = threading.Thread(target=self.settlement_alert_send.send, args=("builds", message),
+            thread = threading.Thread(target=self.settlement_alert_send.send_build_queue_alert, args=(message,),
                                       name="admission-settlement-alert", daemon=True)
             thread.start()
         except RuntimeError as error:
@@ -3822,7 +3908,8 @@ class AdmissionServer:
             mac_outages=self.mac_outages, pending_guest_cleanup_actions=tuple(sorted(self.pending_guest_cleanup_actions)),
             remote_verify_slots=self.remote_verify_slots,
             planned_slots=self.planned_slots, ended_step_plans=self.ended_step_plans,
-            machine_permissions=self.machine_permissions, run_steps=self.run_steps,
+            machine_permissions=self.machine_permissions, machine_asks=self.machine_asks,
+            machine_refusals=self.machine_refusals, run_steps=self.run_steps,
             placement_request_digests=self.placement_request_digests)
         encodings: dict[tuple[str, str], DurableRecordEncoding] = {}
         changed = False
@@ -6123,8 +6210,8 @@ class AdmissionServer:
             return False
         if isinstance(notice, EndProofSaved):
             return True
-        return self.settlement_alert_send.send(
-            "builds", f"{message}{notice.detail} Hand step: {link}", once_key=f"guest-cleanup-{key}")
+        return self.settlement_alert_send.send_build_queue_alert(
+            f"{message}{notice.detail} Hand step: {link}", once_key=f"guest-cleanup-{key}")
 
     def _retry_guest_cleanup_actions(self) -> None:
         """Complete actions only after the pass saves each slot closure."""
@@ -6736,7 +6823,7 @@ class AdmissionServer:
             request.constraints.command, generation, request.constraints.repository,
             request.constraints.package, request.profile.step, settings,
             request.owner if destination.provider == "local" else placement.NoLocalHoldOwner(),
-            request.constraints.command_kind, mac_switch_check=switch_check)
+            request.constraints.command_kind, mac_switch_check=switch_check, aws_only=request.constraints.aws_only)
 
     def _host_probe_timeout(self, key: placement.HostEvidenceKey) -> float:
         if key.destination.provider == "local":
@@ -7271,7 +7358,7 @@ class AdmissionServer:
             observed_at = self.clock.now()
             if isinstance(eligibility, placement.AllowedHost):
                 mode = SuiteMode.TARGETED if key.step == SuiteMode.TARGETED.value else SuiteMode.GATE
-                reading = self._scaler_reading(destination.target, mode, command_daily_limit(key.command), command_pin(key.command))
+                reading = self._scaler_reading(destination.target, mode, command_daily_limit(key.command), key.aws_only)
                 eligibility, observed_at = reading.eligibility, reading.started_at
             return placement.FreshHostEvidence(key, observed_at, key.configuration_generation, eligibility)
         if is_mac_linux_guest(destination):
@@ -7540,6 +7627,21 @@ done
         if not ended:
             return
         self.input_event_count += 1
+        from scripts.aws_target import gate_dispatch
+
+        for saved in self.assignments.values():
+            if saved.assignment.episode not in ended:
+                continue
+            if saved.assignment.destination.provider == "scaler":
+                # No reader needs the journal of a forgotten episode (List 2718).
+                try:
+                    _ = gate_dispatch.GateDispatchJournal(self._aws_gate_journal(saved.assignment)).remove()
+                except OSError as error:
+                    print(f"AWS gate journal removal failed: {error}", file=sys.stderr, flush=True)
+            # A lint step whose owner ended with no report can leave its unit; the queue removes it (List 2681).
+            elif (isinstance(saved.terminal_report, placement.NoTerminalReport)
+                    and (unit := self._lint_step_unit(saved.assignment)) is not None):
+                step_unit.remove(unit.name)
         self.assignments = {key: saved for key, saved in self.assignments.items()
                             if saved.assignment.episode not in ended}
         for episode in ended:
@@ -8106,21 +8208,14 @@ done
                                    ) -> dict[str, placement.AllowedHost | placement.FixedExclusion]:
         """Read each target's fixed eligibility from the live configuration once per pass (List 2602)."""
         if request.identity.gate_targets is not None:
-            # A gate builds each candidate pinned and reads its own switches each pass (with_current_gate_targets).
+            # A gate builds each candidate pinned and reads its own switches each pass (_aws_first).
             return {}
         cache = _provider_configuration().fixed_eligibility
         if (current := cache.get(request.episode)) is None:
             from scripts.build_targets.build_targets import current_fixed_eligibility
 
-            current = cache[request.episode] = current_fixed_eligibility(
-                request.constraints, request.route, local_from_configuration=request.local_from_configuration)
+            current = cache[request.episode] = current_fixed_eligibility(request.constraints, request.route)
         return current
-
-    @staticmethod
-    def _current_gate_targets(request: wire.PlacementRequest) -> wire.PlacementRequest:
-        from scripts.build_targets.gate_targets import with_current_gate_targets
-
-        return with_current_gate_targets(request)
 
     @staticmethod
     def _aws_first(request: wire.PlacementRequest, candidates: tuple[placement.CandidateEligibility, ...]
@@ -8134,7 +8229,7 @@ done
         targets = request.identity.gate_targets
         scalers = [candidate.destination.target for candidate in candidates if candidate.destination.provider == "scaler"]
         if (targets is None or not scalers or len(scalers) == len(candidates)
-                or not aws_first_holds(conf.read("build_targets"), targets, scalers)):
+                or not aws_first_holds(conf.read("build_targets"), request.identity.asked, scalers)):
             return candidates
         waits = placement.TemporaryExclusion(AWS_FIRST_REASON)
         return tuple(candidate if candidate.destination.provider == "scaler"
@@ -8163,6 +8258,13 @@ done
             == (request.episode, request.owner, request.since, request.constraints.source_key, destination)
             for saved in self.assignments.values())
 
+    def _has_other_place(self, request: wire.PlacementRequest, destination: placement.PlacementDestination) -> bool:
+        """Tell whether a candidate other than this destination is not excluded for good."""
+        current = self._current_fixed_eligibility(request)
+        return any(candidate.destination != destination
+                   and not isinstance(current.get(candidate.destination.target, candidate.eligibility), placement.FixedExclusion)
+                   for candidate in request.constraints.candidates)
+
     def _lane_eligibility(self, request: wire.PlacementRequest, destination: placement.PlacementDestination
                           ) -> placement.AllowedHost | placement.FixedExclusion | placement.TemporaryExclusion:
         """Check the current lane and the switch for new work."""
@@ -8172,7 +8274,8 @@ done
         registry = _provider_configuration().read("build_targets")
         guest = is_mac_linux_guest(destination)
         off = "mac_linux_off" if guest else "off"
-        recover_switch = guest and command_program(request.constraints.command) not in GATE_SCRIPTS
+        # Only a gate request carries gate targets; the queue reads no program name (List 2760).
+        recover_switch = guest and request.identity.gate_targets is None
         if destination.provider == "local":
             name = profile_repository_name(request.profile)
         elif destination.provider == "scaler" or guest:
@@ -8198,6 +8301,10 @@ done
             try:
                 if isinstance(target_config.lane_limit(registry, destination.target, name, required=True),
                               target_config.ClosedLane):
+                    if destination.provider == "local" and self._has_other_place(request, destination):
+                        # A local lane of 0 is not an available place, so the step does not stand in its line (nate, Dec 6).
+                        return placement.FixedExclusion(
+                            f"the {target_config.lane_repository_name(name)} lane on {destination.target} is 0")
                     return placement.TemporaryExclusion(closed)
             except conf.Unusable as error:
                 return placement.TemporaryExclusion(f"{closed}. {error}")
@@ -8479,10 +8586,12 @@ done
         from scripts.aws_target.config import account_settings_path
 
         claim = placement.assigned_claim_reference(assignment)
-        journal = self.state_dir / f"aws-gate-{claim.claim_id}.json"
         directory = target_config.ssh_target_state_directory("aws").resolve()
-        return gate_dispatch.GateDispatchBinding(claim, journal, directory, conf.path("build_targets").resolve(),
-                                               account_settings_path().resolve())
+        return gate_dispatch.GateDispatchBinding(claim, self._aws_gate_journal(assignment), directory,
+                                               conf.path("build_targets").resolve(), account_settings_path().resolve())
+
+    def _aws_gate_journal(self, assignment: placement.PlacementAssignment) -> Path:
+        return self.state_dir / f"aws-gate-{placement.assigned_claim_reference(assignment).claim_id}.json"
 
     def _require_enabled_scaler(self, request: wire.PlacementRequest, destination: placement.PlacementDestination,
                                 registry: Path) -> None:
@@ -10116,7 +10225,6 @@ done
                 except ValueError as error:
                     return [wire.Refused(str(error))]
                 request = replace(request, constraints=replace(request.constraints, cargo_folder=canonical))
-            request = self._current_gate_targets(request)
             if previous is None:
                 self._retire_previous_verify_wait(request)
             self._recover_abandoned_attempt(request)
@@ -10283,11 +10391,16 @@ done
                                                          self._decline_wait_seconds(), outcome.decline_kind)
                     self.assignments[key] = replace(saved, terminal_report=terminal, provider=request.claim,
                                                     retry=retry, aws_refusal=aws_refusal)
+                    unit = self._lint_step_unit(assignment)
                     if isinstance(outcome, placement.AttemptCompleted):
-                        self._record_step(assignment, outcome.status)
+                        # List 2681: systemd gives the status of a local lint step; the reported status proves nothing.
+                        self._record_step(assignment, outcome.status if unit is None
+                                          else step_unit.granted_status(unit.name, unit.command))
                     elif isinstance(outcome, (placement.AttemptDeclined, placement.PrelaunchRefused)):
                         # A decline ends an expired pin, the same as a claim failure (bob 16:14, E1 point 7).
                         self._end_failed_pin(assignment, outcome.reason)
+                    if unit is not None:
+                        step_unit.remove(unit.name)
                     self._refresh_after_mac_busy_refusal(assignment.destination, terminal)
                 elif previous.outcome == outcome:
                     terminal = (replace(previous, path=path)
@@ -10310,11 +10423,12 @@ done
             self._publish_replies(self._project_replies(self._full_queue_order(self._ranked_waiters())))
         return [self._placement_status(assignment, check_lifetime=False)]
 
-    def _machine_rule(self, request: wire.Request, connection: Connection | NoConnection) -> wire.Request | wire.Refused:
+    def _machine_rule(self, request: wire.Request, connection: Connection | NoConnection
+                      ) -> wire.Request | wire.Refused | wire.PlacementWait:
         """Only a producer, or a producer's permission, puts a run on one machine (List 2602).
 
-        A run that asks for a machine is refused unless the peer's process chain proves a producer session,
-        or the caller's run holds a permission for that machine. A permitted run is pinned even when it asks for nothing.
+        A run that asks for a machine waits for its producer unless the peer's process chain proves a producer session,
+        or the caller's run holds a permission for that machine (List 2760). A permitted run is pinned even when it asks for nothing.
         """
         if isinstance(connection, NoConnection) or not isinstance(request, (wire.PlacementRequest, wire.AdmitRequest)):
             return request
@@ -10328,16 +10442,20 @@ done
             kept = self.placement_requests[placing.episode]
             return replace(placing, route=kept.route, constraints=replace(
                 placing.constraints, candidates=kept.constraints.candidates, selection=kept.constraints.selection))
+        if placing is not None:
+            if isinstance(placing.constraints.command_kind, placement.CommandKindNotSent):
+                # Each request sends its command kind; the queue reads no kind from the step name (List 2760).
+                return wire.Refused(named_machines.NO_COMMAND_KIND)
+            # The asked and facts fields give the route; the queue keeps no route that the caller sent (List 2760).
+            made = self._queue_made(replace(placing, route=named_machines.field_route(placing)), peer)
+            if isinstance(made, wire.Refused):
+                return made
+            # The page shows the fixed local reason when the configuration excludes every other machine.
+            placing = request = replace(made, route=named_machines.field_route(made))
         stepwise = placing is not None and placing.identity.gate_targets is None
-        # The queue's own configuration reading for the step (bob 15:01, point 3).
-        reading = self._current_fixed_eligibility(placing) if placing is not None and stepwise else None
-        pins = self._proved_pins(placing, peer) if placing is not None and stepwise else named_machines.NO_PINS
-        machines = named_machines.requested_machines(request, reading, pins)
+        machines = named_machines.requested_machines(request)
         fact = named_machines.request_fact(placing) if placing is not None else None
         unreadable = named_machines.unreadable_step(placing) if placing is not None and stepwise else ""
-        if placing is not None and not unreadable and reading and named_machines.only_local(reading):
-            # A reading that keeps the step on natedev must come from fields the caller cannot write (bob 00:54, point 1).
-            unreadable = named_machines.unproved_fields(placing, peer, proc=self.proc.path)
         if not machines and fact is None and not unreadable and not self.machine_permissions:
             return request
         role = self.caller_role(peer)
@@ -10347,7 +10465,12 @@ done
         permitted = (permission is not None and set(machines) <= {permission.machine}
                      and (fact is None or named_machines.fact_machine(fact) == permission.machine))
         if machines and not permitted:
+            if isinstance(request, wire.PlacementRequest):
+                return self._ask_producer(request, machines, role)
             return wire.Refused(named_machines.refusal(machines, role))
+        if placing is not None and self.machine_asks.pop(placing.episode, None) is not None:
+            # The producer's permission answers the ask.
+            self.persist()
         if unreadable and permission is None:
             return wire.Refused(named_machines.unreadable_refusal(unreadable, role))
         if fact is not None and not permitted and isinstance(request, wire.PlacementRequest):
@@ -10367,6 +10490,89 @@ done
             self._take_permission(role.member_id, request.run, permission)
         return ruled
 
+    def _ask_producer(self, request: wire.PlacementRequest, machines: tuple[str, ...],
+                      role: named_machines.NotProducer) -> wire.PlacementWait | wire.Refused:
+        """The run waits for its producer's answer; the producer gets one urgent message per ask (List 2760).
+
+        allow-machine lets the next send of the run through. refuse-machine ends the run with the producer's reason.
+        """
+        self._prune_machine_asks()
+        refusal = self.machine_refusals.pop(request.episode, None)
+        if refusal is not None:
+            _ = self.machine_asks.pop(request.episode, None)
+            self.persist()
+            return wire.Refused(refusal)
+        ask = self.machine_asks.get(request.episode)
+        if ask is None or ask.machines != machines:
+            if not role.member_id:
+                # No staff row is proved for the caller, so the queue has no producer to ask.
+                return wire.Refused(named_machines.refusal(machines, role))
+            member, producer = self.member_row(role.member_id), self.member_producer(role.member_id)
+            if member is None or producer is None:
+                return wire.Refused(named_machines.refusal(machines, role) + " The queue finds no producer to ask.")
+            ask = wire.MachineAsk(request.episode, role.member_id, member.name, producer.name, machines,
+                                  request.constraints.command, wire.RunIdentity(request.owner.pid, request.owner.start_time),
+                                  self.clock.now())
+            self.machine_asks[request.episode] = ask
+            self.persist()
+            print(f"memory admission: {ask.line()}", file=sys.stderr, flush=True)
+            self._send_machine_ask(ask, request.run)
+        return wire.PlacementWait(request.episode, request.since, 0, (),
+                                  wait=wire.PlacementResourceWait(status_wire.PRODUCER_RESOURCE, ask.line()))
+
+    def _send_machine_ask(self, ask: wire.MachineAsk, run: wire.RunIdentity | wire.NoRun) -> None:
+        """One urgent message to the producer, outside the request; send.py keeps the once key across restarts."""
+        run_words = f"run {run.pid}" if isinstance(run, wire.RunIdentity) else "a step outside a run"
+        message = (f"Build queue: {ask.line()}\n"
+                   + f"Command: {shlex.join(ask.command)} ({run_words}).\n"
+                   + f"Allow: admission_client.py allow-machine {ask.member} {ask.machines[0]} --until <time> \"<reason>\"\n"
+                   + f"Refuse: admission_client.py refuse-machine {ask.member} \"<reason>\"")
+        try:
+            thread = threading.Thread(target=self.machine_ask_send.send,
+                                      args=(ask.producer, message, f"machine-ask-{ask.episode}"),
+                                      name="admission-machine-ask", daemon=True)
+            thread.start()
+        except RuntimeError as error:
+            print(f"memory admission: cannot send the machine ask: {error}", file=sys.stderr)
+
+    def _prune_machine_asks(self) -> None:
+        """A run that ends takes its ask and its unread refusal away."""
+        ended = [episode for episode, ask in self.machine_asks.items() if not self._run_alive(ask.owner)]
+        for episode in ended:
+            del self.machine_asks[episode]
+            _ = self.machine_refusals.pop(episode, None)
+        if ended:
+            self.persist()
+
+    def _refuse_machine(self, request: wire.MachineRefusalRequest,
+                        connection: Connection | NoConnection) -> wire.MachineRefused | wire.Refused:
+        """A producer ends the waiting asks of one staff member with its reason (List 2760)."""
+        words = request.words.strip()
+        if not words:
+            return wire.Refused("a machine refusal needs the staff member and the reason in words")
+        if isinstance(connection, NoConnection):
+            return wire.Refused("a machine refusal needs a local connection")
+        role = self.caller_role(_peer_pid(connection))
+        if isinstance(role, named_machines.NotProducer):
+            return wire.Refused(f"only a producer can refuse a machine; the caller is {role.reason}")
+        try:
+            row = self.member_row(request.member)
+        except staff.StaffUnreadable as error:
+            return wire.Refused(f"the staff record cannot be read, so nothing was refused: {error}")
+        if row is None:
+            return wire.Refused(f"no one staff member is named {request.member}")
+        self._prune_machine_asks()
+        holder = named_machines.permission_holder(row)
+        asks = [ask for ask in self.machine_asks.values() if ask.member_id == holder]
+        if not asks:
+            return wire.Refused(f"no waiting run of {row.name} asks for a machine")
+        for ask in asks:
+            self.machine_refusals[ask.episode] = f"producer {role.name} refused the machine for {ask.member}: {words}"
+        print(f"memory admission: producer {role.name} refuses the machine for {row.name}: {words}",
+              file=sys.stderr, flush=True)
+        self.persist()
+        return wire.MachineRefused(row.name, len(asks))
+
     def _repeat_send(self, request: wire.PlacementRequest, connection: Connection | NoConnection) -> bool:
         """True when the caller sends again the same bytes that the service kept at the episode's first send."""
         previous = self.placement_requests.get(request.episode)
@@ -10374,29 +10580,62 @@ done
                 and previous is not None and previous.owner == request.owner
                 and self.placement_request_digests.get(request.episode) == connection.placement_request_digest.hex())
 
-    def _proved_pins(self, request: wire.PlacementRequest, peer: int) -> frozenset[str]:
-        """The selection pin that the queue proves from its own records, or none (bob 22:29, K3).
+    def _queue_made(self, request: wire.PlacementRequest, peer: int) -> wire.PlacementRequest | wire.Refused:
+        """The queue makes the step's candidates and selection from its fields and its own configuration (List 2760).
 
-        A Mac restart sends the episode again to the target of the queue's own assignment (offload.py).
-        A Mac copy (copy_watch.py) runs on the Mac the same nextest command as a nextest step of the caller's own run.
-        The target and the command words are bound, so a copy cannot name another machine or run other tests (bob 00:54, point 5).
+        One asked machine other than the local one, or a pin from the queue's own records, pins the step.
+        Several asked machines keep only their candidates. A macOS fact selects the Mac.
+        The queue reads no candidate, selection or settings file of the caller. A gate gets its targets the same way.
         """
-        selection = request.constraints.selection
-        if not isinstance(selection, placement.PinnedHost):
-            return frozenset()
-        target = selection.target
-        if any(saved.assignment.episode == request.episode and saved.assignment.destination.target == target
-               for saved in self.assignments.values()):
-            return frozenset({target})
+        if request.identity.gate_targets is not None:
+            gate = self.gate_request(request)
+            return wire.Refused(gate) if isinstance(gate, str) else gate
+        if named_machines.unreadable_step(request):
+            return request
+        pin = self._queue_pin(request, peer)
+        if isinstance(pin, wire.Refused):
+            return pin
+        asked = request.identity.asked.names if isinstance(request.identity.asked, wire.AskedMachines) else ()
+        macos = False
+        try:
+            macos_step = (named_machines.request_fact(request) == target_config.StepFact.MACOS
+                          and not named_machines.writes_tree(request))
+            # A macOS step selects the Mac: a blocked Mac refuses it at once, as --mac-only did before (List 2760).
+            if not pin and not macos_step and len(asked) == 1 and asked[0] not in named_machines.local_machines():
+                pin = asked[0]
+            macos = not pin and macos_step
+            built = self.step_candidates(request, pin or (target_config.macos_target(target_config.read_registry())
+                                                          if macos else ""))
+        except (OSError, conf.Unusable, target_config.ConfigError) as error:
+            built = str(error)
+        if isinstance(built, str):
+            return wire.Refused(f"The queue cannot read its configuration for this step: {built}")
+        if len(asked) > 1:
+            built = tuple(candidate for candidate in built if candidate.destination.target in asked)
+        if isinstance(request.purpose, placement.SpeculativeCopy):
+            built = tuple(candidate for candidate in built if candidate.destination.provider != "local")
+        selection = placement.PinnedHost(pin) if pin else placement.MacOnlyHost() if macos else placement.ConfiguredOrder()
+        return replace(request, constraints=replace(request.constraints, candidates=built, selection=selection))
+
+    def _queue_pin(self, request: wire.PlacementRequest, peer: int) -> str | wire.Refused:
+        """The machine that the queue's own records pin a Mac copy to, or empty for another step (List 2760).
+
+        A Mac copy (copy_watch.py) runs on the Mac the same nextest command as a nextest step of the caller's own run.
+        The queue binds the target and the command words, so a copy cannot name another machine or run other tests
+        (bob 00:54, point 5). The queue refuses a copy that it cannot prove, unless a producer sent it.
+        """
         purpose, run = request.purpose, request.run
-        parent = (self.placement_requests.get(purpose.parent_episode)
-                  if isinstance(purpose, placement.SpeculativeCopy) else None)
+        if not isinstance(purpose, placement.SpeculativeCopy):
+            return ""
+        parent = self.placement_requests.get(purpose.parent_episode)
         if (parent is not None and isinstance(run, wire.RunIdentity) and parent.run == run
-                and target == named_machines.fact_machine(target_config.StepFact.MACOS)
                 and named_machines.copy_of(request.constraints.command, parent.constraints.command)
                 and named_machines.run_on_chain(run, peer, proc=self.proc.path)):
-            return frozenset({target})
-        return frozenset()
+            return named_machines.fact_machine(target_config.StepFact.MACOS)
+        # A producer's word is its permission, so its copy needs no proof.
+        if isinstance(self.caller_role(peer), named_machines.NotProducer):
+            return wire.Refused(named_machines.COPY_REFUSAL)
+        return named_machines.fact_machine(target_config.StepFact.MACOS)
 
     def _unproved_fact(self, fact: target_config.StepFact, request: wire.PlacementRequest,
                        role: named_machines.NotProducer, peer: int) -> str:
@@ -10451,10 +10690,25 @@ done
         lineage = build_targets.read_caller_lineage(self.proc.path, peer, started)
         return isinstance(build_targets.blocking_hold(holds, own_key, lineage), build_hold.Holder)
 
-    def _record_step(self, assignment: placement.PlacementAssignment, status: int) -> None:
-        """Keep the completed step of a run, so a later step of the run can prove a step fact (List 2602)."""
+    def _lint_step_unit(self, assignment: placement.PlacementAssignment) -> step_unit.StepUnit | None:
+        """The unit that runs a local lint step (List 2681); other steps run with no unit."""
+        request = self.placement_requests.get(assignment.episode)
+        if (request is None or assignment.destination.provider != "local"
+                or not target_config.command_is_lint(request.constraints.command)):
+            return None
+        return step_unit.StepUnit(step_unit.unit_name(assignment), request.constraints.command)
+
+    def _record_step(self, assignment: placement.PlacementAssignment, status: int | None) -> None:
+        """Keep the completed step of a run, so a later step of the run can prove a step fact (List 2602).
+
+        A None status is a lint step whose unit does not prove its result; the queue records no step for it.
+        """
         request = self.placement_requests.get(assignment.episode)
         if request is None or not isinstance(request.run, wire.RunIdentity):
+            return
+        if status is None:
+            print(f"memory admission: the lint step unit of {assignment.episode} does not prove its result; no step recorded",
+                  file=sys.stderr, flush=True)
             return
         destination = assignment.destination
         target = named_machines.local_machine() if destination.provider == "local" else destination.target
@@ -10605,7 +10859,7 @@ done
             return "ending a kept place requires the service account"
         if isinstance(request, wire.ServiceReloadRequest):
             return "a service reload requires the service account"
-        if isinstance(request, wire.MachinePermissionRequest):
+        if isinstance(request, (wire.MachinePermissionRequest, wire.MachineRefusalRequest)):
             return "a machine permission requires the service account"
         if isinstance(request, wire.RunWithdrawRequest):
             return "a run withdraw requires the service account"
@@ -10771,26 +11025,47 @@ done
         if self.stopped or isinstance(self.pending_reload, PendingReload):
             return []
         started, cpu_started = self.clock.monotonic(), time.thread_time()
+        sampler = self._begin_stack_sample()
         try:
             replies = self._handle_request(request, connection)
             return [] if self.stopped else replies
         finally:
+            stacks = sampler.end() if sampler is not None else Counter[tuple[str, ...]]()
             if not self.stopped:
-                self._log_request_timing(request, started, cpu_started)
+                self._log_request_timing(request, started, cpu_started, stacks)
 
-    def _log_request_timing(self, request: wire.Request, started: float, cpu_started: float) -> None:
+    def _begin_stack_sample(self) -> stack_sampler.StackSampler | None:
+        """Watch the outermost request when a slow limit is set; a nested request keeps the outer watch."""
+        if math.isinf(self.request_slow_seconds):
+            return None
+        if self.stack_sampler is None:
+            self.stack_sampler = stack_sampler.StackSampler()
+        if self.stack_sampler.watch is not None:
+            return None
+        self.stack_sampler.begin(self.request_slow_seconds)
+        return self.stack_sampler
+
+    def _log_request_timing(self, request: wire.Request, started: float, cpu_started: float,
+                            stacks: Counter[tuple[str, ...]]) -> None:
         wall = self.clock.monotonic() - started
         if wall > self.request_slow_seconds:
             cpu = time.thread_time() - cpu_started
-            print(f"admission request {type(request).__name__}: wall={wall:.3f}s cpu={cpu:.3f}s",
+            samples = f" samples {stacks.total()}: {stack_sampler.sample_summary(stacks)}" if stacks else ""
+            print(f"admission request {type(request).__name__}: wall={wall:.3f}s cpu={cpu:.3f}s{samples}",
                   file=sys.stderr, flush=True)
 
     def _report_parent_gate(self, request: status_wire.ParentGateTargets,
                             connection: Connection | NoConnection) -> wire.Ok | wire.Refused:
         record = next((row for row in self.reservations.values() if row.reservation_id == request.reservation), None)
         if (record is None or not isinstance(record.place, wire.LocalPlace)
-                or not isinstance(record.ending, NotEnding) or not isinstance(connection, Connection)):
+                or not isinstance(record.ending, NotEnding)
+                or not isinstance(record.finalization, NoFinalizationIntent) or not isinstance(connection, Connection)):
             return wire.Refused("The parent reservation is unavailable")
+        key = self.current_assignments.get(record.episode)
+        saved = self.assignments.get(key) if key is not None else None
+        if (saved is None or saved.assignment.destination.provider != "local"
+                or not isinstance(self._assignment_state(saved), placement.CurrentAssignment)):
+            return wire.Refused("The parent reservation has no current queue placement")
         credentials = connection.socket.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
         pid, uid, _ = struct.unpack("3i", credentials)
         if ((uid != os.getuid() and self._account(record.owner) != uid)
@@ -10807,7 +11082,7 @@ done
         if refusal:
             return [wire.Refused(refusal)]
         ruled = self._machine_rule(request, connection)
-        if isinstance(ruled, wire.Refused):
+        if isinstance(ruled, (wire.Refused, wire.PlacementWait)):
             return [ruled]
         request = ruled
         if isinstance(request, wire.MachinePinRequest):
@@ -10898,6 +11173,8 @@ done
             return [self._request_reload(request, connection)]
         if isinstance(request, wire.MachinePermissionRequest):
             return [self._grant_machine_permission(request, connection)]
+        if isinstance(request, wire.MachineRefusalRequest):
+            return [self._refuse_machine(request, connection)]
         if isinstance(request, wire.RunWithdrawRequest):
             return self._withdraw_run(request)
         if isinstance(request, wire.EndStepPlanRequest):
@@ -11953,6 +12230,8 @@ done
             recoveries = tuple(self.mac_disk_recoveries.values())
         self.stopped = True
         self.alerts.close()
+        if self.stack_sampler is not None:
+            self.stack_sampler.close()
         for worker in self.host_targets.values():
             worker.close()
         self.scaler_reader.close()

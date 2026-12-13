@@ -99,6 +99,11 @@ def kept_sites(path: str, access: Access, effect: Effect, reason: str,
 
 
 KEPT_PLACES: tuple[KeptPlace, ...] = (
+    *kept_sites("scripts/agents/test_detached_wait.py", Access.PROCESS, Effect.READ,
+                "Read only the children of the fixture waiter whose PID start returned.", (
+        ("test_the_waiter_keeps_only_the_command_and_finishes_without_a_staff_row",
+         'return Path(f"/proc/{pid}/task/{pid}/children").read_text().split()'),
+    )),
     *kept_sites("scripts/agents/test_shutdown.py", Access.CONFIG, Effect.READ,
                 "Read the shutdown fixture’s production settings.", (
         ("test_stop_selects_the_producer_process_with_duplicate_or_unreported_panes",
@@ -154,6 +159,8 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
          'pid = os.getppid()'),
         ("test_reservation_pending_release_does_not_skip_admission",
          'pid = os.getppid()'),
+        ("test_in_reservation_needs_the_scope_that_the_sidecar_names",
+         'pid = os.getppid()'),
     )),
     *kept_sites("scripts/build_queue/test_admission_service.py", Access.SIGNAL, Effect.PRIVATE_WRITE,
                 "Kill the fake ssh child that the service under test started; the child sends its PID on the test socket.", (
@@ -206,6 +213,11 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
                 "Check the command line of the launcher that reports its PID on the fixture socket.", (
         ("test_cargo_keeps_the_folder_after_its_launcher_dies",
          'arguments = (Path("/proc") / launcher / "cmdline").read_text().split("\\0")'),
+    )),
+    *kept_sites("scripts/copies/test_copy_order.py", Access.PROCESS, Effect.READ,
+                "Measure Pss for the launcher and its child while the fixture keeps the command active.", (
+        ("test_copy_wait_preserves_failure_and_stop_statuses",
+         'rollup = Path(f"/proc/{pid}/smaps_rollup").read_text()'),
     )),
     *kept_sites("scripts/copies/test_copy_order.py", Access.PROCESS, Effect.READ,
                 "Read a file from the checkout created by the copy fixture.", (

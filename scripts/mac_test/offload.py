@@ -5660,12 +5660,13 @@ def stopped_by_target_hold(target: str) -> bool:
     """Check whether a hold on the target, which does not keep this run, applies now."""
     from scripts.build_hold import build_hold
     from scripts.build_hold.shared_state_defaults import ssh_hold_target
-    from scripts.build_targets import build_targets
 
+    caller_waits_on_hold = cast(Callable[[build_hold.HomeHolds, Path], bool],
+                               import_module("scripts.build_targets.build_targets").caller_waits_on_hold)
     try:
         with ssh_hold_target(target):
             directory = build_hold.holder_directory()
-            return build_targets.caller_waits_on_hold(build_hold.home_holds(directory), directory)
+            return caller_waits_on_hold(build_hold.home_holds(directory), directory)
     except (OSError, ValueError):
         return False
 
@@ -5869,8 +5870,9 @@ def submit_direct_placement(request: OffloadRequest, since: float,
         provider_settings=placement.ExplicitProviderSettings(config.source.resolve()) if isinstance(config.source, Path)
             else placement.ConfiguredProviderSettings())
     submitted = wire.PlacementRequest(episode, placement.SubmittingOwner(store.host_name(), os.getpid(), start.start),
-        since, local.profile, constraints, identity=local.identity, run=local.run,
-        prerequisite=placement.TokenNotRequired(), plan=local.plan)
+        since, local.profile, constraints, run=local.run, prerequisite=placement.TokenNotRequired(), plan=local.plan,
+        # A direct call names its machine: the queue makes the pin from this field (List 2760).
+        identity=replace(local.identity, asked=wire.AskedMachines((request.target or "mac",))))
     while True:
         reply = admission_client.request_placement(submitted)
         if isinstance(reply, wire.Assignment):

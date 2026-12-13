@@ -485,6 +485,7 @@ class MemoryHoverTests(unittest.TestCase):
   refreshed.jobs[0].week.count = 4;
   refreshed.jobs[0].day.count = 4;
   refreshed.jobs[0].week.running = 1;
+  refreshed.jobs[0].day.running = 1;
   displayed = waitForLogs();
   renderScheduledRuns(structuredClone(refreshed));
   await displayed;
@@ -492,6 +493,7 @@ class MemoryHoverTests(unittest.TestCase):
     logRequests: fixtureLogRequests.map(batch => batch.length),
     shown: [...document.querySelectorAll(".scheduled-run-log pre")].map(log => log.textContent),
     fixed: document.querySelectorAll(".scheduled-run-log header")[1].textContent.includes("Time to fix: 2m"),
+    row: document.querySelector(".scheduled-count").textContent,
     count: document.querySelector("#scheduled-log-count").textContent
   };
 })()
@@ -501,7 +503,7 @@ class MemoryHoverTests(unittest.TestCase):
         self.assertNotIn("exceptionDetails", reply, reply)
         self.assertEqual(cast(dict[str, object], reply["result"])["value"], {
             "logRequests": [2, 1, 1, 1], "shown": ["newest output", "fixture log 0", "fixture log 1", "fixture log 2"],
-            "fixed": True, "count": "Running. Showing 4 of 4 runs.",
+            "fixed": True, "row": "4 runs · 3 failed · Running", "count": "Running. Showing 4 of 4 runs.",
         })
 
     def test_build_limits_move_names_and_wait_reasons_to_hover(self) -> None:
@@ -2041,7 +2043,7 @@ document.querySelector('#result').textContent = JSON.stringify({
 
     def test_fixed_final_route_names_natedev_and_its_reason_in_the_tooltip(self) -> None:
         from datetime import UTC
-        from scripts.build_queue import admission_client, execution_identity, placement, target_availability
+        from scripts.build_queue import execution_identity, placement, target_availability
         from scripts.build_targets import target_config
         from scripts.mac_test import claim_state
         from scripts.build_hold.owning_session import NoOwningSession
@@ -2051,7 +2053,7 @@ document.querySelector('#result').textContent = JSON.stringify({
         constraints = placement.PlacementConstraints(execution_identity.SourceKeyKnown("source"), ("cargo", "check"),
             "/fixture", "", NoOwningSession(), (placement.PlacementCandidate(mac,
                 placement.FixedExclusion("full gate runs on natedev")), placement.PlacementCandidate(local)))
-        route = admission_client.constrained_step_route(target_config.ANY_ELIGIBLE_TARGET, constraints)
+        route = placement.constrained_step_route(target_config.ANY_ELIGIBLE_TARGET, constraints)
         shown = memory_feed.step_runs_on(route, target_availability.MacRoutes((), {}, UTC), "check", "/fixture", "")
         data = {"read_at": 200, "waiters": [{"name": "cargo-liner check", "since": 100, "need": 5,
             "runs_on": shown.text(), "because": shown.reason}]}

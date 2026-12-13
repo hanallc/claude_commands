@@ -81,7 +81,7 @@ from scripts.lib.proc_text import read_proc_text
 from scripts.lib.build_steps import OTHER_COMMAND, RECORDED_STEP_NAMES, RECORDED_VERBS, StepNames, command_job, live_process_arguments, read_step_names
 from scripts.message import sessions, unit_labels
 from scripts.production import hold_words, land_queue, land_runs, merge_bisect, merge_checkpoint, merge_group_record, record_store, staff, the_list
-from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
+from scripts.production.staff_test_support import duty_holder_fixture, fixture_member, fixture_runtime_id, isolated_staff_file
 from scripts.production.gate import SuiteMode
 from scripts.review_links import item_links, staff_names
 from scripts.lint import memory_admit as gate
@@ -1329,7 +1329,7 @@ class MemoryFeedTests(unittest.TestCase):
                 unplaced = (queue_view.UnplacedMacRun(build.pid, build.started_at, build.command),) if label == "unplaced" else ()
                 reading = queue_view.MacBuildReading(baseline.explanation.now, (build,), unplaced_runs=unplaced)
                 notified: set[tuple[int, float]] = set()
-                with (mock.patch.object(mac_idle, "notify_showrunner", return_value=True) as send,
+                with (mock.patch.object(mac_idle, "notify_build_queue", return_value=True) as send,
                       mock.patch.object(queue_view, "read_mac_builds", return_value=reading),
                       mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(baseline)),
                       mock.patch.object(memory_feed, "mac_build_units", return_value={})):
@@ -1361,6 +1361,7 @@ class MemoryFeedTests(unittest.TestCase):
                         self.assertEqual(send.call_count, 3)
 
     def test_mac_script_sources_report_each_program_once(self) -> None:
+        alert_holder = duty_holder_fixture(staff.Duty.BUILD_QUEUE_ALERTS)
         build = queue_view.MacBuild(410, "/Mac/hana", 100, "cargo build --api-key fixture-key", "hana")
         record = queue_view.mac_build_record(build)
         nightly = queue_view.mac_build_from_record({**record, "script_source": {
@@ -1376,14 +1377,15 @@ class MemoryFeedTests(unittest.TestCase):
             self.assertTrue(daemon)
             return mock.Mock(start=lambda: target(*args))
 
-        with (mock.patch("scripts.accounts.outage_alerts._path", return_value=self.root / "alert-ledger.json"),
+        with (staff.supplied_snapshot(staff.StaffSnapshot((alert_holder,))),
+              mock.patch("scripts.accounts.outage_alerts._path", return_value=self.root / "alert-ledger.json"),
               mock.patch.object(admission_service, "threading", mock.Mock(Thread=inline_thread)),
               mock.patch.object(admission_service, "send_admission_alert", return_value=True) as send):
             memory_feed.notify_mac_script_sources(reading)
             memory_feed.notify_mac_script_sources(replace(reading, read_at=300))
             self.assertEqual(send.call_count, 2)
             messages = [cast(str, call.args[1]) for call in send.call_args_list]
-            self.assertTrue(all(call.args[0] == "bob" for call in send.call_args_list))
+            self.assertEqual([call.args[0] for call in send.call_args_list], [f"staff:{alert_holder.id}"] * 2)
             self.assertIn("Machine: mac.", messages[0])
             self.assertIn("Command: cargo.\nProcess: 410 cargo. Parent: 309 zsh.", messages[0])
             self.assertNotIn("fixture-key", messages[0])
@@ -5036,6 +5038,49 @@ const refresh = createPageRefresh(tick);
         report = cast(dict[str, object], json.loads((self.output / memory_feed.REPORT_NAME).read_text()))
         self.assertEqual(report["scheduled_runs"], {"error": "Scheduled runs are unavailable."})
 
+    def test_the_next_scheduled_refresh_starts_on_time_after_a_timeout(self) -> None:
+        for timeout_after_due in (False, True):
+            with self.subTest(timeout_after_due=timeout_after_due):
+                self.check_scheduled_timeout_recovery(timeout_after_due)
+
+    def check_scheduled_timeout_recovery(self, timeout_after_due: bool) -> None:
+        settings = memory_feed.read_configuration()
+        due = float(settings.report_refresh_seconds)
+        interval = settings.interval_seconds
+        now = 0.0
+        starts: list[float] = []
+        reports: list[object] = []
+        report_path = self.output / memory_feed.REPORT_NAME
+        pending: Future[scheduled_runs.Timeline] = Future()
+        recovered: Future[scheduled_runs.Timeline] = Future()
+        timeline: scheduled_runs.Timeline = {"read_at": READ_AT.timestamp(), "zone": "UTC", "jobs": []}
+        recovered.set_result(timeline)
+
+        def start(_reader: scheduled_runs.ScheduledRuns, _moment: datetime) -> Future[scheduled_runs.Timeline]:
+            starts.append(now)
+            return pending if len(starts) == 1 else recovered
+
+        def advance(_seconds: float) -> None:
+            nonlocal now
+            report = cast(dict[str, object], json.loads(report_path.read_text()))
+            reports.append(report.get("scheduled_runs"))
+            if len(reports) == (2 if timeout_after_due else 1):
+                pending.set_exception(subprocess.TimeoutExpired("journalctl", due))
+            if len(reports) == (4 if timeout_after_due else 3):
+                raise FeedStopped
+            now = due if now == 0 else now + interval
+
+        with (mock.patch.object(queue_snapshot, "read_view_snapshot",
+                                return_value=fixture_published_view(captured_reading())),
+              mock.patch.object(scheduled_runs, "start_refresh", side_effect=start),
+              mock.patch.object(time, "monotonic", side_effect=lambda: now),
+              mock.patch.object(time, "sleep", side_effect=advance), self.assertRaises(FeedStopped)):
+            _ = memory_feed.main([])
+
+        self.assertEqual(starts, [0.0, due + interval if timeout_after_due else due])
+        waiting = [None, None] if timeout_after_due else [None]
+        self.assertEqual(reports, [*waiting, {"error": "Scheduled runs are unavailable."}, timeline])
+
     def test_scheduled_runs_excludes_the_director_group_scan_and_recovery_timers(self) -> None:
         _ = write_config_fixture(self.root / "machines.conf")
         scan = "director-group-scan-linux"
@@ -6626,7 +6671,7 @@ const refresh = createPageRefresh(tick);
                 constraints=replace(step.constraints, candidates=(local_candidate(fixture), *step.constraints.candidates)))
             reply, = fixture.connect(request).replies()
             assert isinstance(reply, wire.PlacementWait), reply
-            self.assertEqual(reply.eligibility[0].eligibility, placement.TemporaryExclusion("repository lane is closed"))
+            self.assertEqual(reply.eligibility[0].eligibility, placement.FixedExclusion("the fixture lane on natedev is 0"))
             view, = fixture.connect(wire.ViewRequest()).replies()
             assert isinstance(view, wire.ViewReply)
             job = targets.RunningJob("nextest fixture", datetime.now(UTC), targets.NotSeenIdle())
@@ -7237,7 +7282,10 @@ const refresh = createPageRefresh(tick);
                 identity=replace(request.identity, step="test-affected", job=StepJob("test-affected"),
                     gate_targets=placement.GateTargets(tuple(item.destination.target for item in candidates),
                         # Named targets keep natedev while AWS is on and full (List 2521).
-                        () if mode == "full" else exclusions, caller_supplied=mode in ("local", "full"))))
+                        () if mode == "full" else exclusions, caller_supplied=mode in ("local", "full")),
+                    # The asked field alone says that the caller named the targets (List 2760).
+                    asked=(wire.AskedMachines(tuple(item.destination.target for item in candidates))
+                           if mode in ("local", "full") else wire.NO_ASKED_MACHINE)))
             if mode == "full":
                 _ = publish_candidate(fixture, request)
             reply, = fixture.connect(request).replies()

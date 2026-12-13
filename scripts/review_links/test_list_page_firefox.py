@@ -1564,7 +1564,7 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
         _ = the_list.link(MORTY.id, item.id, ("sdlc/C1", "sdlc/C2"), source="morty")
         extra = self.add("Check the linked reviews at short heights", number=112)
         _ = the_list.link(MORTY.id, extra.id, ("sdlc/C3", "sdlc/C4", "sdlc/C5"), source="morty")
-        waiting = investigation.file(OWNER.id, "Check the waiting review", "Check the waiting review",
+        waiting = investigation.write_record(OWNER.id, "Check the waiting review", "Check the waiting review",
                                      waiting_why="The owner checks the error.")
         waiting_key = f"investigation/{waiting.owner}/{waiting.id}"
         waiting_item = self.add("Check the linked reviews that are waiting", number=113)
@@ -1666,8 +1666,9 @@ async function inspect(){
  const waitingTop=waitingRow.getBoundingClientRect().top;
  // A phone shows the card full screen, and the List reflows under it at the full width.
  const reflows=matchMedia('(max-width:680px)').matches;
- check(dialog.open && waitingCard.querySelector('[data-key="'+waitingKey+'"][data-state="Waiting"]'),
-  'The summary opens the linked Waiting card.');
+ check(dialog.open && waitingCard.location.pathname==='/console/studio/card' &&
+  waitingCard.querySelector('[data-key="'+waitingKey+'"][data-state="Waiting"]'),
+  'The summary opens the linked Waiting card on Studio.');
  check(heading()==='Item 113 · Check the linked reviews that are waiting',
   'The window heading names the item number and title.');
  check(win.recordIsOpen(waitingRow),'The summary opens its item behind the window.');
@@ -1809,8 +1810,8 @@ async function inspect(){
   await new Promise(resolve=>reviewFrame.addEventListener('load',resolve,{once:true}));
   await animationFrames(window);
   const entries=JSON.parse(reviewFrame.contentDocument.querySelector('[data-review-index]').textContent).r;
-  check(entries.some(entry=>entry[0]===waitingKey) && entries.every(entry=>entry[0]!=='sdlc/C2'),
-   'The Review index includes the Waiting card and excludes the Done card.');
+  check(entries.every(entry=>entry[0]!==waitingKey && entry[0]!=='sdlc/C2'),
+   'The Review index excludes the Waiting investigation and the Done change.');
   check(listFrame.hidden && !dialog.open,'Changing the console page closes an idle card.');
   document.querySelector('.nav-entry[data-page="studio"]').click();
   await animationFrames(win);
@@ -2184,8 +2185,12 @@ document.addEventListener('DOMContentLoaded',async()=>{
         closed_read_fails = [False]
         listing = listing.replace(b'<head>', b'''<head><script>
 window.startedHighlights=new WeakSet();
+window.endedHighlights=new WeakSet();
 document.addEventListener('animationstart',event=>{
  if(event.animationName==='record-highlight') window.startedHighlights.add(event.target);
+},true);
+document.addEventListener('animationend',event=>{
+ if(event.animationName==='record-highlight') window.endedHighlights.add(event.target);
 },true);
 </script>''', 1)
         listing = listing.replace(b'data-page-facts ', b'data-page-facts data-read-error="Test read failed" ', 1)
@@ -2291,6 +2296,12 @@ frame.addEventListener('load',async()=>{
    addEventListener('message',record);
    const timeout=setTimeout(done,1500);
   });
+  if(scenario==='producer'){
+   // Delay the animation past the time when the old timer removed the highlight.
+   const style=doc.createElement('style');
+   style.textContent='.list-table .list-row[data-record-highlight]{animation-delay:1500ms!important}';
+   doc.head.append(style);
+  }
   win.postMessage({clickListLink:number,pendingWords,tallBanner:scenario==='banner'},location.origin);await updated;await frames(win);
   const rowExpected=number!=='99' && scenario!=='closed';
   for(let tries=0;tries<100 && rowExpected && !row(number);tries++) await frames(win);
@@ -2323,7 +2334,16 @@ frame.addEventListener('load',async()=>{
    check(selected('show')===(fallback ? 'all' : 'working'),'the view after the click is '+selected('show'));
    check(!target.hidden && expanded(target),'the target is visible and open');
    check(inView(title),'the target row is outside the viewport at '+title.getBoundingClientRect().top);
-   check(win.startedHighlights.has(title),'the target row has a short highlight');
+   const highlightStarted=()=>win.startedHighlights.has(title);
+   const highlightEnded=()=>win.endedHighlights.has(title);
+   const end=performance.now()+10000;
+   while(!highlightStarted() && performance.now()<end) await frames(win);
+   check(highlightStarted(),'the target row has a short highlight');
+   if(scenario==='producer' && highlightStarted()){
+    while(!highlightEnded() && performance.now()<end) await frames(win);
+    check(highlightEnded() && !title.hasAttribute('data-record-highlight'),
+     'The delayed highlight runs to its end and clears.');
+   }
    if(scenario==='banner'){
     const frozen=banner.closest('.page-top'), box=frozen.getBoundingClientRect();
     const top=target.getBoundingClientRect().top;

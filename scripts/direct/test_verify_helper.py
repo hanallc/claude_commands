@@ -445,7 +445,7 @@ fi
                     self.assertEqual((result.returncode, result.stdout), (128 + int(signal.Signals["SIG" + mode]), ""))
 
     def test_restart_closes_the_killed_helpers_terminal_status(self) -> None:
-        script = shell_functions(DIRECT / "verify.sh", "restart_verify_helper") + r'''
+        script = shell_functions(DIRECT / "verify.sh", "stop_verify_helper", "restart_verify_helper") + r'''
 set -eu
 verify_helper() { [[ "$1" == --start ]]; }
 unset VERIFY_EXIT_STDERR_FD

@@ -3,12 +3,15 @@
 
 Agents leave shots, traces, gate copies and scratch builds in /tmp/claude and in
 Claude Code's own /tmp/claude-<uid>/<project>/ folders, and nothing removed
-them: on 2026-10-25 the two held 122 GiB and 86 GiB. sweep.py --floor-only, on
-disk-floor.nix's 2-minute timer, calls run_if_due, which runs this sweep when
-its last run started RUN_INTERVAL_SECONDS or more ago, and before the floor
-takes any build cache. On the Mac, disk-floor does not run, and the tmp-sweep job
-in nixos modules/darwin/tmp-sweep.nix runs `tmp_sweep.py` every hour.
-`tmp_sweep.py [--dry-run]` runs it at once.
+them: on 2026-10-25 the two held 122 GiB and 86 GiB. The nightly job runs
+`sweep.py --unused-folders --all-machines` on natedev once a day. It calls run_if_due,
+which runs this sweep when its last run started RUN_INTERVAL_SECONDS (one hour) or more ago.
+`sweep.py --floor-only` calls run_if_due too. No timer runs the sweep on the Mac.
+It also lists idle hand folders that agents leave in the memory root (MEMORY_ROOT).
+A list with rows from the nightly call goes to the staff row that holds the
+scratch-folder-cleaner duty, at most once in NOTICE_INTERVAL_SECONDS (20 hours). That unit removes the folders of ended sessions by
+docs/as-built/removal-by-hand.md. Folders of a running session stay.
+`tmp_sweep.py [--dry-run]` runs it at once and sends no notice.
 For hand cleanup use `tmp_sweep.py --plan <new-plan.json>` first; it lists every
 candidate with keep/remove and a reason, writes the plan, and removes nothing.
 This diagnostic plan requires evidence that the work ended.
@@ -22,8 +25,8 @@ The timed sweep checks the startup hook's dataclass code cache (scripts/lib/pyth
 It lists an entry for vetted manual removal after lint.conf `dataclass_code_days` days without a change.
 
 An entry is one top-level file, folder or link under a root: /tmp/claude,
-/tmp/claude/delegate, /tmp/claude/unit, or a /tmp/claude-<uid>/-<project>/
-folder of each /tmp/claude-<uid> this user owns, or a scratch root of scripts/lib/scratch.py
+/tmp/claude/delegate, /tmp/claude/unit, or a -<project>/ folder of each /tmp/claude-<uid>
+and /session/<name>/claude-<uid> folder this user owns, or a scratch root of scripts/lib/scratch.py
 (build_folders.conf roots.scratch, and /tmp/claude/scratch, which natedev used before /build),
 where each task's folder is an entry. The sweep checks each entry after its deadline or
 after `tmp_sweep.task_idle_seconds` seconds without a change.
@@ -69,6 +72,10 @@ The `unit_runs.director` reader resolves that owner through staff.
 A session folder stays when its name identifies a running session.
 The sweep uses `tmp_sweep.session_entry_min_mib` as the minimum entry size in its scratchpad/ and tasks/ folders.
 A live session keeps smaller entries there. Reads do not change mtime.
+A listed session folder entry idle for tmp_sweep.task_idle_seconds names its List 748 tier and session id
+in its row: tier A is the folder of an ended session, tier B is an entry in a live session's scratchpad,
+and a clone row has Git inside (the git check already found all its work on a remote).
+Tier B rows need nate's separate yes. The rows stay review only.
 The sweep keeps entries when it cannot read the session record or the entry.
 A change review verdict ends the scratch task and keeps its folder for vetted manual removal.
 The sweep does not follow links.
@@ -127,9 +134,17 @@ GIB = 1 << 30
 HOUR_SECONDS = 3600
 IDLE_SECONDS = 4 * HOUR_SECONDS
 RUN_INTERVAL_SECONDS = HOUR_SECONDS
+# Daily cleaner notice (List 749). A daily timer can start a little early, so the wait is less than a full day.
+NOTICE_INTERVAL_SECONDS = 20 * HOUR_SECONDS
+SCRATCH_CLEANER = "scratch-folder-cleaner"
+CLEANER_SENDER = "scratch sweep"
 LOG_KEEP_SECONDS = 7 * 24 * HOUR_SECONDS
 TMP_ROOT = "/tmp/claude"
 SYSTEM_TEMP_ROOT = "/tmp"
+# Folders in memory (List 2673). Agents make hand folders here with mktemp, and no other cleanup lists them.
+MEMORY_ROOT = "/dev/shm"
+# Names that system libraries keep in memory: LTTng wait files and POSIX semaphores.
+MEMORY_SYSTEM_PREFIXES = ("lttng-ust-wait-", "sem.")
 # The hook can use the former session root. A run uses its RUN_TEMP_NAME folder.
 class SessionTemporaryRoot(Protocol):
     ROOT: str
@@ -142,6 +157,10 @@ SESSION_TEMP_ROOT = _session_temp.ROOT
 RUN_TEMP_NAME = unit_runs.RUN_TEMP_NAME
 # Older starts left scratch in /tmp/claude-<uid>/<project>/<session id>/.
 SESSION_SCRATCH_PREFIX = "claude-"
+# natedev also keeps session scratch in /session/<name>/claude-<uid>, with the same layout below it.
+SESSION_ROOT = "/session"
+SESSION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+IDLE_AND_UNUSED = "idle and unused"
 PROC_DIR = "/proc"
 NO_IGNORED_FDS: frozenset[int] = frozenset()
 # Where no /proc exists (the Mac), one lsof scan lists what each process uses.
@@ -193,6 +212,7 @@ DELETED_SUFFIX = " (deleted)"
 STATE_ENV = SWEEP_STATE_ENV
 LOG_NAME = "tmp-sweep.jsonl"
 STAMP_NAME = "tmp-sweep.stamp"
+NOTICE_STAMP_NAME = "tmp-sweep-notice.stamp"
 TARGET_DELETES_NAME = "target-deletes.json"
 DRY_RUN_FLAG = "--dry-run"
 
@@ -276,10 +296,13 @@ class Roots:
     copies: tuple[str, ...] = ()
     # Dataclass code cache roots; prune_dataclass_code judges each entry of each cache tag folder.
     dataclass_code: tuple[str, ...] = ()
+    # Memory roots; only an entry this user owns, with no MEMORY_SYSTEM_PREFIXES name, is judged.
+    memory: tuple[str, ...] = ()
     verify_temp_name: re.Pattern[str] = field(default_factory=verify_temp_name, kw_only=True)
 
     def all(self) -> tuple[str, ...]:
-        return self.plain + self.runs + self.projects + self.temp + self.scratch + self.sessions + self.copies
+        return (self.plain + self.runs + self.projects + self.temp + self.scratch + self.sessions + self.copies
+                + self.memory)
 
     def entries(self, root: str, *,
         unreadable_copies: Callable[[Path, OSError], None] = report_unreadable_copy_folder,
@@ -301,6 +324,8 @@ class Roots:
         in_build_root = Path(root).resolve().is_relative_to(copy_record.build_root())
         for entry in listing(root):
             if in_build_root and scratch.protected_build_path(Path(entry.path)):
+                continue
+            if root in self.memory and not judged_memory(entry):
                 continue
             if root not in self.temp or self.judged_temp(root, entry):
                 yield entry
@@ -393,11 +418,11 @@ class Sweep:
 def default_roots(tmp_root: str = TMP_ROOT, run_roots: Sequence[str] | None = None,
                   session_roots: Sequence[str] | None = None, temp_roots: Sequence[str] | None = None,
                   scratch_roots: Sequence[str] | None = None, wide_roots: Sequence[str] | None = None,
-                  session_temp_roots: Sequence[str] | None = None) -> Roots:
+                  session_temp_roots: Sequence[str] | None = None, memory_roots: Sequence[str] | None = None) -> Roots:
     """Each root by its real path; only the scratch and copies roots differ by host. Only the live /tmp root
     adds the dataclass code cache root. The Mac's /tmp is a link to
     /private/tmp, and lsof prints real paths. The wide root is /tmp alone: $TMPDIR and the Mac's
-    temp folder hold app state, and macOS clears its own."""
+    temp folder hold app state, and macOS clears its own. Only the live /tmp root adds MEMORY_ROOT."""
     runs = tuple(str(root) for root in unit_runs.run_roots()) if run_roots is None else run_roots
     sessions_at = session_scratch_roots() if session_roots is None else session_roots
     projects = tuple(entry.path for root in sessions_at for entry in listing(os.path.realpath(root))
@@ -412,25 +437,39 @@ def default_roots(tmp_root: str = TMP_ROOT, run_roots: Sequence[str] | None = No
         session_parent = str(_session_temp.temp_parent()) if SESSION_TEMP_ROOT == _session_temp.ROOT else SESSION_TEMP_ROOT
         session_temp_roots = (session_parent,)
     copies = (copy_record.copies_root(), copy_record.FORMER_COPIES_ROOT) if live else (Path(tmp_root) / "copies",)
+    memory = ((MEMORY_ROOT,) if live else ()) if memory_roots is None else memory_roots
     return Roots((os.path.realpath(tmp_root),), tuple(os.path.realpath(root) for root in runs), projects,
                  temp_real, tuple(dict.fromkeys(os.path.realpath(root) for root in task_roots if os.path.isdir(root))),
                  tuple(real for root in wide if (real := os.path.realpath(root)) in temp_real),
                  tuple(os.path.realpath(root) for root in session_temp_roots if os.path.isdir(root)),
                  tuple(dict.fromkeys(os.path.realpath(root) for root in copies)),
-                 (dataclass_code_root(),) if live else ())
+                 (dataclass_code_root(),) if live else (),
+                 tuple(dict.fromkeys(real for root in memory if os.path.isdir(real := os.path.realpath(root)))))
+
+
+def judged_memory(entry: os.DirEntry[str]) -> bool:
+    """An entry of a memory root that this user owns, that is no link and that no system library owns."""
+    if entry.name.startswith(MEMORY_SYSTEM_PREFIXES):
+        return False
+    try:
+        return not entry.is_symlink() and entry.stat(follow_symlinks=False).st_uid == os.getuid()
+    except OSError:
+        return False
 
 
 def session_scratch_roots() -> tuple[str, ...]:
-    """Each /tmp/claude-<uid> folder this user owns."""
+    """Each /tmp/claude-<uid> and /session/<name>/claude-<uid> folder this user owns. A missing or
+    unreadable parent holds none."""
     owned: list[str] = []
-    for entry in listing(SYSTEM_TEMP_ROOT):
-        if not entry.name.startswith(SESSION_SCRATCH_PREFIX) or not entry.name[len(SESSION_SCRATCH_PREFIX):].isdigit():
-            continue
-        try:
-            if entry.is_dir(follow_symlinks=False) and entry.stat(follow_symlinks=False).st_uid == os.getuid():
-                owned.append(entry.path)
-        except OSError:
-            continue
+    for parent in (SYSTEM_TEMP_ROOT, *(entry.path for entry in listing(SESSION_ROOT))):
+        for entry in listing(parent):
+            if not entry.name.startswith(SESSION_SCRATCH_PREFIX) or not entry.name[len(SESSION_SCRATCH_PREFIX):].isdigit():
+                continue
+            try:
+                if entry.is_dir(follow_symlinks=False) and entry.stat(follow_symlinks=False).st_uid == os.getuid():
+                    owned.append(entry.path)
+            except OSError:
+                continue
     return tuple(owned)
 
 
@@ -1589,7 +1628,7 @@ class RemovableEntry:
     root: str
     newest: float
     size: int
-    reason: str = "idle and unused"
+    reason: str = IDLE_AND_UNUSED
     maker: removal_guard.ManualReviewEvidence = removal_guard.UnknownMaker.NO_EVIDENCE
 
 
@@ -1728,7 +1767,45 @@ def judge_entries(roots: Roots, now: float, proc: str, *,
             if root in phase_parents:
                 yield ClosedPhaseEntry(entry.path, root, newest, size, CleanupEndReason.CLOSED_PHASE.value)
                 continue
-            yield RemovableEntry(entry.path, root, newest, size)
+            yield RemovableEntry(entry.path, root, newest, size, scratchpad_reason(
+                roots, inner, root, entry.path, newest, now, lint_settings.whole("tmp_sweep.task_idle_seconds")))
+
+
+class ScratchpadTier(Enum):
+    """The List 748 tier of a session folder entry idle for tmp_sweep.task_idle_seconds."""
+    ENDED_SESSION = "A"
+    LIVE_SESSION = "B"
+    CLONE = "clone"
+
+
+def scratchpad_reason(roots: Roots, inner: tuple[str, ...], root: str, path: str, newest: float, now: float,
+                      task_idle_seconds: int) -> str:
+    """The row reason. An ended session's folder or an entry of a live session's scratchpad, idle for
+    tmp_sweep.task_idle_seconds, names its tier and session id; Git inside makes it a clone row."""
+    if newest > now - task_idle_seconds:
+        return IDLE_AND_UNUSED
+    if root in roots.projects and SESSION_ID.fullmatch(name := os.path.basename(path)):
+        tier, session = ScratchpadTier.ENDED_SESSION, name
+    elif root in inner and os.path.basename(root) == "scratchpad":
+        tier, session = ScratchpadTier.LIVE_SESSION, os.path.basename(os.path.dirname(root))
+    else:
+        return IDLE_AND_UNUSED
+    if holds_git(Path(path)):
+        tier = ScratchpadTier.CLONE
+    return f"{IDLE_AND_UNUSED} for 7 days; tier {tier.value}; session {session}"
+
+
+def holds_git(path: Path, depth: int = GIT_DEPTH) -> bool:
+    """Whether a .git entry lies in path down to depth folder levels. Links are not followed, and an
+    unreadable folder counts as Git inside."""
+    try:
+        if path.is_symlink() or not path.is_dir():
+            return False
+        if os.path.lexists(path / ".git"):
+            return True
+        return depth > 0 and any(holds_git(entry, depth - 1) for entry in path.iterdir())
+    except OSError:
+        return True
 
 
 def remove_entry(entry: RemovableEntry, result: Sweep, dry_run: bool, *,
@@ -2167,11 +2244,48 @@ def remove_expired_nextest_logs(root: Path, now: float, dry_run: bool, result: S
         os.close(folder)
 
 
+def scratch_cleaners() -> tuple[tuple[str, ...], list[FailedEntry]]:
+    """Name the staff row that holds the scratch-folder-cleaner duty."""
+    from scripts.production import staff
+
+    try:
+        holder = staff.duty_holder(staff.local_snapshot(), staff.Duty.SCRATCH_FOLDER_CLEANER)
+    except staff.StaffRefused as error:
+        return (), [FailedEntry(path=f"{SCRATCH_CLEANER} holder", error=str(error))]
+    if isinstance(holder, staff.NoDutyHolder):
+        return (), [FailedEntry(path=f"{SCRATCH_CLEANER} holder", error="no staff row holds the duty")]
+    return (holder.name,), []
+
+
+def notify_scratch_cleaners(listing: Path, count: int, lint_settings: conf.ConfigRead) -> list[FailedEntry]:
+    """Send the daily removal list to each scratch-folder-cleaner holder (List 749)."""
+    from scripts.message import send_budget, session_send
+
+    try:
+        holders, failed = scratch_cleaners()
+    except OSError as error:
+        return [FailedEntry(path=f"{SCRATCH_CLEANER} holders", error=str(error))]
+    text = (f"The daily scratch sweep listed {count} entries for review: {listing}. "
+            "Remove the folders of ended sessions by docs/as-built/removal-by-hand.md. "
+            "Folders of a running session stay.")
+    for name in holders:
+        try:
+            _ = subprocess.run(session_send.session_send_argv(name, sender=CLEANER_SENDER, lint_settings=lint_settings, urgent=False),
+                               input=text, check=True, capture_output=True, text=True, timeout=send_budget.seconds())
+        except (OSError, subprocess.SubprocessError) as error:
+            failed.append(FailedEntry(path=f"{SCRATCH_CLEANER} notice to {name}", error=" ".join(str(error).splitlines())))
+    return failed
+
+
 def run(dry_run: bool, now: float | None = None, roots: Roots | None = None, proc: str = PROC_DIR, *,
     lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
     scratch_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
+    notify_cleaners: bool = False,
 ) -> int:
-    """Print the assessment and publish the removal list."""
+    """Print the assessment and publish the removal list.
+
+    With notify_cleaners, a list with rows goes to each scratch-folder-cleaner holder.
+    """
     if isinstance(lint_settings, UseConfiguredValue):
         lint_settings = conf.read("lint")
     moment = time.time() if now is None else now
@@ -2191,7 +2305,10 @@ def run(dry_run: bool, now: float | None = None, roots: Roots | None = None, pro
         result.failed.append(FailedEntry(path="temporary sweep", error=str(error)))
     if isinstance(plan, removal_guard.RemovalList):
         try:
-            plan.report()
+            listing = plan.publish()
+            print(f"removal list: {listing}")
+            if notify_cleaners and plan.rows:
+                result.failed.extend(notify_scratch_cleaners(listing, len(plan.rows), lint_settings))
         except OSError as error:
             result.failed.append(FailedEntry(path="removal list", error=str(error)))
     for entry in result.deleted:
@@ -2224,20 +2341,34 @@ SweepAssessment = CompletedSweepAssessment | SkippedSweepAssessment
 def run_if_due(dry_run: bool, now: float | None = None, *,
     lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
     scratch_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
+    notify_cleaners: bool = False,
 ) -> SweepAssessment:
-    """Assess only a due sweep. Move the stamp before the attempt."""
+    """Assess only a due sweep. Move the stamps before the attempt.
+
+    The sweep is due each RUN_INTERVAL_SECONDS. A cleaner notice is due each NOTICE_INTERVAL_SECONDS,
+    and a due notice runs the sweep even when the sweep stamp is new.
+    """
     moment = time.time() if now is None else now
     stamp = state_dir() / STAMP_NAME
-    try:
-        if stamp.stat().st_mtime > moment - RUN_INTERVAL_SECONDS:
-            return SkippedSweepAssessment()
-    except FileNotFoundError:
-        pass
+    notice_stamp = state_dir() / NOTICE_STAMP_NAME
+    notify = notify_cleaners and not stamp_is_recent(notice_stamp, moment, NOTICE_INTERVAL_SECONDS)
+    if not notify and stamp_is_recent(stamp, moment, RUN_INTERVAL_SECONDS):
+        return SkippedSweepAssessment()
     if not dry_run:
-        stamp.parent.mkdir(parents=True, exist_ok=True)
-        stamp.touch()
-        os.utime(stamp, (moment, moment))
-    return CompletedSweepAssessment(run(dry_run, moment, lint_settings=lint_settings, scratch_settings=scratch_settings))
+        for path in (stamp, notice_stamp) if notify else (stamp,):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+            os.utime(path, (moment, moment))
+    return CompletedSweepAssessment(run(dry_run, moment, lint_settings=lint_settings, scratch_settings=scratch_settings,
+                                        notify_cleaners=notify))
+
+
+def stamp_is_recent(stamp: Path, moment: float, interval: float) -> bool:
+    """Tell if the stamp moved less than interval seconds before moment."""
+    try:
+        return stamp.stat().st_mtime > moment - interval
+    except FileNotFoundError:
+        return False
 
 
 def main(argv: list[str]) -> int:

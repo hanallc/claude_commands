@@ -5330,18 +5330,18 @@ def open_tab(name: str, space: str, title: str, cwd: str, environment: dict[str,
 
 
 def save_shared_layout(running: set[str]) -> None:
-    """Save the layout and refresh worker models during Herdr upkeep."""
+    """Save the layout and refresh the Accounts observation during Herdr upkeep."""
     name = shared_session()
     if name in running:
         client = Herdr(name)
         with _LayoutLock(name):
             client.save_layout()
-        _record_worker_models()
+    _record_accounts_page_observation()
 
 
-def _record_worker_models() -> None:
-    """Publish model pairs outside the page and the layout lock."""
-    record = cast(Callable[[], None], import_module("scripts.accounts.accounts").record_worker_models)
+def _record_accounts_page_observation() -> None:
+    """Publish account and session facts outside the layout lock."""
+    record = cast(Callable[[], None], import_module("scripts.accounts.accounts").record_accounts_page_observation)
     with operation_deadline.within(time.monotonic() + PROGRAM_TIMEOUT_SECONDS):
         record()
 

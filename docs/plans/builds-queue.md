@@ -385,12 +385,12 @@ Phase 18c makes the staff row id the copy owner, under its `RoleOwner` boundary 
 
 **Ruled out:** a speed claim from the hana runs.
 
-### Phase 20a — An outage message reaches the builds session, and a gate near its end keeps its profile's value  · status: done
+### Phase 20a — The outage message reaches its recipient, and a gate rerun keeps its profile value · status: done
 
 #### As-built
 
 - `scripts/message/roster.py:1286` also catches `herdr.HerdrFailure`, so `send.py` keeps the session entries and delivers from a service with no herdr on its PATH.
-- `down_alert`'s phone push reads "The builds session did not take the message. Builds wait until the service answers."
+- `down_alert` sends a phone push if it cannot deliver the message to the `build-queue-alerts` duty holder. The push says builds wait until the service answers.
 - A merge gate rerun sets `progress_total = 0`, so `publish_progress` publishes nothing, and `progress_profile.clear_counter` removes the counter file. The rerun keeps the full need. `progress_phase` is gone, and the first pass counter is `suites:1`.
 
 **Files:**
@@ -604,11 +604,11 @@ Phase 18c makes the staff row id the copy owner, under its `RoleOwner` boundary 
 
 **Acceptance gate:** copies suites pass; basedpyright 0/0/0. Change-Review: `copies.py list` output.
 
-### Phase 20 — One build queue outage sends one message to the builds session and no repeated phone pushes  · status: done
+### Phase 20 — The build queue reports each outage once · status: done
 
 #### As-built
 
-- A long outage of the build queue service sends one message. `down_alert` in `scripts/build_queue/admission_client.py` sends it to session `builds` with `session_send_argv`, sender `build-admission`. The text names the journal command and the restart command.
+- `down_alert` in `scripts/build_queue/admission_client.py` sends one message to the `build-queue-alerts` duty holder for a long outage. The sender is `build-admission`. The text names the journal command and the restart command.
 - A send result other than `sent` adds one blocked phone push through `alert.blocked`, with the action "On natedev, run: systemctl reset-failed build-admission.socket build-admission.service && systemctl start build-admission.socket build-admission.service". `--clears-when` runs `admission_client.py view`, which exits nonzero while the service is down.
 - The claim stays when a send sent or kept a message. It releases only when both sends return `failed`, `refused` or `retry`.
 - `_check_outage_alert()` in `scripts/build_queue/admission_service.py` runs from `run_once`. It clears the `build-admission` claim once, after `silence_seconds` of listener uptime, with the last usable config. A failed clear prints one line and retries. Listener setup clears nothing.

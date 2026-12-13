@@ -74,6 +74,18 @@ class Duty(StrEnum):
     SETTINGS_KEY_NOTICES = "settings-key-notices"
     AWS_SPENDING_GUARD_ALERTS = "aws-spending-guard-alerts"
     VAULT_SAVE_ALERTS = "vault-save-alerts"
+    ACCOUNT_LAUNCH_WARNINGS = "account-launch-warnings"
+    BUILD_FOLDER_SWEEP_ALERTS = "build-folder-sweep-alerts"
+    GATE_ALERTS = "gate-alerts"
+    TEMPLATE_FIX_NOTICES = "template-fix-notices"
+    QUOTA_NOTICES = "quota-notices"
+    AWS_GATE_FAULTS = "aws-gate-faults"
+    BUILD_QUEUE_ALERTS = "build-queue-alerts"
+    MACHINE_OUTAGE_ALERTS = "machine-outage-alerts"
+    DISK_FLOOR_ALERTS = "disk-floor-alerts"
+    NO_WORKER_MODE_NOTICES = "no-worker-mode-notices"
+    GO_COPIES = "go-copies"
+    CHANGE_RECORD_ALERTS = "change-record-alerts"
     BUILD_READING_ALERTS = "build-reading-alerts"
 
 
