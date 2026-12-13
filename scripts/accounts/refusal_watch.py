@@ -894,37 +894,15 @@ class RefusalOwner(TypedDict):
     config_dir: str
 
 
-def _refusal_owner_rows(only: frozenset[str]) -> list[tuple[sessions.SessionRecord, str]]:
-    membership = staff.snapshot()
-    retired = {identity for row in membership.rows if isinstance(row.worktree, staff.RemovedWorktree)
-               for identity in (str(row.id), str(row.current_session))}
-    owners: list[tuple[sessions.SessionRecord, str]] = []
-    registry = sessions.read_registry()
-    for observation in sorted(registry.entries, key=lambda item: item.record["updatedAt"], reverse=True):
-        session = observation.record
-        identity = session["sessionId"]
-        if (only and identity not in only) or identity in retired:
-            continue
-        row = membership.by_current_session(identity)
-        worker = (row.kind == "worker" if row is not None and row.kind != "session"
-                  else observation.details.get("kind") == "bg")
-        if worker or not session.get("procStart") or not sessions.live_session(session):
-            continue
-        owners.append((session, row.name if row is not None else ""))
-    return owners
-
-
 @herdr.process_action()
 def live_owners(*, only: frozenset[str] = NO_SESSION_FILTER) -> list[RefusalOwner]:
-    return _attribute_refusal_accounts(_refusal_owner_rows(only))
-
-
-def _attribute_refusal_accounts(rows: list[tuple[sessions.SessionRecord, str]]) -> list[RefusalOwner]:
-    if not rows:
-        return []
+    registry = sessions.read_registry()
     home_state = account.home_account_state()
-    attributed: list[tuple[str, RefusalOwner]] = []
-    for session, name in rows:
+    attributed: list[tuple[str, Path, sessions.RegistryObservation]] = []
+    for observation in sorted(registry.entries, key=lambda item: item.record["updatedAt"], reverse=True):
+        session = observation.record
+        if (only and session["sessionId"] not in only) or not sessions.live_session(session):
+            continue
         try:
             setting = account.process_account_directory(account.process_config_dir(session["pid"]), home_state=home_state)
             if not isinstance(setting, account.ConfiguredClaudeFolder):
@@ -937,11 +915,25 @@ def _attribute_refusal_accounts(rows: list[tuple[sessions.SessionRecord, str]]) 
         except (OSError, UnicodeError, ValueError, TypeError):
             continue
         if identity is not None:
-            attributed.append((identity.login, RefusalOwner(
-                session_id=session["sessionId"], name=name, config_dir=str(directory))))
+            attributed.append((identity.login, directory, observation))
+    if not attributed:
+        return []
+
+    membership = staff.snapshot()
+    retired = {identity for row in membership.rows if isinstance(row.worktree, staff.RemovedWorktree)
+               for identity in (str(row.id), str(row.current_session))}
     owners: dict[str, RefusalOwner] = {}
-    for _, owner in sorted(attributed, key=lambda item: item[0]):
-        owners[owner["session_id"]] = owner
+    for _, directory, observation in sorted(attributed, key=lambda item: item[0]):
+        session = observation.record
+        session_id = session["sessionId"]
+        if session_id in retired or not session.get("procStart"):
+            continue
+        row = membership.by_current_session(session_id)
+        worker = (row.kind == "worker" if row is not None and row.kind != "session"
+                  else observation.details.get("kind") == "bg")
+        if not worker:
+            owners[session_id] = RefusalOwner(session_id=session_id, name=row.name if row is not None else "",
+                                              config_dir=str(directory))
     return list(owners.values())
 
 

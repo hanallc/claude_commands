@@ -581,6 +581,7 @@ The group command prints moved, pending, and failed members by staff name.
 A retry of the selected destination reuses the group transition ID.
 The refusal watcher skips members whose staff rows are busy.
 The watcher resolves refusing owners from the staff authority and live registry records.
+The watcher reads the staff authority only if a refusing session has an account and stops if that read fails.
 The owner lookup checks the PID and start time and skips the account inventory.
 An automatic move does not wait for a busy row; that member's move fails at once.
 The next refusal pass after the row is free moves that member to the group account.

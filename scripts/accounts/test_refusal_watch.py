@@ -5097,6 +5097,15 @@ class RefusalWatchTests(unittest.TestCase):
         self.assertEqual(owners, [{"session_id": "unit", "name": "owner unit",
                                   "config_dir": str(accounts.account_dir("claude1"))}])
 
+    def test_refusal_owners_skip_authority_when_no_refusing_session_has_an_account(self) -> None:
+        refusing = self.owner("refusing")
+        refusing["config_dir"] = str(self.home / "unconfigured-account")
+        _ = self.owner("healthy")
+        with patch.object(staff, "snapshot", side_effect=OSError("fixture SSH failure")) as authority:
+            owners = refusal_watch.live_owners(only=frozenset({"refusing"}))
+        self.assertEqual(owners, [])
+        authority.assert_not_called()
+
     def test_refusal_owners_use_authority_and_exclude_ineligible_processes(self) -> None:
         for identity in ("fixture-worker", "fixture-retired", "fixture-legacy", "fixture-unstaffed"):
             _ = self.owner(identity)
