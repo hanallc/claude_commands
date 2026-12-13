@@ -3790,6 +3790,8 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
     outcome = ExitCode.OK
     launch_account = ((worker_panes.DestinationWorkerAccount(account) if account else
                        worker_panes.ConfiguredWorkerAccount.CURRENT) if isinstance(account, str) else account)
+    # The result list at the end shows only the selected workers.
+    listed = only
     observed = _read_workers(holder, record, only=only, scanned=runs)
     states = observed.states
     workers_held = quota_state.no_worker_mode()
@@ -4110,7 +4112,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
     if report is None:
         if outcome == ExitCode.OK:
             print(f"{holder.name}: workers {'restored' if changed else 'unchanged'}")
-        for result in _finished_worker_results(holder, record, held_runs):
+        for result in _finished_worker_results(holder, record, held_runs, only=listed):
             print(f"{result.worker}: phase {result.phase}; dispatch {result.dispatch_id}; reply {result.reply_path or 'unavailable'}")
     return outcome
 
@@ -4154,10 +4156,14 @@ class FinishedWorkerResult:
     finished_at: float
 
 
-def _finished_worker_results(holder: staff.StaffRow, record: staff.StaffSnapshot,
-                             runs: Iterable[Path]) -> list[FinishedWorkerResult]:
-    """List completed passes in open phases without changing the recorder."""
-    wanted = {str(row.id).encode(): row for row in record.find(kind="worker", parent=holder.id)}
+def _finished_worker_results(holder: staff.StaffRow, record: staff.StaffSnapshot, runs: Iterable[Path], *,
+                             only: frozenset[StaffId] | Literal["all"] = "all") -> list[FinishedWorkerResult]:
+    """List completed passes in open phases without changing the recorder.
+
+    A restore of selected workers lists only their passes (List 2730).
+    """
+    wanted = {str(row.id).encode(): row for row in record.find(kind="worker", parent=holder.id)
+              if only == "all" or row.id in only}
     results: dict[tuple[Path, str], FinishedWorkerResult] = {}
     for run in runs:
         try:
