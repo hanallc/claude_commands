@@ -3542,6 +3542,62 @@ if not changed.exists():
         self.assertEqual(self.gates[0].present, frozenset({"alpha", "beta", "delta"}))
         self.assertTrue(all(call.present == frozenset({"alpha", "delta"}) for call in self.gates[1:]))
 
+    def fail_validation_while(self, marker: str, *, span: str) -> None:
+        """Fail the push validation with a cargo-mend warning while the tested tree holds the marker file."""
+        self.push = "validate_and_push"
+        self.production_doc(merge_tests_line=f"- **Merge tests:** `{GROUP_GATE}`", change_review=self.review)
+        write_stdlib_tool(self.bin / "validate_and_push.sh", VALIDATION_STUB + f"""
+if Path({marker!r}).is_file() and not (state / "validation-green").exists():
+    print("=== STEP: cargo-mend (in-repo build) ===", flush=True)
+    print("warning: `pub` is broader than this nested module boundary", flush=True)
+    print(" --> {span}:5:1", flush=True)
+    print("summary: 1 mend warning", flush=True)
+    print("!!! VALIDATION FAILED at step: cargo-mend (in-repo build) !!!", flush=True)
+    raise SystemExit(1)
+""")
+
+    def test_a_push_validation_failure_in_one_row_returns_that_row_and_the_rest_merge(self) -> None:
+        # Group 52 (Dec 13): a cargo-mend warning in the row's own file stopped the group at adding_entries.
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2)
+        self.fail_validation_while(beta.path, span=beta.path)
+
+        with self.gate(lambda _: self.red()):
+            _ = self.batch(alpha, beta)
+
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.SENT_BACK)
+        self.assert_group_entries(alpha)
+        group = self.group()
+        self.assertIs(group.step, merge_group_record.Step.DONE)
+        returned, = group.returns
+        self.assertEqual((returned.row.commit, returned.receipt, returned.requested), (beta.commit, beta.commit, False))
+        self.assertIn("The push validation failed in the files of this row: ", returned.detail)
+        self.assertIn(f"send beta: phase 2 ({beta.commit[:12]})", self.last_batch_output)
+        with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+            self.assertEqual(land_runs.last_results()[beta.commit]["state"], "returned")
+            self.assertEqual(land_queue.read_items(), [])
+
+    def test_a_requested_return_at_adding_entries_takes_the_row_out(self) -> None:
+        # Group 52 (Dec 13): a failure in no row's own files stops the group at adding_entries.
+        # The line then asks it to return beta; the next run returns beta there and merges alpha.
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2)
+        self.fail_validation_while(beta.path, span="src/shared.txt")
+
+        with self.gate(lambda _: self.red()):
+            stopped = self.batch(alpha, beta)
+            self.assertEqual(stopped.returncode, 1, self.last_batch_output)
+            self.assertIs(self.group().step, merge_group_record.Step.ADDING_ENTRIES)
+            with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+                _ = land_queue.return_member("beta 2")
+            _ = (self.state / "validation-green").write_text("", encoding="utf-8")
+            _ = self.batch(alpha, beta, approve=False)
+
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.SENT_BACK)
+        self.assert_group_entries(alpha)
+        returned, = self.group().returns
+        self.assertEqual((returned.row.commit, returned.requested), (beta.commit, True))
+
     def test_refused_merge_record_returns_one_row_and_merges_the_rest(self) -> None:
         alpha = self.row("alpha", 1)
         beta = self.row("beta", 2, names_item=False)
