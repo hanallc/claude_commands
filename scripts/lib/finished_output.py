@@ -46,6 +46,7 @@ from scripts.mac_test.mirror_root import MacMirrorRoot
 from scripts.worktree import worktree_records
 
 if TYPE_CHECKING:
+    from scripts.build_queue import admission_records
     from scripts.lint import tmp_sweep
 
 
@@ -720,6 +721,60 @@ def form_folder_locks(path: Path, *, reserve_name: bool = False,
                     os.close(doc_lock)
 
 
+@dataclass(frozen=True)
+class WaitingStepsUnread:
+    """The published queue view did not answer, so a waiting step can use any folder."""
+
+    reason: str
+
+
+type WaitingSteps = tuple[admission_records.WaitingStep, ...] | WaitingStepsUnread
+
+
+@lru_cache(maxsize=1)
+def _published_waiting_steps(view: Path, _stamp: tuple[int, int]) -> WaitingSteps:
+    from scripts.build_queue import admission_protocol, queue_snapshot
+
+    try:
+        return tuple(queue_snapshot.read_view_snapshot(view.parent).reading.view.waiting)
+    except admission_protocol.AdmissionUnavailable as error:
+        return WaitingStepsUnread(f"the build queue view is unreadable: {removal_guard.single_line(error)}")
+
+
+def waiting_steps() -> WaitingSteps:
+    """Read the waiting build steps from the published queue view. No view means that nothing waits."""
+    from scripts.build_queue import queue_snapshot
+    from scripts.buildlog import store
+
+    view = store.root() / "admission" / queue_snapshot.VIEW_NAME
+    try:
+        info = view.stat()
+    except FileNotFoundError:
+        return ()
+    except OSError as error:
+        return WaitingStepsUnread(f"the build queue view is unreadable: {removal_guard.single_line(error)}")
+    # The service replaces the view file, so a new file has a new stamp.
+    return _published_waiting_steps(view, (info.st_ino, info.st_mtime_ns))
+
+
+def waiting_step_use(path: Path, steps: WaitingSteps) -> str:
+    """Name a waiting build step whose checkout builds in the folder, in a child or in a parent (item 2795)."""
+    if isinstance(steps, WaitingStepsUnread):
+        return steps.reason
+    folder = path.resolve()
+    for step in steps:
+        if not step.folder:
+            continue
+        try:
+            outputs = recorded_output_names(Path(step.folder))
+        except (OSError, ValueError, git_files.GitFilesError) as error:
+            return f"cannot read the output of waiting step pid {step.pid}: {removal_guard.single_line(error)}"
+        for output in outputs:
+            if output == folder or folder in output.parents or output in folder.parents:
+                return f"waiting step pid {step.pid} builds {step.folder} in {output}"
+    return ""
+
+
 def form_folder_use(path: Path, guard: removal_guard.RemovalGuard,
                     uses: Mapping[str, TargetUse] | None = None, *,
                     platform: str = sys.platform,
@@ -727,6 +782,7 @@ def form_folder_use(path: Path, guard: removal_guard.RemovalGuard,
                     check_hold: Callable[[str], bool] = whole_folder_build_held,
                     read_linux_uses: Callable[[Sequence[str]], Mapping[str, TargetUse]] = process_uses,
                     read_mac_use: Callable[[Path], TargetUse | BuildProcessScanUnavailable | NoBuildProcessUse] = mac_build_process_use,
+                    read_waiting: Callable[[], WaitingSteps] = waiting_steps,
                     ) -> str:
     """Give the reason that a whole build folder stays.
 
@@ -755,6 +811,8 @@ def form_folder_use(path: Path, guard: removal_guard.RemovalGuard,
         return ""
     if check_hold(target):
         return "a build hold protects this folder"
+    if use := waiting_step_use(path, read_waiting()):
+        return use
     if not process_paths_checked:
         root = path.resolve()
         paths = tmp_sweep.removal_process_paths(str(root))
@@ -927,6 +985,48 @@ def remove_finished_output(path: Path, *, parent: build_folders.AuthorizedRemova
         return remove_listed_output(plan.rows[path], guard, parent=parent, check_use=form_folder_use)
     except (OSError, removal_guard.Refused, ValueError, conf.Unusable) as error:
         return removal_guard.Kept(removal_guard.single_line(error))
+
+
+HAND_REMOVAL_REASON = "removal by hand"
+
+
+def _containing_form(path: Path, root: Path) -> tuple[Path, build_folders.FolderForm] | None:
+    for folder in (path, *path.parents):
+        if not folder.is_relative_to(root) or folder == root:
+            return None
+        form = build_folders.parse_resolved_form(folder, root)
+        if isinstance(form, (build_folders.WorktreeOutput, build_folders.BuildCopy,
+                             build_folders.MainOutput, build_folders.CiOutput)):
+            return folder, form
+    return None
+
+
+def hand_removal_use(path: Path) -> str:
+    """Give the reason that one path under the build root stays out of a removal by hand.
+
+    The checks are the sweep's checks. An empty reason lets the path go. The check removes nothing.
+    """
+    try:
+        guard = removal_guard.read()
+        root = guard.root.resolve()
+        found = _containing_form(path, root)
+        if found is None:
+            return "the path is in no build folder form"
+        folder, form = found
+        if isinstance(form, build_folders.WorktreeOutput) and not build_folders.worktree_removed(
+                form, copy_record.worktree_root()):
+            return "the worktree still exists, so its next phase builds here"
+        if folder != path:
+            return form_folder_use(path, guard)
+
+        def check_use(target: Path, guard: removal_guard.RemovalGuard) -> str:
+            return staff_home_output_use(target, guard.root) or form_folder_use(target, guard)
+
+        result = check_whole_folder(guard, path, removal_guard.ListMode.PRINT_ONLY, HAND_REMOVAL_REASON,
+                                    check_use=check_use)
+    except (OSError, removal_guard.Refused, ValueError, conf.Unusable) as error:
+        return removal_guard.single_line(error)
+    return result.reason if isinstance(result, removal_guard.Kept) else ""
 
 
 @dataclass(frozen=True)

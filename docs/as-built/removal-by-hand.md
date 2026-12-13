@@ -23,9 +23,9 @@ Each row is for review only: `removal_guard` never removes a `pass_end` row.
 
 This procedure applies when nate or a showrunner gives the yes. A showrunner approves a written list of exact paths. Each path on the list must lose no work: it has no uncommitted change, and each commit in it is on main. A path that fails this check goes to nate for review.
 
-## The four checks
+## The five checks
 
-Do all four checks for each path. If one check fails, keep the folder and tell the showrunner.
+Do all five checks for each path. If one check fails, keep the folder and tell the showrunner.
 
 1. **Typed path.** A session types the exact path in one command. Use no pattern, no glob, no variable, no script and no background job.
 2. **Real path.** `realpath <path>` prints the same path. No part of the path is a link.
@@ -36,6 +36,11 @@ Do all four checks for each path. If one check fails, keep the folder and tell t
      - the run log proves that no fix step ran on the copy;
      - the owner of the worktree says that the worktree does not need the content of the copy.
    - When `return-copy` failed, refused or withheld a fix, the folder stays until the third case applies.
+5. **Sweep checks.** For a path under the build root, run `~/.claude/scripts/lib/py ~/.claude/scripts/lint/sweep.py hand-check <path>`.
+   The command runs the sweep's checks and removes nothing. Exit 0 lets the path go. Exit 1 prints why the path stays.
+   - An output stays while its worktree exists, because the next phase of the unit builds there.
+   - A path stays while a waiting build step builds in it, in a child or in a parent (item 2795).
+   - A path stays while a lease, a Cargo lock, a build hold or a live process uses it.
 
 ## The yes
 
@@ -53,7 +58,8 @@ Each removal adds one line to `~/.local/state/removal-lists/by-hand.log` on the 
 4. the result of check 2 (`realpath same`);
 5. the result of check 3 (`owner <pid> ended`, or the run id that ended);
 6. the result of check 4 (`return-copy ok`, `no fix step: <log path>`, or `owner said not needed: <who, when>`);
-7. who typed the removal (the session name);
-8. who gave the yes, and when.
+7. the result of check 5 (`hand-check ok`, or `outside the build root`);
+8. who typed the removal (the session name);
+9. who gave the yes, and when.
 
-Write the line in its own command, before the removal command. Remove the folder only when all four results pass.
+Write the line in its own command, before the removal command. Remove the folder only when all five results pass.

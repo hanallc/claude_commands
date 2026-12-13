@@ -9931,5 +9931,73 @@ class RunnerTargetDirTests(SweepCase):
         self.assertIn("does not go with", errors.getvalue())
 
 
+class WaitingStepUseTests(unittest.TestCase):
+    """Item 2795: a waiting build step keeps its output out of each removal."""
+
+    @staticmethod
+    def step(folder: str) -> admission_records.WaitingStep:
+        return admission_records.WaitingStep(4242, "fixture", "unit", "nextest", folder, 0, admission_records.GIB,
+                                             admission_records.ReadyForAdmission(), unit="unit")
+
+    def test_a_waiting_step_keeps_its_output_and_the_folders_around_it(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary).resolve() / "assembly" / "f022before"
+            (output / "debug").mkdir(parents=True)
+            steps = (self.step("/fixture/worktrees/hana/assembly/f022before"),)
+            with mock.patch.object(finished_output, "recorded_output_names", return_value=(output,)):
+                for folder in (output, output / "debug", output.parent):
+                    with self.subTest(folder=folder):
+                        self.assertIn("waiting step pid 4242", finished_output.waiting_step_use(folder, steps))
+                self.assertEqual(finished_output.waiting_step_use(output.parent.parent / "other", steps), "")
+
+    def test_an_unread_queue_view_keeps_the_folder(self) -> None:
+        unread = finished_output.WaitingStepsUnread("the build queue view is unreadable: fixture")
+        self.assertEqual(finished_output.waiting_step_use(Path("/fixture"), unread), unread.reason)
+
+    def test_no_published_view_means_that_nothing_waits(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.dict(os.environ, {"BUILDLOG_DIR": temporary}):
+            self.assertEqual(finished_output.waiting_steps(), ())
+
+    def test_the_folder_use_check_names_the_waiting_step(self) -> None:
+        guard = cast(removal_guard.RemovalGuard, object())
+        with mock.patch.object(finished_output, "waiting_step_use", return_value="waiting step pid 4242 builds x"):
+            reason = finished_output.form_folder_use(Path("/fixture/output"), guard, platform="linux",
+                                                     check_hold=lambda _: False, read_waiting=lambda: ())
+        self.assertEqual(reason, "waiting step pid 4242 builds x")
+
+
+class HandCheckTests(unittest.TestCase):
+    """Item 2795: sweep.py hand-check runs the sweep's checks before a removal by hand."""
+
+    def test_an_output_whose_worktree_exists_stays(self) -> None:
+        guard = mock.Mock(root=Path("/build"))
+        form = build_folders.WorktreeOutput("hana", "assembly", "f022before")
+        with (mock.patch.object(removal_guard, "read", return_value=guard),
+              mock.patch.object(build_folders, "parse_resolved_form", return_value=form),
+              mock.patch.object(build_folders, "worktree_removed", return_value=False)):
+            reason = finished_output.hand_removal_use(Path("/build/hana/assembly/f022before"))
+        self.assertEqual(reason, "the worktree still exists, so its next phase builds here")
+
+    def test_the_command_prints_the_reason_and_exits_1(self) -> None:
+        printed = io.StringIO()
+        with (mock.patch.object(finished_output, "hand_removal_use", return_value="waiting step pid 1 builds x"),
+              mock.patch.object(os.path, "realpath", side_effect=str), redirect_stdout(printed)):
+            status = sweep.main(["hand-check", "/build/hana/assembly/f022before"])
+        self.assertEqual(status, 1)
+        self.assertEqual(printed.getvalue(), "keep /build/hana/assembly/f022before: waiting step pid 1 builds x\n")
+
+    def test_the_command_lets_a_free_path_go(self) -> None:
+        printed = io.StringIO()
+        with (mock.patch.object(finished_output, "hand_removal_use", return_value=""),
+              mock.patch.object(os.path, "realpath", side_effect=str), redirect_stdout(printed)):
+            status = sweep.main(["hand-check", "/build/hana/assembly/f022before"])
+        self.assertEqual(status, 0)
+        self.assertIn("may remove", printed.getvalue())
+
+    def test_a_relative_path_is_refused(self) -> None:
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(sweep.main(["hand-check", "build/hana"]), 2)
+
+
 if __name__ == "__main__":
     _ = unittest.main()

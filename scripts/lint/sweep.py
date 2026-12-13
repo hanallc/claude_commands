@@ -14,6 +14,7 @@ Use --target-dir to assess one named folder.
 Use --floor-only to omit workspace assessment.
 Use --dry-run to print the assessment without writing a list.
 Use rebuilds --days N to report cold rebuild costs from the recorded history.
+Use hand-check <path> before a removal by hand: exit 0 lets the path go, exit 1 prints why it stays.
 """
 
 from __future__ import annotations
@@ -5509,6 +5510,22 @@ def _rebuild_causes(steps: Sequence[RebuildStep], events: Sequence[SweepRemoval]
     return cold
 
 
+def hand_check_main(argv: list[str]) -> int:
+    """Run the sweep's checks on one typed path under the build root. Remove nothing."""
+    if len(argv) != 1 or not argv[0].startswith("/"):
+        print("usage: sweep.py hand-check <absolute path>", file=sys.stderr)
+        return 2
+    path = Path(argv[0])
+    if os.path.realpath(path) != str(path):
+        print(f"keep {path}: the path is not its real path")
+        return 1
+    if reason := finished_output.hand_removal_use(path):
+        print(f"keep {path}: {reason}")
+        return 1
+    print(f"may remove {path}: no sweep check keeps it")
+    return 0
+
+
 def rebuilds_main(argv: list[str]) -> int:
     lint_settings = conf.read("lint")
     if len(argv) != 2 or argv[0] != "--days" or not argv[1].isdigit() or int(argv[1]) <= 0:
@@ -5963,6 +5980,8 @@ def main(argv: list[str]) -> int:
         return switch_removal_list()
     if argv and argv[0] == "rebuilds":
         return rebuilds_main(argv[1:])
+    if argv[:1] == ["hand-check"]:
+        return hand_check_main(argv[1:])
     if argv[:1] == ["--unused-folders"]:
         return unused_folders_main(argv[1:])
     if argv[:1] == [MAC_FLOOR_WORKER_FLAG]:
