@@ -2436,12 +2436,20 @@ def remove_trees(owner: str, repo: RepositoryScope = ALL_REPOSITORIES, *,
     workspaces = owned_workspaces(owner, scope)
     failures: list[str] = []
     failure_type: type[CopyError] = CopyError
+    local_clones: set[Path] = set()
+    if isinstance(retirement, OrdinaryCopyRemoval) and OWNER.fullmatch(owner):
+        try:
+            local_clones.update(owner_clone_paths(owner, include_removals=True))
+        except OSError as error:
+            failures.append(str(error))
     try:
         owned_mirrors = owned_remote_mirrors(owner, scope)
     except CopyError as error:
         failures.append(str(error))
         failure_type = RemoteMirrorKept
         owned_mirrors = []
+    local_hosts = {"localhost", host_name()} if local_clones else set[str]()
+    local_clones.difference_update(Path(mirror.path) for mirror in owned_mirrors if mirror.host in local_hosts)
     with ExitStack() as locks:
         mirrors: list[RemoteMirror] = []
         for mirror in owned_mirrors:
@@ -2475,7 +2483,15 @@ def remove_trees(owner: str, repo: RepositoryScope = ALL_REPOSITORIES, *,
             except (CopyError, OSError, subprocess.SubprocessError) as error:
                 failures.append(str(error))
                 failure_type = RemoteMirrorKept
+        for tree in sorted(local_clones):
+            try:
+                remove_unregistered_clone(tree, owner, scope)
+            except (CopyError, OSError, ValueError, scratch.ScratchError, subprocess.SubprocessError) as error:
+                failures.append(" ".join(str(error).splitlines()))
+                failure_type = RemoteMirrorKept
         for tree, record in workspaces:
+            if tree in local_clones:
+                continue
             try:
                 with workspace_removal_guard(tree, record) as validate:
                     def rescue_selected() -> None:
@@ -3106,19 +3122,23 @@ def mac_clone_processes() -> dict[int, process_start.Started | process_start.Zom
     return found
 
 
-def owner_clone_paths(owner: str) -> Iterator[Path]:
+def owner_clone_paths(owner: str, *, include_removals: bool = False) -> Iterator[Path]:
     """List only paths with the selected owner's clone name prefix."""
     from scripts.lib import session_folder
+    from scripts.mac_test import floor_claims
 
     selected = copy_owner(checked_owner(owner))
     directories = [copy_record.root()]
     if (root := session_folder.session_root()) is not None:
         directories.extend(directory for directory in root.iterdir() if directory.is_dir() and not directory.is_symlink())
+    suffix = floor_claims.MIRROR_REMOVAL_SUFFIX
     for directory in directories:
-        if isinstance(selected, RoleCopyOwner):
-            yield from directory.glob(clone_owner_prefix(selected.name) + "*")
-            continue
-        for path in directory.glob("clone-*.*"):
+        pattern = clone_owner_prefix(selected.name) + "*" if isinstance(selected, RoleCopyOwner) else "clone-*.*"
+        paths = {path for path in directory.glob(pattern) if path.is_dir() or path.is_symlink()}
+        if include_removals:
+            paths.update(path.with_name(path.name[1:-len(suffix)])
+                         for path in directory.glob("." + pattern + suffix))
+        for path in paths:
             saved, _, _ = path.name.removeprefix("clone-").partition(".")
             if OWNER.fullmatch(saved) and copy_owner(saved) == selected:
                 yield path
@@ -3922,7 +3942,10 @@ def recover_mirror_stage(tree: Path, pending: dict[str, object], parent: build_f
 
 
 def _read_checked_mirror_record(parent: build_folders.AuthorizedRemovalParent, name: str) -> dict[str, object]:
-    return cast(dict[str, object], json.loads(parent.read_file(name)))
+    raw = cast(object, json.loads(parent.read_file(name)))
+    if not isinstance(raw, dict):
+        raise ValueError(f"{parent.path / name}: invalid mirror record")
+    return cast(dict[str, object], raw)
 
 
 def _require_unclaimed_mirror(tree: Path, canonical: Path, current: Path, raw: dict[str, object],
@@ -4060,7 +4083,7 @@ def _clear_leased_fetch(tree: Path, path: Path, stage: Path, descriptors: tuple[
             raise CopyError(f"{path}: guarded fetch cleanup refused")
 
 
-def mirror_remove(args: CopyArguments) -> int:
+def mirror_remove(args: CopyArguments, *, clone_scope: RepositoryScope | None = None) -> int:
     from scripts.mac_test import floor_claims
 
     started = time.monotonic()
@@ -4068,9 +4091,17 @@ def mirror_remove(args: CopyArguments) -> int:
     tree = floor_claims.mirror_local_path(args.path)
     try:
         with worker_lifecycle.operation_deadline(deadline=started + allowance):
-            return remove_leased_mirror(tree, args)
+            return remove_leased_mirror(tree, args, clone_scope=clone_scope)
     except worker_lifecycle.OperationDeadlineExpired as error:
         raise CopyError(f"{tree}: busy; {error}") from error
+
+
+def remove_unregistered_clone(tree: Path, owner: str, scope: RepositoryScope) -> None:
+    lock = remote_registry() / (remote_key("localhost", str(tree)) + ".lease")
+    with _remote_mirror_lock("localhost", lock) as state:
+        if state is file_lock.LockResult.BUSY:
+            raise BusyRemoteMirror(f"{tree}: busy; {_remote_lease_holder(lock)}")
+        _ = mirror_remove(CopyArguments(host="localhost", path=str(tree), owner=owner), clone_scope=scope)
 
 
 def mirror_removal_location(tree: Path) -> tuple[Path, Path | UseConfiguredValue]:
@@ -4223,7 +4254,40 @@ def probe_mirror_removal(tree: Path, parent: build_folders.AuthorizedRemovalPare
             raise CopyError(f"{tree}: busy; a mirror lease, claim, or process is active") from error
 
 
-def remove_leased_mirror(tree: Path, args: CopyArguments) -> int:
+def require_ended_clone_lease(tree: Path, parent: build_folders.AuthorizedRemovalParent, owner: str) -> None:
+    """Check the lease while the caller holds the folder lock."""
+    try:
+        fields = build_folders.folder_lease_fields(tree, parent=parent)
+    except (OSError, ValueError) as error:
+        raise CopyError(f"{tree}: cannot read the clone lease: {error}") from error
+    unit = fields.get("unit")
+    if not isinstance(unit, str) or copy_owner(unit) != copy_owner(owner):
+        raise CopyError(f"{tree}: the clone lease belongs to another owner")
+    if fields.get("released") is True:
+        return
+    pid = fields.get("pid")
+    if type(pid) is not int or pid <= 0 or fields.get("released", False) is not False:
+        raise CopyError(f"{tree}: the clone lease does not prove that its holder ended")
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return
+    except (OSError, OverflowError):
+        raise CopyError(f"{tree}: cannot prove that clone lease holder {pid} ended") from None
+    raise CopyError(f"{tree}: clone lease holder {pid} is still active")
+
+
+def _release_mirror_clone(tree: Path, parent: build_folders.AuthorizedRemovalParent) -> None:
+    from scripts.mac_test import floor_claims
+
+    released = build_folders.release_removed_folder(tree, parent=parent)
+    if released not in (build_folders.FolderPairRelease.RELEASED, build_folders.FolderPairRelease.PAIR_ABSENT):
+        raise CopyError(f"{tree}: {released.value}")
+    for lock in (floor_claims.mirror_lock_path(tree), floor_claims.record_lock_path(tree)):
+        parent.unlink(lock.name)
+
+
+def remove_leased_mirror(tree: Path, args: CopyArguments, *, clone_scope: RepositoryScope | None = None) -> int:
     from scripts.lib import scratch
     from scripts.mac_test import floor_claims
 
@@ -4235,6 +4299,8 @@ def remove_leased_mirror(tree: Path, args: CopyArguments) -> int:
             return 0
         enclosing, outer_name = opened.enter_context(_mirror_lease_parent(tree, parent))
         in_scratch = parent.path == copy_record.root().resolve()
+        if clone_scope is not None and not (in_scratch or scratch.in_session_folder(parent.canonical(tree))):
+            raise CopyError(f"{tree}: the clone is outside the scratch and session folders")
         mode = MirrorRemovalMode.CHECK if args.check else MirrorRemovalMode.REMOVE
         if mode is MirrorRemovalMode.REMOVE:
             try:
@@ -4248,6 +4314,12 @@ def remove_leased_mirror(tree: Path, args: CopyArguments) -> int:
                  else _hold_checked_mirror_lease(tree, parent, enclosing, outer_name))
         with lease, mirror_metadata_locks(tree, parent=parent, mode=mode, mirror_host=args.host) as claims:
             check_mirror_removal(tree, parent)
+            if clone_scope is not None:
+                registry = remote_registry()
+                for host in {"localhost", host_name()}:
+                    with suppress(FileNotFoundError):
+                        _ = (registry / (remote_key(host, args.path) + ".json")).lstat()
+                        return 0
             if args.cleanup_token or args.cleanup_machine:
                 from scripts.production import staff
 
@@ -4283,19 +4355,35 @@ def remove_leased_mirror(tree: Path, args: CopyArguments) -> int:
                                 raise MirrorClaimRefused(tree) from None
                             case floor_claims.NoMatchingClaim():
                                 pass
-                        raw = _read_checked_mirror_record(parent, authority.name)
+                        try:
+                            raw = _read_checked_mirror_record(parent, authority.name)
+                        except FileNotFoundError as error:
+                            raise CopyError(f"{tree}: no mirror marker or removal record") from error
                     current = git_files.directory_path(child.directory)
             _require_unclaimed_mirror(tree, parent.canonical(tree), current, raw, claims,
                                       floor_claims.MirrorIdentity(args.host, args.path))
             marker_owner = raw.get("owner")
+            repository, session = args.repository, args.session
+            if clone_scope is not None:
+                repo_name, session_name = raw.get("repo"), raw.get("session")
+                if (raw.get("kind") != "remote-mirror" or not isinstance(repo_name, str)
+                        or not isinstance(session_name, str) or not session_name):
+                    raise CopyError(f"{tree}: invalid clone marker")
+                repository, session = repo_name, session_name
+                selected_repository = SelectedRepository(repository)
+                _ = repository_scope(selected_repository)
             if (not isinstance(marker_owner, str) or copy_owner(marker_owner) != copy_owner(args.owner)
-                    or raw.get("repo") != args.repository):
+                    or raw.get("repo") != repository):
                 raise CopyError(f"{tree}: remote mirror belongs to another owner or repository")
+            if isinstance(clone_scope, SelectedRepository) and clone_scope.name != repository:
+                print(f"kept {tree}: repository {repository} is outside the selected scope")
+                return 0
             if args.check:
                 return 0
             if parent.contains(authority.name):
                 pending = _read_checked_mirror_record(parent, authority.name)
                 recover_mirror_stage(tree, pending, parent)
+            task_clone = False
             if parent.contains(tree.name):
                 info = parent.check_entry(tree.name)
                 if owner_source is None or not os.path.samestat(info, owner_source):
@@ -4314,11 +4402,15 @@ def remove_leased_mirror(tree: Path, args: CopyArguments) -> int:
                 task_clone = (isinstance(task, copy_record.Registered)
                               and task.fields.get("test_hana_clone") is True
                               and (in_scratch or session_folder and task.fields.get("clone_path") == str(location)))
+                if clone_scope is not None and not clone_path:
+                    raise CopyError(f"{tree}: clone path differs from the marker")
                 if clone_path:
-                    if (not task_clone or not isinstance(task, copy_record.Registered)
+                    if clone_scope is not None and isinstance(task, copy_record.NotRegistered):
+                        task_clone = True
+                    elif (not task_clone or not isinstance(task, copy_record.Registered)
                             or (task.fields.get("clone_path"), task.fields.get("clone_repository"),
                                 task.fields.get("clone_session"), raw.get("session"))
-                            != (str(location), args.repository, args.session, args.session)
+                            != (str(location), repository, session, session)
                             or copy_owner(str(task.fields.get("clone_owner", ""))) != copy_owner(args.owner)):
                         raise CopyError(f"{tree}: clone registration changed")
                 gate = (scratch.read_checked_task_record(parent, copy_record.TEMPORARY_GATE_RECORD)
@@ -4327,31 +4419,39 @@ def remove_leased_mirror(tree: Path, args: CopyArguments) -> int:
                     raise CopyError(gate.reason)
                 if not os.path.samestat(info, parent.check_entry(tree.name)):
                     raise CopyError(f"{tree}: mirror changed after the owner check")
-                build_folders.write_checked_removal_text(parent, authority.name, json.dumps(raw) + "\n")
-                if isinstance(gate, copy_record.Registered) and gate.task.startswith("gate:"):
-                    with parent.enclosing_parent() as enclosing:
-                        check_mirror_removal(tree.parent, enclosing)
-                        scratch.remove_marked(tree.parent, removal_parent=enclosing,
-                                              expected_source=os.fstat(parent.directory), reserved_stage=gate_stage)
-                    if freed:
-                        record_mirror_removal(tree, freed)
-                    return 0
+                with ExitStack() as clone_locks:
+                    if clone_scope is not None:
+                        idle = clone_locks.enter_context(scratch.removal_lock(
+                            location, parent=parent, reserved_stage=parent.canonical(stage)))
+                        if not idle:
+                            raise CopyError(f"{tree}: busy; the clone folder lock is held")
+                        require_ended_clone_lease(tree, parent, args.owner)
+                    build_folders.write_checked_removal_text(parent, authority.name, json.dumps(raw) + "\n")
+                    if isinstance(gate, copy_record.Registered) and gate.task.startswith("gate:"):
+                        with parent.enclosing_parent() as enclosing:
+                            check_mirror_removal(tree.parent, enclosing)
+                            scratch.remove_marked(tree.parent, removal_parent=enclosing,
+                                                  expected_source=os.fstat(parent.directory), reserved_stage=gate_stage)
+                        if freed:
+                            record_mirror_removal(tree, freed)
+                        return 0
+                    if task_clone:
+                        scratch.remove_marked(location, removal_parent=parent, expected_source=info,
+                                              reserved_stage=parent.canonical(stage))
+                    else:
+                        _remove_mirror_tree(tree, raw, parent, expected=info, reserved_stage=stage)
                 if task_clone:
-                    scratch.remove_marked(location, removal_parent=parent, expected_source=info,
-                                          reserved_stage=parent.canonical(stage))
-                    released = build_folders.release_removed_folder(tree, parent=parent)
-                    if released not in (build_folders.FolderPairRelease.RELEASED,
-                                        build_folders.FolderPairRelease.PAIR_ABSENT):
-                        raise CopyError(f"{tree}: {released.value}")
-                    for lock in (floor_claims.mirror_lock_path(tree), floor_claims.record_lock_path(tree)):
-                        parent.unlink(lock.name)
-                else:
-                    _remove_mirror_tree(tree, raw, parent, expected=info, reserved_stage=stage)
+                    _release_mirror_clone(tree, parent)
                 if freed and not parent.contains(tree.name):
                     record_mirror_removal(tree, freed)
             if parent.contains(scratch.removal_mark(tree).name) or parent.contains(scratch.cargo_removal_mark(tree).name):
                 scratch.remove_marked(parent.canonical(tree), removal_parent=parent,
                                       reserved_stage=parent.canonical(stage))
+            if clone_scope is not None:
+                if not task_clone:
+                    _release_mirror_clone(tree, parent)
+                _ = scratch.release(tree)
+                print(f"removed {tree}")
             parent.unlink(authority.name)
     return 0
 
