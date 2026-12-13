@@ -76,4 +76,3 @@ def _kb_fields(text: str) -> dict[str, int]:
         if len(words) == 2 and words[1] == "kB":
             fields[name] = int(words[0])
     return fields
-

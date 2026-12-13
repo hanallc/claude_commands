@@ -2538,6 +2538,61 @@ class LedgerTests(CostFixture):
             book.refresh_gate_start(self.settings, now + 60)
         self.assertEqual(book.path.read_bytes(), saved)
 
+    def test_gate_booking_continues_when_a_peer_reserves_during_refresh(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'stopped')
+        folder = self.root / 'staging'
+        self.book.stage_gate_start(folder, self.settings, self.start)
+        book = ledger.CostLedger(folder)
+        peer = ledger.CostLedger(folder)
+        pending = ledger.GateReservation('pending', self.start, self.start + 3600, Decimal(1), Decimal(0),
+                                         instance_type='m7a.4xlarge', region='us-east-2')
+        store.append_line(book.launch_history_path, {'result': 'finished', 'time': self.start, 'attempt': 'earlier'})
+
+        def reserve_peer(*_args: object, **_kwargs: object) -> object:
+            self.assertIsInstance(peer.reserve_gate(self.settings, replace(pending, attempt='peer')), ledger.GateReserved)
+            return cast(object, mock.DEFAULT)
+
+        with book.gate_booking_transaction(self.settings, clock=lambda: self.start) as transaction:
+            with mock.patch.object(book, 'publish_gate_start', wraps=book.publish_gate_start, side_effect=reserve_peer):
+                transaction.saved_charges(self.settings)
+            self.assertIsInstance(transaction.reserve_gate(self.settings, pending), ledger.GateReserved)
+        self.assertIsNotNone(book.read_gate_booking('peer'))
+        self.assertIsNotNone(book.read_gate_booking(pending.attempt))
+
+    def test_gate_worker_repeats_spending_checks_after_a_peer_launch(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'stopped')
+        peer = ledger.GateReservation('peer', self.start, self.start + 3600, Decimal(1), Decimal(0),
+                                       instance_type='m7a.4xlarge', region='us-east-2')
+        with self.book.transaction() as state:
+            state.gate_reservations.append(peer)
+        pending = replace(peer, attempt='pending')
+        price = ledger.CostLedger.priced_reservation_breach
+
+        for step in ('reserve', 'recheck'):
+            with self.subTest(step=step):
+                folder = self.root / step
+                self.book.stage_gate_start(folder, self.settings, self.start)
+                book = ledger.CostLedger(folder)
+                if step == 'recheck':
+                    self.assertIsInstance(book.reserve_gate(self.settings, pending), ledger.GateReserved)
+
+                def append_launch(*_args: object, **_kwargs: object) -> object:
+                    if not book.launch_history_path.exists():
+                        store.append_line(book.launch_history_path, {'result': 'launched', 'time': self.start + 1,
+                            'attempt': peer.attempt, 'instance_type': 'c7a.8xlarge'})
+                    return cast(object, mock.DEFAULT)
+
+                with (book.gate_booking_transaction(self.settings) as transaction,
+                      mock.patch.object(ledger.CostLedger, 'priced_reservation_breach', wraps=price,
+                                        side_effect=append_launch) as check):
+                    if step == 'reserve':
+                        self.assertIsInstance(transaction.reserve_gate(self.settings, pending), ledger.GateReserved)
+                    else:
+                        self.assertEqual(transaction.check_launch_booking(self.settings, pending.attempt, self.start), '')
+                    self.assertEqual(check.call_count, 2)
+
     def test_migrated_launch_recheck_keeps_the_booking_charge_position(self) -> None:
         now = self.start + 3600
         self.inventory(self.start)

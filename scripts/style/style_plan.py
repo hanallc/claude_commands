@@ -4500,7 +4500,11 @@ def _follow_note_line(note: Mapping[str, object]) -> str:
         return render(message.KEPT_FOR_OPEN_BUILD, ticket=text(outcome["ticket"]))
     if "declaration" not in outcome:
         return f"follow {finding_id} {path}:{line}: {json.dumps(answer, sort_keys=True)}"
-    declaration = style_next_adapter.reply_declaration(outcome["declaration"])
+    subject = outcome["declaration"]
+    if status == "declaration_removed" and isinstance(subject, str):
+        return render(message.REMOVED, declaration=subject,
+                      reason=style_ledger.DeclarationGone(text(note["tip"])))
+    declaration = style_next_adapter.reply_declaration(subject)
     evidence = (_follow_outside_refusal(note["outside_refusal"])
                 if status == "outside_rename_unresolved" or outcome.get("evidence") == "outside_rename_not_proven"
                 else style_ledger.NoOutsideEvidence())
