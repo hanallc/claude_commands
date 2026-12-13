@@ -2027,10 +2027,10 @@ def take(session: Session, shot: Shot, final: Path) -> Result:
     shot = resolve_face(session, shot, target)
     phases["resolve_ms"] = elapsed_ms(start)
 
-    selected_fit = shot.mode == "fit" and target is not None and target.entity in {
+    selected_fit = shot.mode == "fit" and target is not None and {
         row["entity"]
         for row in session.brp.query({"data": {}, "filter": {"with": [SELECTED]}})
-    }
+    } == {target.entity}
     move_key = (shot.mode, target.entity if target else None, shot.yaw, shot.pitch, shot.margin,
                 shot.focus, shot.radius, selected_fit)
     start = time.perf_counter()

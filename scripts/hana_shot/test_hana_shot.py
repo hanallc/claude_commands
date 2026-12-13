@@ -702,6 +702,20 @@ class FaceShotTests(HanaShotTest):
         self.assertEqual(self.fake.camera_radius, self.fake.g_fit_radius)
         self.assertEqual(len(self.fake.methods("brp_extras/screenshot")), 1)
 
+    def test_face_fit_uses_animate_to_fit_for_a_target_in_a_multi_selection(self) -> None:
+        self.fake.named_entities[0]["components"][hana_shot.SELECTED] = {}
+        self.fake.named_entities.append({"entity": 102, "components": {NAME: "Other", hana_shot.SELECTED: {}}})
+        self.fake.fit_moves_camera = True
+        result = self.shot("--target", "name:Panel", "--face", "+z", "--margin", "0.2")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        [event] = self.fit_events()
+        self.assertEqual(event["target"], 101)
+        self.assertAlmostEqual(cast(float, event["yaw"]), math.pi / 4)
+        self.assertAlmostEqual(cast(float, event["pitch"]), -math.asin(1 / math.sqrt(3)))
+        self.assertEqual(event["margin"], 0.2)
+        self.assertEqual(self.fake.methods("hana/invoke_command"), [])
+
     def test_selected_fit_captures_when_g_already_holds_the_view(self) -> None:
         self.fake.named_entities[0]["components"][hana_shot.SELECTED] = {}
         self.fake.camera_radius = self.fake.g_fit_radius
