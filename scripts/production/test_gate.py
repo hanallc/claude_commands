@@ -1979,7 +1979,7 @@ gate.run_gate_suites = fail_suites
         with (mock.patch.dict(self.environment, {"BUILDLOG_PREPARED_COPY": str(self.checkout),
                                                  FAST_TRACK_IMPORTS: json.dumps([path]),
                                                  "GATE_PYTHON": sys.executable}),
-              mock.patch.object(copies, "take_prepared_gate_handoff", return_value=True),
+              mock.patch.object(caller_env, "take_prepared_gate_handoff", return_value=True),
               mock.patch.object(gate, "current_gate_placement", return_value=placed("natedev"))):
             result = self.run_gate("--tests-only")
         output = result.stdout + result.stderr

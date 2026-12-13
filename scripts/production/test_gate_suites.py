@@ -1341,7 +1341,7 @@ write_process(Path(os.environ["BUILDLOG_PROC"]), os.getpid(), parent=os.getppid(
         ):
             output = io.StringIO()
             with (self.subTest(arguments=arguments), mock.patch.dict(os.environ, environment, clear=True),
-                  mock.patch.object(copies, "take_prepared_gate_handoff", return_value=True),
+                  mock.patch.object(caller_env, "take_prepared_gate_handoff", return_value=True),
                   mock.patch.object(gate, "nightly_owner", return_value="fixture"),
                   contextlib.redirect_stdout(output), contextlib.redirect_stderr(output)):
                 self.assertEqual(gate.main([*arguments, "--repo", str(self.checkout)]), 0, output.getvalue())

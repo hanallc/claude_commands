@@ -2380,7 +2380,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                 local_grant: LocalGateAssignment | NoLocalGateGrant, selected: AllModules | SelectedModules | NamedModules,
                 imports: tuple[str, ...],
                 time_limit: gate_record.GateTimeLimit | gate_record.NoGateTimeLimit | gate_record.ReadGateTimeLimit) -> GateRun:
-    from scripts.build_queue.queue_place import HeldReservation
+    from scripts.build_queue.queue_place import HeldReservation, suite_scope_prefix
     from scripts.build_queue.step_estimator import TYPE_PEAKS_FILE
     from scripts.build_queue.step_estimator import read_measures
     from scripts.build_queue.step_estimator import type_check_reservation_mib
@@ -2492,8 +2492,6 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
             raise GateRefused(str(error)) from error
     if isinstance(time_limit, gate_record.NoGateTimeLimit):
         print(f"Gate time limit disabled: {time_limit.reason}", flush=True)
-    from scripts.build_queue.queue_place import suite_scope_prefix
-    scope_prefix = suite_scope_prefix() if needs_shared_slots else []
     state_directory = gate_state_dir() if shared else gate_parent
     timings_path = state_directory / "module_seconds.json"
     timings = machine.module_seconds.copy() if isinstance(machine, WholeMachine) else read_measures(timings_path)
