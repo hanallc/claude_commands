@@ -1874,7 +1874,7 @@ def step_job(step: str, pid: int | admission_records.PidNotRecorded, proc: Path 
         return NotGateStep()
     if not isinstance(pid, int):
         return pid
-    return gate_job_from_process(step, proc / str(pid), start_time=start_time)
+    return gate_job_from_process(step, proc / str(pid), start_time=start_time, include_landing=True)
 
 
 def job_step(job: StepJobReading, step: str) -> str:
@@ -5582,7 +5582,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             reason = admission_records.blocking_wait_phrase(waiter.reason, numbered_waiters, follower_place=numbered_place,
                                                             blocker_places=blocker_places)
         elif isinstance(cause, admission_records.NeedsMemory) and not isinstance(cause.attempt, admission_records.RetryAfterMemoryStop):
-            reason = local_memory_wait_text(need, free)
+            reason = local_memory_wait_text(gib(need), free)
         else:
             reason = reason_phrase(waiter.reason, numbered_waiters)
         job = NotGateStep() if ci_label else local_job(waiter)
@@ -6026,6 +6026,7 @@ def main(argv: Sequence[str]) -> int:
     schedule = scheduled_runs.ScheduledRuns()
     timeline: scheduled_runs.Timeline | scheduled_runs.TimelineUnavailable | None = None
     timeline_refresh = None
+    timeline_due = False
     report_sections: ReportSections | charts.IndexUnavailable = charts.IndexUnavailable("Report is not ready.")
     report_costs: aws_costs.AwsCosts | None = None
     limit_refresh = limits_view.LimitsRefresh(configuration.report_refresh_seconds, configuration.token_dump_seconds)
@@ -6059,20 +6060,26 @@ def main(argv: Sequence[str]) -> int:
             report_costs = aws_costs.read_saved_costs(int(time.time()))
             last_refresh_request = requested
             next_report_at = now + configuration.report_refresh_seconds
+        # Keep the refresh due while the previous read is pending.
+        timeline_due |= refresh_report
+        completed = None
+        if timeline_refresh is not None and timeline_refresh.done():
+            completed, timeline_refresh = timeline_refresh, None
         try:
-            if refresh_report:
+            if timeline_due and timeline_refresh is None:
+                timeline_due = False
                 if args.once:
                     timeline = schedule.refresh(datetime.now(UTC))
-                elif timeline_refresh is None:
+                else:
                     timeline_refresh = scheduled_runs.start_refresh(schedule, datetime.now(UTC))
-            if timeline_refresh is not None and timeline_refresh.done():
-                timeline = timeline_refresh.result()
-                timeline_refresh = None
+            if completed is None and timeline_refresh is not None and timeline_refresh.done():
+                completed, timeline_refresh = timeline_refresh, None
+            if completed is not None:
+                timeline = completed.result()
                 refresh_report = True
         except Exception as error:
             print(f"Scheduled runs: {error}", file=sys.stderr)
             timeline = {"error": "Scheduled runs are unavailable."}
-            timeline_refresh = None
             refresh_report = True
         if refresh_report:
             report = report_file(report_sections, report_costs, timeline)

@@ -439,6 +439,12 @@ class RegistrationTests(RegistrationFixture):
 
 
 @final
+class RefusalQuestionTitleTests(unittest.TestCase):
+    def test_refusal_title_allows_periods_before_the_question_mark(self) -> None:
+        title = "Can the U.S. build run?"
+        self.assertEqual(registration.check_refusal_question(title), title)
+
+
 class QuestionIdentityTests(RegistrationFixture):
     asker_id: staff.StaffId = staff.StaffId("")
     issues: Path = Path()

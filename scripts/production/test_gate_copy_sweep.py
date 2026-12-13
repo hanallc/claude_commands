@@ -83,7 +83,7 @@ class NightlyCopySweepTests(unittest.TestCase):
                       mock.patch.object(gate, "gate_suite_target", return_value=nullcontext("natedev")),
                       mock.patch.object(gate, "run_gate_suites", return_value=gate.GateRun((), 0, 0, tests_reused=True)),
                       mock.patch.object(gate, "gate_state_dir", return_value=Path(checkout)),
-                      mock.patch.object(gate, "push_nightly_result"),
+                      mock.patch.object(nightly_run, "send_push"),
                       mock.patch.object(gate, "_sweep_nightly_build_folders") as sweep,
                       redirect_stderr(io.StringIO()) as output):
                     self.assertEqual(gate.main(arguments), expected_status)
@@ -128,7 +128,7 @@ class NightlyCopySweepTests(unittest.TestCase):
                   mock.patch.object(gate, "gate_suite_target", side_effect=place),
                   mock.patch.object(gate, "run_gate_suites", return_value=gate.GateRun((), 0, 0, tests_reused=True)),
                   mock.patch.object(gate, "gate_state_dir", return_value=repo),
-                  mock.patch.object(gate, "push_nightly_result"),
+                  mock.patch.object(nightly_run, "send_push"),
                   mock.patch.object(gate, "_sweep_nightly_build_folders") as sweep,
                   nightly_child_process(child)):
                 self.assertEqual(gate.main(["--nightly", "--merge-branch", "fixture", "--unit", str(merge),
@@ -148,7 +148,7 @@ class NightlyCopySweepTests(unittest.TestCase):
               mock.patch.object(gate, "nightly_owner", return_value="fixture"),
               mock.patch.object(gate, "checked_gate_target", return_value="natedev"),
               mock.patch.object(gate, "gate_state_dir", return_value=root / "state"),
-              mock.patch.object(gate, "push_nightly_result"),
+              mock.patch.object(nightly_run, "send_push"),
               mock.patch.object(gate, "report_nightly_red"),
               mock.patch.object(nightly_run, "tell_not_run"),
               mock.patch.object(gate, "run_gate_suites", return_value=result,

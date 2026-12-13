@@ -1902,6 +1902,19 @@ runpy.run_path(str(script), run_name='__main__')
         self.assertIn("inspected showrunner/unit-one: permission prompt", result.stdout)
         self.assertEqual([item["to"] for item in self.prompt_followups()], ["user"])
 
+    def test_a_call_from_before_the_live_process_started_is_not_a_prompt(self) -> None:
+        """rca 261211-1: a restart stopped queue at a Poll, and its resumed process sat idle at the composer."""
+        transcript = self.projects / "project" / "204f532d-a97a-59e7-a6a7-caf86af3f5ee.jsonl"
+        _ = transcript.write_text(tool_call("Poll", {}, START - 300))
+        record_path = self.sessions / f"{self.unit_one_pid}.json"
+        record = cast(dict[str, object], json.loads(record_path.read_text()))
+        _ = record_path.write_text(json.dumps({**record, "startedAt": (START - 60) * 1000}))
+        self.panes["unit-one"].update(agent_status="idle", pane=SCROLLED_VIEW)
+        result = self.tick(START)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("permission prompt", result.stdout)
+        self.assertEqual(self.prompt_followups(), [])
+
     def test_a_helper_call_in_an_idle_session_is_not_a_prompt(self) -> None:
         """A helper in the background runs its tools while the session is idle."""
         transcript = self.projects / "project" / "204f532d-a97a-59e7-a6a7-caf86af3f5ee.jsonl"

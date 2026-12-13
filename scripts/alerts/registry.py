@@ -48,6 +48,12 @@ class LinuxAlias:
 
 
 @dataclass(frozen=True)
+class ConfigText:
+    file: str
+    key: str
+
+
+@dataclass(frozen=True)
 class DutyRoute:
     """The existing setting that names the duty for this alert."""
 
@@ -83,7 +89,7 @@ class Alert:
     name: str
     starts: str | LinuxAlias
     threshold: tuple[Part, ...]
-    goes_to: str | LinuxAlias | DutyRoute
+    goes_to: str | LinuxAlias | ConfigText | DutyRoute
     repeats: tuple[Part, ...]
     clears: str
     program: str
@@ -126,9 +132,15 @@ class Configs:
         return next((entry.alias for entry in workstations if entry.platform == "linux"), "—")
 
 
-def row_text(value: str | LinuxAlias, configs: Configs) -> str:
+def row_text(value: str | LinuxAlias | ConfigText, configs: Configs) -> str:
     if isinstance(value, LinuxAlias):
         return value.before + configs.linux_alias + value.after
+    if isinstance(value, ConfigText):
+        settings = configs.file(value.file)
+        if settings is None:
+            return "—"
+        found = settings.origin(value.key, str)
+        return "—" if isinstance(found, conf.UnavailableValue) else found.value
     return value
 
 
@@ -242,6 +254,9 @@ SECTIONS: tuple[Section, ...] = (
               "/etc/nixos/modules/linux/gpu-watch.nix"),
         Alert(8, "Setup check", "A setup step nix cannot declare fails", _fixed("Every 24 h · Mac 8 h"), "Desktop",
               _fixed("When the list changes"), "Check passes", "/etc/nixos/modules/common/setup-check.nix"),
+        Alert(71, "Mac leftovers", "A Mac cleanup leaves processes that did not end", NONE,
+              "unrouted-alerts duty", _fixed("Once per set of processes"), "A person ends them",
+              "scripts/mac_test/leftover_alert.py"),
         Alert(9, "Mac battery", "No alert exists", NONE, "—", NONE, "—", "—",
               Missing("No program watches the Mac battery.", "A Mac on battery runs down with no notice.",
                       "Add a battery check with a phone notice to the Mac setup check."), Switch.LOCKED),
@@ -360,6 +375,10 @@ SECTIONS: tuple[Section, ...] = (
         Alert(69, "AWS page read failed", "An AWS read on the page fails", NONE,
               DutyRoute("aws_target", "notification_recipient"), _fixed("One group per publish"), "Next good read",
               "scripts/alerts/aws_reads.py"),
+        Alert(70, "AWS launch problem", "AWS refuses a test run for a cause other than no capacity",
+              NONE, DutyRoute("aws_target", "notification_recipient"), _fixed("Once per open cause"),
+              "bob clears the line",
+              "scripts/aws_target/launch_watch.py"),
     )),
     Section("Accounts and keys", (
         Alert(29, "Low quota", "An account is near its limit", (Setting("showrunners", "threshold_percent", Unit.PERCENT),),

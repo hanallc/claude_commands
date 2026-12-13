@@ -12,6 +12,7 @@ SEND_ABSENT_EXIT = 8
 EXIT: dict[Outcome, int] = {"sent": 0, "skipped": 0, "queued": 1, "failed": 3, "refused": 2, "held": 4, "replaced": 0, "kept": 0, "pending": 5, "retry": SEND_RETRY_EXIT, "closed": SEND_CLOSED_EXIT, "absent": SEND_ABSENT_EXIT}
 OUTCOME_HEADERS: dict[str, Outcome] = {outcome.upper(): outcome for outcome in EXIT}
 HANDOFF_HEADER = "SEND_HANDOFF: "
+HANDOFF_UNREAD = "the earlier copy has durable acceptance but its handoff is unreadable"
 
 
 class HandoffWait(StrEnum):
@@ -58,7 +59,7 @@ def handoff_wait(header: OutcomeHeader) -> HandoffWait | None:
         case "kept":
             return header.wait or HandoffWait.HELD
         case "skipped":
-            if header.wait in (HandoffWait.RESUME, HandoffWait.BATCH):
+            if header.wait in (HandoffWait.RESUME, HandoffWait.BATCH, HandoffWait.QUEUED):
                 return header.wait
         case "queued":
             return HandoffWait.QUEUED

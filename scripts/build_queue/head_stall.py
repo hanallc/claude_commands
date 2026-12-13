@@ -151,11 +151,14 @@ def last_admission(times: Path, settings: conf.ConfigRead) -> float:
             row = cast(object, json.loads(line))
         except ValueError:
             continue
-        if isinstance(row, dict):
-            fields = cast(dict[str, object], row)
-            value, need = fields.get("admitted_at"), fields.get("need")
-            if isinstance(value, (int, float)) and isinstance(need, int) and need > 0:
-                return float(value)
+        if not isinstance(row, dict):
+            continue
+        fields = cast(dict[str, object], row)
+        if fields.get("kind") != "admitted":
+            continue
+        value, need = fields.get("admitted_at"), fields.get("need")
+        if isinstance(value, (int, float)) and isinstance(need, int) and need > 0:
+            return float(value)
     return 0.0
 
 

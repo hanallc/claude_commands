@@ -26,7 +26,10 @@ from scripts.build_queue import admission_client as client, admission_protocol a
 from scripts.build_queue.admission_test_support import only_admitted
 from scripts.build_queue.admission_jobs import GateJobNotRecorded, StepJob
 from scripts.lib.release_waiter import LocalReleaseEvents
-from scripts.build_queue.admission_test_support import AdmissionFixture
+from scripts.build_queue.placement_test_support import (
+    PlacementFixture, local_candidate, mac_linux_and_natedev_request,
+)
+from scripts.build_queue.queue_fixture import write_process
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import affected_modules, checkpoint_gate, gate
 from scripts.lint.memory_test_support import write_config_fixture
@@ -37,6 +40,7 @@ from scripts.lib.git_test_support import fixture_git_environment
 from scripts.test_times import gate_record
 from scripts.production.gate_modules import GateRefused, discover_test_modules, test_module_name
 from scripts.lib.checkout_test_support import copy_runtime
+from scripts.production.gate_test_support import prepared_gate_main
 from scripts.production.gate_test_support import SUITE_MODULE, gate_suites, install_test_runner, seal_runtime, wait_for_file
 from scripts.production.gate_suites_test_support import GateSuitesFixture
 from scripts.production.test_gate_default_placement import placed
@@ -323,8 +327,8 @@ class MergeGateSuitesTests(GateSuitesFixture):
         self.assertEqual(signals, [(process.pid, signal.SIGTERM), (process.pid, signal.SIGKILL), (process.pid, 0)])
         self.assertIn("limit 2 s; elapsed 3.000 s; running modules: hooks/test_busy.py", report)
         self.assertIn("message/test_red.py", report)
-        self.assertIn("Traceback (most recent call last):\nAssertionError: fixture failure", report)
-        self.assertIn("partial module output", report)
+        self.assertIn("  Traceback (most recent call last):\n  AssertionError: fixture failure", report)
+        self.assertIn("--- hooks/test_busy.py stopped ---\n  partial module output", report)
         self.assertEqual(job.killed_for, report.split("\n", 1)[0])
         run = gate.GateRun((failed,), 3, 0, time_limit_report=report)
         self.assertFalse(run.passed)
@@ -1038,6 +1042,19 @@ class MergeGateSuitesTests(GateSuitesFixture):
         self.assertIn("hooks/test_first.py exit=1 seconds=", output.getvalue())
         self.assertNotIn("Rerun alone", output.getvalue())
 
+    @gate_suites("hooks")
+    def test_whole_machine_indents_module_output_in_live_and_summary_reports(self) -> None:
+        self.write(self.checkout / "scripts/hooks/test_first.py", "print('first line\\n\\nsecond line')\nraise SystemExit(1)\n")
+        with mock.patch.dict(os.environ, self.environment), contextlib.redirect_stdout(io.StringIO()) as output:
+            run = gate.run_suites(self.checkout, machine=gate.WholeMachine())
+
+        self.assertFalse(run.passed, output.getvalue())
+        block = "--- hooks/test_first.py exit=1 ---\n  first line\n  \n  second line\n"
+        live, end, summary = output.getvalue().partition("\n--- end module failure ---\n")
+        self.assertTrue(end, output.getvalue())
+        self.assertIn(block, live)
+        self.assertIn(block, summary)
+
     @gate_suites("lib", "hooks")
     def test_named_modules_use_the_build_hold_and_repository_run_limit(self) -> None:
         checkout = self.root / "named-modules"
@@ -1108,7 +1125,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
 
                 self.admission.allow_next_start()
                 os.environ["BUILDLOG_UNIT"] = "fixture-unit"
-                code = gate.main(["--tests-only", "--repo", str(checkout),
+                code = prepared_gate_main(["--tests-only", "--repo", str(checkout),
                                   "--module", "hooks/test_first.py", "--module", "lib/test_second.py"])
             finally:
                 for grant in occupied:
@@ -1139,7 +1156,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
                                                  side_effect=AssertionError("unexpected cloud route")))
             for name in ("PassedTreeLedger", "record_gate_run"):
                 _ = blocked.enter_context(mock.patch.object(gate, name, side_effect=AssertionError(name)))
-            code = gate.main(["--tests-only", "--repo", str(self.checkout),
+            code = prepared_gate_main(["--tests-only", "--repo", str(self.checkout),
                               "--module-time-limit-s", "0.000001",
                               "--module", "hooks/test_first.py", "--module", "lib/test_second.py"])
         self.assertEqual(code, 1, output.getvalue())
@@ -1177,6 +1194,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
         with (mock.patch.dict(os.environ, {**self.environment, "BUILDLOG_UNIT": "natemerge", "TMPDIR": str(self.root),
                                           "BUILDLOG_PREPARED_COPY": str(self.checkout)}),
               mock.patch.object(copies, "take_prepared_gate_handoff", return_value=True),
+              mock.patch.object(gate, "checked_gate_target", return_value="natedev"),
               mock.patch.object(client, "admit", wraps=client.admit) as admit,
               mock.patch.object(gate, "start_gate_job", side_effect=start_module),
               mock.patch.object(gate, "finish_gate_job", side_effect=finish_module),
@@ -1192,46 +1210,142 @@ class MergeGateSuitesTests(GateSuitesFixture):
         self.assert_gate_released()
 
     @gate_suites("lib")
-    def test_named_modules_use_the_parent_reservation_in_a_custom_state_folder(self) -> None:
+    def test_named_modules_require_the_live_parent_placement(self) -> None:
         self.supply_jobserver(b"A")
         preamble = """
-from unittest.mock import patch
-from scripts.build_queue import admission_client
-from scripts.copies import copies
-patch.object(copies, "take_prepared_gate_handoff", return_value=True).start()
-patch.object(admission_client, "admit", side_effect=AssertionError("child requested admission")).start()
-patch.object(gate, "shared_cpu_pool", side_effect=AssertionError("child requested a CPU slot")).start()
+from scripts.build_queue import admission_records
+from scripts.build_queue.queue_fixture import write_process
+
+start = admission_records.process_start_time(os.getpid())
+assert start is not None
+write_process(Path(os.environ["BUILDLOG_PROC"]), os.getpid(), parent=os.getppid(), start=start)
 """
-        with AdmissionFixture(state_dir=self.root / "custom-state") as admission, admission.serving():
-            environment = {**self.environment, "ADMISSION_SOCKET": str(admission.socket_path), "TMPDIR": str(self.root)}
-            self.assertNotEqual(admission.state_dir, Path(environment["BUILDLOG_DIR"]) / "admission")
-            with (mock.patch.dict(os.environ, environment),
-                  contextlib.redirect_stdout(io.StringIO()),
-                  gate.gate_reservation(self.checkout, self.root, gate.BuildHoldWait()) as parent,
-                  gate.shared_cpu_pool() as pool):
+        with PlacementFixture() as admission:
+            self.assertNotEqual(admission.state_dir, Path(self.environment["BUILDLOG_DIR"]) / "admission")
+            request = mac_linux_and_natedev_request(admission)
+            pid = os.getpid()
+            start = admission_records.process_start_time(pid)
+            assert start is not None
+            write_process(admission.proc.path, pid, start=start)
+            owner = placement.SubmittingOwner(admission.server.host, pid, start)
+            request = replace(request, owner=owner, run=wire.RunIdentity(pid, start),
+                              constraints=replace(request.constraints, candidates=(local_candidate(admission),)))
+            granted, = admission.connect(request).replies()
+            assert isinstance(granted, wire.LocalPlacementGranted), granted
+            environment = {**self.environment, "ADMISSION_SOCKET": str(admission.socket_path),
+                           "BUILDLOG_PROC": str(admission.proc.path), "TMPDIR": str(self.root)}
+            command = [*self.gate_command(preamble=preamble), "--affected", "--repo", str(self.checkout),
+                       "--module", "lib/test_second.py"]
+
+            def run(child: dict[str, str]) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(command, cwd=self.root, env=child, capture_output=True, text=True,
+                                      check=False, timeout=TEST_HANG_GUARD_SECS)
+
+            with (admission.serving(), mock.patch.dict(os.environ, environment),
+                  contextlib.redirect_stdout(io.StringIO()), gate.shared_cpu_pool() as pool):
                 assert isinstance(pool, gate.SharedCPUPool)
                 self.assertIsInstance(pool.try_acquire(), gate.SharedCPUSlot)
-                self.assertEqual(self.jobserver_tokens(), b"")
-                reservations = admission.caller_reservations()
-                self.assertEqual(len(reservations), 1)
-                child = parent.child_environment(os.environ)
-                child["BUILDLOG_PREPARED_COPY"] = str(self.checkout)
+                parent = gate.LocalGateAssignment(granted.grant, owner, self.root / "placement.cgroup")
+                child = dict(environment)
+                parent.mark_children(child)
                 for key, value in (("BUILDLOG_JOBSERVER_FIFO", str(self.root / "other-pool")),
                                    ("ADMISSION_SOCKET", str(admission.socket_dir / "other.sock"))):
                     with self.subTest(shared_resource_override=key):
-                        result = subprocess.run(
-                            [*self.gate_command(preamble=preamble), "--affected", "--repo", str(self.checkout),
-                             "--module", "lib/test_second.py"],
-                            cwd=self.root, env={**child, key: value}, capture_output=True, text=True,
-                            check=False, timeout=TEST_HANG_GUARD_SECS)
+                        result = run({**child, key: value})
                         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertEqual(admission.caller_reservations(), reservations)
+                self.assertEqual(list(admission.caller_reservations()), [request.episode])
                 self.assertEqual(self.jobserver_tokens(), b"")
-                parent.status = 0
+
+                admission.release(granted.grant)
+                stale = run(child)
+                self.assertEqual(stale.returncode, 1, stale.stdout + stale.stderr)
+                self.assertIn("The parent gate reservation is stale or unavailable", stale.stderr)
+
+                admission.allow_next_start()
+                with gate.gate_reservation(self.checkout, self.root, gate.BuildHoldWait()) as unplaced:
+                    refused = run(unplaced.child_environment(environment))
+                    self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+                    self.assertIn("The parent reservation has no current queue placement", refused.stderr)
+                    unplaced.status = 0
             self.assertTrue(admission.callers_released())
         self.assertEqual(self.jobserver_tokens(), b"A")
         starts = [(event["suite"], event["module"]) for event in self.module_events() if event["event"] == "start"]
         self.assertEqual(starts, [("lib", "test_second.py"), ("lib", "test_second.py")])
+
+    def check_nested_guest_gate(self, location: gate.GateBoxParent | gate.MacLinuxGuestGateParent) -> None:
+        self.write(self.checkout / "scripts/hooks/test_first.py", SUITE_MODULE + '''
+    def test_nested_gate(self):
+        import subprocess
+
+        runtime = state.parent / "tools"
+        program = (
+            "import sys\\n"
+            "sys.path.insert(0, sys.argv[1])\\n"
+            "from unittest import mock\\n"
+            "from scripts.production import gate\\n"
+            "with mock.patch.object(gate, 'is_gate_guest', return_value=sys.argv[2] == 'guest'):\\n"
+            "    raise SystemExit(gate.main(sys.argv[3:]))\\n"
+        )
+        for host, parent, expected in (
+            ("guest", os.environ["GATE_GUEST_PARENT_PID"], 0),
+            ("workstation", os.environ["GATE_GUEST_PARENT_PID"], 1),
+            ("guest", str(os.getpid()), 1),
+        ):
+            with self.subTest(host=host, parent=parent):
+                environment = {**os.environ, "GATE_GUEST_PARENT_PID": parent}
+                result = subprocess.run(
+                    [str(runtime / "scripts/lib/py"), "-IB", "-c", program, str(runtime), host,
+                     "--repo", str(Path.cwd()), "--tests-only", "--module", "lib/test_second.py"],
+                    cwd=runtime, env=environment, capture_output=True, text=True, check=False,
+                    timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                if expected:
+                    self.assertIn("REFUSED: The guest gate parent is stale or unavailable", result.stderr)
+''')
+        selected = gate.NamedModules(("scripts/hooks/test_first.py",))
+        server = self.admission.server
+        with (mock.patch.dict(os.environ, self.environment, clear=True),
+              mock.patch.object(server, "handle_request", wraps=server.handle_request) as requests,
+              contextlib.redirect_stdout(io.StringIO())):
+            run = gate.run_suites(self.checkout, selected=selected, machine=gate.WholeMachine(),
+                                  suite_location=location,
+                                  time_limit=gate_record.NoGateTimeLimit("fixture"))
+        self.assertTrue(run.passed, run.jobs)
+        requests.assert_not_called()
+        starts = [(event["suite"], event["module"]) for event in self.module_events() if event["event"] == "start"]
+        self.assertCountEqual(starts, [("hooks", "test_first.py"), ("lib", "test_second.py")])
+
+    @gate_suites("hooks", "lib")
+    def test_aws_guest_reuses_the_parent_placement_for_a_nested_gate(self) -> None:
+        root = self.root / "aws-gate"
+        root.mkdir()
+        self.check_nested_guest_gate(gate.GateBoxParent(root))
+
+    @gate_suites("hooks", "lib")
+    def test_mac_linux_guest_reuses_the_parent_placement_for_a_nested_gate(self) -> None:
+        root = self.root / "mac-linux-gate"
+        root.mkdir()
+        self.check_nested_guest_gate(gate.MacLinuxGuestGateParent(root, Path(self.environment["HOME"])))
+
+    @gate_suites("lib")
+    def test_prepared_gate_runs_all_three_modes_for_another_repository(self) -> None:
+        _ = self.git(self.checkout, "remote", "set-url", "origin", str(self.root / "hana.git"))
+        environment = {**self.environment, "BUILDLOG_PREPARED_COPY": str(self.checkout)}
+        for arguments, expected in (
+            (["--tests-only"], "lib: OK"),
+            (["--affected", "--full"], "lib: OK"),
+            (["--types-only", "--merge-branch", "main"], "basedpyright: OK"),
+        ):
+            output = io.StringIO()
+            with (self.subTest(arguments=arguments), mock.patch.dict(os.environ, environment, clear=True),
+                  mock.patch.object(copies, "take_prepared_gate_handoff", return_value=True),
+                  mock.patch.object(gate, "nightly_owner", return_value="fixture"),
+                  contextlib.redirect_stdout(output), contextlib.redirect_stderr(output)):
+                self.assertEqual(gate.main([*arguments, "--repo", str(self.checkout)]), 0, output.getvalue())
+                self.assertIn(expected, output.getvalue())
+        starts = [row["module"] for row in self.module_events() if row["event"] == "start"]
+        self.assertCountEqual(starts, ["test_first.py", "test_second.py"] * 2)
+        self.assertEqual(len([call for call in self.calls() if call["tool"] == "basedpyright"]), 1)
 
     def test_a_named_module_needs_tests_only(self) -> None:
         with contextlib.redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit):
