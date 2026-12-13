@@ -1891,6 +1891,22 @@ runpy.run_path(str(script), run_name='__main__')
         self.assertEqual([item["to"] for item in self.prompt_followups()], ["user"])
         self.assertFalse(any(item["key"].endswith(":bump") for item in self.sent()))
 
+    def test_the_usage_limit_menu_is_no_permission_prompt(self) -> None:
+        """rca 261212-1: herdr reads the weekly limit menu as blocked; it got a prompt alert and an rca case."""
+        transcript = self.projects / "project" / "204f532d-a97a-59e7-a6a7-caf86af3f5ee.jsonl"
+        stamp = datetime.fromtimestamp(START - 60, ZoneInfo("UTC")).isoformat().replace("+00:00", "Z")
+        limit = "You've hit your weekly limit · resets Dec 15, 12am (America/New_York)"
+        _ = transcript.write_text(tool_call("Bash", DELETE_CALL, START - 600) + tool_result() + json.dumps({
+            "type": "assistant", "uuid": "limit-entry", "timestamp": stamp, "isApiErrorMessage": True,
+            "error": "rate_limit", "message": {"model": "<synthetic>", "content": [{"type": "text", "text": limit}]},
+            "apiErrorParams": {"rate_limit_info": {"rateLimitType": "seven_day"}}}) + "\n")
+        self.panes["unit-one"].update(agent_status="blocked", pane=(
+            f"{limit}\n\n What do you want to do?\n\n ❯ 1. Stop and wait for limit to reset\n   2. Upgrade your plan\n"))
+        result = self.tick(START)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("permission prompt", result.stdout)
+        self.assertEqual(self.prompt_followups(), [])
+
     def test_a_prompt_in_a_scrolled_view_is_blocked_by_its_waiting_call(self) -> None:
         """admin-console, Nov 25: its view was scrolled up, so the screen hid the dialog for 5 h."""
         transcript = self.projects / "project" / "204f532d-a97a-59e7-a6a7-caf86af3f5ee.jsonl"
