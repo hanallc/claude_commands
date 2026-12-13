@@ -4494,7 +4494,9 @@ class CostLedger:
         return self._read('account_summary')
 
     def read_box_hours_evidence(self, start: int, end: int) -> LedgerEvidence:
-        """Read the account and the closed boxes in the UTC hours window."""
+        """Read closed boxes in the UTC hours window when the archive exists."""
+        if not _GateBookingHistory(self.directory).path.is_file():
+            return self.read_snapshot()
         return self._read('report', box_hours=(start, end))
 
     def read_spend_evidence(self, settings: SpendingSettings, now: int) -> LedgerEvidence:
