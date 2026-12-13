@@ -322,12 +322,17 @@ class RefusalWatchTests(unittest.TestCase):
         self.reading(SOURCE_LOGIN, 0)
         self.reading(TARGET_LOGIN, 1, reset=NOW + timedelta(days=1))
 
-    def read_session_registry(self, *, dependencies: Callable[[Path], None] | None = None,
-                              observe: Callable[[], list[status_sessions.SessionRecord]] | None = None,
+    def read_session_registry(self, *,
+                              directory: Path | session_records.ConfiguredRegistryDirectory =
+                                  session_records.CONFIGURED_REGISTRY_DIRECTORY,
+                              dependencies: Callable[[Path], None] | None = None,
                               for_session: str | None = None, deadline: float = math.inf,
+                              single_scan: bool = False, process_deadline: float = math.inf,
+                              observe: Callable[[], list[status_sessions.SessionRecord]] | None = None,
                               ) -> status_sessions.RegistryRead:
-        del for_session, deadline
-        directory = status_sessions.sessions_dir()
+        del for_session, deadline, single_scan, process_deadline
+        if isinstance(directory, session_records.ConfiguredRegistryDirectory):
+            directory = status_sessions.sessions_dir()
         try:
             _ = tuple(directory.iterdir())
         except OSError:
