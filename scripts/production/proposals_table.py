@@ -106,9 +106,19 @@ def proposed_improvement(line: str) -> Row | None:
     return Row('plan backlog', BACKLOG_FILE.sub('', match['title']), match['date'], REVIEW_STATE)
 
 
-@lru_cache(maxsize=128)
 def proposed_improvements(path: Path, revision: record_store.FileStamp) -> tuple[Row, ...]:
-    """Read proposed rows from the index for the requested ledger revision."""
+    """Check ledger access and return the proposed rows for its revision."""
+    with path.open('rb', buffering=0) as ledger:
+        if record_store.status_stamp(os.fstat(ledger.fileno())) != revision:
+            raise record_store.ReviewSourceRevisionChanged(str(path))
+        rows = _indexed_proposed_improvements(path, revision)
+    if record_store.file_stamp(path) != revision:
+        raise record_store.ReviewSourceRevisionChanged(str(path))
+    return rows
+
+
+@lru_cache(maxsize=128)
+def _indexed_proposed_improvements(path: Path, revision: record_store.FileStamp) -> tuple[Row, ...]:
     saved = record_store.load_review_source_index(path, IMPROVEMENT_INDEX, revision)
     if not isinstance(saved, record_store.ReviewSourceIndex):
         rows: list[Row] = []
