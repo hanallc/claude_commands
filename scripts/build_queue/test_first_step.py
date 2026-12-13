@@ -637,12 +637,17 @@ class FirstStepTests(unittest.TestCase):
                     + f"kind.{local}=local\nplatform.{local}=linux\nenabled.{local}=on\n"
                     + f"lanes.{local}.claude_commands={lanes}\n")
                 with mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": ""}):
-                    for mode in ("--nightly", "--tests-only"):
-                        with self.subTest(mode=mode):
-                            args = gate.GateArguments(command=(*GATE_COMMAND[:2], mode))
-                            selected = gate.gate_placement_targets(args, source)
-                            self.assertEqual(selected.names, (scaler, "mac-linux", local))
-                            self.assertEqual(selected.exclusions, ())
+                    for mode, prepared in (("--nightly", True), ("--tests-only", True), ("--tests-only", False)):
+                        with self.subTest(mode=mode, prepared=prepared):
+                            args = gate.GateArguments(command=(*GATE_COMMAND[:2], mode),
+                                                      prepared_copy=prepared and mode != "--nightly")
+                            selected = gate.gate_placement_targets(args, source, prepare_handoff=mode == "--nightly")
+                            if prepared:
+                                self.assertEqual(selected.names, (scaler, "mac-linux", local))
+                                self.assertEqual(selected.exclusions, ())
+                            else:
+                                self.assertEqual(selected.names, ("mac-linux", local))
+                                self.assertEqual(selected.exclusions, (("aws", gate.DIRECT_GATE_TARGETS_ONLY),))
 
     def test_nightly_uses_the_registry_even_with_caller_targets(self) -> None:
         with PlacementFixture() as fixture:
@@ -709,7 +714,8 @@ class FirstStepTests(unittest.TestCase):
                   mock.patch.object(queue_place, "wait_for_placement", side_effect=wait_then_grant) as place,
                   mock.patch.object(client, "cancel_placement", return_value=wire.Ok()),
                   forbid_admission_calls()):
-                targets = gate.gate_placement_targets(gate.GateArguments(command=command), source)
+                targets = gate.gate_placement_targets(gate.GateArguments(command=command), source,
+                                                      prepare_handoff=True)
                 with first_step.admitted_run(command, source, targets=targets) as admitted:
                     self.assertIsInstance(admitted.grant, first_step.OwnedGatePlacement)
                 place.assert_called_once()

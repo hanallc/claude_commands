@@ -1052,7 +1052,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
             command = ('gate.py', '--nightly', '--merge-branch', 'main', '--unit', 'fixture',
                        '--nightly-copy-commit', commit)
             args = gate.GateArguments(repo=str(repo), merge_branch='main', unit='fixture', command=command,
-                                      nightly_copy_commit=commit)
+                                      nightly_copy_commit=commit, prepared_copy=True)
             for names, target in ((("claude-aws",), "claude-aws"),
                                   (("claude-aws", "natedev"), "claude-aws"),
                                   (("claude-aws", "natedev"), "natedev"),

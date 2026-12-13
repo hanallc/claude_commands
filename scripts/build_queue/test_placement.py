@@ -671,7 +671,7 @@ class AwsGatePlacementTests(unittest.TestCase):
                 assert isinstance(held.eligibility, placement.TemporaryExclusion), held
                 self.assertIn("daily_limit", held.eligibility.reason)
 
-    def test_gate_without_target_metadata_waits_for_aws_to_answer(self) -> None:
+    def test_gate_without_target_metadata_gets_the_aws_first_hold(self) -> None:
         for pending in ("reading", "spending"):
             with (self.subTest(pending=pending), PlacementFixture() as fixture, mock.patch.dict(
                     os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")})):
@@ -688,24 +688,28 @@ class AwsGatePlacementTests(unittest.TestCase):
                 self.assertIn(placement.CandidateEligibility(local.destination,
                     placement.TemporaryExclusion(AWS_FIRST_REASON)), reply.eligibility)
 
-    def test_local_target_waits_for_aws_with_or_without_a_caller_target_list(self) -> None:
-        for selection in (None, placement.GateTargets(("natedev",), (), caller_supplied=True)):
-            with (self.subTest(selection=selection), PlacementFixture() as fixture,
+    def test_aws_first_holds_only_the_gate_without_asked_machines(self) -> None:
+        for named in (False, True):
+            with (self.subTest(named=named), PlacementFixture() as fixture,
                   mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")})):
                 request = aws_gate_request(fixture)
                 local = local_candidate(fixture)
+                names = (local.destination.target,)
+                selection = placement.GateTargets(names, (), caller_supplied=True) if named else None
                 request = replace(request, route=PinnedTarget(local.destination.target),
                     profile=replace(request.profile, repo="claude_commands"),
-                    identity=replace(request.identity, gate_targets=selection),
+                    identity=replace(request.identity, gate_targets=selection,
+                                     asked=wire.AskedMachines(names) if named else wire.NO_ASKED_MACHINE),
                     constraints=replace(request.constraints, candidates=(local,)))
                 reply, = fixture.server.handle_request(request)
-                assert isinstance(reply, wire.PlacementWait), reply
-                self.assertEqual(reply.eligibility, (placement.CandidateEligibility(local.destination,
-                    placement.TemporaryExclusion(AWS_FIRST_REASON)),))
-                _ = write_config_fixture(fixture.root / "build_targets.conf", "enabled.claude-aws=off\n")
-                granted, = fixture.server.handle_request(request)
-                assert isinstance(granted, wire.LocalPlacementGranted), granted
-                self.assertEqual(granted.assignment.destination, local.destination)
+                if not named:
+                    assert isinstance(reply, wire.PlacementWait), reply
+                    self.assertEqual(reply.eligibility, (placement.CandidateEligibility(local.destination,
+                        placement.TemporaryExclusion(AWS_FIRST_REASON)),))
+                    _ = write_config_fixture(fixture.root / "build_targets.conf", "enabled.claude-aws=off\n")
+                    reply, = fixture.server.handle_request(request)
+                assert isinstance(reply, wire.LocalPlacementGranted), reply
+                self.assertEqual(reply.assignment.destination, local.destination)
 
     def test_an_aws_grant_records_aws_first_when_natedev_is_low_on_memory(self) -> None:
         with (PlacementFixture() as fixture,
