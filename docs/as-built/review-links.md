@@ -962,6 +962,9 @@ For a closed Question, the alert gives the closure notice and omits the reply co
 If the check cannot read the Question, Studio logs the error and continues with the next alert.
 If Studio cannot read the Question, it records the failure and keeps the Ask for retry.
 Review uses sent, queued and kept entries to recover an earlier Ask.
+Review reads these entries from the Ask log `message/review-asks.jsonl`, not from the whole message log.
+`send.py` adds each Review Ask message to the Ask log when it writes `log.jsonl`.
+The first read on a machine makes the Ask log with one scan of `log.jsonl` under the message state lock.
 A recorded Ask ID identifies the Ask even if other Asks have the same words.
 For a legacy entry without a recorded ID, Review renders each saved Ask with the current route and the send formatter.
 The comparison includes the Ask words, the command, and any delayed delivery notice. It normalizes whitespace.
