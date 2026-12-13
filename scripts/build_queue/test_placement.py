@@ -5648,6 +5648,50 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
             with self.subTest(neighbor="invalid registry entry"):
                 check_healthy()
 
+    def test_a_probe_that_never_returns_ends_at_its_limit_as_unreachable(self) -> None:
+        # builds Dec 13: a reader whose probe never returns held its steps with no end.
+        with PlacementFixture() as fixture:
+            _, request, destination = self.target_settings_fixture(fixture, platform="macos")
+            key = fixture.server.host_evidence_key(request, destination)
+            answer = placement.FreshHostEvidence(key, fixture.clock.now(), "host-generation-a", ALLOWED_HOST)
+            release = threading.Event()
+            calls: list[threading.Thread] = []
+
+            def probe(asked: placement.HostEvidenceKey) -> placement.HostEvidence:
+                self.assertEqual(asked, key)
+                calls.append(threading.current_thread())
+                if len(calls) == 1:
+                    _ = release.wait()
+                return answer
+
+            worker = ManualEvidenceWorker(key, probe, fixture.clock, fixture.server.reading_events, 0.05, timeout=0.05)
+            try:
+                worker.probe_key(key)
+                unreachable = worker.evidence(key)
+                assert isinstance(unreachable, placement.HostEvidenceUnavailable), unreachable
+                self.assertEqual(unreachable.reason, service.PROBE_UNREACHABLE)
+                # The late call holds no worker lock.
+                self.assertTrue(worker.lock.acquire(timeout=1))
+                worker.lock.release()
+                # No second call starts beside the late call.
+                worker.probe_key(key)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(cast(placement.HostEvidenceUnavailable, worker.evidence(key)).reason,
+                                 service.PROBE_UNREACHABLE)
+                # The late answer writes nothing.
+                held = worker.evidence(key)
+                release.set()
+                calls[0].join(5)
+                self.assertFalse(calls[0].is_alive())
+                self.assertEqual(worker.evidence(key), held)
+                # The next pass reads again.
+                worker.probe_key(key)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(worker.evidence(key), answer)
+            finally:
+                release.set()
+                worker.close()
+
     def probe_mac_steps(self, mirror_root: str, packages: tuple[str, ...] = ("hana",)
                         ) -> tuple[list[placement.FreshHostEvidence], str]:
         with PlacementFixture() as fixture:
@@ -5663,11 +5707,12 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
                 key = server.host_evidence_key(step, destination)
                 server.host_requests[key] = step
                 keys.append(key)
-            worker = ManualEvidenceWorker(keys[0], fixture.read_host_evidence, fixture.clock, server.reading_events, 1)
+            worker = ManualEvidenceWorker(keys[0], fixture.read_host_evidence, fixture.clock, server.reading_events, 1,
+                                          timeout=5)
             readings: list[placement.FreshHostEvidence] = []
             try:
                 for key in keys[1:]:
-                    worker.request(key)
+                    worker.request(key, 5)
                 with mock.patch.object(offload.ProcessController, "capture", return_value=reply) as capture:
                     worker.probe_mac_cycle()
                 for key in keys:

@@ -3182,10 +3182,10 @@ class ProbeBeforeRegistrationWorker(service.HostEvidenceWorker):
 
     def __init__(self, key: placement.HostEvidenceKey,
                  probe: Callable[[placement.HostEvidenceKey], placement.HostEvidence],
-                 clock: service.Clock, wake: int, interval: float, *,
+                 clock: service.Clock, wake: int, interval: float, *, timeout: float,
                  launch_gate: offload.CaptureLaunchGate | None = None) -> None:
         self.first_probe_finished: threading.Event = threading.Event()
-        super().__init__(key, probe, clock, wake, interval, launch_gate=launch_gate)
+        super().__init__(key, probe, clock, wake, interval, timeout=timeout, launch_gate=launch_gate)
         if not self.first_probe_finished.wait(test_hang_guard.TEST_HANG_GUARD_SECS):
             self.close()
             raise AssertionError("The first probe did not finish during registration.")
@@ -3836,7 +3836,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
 
             request = placement_request(fixture)
             key = fixture.server.host_evidence_key(request, request.constraints.candidates[0].destination)
-            worker = ObservedWorker(key, probe, fixture.clock, fixture.server.reading_events, 60)
+            worker = ObservedWorker(key, probe, fixture.clock, fixture.server.reading_events, 60, timeout=0)
             try:
                 self.assertTrue(entered.wait(test_hang_guard.TEST_HANG_GUARD_SECS))
                 original_clear = worker.requested.clear
