@@ -52,10 +52,10 @@ def endpoint(tool_id: int, *, port: str, indent: str, inline: bool) -> str:
     return f'(\n{indent}  tool: ({tool_id}),\n{indent}  port: ("{port}"),\n{indent})'
 
 
-def jack(destination: str, state: str, *, inline: bool) -> str:
+def jack(destination: str, state: str, *, inline: bool, comment: str = "") -> str:
     if inline:
-        return f"        (destination: {destination}, state: {state}),\n"
-    return f"        (\n          destination: {destination},\n          state: {state},\n        ),\n"
+        return f"        (destination: {destination}, {comment}state: {state}),\n"
+    return f"        (\n          destination: {destination},\n          {comment}state: {state},\n        ),\n"
 
 
 class StripSceneTests(unittest.TestCase):
@@ -75,19 +75,23 @@ class StripSceneTests(unittest.TestCase):
             + tool(14, "hana_mimesis.camera") + tool(15, "hana.assembly.screen")
             + tool(16, "hana.fixture", owner=15)
         )
-        for label, inline_destination, inline_source, inline_state, inline_jack in (
-            ("multiline", False, False, False, False),
-            ("single-line destination", True, False, False, False),
-            ("single-line source", False, True, False, False),
-            ("single-line Plugged state", False, True, True, False),
-            ("single-line jack", True, True, True, True),
+        for label, inline_destination, inline_source, inline_state, inline_jack, comment in (
+            ("multiline", False, False, False, False, ""),
+            ("single-line destination", True, False, False, False, ""),
+            ("single-line source", False, True, False, False, ""),
+            ("single-line Plugged state", False, True, True, False, ""),
+            ("single-line jack", True, True, True, True, ""),
+            ("multiline line comment", True, True, True, False, "// Keep this comment.\n          "),
+            ("multiline block comment", True, True, True, False, "/* Keep\n             this comment. */\n          "),
+            ("compact line comment", True, True, True, True, "// Keep this comment.\n          "),
+            ("one-line block comment", True, True, True, True, "/* Keep /* nested */ comment. */ "),
         ):
             with self.subTest(layout=label), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 dest = endpoint(1, port="image", indent="          ", inline=inline_destination)
                 kept_dest = endpoint(1, port="background", indent="          ", inline=inline_destination)
                 removed_dest = endpoint(12, port="dropped", indent="          ", inline=inline_destination)
-                bare_dest = endpoint(2, port="already_bare", indent="          ", inline=inline_destination)
+                bare_dest = endpoint(2, port=r'http://fixture/*port*/ \"', indent="          ", inline=inline_destination)
 
                 def plugged(source: int) -> str:
                     address = endpoint(source, port=r'quote \" )', indent="            ", inline=inline_source)
@@ -96,42 +100,19 @@ class StripSceneTests(unittest.TestCase):
                     return f"Plugged(\n            source: {address},\n          )"
 
                 kept_jack = jack(kept_dest, plugged(2), inline=inline_jack)
-                bare_jack = jack(bare_dest, "Bare", inline=inline_jack)
+                bare_jack = jack(bare_dest, "Bare", inline=inline_jack, comment=comment)
                 original = scene(
                     tools,
                     jack(removed_dest, plugged(2), inline=inline_jack)
-                    + jack(dest, plugged(16), inline=inline_jack)
+                    + jack(dest, plugged(16), inline=inline_jack, comment=comment)
                     + kept_jack + bare_jack,
                 )
                 copied = root / "test copy.ron"
                 result = self.run_strip(root / "saved scene.ron", copied, original)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn("removed 5 tools", result.stdout)
-                expected_jacks = jack(dest, "Bare", inline=inline_jack) + kept_jack + bare_jack
+                expected_jacks = jack(dest, "Bare", inline=inline_jack, comment=comment) + kept_jack + bare_jack
                 self.assertEqual(copied.read_text(), scene(kept, expected_jacks))
-
-    def test_comments_between_jack_fields(self) -> None:
-        kept = tool(1, "hana.fixture")
-        tools = kept + tool(2, "hana.output")
-        dest = endpoint(1, port=r'http://fixture/*port*/ \"', indent="          ", inline=True)
-        changed_dest = endpoint(1, port="changed", indent="          ", inline=True)
-        source = endpoint(2, port="image", indent="", inline=True)
-        for layout, comment, inline in (
-            ("multiline line comment", "// Keep this comment.\n          ", False),
-            ("multiline block comment", "/* Keep\n             this comment. */\n          ", False),
-            ("compact line comment", "// Keep this comment.\n          ", True),
-            ("one-line block comment", "/* Keep /* nested */ comment. */ ", True),
-        ):
-            with self.subTest(layout=layout), tempfile.TemporaryDirectory() as temporary:
-                root = Path(temporary)
-                kept_jack = jack(dest, "Bare", inline=inline).replace("state:", f"{comment}state:")
-                plugged = f"Plugged(source: {source})"
-                to_bare = jack(changed_dest, plugged, inline=inline).replace("state:", f"{comment}state:")
-                original = scene(tools, kept_jack + to_bare)
-                copied = root / "copy.ron"
-                result = self.run_strip(root / "saved.ron", copied, original)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(copied.read_text(), scene(kept, kept_jack + to_bare.replace(plugged, "Bare")))
 
     def test_retains_jack_endpoints_that_survive(self) -> None:
         safe = endpoint(1, port="image", indent="", inline=True)
