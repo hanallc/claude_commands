@@ -49,8 +49,7 @@ from scripts.lib.process_failure import failure_detail
 from scripts.notify import push_texts
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-# hana's strip tool; it removes the parts of a saved scene that a test copy must not load.
-STRIP_SCENE_TOOL = Path(".local/share/hana-tools/strip_scene.py")
+STRIP_SCENE_TOOL = Path("scripts/hana_shot/strip_scene.py")
 # Hana writes these when it replaces a saved scene instead of loading it.
 SCENE_LOST_MARKERS = ("Created Screen", "SavedReferencesDropped")
 # The startup warm-up creates each tool kind and logs its result under this target, so its lines are not scene loss.
@@ -2718,7 +2717,8 @@ class SavedScene:
 
     @classmethod
     def at(cls, scene: Path) -> SavedScene:
-        saved = cls(scene, scene.with_name("toolbox.hana.ron"), Path.home() / STRIP_SCENE_TOOL)
+        strip_tool = Path(__file__).resolve().parents[2] / STRIP_SCENE_TOOL
+        saved = cls(scene, scene.with_name("toolbox.hana.ron"), strip_tool)
         for path in (saved.scene, saved.toolbox, saved.strip_tool):
             if not path.is_file():
                 raise Refused(f"--scene needs {path}")
