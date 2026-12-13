@@ -283,6 +283,41 @@ class LastAdmissionTests(unittest.TestCase):
                         self.assertEqual(head_stall.last_admission(times, settings), expected)
                 self.assertEqual(head_stall.last_admission(root / "missing.jsonl", conf.read("build_admission")), 0.0)
 
+    def test_a_saved_scan_reads_only_added_bytes_and_keeps_the_tail_window(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            times, saved = root / "queue_times.jsonl", root / "scan.json"
+
+            def row(at: float, need: int, kind: str = "admitted") -> bytes:
+                return (json.dumps({"kind": kind, "admitted_at": at, "need": need}, separators=(",", ":")) + "\n").encode()
+
+            _ = times.write_bytes(row(NOW - 600, GIB))
+            with mock.patch.dict(os.environ, {"CONF_DIR": str(root)}):
+                write_tail_limit(root, 200)
+                settings = conf.read("build_admission")
+                self.assertEqual(head_stall.last_admission(times, settings, saved), NOW - 600)
+                # The scanned bytes are not read again: a blank in place of the row keeps its saved time.
+                with times.open("r+b") as stream:
+                    _ = stream.write(b" " * (times.stat().st_size - 1))
+                self.assertEqual(head_stall.last_admission(times, settings, saved), NOW - 600)
+                with times.open("ab") as stream:
+                    _ = stream.write(row(NOW - 60, GIB) + row(NOW - 30, 0) + b'{"kind":"admitted"')
+                self.assertEqual(head_stall.last_admission(times, settings, saved), NOW - 60)
+                # The cut row is read again when its end arrives.
+                with times.open("ab") as stream:
+                    _ = stream.write(b',"admitted_at":%d,"need":%d}\n' % (NOW - 10, GIB))
+                self.assertEqual(head_stall.last_admission(times, settings, saved), NOW - 10)
+                # An admission that leaves the tail window counts no more, as in a full tail read.
+                with times.open("ab") as stream:
+                    _ = stream.write(row(NOW, 0, "released") * 5)
+                self.assertEqual(head_stall.last_admission(times, settings, saved), 0.0)
+                self.assertEqual(head_stall.last_admission(times, settings), 0.0)
+                # A rewritten file is read again from its tail.
+                replacement = root / "new.jsonl"
+                _ = replacement.write_bytes(row(NOW - 5, GIB))
+                _ = replacement.replace(times)
+                self.assertEqual(head_stall.last_admission(times, settings, saved), NOW - 5)
+
 
 class WatchTests(unittest.TestCase):
     paths: head_stall.StallPaths = head_stall.StallPaths(Path(), Path())

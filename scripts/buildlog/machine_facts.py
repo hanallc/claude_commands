@@ -5,6 +5,7 @@ the running AWS gate box in parallel threads and saves one state file that the B
 """
 from __future__ import annotations
 
+import contextvars
 import json
 import math
 import os
@@ -260,7 +261,8 @@ def sample_once(path: Path, at: float, probes: Probes = LIVE_PROBES) -> SavedFac
         "aws": partial(aws_facts, probes, at)}
     with ThreadPoolExecutor(max_workers=len(readers)) as pool:
         futures: dict[Machine, Future[MachineFacts]] = {
-            machine: pool.submit(reader) for machine, reader in readers.items()}
+            # Each probe keeps the pass scope, so it shares the pass's single read of each config file.
+            machine: pool.submit(contextvars.copy_context().run, reader) for machine, reader in readers.items()}
         machines: dict[Machine, MachineFacts] = {}
         for machine, future in futures.items():
             try:

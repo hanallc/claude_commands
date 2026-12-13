@@ -429,6 +429,27 @@ conf_reads.record('disabled')
             del os.environ["CONF_DIR"]
             self.assertEqual(conf.read("example").whole("count"), 41)
 
+    def test_one_read_per_file_reads_each_file_once_in_its_scope(self) -> None:
+        self.write("# whole: ..\ncount=2\n")
+        reads: list[Path] = []
+        read_text = Path.read_text
+
+        def counted(source: Path, encoding: str | None = None, errors: str | None = None) -> str:
+            reads.append(source)
+            return read_text(source, encoding=encoding, errors=errors)
+
+        with mock.patch.object(Path, "read_text", autospec=True, side_effect=counted):
+            with conf.one_read_per_file():
+                self.assertEqual(conf.read("example").whole("count"), 2)
+                self.write("# whole: ..\ncount=11\n")
+                self.assertEqual(conf.read(self.path).whole("count"), 2)
+                self.assertEqual(conf.read("example").whole("count"), 2)
+            self.assertEqual(reads, [self.path])
+            with conf.one_read_per_file():
+                self.assertEqual(conf.read("example").whole("count"), 11)
+            self.assertEqual(conf.read("example").whole("count"), 11)
+            self.assertEqual(reads, [self.path, self.path, self.path])
+
     def test_every_call_observes_a_file_change(self) -> None:
         self.write("# whole: ..\ncount=2\n")
         self.assertEqual(conf.read("example").whole("count"), 2)
