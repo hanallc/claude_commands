@@ -102,6 +102,9 @@ A measurement at or below the limit clears the crossing and permits a new notice
 
 Natedev sends the Claude low quota and expiry pushes.
 The quota check uses saved weekly readings from `~/.local/state/agent-notes/readings.jsonl`.
+The default log has a derived `readings.history-v1.json` cache with the decoded series.
+The reader reuses it only when the open log has the same file identity, size, and times.
+A missing or damaged cache causes a fresh log read.
 It divides the remaining percentage by the hourly usage rate from `run_out.py`.
 It adds that duration to the current time.
 The rate includes valid spans before and after a weekly reset and skips the refill span.
@@ -882,6 +885,12 @@ A second schedule caller prints `already claimed by <id>` and exits with code 0.
 The `board` comes from `accounts.status_board()`.
 The console uses its cells to build the Accounts and Roles tables.
 `accounts.models_board()` groups the same role counts by full model ID and effort.
+Herdr upkeep saves the account and session observations for the Accounts page.
+It refreshes the saved peer counts through the existing peer reader.
+The page reads current quota, role assignments, move progress, and settings with the saved observations.
+If the local observation is missing or unreadable, the page shows that it is unavailable.
+The render does not inspect credentials, account identity files, process environments, or transcripts.
+The render does not start a peer refresh.
 The live footer supplies the model and effort when it shows both values.
 `SessionModelReader` finds the pane of a session in the pane list of the shared herdr session.
 If the pane list has no session ID for a worker, the reader uses the pane that the staff scan matches to that worker.
@@ -890,17 +899,20 @@ If the pane list has no session ID for a worker, the reader uses the pane that t
 `set_model` and `clone_session` use the same parser.
 A Claude footer shows the model name and the effort. The full model ID is `claude-` and the model key.
 A Codex footer shows the model ID or its display name. The Codex models cache of the account gives the model ID.
-If the footer is unavailable, the reader checks complete transcript records from the end of the file.
-For Claude, the reader uses the model and effort from the latest complete assistant turn from the current launch.
+Herdr upkeep saves confirmed worker model pairs in `worker_models.json` under the Accounts state folder.
+Upkeep reads complete transcript records from the end of the file.
+For Claude, upkeep uses the model and effort from the latest complete assistant turn from the current launch.
 For Codex, a later record with a missing value keeps the last confirmed pair if its other values agree.
-The reader uses a worker's launch arguments when neither the footer nor the transcript supplies the pair.
+When the footer is unavailable, upkeep uses a transcript pair for the same account, conversation, and process start.
+Upkeep uses the launch arguments if it has no matching pair.
 The Models table counts the pair in the same row regardless of its source (List 2408).
 The reader verifies the conversation before it uses either source.
-Each status read that includes models reads each footer again.
-A `/model` or `/effort` change shows at the next read with a readable footer.
-The Accounts page reads at each refresh.
+The Accounts page uses the model, effort, and session counts from the last successful upkeep pass.
+A sign-in, session, model, or effort change appears after upkeep saves the change.
+Herdr upkeep runs every 120 seconds by default.
+CLI status reads can still inspect the live sessions and footers.
+The Accounts page reads the saved observations at each refresh.
 `page_refresh_seconds` in `config/review_links.conf` sets the refresh to 15 seconds.
-One screen read takes 1 ms to 4 ms on natedev. 72 sessions take 0.1 s to 0.3 s.
 A session gives `unknown` when the available evidence lacks a full model ID or a known effort.
 A paused or exited session has no live screen and gives `unknown`.
 The Models table uses local role counts, model counts, and session names.
@@ -1281,6 +1293,9 @@ It reports the peer as unavailable when no usable copy exists.
 `status --stored` reads saved usage, role maps, and peer counts.
 It does not wait for the detached counts fetch.
 Local session counts still use current local registry evidence.
+The count reads detached command records from each owner's open run, worker fallback run, and dispatch links.
+It also checks older run folders that contain a `detached_runs` entry.
+The count does not rank worker passes because it uses every candidate folder.
 The [console Accounts page](review-links.md#accounts-page) defines the display and refresh behavior.
 
 Pane scans keep proved startup quiet within the configured start limit.
@@ -1620,7 +1635,7 @@ A closed bug and the same fault again start a new hold. The new bug is related t
 A bug that cannot be read starts a new hold, and the new bug has no relation.
 Proven login expiry has the cause kind `signed out`, so it is a hand step.
 Its step says `Run <label> login in a terminal.`
-The status reader sets `StatusNote.login_state_unknown` when a generic probe failure leaves the login state unknown.
+The status reader sets `StatusNote.login_state_unknown` (`scripts/accounts/status_note.py`, a module with no imports) when a generic probe failure leaves the login state unknown.
 The fault watch skips these notes. It also recognizes the old wording in notes without this field.
 A note that names the Mac makes no fault while `mac_test.machine_switched_off("mac")` is true.
 `account_faults.active()` gives the faults whose last time equals `checked`, for the Accounts page Active faults dialog.

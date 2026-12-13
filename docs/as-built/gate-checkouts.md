@@ -165,7 +165,7 @@ Stdout prints `published: <absolute path> <full commit>` for each file.
 A path that does not exist prints `copies: publish: <path> not built` on stderr.
 A copy failure ends the scratch folder and prints `copies: publish: <error>` on stderr.
 Publication never changes the exit status of `run`.
-After the scratch deadline, the hourly sweep lists the eligible folder for vetted manual removal.
+After the scratch deadline, the daily scratch sweep lists the eligible folder for vetted manual removal.
 The default scratch task has a random suffix.
 `scratch.end()` records task completion and keeps the folder for vetted manual removal.
 The folder is outside the cache root, so a unit reads it with no permission prompt.

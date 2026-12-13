@@ -442,11 +442,11 @@ class AffectedModulesTests(unittest.TestCase):
         self.add_test("checks/test_new.py", "VALUE = 1\n")
         self.write("config/limits.conf", "value=two\n")
         from scripts.buildlog import index
-        with mock.patch.object(index, "read_only", wraps=index.read_only) as reads:
+        with mock.patch.object(index, "gate_history_reader", wraps=index.gate_history_reader) as reads:
             selected = self.selection()
         self.assertEqual(reads.call_count, 1)
         self.assertEqual({path.name for path in selected.modules}, {"test_runtime.py", "test_named.py", "test_new.py", "test_missing.py"})
-        with mock.patch.object(index, "read_only", side_effect=sqlite3.OperationalError("unreadable index")):
+        with mock.patch.object(index, "gate_history_reader", side_effect=sqlite3.OperationalError("unreadable index")):
             result = affected.select_affected(self.repo, self.base, self.modules, affected.dirty_paths(self.repo))
         self.assertIsInstance(result, affected.FullSuite)
         assert isinstance(result, affected.FullSuite)

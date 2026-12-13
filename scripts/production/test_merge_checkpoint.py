@@ -930,7 +930,7 @@ done
                                   result.process.stdout)
                 else:
                     self.assertEqual(result.process.returncode, 0, result.process.stderr + result.process.stdout)
-                    self.assertIn("test: skipped — docs-only", result.process.stdout)
+                    self.assertIn("test: ok — shrink and as-built have no package tests", result.process.stdout)
                     tree = self.git("ls-tree", "-r", "--name-only", "HEAD")
                     self.assertIn("docs/as-built/alpha.md", tree)
                     self.assertNotIn("docs/plans/alpha.md", tree)
@@ -1606,12 +1606,27 @@ raise SystemExit(1)
         with mock.patch.dict(os.environ, self.env):
             worktrees.write_record(worktrees.new_record(tree, branch, self.checkout, base, "alpha", ""))
 
-    def test_checkpoint_on_second_origin_branch_merges_the_checkpoint_and_names_branch(self) -> None:
+    # List 2628: four tests of about six cases each, so one test stays far under the direct-test time limit.
+    def test_checkpoint_on_second_origin_branch_with_a_branch_owner(self) -> None:
+        self.assert_second_origin_branch("live-owner", "recorded-unit", "staff-owner", "separate-rebase",
+                                         "linked-rebase", "linked-worktree")
+
+    def test_checkpoint_on_second_origin_branch_with_a_named_phase_or_main(self) -> None:
+        self.assert_second_origin_branch("ancestor", "explicit-phase", "reused-name", "direct-main", "direct-extra",
+                                         "local-only")
+
+    def test_checkpoint_on_second_origin_branch_with_a_moved_branch(self) -> None:
+        self.assert_second_origin_branch("suffix-only", "equal-patch", "merge-branch", "enrolled-merge-branch", "moved",
+                                         "local-moved")
+
+    def test_checkpoint_on_second_origin_branch_with_no_landing_or_promotion(self) -> None:
+        self.assert_second_origin_branch("unlanded", "local-unlanded", "delete-failed", "unresolved production",
+                                         "no-promotion")
+
+    def assert_second_origin_branch(self, *outcomes: str) -> None:
+        """The checkpoint on a second origin branch merges, and the branch is named or cleaned for each outcome."""
         suffix_ref = "refs/heads/archive/refs/heads/alpha-phase"
-        for outcome in ("live-owner", "recorded-unit", "staff-owner", "separate-rebase", "linked-rebase",
-                        "linked-worktree", "ancestor", "explicit-phase", "reused-name", "direct-main", "direct-extra",
-                        "local-only", "suffix-only", "equal-patch", "merge-branch", "enrolled-merge-branch", "moved",
-                        "local-moved", "unlanded", "local-unlanded", "delete-failed", "unresolved production", "no-promotion"):
+        for outcome in outcomes:
             with self.subTest(outcome=outcome):
                 shutil.rmtree(self.root)
                 _ = shutil.copytree(self.fixture_snapshot, self.root)
@@ -2026,7 +2041,7 @@ raise SystemExit(1)
 
         self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
         self.assertEqual(self.events("checkpoint-test"), [])
-        self.assertIn("test: ok — shrink has no package tests", result.process.stdout)
+        self.assertIn("test: ok — shrink and as-built have no package tests", result.process.stdout)
 
     def test_python_path_in_plan_folder_runs_merge_tests(self) -> None:
         _ = self.checkpoint("docs/as-built/alpha.md", "# As built\n")

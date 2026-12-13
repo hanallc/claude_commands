@@ -107,10 +107,7 @@ def notes_directory() -> Path:
 
 
 def note_path(account: NewAccount) -> Path:
-    directory = notes_directory()
-    canonical = directory / note_file.note_name(account.label)
-    legacy = directory / f"{account.tool} {account.number}.md"
-    return legacy if not canonical.exists() and legacy.exists() else canonical
+    return note_file.note_path(account.label)
 
 
 def note_login(account: NewAccount) -> str | None:
