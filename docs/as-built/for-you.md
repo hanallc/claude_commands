@@ -70,7 +70,6 @@ The scan cuts a command after `refusal_command_chars` characters or `refusal_com
 The defaults are 2000 characters and 40 lines.
 A cut command shows "The command is cut. N more characters are not shown." below Refused command (with "1 more character is" for one), also when the section is closed.
 Below the card, For you shows the time of the request and the Close item.
-When a send fails, the card stays and shows the delivery warning after each load.
 Ask question and Later open the right control on the Studio card.
 Escape closes the dialog and restores focus to the control in For you.
 The `owner.default` setting in `config/console.conf` assigns standalone questions to `sdlc`.
@@ -78,6 +77,21 @@ The `owner.default` setting in `config/console.conf` assigns standalone question
 Filing refuses a second card while a card for the refusal is open.
 Filing refuses a card after a card for the refusal has an answer, or after nate closed it.
 After a withdrawal by the unit or its producer, the unit can file a new card.
+
+### Refusal answer index
+
+The For you page and count polls read `.refusal-answer-deliveries` in the Review store.
+Each entry belongs to one question and delivery. It stores the format version, the `sending` or `failed` state, and the delivery and closeout revisions.
+The polls check both revisions from file metadata and leave both records unopened.
+A failed card stays visible and requests its error text separately. The server checks the revisions and reads that card's closeout.
+
+Studio updates the index when it saves a refusal answer or changes its delivery or closeout. It removes the entry when delivery completes.
+The server clears the scan marker at startup and sets it after it checks existing deliveries and records any repairs.
+It logs unreadable records, queues repairs, and continues the scan.
+A missing marker or a pending repair makes the refusal count partial.
+Background repair retries pending work and checks for restored records and stale or missing entries.
+
+A pending answer restored while the server runs appears after the next background repair pass.
 
 ### Unreadable refusal questions
 
