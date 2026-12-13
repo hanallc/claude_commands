@@ -57,7 +57,7 @@ def check_shell_grant(grant_file: Path, reservation: str) -> None:
     required = {
         "BUILDLOG_MEM_OUTCOME", "BUILDLOG_MEM_WAIT_S", "BUILDLOG_MEM_RESERVATION",
         "BUILDLOG_MEM_MAX_PATH", "BUILDLOG_MEM_WAVE_PATH", "BUILDLOG_MEM_SAMPLING_CONTEXT",
-        "BUILDLOG_MEM_CLEANUP_TIMING",
+        "BUILDLOG_MEM_CLEANUP_TIMING", "BUILDLOG_STEP_UNIT",
     }
     if required - fields.keys():
         raise ValueError("the shell grant has missing fields")

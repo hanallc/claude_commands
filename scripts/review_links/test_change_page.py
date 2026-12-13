@@ -661,7 +661,7 @@ class ChangePageTests(unittest.TestCase):
     def test_native_review_replies_release_the_delivery_lock_and_recheck_the_question(self) -> None:
         from scripts.production import investigation
 
-        report = investigation.file(self.unit.id, "Why did it stop?", "Find the cause.",
+        report = investigation.write_record(self.unit.id, "Why did it stop?", "Find the cause.",
                                     waiting_why="The owner must find the cause.")
         keys = (self.file_user_question(), f"investigation/{report.owner}/{report.id}")
         status = change_page.DeliveryStatus(self.root)
@@ -2904,6 +2904,7 @@ class ChangePageTests(unittest.TestCase):
         for page in (question, changes, selected):
             with self.subTest(title=page.split('<title>')[1].split('</title>')[0]):
                 self.assertEqual(page.count(page_frame.COPY_SCRIPT), 1)
+                self.assertLess(page.index(page_frame.COPY_SCRIPT), page.index("</head>"))
                 self.assertEqual(page.count(page_frame.COPY_STYLE), 1)
                 self.assertEqual(page.count(page_frame.COPY_BUTTON), page.count('<pre><code>'))
 

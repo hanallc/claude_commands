@@ -22,7 +22,7 @@ from scripts.message import send
 from scripts.message import sessions
 from scripts.production import staff
 from scripts.production.cli_fixture import invoke_cli, process_boundary, process_boundary_for_case
-from scripts.production.staff_test_support import fixture_member, isolated_staff_file
+from scripts.production.staff_test_support import duty_holder_fixture, fixture_member, isolated_staff_file
 from scripts.whoami.agent_accounts import KnownCodexAccount, UnknownCodexAccount
 from scripts.notify.user_action import ActionRequired, NoActionRequired
 
@@ -463,9 +463,10 @@ class EscalateTests(unittest.TestCase):
         return KnownCodexAccount(home, login, f"codex{number}")
 
     def test_due_after_swap_cancels_outgoing_account_without_waiting_for_updater(self) -> None:
+        recipient = duty_holder_fixture(staff.Duty.QUOTA_NOTICES)
         with (patch.dict(os.environ, {"HOME": str(self.root), "AGENT_NOTES_DIR": str(self.root)}),
-              patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(())),
-              patch.object(escalate, "load_settings", return_value={"always": []}),
+              patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((recipient,))),
+              patch.object(escalate, "load_settings", return_value={"always": staff.Duty.QUOTA_NOTICES}),
               patch.object(escalate, "STATE", self.root / "owned holds"),
               patch.object(escalate, "schedule"), patch.object(escalate, "deliver", return_value="") as deliver):
             a = self.select_codex(1)
@@ -473,7 +474,10 @@ class EscalateTests(unittest.TestCase):
             b = self.select_codex(2)
             _ = escalate.hold("b-window", registered_push("codex2", "B low", NoActionRequired(), "note"), minutes=0, owner=b)
             _ = escalate.hold("other-tool", registered_push("Claude", "Claude low", NoActionRequired(), "note"), minutes=0)
-            _ = escalate.due(10**12)
+            with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as retire:
+                _ = escalate.due(10**12)
+            retire.assert_called_once()
+            self.assertEqual(retire.call_args.args[0][2:5], ["retire", "--to", f"staff:{recipient.id}"])
             held = [cast(escalate.HeldMessage, call.args[0]) for call in deliver.call_args_list]
             self.assertEqual({entry.summary for entry in held}, {"escalate codex2", "escalate Claude"})
             self.assertIsInstance(escalate.read(escalate.held_path("a-window")), escalate.NoHeld)
@@ -513,7 +517,7 @@ class EscalateTests(unittest.TestCase):
             path = escalate.held_path("a-window")
             saved = path.read_bytes()
             with (patch.object(staff, "snapshot", side_effect=OSError("fixture lookup failed")),
-                  patch.object(escalate, "load_settings", return_value={"always": ["offline"]}),
+                  patch.object(escalate, "load_settings", return_value={"always": staff.Duty.QUOTA_NOTICES}),
                   patch.object(escalate, "deliver", return_value="") as deliver,
                   patch.object(subprocess, "run") as send):
                 escalate.reconcile_codex_holds(b.home, b.login)
@@ -523,11 +527,12 @@ class EscalateTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), saved)
 
     def test_legacy_codex_hold_waits_for_cancellation_without_delivering(self) -> None:
+        recipient = duty_holder_fixture(staff.Duty.QUOTA_NOTICES)
         with (patch.dict(os.environ, {"HOME": str(self.root), "AGENT_NOTES_DIR": str(self.root)}),
               patch.object(escalate, "STATE", self.root / "owned holds"),
               patch.object(escalate, "schedule"),
               patch.object(escalate, "typed_at", return_value=0),
-              patch.object(escalate, "load_settings", return_value={"always": ["offline"]}),
+              patch.object(escalate, "load_settings", return_value={"always": staff.Duty.QUOTA_NOTICES}),
               patch.object(escalate, "deliver", return_value="") as deliver):
             selected = self.select_codex(1)
             _ = escalate.hold("five-hour-codex", registered_push(
@@ -545,13 +550,13 @@ class EscalateTests(unittest.TestCase):
                     self.assertEqual(path.read_bytes(), saved)
                 retire.assert_not_called()
             self.assertEqual([call.args[1] for call in deliver.call_args_list], ["other-tool"])
-            with (patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(())),
+            with (patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((recipient,))),
                   patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as retire):
                 _ = escalate.due(10**12 + 4)
             self.assertFalse(path.exists())
             self.assertEqual(retire.call_count, 1)
             self.assertEqual(retire.call_args.args[0][2:], [
-                "retire", "--to", "offline", "--from", "quota_alert", "--key", "5-hour Codex"])
+                "retire", "--to", f"staff:{recipient.id}", "--from", "quota_alert", "--key", "5-hour Codex"])
             self.assertEqual(deliver.call_count, 1)
 
     def test_due_retires_outgoing_and_legacy_relays_for_an_offline_recipient(self) -> None:
@@ -560,7 +565,8 @@ class EscalateTests(unittest.TestCase):
               patch.object(send, "STATE", self.root / "messages"),
               patch.object(sessions, "live_sessions", return_value=[]),
               patch.object(escalate, "schedule"), patch.object(escalate, "deliver", return_value="") as deliver):
-            _ = fixture_member("producer", name="offline")
+            recipient = fixture_member("producer", name="offline")
+            _ = staff.move_duty(staff.Duty.QUOTA_NOTICES, recipient.id)
             a = self.select_codex(1)
             for key in ("5-hour codex1", "5-hour Codex", "5-hour Claude"):
                 send.enqueue(send.Message("offline", "quota_alert", "", "low window", key, stamp=send.UnavailableSender()), "offline", datetime.now(timezone.utc))
@@ -573,7 +579,7 @@ class EscalateTests(unittest.TestCase):
                 _ = send.retire(command[command.index("--to") + 1], "quota_alert", command[command.index("--key") + 1])
                 return subprocess.CompletedProcess(command, 0, "", "")
             with (patch.object(subprocess, "run", side_effect=retire),
-                  patch.object(escalate, "load_settings", return_value={"always": ["offline"]})):
+                  patch.object(escalate, "load_settings", return_value={"always": staff.Duty.QUOTA_NOTICES})):
                 _ = escalate.due(10**12)
             deliver.assert_not_called()
             self.assertEqual([item["key"] for item in send.read_queue(send.queue_for("offline"))], ["5-hour Claude"])

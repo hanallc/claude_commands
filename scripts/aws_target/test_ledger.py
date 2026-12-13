@@ -879,22 +879,25 @@ class LedgerTests(CostFixture):
         self.assertEqual(self.book.accrued_cost(self.settings, now, window='month').cost, Decimal(10))
 
     def test_month_keeps_an_unsettled_day_older_than_a_settled_day(self) -> None:
-        self.replace('cost_explorer_unchanged_reads', '1')
+        self.replace('cost_explorer_interval_seconds', '1')
+        self.replace('cost_explorer_lookback_days', '5')
+        self.replace('cost_explorer_watch_days', '5')
+        self.replace('cost_explorer_unchanged_reads', '2')
         november_bill = instant('2026-11-29T00:00:00+00:00')
         december_bill = instant('2026-12-02T00:00:00+00:00')
-        now = december_bill + 86400
+        now = december_bill + 86401
         self.inventory(november_bill)
         self.observe(november_bill, 'terminated')
-        self.write_complete_bill_fixture(ledger.ChargeRead(
-            '2026-11-29', now, november_bill, november_bill + 86400, Decimal(3), Decimal(0), Decimal(0)))
-        self.write_complete_bill_fixture(ledger.ChargeRead(
-            '2026-12-02', now, december_bill, now, Decimal(5), Decimal(0), Decimal(0), (
+        write_settled_bill(self.state, ledger.ChargeRead(
+            '2026-11-29', now, november_bill, november_bill + 86400, Decimal(3), Decimal(0), Decimal(0)), self.settings)
+        write_settled_bill(self.state, ledger.ChargeRead(
+            '2026-12-02', now, december_bill, december_bill + 86400, Decimal(5), Decimal(0), Decimal(0), (
                 ledger.UsageTypeCost('USE2-SpotUsage:m7a.8xlarge', Decimal(3), Decimal(1), 'Hrs'),
                 ledger.UsageTypeCost('USE2-EBS:VolumeUsage.gp3', Decimal(2)),
-            )))
+            )), self.settings)
 
         published = spend.read_spend(self.settings, self.state, now, '2026-12-02')
-        assert isinstance(published, spend.Spend)
+        assert isinstance(published, spend.Spend), published
         self.assertEqual([(day.day, day.source, day.usd) for day in published.days], [
             ('2026-12-02', 'AWS bill', Decimal(5)),
             ('2026-12-01', 'estimated from the newest bill', Decimal(2)),
@@ -903,7 +906,20 @@ class LedgerTests(CostFixture):
         month = spend.month_spend(published.days, date(2026, 12, 2), pace_days=7)
         assert month is not None
         self.assertEqual(month.to_date, Decimal(7))
-        self.assertEqual((month.pace, month.billed_days), (Decimal(4), 2))
+        self.assertEqual((month.pace, month.billed_days), (Decimal(3), 1))
+
+        read = ledger.ChargeRead('2026-12-01', now, december_bill - 86400, december_bill,
+                                 Decimal(17), Decimal(2), Decimal(0))
+        _ = (self.state / 'charges' / '2026-12-01.json').write_text(json.dumps(ledger.charge_record(read)))
+        for cutoff, expected in (
+            ('2026-11-29', [('2026-12-02', None), ('2026-11-29', None)]),
+            ('2026-12-01', [('2026-12-02', None), ('2026-12-01', ledger.BillSoFar(Decimal(17), Decimal(0))),
+                            ('2026-11-29', None)]),
+        ):
+            with self.subTest(cutoff=cutoff):
+                shown = spend.read_spend(self.settings, self.state, now, cutoff)
+                assert isinstance(shown, spend.Spend), shown
+                self.assertEqual([(day.day, day.bill_so_far) for day in shown.days], expected)
 
     def test_quota_refusal_without_saved_time_is_expired(self) -> None:
         pool = ledger.SpotQuotaPool('us-west-2', ledger.SpotQuotaClass.STANDARD)
@@ -1643,7 +1659,7 @@ class LedgerTests(CostFixture):
         counts = cast(MutableMapping[str, int], launches.value.index.counts)
         with self.assertRaises(TypeError):
             counts[day] = 10
-        rows = cast(MutableMapping[str, object], launches.value.index.rows)
+        rows = cast(MutableMapping[str, object], cast(object, launches.value.index.rows))
         with self.assertRaises(TypeError):
             del rows[request.attempt]
 
@@ -1985,16 +2001,23 @@ class LedgerTests(CostFixture):
                 ('running', self.start + 60, {'kind': 'running', 'instance_id': 'i-running'}),
                 ('unknown', self.start, {'kind': 'terminated', 'at': self.start + 10, 'instance_id': 'i-unknown'}))]
         _ = self.book.path.write_text(json.dumps(document))
-        _ = (self.state / 'cloud-gate-launches.jsonl').write_text(''.join(json.dumps(
-            {'attempt': attempt, 'time': start, 'instance_type': size, 'result': 'launched'}) + '\n'
-            for attempt, start, size in (('short', self.start, 'm7a.8xlarge'),
-                ('running', self.start + 60, 'm7a.4xlarge'), ('unknown', self.start, 'm7a.16xlarge'))))
-        days = {row.day: row for row in self.book.spend_days(config.read_settings(self.settings), now)}
-        self.assertEqual(days['2026-01-14'].usd, Decimal(1))
-        self.assertEqual(days['2026-01-14'].source, 'AWS bill')
-        self.assertEqual(days['2026-01-15'].usd, Decimal('.430'))
-        self.assertEqual(days['2026-01-15'].source, 'estimated from the newest bill')
-        self.assertEqual(days['2026-01-15'].runs, 3)
+        launches = (('short', self.start, 'm7a.8xlarge'), ('running', self.start + 60, 'm7a.4xlarge'),
+                    ('unknown', self.start, 'm7a.16xlarge'))
+        journal = self.state / 'cloud-gate-launches.jsonl'
+        recovered = (('billed', self.start - 86400, 'm7a.8xlarge'), ('billed', self.start, 'm7a.8xlarge'),
+                     ('short', self.start + 1, 'm7a.8xlarge'))
+        anonymous = (('', self.start, 'm7a.8xlarge'), ('', self.start + 1, 'm7a.8xlarge'))
+        # Leave the original journal for the cap checks below.
+        for label, extra, today_runs in (('anonymous', anonymous, 5), ('recovered', recovered, 3), ('original', (), 3)):
+            with self.subTest(journal=label):
+                _ = journal.write_text(''.join(json.dumps(
+                    {'attempt': attempt, 'time': start, 'instance_type': size, 'result': 'launched'}) + '\n'
+                    for attempt, start, size in (*launches, *extra)))
+                days = {row.day: row for row in self.book.spend_days(config.read_settings(self.settings), now)}
+                self.assertEqual((days['2026-01-14'].usd, days['2026-01-14'].source, days['2026-01-14'].runs),
+                                 (Decimal(1), 'AWS bill', 1))
+                self.assertEqual((days['2026-01-15'].usd, days['2026-01-15'].source, days['2026-01-15'].runs),
+                                 (Decimal('.430'), 'estimated from the newest bill', today_runs))
         request = ledger.GateReservation('next', now, now + 60, Decimal('.9'), Decimal('.02'), instance_type='m7a.8xlarge')
         # The passing daily cap includes both open allowances.
         for daily, monthly, reason in (('.445', '400', 'daily_limit'), ('.50', '6.745', 'monthly_limit')):
@@ -2574,6 +2597,61 @@ class LedgerTests(CostFixture):
         with self.assertRaisesRegex(ledger.LedgerUnavailable, 'missing ended bookings'):
             book.refresh_gate_start(self.settings, now + 60)
         self.assertEqual(book.path.read_bytes(), saved)
+
+    def test_gate_booking_continues_when_a_peer_reserves_during_refresh(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'stopped')
+        folder = self.root / 'staging'
+        self.book.stage_gate_start(folder, self.settings, self.start)
+        book = ledger.CostLedger(folder)
+        peer = ledger.CostLedger(folder)
+        pending = ledger.GateReservation('pending', self.start, self.start + 3600, Decimal(1), Decimal(0),
+                                         instance_type='m7a.4xlarge', region='us-east-2')
+        store.append_line(book.launch_history_path, {'result': 'finished', 'time': self.start, 'attempt': 'earlier'})
+
+        def reserve_peer(*_args: object, **_kwargs: object) -> object:
+            self.assertIsInstance(peer.reserve_gate(self.settings, replace(pending, attempt='peer')), ledger.GateReserved)
+            return cast(object, mock.DEFAULT)
+
+        with book.gate_booking_transaction(self.settings, clock=lambda: self.start) as transaction:
+            with mock.patch.object(book, 'publish_gate_start', wraps=book.publish_gate_start, side_effect=reserve_peer):
+                transaction.saved_charges(self.settings)
+            self.assertIsInstance(transaction.reserve_gate(self.settings, pending), ledger.GateReserved)
+        self.assertIsNotNone(book.read_gate_booking('peer'))
+        self.assertIsNotNone(book.read_gate_booking(pending.attempt))
+
+    def test_gate_worker_repeats_spending_checks_after_a_peer_launch(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'stopped')
+        peer = ledger.GateReservation('peer', self.start, self.start + 3600, Decimal(1), Decimal(0),
+                                       instance_type='m7a.4xlarge', region='us-east-2')
+        with self.book.transaction() as state:
+            state.gate_reservations.append(peer)
+        pending = replace(peer, attempt='pending')
+        price = ledger.CostLedger.priced_reservation_breach
+
+        for step in ('reserve', 'recheck'):
+            with self.subTest(step=step):
+                folder = self.root / step
+                self.book.stage_gate_start(folder, self.settings, self.start)
+                book = ledger.CostLedger(folder)
+                if step == 'recheck':
+                    self.assertIsInstance(book.reserve_gate(self.settings, pending), ledger.GateReserved)
+
+                def append_launch(*_args: object, **_kwargs: object) -> object:
+                    if not book.launch_history_path.exists():
+                        store.append_line(book.launch_history_path, {'result': 'launched', 'time': self.start + 1,
+                            'attempt': peer.attempt, 'instance_type': 'c7a.8xlarge'})
+                    return cast(object, mock.DEFAULT)
+
+                with (book.gate_booking_transaction(self.settings) as transaction,
+                      mock.patch.object(ledger.CostLedger, 'priced_reservation_breach', wraps=price,
+                                        side_effect=append_launch) as check):
+                    if step == 'reserve':
+                        self.assertIsInstance(transaction.reserve_gate(self.settings, pending), ledger.GateReserved)
+                    else:
+                        self.assertEqual(transaction.check_launch_booking(self.settings, pending.attempt, self.start), '')
+                    self.assertEqual(check.call_count, 2)
 
     def test_migrated_launch_recheck_keeps_the_booking_charge_position(self) -> None:
         now = self.start + 3600
@@ -6646,7 +6724,7 @@ class SpotPriceEvidenceTests(CostFixture):
               closing(sqlite3.connect(index_path.resolve())) as connection):
             fcntl.flock(lock, fcntl.LOCK_EX)
             self.assertEqual(connection.execute('PRAGMA journal_mode').fetchone(), ('wal',))
-            connection.execute('UPDATE segments SET rows = ?', (b'{"time": 15}\n',)).close()
+            connection.execute('UPDATE rows SET slim = ?', ('{"time": 15}',)).close()
             pending = pool.submit(ledger.GateSpendingReader(self.state).read_launch_history)
             snapshot = pending.result(timeout=2)
 
@@ -6673,7 +6751,7 @@ class SpotPriceEvidenceTests(CostFixture):
         store.append_line(path, {**launched, 'time': 202})
         with mock.patch.object(json, 'loads', wraps=json.loads) as decode:
             current = reader.read_ranking_launch_history(300, lambda: 202)
-            self.assertEqual(decode.call_count, 6)
+            self.assertEqual(decode.call_count, 3)
 
         expected = ((pair, 201, 3),)
         self.assertEqual(tuple(current.capacity_refusal_streaks(190, 202, 18)), expected)
@@ -6744,10 +6822,11 @@ class SpotPriceEvidenceTests(CostFixture):
         error.sqlite_errorcode = sqlite3.SQLITE_CORRUPT_INDEX
         connect = sqlite3.connect
 
-        def open_index(database: str | Path, *, timeout: float, uri: bool = False) -> sqlite3.Connection:
-            if uri:
+        def open_index(database: str | Path, *, timeout: float = 5, uri: bool = False,
+                       check_same_thread: bool = True) -> sqlite3.Connection:
+            if uri and database != ':memory:':
                 raise error
-            return connect(database, timeout=timeout)
+            return connect(database, timeout=timeout, uri=uri, check_same_thread=check_same_thread)
 
         with (mock.patch.object(sqlite3, 'connect', side_effect=open_index),
               ThreadPoolExecutor(max_workers=1) as pool):
@@ -6776,7 +6855,7 @@ class SpotPriceEvidenceTests(CostFixture):
                         _ = index.write_bytes(b'damaged launch index')
                     else:
                         with closing(sqlite3.connect(index)) as connection, connection:
-                            connection.execute('UPDATE segments SET rows = ?', (b'{"time": 15}\n',)).close()
+                            connection.execute('UPDATE rows SET slim = ?', ('{"time": 15}',)).close()
                     expected = tuple(reversed(ledger.all_gate_launches(self.state)))
                     snapshot = pool.submit(reader.read_ranking_launch_history, 60, lambda: 30).result()
                     self.assertEqual(tuple(snapshot.records), expected)

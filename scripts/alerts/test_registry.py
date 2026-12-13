@@ -46,7 +46,7 @@ class RegistryTests(unittest.TestCase):
         configs = registry.Configs()
         self.assertEqual(alert.name, "CPU gate images unavailable")
         self.assertEqual(alert.starts, "A gate region has no current CPU gate image, or an AWS read fails")
-        self.assertEqual(alert.goes_to, "bob")
+        self.assertEqual(alert.goes_to, "aws-gate-faults duty")
         self.assertEqual(alert.clears, "All gate regions have current images")
         self.assertIs(alert.switch, registry.Switch.ON)
         self.assertEqual(registry.parts_source(alert.threshold), "aws_target.conf cpu_gate_image_check_interval_s")

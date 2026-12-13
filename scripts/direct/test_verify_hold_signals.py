@@ -111,7 +111,8 @@ class VerifyHoldWaitTests(VerifyHoldWaitFixture):
         signal_bindings = after_handler.split("\nif ", 1)[0]
         harness = (
             shell_functions(
-                VERIFY, "placement_once", "restart_verify_helper", "interrupt_hold_wait", "finish_exit_diagnostics",
+                VERIFY, "placement_once", "stop_verify_helper", "restart_verify_helper", "interrupt_hold_wait",
+                "finish_exit_diagnostics",
                 "finish_verify_temp_allocation", "close_verify_session_temp", "stop_verify_step",
             )
             + interrupted + signal_bindings + "\n"

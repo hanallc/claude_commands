@@ -54,7 +54,7 @@ from scripts.lib.script_envelope import script_prompt
 from scripts.hooks import conversation_pause
 from scripts.lib.stop_injection_test_support import InjectedStop, stop_once, stop_in_child
 from scripts.lib.socket_test_support import ShortUnixSocket, short_socket_directory
-from scripts.message import escalate, review_hold, send, send_later
+from scripts.message import escalate, review_hold, send, send_budget, send_later
 from scripts.message import failed_lookup
 from scripts.message.send_result import SEND_ABSENT_EXIT, SEND_CLOSED_EXIT
 from scripts.message.roster import roster as read_roster
@@ -3903,6 +3903,46 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertFalse(review_hold.has_producer_batch(key))
         self.assertFalse((key.state_path.with_suffix(".undeliverable") / send.file_name(batch.receipt)).exists())
         self.assertEqual(self.relayed, [])
+
+    def queue_director_group_for_a_stopped_director(self) -> tuple[staff.StaffRow, str]:
+        at = self.director_batch()
+        _, batch, _ = self.pending_director_group(at, ready=True)
+        member = self.staff_rows["recipient"]
+        with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=41)),
+              mock.patch.object(review_hold, "start_kept_delivery")):
+            result = send.release_director_batch("recipient", stopped=True)
+        self.assertEqual(result.outcome, "queued", result.detail)
+        return member, batch.receipt
+
+    def test_a_queued_director_group_is_sent_at_the_next_unlock(self) -> None:
+        member, receipt = self.queue_director_group_for_a_stopped_director()
+        [entry] = self.kept_entries(member)
+        self.assertEqual(entry["key"], receipt)
+        self.assertTrue(review_hold.kept_marker(member.id).exists())
+        self.assertEqual(self.relayed, [])
+        with mock.patch.object(review_hold, "start_kept_delivery"):
+            self.assertEqual(send.deliver_kept(member.id), 0)
+        [message] = self.relayed
+        self.assertIn("Original report.", message.text)
+        self.assertEqual(self.kept_entries(member), [])
+        self.assertFalse(review_hold.kept_marker(member.id).exists())
+        with mock.patch.object(review_hold, "start_kept_delivery"):
+            self.assertEqual(send.deliver_kept(member.id), 0)
+        self.assertEqual(len(self.relayed), 1)
+
+    def test_a_queued_director_group_waits_while_the_director_is_not_live(self) -> None:
+        member, _ = self.queue_director_group_for_a_stopped_director()
+        starts: list[staff.StaffId] = []
+        with (mock.patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
+              mock.patch.object(review_hold, "start_kept_delivery", side_effect=starts.append),
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(send.deliver_kept(member.id), send.EXIT["failed"])
+        self.assertIn("the director's session is not live", errors.getvalue())
+        # The mark returns after the unlock, so the run starts no new run of its own.
+        self.assertEqual(starts, [])
+        self.assertTrue(review_hold.kept_marker(member.id).exists())
+        self.assertEqual(self.relayed, [])
+        self.assertEqual(len(self.kept_entries(member)), 1)
 
     def check_director_claim_expires(self, key: review_hold.BatchRecipientKey,
                                      batch: review_hold.ReservedMessageBatch, at: datetime) -> None:
@@ -8804,6 +8844,62 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             self.assertEqual(result.outcome, "sent", result.detail)
         self.assertEqual(self.send("--text", body).outcome, "held")
         self.assertEqual([message.text for message in self.relayed], [body] * 4)
+
+    def test_local_announcement_reaches_the_live_session_when_staff_cannot_be_read(self) -> None:
+        self.session("recipient", "Recipient")
+        args = ["--here", "--to", "session:recipient", "--from", "test", "--text", "Read the report."]
+        unreadable = staff.StaffUnreadable("unreadable staff")
+        with (mock.patch.object(staff, "snapshot", side_effect=unreadable),
+              mock.patch.object(staff, "local_snapshot", side_effect=unreadable),
+              redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO())):
+            with self.assertRaises(send.RecipientStaffLookupFailed):
+                _ = send.main(args)
+            self.assertEqual(self.relayed, [])
+            self.assertEqual(send.main([*args, "--announcement"]), 0, output.getvalue())
+        delivered, = self.relayed
+        self.assertEqual((delivered.to, delivered.text), (f"uds:{self.root / 'recipient.sock'}", "Read the report."))
+
+    def test_claude_announcement_from_a_known_sender_reaches_the_socket_without_staff(self) -> None:
+        body = "Read the report."
+        sender = "fixture-sender"
+        unreadable = staff.StaffUnreadable("unreadable staff")
+        received: list[bytes] = []
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(self.root / "recipient.sock"))
+            listener.listen()
+            listener.settimeout(3)
+            self.session("recipient", "Recipient")
+
+            def launch(command: list[str], prompt: str, *_args: object) -> tuple[int, str, str]:
+                target = cast(str, json.loads(next(line[6:] for line in prompt.splitlines() if line.startswith("- to: "))))
+                payload = guarded_payload(command, target, body)
+                with socket.socket(socket.AF_UNIX) as client, listener.accept()[0] as peer:
+                    client.settimeout(3)
+                    peer.settimeout(3)
+                    client.connect(target[4:])
+                    client.sendall(relay_wire(payload))
+                    client.shutdown(socket.SHUT_WR)
+                    with peer.makefile("rb") as request:
+                        received.append(request.read())
+                    peer.sendall(b"ok")
+                    self.assertEqual(client.recv(2), b"ok")
+                return 0, stream(INIT, call(STAND_IN, target=target, summary=body), answer(OK)), ""
+
+            with (mock.patch.dict(os.environ, {"CODEX_THREAD_ID": sender}),
+                  mock.patch.object(staff, "snapshot", side_effect=unreadable),
+                  mock.patch.object(staff, "local_snapshot", side_effect=unreadable),
+                  mock.patch.object(send, "relay", REAL_RELAY),
+                  mock.patch.object(send, "claude_binary", return_value="/fixture/claude"),
+                  mock.patch.object(accounts, "account_for_unscoped_launch", return_value=accounts.LegacyHomeLaunch()),
+                  mock.patch.object(models_registry, "claude_model", return_value="fixture"),
+                  mock.patch("scripts.whoami.mac_fallback_token.prepare_child", return_value=False),
+                  mock.patch.object(send, "run", side_effect=launch), redirect_stderr(io.StringIO())):
+                result = send.send(local_options(["--to", "session:recipient", "--from", "fixture",
+                                                  "--announcement", "--text", body]))
+        self.assertEqual(result.outcome, "sent", result.detail)
+        wire, = received
+        self.assertIn(body.encode(), wire)
+        self.assertIn(f"codex:{sender}".encode(), wire)
 
     def test_announcement_passes_the_repeat_guard_in_a_producer_batch(self) -> None:
         _ = self.producer_batch()
@@ -14097,7 +14193,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             send.template_fix_notice(dict(record, text_id="disk"))
             self.assertEqual(launch.call_count, 2)
             command = cast(list[str], launch.call_args.args[0])
-            self.assertEqual(command[2:5], ["template-fix-deliver", "disk", "natedev"])
+            self.assertEqual(command[2:4], ["template-fix-deliver", "disk"])
             self.assertIn("reader-starts-cold", command[-1])
             self.assertIn("The work stopped.", command[-1])
         tomorrow = send.now() + timedelta(days=1)
@@ -14171,17 +14267,43 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             send.template_fix_notice({"text_id": "disk"})
             send.template_fix_notice({"text_id": "quota"})
             commands = [cast(list[str], call.args[0]) for call in launch.call_args_list]
-            self.assertEqual([command[2:5] for command in commands], [
-                ["template-fix-deliver", "disk", "natedev"],
-                ["template-fix-deliver", "quota", "natedev"],
+            self.assertEqual([command[2:4] for command in commands], [
+                ["template-fix-deliver", "disk"],
+                ["template-fix-deliver", "quota"],
             ])
         stamps = [path.read_text() for path in directory.iterdir() if path.suffix != ".lock"]
         self.assertCountEqual(stamps, ["disk", "quota"])
 
+    def template_notice_holder(self) -> staff.StaffRow:
+        holder = duty_holder_fixture(staff.Duty.TEMPLATE_FIX_NOTICES, "template notice holder")
+        _ = self.enterContext(mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((holder,))))
+        return holder
+
+    def test_template_notice_holder_and_console_fallback(self) -> None:
+        holder = self.template_notice_holder()
+        fallback = replace(duty_holder_fixture(staff.Duty.TEMPLATE_FIX_NOTICES, "console owner"), duties=())
+        configuration = self.root / "template notice config"
+        _ = write_config_fixture(configuration / "console.conf", f"owner.default={fallback.id}\n")
+        with (mock.patch.dict(os.environ, {"CONF_DIR": str(configuration)}),
+              mock.patch.object(send_budget, "seconds", return_value=5)):
+            with mock.patch.object(send, "run", return_value=(0, "SENT: fixture\n", "")) as transport:
+                send.deliver_template_fix("quota", "Fix the quota push today.")
+            argv = cast(list[str], transport.call_args.args[0])
+            self.assertEqual(argv[argv.index("--to") + 1], f"staff:{holder.id}")
+            self.assertEqual(argv[-1], "Fix the quota push today.")
+            record = staff.StaffSnapshot((replace(holder, duties=()), fallback))
+            with (mock.patch.object(staff, "snapshot", return_value=record),
+                  mock.patch.object(send, "run", return_value=(0, "SENT: fixture\n", "")) as transport):
+                send.deliver_template_fix("quota", "Fix the quota push today.")
+            argv = cast(list[str], transport.call_args.args[0])
+            self.assertEqual(argv[argv.index("--to") + 1], f"staff:{fallback.id}")
+            self.assertIn("No staff row holds template-fix-notices;", argv[-1])
+
     def test_notice_recipient_refusals_are_recorded_with_the_template_id_once(self) -> None:
+        _ = self.template_notice_holder()
         for reason in ("send.py: no roster session has address session:old", "send.py: natedev matches 2 sessions:"):
             with self.subTest(reason=reason), mock.patch.object(send, "run", return_value=(2, "", reason)) as deliver:
-                self.assertEqual(send.main(["template-fix-deliver", "quota", "natedev", "Fix the quota push today."]), 0)
+                self.assertEqual(send.main(["template-fix-deliver", "quota", "Fix the quota push today."]), 0)
                 deliver.assert_called_once()
         entries = [cast(send.TemplateFixErrorRecord, json.loads(line)) for line in (self.root / "notify/template-fix-errors.jsonl").read_text().splitlines()]
         self.assertEqual([entry["text_id"] for entry in entries], ["quota", "quota"])
@@ -14189,8 +14311,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertIn("matches 2 sessions", entries[1]["error"])
 
     def test_notice_worker_records_transport_timeout_without_a_retry(self) -> None:
+        _ = self.template_notice_holder()
         with mock.patch.object(send, "run", return_value=(None, "", "")) as deliver:
-            send.deliver_template_fix("quota", "natedev", "Fix the quota push today.")
+            send.deliver_template_fix("quota", "Fix the quota push today.")
             deliver.assert_called_once()
         entry = cast(send.TemplateFixErrorRecord, json.loads((self.root / "notify/template-fix-errors.jsonl").read_text()))
         self.assertEqual((entry["text_id"], entry["error"]), ("quota", "timed out"))
@@ -16613,6 +16736,44 @@ class PaneWorkerMessageTests(unittest.TestCase):
         prompt, = [command for command in self.fixture.world.commands if command[:2] == ("agent", "prompt")]
         self.assertEqual(prompt[2], pane)
         self.assertIn("Start the build.", prompt[3])
+
+    def test_worker_announcement_uses_the_live_roster_when_staff_is_unreadable(self) -> None:
+        from scripts.herdr import herdr
+
+        worker, pane, observed = self.live_codex_worker()
+        address = f"worker:{self.fixture.parent.name}/{worker.name}"
+        unreadable = staff.StaffUnreadable("unreadable staff")
+        with (mock.patch.object(staff, "snapshot", side_effect=unreadable),
+              mock.patch.object(staff, "local_snapshot", side_effect=unreadable),
+              mock.patch.object(roster, "roster", return_value=observed) as read_roster,
+              mock.patch.object(herdr, "Herdr", return_value=self.fixture.world), redirect_stderr(io.StringIO())):
+            result = self.deliver(address, "Read the report.", "--announcement")
+            self.assertEqual(result.outcome, "sent", result.detail)
+            for entry in (replace(observed.entries[0], status=f"stopped; pane {pane}"),
+                          replace(observed.entries[0], thread=roster.NoCodexThread())):
+                read_roster.return_value = roster.Roster([entry], [])
+                result = self.deliver(address, "Do not submit this report.", "--announcement")
+                self.assertEqual(result.outcome, "failed", result.detail)
+        prompt, = [command for command in self.fixture.world.commands if command[:2] == ("agent", "prompt")]
+        self.assertEqual(prompt[2], pane)
+        self.assertIn("Read the report.", prompt[3])
+
+    def test_announcement_reaches_an_open_worker_with_unknown_agent_status(self) -> None:
+        worker, pane, observed = self.live_codex_worker()
+        self.fixture.world.locations[pane]["agent_status"] = "unknown"
+        unknown = replace(observed.entries[0], status=f"unknown; pane {pane}")
+        address = f"worker:{self.fixture.parent.name}/{worker.name}"
+        for staff_unreadable in (False, True):
+            with self.subTest(staff_unreadable=staff_unreadable), ExitStack() as fixture:
+                _ = fixture.enter_context(mock.patch.object(roster, "roster", return_value=roster.Roster([unknown], [])))
+                if staff_unreadable:
+                    for reader in ("snapshot", "local_snapshot"):
+                        _ = fixture.enter_context(mock.patch.object(staff, reader, side_effect=staff.StaffUnreadable("unreadable staff")))
+                    _ = fixture.enter_context(redirect_stderr(io.StringIO()))
+                result = self.deliver(address, "Read the report.", "--announcement")
+                self.assertEqual(result.outcome, "sent", result.detail)
+        prompts = [command for command in self.fixture.world.commands if command[:2] == ("agent", "prompt")]
+        self.assertEqual([command[2] for command in prompts], [pane, pane])
 
     def test_skip_closed_at_pane_recheck_keeps_default_holder_forward(self) -> None:
         from scripts.herdr import worker_panes

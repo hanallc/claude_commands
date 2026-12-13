@@ -193,12 +193,15 @@ The mark is written before the try for the lock, so one of the two starts finds 
 It sends each message again with the receipt as its once key, and removes the message from the queue after the send.
 The second send keeps the urgent mark and has one sender header. The once key is removed with the message.
 After a failed send, the message stays in the queue for the next kept message or `send.py pending`. The failure line goes only to the stderr of the `deliver-kept` process.
+When the director's session is not live, `deliver-kept` sends nothing and writes the mark again after it frees the lock. The next holder's unlock starts the next run.
+A send that only queues the message again keeps the queued copy as a kept message.
 A busy lock ends the run; the holder starts the next run when it frees the lock.
 An idle or busy Claude session gets the message as a normal message at once.
 A paused director gets it with the pause continuation, which takes the queue.
 After a crash before the send, the claimed message stays in the queue: the next run or `send.py pending` gives it.
 After a crash after the send, the once key stops a second send, and `send.py pending` drops the message.
-A group release or a pause message has its own store, so its send fails with the reason.
+A pause message has its own store, so its send fails with the reason.
+A director group that goes to the staff mailbox is a kept message. The next unlock for that director sends it as one plain message.
 An early timer schedules the current release time when necessary.
 An early director callback returns after it schedules the later release.
 If a director group timer cannot start, the new message uses normal delivery.
@@ -527,8 +530,9 @@ Legacy failure records remain readable by the existing tools.
   - On failure, the far side prints `send.py: failed push JSON: {…, reviewed, need, held}` to stderr. The calling side reads that record first, so `reviewed` and `need` survive even when ssh drops stdout. It then writes the marker with `held_machine=<host>`.
   - The header is the first line starting with `SENT|HELD|SKIPPED|QUEUED|FAILED|REFUSED|REPLACED: `. Every later line is kept, and the detail is prefixed `on <host>: `.
 - Template-fix requests:
-  - `send.py template-fix <json>` stamps `template-fixes/<user-zone date>-<sha256(text_id)>` under a per-id lock, so each text id gets at most one notice per day.
-  - It then starts a detached `template-fix-deliver`. That sends `Fix push template <id>` with `--from "push template review"` to `TEMPLATE_FIX_SESSION` from `config/notify.conf`, or to `natedev` when that key is unset.
+  - `send.py template-fix <json>` starts the delivery child before it saves `template-fixes/<user-zone date>-<sha256(text_id)>` under a per-ID lock.
+  - The stamp limits each text ID to one notice per day.
+  - The detached `template-fix-deliver` sends `Fix push template <id>` to the `template-fix-notices` duty holder. The sender is `push template review`.
   - Errors go to `template-fix-errors.jsonl`. There is no retry.
 
 `escalate.py close` keeps a sent blocked hold until `send.py retire` succeeds; a failed cancellation still reports its error, and the next close retries it. A review refusal saves `review_held` with a pending `review_reason`. `due` retries forwarding that result until the relay succeeds, then clears the reason; it never resubmits the refused user push.
@@ -823,7 +827,7 @@ The `start` and `fixed` commands send no follow-up push.
 | `questions/<digest>.json` | Held registration questions |
 | `template-fixes/`, `template-fix-errors.jsonl` | Daily template-fix stamps and errors |
 
-- `config/notify.conf` holds `review_timeout_seconds=60` and an optional `TEMPLATE_FIX_SESSION`. `review.NOTIFY_CONFIG` is a module constant, and tests patch it.
+- `config/notify.conf` holds `review_timeout_seconds=60`. Tests patch `review.NOTIFY_CONFIG`.
 - Worker agents are called "workers", not "seats". Worker naming and its migration are in `docs/as-built/long-lived-workers.md` and `docs/accounts.md`, not here.
 
 ## Invariants

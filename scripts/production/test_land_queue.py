@@ -31,6 +31,11 @@ from scripts.production.staff_test_support import isolated_staff_file
 from zoneinfo import ZoneInfo
 
 
+BAD_TRIAL = "review trial: none (docs only, director-written)"
+TRIAL_REFUSAL = ("--review-trial must read: review trial: ux <N> findings, code <N> findings, "
+                 "review-worker minutes <M>, ux check minutes <U>, ux repair minutes <R>")
+
+
 class _ClaimInterrupted(BaseException):
     """Stop the claim without running error recovery."""
 
@@ -172,6 +177,29 @@ class LandQueueTests(unittest.TestCase):
         assert not isinstance(rows, land_queue.NoLine)
         self.assertEqual(rows[0].get("item"), f"{former}/{item.id}")
         self.assertEqual(self._claimed_labels(land_queue.take_next()), ["builds fix", "builds ordinary"])
+
+    def test_take_bump_takes_a_red_main_fix_first_with_no_bump_flag(self) -> None:
+        self._private_list()
+        _ = the_list.add(OTHER.id, "A queued change", owner=RUNNER.id, source="test", changes={})
+        red = self._blocker("Main fails a test")
+        self._add_approved("urgent l1", "a" * 40, bump=True)
+        self._add_approved("builds ordinary", "b" * 40)
+        self._add_approved("builds fix", "c" * 40, item=red.id)
+        self.assertIn("builds fix: ccccccccc (red fix: next for take-bump)", land_queue.listing())
+
+        words = shlex.split(land_queue.take_bump())
+
+        self.assertEqual(words[4:], [*shlex.split(self._invocation("builds fix", "c" * 40, red.id)), "--bump"])
+        self.assertEqual(list(self._rows()), ["urgent l1", "builds ordinary"])
+
+    def test_a_closed_blocking_item_makes_no_red_fix(self) -> None:
+        self._private_list()
+        red = self._blocker("Main fails a test")
+        self._add_approved("builds fix", "c" * 40, item=red.id)
+        _ = the_list.close(OTHER.id, red.id, "The test passes.", source="test")
+
+        self.assertEqual(land_queue.take_bump(), "")
+        self.assertEqual(list(self._rows()), ["builds fix"])
 
     def test_next_releases_a_row_only_when_both_items_close(self) -> None:
         self._private_list()
@@ -406,16 +434,17 @@ class LandQueueTests(unittest.TestCase):
         self.assertEqual(land_queue.places(), {})
 
     @staticmethod
-    def _invocation(label: str, commit: str, item: str, *, bump: bool = False) -> str:
+    def _invocation(label: str, commit: str, item: str, *, bump: bool = False, review_trial: str = TRIAL) -> str:
         words = (*label.split(), commit, "--list-item", item, "--started", STARTED,
-                 "--review-trial", TRIAL, "--delivers", "Queue fixture change")
+                 "--review-trial", review_trial, "--delivers", "Queue fixture change")
         return shlex.join((*words, "--bump") if bump else words)
 
     @staticmethod
     def _row_args(label: str, commit: str, *, item: str = "L1", destination: str = "example",
-                  branch: str = "production", policy: str = "full", bump: bool = False) -> tuple[str, ...]:
+                  branch: str = "production", policy: str = "full", bump: bool = False,
+                  review_trial: str = TRIAL) -> tuple[str, ...]:
         fields = (label, "--commit", commit, "--item", item,
-                  "--invocation", LandQueueTests._invocation(label, commit, item, bump=bump),
+                  "--invocation", LandQueueTests._invocation(label, commit, item, bump=bump, review_trial=review_trial),
                   "--destination", destination, "--branch", branch, "--policy", policy)
         return (*fields, "--bump") if bump else fields
 
@@ -451,6 +480,34 @@ class LandQueueTests(unittest.TestCase):
                                       completion_receipt="merged")
         _ = group.close()
         land_queue.release_group(group_id)
+
+    def test_add_refuses_a_bad_review_trial_before_writing(self) -> None:
+        args = self._row_args("alpha l1", "a" * 40, review_trial=BAD_TRIAL)
+        self.assertEqual(self.run_line("add", *args), (1, "", f"land_queue: {TRIAL_REFUSAL}\n"))
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_add_accepts_a_valid_review_trial(self) -> None:
+        label, commit = "alpha l1", "a" * 40
+        self.assertEqual(self.run_line("add", *self._row_args(label, commit)), (0, "", ""))
+        self.assertEqual(self._rows()[label].get("invocation"), self._invocation(label, commit, "L1"))
+
+    def test_claim_group_returns_only_the_saved_row_with_a_bad_review_trial(self) -> None:
+        broken, valid = ("alpha l1", "a" * 40), ("beta l1", "b" * 40)
+        self._add_approved(*broken)
+        self._add_approved(*valid)
+        with land_queue.edited() as rows:
+            rows[0]["invocation"] = self._invocation(*broken, "L1", review_trial=BAD_TRIAL)
+
+        status, output, error = self.run_line("claim-group")
+
+        group, = self._live_groups()
+        self.assertEqual((status, output), (0, group.group_id + "\n"))
+        self.assertEqual(error, f"send alpha: phase l1 ({broken[1][:12]}): {TRIAL_REFUSAL}\n")
+        self.assertEqual(self._claimed_labels(group.group_id), [valid[0]])
+        self.assertEqual(list(self._rows()), [valid[0]])
+        receipt = land_runs.last_results()[broken[1]]
+        self.assertEqual((receipt["step"], receipt["state"], receipt["detail"]), ("input", "returned", TRIAL_REFUSAL))
+        self.assertEqual(self.run_line("claim-group"), (0, "", ""))
 
     def test_a_row_with_no_list_item_is_refused_at_add(self) -> None:
         self._private_list()
@@ -966,6 +1023,24 @@ class LandQueueTests(unittest.TestCase):
         self._assert_claimed_refusal(group.group_id, "withdraw", label)
         row = self._rows()[label]
         self.assertEqual((row["commits"], row.get("claimed_by")), ([commit], group.group_id))
+
+    def test_return_member_marks_a_claimed_row_for_its_group(self) -> None:
+        # Group 8 (Dec 12): withdraw takes only a free row, so no route returned one claimed member.
+        self._private_list()
+        label, commit = "unit l1", "a" * 40
+        self._add_approved(label, commit)
+        status, _, error = self.run_line("return-member", label)
+        self.assertEqual(status, 1)
+        self.assertIn("No group claims unit l1. Use withdraw.", error)
+        group = self._claim()
+        self.assertEqual(land_queue.return_requests(group), frozenset())
+        self.assertEqual(self.run_line("return-member", label),
+                         (0, f"Group {group.group_id} returns {label} at its next step.\n", ""))
+        row = self._rows()[label]
+        self.assertEqual((row["commits"], row.get("claimed_by")), ([commit], group.group_id))
+        self.assertTrue(row.get("return_requested"))
+        self.assertEqual(land_queue.return_requests(group), frozenset(member.row for member in group.members))
+        self.assertIn(f"claimed by group {group.group_id}, return requested", land_queue.listing())
 
     def test_withdraw_removes_a_free_row(self) -> None:
         self._private_list()
@@ -1544,10 +1619,10 @@ class LandQueueTests(unittest.TestCase):
                 assert recovered is not None
                 self.assertEqual(recovered.group_id, group.group_id)
 
-    def test_claim_cannot_pass_an_interrupted_group(self) -> None:
+    def test_claim_cannot_pass_a_group_stopped_before_its_push(self) -> None:
         self._private_list()
         self._add_approved("first l1", "a" * 40)
-        first = self._claim()
+        first = self._claim().begin(merge_group_record.Step.PUSHING, tip="1" * 40)
         self._add_approved("later l1", "b" * 40)
         with land_queue.edited() as rows:
             rows[0]["claimed_by"] = ""
@@ -1561,6 +1636,35 @@ class LandQueueTests(unittest.TestCase):
         self.assertEqual(rows["first l1"].get("claimed_by"), first.group_id)
         self.assertFalse(rows["later l1"].get("claimed_by"))
         self.assertEqual(self.run_line("recover-group"), (0, f"{first.group_id}\n", ""))
+
+    def test_claim_closes_an_older_group_waiting_for_review_publication(self) -> None:
+        self._private_list()
+        self._add_approved("first l1", "a" * 40)
+        base, tip = "1" * 40, "2" * 40
+        first = self._claim().begin(merge_group_record.Step.PLANNING, main_commit=base, base_commit=base)
+        command = merge_bisect.CommandId(".", ("checkpoint-test",))
+        plan = first.start_plan(merge_bisect.GateResult(tip, tip, (command,), {command: merge_bisect.PASSED}))
+        first = first.begin(merge_group_record.Step.COMPLETING, tip=tip, plan=plan)
+        first = first.set_outcome(first.members[0].row, merge_bisect.Outcome.MERGED, published_tip=tip,
+                                  completion_receipt=tip)
+        self._add_approved("later l1", "b" * 40)
+
+        status, output, error = self.run_line("claim-group")
+
+        self.assertEqual(status, 0, error)
+        later, = self._live_groups()
+        self.assertEqual(output, f"{later.group_id}\n")
+        self.assertEqual(error.splitlines(), [f"change review: deferred — Group {first.group_id}. "
+                                              + "The next scan for this branch adds the remaining rows."])
+        done = merge_group_record.load(first.group_id)
+        self.assertIs(done.step, merge_group_record.Step.DONE)
+        assert done.plan is not None
+        self.assertIs(done.plan.stop, merge_bisect.Hold.DONE)
+        self.assertEqual(done.upstream_commit, tip)
+        self.assertEqual(done.members, first.members)
+        self.assertEqual(self._rows()["later l1"].get("claimed_by"), later.group_id)
+        self.assertNotIn("first l1", self._rows())
+        self.assertEqual(self.run_line("recover-group"), (0, f"{later.group_id}\n", ""))
 
     def test_search_limit_keeps_its_rows_for_resume_group(self) -> None:
         self._private_list()

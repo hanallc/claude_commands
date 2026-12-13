@@ -181,10 +181,6 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "scripts/aws_target/ledger.py", "_JOURNAL_BLOCK_BYTES",
         "Read the gate journal in 1 MiB blocks to bound the memory of one read.",
     ),
-    InternalLiteral(
-        "scripts/aws_target/ledger.py", "_GATE_INDEX_SEGMENT_BYTES",
-        "Start a new gate index segment at 4 MiB to bound the bytes that one append rewrites.",
-    ),
     ExternalLiteral(
         "scripts/aws_target/plan_run.py", "INLINE_TEMPLATE_LIMIT",
         "AWS CloudFormation sets the inline template body size limit.",
@@ -200,6 +196,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
     ExternalLiteral(
         "scripts/build_hold/build_hold.py", "RELEASE_NOTICE_RUN_LIMIT",
         "Linux limits one argv string to 128 KiB; 500 run lines keep one release notice under it.",
+    ),
+    InternalLiteral(
+        "scripts/buildlog/store.py", "_READ_BLOCK_BYTES",
+        "Read build log rows in 1 MiB blocks to bound the memory of one read.",
     ),
     InternalLiteral(
         "scripts/build_queue/admission_records.py", "FAMILY_LIMIT",

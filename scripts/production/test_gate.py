@@ -66,6 +66,7 @@ from scripts.production.staff_test_support import (
 from scripts.production.gate_handoff_test_support import GATE_EVENTS, record_gate_event
 from scripts.production.change_review_test_support import fixture_list_items
 from scripts.production.gate_test_support import (
+    prepared_gate_main,
     FIXTURE_FOLDERS, MergeGateFixture, SUITE_MODULE, gate_suites, write_nightly_child_program,
 )
 from scripts.production.test_gate_default_placement import placed
@@ -396,6 +397,8 @@ class GateFolderGuardTests(unittest.TestCase):
              "# Each subtest removes its folder at its end. Kept, the fallocate files of all subtests fill "
              + memory + "."),
             ("scripts/production/test_gate_default_placement.py", "MEMORY_ROOT = '" + memory + "'"),
+            # List 2673: the scratch sweep lists idle hand folders in the memory root.
+            ("scripts/lint/tmp_sweep.py", 'MEMORY_ROOT = "' + memory + '"'),
         }
         # bob, List 542 choice c: the AWS gate box keeps its suites in memory until nate answers.
         aws_box = {
@@ -961,6 +964,27 @@ class GateBytecodeTests(unittest.TestCase):
 
 
 class DirectGatePlacementTests(unittest.TestCase):
+    def test_direct_checkpoint_and_nightly_exclude_aws(self) -> None:
+        for arguments in (("--nightly",), ("--checkpoint", "fixture")):
+            command = ("gate.py", *arguments)
+            args = gate.GateArguments(command=command)
+            with (self.subTest(arguments=arguments), mock.patch.object(first_step, "gate_targets",
+                  return_value=placement.GateTargets(("claude-aws", "natedev", "mac-linux"), ()))):
+                self.assertEqual(gate.gate_placement_targets(args, Path.cwd()), placement.GateTargets(
+                    ("natedev", "mac-linux"), (("aws", gate.DIRECT_GATE_TARGETS_ONLY),)))
+            with (self.subTest(arguments=arguments), mock.patch.object(first_step, "gate_targets",
+                  return_value=placement.GateTargets(("claude-aws",), ())),
+                  self.assertRaisesRegex(gate.GateAssignmentRefused, "Direct gates require natedev or mac-linux")):
+                _ = gate.gate_placement_targets(args, Path.cwd())
+
+    def test_direct_gate_refuses_an_aws_assignment(self) -> None:
+        with (mock.patch.dict(os.environ, {"BUILDLOG_PLACEMENT_FILE": "fixture"}, clear=True),
+              mock.patch.object(gate, "current_gate_placement", return_value=placed("aws")),
+              mock.patch.object(gate, "run_tests_only") as run, redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(gate.main(["--tests-only"]), 1)
+        self.assertIn("A direct gate cannot take an AWS assignment", errors.getvalue())
+        run.assert_not_called()
+
     def checkout(self, folder: str) -> Path:
         source = Path(folder).resolve()
         _ = subprocess.run(["git", "init", "-q", str(source)], check=True)
@@ -1028,7 +1052,19 @@ class DirectGatePlacementTests(unittest.TestCase):
         self.assertIn("child finished", events.read_text().splitlines() if events.exists() else [], errors)
         return code
 
-    def test_direct_gate_requests_settlement_without_replacement(self) -> None:
+    def run_prepared_attempt(self, source: Path, arguments: tuple[str, ...],
+                             admission: first_step.FirstStepAdmission) -> subprocess.CompletedProcess[str]:
+        admission.handoff(source)
+
+        def launch() -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(arguments, prepared_gate_main(arguments))
+
+        result = admission.run_gate(launch)
+        if result.stderr:
+            _ = sys.stderr.write(result.stderr)
+        return result
+
+    def test_prepared_gate_requests_settlement_without_replacement(self) -> None:
         for flag, mode in (("--tests-only", gate.SuiteMode.GATE), ("--affected", gate.SuiteMode.TARGETED)):
             for blocked in (False, True):
                 with self.subTest(flag=flag, blocked=blocked), tempfile.TemporaryDirectory() as folder:
@@ -1064,36 +1100,39 @@ class DirectGatePlacementTests(unittest.TestCase):
                         if blocked:
                             raise admission_wire.AdmissionUnavailable("fixture settlement failure")
 
+                    def cancel(_request: admission_wire.CancelPlacement) -> admission_wire.Ok:
+                        record_gate_event(source, "close")
+                        return admission_wire.Ok()
+
                     with (mock.patch.dict(os.environ, {"PATH": os.environ["PATH"]}, clear=True),
-                          mock.patch.object(first_step, "gate_targets",
-                              return_value=caller_gate_targets(("mac-linux",))),
-                          mock.patch.object(first_step, "admitted_run", side_effect=admit),
                           mock.patch.object(admission_client, "placement_status", return_value=self.placement_status(admitted)),
                           mock.patch.object(admission_client, "request_settlement", side_effect=settle),
                           mock.patch.object(queue_place, "wait_for_placement") as again,
                           mock.patch.object(gate, "run_tests_only", side_effect=run),
                           redirect_stderr(io.StringIO()) as errors):
                         if flag == "--affected":
-                            status = self.run_affected_gate(source, arguments, status=GATE_UNSETTLED_LAUNCH_STATUS,
-                                detail="fixture guest did not confirm its end",
-                                folder_cleanup_error="fixture test folder cleanup failed" if blocked else "")
+                            with (mock.patch.object(first_step, "gate_targets",
+                                                    return_value=caller_gate_targets(("mac-linux",))),
+                                  mock.patch.object(first_step, "admitted_run", side_effect=admit)):
+                                status = self.run_affected_gate(source, arguments, status=GATE_UNSETTLED_LAUNCH_STATUS,
+                                    detail="fixture guest did not confirm its end",
+                                    folder_cleanup_error="fixture test folder cleanup failed" if blocked else "")
+                            expected = ["admit", "guest", "child finished"]
                         else:
-                            status = gate.main(arguments)
+                            with mock.patch.object(admission_client, "cancel_placement", side_effect=cancel):
+                                status = self.run_prepared_attempt(source, arguments, admitted).returncode
+                                admitted.close()
+                            expected = ["guest"]
                         self.assertEqual(status, GATE_UNSETTLED_LAUNCH_STATUS, errors.getvalue())
                     events = (source / GATE_EVENTS).read_text().splitlines()
-                    expected = ["admit", "guest"]
-                    if flag == "--affected":
-                        expected.append("child finished")
                     self.assertEqual(events, [*expected, "settle", "close"])
                     again.assert_not_called()
                     self.assertIn("fixture guest did not confirm its end", errors.getvalue())
                     if blocked:
+                        self.assertIn("Gate placement blocked during launch settlement. fixture settlement failure",
+                                      errors.getvalue())
                         if flag == "--affected":
-                            self.assertIn("Gate placement blocked during launch settlement. fixture settlement failure",
-                                          errors.getvalue())
                             self.assertIn("Gate cleanup failed. fixture test folder cleanup failed", errors.getvalue())
-                        else:
-                            self.assertIn("Cannot request launch settlement. fixture settlement failure", errors.getvalue())
 
     def test_unproven_guest_end_requests_settlement_through_run_gate(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -1104,9 +1143,6 @@ class DirectGatePlacementTests(unittest.TestCase):
             armed = mac_linux.ArmedGuestAttempt("fixture-arm", "f" * 32, "boot-id", 10, "user", "/fixture")
             failure = mac_linux.GuestEndUnproven("fixture guest end remains unproven", armed)
             with (mock.patch.dict(os.environ, {"PATH": os.environ["PATH"]}, clear=True),
-                  mock.patch.object(first_step, "gate_targets",
-                      return_value=caller_gate_targets(("mac-linux",))),
-                  mock.patch.object(first_step, "admitted_run", return_value=nullcontext(admitted)),
                   mock.patch.object(admission_client, "placement_status", return_value=self.placement_status(admitted)),
                   mock.patch.object(conf, "read", return_value=mock.Mock(value=mock.Mock(return_value=True))),
                   mock.patch.object(gate, "read_gate_checkout", return_value=("fixture-tree", set())),
@@ -1117,21 +1153,30 @@ class DirectGatePlacementTests(unittest.TestCase):
                   mock.patch.object(admission_client, "request_settlement",
                                     side_effect=admission_wire.AdmissionUnavailable("fixture settlement failure")) as settle,
                   redirect_stderr(io.StringIO()) as errors):
-                self.assertEqual(gate.main(arguments), GATE_UNSETTLED_LAUNCH_STATUS)
+                result = self.run_prepared_attempt(source, arguments, admitted)
+                self.assertEqual(result.returncode, GATE_UNSETTLED_LAUNCH_STATUS)
             settle.assert_called_once_with(admission_wire.SettlementRequest(assignment))
             self.assertIn(str(failure), errors.getvalue())
-            self.assertIn("Cannot request launch settlement. fixture settlement failure", errors.getvalue())
+            self.assertIn("Gate placement blocked during launch settlement. fixture settlement failure", errors.getvalue())
 
-    def test_direct_tests_only_keeps_exit_79_after_retry_fails(self) -> None:
+    def test_prepared_tests_only_keeps_exit_79_after_retry_fails(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             source = self.checkout(folder)
             arguments = ("--tests-only", "--repo", str(source))
             admitted = self.admission(source, ("gate.py", *arguments), target="mac-linux")
+            assignment = admission_wire.read_assignment(admitted.assignment_file).assignment
+            failure = admission_wire.ClaimFailure("fixture", assignment, "fixture prelaunch refusal")
             with (mock.patch.dict(os.environ, {"PATH": os.environ["PATH"]}, clear=True),
-                  mock.patch.object(first_step, "admitted_run", return_value=nullcontext(admitted)),
+                  mock.patch.object(admission_client, "placement_status", return_value=self.placement_status(admitted)),
+                  mock.patch.object(first_step, "read_gate_claim_failure", return_value=failure),
+                  mock.patch.object(admission_client, "claim_failure",
+                                    side_effect=admission_wire.AdmissionUnavailable("fixture retry refusal")) as retry,
                   mock.patch.object(gate, "run_tests_only", return_value=GATE_PRELAUNCH_REFUSED_STATUS) as run,
                   redirect_stderr(io.StringIO()) as errors):
-                self.assertEqual(gate.main(arguments), GATE_PRELAUNCH_REFUSED_STATUS, errors.getvalue())
+                result = self.run_prepared_attempt(source, arguments, admitted)
+                self.assertEqual(result.returncode, GATE_PRELAUNCH_REFUSED_STATUS, errors.getvalue())
+                self.assertIn("Gate placement blocked. fixture retry refusal", errors.getvalue())
+            retry.assert_called_once_with(failure)
             run.assert_called_once()
 
     def test_gate_recovery_keeps_placement_status_when_finish_fails(self) -> None:
@@ -1143,6 +1188,7 @@ class DirectGatePlacementTests(unittest.TestCase):
                 (GATE_UNSETTLED_LAUNCH_STATUS, gate.GateSettlementPending("fixture guest end is unproven")),
             ):
                 with (self.subTest(arguments=arguments, status=status), tempfile.TemporaryDirectory() as directory,
+                      mock.patch.dict(os.environ, {"BUILDLOG_PLACEMENT_FILE": str(Path(directory) / "assignment")}),
                       mock.patch.object(gate, "current_gate_placement", return_value=placed("mac-linux")),
                       mock.patch.object(gate, "gate_state_dir", return_value=Path(directory)),
                       mock.patch.object(scratch, "copy_lock", return_value=nullcontext()),
@@ -1234,17 +1280,18 @@ class DirectGatePlacementTests(unittest.TestCase):
 
     def test_direct_gate_refuses_a_missing_module_before_admission(self) -> None:
         with (tempfile.TemporaryDirectory() as folder,
-              mock.patch.dict(os.environ, {}, clear=True),
+              mock.patch.dict(os.environ, {"PATH": os.environ["PATH"]}, clear=True),
               mock.patch.object(first_step, "admitted_run") as admit,
               mock.patch.object(gate, "run_tests_only") as run,
               redirect_stderr(io.StringIO()) as errors):
-            status = gate.main(["--tests-only", "--repo", folder, "--module", "lib/test_missing.py"])
+            source = self.checkout(folder)
+            status = gate.main(["--tests-only", "--repo", str(source), "--module", "lib/test_missing.py"])
         self.assertEqual(status, 1)
         self.assertIn("--module 'lib/test_missing.py' does not name a test module", errors.getvalue())
         admit.assert_not_called()
         run.assert_not_called()
 
-    def test_direct_gate_accepts_a_symlinked_module_that_discovery_accepts(self) -> None:
+    def test_prepared_gate_accepts_a_symlinked_module_that_discovery_accepts(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
             source = base / "checkout"
@@ -1259,27 +1306,23 @@ class DirectGatePlacementTests(unittest.TestCase):
             with (mock.patch.dict(os.environ, {}, clear=True),
                   mock.patch.object(gate, "checked_gate_target", return_value="natedev"),
                   mock.patch.object(gate, "run_tests_only", return_value=0) as run):
-                self.assertEqual(gate.main(["--tests-only", "--repo", str(source), "--module", module]), 0)
+                self.assertEqual(prepared_gate_main(["--tests-only", "--repo", str(source), "--module", module]), 0)
             args, mode, target = cast(tuple[gate.GateArguments, gate.SuiteMode, gate.GateTarget], run.call_args.args)
             self.assertEqual((args.modules, mode, target), ([module], gate.SuiteMode.GATE, "natedev"))
 
-    def test_direct_gate_refuses_an_assignment_for_a_different_source(self) -> None:
+    def test_prepared_gate_refuses_an_assignment_for_a_different_source(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             source = self.checkout(folder)
             arguments = ("--tests-only", "--repo", str(source / ".." / source.name))
             admitted = self.admission(source, ("gate.py", *arguments))
             _ = (source / "edit.txt").write_text("Changed since placement.\n")
             with (mock.patch.dict(os.environ, {"PATH": os.environ["PATH"]}, clear=True),
-                  mock.patch.object(first_step, "gate_targets",
-                      return_value=caller_gate_targets(("mac-linux",))),
-                  mock.patch.object(first_step, "admitted_run", return_value=nullcontext(admitted)) as open_admission,
                   mock.patch.object(admission_client, "placement_status", return_value=self.placement_status(admitted)),
                   mock.patch.object(treekey, "tree_key", wraps=treekey.tree_key) as key,
                   mock.patch.object(gate, "run_tests_only", return_value=0) as run,
                   redirect_stderr(io.StringIO()) as errors):
-                self.assertEqual(gate.main(arguments), 1)
-            open_admission.assert_called_once_with(("gate.py", *arguments), source,
-                                                   targets=caller_gate_targets(("mac-linux",)))
+                admitted.handoff(source)
+                self.assertEqual(prepared_gate_main(arguments), 1)
             key.assert_called_once_with(str(source))
             self.assertIn("source does not match", errors.getvalue())
             run.assert_not_called()
@@ -1444,7 +1487,7 @@ Path({str(marker)!r}).write_text(merge)
         result = self.run_gate("--types-only")
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("\n--no-warnings --max-old-space-size=7168\n", result.stdout)
+        self.assertIn("\n  --no-warnings --max-old-space-size=7168\n", result.stdout)
 
     def test_natedev_type_reservation_covers_the_configured_node_heap(self) -> None:
         config = Path(self.environment["CONF_DIR"]) / "gate.conf"
@@ -1965,12 +2008,12 @@ gate.run_gate_suites = fail_suites
         self.assertIn("alpha fixture failure output", run.time_limit_report)
         self.assertIn("beta fixture failure output", run.time_limit_report)
         lines = output.getvalue().splitlines()
-        failure = lines.index("alpha fixture failure output")
+        failure = lines.index("  alpha fixture failure output")
         self.assertLess(failure, lines.index("Starting module: beta/test_first.py"))
-        self.assertIn("beta fixture failure output", lines)
+        self.assertIn("  beta fixture failure output", lines)
         pending = lines.index("--- gamma/test_first.py exit=124 ---")
-        self.assertEqual(lines[pending + 1], "did not start before the time limit")
-        self.assertEqual(lines.count("did not start before the time limit"), 1, lines)
+        self.assertEqual(lines[pending + 1], "  did not start before the time limit")
+        self.assertEqual(lines.count("  did not start before the time limit"), 1, lines)
 
     @gate_suites("hooks")
     def test_gate_module_uses_private_temp_and_drops_the_caller_session(self) -> None:
@@ -2120,7 +2163,8 @@ gate.run_gate_suites = fail_suites
                     environment = {"TMPDIR": str(inherited), "XDG_STATE_HOME": caller_state,
                                    "BUILDLOG_PREPARED_COPY": str(self.checkout)}
                     with (mock.patch.dict(self.environment, environment),
-                          mock.patch.object(copies, "take_prepared_gate_handoff", return_value=flag == "--affected"),
+                          mock.patch.object(copies, "take_prepared_gate_handoff", return_value=True),
+                          mock.patch.object(gate, "checked_gate_target", return_value="natedev"),
                           mock.patch.object(gate, "test_module_environment", side_effect=prepare_module)):
                         result = self.run_gate(flag, "--module", "hooks/test_first.py", "--module", "message/test_first.py")
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

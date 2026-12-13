@@ -2061,7 +2061,7 @@ def _file(kind: SubmissionKind, recipient: staff.StaffRow, title: str, words: st
             return proposal_issue.file_review_proposal(folder, recipient.id, title, words, why, details,
                                                        before_write=before_write)
         case SubmissionKind.BUG | SubmissionKind.INVESTIGATION:
-            return investigation.file(recipient.id, title, words, waiting_why=why,
+            return investigation.write_record(recipient.id, title, words, waiting_why=why,
                                       kind=investigation.InvestigationKind(kind.value), submission=details,
                                       before_write=before_write)
 
@@ -2929,11 +2929,13 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
                     author = initial_delivery.author
                     route = _plan_producer_filing(PendingProducerFiling(
                         member.id, recipient.id, unit, source, author.id if isinstance(author, staff.StaffRow) else author), current)
-            elif list_page_request and isinstance(initial_delivery, InitialDelivery):
+            elif isinstance(initial_delivery, InitialDelivery) and (list_page_request or kind is SubmissionKind.PROPOSAL):
                 author = initial_delivery.author
                 route = _plan_list_filing(PendingSelectedFiling(
                     initial_delivery.list_assignee, author.id if isinstance(author, staff.StaffRow) else author),
                     recipient, current, notice)
+            if kind is SubmissionKind.PROPOSAL and isinstance(route, ListFilingUnavailable):
+                raise SubmissionError(f"Cannot file the Proposal on the List: {route.reason}")
             pending_file = folder / "pending.json"
             images = tuple(upload.reference for upload in uploads)
             proof = reply_tokens.mint()

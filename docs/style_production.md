@@ -970,9 +970,12 @@ the finding stays as it is for a person to waive or fix in the code. No file:
 - An unfiled finding, or a filed finding whose file is gone, is withdrawn, with
   no decision when it was unfiled.
 
-A finding that an open ticket builds is kept. When the synced commit moves
-after the step reads the declarations, it writes nothing and exits 1; run it
-again. The step prints
+The step withdraws a file rename finding with `declaration gone` if its source file is absent at the synced tip.
+It reads the source from the file name in Before or the file rename instruction in After.
+It resolves the source from the folder of `followed_from` when present, or the folder of the finding's path otherwise.
+A finding that an open ticket builds is kept.
+If the synced commit changes after the step reads the declarations, the step exits 1 without writing.
+Run the step again. The step prints
 `follow <finding> <rule> <path>:<line> -> <path>:<line>: <keyword> <name>`,
 `built <finding> <rule> <path>:<line>: <keyword> <name> renamed to <new name> in <path>:<line>`,
 `withdraw … declaration gone at <commit>`, `left … declared in <files>`,

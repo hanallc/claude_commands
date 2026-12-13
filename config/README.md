@@ -261,8 +261,34 @@ The gate sends `nightly.not_run` if a nightly run on `main` ends without a resul
 The gate reads the setting before it sends either push. Use `off` to disable both.
 `memory_stop_reruns=1` sets the reruns alone after a module exceeds `gate_memory_limit_gib` from `build_admission.conf`.
 The gate reads the retry count at use. It must be a whole number of at least zero.
-Each memory stop sends sdlc the module, peak, limit, gate, and next action.
+Each memory stop sends the module, peak, limit, gate, and next action to the `gate-alerts` duty holder.
+A gate that reaches its time limit sends its report to the run owner.
 An exhausted retry count fails the gate. A failed message does not change the result.
+
+## Staff duties for alerts
+
+Use `agents duty move DUTY --to STAFF` to change the holder.
+If the duty has no holder, the console owner in `console.conf` under `owner.default` receives the alert.
+The alert names the missing duty.
+
+| Duty | Alerts |
+| --- | --- |
+| `account-launch-warnings` | Accounts page launch warnings. |
+| `build-folder-sweep-alerts` | Build folders that need manual removal and failures in the nightly sweep. |
+| `gate-alerts` | Gate memory stops. |
+| `template-fix-notices` | Push templates that need a fix after failed review. |
+| `quota-notices` | Quota notices in addition to the notices to showrunners. |
+| `aws-gate-faults` | AWS gate faults and CPU gate image faults. |
+| `aws-cost-changes` | Billed Spot hours gaps, changes to settled costs, and the paid-read limit. |
+| `build-queue-alerts` | Queue outages, stall and space alerts, admission faults, and Mac queue repairs. |
+| `machine-outage-alerts` | Machine outages and memory stops. |
+| `disk-floor-alerts` | Disk floor, lock, folder walk, and sweep alerts. |
+| `no-worker-mode-notices` | Copies of no-worker mode notices for information only. |
+| `go-copies` | Copies of List Go messages. The ask target receives the main Go. |
+| `change-record-alerts` | Reserved for change record alerts. Checkpoint failures go to the unit that sent the checkpoint. |
+
+In `showrunners.conf`, `always=quota-notices` selects the duty for the standing quota recipient.
+In `accounts.conf`, `no_worker_mode_fyi=no-worker-mode-notices` selects the duty for each no-worker mode copy.
 
 ## behavior_check.conf
 
