@@ -109,7 +109,7 @@ def proposed_improvement(line: str) -> Row | None:
 def proposed_improvements(path: Path, revision: record_store.FileStamp) -> tuple[Row, ...]:
     """Check ledger access and return the proposed rows for its revision."""
     with path.open('rb', buffering=0) as ledger:
-        if record_store.status_stamp(os.fstat(ledger.fileno())) != revision:
+        if record_store.stat_stamp(os.fstat(ledger.fileno())) != revision:
             raise record_store.ReviewSourceRevisionChanged(str(path))
         rows = _indexed_proposed_improvements(path, revision)
     if record_store.file_stamp(path) != revision:
@@ -133,7 +133,7 @@ def _indexed_proposed_improvements(path: Path, revision: record_store.FileStamp)
             return tuple(rows)
     with path.open(encoding='utf-8') as stream:
         rows = [row for chunk in stream for line in chunk.splitlines() if (row := proposed_improvement(line)) is not None]
-        if (record_store.status_stamp(os.fstat(stream.fileno())) != revision
+        if (record_store.stat_stamp(os.fstat(stream.fileno())) != revision
                 or record_store.file_stamp(path) != revision):
             raise record_store.ReviewSourceRevisionChanged(str(path))
     record_store.save_review_source_index(path, IMPROVEMENT_INDEX, revision, ((row.proposal, row.date) for row in rows))

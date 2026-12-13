@@ -1104,7 +1104,7 @@ def _refresh_reviewed_ranges(path: Path) -> None:
     # Prepare the offsets on the writer path so the next Review rebuild can skip history.
     try:
         with path.open("rb") as source:
-            stamp = record_store.status_stamp(os.fstat(source.fileno()))
+            stamp = record_store.stat_stamp(os.fstat(source.fileno()))
             _ = _index_reviewed_ranges(path, source.read(), stamp)
     except (OSError, UnicodeError, ChangeReviewError):
         pass
@@ -5396,7 +5396,7 @@ def _prepare_reviewed_ranges(path: Path, stamp: record_store.FileStamp) -> Revie
         return ranges
     with path.open('rb') as source:
         data = source.read()
-        if record_store.status_stamp(os.fstat(source.fileno())) != stamp or record_store.file_stamp(path) != stamp:
+        if record_store.stat_stamp(os.fstat(source.fileno())) != stamp or record_store.file_stamp(path) != stamp:
             raise record_store.ReviewSourceRevisionChanged(f'The Change Review list changed during indexing: {path}')
         return _index_reviewed_ranges(path, data, stamp)
 
@@ -5507,7 +5507,7 @@ def _listed_review_text(path: Path, *, include_reviewed: bool, selected_rows: fr
             raise record_store.ReviewSourceRevisionChanged(str(path)) from None
         return BODY
     with source:
-        stamp = record_store.status_stamp(os.fstat(source.fileno()))
+        stamp = record_store.stat_stamp(os.fstat(source.fileno()))
         if prepared is None:
             ranges = _prepare_reviewed_ranges(path, stamp)
         else:
@@ -5522,7 +5522,7 @@ def _listed_review_text(path: Path, *, include_reviewed: bool, selected_rows: fr
             if _include_reviewed_range(row, include_reviewed, selected_rows):
                 _ = source.seek(row.first)
                 parts.append(source.read(row.end - row.first))
-        if record_store.status_stamp(os.fstat(source.fileno())) != stamp or record_store.file_stamp(path) != stamp:
+        if record_store.stat_stamp(os.fstat(source.fileno())) != stamp or record_store.file_stamp(path) != stamp:
             raise record_store.ReviewSourceRevisionChanged(str(path))
     return b''.join(parts).decode('utf-8').replace('\r\n', '\n').replace('\r', '\n')
 

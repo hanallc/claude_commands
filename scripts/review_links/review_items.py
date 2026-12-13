@@ -2004,7 +2004,7 @@ def efficiency_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], 
                 else:
                     logging.getLogger(__name__).warning('Review source %s (%s): %s', source, identity, error)
             with path.open('rb', buffering=0) as ledger, guard_source(efficiency_reviews.path(path), sources):
-                revision = record_store.status_stamp(os.fstat(ledger.fileno()))
+                revision = record_store.stat_stamp(os.fstat(ledger.fileno()))
                 rows = prepared_efficiency_rows(path, revision)
                 reviews = efficiency_reviews.read(path, sources, skipped=skip_review)
                 for row in rows:
@@ -2025,7 +2025,7 @@ def efficiency_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], 
                         if owner_options is not None:
                             owner_options[owner] = owner_name(owner, members)
                         found.append(item)
-                if (record_store.status_stamp(os.fstat(ledger.fileno())) != revision
+                if (record_store.stat_stamp(os.fstat(ledger.fileno())) != revision
                         or record_store.file_stamp(path) != revision):
                     raise record_store.ReviewSourceRevisionChanged(str(path))
     return found

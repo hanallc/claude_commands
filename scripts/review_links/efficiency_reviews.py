@@ -104,7 +104,7 @@ def efficiency_ledger_index(path: Path, revision: record_store.FileStamp) -> tup
                     rows.append(EfficiencyLedgerRow(index, offset, size, outcome))
                 offset += size
                 index += 1
-        if record_store.status_stamp(os.fstat(source.fileno())) != revision or record_store.file_stamp(path) != revision:
+        if record_store.stat_stamp(os.fstat(source.fileno())) != revision or record_store.file_stamp(path) != revision:
             raise record_store.ReviewSourceRevisionChanged(f'The ledger changed during indexing: {path}')
     record_store.save_review_source_index(path, EFFICIENCY_INDEX, revision, rows)
     return tuple(rows)
