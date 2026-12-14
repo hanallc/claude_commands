@@ -512,6 +512,10 @@ def _append_event(state: dict[str, object], event: dict[str, object]) -> None:
     if (not isinstance(artifacts, OrdinaryRecorderRun)
             and history_file.is_relative_to(artifacts.run.absolute())):
         output = artifacts.append(history_file)
+    elif isinstance(artifacts, OrdinaryRecorderRun) and event.get("event_type") in (
+            "checkpoint", pass_recorder.CHECKPOINT_VOIDED):
+        output = open(history_file, "a", encoding="utf-8",
+                      opener=lambda name, flags: os.open(name, (flags & ~os.O_CREAT) | os.O_NOFOLLOW | os.O_NONBLOCK))
     else:
         if (not isinstance(artifacts, OrdinaryRecorderRun)
                 and history_file not in (plan_history.run_events_path(artifacts.run), _external_wait_file())):
@@ -520,6 +524,9 @@ def _append_event(state: dict[str, object], event: dict[str, object]) -> None:
         output = history_file.open("a", encoding="utf-8")
     line = json.dumps(_stored_fields(event), separators=(",", ":"), sort_keys=True) + "\n"
     with output as handle:
+        if event.get("event_type") in ("checkpoint", pass_recorder.CHECKPOINT_VOIDED):
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                raise OSError(f"{history_file}: expected a regular history file")
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
         _ = handle.write(line)
         handle.flush()
@@ -7105,71 +7112,48 @@ def _finished_phase(events: list[dict[str, object]], phase_id: str) -> _Finished
                           pass_recorder.string(finished.get("status")))
 
 
-def _store_checkpoint_event(state: dict[str, object], event: dict[str, object], *,
-                            voided: dict[str, object] | None = None, append: bool = False) -> bool:
-    """Queue a store change before saving a new history event."""
+def _checkpoint_file(state: dict[str, object], event: dict[str, object], *,
+                     void: bool = False) -> None:
     from scripts.production import checkpoint_store
+    from scripts.production.stall_watch_config import stall_watch_state_dir
 
-    if not state.get(unit_runs.OWNER_FIELD):
-        if append:
-            _append_event(state, event)
-        return False
-    phase = pass_recorder.string(event.get("phase_id"))
-    is_drop = event.get("event_type") == "phase_dropped"
-    writing_history = False
-
-    def append_history() -> None:
-        nonlocal writing_history
-        writing_history = True
-        _append_event(state, event)
-        writing_history = False
-
+    unit_id = pass_recorder.string(state.get(unit_runs.OWNER_FIELD))
+    if not unit_id:
+        return
     try:
-        membership = staff.snapshot()
-        member = unit_runs.run_owner(state, membership)
-        if not isinstance(member, staff.StaffRow) or member.kind != "unit":
-            if append:
-                append_history()
-            return False
-        if not isinstance(member.parent, staff.ReportsTo):
-            raise ValueError(f"{member.name}: the parent showrunner is unavailable")
-        stamp = checkpoint_store.history_stamp(event)
-        change: dict[str, object] = {"event_id": stamp.id, "event_time": stamp.time}
-        if voided is not None:
-            change.update(action="void", unit_id=member.id, phase=phase, commit=voided["checkpoint_commit"],
-                          time=voided["timestamp_epoch"], voided_event_id=voided["event_id"])
-        elif is_drop:
-            change.update(action="drop", unit_id=member.id, phase=phase)
+        directory = stall_watch_state_dir()
+        if void:
+            checkpoint_store.remove_void(directory, unit_id, event)
+        elif event.get("event_type") == "phase_dropped":
+            checkpoint_store.remove_phase(directory, unit_id, event)
         else:
-            record = checkpoint_store.from_event(member, member.parent.id, event)
-            change.update(action="save", record=checkpoint_store.encode_record(record))
-        if append:
-            history_file = Path(pass_recorder.string(state.get("history_file")))
-            checkpoint_store.queue_change(change, member, phase, history=(history_file, append_history))
-        else:
-            checkpoint_store.queue_change(change, member, phase)
-    except (OSError, ValueError, KeyError, OverflowError, RuntimeError, subprocess.TimeoutExpired) as error:
-        if is_drop and writing_history:
-            raise
-        message = "checkpoint store: " + " ".join(str(error).split())
-        if append:
-            raise SystemExit(message) from error
-        print(message, file=sys.stderr)
-        return False
-    try:
-        return checkpoint_store.drain_pending()
-    except (OSError, ValueError, KeyError, OverflowError, RuntimeError) as error:
-        print("checkpoint store: " + " ".join(str(error).split()), file=sys.stderr)
-        return False
+            folder = Path(pass_recorder.string(event.get("checkpoint_repository")))
+            _ = checkpoint_store.save(directory, checkpoint_store.from_event(unit_id, event, folder))
+    except checkpoint_store.CHECKPOINT_ERRORS as error:
+        print("checkpoint file: " + " ".join(str(error).split()), file=sys.stderr)
+
+
+def _checkpoint_run(session_dir: Path) -> tuple[dict[str, object], list[dict[str, object]]]:
+    """Read the local run and verify its existing history without resolving staff."""
+    state = _read_state(session_dir, resolve_staff=False)
+    history = plan_history.run_events_path(session_dir)
+    if (Path(pass_recorder.string(state.get("history_file"))) != history or history.is_symlink()
+            or not history.is_file()):
+        raise SystemExit(f"{session_dir}: checkpoint requires the local run history")
+    events = _recorded_run_events(state, record=staff.StaffSnapshot(()))
+    if (not events or events[0].get("event_type") != "run_started"
+            or events[0].get("run_id") != session_dir.name
+            or events[0].get(unit_runs.OWNER_FIELD) != state.get(unit_runs.OWNER_FIELD)):
+        raise SystemExit(f"{history}: checkpoint run identity does not match")
+    return state, events
 
 
 def _checkpoint(args: argparse.Namespace) -> None:
     if os.environ.get(PROBE_ENV) == "1":
         return
-    from scripts.agents.remote import local_machine
-
     session_dir = pass_recorder.argument_session_dir(args)
-    state = _read_state(session_dir)
+    state, all_events = _checkpoint_run(session_dir)
+    events = pass_recorder.without_voided_checkpoints(all_events)
     commit = pass_recorder.arg_string(args, "commit")
     if COMMIT_HASH_PATTERN.fullmatch(commit) is None:
         raise SystemExit("checkpoint requires a full commit hash")
@@ -7179,7 +7163,6 @@ def _checkpoint(args: argparse.Namespace) -> None:
             raise SystemExit("checkpoint --closed requires --phase-id")
         if pass_recorder.open_phase_named(state, phase_id) is not None:
             raise SystemExit(f"Phase {phase_id} is open. Use checkpoint without --closed.")
-        events = _run_events(state)
         finished = _finished_phase(events, phase_id)
         if isinstance(finished, _NoFinishedPhase):
             raise SystemExit(f"Phase {phase_id} has no finished instance")
@@ -7188,11 +7171,10 @@ def _checkpoint(args: argparse.Namespace) -> None:
         phase = _selected_phase(state, args)
         if phase is None:
             raise SystemExit("checkpoint requires the named open phase")
-        events = _run_events(state)
     for event in events:
         if (event.get("event_type") == "checkpoint" and event.get("checkpoint_commit") == commit
                 and event.get("phase_instance_id") == phase.get("instance_id")):
-            _ = _store_checkpoint_event(state, event)
+            _checkpoint_file(state, event)
             print(pass_recorder.string(event.get("event_id")))
             return
     checked: list[str] = []
@@ -7207,10 +7189,10 @@ def _checkpoint(args: argparse.Namespace) -> None:
         repository = git_files.locate(folder).common_dir
     except (OSError, ValueError, RuntimeError):
         repository = folder.absolute()
-    event.update(checkpoint_commit=commit, checkpoint_repository=str(repository), session_dir=str(session_dir))
-    if not staff.is_owner():
-        event["checkpoint_repository_host"] = local_machine()
-    _ = _store_checkpoint_event(state, event, append=True)
+    event.update(checkpoint_commit=commit, checkpoint_repository=str(repository), session_dir=str(session_dir),
+                 working_dir=str(folder))
+    _append_event(state, event)
+    _checkpoint_file(state, event)
     print(event["event_id"])
 
 
@@ -7220,11 +7202,14 @@ def _phase_working_dirs(session_dir: Path, state: dict[str, object], events: lis
     recorded = next((pass_recorder.string(event.get("working_dir")) for event in events
                      if event.get("event_type") == "phase_started"
                      and event.get("phase_instance_id") == phase.get("instance_id")), "")
-    current = pass_recorder.string(state.get("working_dir"))
+    from scripts.worktree.worktree_records import resolve_saved_path
+
+    candidates = (recorded, pass_recorder.string(state.get("working_dir")))
     folders: dict[Path, Path] = {}
-    for folder in (recorded, current):
-        if folder and Path(folder).is_dir():
-            _ = folders.setdefault(Path(folder).resolve(), Path(folder))
+    for folder in filter(None, candidates):
+        path = resolve_saved_path(Path(folder))
+        if path.is_dir():
+            _ = folders.setdefault(path.resolve(), path)
     yield from folders.values()
 
     from scripts.direct import phase_reservation
@@ -7272,9 +7257,8 @@ def _void_checkpoint(args: argparse.Namespace) -> None:
     if not reason:
         raise SystemExit("void-checkpoint requires a reason")
     session_dir = pass_recorder.argument_session_dir(args)
-    state = _read_state(session_dir)
+    state, events = _checkpoint_run(session_dir)
     event_id = pass_recorder.arg_string(args, "event_id")
-    events = _recorded_run_events(state)
     checkpoint = next((event for event in events if event.get("event_id") == event_id), None)
     if checkpoint is None:
         raise SystemExit(f"void-checkpoint refused: event {event_id} is not in this run")
@@ -7286,14 +7270,15 @@ def _void_checkpoint(args: argparse.Namespace) -> None:
     if previous is not None:
         if previous.get("reason") != reason:
             raise SystemExit(f"void-checkpoint refused: checkpoint {event_id} is already voided")
-        _ = _store_checkpoint_event(state, previous, voided=checkpoint)
+        _checkpoint_file(state, checkpoint, void=True)
         return
     event = pass_recorder.record_event(state, pass_recorder.CHECKPOINT_VOIDED, pass_recorder.now_epoch())
     event.update({key: checkpoint[key] for key in
                   ("phase_instance_id", "phase_id", "phase_title", "phase_started_at", "checkpoint_commit")
                   if key in checkpoint})
     event.update(voided_event_id=event_id, reason=reason, session_dir=str(session_dir))
-    _ = _store_checkpoint_event(state, event, voided=checkpoint, append=True)
+    _append_event(state, event)
+    _checkpoint_file(state, checkpoint, void=True)
 
 
 def resolve_checkpoint(commit: str, working_dir: Path, phase_id: str) -> (
@@ -8162,11 +8147,12 @@ def _drop_phase(args: argparse.Namespace) -> InterruptedWorkerPasses:
                      if event.get("event_type") == "phase_dropped" and event.get("phase_instance_id") == phase.instance_id),
                     None)
     if previous is not None and previous.get("reason") == reason:
-        _ = _store_checkpoint_event(state, previous)
+        _checkpoint_file(state, previous)
         return passes
     event = pass_recorder.record_event(state, "phase_dropped", pass_recorder.now_epoch(), phase_record=phase.phase_record())
     event["reason"] = reason
-    _ = _store_checkpoint_event(state, event, append=True)
+    _append_event(state, event)
+    _checkpoint_file(state, event)
     _refresh_phase_table(session_dir)
     return passes
 
@@ -8809,6 +8795,17 @@ def _run_recorder_command(args: argparse.Namespace) -> None:
         _ = handler(args)
         return
     session_dir = Path(session_text).expanduser().absolute()
+    if pass_recorder.arg_string(args, "command") in ("checkpoint", "void-checkpoint"):
+        if os.environ.get(PROBE_ENV) == "1":
+            return
+        lock_path = pass_recorder.recorder_lock_path(session_dir.resolve())
+        with open(lock_path, "a+", encoding="utf-8",
+                  opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as lock:
+            if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode):
+                raise SystemExit(f"{lock_path}: expected a regular recorder lock")
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            _ = handler(args)
+        return
     result: object = None
     director = (pass_recorder.arg_string(args, "main_session_id") or staff.runtime_id()
                 if pass_recorder.arg_string(args, "command") == "start-run" else "")

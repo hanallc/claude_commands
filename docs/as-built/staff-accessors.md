@@ -450,7 +450,6 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/log_backup.py` | read | none (StaffRefused, StaffUnreadable exceptions) |
 | `scripts/backup/state_backup_peer.py` | read and write | Read the test member, owner generation, receipt, open run, and delivery evidence from the staff record. Use `row_operation`, `fence_switch_owner`, and `publish_switch_owner` for managed recovery. |
 | `scripts/production/checkpoint_gate.py` | read | snapshot |
-| `scripts/production/checkpoint_store.py` | read | StaffId identifies slots. PresentWorktree and RemovedWorktree identify checkout locations. is_owner and OWNER_MACHINE route requests to the store. |
 | `scripts/production/merge_checkpoint.py` | read | snapshot |
 | `scripts/production/merge_checkpoint_test_support.py` | write | native_id, update_current_session |
 | `scripts/production/bump_gate.py` | read | read_production.owner.id |
@@ -491,9 +490,8 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/staff_move.py` | write | cli_result, main, move, operation, snapshot |
 | `scripts/production/staff_sources.py` | write | active, apply_seed, cli_result, ensure, initial_snapshot, native_id, operation, set_doc, snapshot |
 | `scripts/production/staff_test_support.py` | write | ensure, ensure_worker, initial_snapshot, local_snapshot, move, native_id, operation, set_doc, set_run, set_worktree, snapshot, update_current_session |
-| `scripts/production/stall_watch.py` | read | snapshot |
+| `scripts/production/stall_watch.py` | read | snapshot finds the unit and its current showrunner for a checkpoint notice. |
 | `scripts/production/store_owner.py` | read | snapshot |
-| `scripts/production/stranded_checkpoints.py` | read | snapshot and all_rows find units for the seed. is_owner and OWNER_MACHINE identify the store host. |
 | `scripts/production/style_units.py` | read | snapshot |
 | `scripts/production/the_list.py` | write | `snapshot` and `by_current_session` identify the caller. `by_id` checks owners and Go teams and targets. `make_top_priority` writes `set_producer_top_item`. |
 | `scripts/production/tidy_wrapped.py` | read | initial_snapshot |
@@ -563,7 +561,6 @@ The shared pane launch builder uses `set_home`.
 | `scripts/agents/reboot.py` | read | initial_snapshot, StaffId, StaffRow. The reboot checks live sessions and identifies saved sessions that still need to start. |
 | `scripts/agents/remote_control.py` | read | initial_snapshot |
 | `scripts/agents/restart.py` | write | initial_snapshot, row_operation, set_home |
-| `scripts/agents/retirement_journal.py` | read | StaffRow and WorktreeUnfilled identify the session and worktree in the journal. |
 | `scripts/agents/session_types.py` | read | snapshot |
 | `scripts/agents/status_entry.py` | read | The owner sends staff and roles to the peer. The peer validates the staff record with `decode_authority_snapshot`. |
 | `scripts/agents/set_model.py` | read | `initial_snapshot` and `active` select members by role. `by_id` checks the conversation on the peer. Live changes apply during a turn or while idle. |

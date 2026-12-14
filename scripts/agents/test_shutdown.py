@@ -22,8 +22,7 @@ from typing import TYPE_CHECKING, cast, override
 from unittest.mock import call, patch
 
 from scripts.agents import (
-    pane_record, remote, restart, restart_support, retirement_journal, shutdown, shutdown_record, stop_resume,
-    test_stop_resume,
+    pane_record, remote, restart, restart_support, shutdown, shutdown_record, stop_resume, test_stop_resume,
 )
 from scripts.herdr import herdr, herdr_types, pane_launch
 from scripts.herdr.test_herdr import codex_foreground_cases
@@ -242,7 +241,7 @@ with build_folders.hold_publication_names((name,)):
             moved.append((keeper, item))
         with patch.object(shutdown, "run_retirement_cleanup", return_value=shutdown.RetirementResult.COMPLETE):
             result = shutdown.retire_local_unit(retiring, settings=settings, record=members,
-                                                saved=retirement_journal.saved_retirement(unit))
+                                                saved=shutdown.saved_retirement(unit))
         self.assertIs(result, shutdown.RetirementResult.COMPLETE)
         self.assertIsNone(staff.by_id(unit.id))
         for keeper, item in moved:

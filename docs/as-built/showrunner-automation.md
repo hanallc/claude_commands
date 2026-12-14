@@ -1455,11 +1455,9 @@ An unstaffed session requires an explicit native id and an explicit unit name.
     `SentCommit` retains the checkpoint's `timestamp_epoch`, or `CheckpointTimeUnrecorded` when the event has no time.
     A checkpoint outside the line uses `Checkpoint <9 hash characters> at <time>; not in <production>'s merge line`.
     Without a production name, the text ends with `not in the merge line`.
-    An open checkpoint store record supplies one merge row for its unit and phase.
-    A queued or running merge keeps its current merge state when it contains the checkpoint.
-    A stranded row uses `Checkpoint <9 hash characters> at <time>; on neither main nor the merge line`.
-    When the store has a report time, the row adds `; reported <time>`.
-    The board reads the store without changing it.
+    Each local checkpoint file with a report time supplies one row for its unit and phase.
+    The row shows the checkpoint hash, checkpoint time, and report time.
+    The board reads the files without changing them.
     A finished phase counts as merged through checkpoint ancestry, a successful result for its unit and phase, or a matching merge subject.
     A finished phase also counts as merged when main has a non-merge commit with the same author time and subject as its checkpoint.
     The board reads main's non-merge commits once per render and caches each unresolved checkpoint's identity check.
@@ -1585,75 +1583,46 @@ A unit uses its Unit value or its current session name.
 
 ### Status and stall watch
 
-After the unit pass, stall-watch on natedev reads the open checkpoint store and merge evidence.
-The store is under `stall_watch_state_dir()/checkpoints` and has one slot per unit staff ID and phase.
-`progress_history.py checkpoint` queues the store change locally before it saves the history event.
-If the local queue write fails, the command exits with an error before it saves the history event.
-The recorder sends a queued change only after its history event exists.
-It removes an intent if the history shows that the recorder stopped before it saved the event.
-The recorder retries pending changes in event order within each slot.
-Each stall-watch tick also retries pending changes on its own machine.
-A store failure leaves the change pending and the checkpoint command exits successfully.
-A history read failure leaves that slot pending. Other slots continue.
-A later checkpoint closes older checkpoints that Git proves it contains.
-An independent checkpoint stays open even if its save arrives after a later save.
-`void-checkpoint` closes the named checkpoint by its save identity.
-The store records the void if it arrives before the save.
-`drop-phase` closes checkpoints saved at or before the drop.
-The store keeps the drop order separately from the saves.
+A checkpoint command writes the run history event first.
+It then saves one local JSON file per unit ID, phase, and commit under the stall-watch state directory.
+The command reads the unit ID and checkout path from local run data.
+It writes one diagnostic on stderr if the file write fails.
+A failed file write leaves the history event in place and the checkpoint command succeeds.
+`void-checkpoint` removes the local file for the named event.
+`drop-phase` removes local checkpoint files for the phase that are no newer than the drop.
 
-A child process reads the store, merge line, running merges and merge results once per tick.
-The child reads `stall_minutes` from `config/showrunners.conf`.
-A failure in the checkpoint pass prints a diagnostic. The other watcher work continues.
-The child also checks the slot before sending and saves the report time.
-Stall-watch stops the child and its process group at the pass deadline.
-A successful merge result closes the slot without a Git check.
-The watcher allocates time per repository to fetch `origin/main` once per tick.
-A failed fetch skips that repository for the tick.
-The watcher checks queued and running commits in their source repositories.
-It compares the remote host and path across SSH and HTTPS URLs.
-An unreadable production document affects only checkpoints that the row could carry.
-It ignores rows from other repositories.
-If the tip of a row from the same repository is missing, the watcher skips the checkpoint for the tick.
-For older rows with no repository identity, it checks tips present in the checkpoint repository.
-For a checkpoint from another machine, the watcher runs Git over SSH.
-Each selected record gets a minimum share of the remaining time after the fetches.
-The next tick resumes the rotation at the first unchecked record.
-If the previous tick leaves records unchecked, the watcher gives priority to records that need a second observation.
-A checkpoint on main closes the slot.
-The checkpoint age must exceed `stall_minutes` on two consecutive ticks.
-The age starts at the recorded checkpoint time.
-A running merge clears the sighting.
-A queued checkpoint can get a notice after its row exceeds `stall_minutes` on two consecutive ticks.
-The notice shows when the row entered the queue and says it has not started.
-A failed evidence read prints one diagnostic and breaks the sequence for the affected checkpoint.
-A missed timer tick also breaks the sequence.
+Each stall-watch tick reads the checkpoint files on its machine.
+The child process shares the tick deadline with the rest of stall-watch.
+A checkpoint must exceed `stall_minutes` at two consecutive ticks before it needs a fetch.
+The watcher checks that the repository holds the commit.
+It fetches `origin/main` once per repository in that tick.
+It removes a file when its commit is on `origin/main`.
+A reported file can close when the local tracking ref shows its commit on `origin/main`.
+A reported file does not cause a fetch.
 
-Before it starts Send, stall-watch verifies each checkpoint and reads the unit's current parent showrunner.
-Each tick groups the due checkpoints for a showrunner in one notice.
-A pending store change joins the notice when its age exceeds `stall_minutes` and its history confirms the event.
-Each checkpoint retains its own receipt and gets one accepted notice.
-The watcher records the report time after Send confirms delivery or durable queueing.
-An unconfirmed group keeps its original key for retry or receipt recovery.
-The watcher regroups a notice locally when Send proves that it did not submit the message.
+The watcher checks whether a merge line tip contains the checkpoint.
+It ignores line tips that the checkpoint's repository does not hold.
+A failed file, Git, or queue read skips any checkpoint that needs that evidence.
+An unreadable checkpoint file does not stop checks for other files.
 
-After the change merges, run this command once on each machine that holds unit run histories.
+A checkpoint outside main and the merge line can get one notice.
+The watcher groups checkpoints by their unit's current showrunner.
+It sends one message per showrunner per tick.
+The existing `director_batch_bytes` limit sets the message size.
+When the full list exceeds the limit, the message shows a count of the omitted checkpoints.
+The watcher saves the report time in the files after Send confirms delivery or queueing.
+
+Run the seed command on each machine that holds unit run histories.
 
 ```sh
 ~/.claude/scripts/lib/py ~/.claude/scripts/production/stranded_checkpoints.py seed
 ```
 
-The command resolves repository paths on the machine that holds the history and sends records to the store on natedev.
-It reads history files for all registered units, including units with removed worktrees.
-For a missing worktree, it uses the repository in the retirement record and verifies the commit there.
-It reports a missing repository and skips the checkpoint.
-It preserves open records from the recorder.
-It applies the last phase drop and excludes each voided save.
-It replays the remaining saves in event order.
-The seed can reopen an earlier checkpoint when a void removes the save that replaced it.
-It keeps independent and queued checkpoints open.
-It saves proven records, prints the count, and exits 1 when a slot has incomplete evidence.
-The watcher does not run the command.
+The command reads local run histories and creates missing checkpoint files.
+It excludes voided checkpoints and checkpoints at or before a phase drop.
+It preserves existing files and their report times.
+The seed prints the number of files it creates.
+The watcher closes the files when their commits reach main.
 
 The stall watch reads each live showrunner pane from the shared pane scan, including panes for wrapped productions.
 It checks the screen for a permission prompt and uses the same notice delay and phone alert grace as for a unit.
