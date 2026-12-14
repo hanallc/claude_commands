@@ -8,7 +8,7 @@ except FileNotFoundError:
 from collections import Counter, deque
 from collections.abc import Collection, Generator, Iterable, Mapping, Sequence
 from concurrent.futures import Future
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar, copy_context
 import errno
 import hashlib
@@ -2125,6 +2125,27 @@ class MacDiskRecovery:
     thread: threading.Thread
 
 
+MAC_BERTH_INSTALL_PENDING = "Installing cargo-berth on the Mac"
+MAC_BERTH_INSTALL_FAILED = "cargo-berth install failed on the Mac"
+
+
+def _waits_for_mac_berth(reason: str) -> bool:
+    return reason == MAC_BERTH_INSTALL_PENDING or reason.startswith(MAC_BERTH_INSTALL_FAILED + ": ")
+
+
+@dataclass(frozen=True)
+class MacBerthReturn:
+    """Hold new Mac work until the install for this return succeeds."""
+
+    reason: str
+
+
+@dataclass(frozen=True)
+class MacBerthInstall:
+    controller: offload.ProcessController
+    thread: threading.Thread
+
+
 @dataclass(frozen=True)
 class NoMacDiskReading:
     """No probe has measured free space after the sweep."""
@@ -3571,6 +3592,11 @@ class AdmissionServer:
         self.host_targets: dict[tuple[str, str], HostEvidenceWorker] = {}
         self.mac_recovery_lock: threading.Lock = threading.Lock()
         self.mac_recovery_retry_at: dict[str, float] = {}
+        self.mac_berth_pending_file: Path = state_dir / "mac-berth-pending"
+        self.mac_berth_return: MacBerthReturn | None = (
+            MacBerthReturn(MAC_BERTH_INSTALL_PENDING) if self.mac_berth_pending_file.exists() else None)
+        self.mac_berth_install: MacBerthInstall | None = None
+        self.mac_berth_outage_at: float | None = None
         self.mac_disk_recoveries: dict[str, MacDiskRecovery] = {}
         self.mac_disk_shortages: dict[str, MacDiskShortage] = {}
         self.mac_disk_retry_at: dict[str, float] = {}
@@ -3701,6 +3727,7 @@ class AdmissionServer:
         self._arm_config_watch()
         self.epoll.register(self.config_events, select.EPOLLIN)
 
+        self._observe_mac_switch()
         self._restore()
         self._remove_unheld_aws_gate_files()
         _ = self.run_pass()
@@ -6963,6 +6990,8 @@ class AdmissionServer:
             if key.destination.provider == "mac" and isinstance(evidence.eligibility, placement.AllowedHost):
                 floor = self._mac_key_floor(key)
                 with self.mac_recovery_lock:
+                    if reason := self._mac_berth_hold(key.destination, key.mac_switch_check):
+                        return replace(evidence, eligibility=placement.TemporaryExclusion(reason))
                     if self._mac_disk_excluded(key.destination.host, floor):
                         return replace(evidence, eligibility=placement.TemporaryExclusion("disk"))
         return evidence
@@ -7171,6 +7200,90 @@ class AdmissionServer:
             self.mac_recovery_retry_at[target] = float("inf")
             return True
 
+    def _mac_berth_hold(self, destination: placement.PlacementDestination,
+                        switch_check: target_config.MacSwitchCheck) -> str:
+        """Read the Mac install hold with the recovery lock held."""
+        pending = self.mac_berth_return
+        if pending is None or destination.target != "mac":
+            return ""
+        # The off switch permits an interrupted Mac run to recover.
+        if pending.reason == "off" or switch_check is target_config.MacSwitchCheck.AT_LAUNCH_PERMISSION:
+            enabled = target_config.target_enabled(_provider_configuration().read("build_targets"), "mac")
+            if not enabled and switch_check is target_config.MacSwitchCheck.AT_LAUNCH_PERMISSION:
+                return ""
+            if enabled and pending.reason == "off":
+                return MAC_BERTH_INSTALL_PENDING
+        return pending.reason
+
+    def _observe_mac_switch(self) -> None:
+        with suppress(conf.Unusable):
+            if not target_config.target_enabled(conf.read("build_targets"), "mac"):
+                self._mark_mac_berth_return("off")
+
+    def _mark_mac_berth_return(self, reason: str) -> None:
+        """Require a new install after an off switch or a transport failure."""
+        with self.mac_recovery_lock:
+            previous = self.mac_berth_return
+            if previous is not None and previous.reason == reason:
+                return
+            self.mac_berth_return = MacBerthReturn(reason)
+            if previous is None:
+                try:
+                    self.writes.require(self.mac_berth_pending_file)
+                    write_text_atomic(self.mac_berth_pending_file, "pending\n", new_file_mode=0o600)
+                except (OSError, override_guard.SharedStateWriteRefused) as error:
+                    print(f"memory admission: cannot save the Mac install hold: {error}", file=sys.stderr)
+
+    def _start_mac_berth_install(self, settings: eligibility.SshProbeSettings) -> None:
+        """Start the install after a probe confirms the Mac can answer."""
+        from scripts.mac_test import offload
+
+        with self.mac_recovery_lock:
+            pending = self.mac_berth_return
+            if pending is None or self.mac_berth_install is not None or self.closed:
+                return
+            if not target_config.target_enabled(conf.read("build_targets"), "mac"):
+                return
+            if pending.reason in ("off", "backoff", "unreachable"):
+                pending = self.mac_berth_return = MacBerthReturn(MAC_BERTH_INSTALL_PENDING)
+            controller = offload.ProcessController(launch_gate=self.capture_launch_gate)
+            thread = threading.Thread(target=self._install_mac_berth, args=(settings, pending, controller),
+                                      name="mac-berth-install", daemon=True)
+            try:
+                thread.start()
+            except RuntimeError as error:
+                self.mac_berth_return = MacBerthReturn(f"{MAC_BERTH_INSTALL_FAILED}: {error}")
+            else:
+                self.mac_berth_install = MacBerthInstall(controller, thread)
+
+    def _install_mac_berth(self, settings: eligibility.SshProbeSettings, pending: MacBerthReturn,
+                           controller: offload.ProcessController) -> None:
+        from scripts.mac_test import offload
+
+        try:
+            with controller.own_captures():
+                failure = offload.refresh_cargo_berth(controller, settings)
+        except offload.CaptureStopped:
+            failure = "the install stopped"
+        except Exception as error:
+            failure = str(error)
+        with self.mac_recovery_lock:
+            self.mac_berth_install = None
+            if self.closed or self.mac_berth_return is not pending:
+                return
+            if not failure:
+                try:
+                    self.mac_berth_pending_file.unlink(missing_ok=True)
+                except OSError as error:
+                    failure = str(error)
+            if failure:
+                reason = " ".join(failure.split())
+                self.mac_berth_return = MacBerthReturn(f"{MAC_BERTH_INSTALL_FAILED}: {reason}")
+            else:
+                self.mac_berth_return = None
+                if (worker := self.host_targets.get(("mac", "mac"))) is not None:
+                    worker.expedite_all()
+
     def _request_mac_disk_recovery(self, host: str, request: MacDiskRecoveryRequest, *,
                                    floor: float | None = None) -> MacDiskRecoveryState:
         """Read the recovery state and start a sweep if requested."""
@@ -7298,22 +7411,36 @@ class AdmissionServer:
         configuration = settings.configuration
         outage = self.mac_outages.get(name)
         awaiting_answer = outage is not None and not outage.recovery_observed
-        if (not target_config.target_enabled(_provider_configuration().read("build_targets"), name)
-                and not claims and not awaiting_answer and not recovering_run):
+        enabled = target_config.target_enabled(_provider_configuration().read("build_targets"), name)
+        if name == "mac" and not enabled:
+            self._mark_mac_berth_return("off")
+        if name == "mac" and enabled and outage is not None and awaiting_answer:
+            if self.mac_berth_outage_at != outage.reported_at:
+                self._mark_mac_berth_return("unreachable")
+                self.mac_berth_outage_at = outage.reported_at
+        if not enabled and not claims and not awaiting_answer and not recovering_run:
             return _MacHostExcluded("off")
         recover = self._begin_mac_backoff_probe(name)
         try:
             if self.closing.is_set():
                 raise offload.CaptureStopped
             if not recover and isinstance(eligibility.read_backoff(time.time(), name), eligibility.ActiveBackoff):
+                if name == "mac" and enabled:
+                    self._mark_mac_berth_return("backoff")
                 return _MacHostExcluded("backoff")
+            if name == "mac" and enabled and isinstance(eligibility.read_failed_probe(name), eligibility.FailedProbe):
+                self._mark_mac_berth_return("unreachable")
             controller = offload.ProcessController(launch_gate=self.capture_launch_gate)
             probe = offload.probe_mac_host(controller, settings, name, claims)
+            if name == "mac" and enabled and isinstance(probe, offload.UnavailableProbe):
+                self._mark_mac_berth_return("unreachable")
             if isinstance(eligibility.read_backoff(time.time(), name), eligibility.ActiveBackoff):
                 return _MacHostExcluded("backoff")
             if isinstance(probe, offload.UnavailableProbe):
                 self._write_probe_backoff(name, configuration, retry=not recover)
                 return _MacHostExcluded("unreachable")
+            if name == "mac" and enabled:
+                self._start_mac_berth_install(settings)
             return probe
         finally:
             if recover:
@@ -7538,6 +7665,10 @@ class AdmissionServer:
                                            mac_scope=destination.scope, switch_check=key.mac_switch_check)
             if mac_answer in ("blocked", "busy", "state"):
                 eligibility = placement.TemporaryExclusion(mac_answer)
+        if destination.provider == "mac" and isinstance(eligibility, placement.AllowedHost):
+            with self.mac_recovery_lock:
+                if reason := self._mac_berth_hold(destination, key.mac_switch_check):
+                    eligibility = placement.TemporaryExclusion(reason)
         if paths.platform == "macos":
             held = tuple(claim for claim in held if mac_test.claim_uses_mac_lane(claim, mac_test.MacClaimKind.MIRROR))
         adopted: list[placement.AdoptedProviderClaim] = []
@@ -8904,6 +9035,7 @@ done
                 if candidate.destination.target == "mac"
                 and isinstance(candidate.eligibility, (placement.FixedExclusion, placement.TemporaryExclusion))
                 and candidate.eligibility.reason not in ("busy", placement.MAC_OUTAGE_WAIT, placement.TARGET_HELD)
+                and not _waits_for_mac_berth(candidate.eligibility.reason)
                 and not candidate.eligibility.reason.startswith(placement.LANE_CLOSED)), "")
             if refusal:
                 return wire.DispatchStatus(placement.UnknownAssignment(request.episode, ""),
@@ -8913,7 +9045,8 @@ done
             selected = tuple(candidate for candidate in candidates if candidate.destination.target == selection.target)
             if selected and all(isinstance(candidate.eligibility, (placement.FixedExclusion, placement.TemporaryExclusion))
                     and not (isinstance(candidate.eligibility, placement.TemporaryExclusion)
-                             and candidate.eligibility.reason.startswith(placement.LANE_CLOSED))
+                             and (candidate.eligibility.reason.startswith(placement.LANE_CLOSED)
+                                  or _waits_for_mac_berth(candidate.eligibility.reason)))
                     and not waits_for_hana_gpu_region(candidate)
                     and isinstance(placement.retry_decision(candidate.destination, candidate.eligibility.reason, self.clock.now(),
                                                             self._decline_wait_seconds()),
@@ -9332,7 +9465,7 @@ done
                             continue
                     if record_alternatives and mac:
                         with self.mac_recovery_lock:
-                            if self._placement_disk_excluded(request, destination):
+                            if self._placement_mac_excluded(request, destination):
                                 continue
                     yield destination
 
@@ -9346,7 +9479,7 @@ done
                 hana_cpu = hana_gpu and hana_cpu_request(request)
                 with self.mac_recovery_lock if mac else nullcontext():
                     # A sweep can start after the eligibility check.
-                    if mac and self._placement_disk_excluded(request, destination):
+                    if mac and self._placement_mac_excluded(request, destination):
                         continue
                     if candidate_waits:
                         self.placement_candidate_waits[request.episode] = candidate_waits
@@ -9397,14 +9530,18 @@ done
             if records.waiter_owner(row) in local_order], slots=tuple(self.slots.values()), cargo_folders=cargo_folders,
             pending_remote_starts=frozenset(pending_remote_starts), placement_candidates=named), preview.deferred_owners, slots_used
 
-    def _placement_disk_excluded(self, request: wire.PlacementRequest,
-                                 destination: placement.PlacementDestination) -> bool:
+    def _placement_mac_excluded(self, request: wire.PlacementRequest,
+                                destination: placement.PlacementDestination) -> bool:
         key = self.placement_host_keys.get((request.episode, destination))
-        floor = self._mac_key_floor(key) if key is not None else None
-        if not self._mac_disk_excluded(destination.host, floor):
-            return False
+        switch_check = key.mac_switch_check if key is not None else target_config.MacSwitchCheck.BEFORE_CLAIM
+        reason = self._mac_berth_hold(destination, switch_check)
+        if not reason:
+            floor = self._mac_key_floor(key) if key is not None else None
+            if not self._mac_disk_excluded(destination.host, floor):
+                return False
+            reason = "disk"
         self.placement_eligibility[request.episode] = tuple(
-            replace(item, eligibility=placement.TemporaryExclusion("disk"))
+            replace(item, eligibility=placement.TemporaryExclusion(reason))
             if item.destination == destination else item for item in self.placement_eligibility[request.episode])
         return True
 
@@ -9732,10 +9869,19 @@ done
             if not isinstance(hold, placement.AllowedHost):
                 return replace(self._placement_status(assignment, hold.reason, check_lifetime=False),
                                permission=placement.NoLaunchPermission(hold.reason))
-            observed_at = self.clock.now()
-            saved = replace(saved, permission=placement.PermissionConsumed(observed_at), provider=reference,
-                            holder=request.holder, guest_proof_required=is_mac_linux_guest(destination) and request.guest_proof_required)
-            self.assignments[key] = saved
+            mac = destination.provider == "mac"
+            with self.mac_recovery_lock if mac else nullcontext():
+                if mac:
+                    switch_check = (target_config.MacSwitchCheck.AT_LAUNCH_PERMISSION
+                                    if self._replaces_lost_mac_attempt(submitted, destination)
+                                    else target_config.MacSwitchCheck.BEFORE_CLAIM)
+                    if reason := self._mac_berth_hold(destination, switch_check):
+                        return replace(self._placement_status(assignment, reason, check_lifetime=False),
+                                       permission=placement.NoLaunchPermission(reason))
+                observed_at = self.clock.now()
+                saved = replace(saved, permission=placement.PermissionConsumed(observed_at), provider=reference,
+                                holder=request.holder, guest_proof_required=is_mac_linux_guest(destination) and request.guest_proof_required)
+                self.assignments[key] = saved
             # A speculative copy repeats a step of the run, so it is not a step of its own.
             if destination.provider != "local" and not isinstance(submitted.purpose, placement.SpeculativeCopy):
                 from scripts.aws_target.hana_placement_adapter import gpu_local_lint
@@ -12234,15 +12380,20 @@ done
 
     def _configuration_changed(self) -> bool:
         changed = False
+        registry_changed = False
+        registry_name = self.config_path.with_name("build_targets.conf").relative_to(self.config_parent).parts[0]
         for event in inotify.events(self.config_events):
             if event.mask & inotify.IN_Q_OVERFLOW:
-                changed = True
+                changed = registry_changed = True
             elif event.watch == self.config_watch:
-                changed |= (bool(event.mask & inotify.WATCH_REMOVED) or not event.name
-                            or event.name in self.config_event_names)
+                changed |= (not event.name or event.name in self.config_event_names)
+                registry_changed |= (not event.name or event.name == registry_name)
                 if event.mask & inotify.WATCH_REMOVED:
+                    changed = registry_changed = True
                     inotify.remove_watch(self.config_events, self.config_watch)
                     self.config_watch = -1
+        if registry_changed:
+            self._observe_mac_switch()
         if changed:
             self.pending_configuration = NoPass()
             self._schedule_pass()
@@ -12430,6 +12581,7 @@ done
             self.capture_launch_gate.close()
             self.closed = True
             recoveries = tuple(self.mac_disk_recoveries.values())
+            berth_install = self.mac_berth_install
         self.stopped = True
         self.alerts.close()
         if self.stack_sampler is not None:
@@ -12442,6 +12594,9 @@ done
         # A hung Mac or local worker must not block the reload past the systemd watchdog (List 1066).
         # The threads are daemon threads, so the exec or the exit ends a thread that is still alive.
         joins = [recovery.thread for recovery in recoveries]
+        if berth_install is not None:
+            berth_install.controller.close_captures()
+            joins.append(berth_install.thread)
         joins.extend(worker.thread for worker in self.host_targets.values()
                      # Other SSH and scaler workers can wait on locks outside this service.
                      if worker.key.destination.provider in ("local", "mac") or is_mac_linux_guest(worker.key.destination))
