@@ -7297,16 +7297,21 @@ window.fetch=async(path,options)=>{
                                   current_session=staff.StaffId(str(uuid4())), unit_type=staff.UnitDetails("direct"),
                                   worktree=staff.PresentWorktree("natedev", self.review_root.parent / "unit"))
 
-        second_director = replace(director, id=staff.StaffId(str(uuid4())), name=f"{prefix}-other-director",
+        live_showrunner = replace(showrunner, id=staff.StaffId(str(uuid4())), name="fixture-live-showrunner",
+                                  kind="showrunner", current_session=staff.StaffId(str(uuid4())))
+        second_director = replace(director, id=staff.StaffId(str(uuid4())), name="fixture-live-director",
+                                  kind="unit", parent=staff.ReportsTo(live_showrunner.id),
                                   current_session=staff.StaffId(str(uuid4())),
                                   worktree=staff.PresentWorktree("natedev", self.review_root.parent / "other-unit"))
         staff_file = Path(os.environ["STAFF_FILE"])
-        _ = staff_file.write_text(staff.StaffSnapshot((showrunner, director, second_director)).encode(), encoding="utf-8")
+        owners = (showrunner, director, live_showrunner, second_director)
+        _ = staff_file.write_text(staff.StaffSnapshot(owners).encode(), encoding="utf-8")
         folder = self.review_root.parent / "codex1"
         launch_records = self.review_root.parent / "launch-records"
 
         def worker(name: str, role: staff.WorkerRole, parent: staff.StaffRow = director) -> staff.StaffRow:
-            start = worker_admission.WorkerStartAllowed(f"{prefix}-{name}", parent.id, self.review_root.parent,
+            worker_name = f"{prefix}-{name}" if parent.kind == "test_unit" else f"fixture-{name}"
+            start = worker_admission.WorkerStartAllowed(worker_name, parent.id, self.review_root.parent,
                                                        worker_admission.NewWorkerSlot())
             with patch.object(pane_launch, "record_directory", return_value=launch_records):
                 admitted = worker_admission.publish_created(start, str(uuid4()),
@@ -7341,10 +7346,10 @@ window.fetch=async(path,options)=>{
         peer = bind_job(worker("peer-design", "astra-designer"), "designer")
         completed_jobs = (bind_job(worker("completed-design", "review"), "designer", completed=True),
                           bind_job(worker("completed-review", "review"), "reviewer", completed=True))
-        finished = replace(bind_job(worker("finished", "astra-designer"), "designer"),
+        finished = replace(worker("finished", "astra-designer", second_director),
                            exited=staff.Exited(AT.isoformat(), "fixture", "Job finished."))
-        unbound = worker("unbound", "astra-reviewer")
-        membership = staff.StaffSnapshot((showrunner, director, second_director, designer, reviewer, ordinary,
+        unbound = worker("unbound", "astra-reviewer", second_director)
+        membership = staff.StaffSnapshot((*owners, designer, reviewer, ordinary,
                                           finished, unbound, *completed_jobs))
         for member in completed_jobs:
             self.assertIsInstance(staff.resolve_document_job(membership, member.current_session), staff.ActiveDocumentJob)
@@ -7353,23 +7358,22 @@ window.fetch=async(path,options)=>{
         astra = accounts.ObservedSessionModel("gpt-6.2-astra", "xhigh")
         sol = accounts.ObservedSessionModel("gpt-6.2-sol", "high")
         non_job_model = accounts.ObservedSessionModel("gpt-6.2-sol", "medium")
-        states: dict[str, session_state.SessionState] = {
-            member.current_session: "paused" if member == reviewer else "busy"
-            for member in (designer, reviewer, ordinary, finished, unbound, *completed_jobs)}
         fixture = replace(status_row("codex1"), tool="codex", folder=str(folder), roles=("workers",),
                           selected_roles=("workers",),
-                          role_counts=(accounts.RoleSessionCounts(6, 0, 1, 0),))
-        panes_by_member = ((designer, "w1:p1"), (reviewer, "w1:p2"), (finished, "w1:p3"),
-                           (unbound, "w1:p4"), (completed_jobs[0], "w1:p5"),
-                           (completed_jobs[1], "w1:p6"), (ordinary, "w1:p7"))
+                          role_counts=(accounts.RoleSessionCounts(3, 0, 0, 0),))
+        counted_panes = ((designer, "w1:p1"), (reviewer, "w1:p2"), (finished, "w1:p3"),
+                         (unbound, "w1:p4"), (ordinary, "w1:p7"))
+        panes_by_member = (*counted_panes, (completed_jobs[0], "w1:p5"), (completed_jobs[1], "w1:p6"))
         observed = accounts.LocalRoleSessions(
-            counts={(folder, "workers"): states},
+            counts={(folder, "workers"): {member.current_session: "busy" for member in (ordinary, finished, unbound)},
+                    (folder, "designer"): {designer.current_session: "busy"},
+                    (folder, "reviewer"): {reviewer.current_session: "paused"}},
             members={}, inputs=(), session_lines=(), continuation_lines=(), claude_registry_unreadable=False,
             running_claude_sessions=frozenset(),
             models={(folder, designer.current_session): astra, (folder, reviewer.current_session): astra,
                     (folder, ordinary.current_session): sol,
-                    **{(folder, member.current_session): non_job_model for member in (finished, unbound, *completed_jobs)}},
-            model_session_names={(folder, member.current_session): member.name for member, _ in panes_by_member},
+                    **{(folder, member.current_session): non_job_model for member in (finished, unbound)}},
+            model_session_names={(folder, member.current_session): member.name for member, _ in counted_panes},
             document_workers={designer.current_session: accounts.DocumentJobSession("designer", designer.name),
                               reviewer.current_session: accounts.DocumentJobSession("reviewer", reviewer.name)})
         rows = (fixture, replace(status_row("codex2"), tool="codex", roles=("spare",),
@@ -7412,6 +7416,7 @@ window.fetch=async(path,options)=>{
 
         def read_status(**_options: object) -> accounts.StatusReading:
             local = accounts._read_local_role_sessions(accounts.GroupAccounts(), include_models=True)  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual(local.counts, observed.counts)
             counted, _ = accounts._count_role_sessions((with_peer.rows[0],), local)  # pyright: ignore[reportPrivateUsage]
             return accounts.StatusReading((*counted, peer_row), without_peer.problems, (), timezone.utc, AT,
                                           local_sessions=local)
@@ -7450,7 +7455,7 @@ window.fetch=async(path,options)=>{
                         read.assert_called_once()
                         self.assertEqual(model_read.call_args_list, [
                             call(folder, member.current_session, "codex", staff_pane=pane, pid=None)
-                            for member, pane in panes_by_member
+                            for member, pane in counted_panes
                         ])
                         pages.append(page)
             finally:
@@ -7478,9 +7483,10 @@ window.fetch=async(path,options)=>{
 
         live_models = re.search(r'<table aria-label="Models">.*?</table>', live, re.S)
         assert live_models is not None
-        worker_names = ", ".join(sorted((designer.name, reviewer.name)))
-        self.assertIn(f'id="model-count-{astra.model}-{astra.effort}-workers" tabindex="0"'
-                      + f' aria-label="2: {worker_names}"', live_models[0])
+        self.assertIn(f'id="model-count-{sol.model}-{sol.effort}-workers" tabindex="0"'
+                      + f' aria-label="1: {ordinary.name}"', live_models[0])
+        for member in (designer, reviewer, *completed_jobs):
+            self.assertNotIn(member.name, live_models[0])
         for role in ("designer", "reviewer"):
             self.assertNotIn(f'data-model-sort="{role}"', live_models[0])
 
@@ -7515,8 +7521,8 @@ window.fetch=async(path,options)=>{
                 self.assertIn(f'id="model-count-{model.model}-{model.effort}-{role}" tabindex="0"'
                               + f' aria-label="1: {member.name}" data-model-sessions="{member.name}"', markup)
         self.assertNotIn("held", markup.casefold())
-        non_jobs = ", ".join(sorted(member.name for member in (finished, unbound, *completed_jobs)))
-        self.assertIn(f'aria-label="4: {non_jobs}"', markup)
+        non_jobs = ", ".join(sorted(member.name for member in (finished, unbound)))
+        self.assertIn(f'aria-label="2: {non_jobs}"', markup)
         for role in ("designer", "reviewer"):
             self.assertNotIn(f'id="model-count-{non_job_model.model}-{non_job_model.effort}-{role}"', markup)
         self.assertIn(f"1 paused ({reviewer.name})", available)

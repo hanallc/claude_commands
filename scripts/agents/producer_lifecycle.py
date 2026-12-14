@@ -305,7 +305,10 @@ def _clear_retirement_state(identity: staff.StaffId) -> None:
         _path(operation, identity).unlink(missing_ok=True)
 
 
-def _complete_retirement_cleanup(row: staff.StaffRow, receipt: Path) -> None:
+def _complete_retirement_cleanup(row: staff.StaffRow, receipt: Path,
+                                 cleanup_profile: Callable[[staff.StaffRow], None] | None) -> None:
+    if cleanup_profile is not None:
+        cleanup_profile(row)
     pane_record.forget_retired_producer(row)
     _forget_producer_creation(row)
     staff.forget_retired_producer_state(row)
@@ -319,7 +322,8 @@ def _retirement_completion_path(row: staff.StaffRow) -> Path:
     return pane_record.record_directory() / f".producer-retired-{references}"
 
 
-def finish_removed(reference: str, record: staff.StaffSnapshot) -> bool:
+def finish_removed(reference: str, record: staff.StaffSnapshot, *,
+                   cleanup_profile: Callable[[staff.StaffRow], None] | None = None) -> bool:
     """Clear receipts for a producer whose staff row is gone."""
     encoded = sha256(reference.encode()).hexdigest()
     paths = [path for path in pane_record.record_directory().glob(".producer-retired-*")
@@ -339,7 +343,7 @@ def finish_removed(reference: str, record: staff.StaffSnapshot) -> bool:
     if not matches:
         return False
     row, receipt = next(iter(matches.values()))
-    _complete_retirement_cleanup(row, receipt)
+    _complete_retirement_cleanup(row, receipt, cleanup_profile)
     return True
 
 
@@ -370,7 +374,8 @@ def _machinery_stop(row: staff.StaffRow) -> None:
     shutdown_record.remove_started([row.id])
 
 
-def retire(reference: str, *, to: str | None, duty_to: str | None = None) -> int:
+def retire(reference: str, *, to: str | None, duty_to: str | None = None,
+           cleanup_profile: Callable[[staff.StaffRow], None] | None = None) -> int:
     """Record each required handoff before removing the producer."""
     with staff.slot_operation("producer-lifecycle", reference):
         record = staff.initial_snapshot()
@@ -400,7 +405,7 @@ def retire(reference: str, *, to: str | None, duty_to: str | None = None) -> int
                 _record_and_remove_producer(row)
             elif _retire(row, record, path, to) is RetirementOutcome.HANDOFF_REQUESTED:
                 return 0
-    _complete_retirement_cleanup(row, _retirement_completion_path(row))
+    _complete_retirement_cleanup(row, _retirement_completion_path(row), cleanup_profile)
     return 0
 
 

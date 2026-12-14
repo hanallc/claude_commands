@@ -998,18 +998,19 @@ class NamedModelCommandTests(StaffTestCase):
 
 class RetiredTestStateTests(StaffTestCase):
     def test_retiring_a_test_producer_removes_its_override_and_pins(self) -> None:
-        enrolled = fixture_member("producer", name="i1716-retiring-producer")
+        enrolled = fixture_member("test_producer", name="fixture-retiring-producer")
         member = staff_test_support.legacy_producer_fixture(enrolled.id, "codex:sol:high")
         with (mock.patch.object(producer_lifecycle, "_machinery_stop"),
               mock.patch.object(staff, "require_stopped"),
               mock.patch.object(producer_lifecycle, "_require_local"),
               mock.patch.object(producer_lifecycle, "_protect_morty")):
-            self.check_cleanup(member, ["retire", member.name])
+            self.check_cleanup(member, ["retire", member.name], retry=True)
         self.assertIsNone(staff.authority_snapshot().by_id(member.id))
 
     def test_prune_removes_the_override_and_pins_of_an_absent_test_member(self) -> None:
         member = replace(fixture_member("producer", name="live-source"),
-                         id=staff.native_id(fixture_runtime_id("absent-test-producer")), name="i1716-absent-producer")
+                         kind="test_producer", id=staff.native_id(fixture_runtime_id("absent-test-producer")),
+                         name="i1716-absent-producer")
         self.check_cleanup(member, ["prune-test-state"])
 
     def test_prune_removes_only_worker_rows_with_test_pin_evidence(self) -> None:
@@ -1034,9 +1035,12 @@ class RetiredTestStateTests(StaffTestCase):
         self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"], profiles)
         self.assertEqual(json.loads(groups.read_text()), {role_map.TEST_MEMBER_PINS: {}})
 
-    def check_cleanup(self, member: staff.StaffRow, command: list[str]) -> None:
-        live = fixture_member("producer", name="live-producer")
+    def check_cleanup(self, member: staff.StaffRow, command: list[str], *, retry: bool = False) -> None:
+        live = replace(fixture_member("producer", name="fixture-live-producer"), name="i1716-live-producer")
         other = fixture_member("producer", name="i1716-enrolled-producer")
+        snapshot = staff.authority_snapshot()
+        _ = self.staff_file.write_text(replace(snapshot, rows=tuple(
+            live if row.id == live.id else row for row in snapshot.rows)).encode())
         registry = self.root / "models.conf"
         retired_key = f"producer.{member.name}"
         live_key = f"producer.{live.name}"
@@ -1056,6 +1060,11 @@ class RetiredTestStateTests(StaffTestCase):
               mock.patch.object(role_map, "groups_file", return_value=groups),
               mock.patch.object(role_map, "is_role_map_host", return_value=True),
               redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+            if retry:
+                with mock.patch.object(models_registry, "remove_retired_test_models",
+                                       side_effect=OSError("registry unavailable")):
+                    self.assertNotEqual(shutdown.main(command), 0)
+                self.assertIsNone(staff.authority_snapshot().by_id(member.id))
             self.assertEqual(shutdown.main(command), 0, output.getvalue() + errors.getvalue())
         saved = models_registry.parse_registry(registry.read_text())["roles"]
         self.assertNotIn(retired_key, saved)

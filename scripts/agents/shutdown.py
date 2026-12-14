@@ -1028,7 +1028,7 @@ def cleanup_retired_test_state(members: Sequence[staff.StaffRow] | None = None, 
                                on_authority: bool = False) -> None:
     """Clean the selected test members, or prune absent test members."""
     if members is not None:
-        members = tuple(row for row in members if is_test_role(row.name))
+        members = tuple(row for row in members if is_test_kind(row.kind))
         if not members:
             return
     try:
@@ -1048,17 +1048,19 @@ def cleanup_retired_test_state(members: Sequence[staff.StaffRow] | None = None, 
 
 
 def _retire_member(options: CommandLine) -> int:
+    def cleanup_producer(row: staff.StaffRow) -> None:
+        cleanup_retired_test_state((row,))
+
     record = staff.initial_snapshot()
     if producer_lifecycle.pending_admission(options.session):
         return producer_lifecycle.retire(options.session, to=options.to, duty_to=options.duty_to)
     producer = producer_lifecycle.lookup(options.session, record)
     if producer is not None:
-        status = producer_lifecycle.retire(options.session, to=options.to, duty_to=options.duty_to)
-        if not status and is_test_role(producer.name) and staff.authority_snapshot().by_id(producer.id) is None:
-            cleanup_retired_test_state((producer,))
-        return status
+        return producer_lifecycle.retire(options.session, to=options.to, duty_to=options.duty_to,
+                                         cleanup_profile=cleanup_producer)
     if "/" not in options.session and not any(options.session in (row.name, row.id, row.current_session)
-               for row in record.all_rows) and producer_lifecycle.finish_removed(options.session, record):
+               for row in record.all_rows) and producer_lifecycle.finish_removed(
+                   options.session, record, cleanup_profile=cleanup_producer):
         return 0
     if options.to:
         raise ValueError("--to is only for producer retirement")
@@ -3449,7 +3451,7 @@ def run_retirement_cleanup(unit: RetiringUnit, record: staff.StaffSnapshot, save
         if result is RetirementResult.COMPLETE:
             if not groups_delivered:
                 return RetirementResult.PENDING
-            cleanup_retired_test_state((row, *record.find(kind="worker", parent=row.id)))
+            cleanup_retired_test_state((row, *record.children(row.id, "worker")))
             save_retirement_completion(unit, {**saved, "cleanup_complete": True})
         return result
     except RetirementDeferred as error:
@@ -4259,7 +4261,7 @@ def remove_retired_record(unit: RetiringUnit, location: staff.RemovedWorktree, r
         elif isinstance(saved, LegacyRetirementJournal):
             _ = forget_retirement_journal(row.id, row.name)
     if isinstance(removal, staff.RetiredUnitRemoved):
-        cleanup_retired_test_state((row, *record.find(kind="worker", parent=row.id)))
+        cleanup_retired_test_state((row, *record.children(row.id, "worker")))
         print(f"{unit.name}: retired record removed")
         return resume_retired_copy_cleanup(row.id, removal.cleanup)
     print(f"{unit.name}: staff record is absent")

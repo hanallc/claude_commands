@@ -1626,7 +1626,8 @@ def _document_role_row(row: accounts.StatusRow, observed: accounts.LocalRoleSess
               for index in range(len(roles))]
     folder = Path(row.folder).expanduser()
     ordinary = observed.counts.get((folder, "workers"), {}).copy()
-    separated: dict[str, dict[str, session_state.SessionState]] = {}
+    separated = {role: observed.counts[folder, role].copy() for role in DOCUMENT_ROLES
+                 if (folder, role) in observed.counts}
     for identity, job in observed.document_workers.items():
         if identity in ordinary:
             separated.setdefault(job.role, {})[identity] = ordinary.pop(identity)

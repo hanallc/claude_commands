@@ -2559,7 +2559,7 @@ class HeldForTicketTests(unittest.TestCase):
     def test_first_claim_fills_an_empty_bound_key_once(self) -> None:
         source = staff.native_id(fixture_runtime_id("empty-key-source"))
         destination = staff.native_id(fixture_runtime_id("empty-key-destination"))
-        owner = staff.StaffRow(staff.native_id(fixture_runtime_id("empty-key-owner")), "unit",
+        owner = staff.StaffRow(staff.native_id(fixture_runtime_id("empty-key-owner")), "test_unit",
                               "i1716-empty-key", staff.StaffRoot(), current_session=source,
                               ownership=staff.RecordedOwnership(1, "claude", "natedev", fenced=True),
                               run=staff.OpenRun(self.session), worktree=staff.PresentWorktree("natedev", self.repo))

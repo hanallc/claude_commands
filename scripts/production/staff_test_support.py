@@ -427,7 +427,7 @@ def legacy_producer_fixture(identity: staff.StaffId, profile: str) -> staff.Staf
     record = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
     for row in cast(list[dict[str, object]], record["rows"]):
         if row["id"] == identity:
-            assert row["kind"] == "producer"
+            assert row["kind"] in ("producer", "test_producer")
             if profile:
                 row[staff.LEGACY_PRODUCER_MARK] = profile
             else:

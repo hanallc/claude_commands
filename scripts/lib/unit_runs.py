@@ -7,7 +7,6 @@ A new run folder goes in its director's session folder, at <session root>/<name>
 Older run folders stay in /tmp/claude/unit or the former delegate root until they end.
 """
 from __future__ import annotations
-from scripts.production.development_roles import base_kind
 try:
     with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
 except FileNotFoundError:
@@ -72,6 +71,7 @@ class RunOwnerUnrecorded:
 def run_owner(fields: Mapping[str, object], record: staff.StaffSnapshot) -> staff.StaffRow | RunOwnerUnrecorded:
     """Resolve the run owner through its fixed staff reference."""
     from scripts.production import staff
+    from scripts.production.development_roles import base_kind
 
     reference = fields.get(OWNER_FIELD)
     if isinstance(reference, str) and reference:
@@ -380,6 +380,7 @@ def run_folders(root_override: str | Path | None = None, *, strict: bool = False
 def _has_resumable_workers(run: Path, *, record: staff.StaffSnapshot | RunStaffAtUse) -> bool:
     from scripts.direct import worker_state
     from scripts.production import staff
+    from scripts.production.development_roles import base_kind
 
     def read_record(path: Path) -> dict[str, object]:
         try:

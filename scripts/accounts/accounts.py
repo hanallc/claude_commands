@@ -10025,7 +10025,7 @@ def _decode_page_sessions(value: object) -> LocalRoleSessions:
         entry = _model_fields(item)
         home = Path(_page_text(entry, "home"))
         identity, role, state, name = (_page_text(entry, key) for key in ("id", "role", "state", "name"))
-        if state not in get_args(session_state.SessionState) or role not in (*CLAUDE_GROUPS, CODEX_ROLE):
+        if state not in get_args(session_state.SessionState) or role not in (*CLAUDE_GROUPS, CODEX_ROLE, *DOCUMENT_ROLES):
             raise ValueError("invalid Accounts observation session state")
         counts.setdefault((home, role), {})[identity] = cast(session_state.SessionState, state)
         key = home, identity
@@ -10077,27 +10077,25 @@ def _read_accounts_page_observation() -> AccountsPageObservation:
                                        available=False)
 
 
-def _observed_document_jobs(membership: staff.StaffSnapshot, identities: set[str]) -> dict[str, DocumentJobSession]:
+def _observed_document_job(membership: staff.StaffSnapshot, identity: str) -> DocumentJobSession | None:
     from scripts.production import staff
 
-    jobs: dict[str, DocumentJobSession] = {}
-    for identity in identities:
-        active = staff.resolve_document_job(membership, identity)
-        if not isinstance(active, staff.ActiveDocumentJob) or active.owner.row.kind != "worker":
-            continue
-        from scripts.astra import astra_work
+    active = staff.resolve_document_job(membership, identity)
+    if not isinstance(active, staff.ActiveDocumentJob) or active.owner.row.kind != "test_worker":
+        return None
+    from scripts.astra import astra_work
 
-        job_id = active.binding.job_id
-        try:
-            # The pending record also locates reviews stored outside the standard job folder.
-            pending = astra_work.job_folder(job_id).parent / "pending" / job_id
-            folder = Path(pending.read_text(encoding="utf-8").strip())
-            job = astra_work.read_document_job(folder)
-        except (OSError, ValueError, KeyError, TypeError):
-            continue
-        if job.id == job_id and isinstance(job.outcome, astra_work.JobStillRunning):
-            jobs[identity] = DocumentJobSession(active.binding.role, active.owner.row.name)
-    return jobs
+    job_id = active.binding.job_id
+    try:
+        # The pending record also locates reviews stored outside the standard job folder.
+        pending = astra_work.job_folder(job_id).parent / "pending" / job_id
+        folder = Path(pending.read_text(encoding="utf-8").strip())
+        job = astra_work.read_document_job(folder)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if job.id == job_id and isinstance(job.outcome, astra_work.JobStillRunning):
+        return DocumentJobSession(active.binding.role, active.owner.row.name)
+    return None
 
 
 def _model_fields(value: object) -> dict[str, object]:
@@ -10771,6 +10769,11 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
             models[directory, identity] = model
 
     worker_pane_ids: dict[str, str] = {}
+    document_workers: dict[str, DocumentJobSession] = {}
+
+    @cache
+    def document_job(identity: str) -> DocumentJobSession | None:
+        return _observed_document_job(membership, identity)
 
     def record_worker_model(directory: Path, identity: str, kind: Literal["claude", "codex"], *,
                             pid: int | None = None) -> None:
@@ -10781,6 +10784,20 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
     def record_name(directory: Path, identity: str, name: str) -> None:
         if include_models:
             names[directory, identity] = " ".join(name.splitlines()).strip() or identity[:8]
+
+    def record_worker_activity(member: staff.StaffRow, directory: Path, status: str,
+                               family: Literal["claude", "codex"], *, pid: int | None = None) -> None:
+        identity = member.current_session
+        role = "workers"
+        if member.kind == "test_worker":
+            if (job := document_job(identity)) is None or not native_owner(member, family):
+                return
+            document_workers[identity] = job
+            role = job.role
+        counts.setdefault((directory, role), {})[identity] = session_state.classify(
+            member, session_state.LiveActivity(status), detached=detached)
+        record_name(directory, identity, member.name)
+        record_worker_model(directory, identity, family, pid=pid)
 
     def record_start(directory: Path, start: datetime | NoRunningSessionStart) -> None:
         at = start if isinstance(start, datetime) else checked_at
@@ -10869,6 +10886,8 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
                 record_start(directory, _session_started_at(session["pid"], session.get("procStart", "")))
         owner = membership.by_current_session(identity)
         if owner is not None and development_roles.is_test_kind(owner.kind):
+            if owner.kind == "test_worker" and include_workers and include_activity and directory is not None:
+                record_worker_activity(owner, directory, session.get("status", ""), "claude", pid=session["pid"])
             continue
         if owner is not None and owner.id in test_directors:
             if owner.id in changed_owners:
@@ -11013,7 +11032,8 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
 
         for states in _observe_worker_panes(worker_panes, parents, membership).values():
             for state in states:
-                if state.row.kind != "worker":
+                if state.row.kind != "worker" and (
+                        state.row.kind != "test_worker" or document_job(state.row.current_session) is None):
                     continue
                 if isinstance(state, worker_panes.OpenWorker):
                     worker_pane_ids[state.row.current_session] = state.pane
@@ -11028,17 +11048,15 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
                     session_lines.append(f"worker {state.row.name}: {reason}")
                     continue
                 if isinstance(state, worker_panes.OpenWorker) and isinstance(evidence.backend, staff.CodexBackend):
-                    directory = evidence.backend.codex_home
-                    counts.setdefault((directory, "workers"), {})[state.row.current_session] = session_state.classify(
-                        state.row, session_state.LiveActivity(status), detached=detached)
-                    record_name(directory, state.row.current_session, state.row.name)
-                    record_worker_model(directory, state.row.current_session, "codex")
+                    record_worker_activity(state.row, evidence.backend.codex_home, status, "codex")
                     observed_workers.add(state.row.current_session)
     for identity, directory in claude_workers.items():
         record_worker_model(directory, identity, "claude", pid=live[identity]["pid"])
-    unobserved_workers = [member for member in staff.active(membership, "worker")
+    unobserved_workers = [
+        member for member in (*staff.active(membership, "worker"), *staff.active(membership, "test_worker"))
         if include_workers and member.current_session not in observed_workers
-        and isinstance(membership.backends.get(member.id), staff.CodexBackend) and local_member(member)]
+        and isinstance(membership.backends.get(member.id), staff.CodexBackend) and local_member(member)
+        and (member.kind == "worker" or document_job(member.current_session) is not None)]
     if include_session_starts or unobserved_workers or producer_process_candidates:
         codex_processes = read_codex_processes()
         if include_session_starts:
@@ -11051,13 +11069,12 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
                     record_start(directory, _session_started_at(process.pid, process.started))
         for member in unobserved_workers:
             if process := codex_processes.get(member.current_session):
+                if member.kind == "test_worker" and not codex_process_verified(member.current_session, process):
+                    continue
                 directory = codex_directory(process)
                 if isinstance(directory, account.ProcessEnvironmentUnread):
                     continue
-                counts.setdefault((directory, "workers"), {})[member.current_session] = session_state.classify(
-                    member, session_state.LiveActivity(process.activity), detached=detached)
-                record_name(directory, member.current_session, member.name)
-                record_worker_model(directory, member.current_session, "codex", pid=process.pid)
+                record_worker_activity(member, directory, process.activity, "codex", pid=process.pid)
         for member in producer_process_candidates:
             test_producer = member.id in test_producers
             if member.id in observed_producers or member.id in changed_owners:
@@ -11108,8 +11125,6 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
                     and isinstance(model := model_reader.codex(directory, member.current_session,
                                                                 process=process), ObservedSessionModel)):
                 models[directory, member.current_session] = model
-    worker_ids = {identity for (_, role), states in counts.items() if role == "workers" for identity in states}
-    document_workers = _observed_document_jobs(membership, worker_ids)
     return LocalRoleSessions(counts, members, tuple(str(path) for path in sorted(inputs)),
                              tuple(session_lines), (), bool(registry.unreadable), frozenset(live), models, names,
                              frozenset(running_claude_folders), live_claude_accounts, running_since,
@@ -11120,10 +11135,20 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
 
 def _count_role_sessions(rows: tuple[StatusRow, ...], observed: LocalRoleSessions) -> tuple[tuple[StatusRow, ...], tuple[str, ...]]:
     """Keep selected roles and each role observed on this account."""
+    counts = observed.counts.copy()
+    for key, states in observed.counts.items():
+        if key[1] not in DOCUMENT_ROLES or not states.keys() & observed.document_workers.keys():
+            continue
+        remaining: dict[str, session_state.SessionState] = {
+            identity: state for identity, state in states.items() if identity not in observed.document_workers}
+        if remaining:
+            counts[key] = remaining
+        else:
+            del counts[key]
     counted: list[StatusRow] = []
     for row in rows:
         directory = Path(row.folder).expanduser()
-        roles = tuple(dict.fromkeys((*row.roles, *(role for folder, role in observed.counts if folder == directory))))
+        roles = tuple(dict.fromkeys((*row.roles, *(role for folder, role in counts if folder == directory))))
         if any(role != "spare" for role in roles):
             roles = tuple(role for role in roles if role != "spare")
         members: dict[str, session_state.SessionState] = {}
@@ -11133,7 +11158,7 @@ def _count_role_sessions(rows: tuple[StatusRow, ...], observed: LocalRoleSession
         for role in roles:
             role_models: Counter[ObservedSessionModel] = Counter()
             role_named: list[NamedSession] = []
-            for identity, state in observed.counts.get((directory, role), {}).items():
+            for identity, state in counts.get((directory, role), {}).items():
                 members[identity] = state
                 key = (directory, identity)
                 model = observed.models.get(key, SessionModelUnknown())
@@ -11156,7 +11181,7 @@ def _count_role_sessions(rows: tuple[StatusRow, ...], observed: LocalRoleSession
             model_names_by_role=model_names,
             named_sessions_by_role=named,
             role_counts=tuple(NoRoleCount() if role == "spare" else _role_session_counts(
-                tuple(observed.counts.get((directory, role), {}).values()), row.tool) for role in roles)))
+                tuple(counts.get((directory, role), {}).values()), row.tool) for role in roles)))
     return tuple(counted), observed.inputs
 
 
