@@ -17312,20 +17312,19 @@ class PaneWorkerMessageTests(unittest.TestCase):
     def test_a_stalled_result_reports_the_visible_screen(self) -> None:
         from scripts.herdr import herdr
 
-        result = self.stalled_result(herdr.NoComposer(), "Update available\n\n  Press enter to continue\n")
+        # A long screen is cut from the top, so the dialog at the bottom stays (List 2840).
+        result = self.stalled_result(herdr.NoComposer(), "z" * 400 + "\nUpdate available\n\n  Press enter to continue\n")
         self.assertIsInstance(result, send.WorkerResultUnconfirmed)
         assert isinstance(result, send.WorkerResultUnconfirmed)
-        self.assertTrue(result.detail.endswith("; screen: Update available | Press enter to continue"), result.detail)
+        self.assertTrue(result.detail.endswith("; screen: " + ("z" * 400 + " | Update available | Press enter to continue")[-300:]),
+                        result.detail)
         self.assertEqual([command for command in self.fixture.world.commands if command[:2] == ("pane", "send-keys")], [])
 
     def test_a_codex_result_waits_for_an_empty_input_box(self) -> None:
         worker, pane, _ = self.live_codex_worker()
         world = self.fixture.world
-        long_line = "Update available " + "y" * 400
-        # The screen is cut to one line; a draft in the input box is not shown (List 2840).
-        for screen, detail in ((f"{long_line}\n\n  Press enter to continue\n",
-                                "the Codex input box is not shown; screen: "
-                                + send.one_line(f"{long_line} | Press enter to continue")),
+        # The screen can show a private draft, so the reason gives no screen text (List 2840).
+        for screen, detail in (("private draft\n\n  Update available\n", "the Codex input box is not shown"),
                                ("› private draft\n", "the Codex input box holds other text")):
             with self.subTest(detail=detail[:40]):
                 world.screens[pane] = screen

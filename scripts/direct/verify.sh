@@ -2752,6 +2752,10 @@ if [[ "$CMD" == test ]]; then
     for VERIFY_ENV_ENTRY in ${VERIFY_TEST_ENVIRONMENT[@]+"${VERIFY_TEST_ENVIRONMENT[@]}"}; do export "$VERIFY_ENV_ENTRY"; done
 fi
 unset VERIFY_CALL_ENVIRONMENT VERIFY_ENV_ENTRY VERIFY_SETUP
+VERIFY_CARGO_FOLDERS="$(verify_helper "$VERIFY_START_DIR/verify_target.py" "$VERIFY_REPO_ROOT" "$$")" || exit 2
+export CARGO_TARGET_DIR="${VERIFY_CARGO_FOLDERS%%$'\n'*}"
+export CARGO_BUILD_BUILD_DIR="${VERIFY_CARGO_FOLDERS#*$'\n'}"
+unset VERIFY_CARGO_FOLDERS
 set_claude_checkout || exit 2
 unset VERIFY_CLAUDE_CHECKOUT
 if [[ "$LOCAL_ONLY" -eq 1 ]]; then

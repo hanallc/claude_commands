@@ -10499,7 +10499,7 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
         path = Path(record["log"]).with_suffix(".json")
         write_text_atomic(path, json.dumps(record))
         limit = conf.read("detached_runs").whole("result_push_retries")
-        reason = "the Codex input box is not shown; screen: Update available | Press enter to continue"
+        reason = "the Codex input box is not shown"
         with patch.object(send, "send", return_value=send.Result("sent", "notice accepted")) as notify:
             for attempt in range(1, limit + 2):
                 with self.subTest(attempt=attempt):

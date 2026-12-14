@@ -2,6 +2,15 @@
 
 Editable source lives under `~/worktrees`. Cargo output lives under the configured build root. Fixed-commit tests use numbered copies with their own Cargo output. The same folder lock protects each numbered copy during use and removal.
 
+Verify checks Cargo output placement before it runs Cargo metadata or starts a build.
+Verify keeps an existing target under the configured build root, including worktree output links and numbered copy targets.
+For other checkouts, Verify allocates `<build root>/<repo>/.verify/w-<checkout-path hash>` through `build_folders.py`.
+Verify uses the repository name `verify` when it cannot use the Git origin name.
+The allocation records the Verify process and updates the use stamp.
+The output follows the existing sweep rule for expired output.
+Verify sets both the target directory and Cargo's intermediate build directory to paths under the configured build root.
+If it cannot prepare the output, it prints the checkout and reason on stderr and exits 2.
+
 ## Paths and names
 
 The build root is `/build` on natedev and `~/build` on the Mac and the Hana AWS guest. The table uses `/build` for the build root.
@@ -473,12 +482,14 @@ Rule A: an ended session folder goes whole. The session ended when all of these 
 2. The folder record in `.holds` is readable and older than `folders.unused_days`.
 3. No staff row has the record owner's id. An open pass belongs to a worker, which has a staff row.
 4. The recorded session does not run. Unknown liveness counts as running.
-5. No process uses a path in the folder.
+5. No process of this user uses a path in the folder. As on `/build`, the scan (`finished_output.user_process_uses`)
+   reads only this user's processes, and a process that it cannot read does not count (nate, Dec 14).
+   Session folders belong to this user, and root and service processes do not work in them.
 6. Each Git repository in the folder holds no work that is not on a remote. A bare repository keeps the folder.
 
 Rule B: in each other folder, only an old Cargo target of a clone goes, by the finished-build-folder rule.
 A clone is a folder one to three levels below `<session root>/<folder>` that holds `.git` and `Cargo.toml`.
-Its `target` folder holds `CACHEDIR.TAG`. The target goes when no process uses the clone, no Cargo lock in it is held,
+Its `target` folder holds `CACHEDIR.TAG`. The target goes when the rule 5 scan finds no process that uses the clone, no Cargo lock in it is held,
 and its last use is older than `folders.unused_days`. The last use is the newest mtime in the target or of its use stamp
 (`finished_output.form_last_used`, as on `/build`). No rule reads ctime. Links are not followed. Large files and other output stay.
 

@@ -35,7 +35,7 @@ from scripts.herdr import herdr
 from scripts.herdr import herdr_types
 from scripts.message import sessions, codex_daemon, session_records
 from scripts.production import staff, session_staff, worker_admission
-from scripts.production.development_roles import is_test_role
+from scripts.production.development_roles import base_kind, is_test_role
 from scripts.accounts import accounts, moves
 from scripts.lib import conf, limit_stops, models_registry, nix_env, operation_deadline, session_folder, session_footer, unit_runs, resume_message
 from scripts.lib.atomic_file import create_text_atomic
@@ -283,7 +283,8 @@ def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,
     from scripts.agents import remote
     from scripts.herdr import worker_panes
 
-    if not is_test_role(row.name) or row.kind == "session":
+    role = base_kind(row.kind)
+    if not is_test_role(row.name) or role == "session":
         raise ValueError("profile switches require a continuing test role")
     if isinstance(row.design_claim, staff.DesignWorkerClaim):
         raise ValueError("document jobs keep their launch profile")
@@ -333,7 +334,7 @@ def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,
                          if isinstance(row.code_mode, staff.CodeMode) else ["--remote-control", row.name, "--name", row.name])
                 arguments = [*names, "--model", settings.model,
                              *(["--effort", settings.effort] if settings.effort else []),
-                             *models_registry.compact_window_arguments(row.kind, member=row, record=record, configuration=configuration),
+                             *models_registry.compact_window_arguments(role, member=row, record=record, configuration=configuration),
                              "--settings", '{"disableAgentView": true}']
             if resume_source:
                 arguments = ["--resume", identity, *arguments]
@@ -1859,9 +1860,10 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
             if original is None and kind == "claude":
                 configuration = models_registry.optional_launch_snapshot()
                 environment = configuration.environment(environment)
-                if row.kind != "session":
+                role = base_kind(row.kind)
+                if role != "session":
                     arguments = [*arguments, *models_registry.compact_window_arguments(
-                        row.kind, member=row, record=record, session_id=row.current_session, configuration=configuration)]
+                        role, member=row, record=record, session_id=row.current_session, configuration=configuration)]
         if kind == "claude" and isinstance(switch, code_mode.ResumeConversation) and isinstance(pending, code_mode.DirectorOpeningDelivery):
             _place_conversation(row, Path(folder))
         mode = (row.code_mode if isinstance(switch, code_mode.CodeModeSwitch) or isinstance(pending, code_mode.PendingDirectorOpening)

@@ -260,6 +260,63 @@ class WorktreeAttributionTests(unittest.TestCase):
         self.assertEqual(requests[0][2:4], ["--target", "fixture-integration"])
         self.assertEqual(phase_reservation.read_state(directory)["kind"], phase_reservation.ACTIVE)
 
+    def claim_after_default_answer(self, holders: list[str], response: dict[str, object], *,
+                                   exit_code: int) -> tuple[int, str, str]:
+        directory = phase_reservation.phase_directory(self.session, "1")
+        _ = phase_reservation.enroll(directory, "1", "board_ready")
+        _ = (directory / phase_reservation.FILES_FILE).write_text("first file.txt\n")
+        baseline = phase_reservation.commit_id(self.first, "HEAD")
+        claim = ["cargo-berth", "claim", "--head", baseline, "--path", "file:first file.txt"]
+        retry = [*claim, *(word for holder in holders for word in ("--after", holder)),
+                 "--overlap-why", "Integrate this work after the overlapping holders.", "--json"]
+        original = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
+        requests: list[list[str]] = []
+
+        def run(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if command[:2] != ["cargo-berth", "claim"]:
+                return original(command, **options)
+            requests.append(command)
+            environment = cast(dict[str, str], options["env"])
+            self.assertEqual(options["cwd"], self.first)
+            self.assertEqual(environment[work_name.SESSION_ENVIRONMENT], work_name.read_work_name(directory))
+            if len(requests) == 1:
+                answer: dict[str, object] = {"status": "answered", "message": "No reservation was acquired.",
+                    "payload": {"kind": "claim", "data": {"blockers": holders}}}
+                return subprocess.CompletedProcess(command, 0, json.dumps(answer), "")
+            return subprocess.CompletedProcess(command, exit_code, json.dumps(response), "")
+
+        with mock.patch.object(subprocess, "run", side_effect=run):
+            code, error = self.claim("1", self.first)
+        self.assertEqual(requests, [[*claim, "--json"], retry])
+        key = work_name.read_work_name(directory)
+        command_line = f"cd {shlex.quote(str(self.first))} && CARGO_BERTH_SESSION_ID={shlex.quote(key)} {shlex.join(retry)}"
+        return code, error, command_line
+
+    def test_claim_after_default_answer_records_the_ordered_acquisition(self) -> None:
+        holder = "01a25692-9bbe-7182-b112-729e2bd6d7a8"
+        response: dict[str, object] = {"status": "claimed", "payload": {"kind": "claim", "data": {
+            "reservation_id": "r1", "coordination_run_id": "c1", "session_mapping_publication": {"status": "published"}}}}
+        code, error, _ = self.claim_after_default_answer([holder], response, exit_code=0)
+        self.assertEqual((code, error), (0, ""))
+        state = phase_reservation.read_state(phase_reservation.phase_directory(self.session, "1"))
+        self.assertEqual(state, {"kind": phase_reservation.ACTIVE, "active_phase_reservation": {
+            "phase": "1", "reservation_id": "r1", "coordination_run_id": "c1",
+            "phase_start_head": phase_reservation.commit_id(self.first, "HEAD")}})
+
+    def test_refused_ordered_claim_reports_each_holder_and_the_command(self) -> None:
+        holders = ["01a25692-9bbe-7182-b112-729e2bd6d7a8", "01a27284-a231-7fd2-a3b5-d05367b9e9d7"]
+        for status, message in (("contradicts_live_ordering", "The request contradicts a live order."),
+                                ("ledger_unreadable", "The ledger could not be read.")):
+            with self.subTest(status=status):
+                code, error, retry = self.claim_after_default_answer(holders, {"status": status, "message": message},
+                                                                    exit_code=1)
+                self.assertEqual(code, 1)
+                self.assertIn(f"cargo-berth returned {status}. {message}", error)
+                self.assertIn(f"Overlapping holders are {', '.join(holders)}.", error)
+                self.assertIn(f"Run `{retry}`.", error)
+                state = phase_reservation.read_state(phase_reservation.phase_directory(self.session, "1"))
+                self.assertEqual(state["kind"], phase_reservation.AWAITING_FIRST_TOUCH)
+
     def test_starts_of_one_unit_in_separate_runs_use_distinct_seconds(self) -> None:
         first_run = self.session
         second_run = first_run.with_name("second-run")
@@ -480,6 +537,96 @@ class WorktreeAttributionTests(unittest.TestCase):
                             "--phase", phase.phase, "--repo", str(self.first), "--reservation", phase.phase]), 0)
         self.assertEqual(seen, [(verb, phase, name) for phase, name in zip(("1", "2"), names, strict=True)
                                 for verb in ("drift", "release")])
+
+    def test_checkpoint_uses_the_saved_name_with_a_bare_mapping_in_the_home_checkout(self) -> None:
+        base = "cd13aad7-3e85-4039-9651-d439feab53a9"
+        name = work_name.legacy_work_name(base, "114")
+        home_pair = ("01a22d3a-1036-75c3-8b6c-de3f68272e63", "01a22d3a-1036-75c3-8b6c-de227b498d00")
+        phase_pair = ("01a27284-a231-7fd2-a3b5-d05367b9e9d7", "01a27284-a231-7fd2-a3b5-d044579723dc")
+        directory = phase_reservation.phase_directory(self.session, "114")
+        _ = phase_reservation.enroll(directory, "114", "board_ready")
+        _ = (directory / phase_reservation.WORKTREE_FILE).write_text(str(self.second) + "\n")
+        _ = (directory / work_name.WORK_NAME_FILE).write_text(name + "\n")
+        head = phase_reservation.commit_id(self.second, "HEAD")
+        self.assertTrue(phase_reservation.record_active(directory, phase_reservation.Acquisition(*phase_pair, head)))
+        ledger = self.main / ".git" / phase_reservation.LEDGER_DIRECTORY
+        ledger.mkdir()
+        _ = (ledger / phase_reservation.SESSION_MAP_FILE).write_text(json.dumps({"identities": {
+            key: {"reservation_id": reservation, "coordination_run_id": run}
+            for key, (reservation, run) in ((base, home_pair), (name, phase_pair))
+        }}))
+        self.assertEqual(phase_reservation.session_reservation(self.first, base), home_pair)
+        original = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
+        calls: list[list[str]] = []
+
+        def run_command(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if command[0] != "cargo-berth":
+                return original(command, **options)
+            calls.append(command)
+            root = cast(Path, options["cwd"])
+            env = cast(dict[str, str], options["env"])
+            self.assertEqual(root, self.second)
+            self.assertEqual(env[work_name.SESSION_ENVIRONMENT], name)
+            self.assertEqual(phase_reservation.session_reservation(root, env[work_name.SESSION_ENVIRONMENT]), phase_pair)
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        args = ["--session-dir", str(self.session), "--phase", "114", "--repo", str(self.second),
+                "--reservation", phase_pair[0]]
+        with (mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": base, work_name.SESSION_ENVIRONMENT: base}),
+              mock.patch.object(subprocess, "run", side_effect=run_command)):
+            self.assertEqual(phase_reservation.main(["drift", *args]), 0)
+            self.assertEqual(phase_reservation.main(["release", *args]), 0)
+        self.assertEqual(calls, [
+            ["cargo-berth", "drift", "--full", "--reservation", phase_pair[0], "--json"],
+            ["cargo-berth", "release", phase_pair[0], "--json"],
+        ])
+
+    def test_clear_matches_the_closed_phase_checkpoint_to_the_merge_tip(self) -> None:
+        phase = "berth-2562"
+        reservation = "01a25692-9bbe-7182-b112-729e2bd6d7a8"
+        run_id = "01a25691-775a-7f52-aee9-e8e97224c0e0"
+        directory = phase_reservation.phase_directory(self.session, phase)
+        _ = phase_reservation.enroll(directory, phase, "board_ready")
+        head = phase_reservation.commit_id(self.first, "HEAD")
+        self.assertTrue(phase_reservation.record_active(directory, phase_reservation.Acquisition(reservation, run_id, head)))
+        commits: list[str] = []
+        for message in ("checkpoint", "merge"):
+            _ = subprocess.run(["git", "-C", str(self.first), "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                                "commit", "-q", "--allow-empty", "-m", message], check=True, capture_output=True,
+                               timeout=TEST_HANG_GUARD_SECS)
+            commits.append(phase_reservation.commit_id(self.first, "HEAD"))
+        checkpoint, merged = commits
+        history = self.session / "history"
+        _ = self.enterContext(cast(contextlib.AbstractContextManager[object],
+                                   mock.patch.dict(os.environ, {"UNIT_HISTORY_DIR": str(history)})))
+        events_path = plan_history.run_events_path(self.session)
+        events_path.parent.mkdir(parents=True)
+        fields = {"phase_id": phase, "phase_instance_id": "work-1"}
+        events = [{"event_type": "run_started"}, {"event_type": "phase_started", **fields},
+                  {"event_type": "checkpoint", "checkpoint_commit": checkpoint, **fields},
+                  {"event_type": "phase_finished", "status": "completed", **fields}]
+        _ = events_path.write_text("".join(json.dumps(event) + "\n" for event in events))
+        board = {"reservation_id": reservation, "lifecycle": {"status": "released_after_checkpoint",
+                 "protected_tip": merged, "disposition": "integrated"}}
+        state_file = directory / phase_reservation.STATE_FILE
+        marker = directory / phase_reservation.RELEASED_FILE
+        receipt = {"event_type": "merge_receipt", "phase_id": phase, "source_checkpoint": checkpoint,
+                   "merge_commit": merged}
+        receipts = history / "merge_receipts.jsonl"
+        with mock.patch.object(phase_reservation, "_reservation_board_data", return_value=board) as query:
+            with self.assertRaisesRegex(phase_reservation.StateRefused, "No merge receipt"):
+                _ = phase_reservation.clear(directory, repo=self.first)
+            _ = receipts.write_text(json.dumps({**receipt, "merge_commit": head}) + "\n")
+            with self.assertRaisesRegex(phase_reservation.StateRefused, "No merge receipt"):
+                _ = phase_reservation.clear(directory, repo=self.first)
+            self.assertTrue(state_file.exists())
+            self.assertFalse(marker.exists())
+
+            _ = receipts.write_text(json.dumps(receipt) + "\n")
+            self.assertTrue(phase_reservation.clear(directory, repo=self.first))
+            self.assertFalse(state_file.exists())
+            self.assertEqual(marker.read_text().strip(), checkpoint)
+            query.assert_called_with(self.first, reservation)
 
     def test_claim_moves_from_home_before_the_first_touch(self) -> None:
         directory = phase_reservation.phase_directory(self.session, "1")
@@ -1604,14 +1751,45 @@ class PhaseStateTests(unittest.TestCase):
         phase_reservation._write_state(self.phase_dir(), ACTIVE)  # pyright: ignore[reportPrivateUsage]
         self.assertEqual(self.run_verb("enroll", "--board", "board_ready")[0], 2)
         for status in ("active", "outstanding", ""):
-            with self.subTest(status=status), mock.patch.object(phase_reservation, "lifecycle", return_value=status):
-                self.assertEqual(self.run_verb("clear")[0], 2)
+            answer = {"reservation_id": "r1", "lifecycle": {"status": status}}
+            with self.subTest(status=status), mock.patch.object(phase_reservation, "_reservation_board_data",
+                                                                 return_value=answer):
+                code, error = self.run_verb("clear")
+                self.assertEqual(code, 2)
+                self.assertIn(f"Berth board reports {status or 'no lifecycle'}", error)
                 self.assertEqual(self.state(), ACTIVE)
-        with mock.patch.object(phase_reservation, "lifecycle", return_value="released_without_checkpoint") as board:
+        answer = {"reservation_id": "r1", "lifecycle": {"status": "released_without_checkpoint"}}
+        with mock.patch.object(phase_reservation, "_reservation_board_data", return_value=answer) as board:
             self.assertEqual(self.run_verb("clear"), (0, ""))
         self.assertEqual(board.call_args.args[1], "r1")
         self.assertFalse((self.phase_dir() / phase_reservation.STATE_FILE).exists())
         self.assertFalse((self.phase_dir() / phase_reservation.RELEASED_FILE).exists())
+
+    def test_clear_refuses_a_stopped_phase_with_an_unknown_reservation(self) -> None:
+        phase = "1479"
+        reservation = "01a1db07-5d98-7db1-a59d-f00a68fc4cb9"
+        directory = phase_reservation.phase_directory(self.session, phase)
+        _ = phase_reservation.enroll(directory, phase, "board_ready")
+        self.assertTrue(phase_reservation.record_active(directory, phase_reservation.Acquisition(
+            reservation, "01a1db07-5d98-7db1-a59d-eff583b49fb7", "a" * 40)))
+        history = self.session / "history"
+        _ = self.enterContext(cast(contextlib.AbstractContextManager[object],
+                                   mock.patch.dict(os.environ, {"UNIT_HISTORY_DIR": str(history)})))
+        events_path = plan_history.run_events_path(self.session)
+        events_path.parent.mkdir(parents=True)
+        fields = {"phase_id": phase, "phase_instance_id": "work-1"}
+        events = [{"event_type": "run_started"}, {"event_type": "phase_started", **fields},
+                  {"event_type": "phase_finished", "status": "stopped", **fields}]
+        _ = events_path.write_text("".join(json.dumps(event) + "\n" for event in events))
+        errors = io.StringIO()
+        answer = {"reservation_id": reservation, "status": "unknown_reservation"}
+        with (mock.patch.object(phase_reservation, "_reservation_board_data", return_value=answer),
+              contextlib.redirect_stderr(errors)):
+            self.assertEqual(phase_reservation.main(["clear", "--session-dir", str(self.session),
+                                                     "--phase", phase, "--repo", str(self.session)]), 2)
+        self.assertIn(f"unknown_reservation for reservation {reservation}. Release proof is missing.", errors.getvalue())
+        self.assertTrue((directory / phase_reservation.STATE_FILE).is_file())
+        self.assertFalse((directory / phase_reservation.RELEASED_FILE).exists())
 
     def test_committed_then_clear_needs_the_released_checkpoint(self) -> None:
         phase_reservation._write_state(self.phase_dir(), ACTIVE)  # pyright: ignore[reportPrivateUsage]

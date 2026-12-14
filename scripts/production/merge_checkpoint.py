@@ -2984,7 +2984,8 @@ def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | Resumed
         batch_rows: tuple[MergeRequest, ...] = (),
         batch_checkout: BatchGateRun | NoBatchGateRun = NO_BATCH_GATE_RUN,
         shared: PublishNow | DeferredPublication = PUBLISH_NOW,
-        gate_start: FreshGate | RetainedGreenTip = FRESH_GATE) -> int:
+        gate_start: FreshGate | RetainedGreenTip = FRESH_GATE,
+        bump_claim: land_queue.BumpExecution | None = None) -> int:
     own_paths: tuple[str, ...] = ()
     try:
         production = request.production
@@ -3163,6 +3164,8 @@ def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | Resumed
     except checkpoint_gate.Stop as error:
         if isinstance(batch_checkout, BatchGateRun):
             raise
+        if bump_claim is not None and _bump_refused(request, error):
+            bump_claim.finish(refused=True)
         return report_checkpoint_stop(request, error)
     except (OSError, ValueError) as error:
         if isinstance(batch_checkout, BatchGateRun):
@@ -3221,14 +3224,31 @@ def run_single(request: MergeRequest, *, bump: land_queue.BumpExecution | None =
                 return run(request, gate_start=gate_start)
         single_green_path(production).unlink(missing_ok=True)
         start_gate_checkout(production, published)
-        return run(request)
+        return run(request, bump_claim=bump)
     except BatchStopped:
         return report_checkpoint_stop(request, checkpoint_gate.Stop(
             "merge", "stopped", "the checkpoint run was stopped", "send this checkpoint again"))
     except checkpoint_gate.Stop as error:
-        if bump is not None and (isinstance(error, MissingCheckpoint) or error.step == "input"):
+        if bump is not None and _bump_refused(request, error):
             bump.finish(refused=True)
         return report_checkpoint_stop(request, error)
+
+
+def _bump_refused(request: MergeRequest, error: checkpoint_gate.Stop) -> bool:
+    """Return a bump to the line when the stop refuses its own input and nothing of it reached origin.
+
+    The bump of a main red fix stopped at its merge for an item mismatch, kept its claim, and take-bump ran the same
+    claim again (L2467, Dec 15). A machine fault, or a stop after the push, keeps the claim for a retry.
+    """
+    if isinstance(error, MissingCheckpoint) or error.step == "input":
+        return True
+    if not _row_refusal(error):
+        return False
+    try:
+        published = fetch_gate_base(request.production, "bump")
+        return not batch_ancestor(request.production.checkout, request.commit, published)
+    except (checkpoint_gate.Stop, OSError):
+        return False
 
 
 class MergedBatchItem(NamedTuple):
