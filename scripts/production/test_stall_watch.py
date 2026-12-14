@@ -804,6 +804,7 @@ runpy.run_path(str(script), run_name='__main__')
 
         with (mock.patch.object(subprocess, "run", run),
               mock.patch.object(subprocess, "Popen", start),
+              mock.patch.object(stall_watch, "checkpoint_peer_receipt", return_value=False),
               mock.patch.object(account, "process_config_dir",
                                 return_value=account.ConfiguredClaudeFolder(self.root / ".claude")),
               mock.patch.object(usage_store, "store_file", return_value=self.root / "usage.json"),
@@ -865,7 +866,10 @@ runpy.run_path(str(script), run_name='__main__')
         _ = subprocess.run(["git", "-C", str(checkout), "init", "-q", "-b", "main"],
                            env=git_environment, capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS)
         main = commit_repository(checkout, "Main", allow_empty=True, env=git_environment)
-        self.checkpoint_main(checkout, main)
+        for args in (("remote", "add", "origin", "."), ("checkout", "-qb", "checkpoint"),
+                     ("update-ref", "refs/remotes/origin/main", main)):
+            _ = subprocess.run(["git", "-C", str(checkout), *args], env=git_environment, capture_output=True,
+                               check=True, timeout=TEST_HANG_GUARD_SECS)
         commit = commit_repository(checkout, "Checkpoint", allow_empty=True, env=git_environment)
         gate = self.root / "gate"
         gate.mkdir()
@@ -879,7 +883,7 @@ runpy.run_path(str(script), run_name='__main__')
         return record
 
     def checkpoint_main(self, checkout: Path, commit: str) -> None:
-        _ = subprocess.run(["git", "-C", str(checkout), "update-ref", "refs/remotes/origin/main", commit],
+        _ = subprocess.run(["git", "-C", str(checkout), "update-ref", "refs/heads/main", commit],
                            env=fixture_git_environment(self.root), capture_output=True, check=True,
                            timeout=TEST_HANG_GUARD_SECS)
 
@@ -968,6 +972,65 @@ runpy.run_path(str(script), run_name='__main__')
         self.assertEqual(self.sent()[1:], [attempted] * 3)
         self.assertEqual(self.tick(START + 360).returncode, 0)
         self.assertEqual(len(self.sent()), 4)
+
+    def test_checkpoint_notice_groups_open_and_overdue_pending_changes(self) -> None:
+        self.configure({"showrunner": ["unit-one"]}, stall_minutes=10)
+        record = self.open_checkpoint()
+        self.assertEqual(self.tick(START).returncode, 0)
+        pending_record = record._replace(phase="pending", event_id="pending-save")
+        owner = staff.snapshot().by_id(record.unit_id)
+        assert owner is not None
+        change: dict[str, object] = {"action": "save", "event_id": pending_record.event_id,
+                                    "event_time": pending_record.checkpoint_time,
+                                    "record": checkpoint_store.encode_record(pending_record)}
+        with mock.patch.dict(os.environ, self.environment):
+            checkpoint_store.queue_change(change, owner, pending_record.phase)
+        with mock.patch.object(checkpoint_store, "record_change", side_effect=OSError("Store offline")):
+            result = self.tick(START + 60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Store offline", result.stderr)
+        sent, = self.sent()
+        self.assertIn("phase delivery:", sent["text"])
+        self.assertIn("phase pending:", sent["text"])
+        self.assertIn("pending since", sent["text"])
+        self.assertEqual(len(sent["text"].splitlines()), 2)
+        receipts = stall_watch.read_checkpoint_receipts(self.state / "checkpoints" / "notice_receipts.json")
+        for checkpoint in (record, pending_record):
+            receipt = receipts[checkpoint.key.notice_key]
+            self.assertEqual((receipt.group, receipt.reported), (sent["key"], START + 60))
+        self.assertEqual(len(checkpoint_store.pending_changes(self.state)), 1)
+        for offset in (120, 180):
+            recovered = self.tick(START + offset)
+            self.assertEqual((recovered.returncode, recovered.stderr), (0, ""))
+        self.assertEqual(checkpoint_store.pending_changes(self.state), ())
+        self.assertEqual(self.sent(), [sent])
+        self.assertEqual(len(self.checkpoint_records()), 2)
+        self.assertTrue(all(isinstance(row.report, checkpoint_store.ReportedCheckpoint)
+                            for row in self.checkpoint_records()))
+
+    def test_checkpoint_watch_fetches_main_once_for_a_shared_repository(self) -> None:
+        record = self.open_checkpoint()
+        self.assertTrue(stranded_checkpoints.save_checkpoint(self.state, record._replace(phase="second")))
+        self.checkpoint_main(record.repository, record.commit)
+        with mock.patch.object(stranded_checkpoints, "refresh_main", wraps=stranded_checkpoints.refresh_main) as fetch:
+            result = self.tick(START)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        fetch.assert_called_once()
+        self.assertEqual(self.checkpoint_records(), ())
+
+    def test_checkpoint_notice_names_a_queue_row_that_has_not_started(self) -> None:
+        self.configure({"showrunner": ["unit-one"]}, stall_minutes=10)
+        record = self.open_checkpoint()
+        added = datetime.fromtimestamp(START - 580, ZoneInfo("UTC"))
+        queue = Path(self.environment["GATE_STATE_DIR"]) / "land_queue.json"
+        _ = queue.write_text(json.dumps([dict(label="showrunner", commits=[record.commit], batch="",
+                                             added=added.isoformat())]))
+        for offset in (0, 60, 120):
+            result = self.tick(START + offset)
+            self.assertEqual((result.returncode, result.stderr), (0, ""))
+        sent, = self.sent()
+        shown = added.astimezone(ZoneInfo("America/Los_Angeles"))
+        self.assertIn(f"queued since {shown.strftime('%Y-%m-%d %H:%M %Z')}, not started.", sent["text"])
 
     def test_checkpoint_send_rechecks_the_slot_and_uses_the_new_parent(self) -> None:
         receiver = self.showrunner_pane("receiver")
@@ -1075,6 +1138,7 @@ raise SystemExit(stall_watch.main())
         with (mock.patch.dict(os.environ, self.environment),
               mock.patch.object(stall_watch, "STATE_DIR", self.state),
               mock.patch.object(time, "monotonic", side_effect=lambda: clock[0]),
+              mock.patch.object(stranded_checkpoints, "refresh_main"),
               mock.patch.object(stranded_checkpoints, "checkpoint_state", side_effect=observe),
               redirect_stderr(errors)):
             orders: list[list[str]] = []
@@ -1110,7 +1174,7 @@ raise SystemExit(stall_watch.main())
                 self.assertEqual(self.sent(), [])
                 if fault == "git":
                     _ = subprocess.run(
-                        ["git", "-C", str(record.repository), "update-ref", "-d", "refs/remotes/origin/main"],
+                        ["git", "-C", str(record.repository), "update-ref", "-d", "refs/heads/main"],
                         env=fixture_git_environment(self.root), capture_output=True, check=True,
                         timeout=TEST_HANG_GUARD_SECS)
                 elif fault == "line":

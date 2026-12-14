@@ -11,22 +11,18 @@ except FileNotFoundError:
 
 import json
 import math
-import shlex
 import subprocess
 import sys
 import time
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import NamedTuple, cast
 
 from scripts.direct import plan_history
-from scripts.lib import machines, unit_runs
+from scripts.lib import unit_runs
 from scripts.lib.process_start import Started, Unreadable, process_start
 from scripts.production import checkpoint_store, land_queue, land_runs, staff, waits_on
 from scripts.production.stall_watch_config import finite_timestamp, stall_watch_state_dir
-
-
-GIT_SECONDS = 10.0
 
 
 def time_left(deadline: float) -> float:
@@ -51,6 +47,7 @@ class MergeEvidence(NamedTuple):
     queued: tuple[str, ...]
     running: tuple[str, ...]
     landed: tuple[str, ...]
+    queue_times: tuple[tuple[str, float], ...] = ()
 
 
 class CheckpointLanded(NamedTuple):
@@ -59,6 +56,10 @@ class CheckpointLanded(NamedTuple):
 
 class CheckpointInMerge(NamedTuple):
     """A running merge or a queued row names the commit."""
+
+
+class CheckpointQueued(NamedTuple):
+    added: float
 
 
 class CheckpointOutsideMerge(NamedTuple):
@@ -73,12 +74,14 @@ def lands() -> MergeEvidence | checkpoint_store.EvidenceUnavailable:
         if not isinstance(line, list):
             raise ValueError("expected a list of merge rows")
         queued: list[str] = []
+        queue_times: list[tuple[str, float]] = []
         for item in cast(list[object], line):
             row = checkpoint_store.fields(item)
             _ = checkpoint_store.string(row, "label")
-            _ = datetime.fromisoformat(checkpoint_store.string(row, "added"))
+            added = datetime.fromisoformat(checkpoint_store.string(row, "added"))
+            if added.tzinfo is None:
+                added = added.replace(tzinfo=UTC)
             hashes = commits(row["commits"])
-            queued.extend(hashes)
             batch = row["batch"]
             if not isinstance(batch, str):
                 raise ValueError("invalid merge batch path")
@@ -90,8 +93,10 @@ def lands() -> MergeEvidence | checkpoint_store.EvidenceUnavailable:
                 entries = land_queue._parse_batch_entries(contents.splitlines(), require_all=True)  # pyright: ignore[reportPrivateUsage]
                 if not entries:
                     raise ValueError("merge batch is unreadable or empty")
-                queued.extend(entry.row.commit.lower() for entry in entries)
+                hashes += tuple(entry.row.commit.lower() for entry in entries)
                 source = land_queue.line_path()
+            queued.extend(hashes)
+            queue_times.extend((commit, added.timestamp()) for commit in hashes)
 
         source = land_runs.lands_dir()
         try:
@@ -142,25 +147,44 @@ def lands() -> MergeEvidence | checkpoint_store.EvidenceUnavailable:
                     landed.append(commit)
             except (ValueError, KeyError, RecursionError) as error:
                 return checkpoint_store.EvidenceUnavailable(f"{source} line {number}: {error}")
-        return MergeEvidence(tuple(queued), tuple(running), tuple(landed))
-    except (OSError, ValueError, KeyError, RecursionError) as error:
+        return MergeEvidence(tuple(queued), tuple(running), tuple(landed), tuple(queue_times))
+    except (OSError, ValueError, KeyError, RecursionError, OverflowError) as error:
         return checkpoint_store.EvidenceUnavailable(f"{source}: {error}")
 
 
 def checkpoint_git(record: checkpoint_store.OpenCheckpoint, args: list[str], deadline: float, *, input_text: str = ""
                    ) -> subprocess.CompletedProcess[str]:
-    command = ["git", "-C", str(record.repository), *args]
-    if record.repository_host and record.repository_host != staff.OWNER_MACHINE:
-        host = machines.machine_alias(record.repository_host)
-        if isinstance(host, machines.MachineNameRefused):
-            raise ValueError(host.reason)
-        command = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host.alias, shlex.join(command)]
-    return subprocess.run(command, input=input_text, capture_output=True, text=True, check=False,
-                          timeout=min(time_left(deadline), GIT_SECONDS))
+    return checkpoint_store.checkpoint_git(record, args, input_text=input_text,
+                                           timeout=min(time_left(deadline), checkpoint_store.GIT_SECONDS))
+
+
+def refresh_main(record: checkpoint_store.OpenCheckpoint, deadline: float) -> None:
+    result = checkpoint_git(record, ["fetch", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main"], deadline)
+    if result.returncode:
+        raise ValueError(result.stderr.strip() or f"Git fetch exit {result.returncode}")
+
+
+def known_tips(record: checkpoint_store.OpenCheckpoint, tips: tuple[str, ...], deadline: float) -> set[str]:
+    if not tips:
+        return set()
+    result = checkpoint_git(record, ["cat-file", "--batch-check=%(objectname) %(objecttype)"], deadline,
+                            input_text="\n".join(tips) + "\n")
+    if result.returncode:
+        raise ValueError(result.stderr.strip() or f"Git cat-file exit {result.returncode}")
+    known: set[str] = set()
+    for tip, line in zip(tips, result.stdout.splitlines(), strict=True):
+        if line == f"{tip} missing":
+            continue
+        commit, _, kind = line.partition(" ")
+        if kind != "commit" or not commit.startswith(tip) or len(commit) not in (40, 64):
+            raise ValueError(f"Git cannot verify merge tip {tip}: {line}")
+        known.add(tip)
+    return known
 
 
 def checkpoint_state(record: checkpoint_store.OpenCheckpoint, evidence: MergeEvidence, *, deadline: float = math.inf) -> (
-        CheckpointLanded | CheckpointInMerge | CheckpointOutsideMerge | checkpoint_store.EvidenceUnavailable):
+        CheckpointLanded | CheckpointInMerge | CheckpointQueued | CheckpointOutsideMerge
+        | checkpoint_store.EvidenceUnavailable):
     """Check the checkpoint against main and the commits in the merge line."""
     if land_runs.holds(evidence.landed, record.commit):
         return CheckpointLanded()
@@ -170,15 +194,30 @@ def checkpoint_state(record: checkpoint_store.OpenCheckpoint, evidence: MergeEvi
             return CheckpointLanded()
         if main.returncode != 1:
             raise ValueError(main.stderr.strip() or f"Git exit {main.returncode}")
-        listed = tuple(dict.fromkeys((*evidence.running, *evidence.queued)))
-        if land_runs.holds(listed, record.commit):
+        def carries(tips: tuple[str, ...]) -> bool:
+            if land_runs.holds(tips, record.commit):
+                return True
+            carried = waits_on.read_carried(tips, lambda args, words: checkpoint_git(
+                record, args, deadline, input_text=words))
+            if isinstance(carried, waits_on.CarryUnavailable):
+                raise ValueError(carried.reason)
+            return land_runs.holds(carried, record.commit)
+
+        known = known_tips(record, tuple(dict.fromkeys((*evidence.running, *evidence.queued))), deadline)
+        if carries(tuple(tip for tip in evidence.running if tip in known)):
             return CheckpointInMerge()
-        carried = waits_on.read_carried(listed, lambda args, tips: checkpoint_git(record, args, deadline, input_text=tips))
-        if isinstance(carried, waits_on.CarryUnavailable):
-            return checkpoint_store.EvidenceUnavailable(f"{record.repository}: {carried.reason}")
-        if land_runs.holds(carried, record.commit):
-            return CheckpointInMerge()
-        return CheckpointOutsideMerge()
+        queued = tuple(tip for tip in evidence.queued if tip in known)
+        if not carries(queued):
+            return CheckpointOutsideMerge()
+        for tip, added in sorted(evidence.queue_times, key=lambda row: row[1]):
+            if tip not in known:
+                continue
+            result = checkpoint_git(record, ["merge-base", "--is-ancestor", record.commit, tip], deadline)
+            if result.returncode == 0:
+                return CheckpointQueued(added)
+            if result.returncode != 1:
+                raise ValueError(result.stderr.strip() or f"Git exit {result.returncode}")
+        return CheckpointInMerge()
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
         return checkpoint_store.EvidenceUnavailable(f"{record.repository}: {error}")
 
@@ -290,7 +329,8 @@ def history_candidates(owners: frozenset[staff.StaffId]) -> HistoryCandidates:
 
 
 def seed(state_dir: Path, snapshot: staff.StaffSnapshot) -> int:
-    owners = {row.id: row for row in staff.active(snapshot, "unit") if isinstance(row.parent, staff.ReportsTo)}
+    owners = {row.id: row for row in snapshot.all_rows
+              if row.kind == "unit" and isinstance(row.parent, staff.ReportsTo)}
     history = history_candidates(frozenset(owners))
     count = 0
     failed = bool(history.problems or history.unreadable)

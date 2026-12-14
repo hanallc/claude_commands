@@ -492,7 +492,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/staff_test_support.py` | write | ensure, ensure_worker, initial_snapshot, local_snapshot, move, native_id, operation, set_doc, set_run, set_worktree, snapshot, update_current_session |
 | `scripts/production/stall_watch.py` | read | snapshot |
 | `scripts/production/store_owner.py` | read | snapshot |
-| `scripts/production/stranded_checkpoints.py` | read | snapshot and active find units for the seed. is_owner and OWNER_MACHINE identify the store host. |
+| `scripts/production/stranded_checkpoints.py` | read | snapshot and all_rows find units for the seed. is_owner and OWNER_MACHINE identify the store host. |
 | `scripts/production/style_units.py` | read | snapshot |
 | `scripts/production/the_list.py` | write | `snapshot` and `by_current_session` identify the caller. `by_id` checks owners and Go teams and targets. `make_top_priority` writes `set_producer_top_item`. |
 | `scripts/production/tidy_wrapped.py` | read | initial_snapshot |

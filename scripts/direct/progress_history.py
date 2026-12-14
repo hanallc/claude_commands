@@ -7130,9 +7130,10 @@ def _store_checkpoint_event(state: dict[str, object], event: dict[str, object], 
         else:
             record = checkpoint_store.from_event(member, member.parent.id, event)
             change.update(action="save", record=checkpoint_store.encode_record(record))
-        return checkpoint_store.record_change(change)
+        checkpoint_store.queue_change(change, member, phase)
+        return checkpoint_store.drain_pending()
     except (OSError, ValueError, KeyError, OverflowError, RuntimeError) as error:
-        print("checkpoint store: " + " ".join(str(error).split()) + ". Run the same command again.", file=sys.stderr)
+        print("checkpoint store: " + " ".join(str(error).split()), file=sys.stderr)
         return False
 
 
@@ -7181,8 +7182,8 @@ def _checkpoint(args: argparse.Namespace) -> None:
     except (OSError, ValueError, RuntimeError):
         repository = folder.absolute()
     event.update(checkpoint_commit=commit, checkpoint_repository=str(repository), session_dir=str(session_dir))
-    if not os.environ.get("STAFF_FILE") and (host := local_machine()) != staff.OWNER_MACHINE:
-        event["checkpoint_repository_host"] = host
+    if not staff.is_owner():
+        event["checkpoint_repository_host"] = local_machine()
     _append_event(state, event)
     _ = _store_checkpoint_event(state, event)
     print(event["event_id"])

@@ -4,23 +4,27 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
+import shlex
 import stat
 import subprocess
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import NamedTuple, cast
 
 from scripts.agents import remote
-from scripts.lib import file_lock, git_files
+from scripts.lib import file_lock, git_files, machines
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import staff
 from scripts.production.stall_watch_config import finite_timestamp, stall_watch_state_dir
 
 
 HASH = re.compile(r"[0-9a-f]{7,64}")
+GIT_SECONDS = 10.0
 
 
 class CheckpointKey(NamedTuple):
@@ -157,6 +161,11 @@ class CheckpointSlot(NamedTuple):
     record: OpenCheckpoint | CheckpointAbsent
     seeded: bool = False
     voided: VoidedCheckpoint | None = None
+    retained: tuple[OpenCheckpoint, ...] = ()
+
+    @property
+    def records(self) -> tuple[OpenCheckpoint, ...]:
+        return ((self.record,) if isinstance(self.record, OpenCheckpoint) else ()) + self.retained
 
 
 def read_slot(path: Path) -> CheckpointSlot | CheckpointAbsent | EvidenceUnavailable:
@@ -174,8 +183,12 @@ def read_slot(path: Path) -> CheckpointSlot | CheckpointAbsent | EvidenceUnavail
             if not isinstance(target_id, str):
                 raise ValueError("invalid voided event ID")
             voided = VoidedCheckpoint(string(target, "commit"), checkpoint_timestamp(target["time"]), target_id)
+        retained = row.get("retained", [])
+        if not isinstance(retained, list):
+            raise ValueError("expected a list of retained checkpoints")
         return CheckpointSlot(event, decode_record(row) if "commit" in row else CheckpointAbsent(),
-                              row.get("seeded") is True, voided)
+                              row.get("seeded") is True, voided,
+                              tuple(decode_record(fields(item)) for item in cast(list[object], retained)))
     except FileNotFoundError:
         return CheckpointAbsent()
     except (OSError, ValueError, KeyError, OverflowError, RecursionError) as error:
@@ -198,19 +211,20 @@ def open_checkpoints(state_dir: Path) -> OpenCheckpoints:
     records: list[OpenCheckpoint] = []
     problems: list[str] = []
     for path in paths:
-        read = read_checkpoint(path)
+        read = read_slot(path)
         if isinstance(read, EvidenceUnavailable):
             problems.append(read.reason)
-        elif isinstance(read, OpenCheckpoint):
-            if path != checkpoint_path(state_dir, read.unit_id, read.phase):
-                problems.append(f"{path}: record identity does not match its path")
-            else:
-                records.append(read)
+        elif isinstance(read, CheckpointSlot):
+            for record in read.records:
+                if path != checkpoint_path(state_dir, record.unit_id, record.phase):
+                    problems.append(f"{path}: record identity does not match its path")
+                else:
+                    records.append(record)
     return OpenCheckpoints(tuple(records), tuple(problems))
 
 
 def publish(path: Path, event: SlotEvent, record: OpenCheckpoint | CheckpointAbsent, *, seeded: bool = False,
-            voided: VoidedCheckpoint | None = None) -> None:
+            voided: VoidedCheckpoint | None = None, retained: tuple[OpenCheckpoint, ...] = ()) -> None:
     row = encode_record(record) if isinstance(record, OpenCheckpoint) else {}
     if event.id:
         row["slot_event"] = event._asdict()
@@ -218,6 +232,8 @@ def publish(path: Path, event: SlotEvent, record: OpenCheckpoint | CheckpointAbs
         row["seeded"] = True
     if voided is not None:
         row["voided"] = voided._asdict()
+    if retained:
+        row["retained"] = [encode_record(item) for item in retained]
     write_text_atomic(path, json.dumps(row, allow_nan=False) + "\n")
 
 
@@ -230,13 +246,43 @@ def replace_checkpoint(path: Path, expected: OpenCheckpoint, replacement: OpenCh
         current = read_slot(path)
         if isinstance(current, EvidenceUnavailable):
             raise ValueError(current.reason)
-        if not isinstance(current, CheckpointSlot) or current.record != expected:
+        if not isinstance(current, CheckpointSlot) or expected not in current.records:
             return False
         event = current.event
         if not event.id:
             event = SlotEvent(event.time, f"checkpoint:{expected.commit}")
-        publish(path, event, replacement, seeded=current.seeded, voided=current.voided)
+        if current.record == expected:
+            record, retained = replacement, current.retained
+        else:
+            record = current.record
+            retained = tuple(item for old in current.retained
+                             if isinstance(item := replacement if old == expected else old, OpenCheckpoint))
+        publish(path, event, record, seeded=current.seeded, voided=current.voided, retained=retained)
         return True
+
+
+def checkpoint_git(record: OpenCheckpoint, args: list[str], *, timeout: float, input_text: str = ""
+                   ) -> subprocess.CompletedProcess[str]:
+    command = ["git", "-C", str(record.repository), *args]
+    if record.repository_host and record.repository_host != staff.OWNER_MACHINE:
+        host = machines.machine_alias(record.repository_host)
+        if isinstance(host, machines.MachineNameRefused):
+            raise ValueError(host.reason)
+        command = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host.alias, shlex.join(command)]
+    return subprocess.run(command, input=input_text, capture_output=True, text=True, check=False, timeout=timeout)
+
+
+def contains_checkpoint(new: OpenCheckpoint, old: OpenCheckpoint, deadline: float) -> bool:
+    if new.commit == old.commit:
+        return True
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return False
+    try:
+        result = checkpoint_git(new, ["merge-base", "--is-ancestor", old.commit, new.commit], timeout=remaining)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0
 
 
 def can_seed(slot: CheckpointSlot | CheckpointAbsent, event: SlotEvent,
@@ -244,7 +290,7 @@ def can_seed(slot: CheckpointSlot | CheckpointAbsent, event: SlotEvent,
     if isinstance(slot, CheckpointAbsent):
         return True
     current = slot.record
-    if isinstance(current, OpenCheckpoint) and not slot.seeded:
+    if slot.records and not slot.seeded:
         return False
     if slot.voided is not None and isinstance(record, OpenCheckpoint):
         if slot.voided.matches(record):
@@ -296,22 +342,29 @@ def apply_change(state_dir: Path, change: dict[str, object], *,
         if not seeded and isinstance(slot, CheckpointSlot) and event <= slot.event:
             return False
         voided = None
+        retained: tuple[OpenCheckpoint, ...] = ()
+        if isinstance(slot, CheckpointSlot) and isinstance(record, OpenCheckpoint):
+            deadline = time.monotonic() + GIT_SECONDS
+            retained = tuple(old for old in slot.records if not contains_checkpoint(record, old, deadline))
         if action == "void":
-            if not isinstance(slot, CheckpointSlot) or not isinstance(slot.record, OpenCheckpoint):
+            if not isinstance(slot, CheckpointSlot):
                 return False
             target_id = change.get("voided_event_id", "")
             if not isinstance(target_id, str):
                 raise ValueError("invalid voided event ID")
             voided = VoidedCheckpoint(string(change, "commit").lower(), checkpoint_timestamp(change["time"]), target_id)
-            if not voided.matches(slot.record):
+            if not any(voided.matches(old) for old in slot.records):
                 return False
+            if isinstance(slot.record, OpenCheckpoint) and not voided.matches(slot.record):
+                record = slot.record
+            retained = tuple(old for old in slot.retained if not voided.matches(old))
         if seeded and isinstance(slot, CheckpointSlot) and event < slot.event:
             if not outside_merge:
                 return False
             event, voided = slot.event, slot.voided
         if not outside_merge:
             record = CheckpointAbsent()
-        publish(path, event, record, seeded=seeded, voided=voided)
+        publish(path, event, record, seeded=seeded, voided=voided, retained=retained)
         return not seeded or isinstance(record, OpenCheckpoint)
 
 
@@ -337,6 +390,76 @@ def record_change(change: dict[str, object], *, state_dir: Path | None = None,
         return apply_change(state_dir if state_dir is not None else stall_watch_state_dir(), change,
                             seed_outside_merge=seed_outside_merge)
     return contact_store("apply", json.dumps(change, allow_nan=False)).strip() == "applied"
+
+
+class PendingChange(NamedTuple):
+    change: dict[str, object]
+    unit_id: staff.StaffId
+    unit: str
+    phase: str
+    event: SlotEvent
+    checkpoint: OpenCheckpoint | None
+
+    @property
+    def notice_key(self) -> str:
+        if self.checkpoint is not None:
+            return self.checkpoint.key.notice_key
+        words = json.dumps((self.unit_id, self.phase, self.event.id))
+        return "stall-watch:checkpoint:pending:" + hashlib.sha256(words.encode()).hexdigest()
+
+
+def pending_changes(state_dir: Path) -> tuple[PendingChange, ...]:
+    try:
+        rows = cast(object, json.loads(read_text(store_dir(state_dir) / "pending.json")))
+    except FileNotFoundError:
+        return ()
+    if not isinstance(rows, list):
+        raise ValueError("expected a list of pending checkpoint changes")
+    pending: list[PendingChange] = []
+    for item in cast(list[object], rows):
+        row = fields(item)
+        change = fields(row["change"])
+        checkpoint = decode_record(fields(change["record"])) if change["action"] == "save" else None
+        event = SlotEvent(checkpoint_timestamp(change["event_time"]), string(change, "event_id"))
+        pending.append(PendingChange(change, staff.StaffId(string(row, "unit_id")), string(row, "unit"),
+                                     string(row, "phase"), event, checkpoint))
+    return tuple(sorted(pending, key=lambda item: item.event))
+
+
+def write_pending(state_dir: Path, pending: tuple[PendingChange, ...]) -> None:
+    rows = [dict(change=item.change, unit_id=item.unit_id, unit=item.unit, phase=item.phase) for item in pending]
+    write_text_atomic(store_dir(state_dir) / "pending.json", json.dumps(rows, allow_nan=False) + "\n")
+
+
+def queue_change(change: dict[str, object], member: staff.StaffRow, phase: str) -> None:
+    _ = string({"phase": phase}, "phase")
+    state_dir = stall_watch_state_dir()
+    folder = store_dir(state_dir)
+    folder.mkdir(parents=True, exist_ok=True)
+    with file_lock.exclusive(folder / "pending.lock"):
+        pending = pending_changes(state_dir)
+        event = SlotEvent(checkpoint_timestamp(change["event_time"]), string(change, "event_id"))
+        if not any(item.event.id == event.id for item in pending):
+            checkpoint = decode_record(fields(change["record"])) if change["action"] == "save" else None
+            write_pending(state_dir, (*pending, PendingChange(change, member.id, member.name, phase, event, checkpoint)))
+
+
+def drain_pending(state_dir: Path | None = None, *, deadline: float = math.inf, wait: bool = True) -> bool:
+    """Deliver changes in order. Leave a failed change and all later changes in the file."""
+    state_dir = stall_watch_state_dir() if state_dir is None else state_dir
+    sent = False
+    if not pending_changes(state_dir):
+        return sent
+    with file_lock.exclusive(store_dir(state_dir) / "pending.lock", wait=wait) as lock:
+        if lock is file_lock.LockResult.BUSY:
+            return sent
+        pending = pending_changes(state_dir)
+        for index, item in enumerate(pending):
+            if time.monotonic() >= deadline:
+                break
+            sent = record_change(item.change, state_dir=state_dir) or sent
+            write_pending(state_dir, pending[index + 1:])
+    return sent
 
 
 def board_checkpoints() -> OpenCheckpoints:

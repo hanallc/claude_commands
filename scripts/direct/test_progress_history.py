@@ -2973,11 +2973,13 @@ print('two homes isolated; recorder lock retained; caller restored')
             errors = self.last_recorder_stderr.splitlines()
             self.assertEqual(len(errors), 1, self.last_recorder_stderr)
             self.assertIn("Fixture store unavailable", errors[0])
-            self.assertIn("same command", errors[0])
+            pending, = checkpoint_store.pending_changes(state)
+            self.assertEqual((pending.event.time, pending.event.id), (at, events[0]["event_id"]))
             before = checkpoint_store.open_checkpoints(state).records
             self.assertEqual(self.run_command(*arguments, at=at + 1), output)
             self.assertEqual(self.last_recorder_stderr, "")
             self.assertEqual(self.phase_events(run.name, event_type), events)
+            self.assertEqual(checkpoint_store.pending_changes(state), ())
             self.assertNotEqual(checkpoint_store.open_checkpoints(state).records, before)
             return str(events[0]["event_id"])
 
@@ -2994,6 +2996,22 @@ print('two homes isolated; recorder lock retained; caller restored')
         _ = retry(("drop-phase", "--session-dir", str(run), "--phase-id", "6", "--reason", "Remove the phase"),
                   "phase_dropped", 1050)
         self.assertEqual(checkpoint_store.open_checkpoints(state).records, ())
+
+    def test_next_checkpoint_delivers_pending_change_first(self) -> None:
+        run = self.covered_wait_phase("checkpoint-store-retry", unit_owned=True)
+        state = self.root / "stall-watch"
+        first = self.fixture_commit("First checkpoint")
+        args = ("checkpoint", "--session-dir", str(run), "--phase", "6", "--commit")
+        with patch.object(checkpoint_store, "record_change", side_effect=OSError("Store offline")):
+            event = self.run_command(*args, first, at=1020)
+        held, = checkpoint_store.pending_changes(state)
+        self.assertEqual(held.event.id, event)
+        second = self.fixture_commit("Second checkpoint")
+        with patch.object(checkpoint_store, "record_change", wraps=checkpoint_store.record_change) as apply:
+            next_event = self.run_command(*args, second, at=1030)
+        self.assertEqual([call.args[0]["event_id"] for call in apply.call_args_list], [event, next_event])
+        self.assertEqual(checkpoint_store.pending_changes(state), ())
+        self.assertEqual([record.commit for record in checkpoint_store.open_checkpoints(state).records], [second])
 
     def test_checkpoint_checks_a_moved_working_dir_in_its_current_folder(self) -> None:
         session = self.start_run("moved-checkpoint", 1000, unit_owned=True)

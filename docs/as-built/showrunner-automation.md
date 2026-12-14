@@ -1587,12 +1587,16 @@ A unit uses its Unit value or its current session name.
 
 After the unit pass, stall-watch on natedev reads the open checkpoint store and merge evidence.
 The store is under `stall_watch_state_dir()/checkpoints` and has one slot per unit staff ID and phase.
-`progress_history.py checkpoint` opens the slot after it saves the history event.
-`void-checkpoint` closes the slot when it holds the checkpoint named by the void.
+`progress_history.py checkpoint` saves the history event and queues the store change locally.
+The recorder retries pending changes in event order on the next checkpoint command.
+Each stall-watch tick also retries pending changes on its own machine.
+A store failure leaves the change pending and the checkpoint command exits successfully.
+A new checkpoint closes older checkpoints that Git proves it contains.
+The other checkpoints remain open in the same slot.
+`void-checkpoint` closes the named checkpoint.
 A manual seed can open the slot with an earlier checkpoint that the history still proves.
 `drop-phase` closes the slot.
 A closed slot retains its last event ID and time to prevent a delayed recorder write from opening it.
-When the store write fails, run the same command again to apply the saved event.
 
 A child process reads the store, merge line, running merges and merge results once per tick.
 The child reads `stall_minutes` from `config/showrunners.conf`.
@@ -1600,21 +1604,27 @@ A failure in the checkpoint pass prints a diagnostic. The other watcher work con
 The child also checks the slot before sending and saves the report time.
 Stall-watch stops the child and its process group at the pass deadline.
 A successful merge result closes the slot without a Git check.
-The watcher checks `origin/main` and the ancestry of queued or running commits in the recorded repository.
+The watcher fetches `origin/main` once per repository per tick before it checks ancestry.
+A failed fetch skips that repository for the tick.
+The watcher checks the ancestry of queued and running commits present in the recorded repository.
+It skips queue tips that are absent from that repository.
 For a checkpoint from another machine, the watcher runs Git over SSH.
 Each record gets a share of the tick budget. The first record changes on each tick.
 A checkpoint on main closes the slot.
 The checkpoint age must exceed `stall_minutes` on two consecutive ticks.
 The age starts at the recorded checkpoint time.
-A checkpoint in a queued or running merge clears its sighting.
+A running merge clears the sighting.
+A queued checkpoint can get a notice after its row exceeds `stall_minutes` on two consecutive ticks.
+The notice shows when the row entered the queue and says it has not started.
 A failed evidence read prints one diagnostic and breaks the sequence for the affected checkpoint.
 A missed timer tick also breaks the sequence.
 
-Before it starts Send, stall-watch checks that the slot is open and reads the unit's current parent showrunner.
-Stall-watch sends one notice per unit, phase and commit.
-It records the report time after Send confirms delivery or durable queueing.
-If the reply is lost, a send key receipt can confirm the earlier delivery.
-A held send has no report time.
+Before it starts Send, stall-watch verifies each checkpoint and reads the unit's current parent showrunner.
+Each tick groups the due checkpoints for a showrunner in one notice.
+A pending store change joins the notice when its age exceeds `stall_minutes`.
+Each checkpoint retains its own receipt and gets one accepted notice.
+The watcher records the report time after Send confirms delivery or durable queueing.
+An unconfirmed group keeps its original key for retry or receipt recovery.
 
 After the change merges, run this command once on each machine that holds unit run histories.
 
@@ -1623,6 +1633,7 @@ After the change merges, run this command once on each machine that holds unit r
 ```
 
 The command resolves repository paths on the machine that holds the history and sends records to the store on natedev.
+It reads history files for all registered units, including units with removed worktrees.
 It preserves records from the recorder and uses event order for records from earlier seed runs.
 It saves proven records, prints the count, and exits 1 when a slot has incomplete evidence.
 The watcher does not run the command.

@@ -50,7 +50,50 @@ class StrandedCheckpointTests(StaffTestCase):
                                       stranded_checkpoints.CheckpointOutsideMerge)
         missing = stranded_checkpoints.MergeEvidence(("1" * 40,), (), ())
         self.assertIsInstance(stranded_checkpoints.checkpoint_state(record, missing),
+                              stranded_checkpoints.CheckpointOutsideMerge)
+
+    def test_foreign_queue_row_does_not_hide_local_carry_evidence(self) -> None:
+        repo, main = self.checkpoint_repository()
+        commit = commit_repository(repo, "Checkpoint", allow_empty=True)
+        carrier = commit_repository(repo, "Carrier", allow_empty=True)
+        foreign = self.root / "foreign"
+        foreign.mkdir()
+        _ = self.git(foreign, "init", "-qb", "main")
+        foreign_commit = commit_repository(foreign, "Foreign", allow_empty=True)
+        gate = self.root / "gate"
+        gate.mkdir()
+        added = "2026-11-15T17:55:00+00:00"
+        _ = (gate / "land_queue.json").write_text(json.dumps([
+            dict(label="foreign", batch="", commits=[foreign_commit], added=added),
+            dict(label="local", batch="", commits=[carrier], added=added),
+        ]))
+        record = checkpoint_store.OpenCheckpoint(
+            "unit", staff.StaffId("unit"), staff.StaffId("owner"), "1", commit, 10, repo)
+        with patch.dict(os.environ, {"GATE_STATE_DIR": str(gate)}):
+            evidence = stranded_checkpoints.lands()
+        assert isinstance(evidence, stranded_checkpoints.MergeEvidence), evidence
+        self.assertIsInstance(stranded_checkpoints.checkpoint_state(record, evidence),
+                              stranded_checkpoints.CheckpointQueued)
+        _ = self.git(repo, "update-ref", "-d", "refs/remotes/origin/main", main)
+        self.assertIsInstance(stranded_checkpoints.checkpoint_state(record, evidence),
                               checkpoint_store.EvidenceUnavailable)
+
+    def test_divergent_checkpoints_stay_open_and_close_independently(self) -> None:
+        repo, main = self.checkpoint_repository()
+        first = commit_repository(repo, "First checkpoint", allow_empty=True)
+        second = self.git(repo, "commit-tree", f"{main}^{{tree}}", "-p", main, "-m", "Another checkpoint")
+        successor = self.git(repo, "commit-tree", f"{main}^{{tree}}", "-p", second, "-m", "Contains the second")
+        state = self.root / "stall-watch"
+        oldest = checkpoint_store.OpenCheckpoint(
+            "unit", staff.StaffId("unit"), staff.StaffId("owner"), "1", first, 10, repo)
+        middle = oldest._replace(commit=second, checkpoint_time=20)
+        latest = oldest._replace(commit=successor, checkpoint_time=30)
+        for record in (oldest, middle, latest):
+            self.assertTrue(stranded_checkpoints.save_checkpoint(state, record))
+        self.assertEqual(checkpoint_store.open_checkpoints(state).records, (latest, oldest))
+        slot = checkpoint_store.checkpoint_path(state, oldest.unit_id, oldest.phase)
+        self.assertTrue(checkpoint_store.replace_checkpoint(slot, oldest, checkpoint_store.CheckpointAbsent()))
+        self.assertEqual(checkpoint_store.open_checkpoints(state).records, (latest,))
 
     def test_merge_row_with_no_commits_or_batch_is_unavailable(self) -> None:
         gate = self.root / "gate"
@@ -107,6 +150,8 @@ class StrandedCheckpointTests(StaffTestCase):
                 self.assertEqual(input, "")
                 clock[0] += 1
                 return subprocess.CompletedProcess(command, 1, "", "")
+            if git[3] == "cat-file":
+                return subprocess.CompletedProcess(command, 0, evidence.queued[0] + " commit\n", "")
             self.assertEqual(git[3:], ["rev-list", "--stdin", "--not", "origin/main"])
             self.assertEqual(input, evidence.queued[0] + "\n")
             return subprocess.CompletedProcess(command, 0, record.commit + "\n", "")
@@ -115,7 +160,7 @@ class StrandedCheckpointTests(StaffTestCase):
               patch.object(subprocess, "run", side_effect=remote_git)):
             self.assertIsInstance(stranded_checkpoints.checkpoint_state(record, evidence, deadline=103),
                                   stranded_checkpoints.CheckpointInMerge)
-        self.assertEqual(timeouts, [3, 2])
+        self.assertEqual(timeouts, [3, 2, 2])
 
     def test_ordered_store_writes_keep_a_closed_slot_closed(self) -> None:
         state = self.root / "stall-watch"
@@ -208,7 +253,7 @@ class StrandedCheckpointTests(StaffTestCase):
         commit = commit_repository(repo, "Checkpoint on the source machine", allow_empty=True)
         parent = fixture_member("showrunner", name="remote-seed-owner")
         unit = fixture_member("unit", name="remote-seed-unit", parent=parent.id,
-                              worktree=staff.PresentWorktree("mac", repo))
+                              worktree=staff.RemovedWorktree("mac", repo))
         snapshot = staff.snapshot()
         source_history = self.root / "mac-history"
         runs = source_history / "runs"

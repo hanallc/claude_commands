@@ -52,7 +52,7 @@ from scripts.lib.process_group import send_process_group
 from scripts.lib.user_zone import user_zone
 
 from scripts.production import showrunners, staff, session_staff
-from scripts.production import checkpoint_store, stranded_checkpoints, unit_lookup
+from scripts.production import checkpoint_store, land_runs, stranded_checkpoints, unit_lookup
 from scripts.production.development_roles import is_test_role
 from scripts.production.session_pane import HerdrFailure, agent_status, read_place
 from scripts.production.stall_watch_config import PROMPT_ALERT_SOURCE, finite_timestamp, stall_watch_state_dir
@@ -213,6 +213,8 @@ class Delivery(NamedTuple):
         checkpoint_store.CheckpointAbsent()
     )
     checkpoint_recipients: dict[staff.StaffId, CheckpointRecipient] | None = None
+    checkpoint_queued_since: float | None = None
+    pending_checkpoint: checkpoint_store.PendingChange | None = None
 
 
 class PromptCancellation(NamedTuple):
@@ -1552,32 +1554,45 @@ class CheckpointRecipient(NamedTuple):
     zone: ZoneInfo
 
 
-def checkpoint_command(checkpoint: checkpoint_store.OpenCheckpoint, recipient: CheckpointRecipient) -> list[str]:
+class CheckpointNotice(NamedTuple):
+    key: str
+    item: Delivery
+    text: str
+
+
+class CheckpointReceipt(NamedTuple):
+    group: str
+    reported: float | None = None
+
+
+def checkpoint_notice(item: Delivery, zone: ZoneInfo) -> CheckpointNotice | None:
+    if (pending := item.pending_checkpoint) is not None:
+        when = datetime.fromtimestamp(pending.event.time, zone).strftime("%Y-%m-%d %H:%M %Z")
+        action = pending.change["action"]
+        commit = f" {pending.checkpoint.commit[:9]}" if pending.checkpoint is not None else ""
+        text = f"{pending.unit} phase {pending.phase}: checkpoint store {action}{commit} pending since {when}."
+        return CheckpointNotice(pending.notice_key, item, text)
+    if not isinstance(checkpoint := item.checkpoint, checkpoint_store.OpenCheckpoint):
+        return None
     key = checkpoint.key
-    when = datetime.fromtimestamp(checkpoint.checkpoint_time, recipient.zone).strftime("%Y-%m-%d %H:%M %Z")
-    text = (f"{key.unit} phase {key.phase}: checkpoint {key.commit[:9]} from {when} "
-            + "is on neither main nor the merge line. Add its row or tell the unit.")
-    address = recipient.route if recipient.route.startswith("staff:") else f"uds:{recipient.route}"
-    return session_send.send_argv("--to", address, "--from", "stall-watch", "--key", key.notice_key,
-                                  "--once-per-key", "--text", text, send_script=SEND, urgent=False)
+    when = datetime.fromtimestamp(checkpoint.checkpoint_time, zone).strftime("%Y-%m-%d %H:%M %Z")
+    text = f"{key.unit} phase {key.phase}: checkpoint {key.commit[:9]} from {when}"
+    if item.checkpoint_queued_since is None:
+        text += " is on neither main nor the merge line. Add its row or tell the unit."
+    else:
+        queued = datetime.fromtimestamp(item.checkpoint_queued_since, zone).strftime("%Y-%m-%d %H:%M %Z")
+        text += f" queued since {queued}, not started."
+    return CheckpointNotice(key.notice_key, item, text)
 
 
-def current_checkpoint_command(item: Delivery, expected: checkpoint_store.OpenCheckpoint) -> list[str]:
-    """Check the slot and the unit's current parent before starting Send."""
-    current = checkpoint_store.read_checkpoint(item.state_path)
-    if isinstance(current, checkpoint_store.EvidenceUnavailable):
-        raise ValueError(current.reason)
-    if current != expected:
-        return []
-    membership = staff.snapshot()
-    unit = membership.by_id(expected.unit_id)
-    if unit is None or unit.kind != "unit" or not isinstance(unit.parent, staff.ReportsTo):
-        return []
-    parent = membership.by_id(unit.parent.id)
-    if parent is None or parent.kind != "showrunner" or isinstance(parent.worktree, staff.RemovedWorktree):
-        return []
-    recipient = (item.checkpoint_recipients or {}).get(parent.id)
-    return checkpoint_command(expected, recipient) if recipient is not None else []
+def checkpoint_peer_receipt(key: str, deadline: float) -> bool:
+    proof = checkpoint_store.contact_peer(machines.other_machine(), "receipt", json.dumps({"key": key}),
+                                          timeout=min(2.0, stranded_checkpoints.time_left(deadline)))
+    return proof.strip() == "true"
+
+
+def checkpoint_receipt_confirmed(key: str, deadline: float) -> bool:
+    return stranded_checkpoints.notice_receipt(key) or checkpoint_peer_receipt(key, deadline)
 
 
 def checkpoint_send_accepted(result: subprocess.CompletedProcess[str], key: str, *,
@@ -1597,15 +1612,7 @@ def checkpoint_send_accepted(result: subprocess.CompletedProcess[str], key: str,
         return True
     if header.detail != "the earlier copy has durable acceptance":
         return False
-    if stranded_checkpoints.notice_receipt(key):
-        return True
-    if os.environ.get("STAFF_FILE"):
-        return False
-    # A lost SSH reply can leave the receipt only on the peer.
-    proof = checkpoint_store.contact_peer(machines.other_machine(), "receipt", json.dumps({"key": key}),
-                                              timeout=min(2.0, stranded_checkpoints.time_left(deadline)))
-    return proof.strip() == "true"
-
+    return checkpoint_receipt_confirmed(key, deadline)
 
 def checkpoint_diagnostic(reason: str) -> None:
     print("stall-watch: checkpoint evidence: " + " ".join(reason.split()), file=sys.stderr)
@@ -1637,13 +1644,26 @@ def checkpoint_deliveries(recipients: dict[staff.StaffId, CheckpointRecipient], 
         pending: list[Delivery] = []
         start = timer_slot % len(store.records)
         records = store.records[start:] + store.records[:start]
+        fetched: dict[tuple[str, Path], checkpoint_store.EvidenceUnavailable | None] = {}
         for index, checkpoint in enumerate(records):
             now_mono = time.monotonic()
             share = max(0.0, deadline - now_mono) / (len(records) - index)
             record_deadline = min(deadline, now_mono + share)
-            state = stranded_checkpoints.checkpoint_state(checkpoint, lands, deadline=record_deadline)
             key = checkpoint.key
             slot = checkpoint_store.checkpoint_path(STATE_DIR, checkpoint.unit_id, key.phase)
+            repository = checkpoint.repository_host, checkpoint.repository
+            landed = land_runs.holds(lands.landed, checkpoint.commit)
+            if not landed and repository not in fetched:
+                try:
+                    stranded_checkpoints.refresh_main(checkpoint, record_deadline)
+                    fetched[repository] = None
+                except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+                    failure = checkpoint_store.EvidenceUnavailable(f"{checkpoint.repository}: {error}")
+                    fetched[repository] = failure
+                    checkpoint_diagnostic(failure.reason)
+            if not landed and fetched.get(repository) is not None:
+                continue
+            state = stranded_checkpoints.checkpoint_state(checkpoint, lands, deadline=record_deadline)
             if isinstance(state, checkpoint_store.EvidenceUnavailable):
                 checkpoint_diagnostic(f"{key.unit} phase {key.phase}: {state.reason}")
                 continue
@@ -1654,14 +1674,17 @@ def checkpoint_deliveries(recipients: dict[staff.StaffId, CheckpointRecipient], 
                 except (OSError, ValueError) as error:
                     checkpoint_diagnostic(str(error))
                 continue
+            queued = state.added if isinstance(state, stranded_checkpoints.CheckpointQueued) else None
+            since = checkpoint.checkpoint_time if queued is None else queued
             if (isinstance(state, stranded_checkpoints.CheckpointInMerge)
                     or isinstance(checkpoint.report, checkpoint_store.ReportedCheckpoint)
-                    or now - checkpoint.checkpoint_time <= stall_minutes * 60):
+                    or now - since <= stall_minutes * 60):
                 continue
-            sighting = f"{slot.stem}:{checkpoint.commit}:{checkpoint.checkpoint_time}"
+            sighting = f"{slot.stem}:{checkpoint.commit}:{checkpoint.checkpoint_time}:{queued}"
             sightings[sighting] = previous.get(sighting, now)
             if sighting in previous:
-                pending.append(Delivery(slot, "checkpoint", [], checkpoint=checkpoint, checkpoint_recipients=recipients))
+                pending.append(Delivery(slot, "checkpoint", [], checkpoint=checkpoint,
+                                        checkpoint_recipients=recipients, checkpoint_queued_since=queued))
         if sightings:
             write_text_atomic(path, json.dumps({"tick": timer_slot, "first_seen": sightings}) + "\n")
         return pending
@@ -1670,29 +1693,140 @@ def checkpoint_deliveries(recipients: dict[staff.StaffId, CheckpointRecipient], 
         return []
 
 
-def send_checkpoints(pending: list[Delivery], now: float, *, deadline: float) -> None:
-    """Send checkpoint notices in the same process group as the checkpoint pass."""
-    started: list[tuple[Path, checkpoint_store.OpenCheckpoint, subprocess.Popen[str]]] = []
+def read_checkpoint_receipts(path: Path) -> dict[str, CheckpointReceipt]:
+    try:
+        rows = checkpoint_store.fields(cast(object, json.loads(checkpoint_store.read_text(path))))
+    except FileNotFoundError:
+        return {}
+    receipts: dict[str, CheckpointReceipt] = {}
+    for key, row in rows.items():
+        receipt = checkpoint_store.fields(row)
+        at = receipt.get("reported")
+        receipts[key] = CheckpointReceipt(checkpoint_store.string(receipt, "group"),
+                                          finite_timestamp(at) if at is not None else None)
+    return receipts
+
+
+def save_checkpoint_receipts(path: Path, receipts: dict[str, CheckpointReceipt]) -> None:
+    write_text_atomic(path, json.dumps({key: receipt._asdict() for key, receipt in receipts.items()}) + "\n")
+
+
+def checkpoint_group_key(keys: set[str]) -> str:
+    if len(keys) == 1:
+        return next(iter(keys))
+    digest = hashlib.sha256(json.dumps(sorted(keys)).encode()).hexdigest()
+    return "stall-watch:checkpoint:group:" + digest
+
+
+def checkpoint_notice_groups(pending: list[Delivery]) -> dict[staff.StaffId, tuple[CheckpointRecipient, list[CheckpointNotice]]]:
+    groups: dict[staff.StaffId, tuple[CheckpointRecipient, list[CheckpointNotice]]] = {}
+    membership = staff.snapshot()
+    local_pending = checkpoint_store.pending_changes(STATE_DIR)
     for item in pending:
-        if not isinstance(item.checkpoint, checkpoint_store.OpenCheckpoint):
+        if item.pending_checkpoint is not None:
+            if item.pending_checkpoint not in local_pending:
+                continue
+            unit_id = item.pending_checkpoint.unit_id
+        elif isinstance(item.checkpoint, checkpoint_store.OpenCheckpoint):
+            slot = checkpoint_store.read_slot(item.state_path)
+            if isinstance(slot, checkpoint_store.EvidenceUnavailable):
+                checkpoint_diagnostic(slot.reason)
+                continue
+            if not isinstance(slot, checkpoint_store.CheckpointSlot) or item.checkpoint not in slot.records:
+                continue
+            unit_id = item.checkpoint.unit_id
+        else:
             continue
+        unit = membership.by_id(unit_id)
+        if unit is None or unit.kind != "unit" or not isinstance(unit.parent, staff.ReportsTo):
+            continue
+        parent = membership.by_id(unit.parent.id)
+        if parent is None or parent.kind != "showrunner" or isinstance(parent.worktree, staff.RemovedWorktree):
+            continue
+        recipient = (item.checkpoint_recipients or {}).get(parent.id)
+        if recipient is not None and (notice := checkpoint_notice(item, recipient.zone)) is not None:
+            groups.setdefault(parent.id, (recipient, []))[1].append(notice)
+    return groups
+
+
+def report_checkpoint(notice: CheckpointNotice, at: float) -> None:
+    item = notice.item
+    if isinstance(item.checkpoint, checkpoint_store.OpenCheckpoint):
+        checkpoint = item.checkpoint
+        reported = checkpoint._replace(report=checkpoint_store.ReportedCheckpoint(at))
         try:
-            with file_lock.exclusive(item.state_path.parent.parent / "write.lock", wait=False) as locked:
-                if locked is file_lock.LockResult.BUSY:
-                    continue
-                command = current_checkpoint_command(item, item.checkpoint)
-                if command:
-                    started.append((item.state_path, item.checkpoint, subprocess.Popen(
-                        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)))
+            _ = checkpoint_store.replace_checkpoint(item.state_path, checkpoint, reported, wait=False)
         except (OSError, ValueError) as error:
             checkpoint_diagnostic(str(error))
-    for path, checkpoint, process in started:
+
+
+def send_checkpoints(pending: list[Delivery], now: float, *, deadline: float) -> None:
+    """Send one notice per parent and keep the group receipt for each checkpoint."""
+    if not pending:
+        return
+    folder = checkpoint_store.store_dir(STATE_DIR)
+    path = folder / "notice_receipts.json"
+    started: list[tuple[subprocess.Popen[str], set[str], dict[str, CheckpointNotice]]] = []
+    recovered: list[tuple[CheckpointNotice, float]] = []
+    receipts = read_checkpoint_receipts(path)
+    with file_lock.exclusive(folder / "write.lock", wait=False) as locked:
+        if locked is file_lock.LockResult.BUSY:
+            return
+        for recipient, items in checkpoint_notice_groups(pending).values():
+            notices = {item.key: item for item in items}
+            unsent: set[str] = set(notices)
+            for key, notice in notices.items():
+                receipt = receipts.get(key)
+                if receipt is None and stranded_checkpoints.notice_receipt(key):
+                    receipt = receipts[key] = CheckpointReceipt(key, now)
+                if receipt is not None and receipt.reported is not None:
+                    recovered.append((notice, receipt.reported))
+                    unsent.remove(key)
+            if not unsent:
+                save_checkpoint_receipts(path, receipts)
+                continue
+            groups = {receipts[key].group for key in unsent if key in receipts}
+            try:
+                for group in sorted(groups):
+                    members = {key for key, receipt in receipts.items() if receipt.group == group}
+                    retry = unsent & members
+                    if retry == members:
+                        unsent = retry
+                        break
+                    if checkpoint_receipt_confirmed(group, deadline):
+                        for key in members:
+                            receipts[key] = CheckpointReceipt(group, now)
+                        recovered.extend((notices[key], now) for key in retry)
+                    # Keep the original key until Send confirms a group with changed members.
+                    unsent -= retry
+                if not unsent:
+                    save_checkpoint_receipts(path, receipts)
+                    continue
+                group = checkpoint_group_key(unsent)
+                for key in unsent:
+                    receipts[key] = CheckpointReceipt(group)
+                save_checkpoint_receipts(path, receipts)
+                address = recipient.route if recipient.route.startswith("staff:") else f"uds:{recipient.route}"
+                text = "\n".join(notices[key].text for key in sorted(unsent))
+                command = session_send.send_argv("--to", address, "--from", "stall-watch", "--key", group,
+                                                 "--once-per-key", "--text", text, send_script=SEND, urgent=False)
+                started.append((subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True),
+                                unsent, notices))
+            except (OSError, ValueError) as error:
+                checkpoint_diagnostic(str(error))
+    for notice, at in recovered:
+        report_checkpoint(notice, at)
+    for process, keys, notices in started:
         try:
             out, err = process.communicate()
             result = subprocess.CompletedProcess(process.args, process.returncode, out, err)
-            if checkpoint_send_accepted(result, checkpoint.key.notice_key, deadline=deadline):
-                reported = checkpoint._replace(report=checkpoint_store.ReportedCheckpoint(now))
-                _ = checkpoint_store.replace_checkpoint(path, checkpoint, reported, wait=False)
+            group = checkpoint_group_key(keys)
+            if checkpoint_send_accepted(result, group, deadline=deadline):
+                for key in keys:
+                    receipts[key] = CheckpointReceipt(group, now)
+                save_checkpoint_receipts(path, receipts)
+                for key in keys:
+                    report_checkpoint(notices[key], now)
             elif result.returncode != 0:
                 checkpoint_diagnostic(f"send: {failure_detail(result)}")
         except (OSError, ValueError) as error:
@@ -1701,7 +1835,7 @@ def send_checkpoints(pending: list[Delivery], now: float, *, deadline: float) ->
 
 def start_checkpoint_pass(recipients: dict[staff.StaffId, CheckpointRecipient], now: float, *,
                           inspection_deadline: float, deadline: float) -> subprocess.Popen[str] | None:
-    if not staff.is_owner() or time.monotonic() >= inspection_deadline:
+    if time.monotonic() >= inspection_deadline:
         return None
     request = json.dumps({"recipients": {identity: (recipient.route, recipient.zone.key)
                                          for identity, recipient in recipients.items()},
@@ -1774,8 +1908,16 @@ def checkpoint_pass(payload: str) -> None:
                 if isinstance(address, str) and isinstance(zone, str):
                     recipients[staff.StaffId(identity)] = CheckpointRecipient(address, ZoneInfo(zone))
         now = finite_timestamp(request["now"])
-        pending = checkpoint_deliveries(recipients, now, finite_timestamp(stall_minutes),
-                                        deadline=finite_timestamp(request["inspection_deadline"]))
+        inspection_deadline = finite_timestamp(request["inspection_deadline"])
+        try:
+            _ = checkpoint_store.drain_pending(STATE_DIR, deadline=inspection_deadline, wait=False)
+        except (OSError, ValueError, KeyError, RuntimeError) as error:
+            checkpoint_diagnostic(str(error))
+        pending = checkpoint_deliveries(recipients, now, finite_timestamp(stall_minutes), deadline=inspection_deadline)
+        path = checkpoint_store.store_dir(STATE_DIR) / "pending.json"
+        pending.extend(Delivery(path, "checkpoint", [], checkpoint_recipients=recipients, pending_checkpoint=item)
+                       for item in checkpoint_store.pending_changes(STATE_DIR)
+                       if now - item.event.time > stall_minutes * 60)
         send_checkpoints(pending, now, deadline=finite_timestamp(request["deadline"]))
     except Exception as error:
         checkpoint_diagnostic(str(error))
