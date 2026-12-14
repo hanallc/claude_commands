@@ -294,20 +294,57 @@ class WorktreeAttributionTests(unittest.TestCase):
         self.assertFalse(work_name.has_start_time(work_name.read_work_name(directory)))
 
     def test_migrate_uses_the_legacy_key_that_names_the_recorded_reservation(self) -> None:
+        original = work_name.legacy_work_name("old-session", "1")
+        old = original.replace("old-session", original)
+        directory = self.record_legacy_mapping(old)
+        args = ["migrate-work-names", "--session-dir", str(self.session), "--apply"]
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(phase_reservation.main(args), 0)
+        self.assertEqual(work_name.read_work_name(directory), old)
+
+    def record_legacy_mapping(self, *keys: str) -> Path:
         directory = phase_reservation.phase_directory(self.session, "1")
         _ = phase_reservation.enroll(directory, "1", "board_ready")
         head = phase_reservation.commit_id(self.first, "HEAD")
         self.assertTrue(phase_reservation.record_active(directory, phase_reservation.Acquisition("r1", "c1", head)))
         ledger = self.main / ".git" / phase_reservation.LEDGER_DIRECTORY
         ledger.mkdir()
-        original = work_name.legacy_work_name("old-session", "1")
-        old = original.replace("old-session", original)
-        _ = (ledger / phase_reservation.SESSION_MAP_FILE).write_text(json.dumps({
-            "identities": {old: {"reservation_id": "r1", "coordination_run_id": "c1"}}}))
+        _ = (ledger / phase_reservation.SESSION_MAP_FILE).write_text(json.dumps({"identities": {
+            key: {"reservation_id": "r1", "coordination_run_id": "c1"} for key in keys
+        }}))
+        self.assertEqual(work_name.read_work_name(directory), "")
+        return directory
+
+    def test_first_edit_ignores_another_sessions_bare_key(self) -> None:
+        key = "fix211.2026-12-14.12:13:07"
+        directory = self.record_legacy_mapping(key, "trunk-director")
+        self.assertEqual(phase_reservation.read_phase_work_name(directory, "fix211-session"), key)
+        hook = Path(__file__).resolve().parents[1] / "hooks" / "pre-tool-use-berth.py"
+        decide = cast(Callable[[str], int], runpy.run_path(str(hook))["decide"])
+        payload = json.dumps({"tool_name": "apply_patch", "cwd": str(self.first), "tool_input": {
+            "command": "*** Begin Patch\n*** Add File: first.txt\n+first edit\n*** End Patch\n"}})
+        answer = phase_reservation.CheckAnswer(phase_reservation.CLEAR, "", None)
+        with (mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "fix211-session", "UNIT_RUN_DIR": str(self.session)}),
+              mock.patch.object(phase_reservation, "check", return_value=answer) as check,
+              contextlib.redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(decide(payload), 0)
+        self.assertEqual(output.getvalue(), "")
+        check.assert_called_once_with(self.first, ["first.txt"], key)
+
+    def test_migrate_ignores_another_sessions_bare_key(self) -> None:
+        key = "fix211.2026-12-14.12:13:07"
+        directory = self.record_legacy_mapping(key, "trunk-director")
         args = ["migrate-work-names", "--session-dir", str(self.session), "--apply"]
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(phase_reservation.main(args), 0)
-        self.assertEqual(work_name.read_work_name(directory), old)
+        self.assertEqual(work_name.read_work_name(directory), key)
+
+    def test_recovered_name_keeps_the_callers_bare_key(self) -> None:
+        base = "fix211-session"
+        key = work_name.legacy_work_name("former-session", "1")
+        directory = self.record_legacy_mapping(key, base, "trunk-director")
+        self.assertEqual(phase_reservation.read_phase_work_name(directory, base), base)
+        self.assertEqual(phase_reservation.read_phase_work_name(directory, base, preferred=key), key)
 
     def test_migrate_skips_a_missing_checkout_and_saves_the_next_phase(self) -> None:
         first, second = self.phases({"1": self.second, "2": self.first})
@@ -337,7 +374,8 @@ class WorktreeAttributionTests(unittest.TestCase):
         ledger = self.main / ".git" / phase_reservation.LEDGER_DIRECTORY
         ledger.mkdir()
         _ = (ledger / phase_reservation.SESSION_MAP_FILE).write_text(json.dumps({"identities": {
-            name: {"reservation_id": "r1", "coordination_run_id": "c1"} for name in ("old-one", "old-two")
+            name: {"reservation_id": "r1", "coordination_run_id": "c1"}
+            for name in (work_name.legacy_work_name("old-session", "1"), "fix211.2026-12-14.12:13:07")
         }}))
         args = ["migrate-work-names", "--session-dir", str(self.session), "--apply"]
         with (contextlib.redirect_stdout(io.StringIO()),

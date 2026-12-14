@@ -2733,6 +2733,8 @@ def _claim_files_locked(session_dir: Path, directory: Path, root: Path) -> int:
 
 def _legacy_mapped_name(root: Path, state: dict[str, object], preferred: str, *, base: str) -> str:
     """Recover the ledger key when an older release used a different legacy name."""
+    from scripts.berth import work_name
+
     fields = _object(state.get(PENDING_FIELD if state.get("kind") == PENDING else "active_phase_reservation"))
     pair = (_string(fields.get("reservation_id")), _string(fields.get("coordination_run_id")))
     if not all(pair):
@@ -2745,7 +2747,9 @@ def _legacy_mapped_name(root: Path, state: dict[str, object], preferred: str, *,
         identities = _object(_object(_read_release_state(mapping, record="Berth session map")).get("identities"))
     except FileNotFoundError:
         identities = {}
-    matches = [key for key in identities if _mapped_reservation(identities, key) == pair]
+    matches = [key for key in identities
+               if (key == base or work_name.legacy_session_id(key) != key)
+               and _mapped_reservation(identities, key) == pair]
     if preferred in matches:
         return preferred
     if len(matches) == 1:
