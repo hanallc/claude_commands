@@ -5927,15 +5927,19 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
     cutoff = now - settings.whole("folders.unused_days") * 86400
     plan = removal_guard.ListMode.PRINT_ONLY if dry_run else removal_guard.RemovalList(removal_guard.Tool.BUILD)
     remove_copies = not dry_run and settings.text("removal.mode") == "remove"
+    has_root = removal_guard.is_real_directory(root)
     finished = (finished_output.finished_build_folders(
         root, plan, cutoff, scope=scope, on_assess=notices.observed.add, on_failure=notices.record_failure,
         on_kept=notices.kept_checkouts.__setitem__,
         remove_copies=remove_copies)
-                if removal_guard.is_real_directory(root)
+                if has_root
                 else finished_output.FinishedBuildFolders())
     worktree_rows = (finished_worktree_rows(plan) if isinstance(scope, finished_output.AllSweepFolders)
                      else finished_worktree_rows(plan, scope=scope))
-    outputs = (*finished.kept_outputs, *finished_output.fixed_build_folders(root)) if removal_guard.is_real_directory(root) else ()
+    fixed = finished_output.fixed_build_folders(root) if has_root else ()
+    if isinstance(scope, finished_output.RepositorySweep):
+        fixed = tuple(path for path in fixed if path.parent == root / scope.word)
+    outputs = (*finished.kept_outputs, *fixed)
     parts = list_leftover_parts(tuple(dict.fromkeys(outputs)), plan)
     if not isinstance(plan, removal_guard.RemovalList):
         return 0

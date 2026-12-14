@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -12,7 +13,7 @@ from scripts.lib import removal_guard
 from scripts.lib.atomic_file import write_bytes_atomic
 from scripts.lib.removal_bwrap_test_support import RemovalSandbox
 from scripts.lint import sweep, test_removal_bwrap
-from scripts.lint.test_sweep_finished import output, set_removal_mode
+from scripts.lint.test_sweep_finished import OLD, cargo_profile, output, set_removal_mode, write_fixed_folder_claim
 
 
 @unittest.skipUnless(sys.platform == "darwin", "requires macOS sandbox-exec")
@@ -29,24 +30,48 @@ class MacSweepSandboxTests(unittest.TestCase):
         kept = output(sandbox.build, "kept")
         sandbox.host_path(sandbox.home / "worktrees/proof/unit/kept").mkdir(parents=True)
         (finished / "outside").symlink_to(sandbox.outside)
+        fixed = sandbox.build / "proof/mac"
+        target = fixed / "target"
+        parts = cargo_profile(target / "debug")
+        _ = (fixed / "Cargo.toml").write_text(test_removal_bwrap.CANARY)
+        for path in (target / "debug", target, fixed):
+            os.utime(path, (OLD, OLD))
+        ssh = sandbox.fixture / "bin/ssh"
+        _ = ssh.write_text('#!/bin/sh\nprintf "%s\\n" "$*" > "${0%/*}/ssh.called"\nexit 1\n')
         proof = sandbox.home / "sweep" / sweep.MAC_SWEEP_PROOF
         removal_lists = sandbox.home / removal_guard.LIST_DIRECTORY
         config = sandbox.home / "config/build_folders.conf"
 
-        for proved, mode in ((False, "remove"), (True, "report"), (True, "remove")):
-            with self.subTest(proved=proved, mode=mode):
+        for proved, mode, claimed in ((False, "remove", False), (True, "report", False),
+                                      (True, "remove", True), (True, "remove", False)):
+            with self.subTest(proved=proved, mode=mode, claimed=claimed):
                 if proved and not proof.exists():
                     write_bytes_atomic(proof, b"a" * 40 + b"\n", mode=0o600)
+                claim = write_fixed_folder_claim(sandbox) if claimed else None
                 set_removal_mode(config, mode)
                 result = sandbox.script(test_removal_bwrap.BUILD, "--unused-folders")
                 printed = result.stdout + result.stderr
                 self.assertEqual(result.returncode, 0, printed)
-                self.assertIn(f"would remove {finished}: ", printed)
+                if not claimed:
+                    self.assertIn(f"would remove {finished}: ", printed)
                 self.assertEqual("macOS sandbox-exec proof is missing or invalid" in printed, not proved, printed)
                 self.assertEqual(removal_lists.exists(), proved, printed)
-                self.assertEqual(finished.exists(), not (proved and mode == "remove"), printed)
+                removed = proved and mode == "remove" and not claimed
+                self.assertEqual(finished.exists(), not removed, printed)
+                for key in ("deps", "fingerprint", "older"):
+                    path = parts[key]
+                    self.assertIn(f"listed for removal: {path} (sweep, kind ", printed)
+                    self.assertEqual(path.exists(), not removed, printed)
+                    if claimed:
+                        self.assertIn(f"kept {str(path)!r}: a Mac claim protects this folder", printed)
+                for key in ("examples", "newest", "working", "unit"):
+                    self.assertEqual((parts[key] / "output").read_text(), test_removal_bwrap.CANARY)
+                self.assertEqual((fixed / "Cargo.toml").read_text(), test_removal_bwrap.CANARY)
                 self.assertEqual((kept / "debug/output").read_text(), test_removal_bwrap.CANARY)
                 self.assertEqual(sandbox.outside.read_bytes(), outside)
+                self.assertFalse(ssh.with_name("ssh.called").exists(), printed)
+                if claim is not None:
+                    claim.unlink()
 
 
 def load_tests(_loader: unittest.TestLoader, tests: unittest.TestSuite, _pattern: str | None) -> unittest.TestSuite:
