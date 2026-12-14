@@ -5052,6 +5052,56 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertIsInstance(receipt, worker.DispatchComplete)
         self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], stalled)
 
+    def assert_alerted_result_after_a_turn_without_done_stops_holding_assign(self, *, stopped: bool) -> None:
+        opened = self.opened()
+        self.agent.without_done = True
+        path, record = self.detached_record(opened.row, "late-result")
+        with ExitStack() as processes:
+            def start_run() -> None:
+                supervisor = processes.enter_context(subprocess.Popen(
+                    [sys.executable, "-c", "import sys; sys.stdin.read()", "detached_runs.py", "supervise", str(path)],
+                    stdin=subprocess.PIPE, text=True))
+                record.update(status="running", pid=supervisor.pid)
+                atomic_file.write_text_atomic(path, json.dumps(record))
+                _ = processes.callback(supervisor.wait)
+                assert supervisor.stdin is not None
+                _ = processes.callback(supervisor.stdin.close)
+
+            self.agent.during_prompt = start_run
+            self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
+            self.assertEqual(self.finish(), turn_end.TurnOutcome.WAITING_ON_RUNS)
+        row = opened.row
+        instance = str(worker_panes.worker_pass(row, self.run_dir)["instance_id"])
+        backend = staff.backend(row)
+        assert isinstance(backend, (staff.ClaudeBackend, staff.CodexBackend))
+        source = worker_admission.transcript_source(row, backend)
+        record = cast(detached_runs.RunRecord, json.loads(path.read_text()))
+        record.update(status="finished", pane_dispatch_id=instance, exit_code=0, completion_pending=True,
+                      delivery=("unconfirmed: herdr agent prompt: agent_prompt_stalled: agent prompt produced no observed "
+                                "working or blocked state within 5000 ms; current status is idle"),
+                      push_alert_attempted=True, worker_result_attempt={
+                          "session": str(row.current_session), "submitted_at": time.time(),
+                          "transcript_path": str(source), "transcript_identity": file_lock.device_key(source)})
+        atomic_file.write_text_atomic(path, json.dumps(record))
+        self.fixture.world.locations[opened.pane]["agent_status"] = "idle"
+        if stopped:
+            _ = self.fixture.world.stop(row, self.fixture.world)
+        state = self.run_dir / unit_runs.STATE_FILE
+        fields = cast(dict[str, object], json.loads(state.read_text()))
+        pass_recorder.pass_slots(fields)["impl"]["status"] = "interrupted"
+        atomic_file.write_text_atomic(state, json.dumps(fields))
+        following = self.run_dir / "next-prompt.md"
+        atomic_file.write_text_atomic(following, "Start the next assignment.\n")
+        assign_next = ("assign", "impl", str(following), "--name", row.name, "--slot", "impl", "--phase", "8",
+                       "--kind", "assign", "--session-dir", str(self.run_dir), "--launcher-command", '["assign.sh"]')
+        self.assertEqual(self.command(*assign_next), (0, "submitted\n", ""))
+
+    def test_an_alerted_result_after_a_turn_without_done_stops_holding_assign(self) -> None:
+        self.assert_alerted_result_after_a_turn_without_done_stops_holding_assign(stopped=False)
+
+    def test_an_alerted_result_the_stopped_worker_never_took_stops_holding_assign(self) -> None:
+        self.assert_alerted_result_after_a_turn_without_done_stops_holding_assign(stopped=True)
+
     def test_an_alerted_result_still_holds_assign_after_the_transcript_moved(self) -> None:
         row, pane, path, assign_next = self.ended_pass_with_result(
             "interrupted", "unconfirmed: the worker transcript has no result receipt")
