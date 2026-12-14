@@ -27,7 +27,7 @@ from uuid import uuid4
 from scripts.agents.remote import local_machine
 from scripts.alerts import switch
 from scripts.build_hold import cargo_folder
-from scripts.lib import checkout_safety, folder_publication
+from scripts.lib import checkout_safety, folder_publication, output_sweep_request
 from scripts.lib import build_copies, build_folder_lock, build_folders, conf, finished_output, git_files, machines, removal_guard
 from scripts.lib.build_copies_test_support import interrupt_copy_after_staging, private_copy_config, record_legacy_worktree
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
@@ -2161,6 +2161,95 @@ class ExpiredFolderProofTests(unittest.TestCase):
         for name in ("ahead", "busy", "7"):
             self.assertNotIn(f"removed numbered copy {str(PRIVATE / name)!r}", printed)
             self.assertTrue(folders[name].is_dir(), printed)
+
+
+
+LOW_DISK_PROOF = """
+import os
+from pathlib import Path
+import sys
+
+checkout = sys.argv[1]
+# The stub runs the started command at once, so the proof can read what the sweep did.
+stub = Path("/tmp/test-runs/bin")
+stub.mkdir(parents=True)
+(stub / "systemd-run").write_text('#!/bin/sh\\nwhile [ "$1" != "--" ]; do shift; done\\nshift\\nexec "$@"\\n')
+(stub / "systemd-run").chmod(0o755)
+os.environ["PATH"] = f"{stub}:{os.environ['PATH']}"
+sys.path.insert(0, checkout)
+from scripts.lint import sweep
+
+started = sweep.start_low_disk_sweep()
+print(f"started={started}", flush=True)
+"""
+
+
+@unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
+class LowDiskTriggerProofTests(unittest.TestCase):
+    """Low build disk starts the one unused-folder sweep; the sweep removes only what its list names."""
+
+    def run_trigger(self, floor_gib: int) -> tuple[Path, Path, str]:
+        parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-low-disk-proof-"))).resolve()
+        sandbox = RemovalSandbox(parent / "fixture")
+        sandbox.configure()
+        config = sandbox.host_path(sandbox.home / "config")
+        set_removal_mode(config / "build_folders.conf", "remove")
+        lint = config / "lint.conf"
+        text, count = re.subn(r"(?m)^sweep_build_floor_gib\.natedev=.*$", f"sweep_build_floor_gib.natedev={floor_gib}",
+                              lint.read_text())
+        self.assertEqual(count, 1)
+        _ = lint.write_text(text)
+        outside = sandbox.outside.read_bytes()
+        build = sandbox.host_path(Path("/build"))
+        sandbox.host_path(sandbox.home / "worktrees/proof/unit/kept").mkdir(parents=True)
+        gone, kept = output(build, "gone"), output(build, "kept")
+        keep = sandbox.host_path(sandbox.home / "keep.txt")
+        _ = keep.write_text(CANARY)
+        (gone / "escape").symlink_to(sandbox.home / "keep.txt")
+        result = sandbox.python("-c", LOW_DISK_PROOF, str(LINUX_CHECKOUT))
+        printed = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, printed)
+        self.assertEqual(keep.read_text(), CANARY)
+        self.assertEqual(sandbox.outside.read_bytes(), outside)
+        self.assertEqual((kept / "debug" / "output").read_text(), CANARY)
+        return gone, kept, printed
+
+    def test_low_build_disk_runs_the_sweep_and_it_removes_only_listed_output(self) -> None:
+        gone, _, printed = self.run_trigger(10**9)
+        self.assertIn("starting the unused-folder sweep", printed)
+        self.assertIn("started=True", printed)
+        self.assertIn(f"removed {str(PRIVATE / 'gone')!r}", printed)
+        self.assertFalse(gone.exists())
+
+    def test_build_disk_over_the_floor_starts_no_sweep(self) -> None:
+        gone, _, printed = self.run_trigger(0)
+        self.assertIn("started=False", printed)
+        self.assertNotIn("removed ", printed)
+        self.assertEqual((gone / "debug" / "output").read_text(), CANARY)
+
+
+class LowDiskTriggerTests(unittest.TestCase):
+    def start(self, settings: str, free: int) -> mock.Mock:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        config = root / "lint.conf"
+        _ = config.write_text(settings)
+        with (mock.patch.object(build_folders, "build_root", return_value=root),
+              mock.patch.object(sweep, "free_bytes", return_value=free),
+              mock.patch("socket.gethostname", return_value="natedev"),
+              mock.patch.object(output_sweep_request, "submit_low_disk_sweep") as submit,
+              redirect_stdout(io.StringIO())):
+            _ = sweep.start_low_disk_sweep(lint_settings=conf.read(config))
+        return submit
+
+    def test_free_space_under_the_floor_starts_the_sweep(self) -> None:
+        submit = self.start("sweep_build_floor_gib.natedev=300\n", 299 * 2**30)
+        submit.assert_called_once()
+
+    def test_free_space_at_the_floor_starts_nothing(self) -> None:
+        self.start("sweep_build_floor_gib.natedev=300\n", 300 * 2**30).assert_not_called()
+
+    def test_no_build_floor_starts_nothing(self) -> None:
+        self.start("sweep_free_floor_gib=300\n", 0).assert_not_called()
 
 
 if __name__ == "__main__":
