@@ -477,14 +477,16 @@ class BerthHookTests(unittest.TestCase):
                           "phase_start_head": HEAD})
 
     def test_a_blocked_check_refuses_the_edit_with_the_engine_reason(self) -> None:
-        self.answer(envelope("blocked_by_overlap", "src/lib.rs is held by reservation 01a1 of run hana"))
-        result = self.hook(patch_text("*** Update File: src/lib.rs"))
-        self.assertEqual(result.returncode, 0, result.stderr)
-        output = cast(dict[str, dict[str, str]], json.loads(result.stdout))["hookSpecificOutput"]
-        self.assertEqual((output["hookEventName"], output["permissionDecision"]), ("PreToolUse", "deny"))
-        self.assertIn("blocked_by_overlap: src/lib.rs is held by reservation 01a1 of run hana.",
-                      output["permissionDecisionReason"])
-        self.assertEqual(self.state(), AWAITING)
+        message = "src/lib.rs is held by reservation 01a1 of run hana"
+        for punctuation in ("", "."):
+            with self.subTest(punctuation=punctuation):
+                self.answer(envelope("blocked_by_overlap", message + punctuation))
+                result = self.hook(patch_text("*** Update File: src/lib.rs"))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                output = cast(dict[str, dict[str, str]], json.loads(result.stdout))["hookSpecificOutput"]
+                self.assertEqual((output["hookEventName"], output["permissionDecision"]), ("PreToolUse", "deny"))
+                self.assertIn(f"blocked_by_overlap: {message}. Do not retry", output["permissionDecisionReason"])
+                self.assertEqual(self.state(), AWAITING)
 
     def test_an_unenrolled_repository_is_allowed_silently(self) -> None:
         self.answer(envelope("unconfigured", "this repository has no cargo-berth configuration"))
