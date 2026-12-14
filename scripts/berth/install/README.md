@@ -19,6 +19,15 @@ but `clear` or `unconfigured`, and turns that phase's
 A `left_unmapped` answer names a sibling phase's reservation and records nothing. `scripts/hooks/codex_hooks.py install`
 registers and trusts it in `~/.codex/hooks.json` with the other Codex hooks.
 
+A shell command (a heredoc, `sed -i`, a redirect) writes with no patch.
+`scripts/hooks/post-tool-use-berth.py` is the Codex `PostToolUse` check on `Bash`.
+After each shell command of a unit's worker, it reads the changed paths
+(`git status`) and drops the paths that this Codex session already checked clear.
+It gives the new paths to `scripts/hooks/berth_edit_check.py`, the same check that
+the edit hook makes. A refusal stops the worker's turn, and each later shell
+command stops it again until the director resolves the path. `codex_hooks.py`
+does not register this hook yet: its `hooks.json` line waits for the user's go.
+
 Each one checks that `cargo-berth` is on `PATH` and then `exec`s
 `cargo-berth hook <event>`. The pre-edit wrapper first honors
 `CARGO_BERTH_BYPASS=1`: it allows the edit without reaching the engine and

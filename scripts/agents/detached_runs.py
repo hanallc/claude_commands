@@ -105,7 +105,7 @@ _ENTRY_MODULES: Final = frozenset({
     "scripts.herdr.launch_records", "scripts.herdr.message_proof", "scripts.herdr.pane_env",
     "scripts.herdr.pane_launch", "scripts.herdr.pass_notices", "scripts.herdr.place", "scripts.herdr.turn_end",
     "scripts.herdr.worker_panes", "scripts.lib", "scripts.lib.agent_program", "scripts.lib.agent_scope", "scripts.lib.atomic_file",
-    "scripts.lib.autocompact", "scripts.lib.berth_board", "scripts.lib.boot_identity",
+    "scripts.lib.autocompact", "scripts.lib.berth_board", "scripts.lib.berth_bound", "scripts.lib.boot_identity",
     "scripts.lib.build_folder_lock", "scripts.lib.build_folder_names", "scripts.lib.build_folders",
     "scripts.lib.build_steps", "scripts.lib.cancellation", "scripts.lib.cargo_output",
     "scripts.lib.cargo_target_config", "scripts.lib.claude_flags", "scripts.lib.codex_models_cache",
