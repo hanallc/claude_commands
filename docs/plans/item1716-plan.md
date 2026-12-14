@@ -438,7 +438,7 @@ Phase 5 connects the endpoint and its recovery. This phase changes the live page
 
 **Acceptance gate:** Run `./scripts/lib/py -m unittest scripts.review_links.test_serve scripts.review_links.test_accounts_page` and the affected gate. Recheck the full control table at 1400 × 900 against the approved mockup.
 
-### Phase 11 — Add the test role kinds  · status: todo
+### Phase 11 — Add the test role kinds  · status: done
 
 **Ruling:** brain, Dec 14 20:06 HKT, after nate stopped the pilot ("i wanted test roles - i told ou taht"). A test role is its own kind. No group, move, automatic move, broadcast, board or page treats it as a real role.
 
@@ -470,6 +470,7 @@ Phase 5 connects the endpoint and its recovery. This phase changes the live page
 2. Each place that runs a role's own code reads `base_kind`: launch, resume, prompts, hooks, permissions, parent links, the production document, worker passes and catch-up.
 3. Replace each `is_test_role(row.name)` site (307 sites in 55 files) with a kind check. Keep `is_test_role` only for a name with no row.
 4. A place that selects a real group (`kind == "unit"`, `"showrunner"`, `"producer"`, `"worker"`) keeps the real kind. It never reads `base_kind`.
+5. gomez's `agents prune-test-state` and the L2451 retire cleanup select test roles by the test kinds, not by the `i1716-` name start (brain, Dec 14 20:54 HKT).
 
 **Acceptance gate:** Run the affected gate.
 
