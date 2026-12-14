@@ -286,10 +286,9 @@ def _update_codex(client: herdr.Herdr, pane: str, terminal: str, identity: str,
             footer_mismatch = not _codex_footer_matches(footer, labels, receipt.effort)
             if not footer_mismatch:
                 return ""
-            if any(line.rstrip().endswith("…") for line in footer):
-                shown = accounts.codex_pane_models(client, pane, terminal, identity, transcript.home, footer)
-                if time.monotonic() < deadline and shown == {session_footer.ScreenModel(target.model, receipt.effort)}:
-                    return ""
+            shown = accounts.codex_pane_models(client, pane, terminal, identity, transcript.home, footer)
+            if time.monotonic() < deadline and shown == {session_footer.ScreenModel(target.model, receipt.effort)}:
+                return ""
             continue
         if result is CodexRolloutResult.SETTINGS_CONFLICT:
             return CodexRolloutResult.UNCONFIRMED.value

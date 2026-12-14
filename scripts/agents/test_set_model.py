@@ -538,13 +538,21 @@ unit.director=flex
                            return_value=accounts.CodexWorkersAccount("codex1", self.root / ".codex1")),
               patch.object(accounts, "read_authoritative_role_map", return_value=routes),
               patch.object(accounts, "codex_home_label", return_value="codex2")):
-            for label, rows in (("settings", (settings_row,)), ("turn", (current_turn,)), ("stale", ())):
+            cut_footer = fixture.status
+            for label, rows, status, proved in (
+                ("settings", (settings_row,), cut_footer, True),
+                ("turn", (current_turn,), cut_footer, True),
+                ("stale", (), cut_footer, False),
+                ("unmarked footer", (current_turn,), "long assignment", False),
+                ("no footer", (current_turn,), "", False),
+            ):
                 with self.subTest(evidence=label):
+                    fixture.status = status
                     _ = fixture.codex_rollout.write_text("".join(json.dumps(row) + "\n"
                         for row in (header, old_turn, *rows)))
                     code, output, error = self.invoke("units", "--member", unit.name, "--account", "codex1", "--dry-run",
                                                       panes=(observation,))
-                    if rows:
+                    if proved:
                         self.assertEqual(code, 0, error)
                         preview = cast(set_model.ModelPreview, json.loads(output))
                         self.assertEqual(preview["actual_profile"],

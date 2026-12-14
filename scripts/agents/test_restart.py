@@ -182,13 +182,17 @@ class ProfileSwitchPaneTests(unittest.TestCase):
         with (patch.object(client, "command_terminal", return_value="terminal-1"),
               patch.object(client, "native_pane_process", return_value=process),
               patch.object(client, "foreground_launch", return_value=launch) as foreground,
-              patch.object(client, "command_footer", return_value=("  long assignment | long folder…",))):
+              patch.object(client, "command_footer", return_value=("  long assignment | long folder…",)) as footer):
             settings = models_registry.LaunchSettings("codex", "gpt-6.2-sol", "high", "")
             restart.verify_live_pane_profile(client, "w1:p1", identity, settings)
             with self.assertRaisesRegex(ValueError, "the live profile does not match"):
                 restart.verify_live_pane_profile(client, "w1:p1", identity, settings._replace(model="gpt-6-astra"))
             foreground.side_effect = (launch, replace(launch, pid=43))
             with self.assertRaisesRegex(herdr_types.HerdrFailure, "the Codex profile owner changed"):
+                restart.verify_live_pane_profile(client, "w1:p1", identity, settings)
+            foreground.side_effect = None
+            footer.return_value = ("  long assignment | long folder",)
+            with self.assertRaisesRegex(ValueError, "the live profile does not match"):
                 restart.verify_live_pane_profile(client, "w1:p1", identity, settings)
 
     def test_profile_switch_checks_saved_session_and_terminal_before_launch(self) -> None:

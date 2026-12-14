@@ -10079,11 +10079,14 @@ class WorkerModelLaunch:
 
 @dataclass(frozen=True)
 class WorkerModelKey:
+    """Keep strict Codex proof separate from worker display data."""
+
     home: str
     identity: str
     family: Literal["claude", "codex"]
     pid: int
     started: str
+    strict_codex: bool = False
 
 
 def _worker_models_path() -> Path:
@@ -10117,7 +10120,9 @@ def _read_worker_models(path: Path) -> dict[WorkerModelKey, ObservedSessionModel
                 and isinstance(model, str) and _full_session_model(model)
                 and isinstance(effort, str) and effort in MODEL_EFFORTS):
             kind: Literal["claude", "codex"] = "claude" if family == "claude" else "codex"
-            models[WorkerModelKey(home, identity, kind, pid, started)] = ObservedSessionModel(model, effort)
+            strict_codex = kind == "codex" and fields.get("strict_codex") is True
+            key = WorkerModelKey(home, identity, kind, pid, started, strict_codex=strict_codex)
+            models[key] = ObservedSessionModel(model, effort)
     return models
 
 
@@ -10152,6 +10157,10 @@ def _worker_transcript_records(source: Path, started: datetime, *, thread: str =
                 yield stamp, row
             elif thread:
                 raise ValueError("the Codex rollout has an undated record")
+
+
+def _codex_footer_is_cut(footer: tuple[str, ...]) -> bool:
+    return any(line.rstrip().endswith("…") for line in footer)
 
 
 class SessionModelReader:
@@ -10208,12 +10217,12 @@ class SessionModelReader:
                     return ObservedSessionModel(current.model, current.effort)
             if shown:
                 return SessionModelUnknown()
-        if process is not None and process.started:
-            key = WorkerModelKey(str(home), identity, "codex", process.pid, process.started)
+        if process is not None and process.started and _codex_footer_is_cut(footer):
+            key = WorkerModelKey(str(home), identity, "codex", process.pid, process.started, strict_codex=True)
             if self._recorder is not None:
                 self._recorder.observe(key)
             saved = self._saved_worker_models if self._recorder is None else self._recorder.models
-            if model := saved.get(key):
+            if (model := saved.get(key)) and _full_session_model(model.model) and model.effort in MODEL_EFFORTS:
                 return model
         return SessionModelUnknown()
 
@@ -10282,7 +10291,7 @@ class WorkerModelRecorder:
         started = _session_started_at(key.pid, key.started)
         if isinstance(started, datetime):
             home = Path(key.home)
-            model = (self.codex_transcript_model(home, key.identity, started) if key.family == "codex"
+            model = (self.codex_transcript_model(home, key.identity, started, live=key.strict_codex) if key.family == "codex"
                      else self._claude_transcript_model(home, key.identity, started))
             if isinstance(model, ObservedSessionModel):
                 self.models[key] = model
@@ -10381,16 +10390,16 @@ class WorkerModelRecorder:
                     later_effort = later_effort or effort
         except TimeoutError:
             raise
-        except (OSError, ValueError, subprocess.SubprocessError):
+        except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
             pass
         return SessionModelUnknown()
 
 
 def codex_pane_models(client: herdr.Herdr, pane: str, terminal: str, identity: str, home: Path,
                       footer: tuple[str, ...]) -> set[session_footer.ScreenModel]:
-    """Read the checked footer or prove the profile from the current Codex rollout."""
+    """Read the checked footer. Use the Codex rollout if a cut hides the profile."""
     shown = session_footer.current_codex_models(footer, session_footer.codex_models(home))
-    if shown:
+    if shown or not _codex_footer_is_cut(footer):
         return shown
 
     def owner() -> herdr.ForegroundLaunch:
