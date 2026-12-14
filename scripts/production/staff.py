@@ -3054,11 +3054,20 @@ def _store(rows: list[StaffRow], pending: set[StaffId], previous: StaffSnapshot,
 
     path = _file()
     retained = cast(dict[str, object], _decode(path.read_text(encoding="utf-8"))) if path.exists() else {}
-    unknown = [row for row in cast(list[dict[str, object]], retained.get("rows", [])) if row["kind"] not in _KINDS]
+    stored_rows = cast(list[dict[str, object]], retained.get("rows", []))
+    unknown = [row for row in stored_rows if row["kind"] not in _KINDS]
     _validate(rows, unknown, previous=previous)
+    stored_kinds = {row["id"]: row["kind"] for row in stored_rows}
+    saved_rows: list[dict[str, object]] = []
+    for row in rows:
+        saved = row.to_json()
+        # Keep the old reader's kind for a row that still decodes to its test kind.
+        if is_test_kind(row.kind) and is_test_role(row.name) and stored_kinds.get(row.id) == base_kind(row.kind):
+            saved["kind"] = base_kind(row.kind)
+        saved_rows.append(saved)
     # Keep the design link when a staff transaction removes the worker row.
     design_workers = _retain_design_workers(previous.design_workers, rows)
-    document: StaffRecord = {"schema": 2, "rows": [row.to_json() for row in rows] + unknown,
+    document: StaffRecord = {"schema": 2, "rows": saved_rows + unknown,
                                    **_design_worker_fields(design_workers, previous.sealed_design_starts)}
     if retained.get("completeness", StaffCompleteness.COMPLETE) != StaffCompleteness.COMPLETE:
         document["completeness"] = StaffCompleteness.INCOMPLETE

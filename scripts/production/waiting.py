@@ -134,7 +134,11 @@ def units_from_doc(production: Production) -> tuple[Unit, ...]:
     try:
         record = staff.snapshot()
         rows = record.children(production.owner.id, "unit")
-        marked = unit_lookup.labeled_sessions(production.name, record=record)
+        if production.owner.kind == "test_showrunner":
+            marked = unit_lookup.labeled_sessions(production.owner.name, record=record,
+                                                  test_showrunner=production.owner)
+        else:
+            marked = unit_lookup.labeled_sessions(production.name, record=record)
     except (OSError, staff.StaffRefused) as error:
         raise WaitingFailure("production", f"the unit sessions could not be looked up: {error}") from error
     resolver = session_staff.RowResolver(record)

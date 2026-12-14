@@ -919,9 +919,15 @@ def every_labeled_session(*, record: staff.StaffSnapshot | None = None,
 
 
 def labeled_sessions(production_name: str, *, record: staff.StaffSnapshot | None = None,
-                 sources: MemberSources | None = None) -> dict[str, LabeledSession]:
+                 sources: MemberSources | None = None,
+                 test_showrunner: staff.StaffRow | None = None) -> dict[str, LabeledSession]:
     """Return the selected process state for each unit."""
-    found = every_labeled_session(record=record, sources=sources)
+    if test_showrunner is None:
+        found = every_labeled_session(record=record, sources=sources)
+    else:
+        record = record if record is not None else staff.snapshot()
+        found = group_labeled_sessions(observed_session_labels(record=record), record=record, sources=sources,
+                                       test_showrunner=test_showrunner)
     panes = found.status_units(production_name)
     for name in panes.keys() | set(found.members.get(production_name, ())):
         owner = found.checked_unit(production_name, name)

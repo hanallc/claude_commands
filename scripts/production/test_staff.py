@@ -165,6 +165,10 @@ class StaffKindTests(StaffTestCase):
         assert isinstance(job, staff.ActiveDocumentJob)
         self.assertEqual((job.owner.row, job.binding), (worker, worker.job_binding))
         added = fixture_member("showrunner", name="another-live")
+        written = cast(dict[str, list[dict[str, object]]], json.loads(self.staff_file.read_text(encoding="utf-8")))
+        self.assertCountEqual([(row["id"], row["kind"], row["parent"]) for row in written["rows"]],
+                              [(row["id"], row["kind"], row["parent"])
+                               for row in (live.to_json(), *legacy, added.to_json())])
         self.assertCountEqual(staff.local_snapshot().rows, (*record.rows, added))
 
 

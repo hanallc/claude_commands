@@ -1226,11 +1226,16 @@ def production_members(record: staff.StaffSnapshot) -> dict[str, tuple[staff.Sta
 
 def group_labeled_sessions(marked: SessionLabelObservations | Iterable[LabeledSession], *,
                        record: staff.StaffSnapshot | None = None,
-                       sources: MemberSources | None = None) -> LabeledProductions:
+                       sources: MemberSources | None = None,
+                       test_showrunner: staff.StaffRow | None = None) -> LabeledProductions:
     """Join native runtime identities to their recorded parents."""
     record = record if record is not None else staff.snapshot()
     sources = sources if sources is not None else member_sources()
-    return _group_labeled_sessions(marked, record, production_members(record), sources.launches)
+    membership = production_members(record)
+    if test_showrunner is not None:
+        membership[test_showrunner.name] = tuple(row for row in staff.active(record, "test_unit")
+                                                if row.reports_to(test_showrunner.id))
+    return _group_labeled_sessions(marked, record, membership, sources.launches)
 
 
 def retained_session_labels(marked: SessionLabelObservations | Iterable[LabeledSession], row: staff.StaffRow, production_name: str, *,
@@ -1301,6 +1306,8 @@ def _group_labeled_sessions(marked: SessionLabelObservations | Iterable[LabeledS
                 continue
             production_name = parents.get(row.id)
             if production_name is None:
+                if row.kind == "test_unit":
+                    continue
                 parent = record.parent_of(row)
                 if (isinstance(row.worktree, staff.RemovedWorktree)
                         or (parent is not None and base_kind(parent.kind) == "showrunner"

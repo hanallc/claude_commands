@@ -328,7 +328,7 @@ class WaitingTests(unittest.TestCase):
     def refs(self, cwd: Path) -> str:
         return self.git("for-each-ref", "--format=%(refname) %(objectname)", cwd=cwd)
 
-    def claude(self, name: str, pane: str) -> None:
+    def claude(self, name: str, pane: str, *, member: staff.StaffRow | None = None) -> None:
         """Record a live Claude called `name` in the fixture pane."""
         path = Path(self.enterContext(short_socket_directory())) / f"claude-{pane.removeprefix("w").split(":")[0]}.sock"
         if not path.exists():
@@ -342,10 +342,12 @@ class WaitingTests(unittest.TestCase):
         process = Path(os.environ["HERDR_PROC"]) / str(pid) / "environ"
         if not process.exists():
             fake_unit_host.place_process(os.environ, pid, pane, exec_shell=True)
-        unit = (ALPHA, BETA, GAMMA)[int(pane[1:].split(":")[0]) - 1]
+        if member is None:
+            unit = (ALPHA, BETA, GAMMA)[int(pane[1:].split(":")[0]) - 1]
+            member = unit_membership("showrunner-example", unit)
         self.write(self.root / "sessions" / f"{pid}.json", json.dumps({
             "pid": pid, "procStart": sessions.process_start(pid),
-            "sessionId": unit_membership("showrunner-example", unit).id,
+            "sessionId": member.current_session,
             "name": name, "messagingSocketPath": str(path), "updatedAt": 1, "tmux": "",
         }))
 
@@ -422,8 +424,21 @@ class WaitingTests(unittest.TestCase):
         owner = fixture_member("test_showrunner", name="i1716-waiting-showrunner")
         unit = fixture_member("test_unit", name="i1716-waiting-unit", parent=owner.id,
                               worktree=staff.PresentWorktree(local_machine(), self.checkout))
+        test_pane = "w3:p1"
+        fake_unit_host.write(os.environ, [
+            labeled_host(ALPHA, "w1:p1", ALPHA, production_name=production.name),
+            labeled_host(BETA, "w2:p1", BETA, production_name=production.name),
+            fake_unit_host.HostedUnit("test-host", test_pane, {"CLAUDE_CODE_SESSION_ID": unit.current_session}),
+        ])
+        for pane, pid in self.host_pids.items():
+            fake_unit_host.place_process(os.environ, pid, pane, exec_shell=True)
+        session_name = "waiting-test-session"
+        self.claude(session_name, test_pane, member=unit)
         test_production = replace(production.for_owner(owner), name=owner.name)
         self.assertEqual(waiting.named_unit(test_production, unit.name).staff_id, unit.id)
+        selected = waiting.named_unit(test_production, session_name)
+        self.assertEqual((selected.staff_id, selected.session, selected.pid),
+                         (unit.id, session_name, self.host_pids[test_pane]))
         self.assertCountEqual([row.name for row in waiting.units_from_doc(production)], (ALPHA, BETA))
         with self.assertRaisesRegex(waiting.WaitingFailure, f"unknown unit {ALPHA}"):
             _ = waiting.named_unit(test_production, ALPHA)
