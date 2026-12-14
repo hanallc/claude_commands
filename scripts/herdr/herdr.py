@@ -3446,7 +3446,7 @@ class Herdr:
             raise HerdrFailure(f"{pane}: expected one foreground agent process")
         process = agent_process_identity(owner.pid)
         if process is None:
-            raise HerdrFailure(f"{pane}: process {owner.pid} exited")
+            raise HerdrFailure(f"{pane}: process {owner.pid}: exited")
         row = self.pane_row(pane)
         if isinstance(row, NoPane) or row.get("terminal_id") != terminal:
             raise HerdrFailure(f"{pane}: terminal changed before process selection", "wrong_target")
