@@ -1658,7 +1658,7 @@ def _current_owner_entries(entries: list[RosterEntry], membership: staff.StaffSn
                 entry = replace(entry, role="unit director", director=DirectsUnit(row.name), showrunner=showrunner)
             case "worker":
                 entry = replace(entry, director=director)
-            case "producer" | "session":
+            case "producer" | "session" | "test_producer" | "test_showrunner" | "test_unit" | "test_worker":
                 pass
         current.append(replace(entry, name=row.name, staff_address=f"staff:{owner.staff_id}"))
     return current
