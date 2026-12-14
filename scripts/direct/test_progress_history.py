@@ -9781,12 +9781,13 @@ class PublicPhaseHelperTests(unittest.TestCase):
             for identifier in ("1", "4b", "44al", "14.5", "D0a", "N4", "N4b", "N15", "S1", "M3")
         ]
         cases.extend((
-            ("P114", ": ", "", True),
-            ("3", ": ", "", True),
+            ("P114", ": ", "", False),
+            ("3", ": ", "", False),
             ("1", " – ", "", True),
             ("1", " - ", "", True),
             ("1", " ", "  · status: todo", False),
             ("1", ": ", "  · status: todo", False),
+            ("1", ": ", "  · status: done", True),
         ))
         for identifier, separator, status, done in cases:
             with self.subTest(identifier=identifier, separator=separator, status=status):
@@ -9820,6 +9821,18 @@ class PublicPhaseHelperTests(unittest.TestCase):
                     {"id": "5", "title": "Live delivery", "done": False, "depends_on": (identifier, "2")},
                 ])
                 self.assertEqual(duplicates, ["2"])
+
+    def test_plan_phases_skips_fenced_headings(self) -> None:
+        plan = self.root / "plan.md"
+        for fence, heading in (("```", "### Phase 3: Example"), ("~~~", "### Phase 3 — Example")):
+            with self.subTest(fence=fence, heading=heading):
+                _ = plan.write_text(
+                    f"{fence}markdown\n{heading}\n{fence}\n\n### Phase 3 — Actual work · status: todo\n",
+                    encoding="utf-8",
+                )
+                self.assertEqual(plan_history.plan_phase_details(plan), (
+                    [{"id": "3", "title": "Actual work", "done": False}], [],
+                ))
 
     def test_plan_phases_preserves_descriptive_parentheticals(self) -> None:
         plan = self.root / "plan.md"

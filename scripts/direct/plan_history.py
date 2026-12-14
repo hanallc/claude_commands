@@ -41,8 +41,9 @@ PHASE_HEADING_PATTERN = re.compile(
 PHASE_STATUS_PATTERN = re.compile(r"·[ \t]*status:[ \t]*(?P<status>todo|done)\b")
 # `### Phase 12 Review` is a section within a phase.
 # A phase heading needs a status marker or a separator followed by a title.
-PHASE_TITLE_SEPARATOR = r"^[ \t]*[:—–-][ \t]*"
-PHASE_TITLE_PATTERN = re.compile(rf"{PHASE_TITLE_SEPARATOR}\S")
+PHASE_TITLE_SEPARATOR = re.compile(r"^[ \t]*(?:(?P<dash>[—–-])|:)[ \t]*")
+PHASE_TITLE_PATTERN = re.compile(rf"{PHASE_TITLE_SEPARATOR.pattern}\S")
+MARKDOWN_FENCE_PATTERN = re.compile(r"^ {0,3}(?P<marker>`{3,}|~{3,})(?P<info>[^\n]*)$", re.MULTILINE)
 
 
 class PlanPhase(TypedDict):
@@ -186,12 +187,31 @@ def plan_member(plan_path: Path, *, resolver: session_staff.RowResolver | None =
     return resolver.member_by_folder(remote.local_machine(), plan_path.expanduser().resolve().parent)
 
 
+def _without_fenced_blocks(text: str) -> str:
+    """Remove fenced examples before reading phase headings and their fields."""
+    prose: list[str] = []
+    fence = ""
+    start = 0
+    for match in MARKDOWN_FENCE_PATTERN.finditer(text):
+        marker, info = match.group("marker", "info")
+        if fence:
+            if marker.startswith(fence) and not info.strip(" \t"):
+                fence = ""
+                start = match.end()
+        elif marker.startswith("~") or "`" not in info:
+            prose.append(text[start:match.start()])
+            fence = marker
+    if not fence:
+        prose.append(text[start:])
+    return "".join(prose)
+
+
 def plan_phase_details(plan_path: Path) -> tuple[list[PlanPhase], list[str]]:
     """Read phase headings and their recorded waits from one plan read."""
     snapshot = _history_snapshot.get()
     if isinstance(snapshot, HistorySnapshot) and plan_path in snapshot.plans:
         return snapshot.plans[plan_path]
-    text = plan_path.read_text(encoding="utf-8")
+    text = _without_fenced_blocks(plan_path.read_text(encoding="utf-8"))
     phases: list[PlanPhase] = []
     seen: set[str] = set()
     duplicates: list[str] = []
@@ -206,15 +226,19 @@ def plan_phase_details(plan_path: Path) -> tuple[list[PlanPhase], list[str]]:
             continue
         seen.add(identifier)
         title_text = rest if status_match is None else rest[: status_match.start()]
-        title_text = re.sub(PHASE_TITLE_SEPARATOR, "", title_text, count=1)
+        separator = PHASE_TITLE_SEPARATOR.match(title_text)
+        if separator is not None:
+            title_text = title_text[separator.end():]
         title = re.sub(
             r"[ \t]+\((?:commit[ \t]+)?(?:`[0-9a-fA-F]{7,40}`|[0-9a-fA-F]{7,40})\)[ \t]*$",
             "",
             title_text,
         ).strip()
-        # No status marker means the phase was shrunk into its as-built record,
-        # which only happens after the phase completed.
-        done = status_match is None or status_match.group("status") == "done"
+        # An as-built heading has a dash and no status marker.
+        if status_match is None:
+            done = separator is not None and separator["dash"] is not None
+        else:
+            done = status_match["status"] == "done"
         phase = PlanPhase(id=identifier, title=title, done=done)
         section = text[match.end():headings[index + 1].start() if index + 1 < len(headings) else len(text)]
         waits = re.search(r"(?im)^[ \t]*(?:[-*][ \t]+)?\*\*Waits for:\*\*[ \t]*(.+)$", section)
