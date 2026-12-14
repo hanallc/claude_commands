@@ -448,6 +448,7 @@ class PaneWorld(herdr.Herdr):
         write_text_atomic(process_root / "stat", f"{pid} (fixture) S " + "0 " * 18 + "1\n")
         write_text_atomic(process_root / "environ",
                           "\0".join(f"{key}={value}" for key, value in self.processes[pid].environment.items()) + "\0")
+        foreground_test_support.write_argv(self.process_root, pid, [kind, *agent_arguments])
         self.foreground[pane] = pid, family, [kind, *agent_arguments]
         if kind == "codex" and "resume" not in agent_arguments:
             process = self.processes[pid]
