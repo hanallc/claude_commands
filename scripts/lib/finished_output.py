@@ -695,11 +695,16 @@ def whole_folder_build_held(target: str) -> bool:
 @contextmanager
 def form_folder_locks(path: Path, *, reserve_name: bool = False,
                       parent: build_folders.AuthorizedRemovalParent | None = None,
+                      children: bool = True,
                       ) -> Generator[str | build_folders.FreeFolderRemovalLease]:
-    """Check leases, busy marks, and Cargo locks."""
+    """Check leases, busy marks, and Cargo locks.
+
+    Without children, hold only the folder's own lease: a per-repository folder never gives a removal lease to its
+    children, and a build of it holds that one lease.
+    """
     from scripts.lib import scratch
 
-    with build_folders.folder_removal_lease(path, children=True, wait=False,
+    with build_folders.folder_removal_lease(path, children=children, wait=False,
                                           parent=parent, transient_lock=reserve_name) as lease:
         if isinstance(lease, build_folders.RefusedRemovalLease):
             yield "the folder or a child holds a lease"
@@ -802,7 +807,8 @@ def form_folder_use(path: Path, guard: removal_guard.RemovalGuard,
     target = str(path)
     if platform == "darwin":
         settings = conf.read("mac_test")
-        claims = floor_claims.read_claims(settings.number("probe_timeout_s"))
+        # The Mac uses its own facts, so a sweep runs while natedev is offline.
+        claims = floor_claims.read_claims(settings.number("probe_timeout_s"), local_only=True)
         if path.relative_to(guard.root).parts[0] in claims.repositories or claims.holds(
                 target, floor_claims.mirror_local_path(MacMirrorRoot.read(settings).relative)):
             return "a Mac claim protects this folder"
@@ -1466,6 +1472,33 @@ def _numbered_copy_directories() -> checkout_safety.ProcessDirectoriesRead | che
     return checkout_safety.process_directories()
 
 
+def fixed_build_folders(root: Path) -> tuple[Path, ...]:
+    """Give each per-repository build folder under root, as <repo>/<machine> for a machine with that form.
+
+    Such a folder stays whole: the next build of its repository uses it. Only its unused parts can go.
+    """
+    try:
+        machines = build_folders.FixedFolderRemovalRules.read_for_root(root).fixed_machines
+    except (OSError, build_folders.RemovalTreeChanged, build_folders.InvalidFolderForm) as error:
+        print(f"no per-repository build folders read: {removal_guard.single_line(error)}", file=sys.stderr)
+        return ()
+    found: list[Path] = []
+    for repo in sorted(_folder_children(root)):
+        if (repo.name in build_folders.BUILD_ROOT_EXCEPTIONS or repo.name in removal_guard.PROTECTED_TOP
+                or repo.name.startswith("old-")):
+            continue
+        found.extend(repo / machine for machine in sorted(machines) if removal_guard.is_real_directory(repo / machine))
+    return tuple(found)
+
+
+def _folder_children(folder: Path) -> list[Path]:
+    try:
+        with os.scandir(folder) as entries:
+            return [Path(entry.path) for entry in entries if entry.is_dir(follow_symlinks=False)]
+    except OSError:
+        return []
+
+
 def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal_guard.ListMode,
                            cutoff: float, *, scope: SweepScope = ALL_SWEEP_FOLDERS,
                            on_assess: Callable[[Path], None] = ignore_sweep_path,
@@ -1497,6 +1530,9 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
         units = tuple(scoped_build_units(root, scope))
         records = saved_copy_removals(units)
         forms = tuple(build_folders.repository_folder_forms(root / scope.word)) if units else ()
+    # A per-repository folder stays whole, so a folder in it is no worktree output. Only its parts can go.
+    fixed = frozenset(fixed_build_folders(root))
+    forms = tuple((path, form) for path, form in forms if path.parent not in fixed)
     saved: dict[Path, tuple[Path, ...]] = {}
     for record in records:
         if isinstance(record, build_folders.NumberedCopyRemovalPending):

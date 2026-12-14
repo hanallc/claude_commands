@@ -2057,7 +2057,9 @@ def remove_listed_part(row: removal_guard.ListedEntry, guard: removal_guard.Remo
         return removal_guard.Kept("the row names no target folder part")
     with ExitStack() as locks:
         checked = locks.enter_context(guard.check_part(row.anchor, row.path))
-        lease = locks.enter_context(finished_output.form_folder_locks(row.anchor))
+        # A per-repository folder has one lease, the one its builds hold.
+        fixed = checked.form is removal_guard.Form.FIXED
+        lease = locks.enter_context(finished_output.form_folder_locks(row.anchor, children=not fixed))
         checked.recheck()
         if isinstance(lease, str):
             return removal_guard.Kept(lease)
@@ -5913,7 +5915,8 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
                 else finished_output.FinishedBuildFolders())
     worktree_rows = (finished_worktree_rows(plan) if isinstance(scope, finished_output.AllSweepFolders)
                      else finished_worktree_rows(plan, scope=scope))
-    parts = list_leftover_parts(finished.kept_outputs, plan)
+    outputs = (*finished.kept_outputs, *finished_output.fixed_build_folders(root)) if removal_guard.is_real_directory(root) else ()
+    parts = list_leftover_parts(tuple(dict.fromkeys(outputs)), plan)
     if not isinstance(plan, removal_guard.RemovalList):
         return 0
     listing = plan.publish()

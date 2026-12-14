@@ -1728,7 +1728,11 @@ NEW = OLD + 1000
 
 def cargo_output(build: Path, name: str) -> dict[str, Path]:
     """Write a target folder with both Cargo layouts and three incremental sessions. Give its parts by name."""
-    profile = build / "proof" / "unit" / name / "debug"
+    return cargo_profile(build / "proof" / "unit" / name / "debug")
+
+
+def cargo_profile(profile: Path) -> dict[str, Path]:
+    """Write one profile folder with both Cargo layouts and three incremental sessions. Give its parts by name."""
     parts = {
         "deps": profile / "deps",
         "fingerprint": profile / ".fingerprint",
@@ -1807,6 +1811,67 @@ class LeftoverPartProofTests(unittest.TestCase):
             self.assertFalse(live[key].exists(), key)
         records = "".join(path.read_text() for path in sandbox.host_path(sandbox.home / "buildlog").rglob("*.jsonl"))
         self.assertEqual(records.count('"leftover part"'), 3, records)
+
+
+@unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
+class FixedFolderPartProofTests(unittest.TestCase):
+    """L2828 part 6: a per-repository build folder stays whole; the sweep lists and removes only its parts."""
+
+    def run_sweep(self, mode: str, *, build_holds: bool = False) -> tuple[RemovalSandbox, dict[str, Path], str]:
+        parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-fixed-proof-"))).resolve()
+        sandbox = RemovalSandbox(parent / "fixture")
+        sandbox.configure()
+        config = sandbox.host_path(sandbox.home / "config/build_folders.conf")
+        set_removal_mode(config, mode)
+        outside = sandbox.outside.read_bytes()
+        fixed = sandbox.host_path(Path("/build/proof/mac"))
+        parts = cargo_profile(fixed / "target" / "debug")
+        _ = (fixed / "Cargo.toml").write_text(CANARY)
+        for path in (fixed / "target", fixed / "target" / "debug", fixed):
+            os.utime(path, (OLD, OLD))
+        with ExitStack() as held:
+            if build_holds:
+                # A build of the repository holds the folder's own lease.
+                lease = held.enter_context((fixed.parent / "mac.lock").open("w"))
+                fcntl.flock(lease, fcntl.LOCK_EX)
+            result = sandbox.python("-c", LEFTOVER_PROOF, str(LINUX_CHECKOUT))
+        printed = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, printed)
+        target = PRIVATE.parent / "mac/target"
+        listed = {target / "debug/deps", target / "debug/.fingerprint",
+                  target / "debug/incremental/proof-0abc/s-a-1-svh"}
+        for path in listed:
+            self.assertIn(f"listed for removal: {path} (sweep, kind ", printed)
+        self.assertEqual(printed.count("listed for removal: "), len(listed), printed)
+        self.assertNotIn(f"{target} (sweep, finished", printed)
+        lists = list(sandbox.host_path(sandbox.home / removal_guard.LIST_DIRECTORY).glob("*.jsonl"))
+        rows = [removal_guard.ListedEntry.parse(line) for path in lists for line in path.read_text().splitlines()]
+        self.assertEqual({row.path for row in rows}, listed)
+        self.assertEqual({row.anchor for row in rows}, {PRIVATE.parent / "mac"})
+        self.assertEqual(sandbox.outside.read_bytes(), outside)
+        self.assertEqual((fixed / "Cargo.toml").read_text(), CANARY)
+        for key in ("examples", "newest", "working", "unit"):
+            self.assertEqual((parts[key] / "output").read_text(), CANARY, key)
+        return sandbox, parts, printed
+
+    def test_report_mode_lists_only_the_parts_of_the_fixed_folder(self) -> None:
+        _, parts, printed = self.run_sweep("report")
+        self.assertNotIn("removed ", printed)
+        for key in ("deps", "fingerprint", "older"):
+            self.assertEqual((parts[key] / "output").read_text(), CANARY, key)
+
+    def test_remove_mode_removes_only_the_parts_and_keeps_the_fixed_folder(self) -> None:
+        _, parts, printed = self.run_sweep("remove")
+        for key in ("deps", "fingerprint", "older"):
+            self.assertFalse(parts[key].exists(), f"{key}: {printed}")
+        self.assertTrue(parts["newest"].is_dir())
+
+    def test_remove_mode_keeps_the_parts_while_a_build_holds_the_fixed_folder(self) -> None:
+        _, parts, printed = self.run_sweep("remove", build_holds=True)
+        self.assertNotIn("removed ", printed)
+        self.assertIn(f"kept '{PRIVATE.parent / 'mac/target/debug/deps'}': ", printed)
+        for key in ("deps", "fingerprint", "older"):
+            self.assertEqual((parts[key] / "output").read_text(), CANARY, f"{key}: {printed}")
 
 
 CONDITION_TWO_PROOF = """

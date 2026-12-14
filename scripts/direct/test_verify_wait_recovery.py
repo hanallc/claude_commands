@@ -54,7 +54,7 @@ claim = Path(os.environ["TEST_GAP_CLAIM"])
 claim.parent.mkdir(parents=True, exist_ok=True)
 assert wait["runner_start"]
 claim.write_text(json.dumps(dict(claim_id="fixture", episode="fixture", attempt="1",
-    pid=int(wait["runner"]), proc_start=wait["runner_start"], submitting_session="fixture",
+    pid=int(wait["runner"]), proc_start=wait["runner_start"], submitting_session="fixture", remote_host="test-mac",
     what="fixture check", worktree=wait["repository"], since=datetime.now(timezone.utc).isoformat())))
 """
 
@@ -159,6 +159,7 @@ class VerifyWaitRecoveryTests(VerifyStepRoutesFixture):
         self.prepare_repository()
         fixture = self.fixture
         fixture.write_executable(Path(fixture.environment["VERIFY_MAC_RUNNER"]), RUNNER_STUB)
+        # Force recovery to request a leftover count even if the runner has not saved its claim.
         seed = fixture.root / "seed-claim.py"
         _ = seed.write_text(SEED_CLAIM)
         with patch.dict(os.environ, fixture.environment, clear=True):
