@@ -788,7 +788,8 @@ class NativePaneSessionTests(StaffTestCase):
         completed = subprocess.CompletedProcess[str]([], 0, json.dumps({"result": {"process_info": info}}), "")
         arguments = ["claude", "--resume", fixture_runtime_id("proc-foreground"), "", "two words"]
         fake_unit_host.process(proc, pid, pid - 1, arguments, {})
-        with (patch.dict(os.environ, proc), patch.object(herdr, "run_program", return_value=completed)):
+        with (patch.dict(os.environ, proc), patch.object(herdr, "run_program", return_value=completed),
+              herdr.observation_snapshot()):
             owner = herdr.foreground_pane_owner(info)
             self.assertEqual(owner, herdr.ProvedClaudeForeground(pid, arguments, str(self.root)))
             startup = herdr.Herdr("agents").startup_processes("w1:p1", "claude", 1)
@@ -1278,7 +1279,7 @@ class CodexAnomalyNameTests(StaffTestCase):
                 ["codex", "-c", "key=value", "app-server", "--listen", "unix://"],
                 ["codex", "app-server", "daemon", "pid-update-loop"]), 43):
             (proc / str(pid) / "fd").mkdir(parents=True)
-            foreground_test_support.write_argv(proc, pid, argv)
+            _ = (proc / str(pid) / "cmdline").write_bytes("\0".join(argv).encode())
             _ = (proc / str(pid) / "environ").write_bytes(b"")
         with (patch.dict(os.environ, {"HERDR_PROC": str(proc)}),
               patch.object(herdr, "_PLATFORM", "linux"),
@@ -1293,8 +1294,10 @@ class CodexAnomalyNameTests(StaffTestCase):
             self.assertEqual(len(output.getvalue().splitlines()), 5)
             self.assertTrue(all("Codex thread unknown" in line for line in output.getvalue().splitlines()))
             reports["pane"] = live
+            foreground_test_support.write_argv(proc, 43, ["codex"])
             self.assertEqual(herdr.running_codex_threads(thread_host=herdr.codex_managed_daemon), {live})
             reports.clear()
+            (proc / "43/stat").unlink()
             self.assertEqual(herdr.running_codex_threads(thread_host=herdr.codex_managed_daemon), set())
             self.assertEqual(len(output.getvalue().splitlines()), 14)
             self.assertTrue(all("Codex thread unknown" in line for line in output.getvalue().splitlines()))
