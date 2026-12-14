@@ -482,12 +482,14 @@ Rule A: an ended session folder goes whole. The session ended when all of these 
 2. The folder record in `.holds` is readable and older than `folders.unused_days`.
 3. No staff row has the record owner's id. An open pass belongs to a worker, which has a staff row.
 4. The recorded session does not run. Unknown liveness counts as running.
-5. No process uses a path in the folder.
+5. No process of this user uses a path in the folder. As on `/build`, the scan (`finished_output.user_process_uses`)
+   reads only this user's processes, and a process that it cannot read does not count (nate, Dec 14).
+   Session folders belong to this user, and root and service processes do not work in them.
 6. Each Git repository in the folder holds no work that is not on a remote. A bare repository keeps the folder.
 
 Rule B: in each other folder, only an old Cargo target of a clone goes, by the finished-build-folder rule.
 A clone is a folder one to three levels below `<session root>/<folder>` that holds `.git` and `Cargo.toml`.
-Its `target` folder holds `CACHEDIR.TAG`. The target goes when no process uses the clone, no Cargo lock in it is held,
+Its `target` folder holds `CACHEDIR.TAG`. The target goes when the rule 5 scan finds no process that uses the clone, no Cargo lock in it is held,
 and its last use is older than `folders.unused_days`. The last use is the newest mtime in the target or of its use stamp
 (`finished_output.form_last_used`, as on `/build`). No rule reads ctime. Links are not followed. Large files and other output stay.
 
