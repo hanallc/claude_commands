@@ -110,9 +110,8 @@ class QualifiedRecoveryTests(StaffTestCase):
               patch.object(role_map, "is_role_map_host", return_value=True),
               patch.object(accounts, "role_account", return_value=accounts.NamedAccount("claude2", self.root / ".claude2")),
               patch.object(pane_record, "launch_for_session", return_value={"ended": False})):
-            observed = sources()
-        live_source = observed[live_parent.name, live.name]
-        test_source = observed[test_parent.name, test.name]
+            live_source = sources()[live_parent.name, live.name]
+            test_source = sources(kind="test_unit")[test_parent.name, test.name]
         assert isinstance(live_source, unit_watchdog.RecoverySource)
         assert isinstance(test_source, unit_watchdog.RecoverySource)
         self.assertEqual((live_source.kind, live_source.label), ("unit", "claude2"))
@@ -274,7 +273,7 @@ class QualifiedRecoveryTests(StaffTestCase):
                   patch.object(role_map, "ssh_role_map", side_effect=authority_command) as authority):
                 self.assertIs(moves.read_member_move_claims(adopted.id).admitted, moves.NoAdmittedMemberMove.NONE)
                 self.assertIsInstance(moves.read_pending_move_request(adopted.current_session), moves.NoLatestMoveRequest)
-                source = unit_watchdog._sources()[(parent.name, adopted.name)]  # pyright: ignore[reportPrivateUsage]
+                source = unit_watchdog._sources(kind="test_unit")[(parent.name, adopted.name)]  # pyright: ignore[reportPrivateUsage]
                 assert isinstance(source, unit_watchdog.RecoverySource)
                 self.assertEqual(source.label, "claude2")
                 authority.assert_called_once_with(("member-move-claim", "recover", adopted.id, adopted.current_session))
@@ -855,6 +854,26 @@ class UnitWatchdogTests(unittest.TestCase):
         current = unit_watchdog._read_state()  # pyright: ignore[reportPrivateUsage]
         self.assertEqual(current["missing"], saved["missing"])
         self.assertIn("job", current["alpha"], "the healthy production must still start recovery")
+        self.complete_jobs()
+        self.assertEqual(len(self.commands), 1)
+
+    def test_test_discovery_reports_one_failure_after_live_recovery_dispatch(self) -> None:
+        _ = self.add_unit("alpha")
+        self.die("alpha")
+        _ = self.pass_at(0)
+        sources = unit_watchdog._sources  # pyright: ignore[reportPrivateUsage]
+
+        def discover(report: Callable[[str], None], *, kind: Literal["unit", "test_unit"] = "unit"
+                     ) -> dict[tuple[str, str], unit_watchdog.RecoverySource | unit_watchdog.NoRecovery]:
+            if kind == "test_unit":
+                self.assertIn("job", unit_watchdog._read_state()["alpha"])  # pyright: ignore[reportPrivateUsage]
+                raise OSError("fixture test lookup failed")
+            return sources(report, kind=kind)
+
+        with patch.object(unit_watchdog, "_sources", side_effect=discover):
+            lines = self.pass_at(2)
+        self.assertEqual([line for line in lines if "fixture test lookup failed" in line],
+                         ["watchdog: test unit discovery: fixture test lookup failed"])
         self.complete_jobs()
         self.assertEqual(len(self.commands), 1)
 

@@ -7,6 +7,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from enum import Enum
 from pathlib import Path
 from typing import Literal, NewType, TypedDict, cast
 
@@ -175,6 +176,13 @@ class LaunchWithoutStaff:
 
 
 LAUNCH_WITHOUT_STAFF = LaunchWithoutStaff()
+WorkerStaffKind = Literal["worker", "test_worker"]
+
+
+class WorkerKindSource(Enum):
+    LOOK_UP = "resolve the worker kind from the request"
+
+
 _EMPTY_ENVIRONMENT: Mapping[str, str] = {}
 
 
@@ -427,30 +435,35 @@ def director_launch(role: DirectorRole) -> ConfiguredLaunch:
 def worker_launch(role: staff.WorkerRole, family: Family, *,
                   member: staff.StaffRow | staff.StaffId | LaunchWithoutStaff = LAUNCH_WITHOUT_STAFF,
                   name: str = "",
+                  kind: WorkerStaffKind | WorkerKindSource = WorkerKindSource.LOOK_UP,
                   configuration: models_registry.LaunchModelConfiguration | models_registry.FreshLaunchConfiguration =
                   models_registry.FRESH_LAUNCH_CONFIGURATION) -> ConfiguredLaunch:
     """Read the worker role settings before staff admission."""
     try:
         if isinstance(configuration, models_registry.FreshLaunchConfiguration):
             configuration = models_registry.current_launch_snapshot()
-        if isinstance(member, str):
-            member = staff.local_snapshot().by_id(member) or member
+        if isinstance(member, str) and kind is WorkerKindSource.LOOK_UP:
+            try:
+                member = staff.local_snapshot().by_id(member) or member
+            except staff.StaffAbsent:
+                pass
+        test_role = (kind == "test_worker" if isinstance(kind, str) else
+                     is_test_kind(member.kind) if isinstance(member, staff.StaffRow) else is_test_role(name))
         approved = registry_rows.approved_role_form(configuration.text)
         if approved and not isinstance(member, LaunchWithoutStaff) and not role.startswith("astra-"):
             identity = member.id if isinstance(member, staff.StaffRow) else member
-            profile_name = member.name if isinstance(member, staff.StaffRow) else ""
+            profile_name = member.name if isinstance(member, staff.StaffRow) else name if test_role else ""
             settings = models_registry.resolve_profile(
                 "worker", profile_name, "", identity, role, configuration, requested_family=family).settings
         else:
             settings = models_registry.worker_launch_settings(role, family, configuration=configuration)
         tier = settings.service_tier if approved else ""
         group = "workers" if settings.kind == "codex" else "showrunners"
-        if isinstance(member, LaunchWithoutStaff) and is_test_role(name):
+        if isinstance(member, LaunchWithoutStaff) and test_role:
             account = moves.test_member_account(group)
             return ConfiguredLaunch(account, ModelId(settings.model), Effort(settings.effort), service_tier=tier)
         if not isinstance(member, LaunchWithoutStaff):
             member_id = member.id if isinstance(member, staff.StaffRow) else member
-            test_role = isinstance(member, staff.StaffRow) and development_roles.is_test_kind(member.kind)
             pin = moves.member_pin(member_id, group, test_pin=test_role)
             if isinstance(pin, NumberedAccountLabel):
                 return ConfiguredLaunch(pin, ModelId(settings.model), Effort(settings.effort), service_tier=tier)

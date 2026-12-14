@@ -157,13 +157,14 @@ class ClaudeStartTests(unittest.TestCase):
         member = session_folder.Member("worker-id", "fixture")
         for loaded in (nix_env.Loaded({"CONF_DIR": str(root / "envrc-config")}, root / ".envrc"),
                        nix_env.Loaded({}, root / ".envrc"), nix_env.NoEnvrc({})):
-            prepared = claude_worker.PreparedClaudeLaunch("", caller, loaded, ())
+            prepared = claude_worker.PreparedClaudeLaunch("", caller, loaded, (), test_role=True)
             with (self.subTest(loaded=loaded), patch.object(subprocess, "Popen") as start,
                   patch.object(claude_worker, "_banner_identity", return_value="abcdef12")):
-                _ = claude_worker._start(turn, "fixture-claude", dict(caller), member, prepared)  # pyright: ignore[reportPrivateUsage]
+                _ = claude_worker._start(turn, "fixture-claude", dict(caller), member, prepared, kind="test_worker")  # pyright: ignore[reportPrivateUsage]
                 call = start.call_args
                 assert call is not None
                 arguments = cast(list[str], call.args[0])
+                self.assertEqual(arguments[2:7], ["exec-prepared-worker", "", "test_worker", "fixture-claude", "--bg"])
                 settings = cast(dict[str, object], json.loads(arguments[arguments.index("--settings") + 1]))
                 worker_environment = cast(dict[str, str], settings["env"])
                 launch_environment = cast(dict[str, str], call.kwargs["env"])

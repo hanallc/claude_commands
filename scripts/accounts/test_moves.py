@@ -19,7 +19,6 @@ import unittest
 from collections.abc import Callable, Generator, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
-from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from inspect import stack
@@ -704,6 +703,10 @@ class GroupMoveLockTests(unittest.TestCase):
             previous = path.read_text()
             with self.assertRaisesRegex(role_map.RoleAccountUnavailable, "missing claude test account"):
                 _ = moves.member_pin(member, "units", test_pin=True)
+            with moves.use_move_launch_account(member, "units", "claude2"):
+                with self.assertRaisesRegex(role_map.RoleAccountUnavailable, "missing claude test account"):
+                    _ = moves.member_pin(member, "units", test_pin=True)
+                self.assertEqual(moves.member_pin(member, "units", test_pin=False), note_file.NumberedAccountLabel("claude", 2))
             with self.assertRaisesRegex(role_map.RoleAccountUnavailable, "missing codex test account"):
                 _ = moves.pin_member(member, "workers", "codex9", test_pin=True)
             self.assertEqual(path.read_text(), previous)
@@ -3793,6 +3796,7 @@ class NativeGroupAdmissionTests(unittest.TestCase):
                                             frozenset((owner.current_session,)))
         with (self.native_attempts(fixture.home, owner, source=source) as attempts,
               patch.object(accounts, "group_move_members", return_value=members),
+              patch.object(stop_resume, "_group_excludes_test_members", return_value=False),
               patch.object(accounts, "_start_test_group_pin_cleanup", return_value="") as cleanup):
             result = accounts.move_group("units", destination)
         self.assertIsInstance(result, accounts.GroupMoveStarted, result)
@@ -4123,6 +4127,7 @@ class NativeGroupAdmissionTests(unittest.TestCase):
         stopped = accounts.GroupMoveMembers((), (owner,), False, frozenset())
         with (self.native_attempts(fixture.home, owner, source=source, unavailable=blocked) as attempts,
               patch.object(accounts, "group_move_members", side_effect=[live, stopped]),
+              patch.object(stop_resume, "_group_excludes_test_members", return_value=False),
               patch.object(accounts, "_start_test_group_pin_cleanup", return_value="", create=True)):
             first = accounts.move_group("units", blocked)
             assert isinstance(first, accounts.GroupMoveStartFailed), first
@@ -4150,6 +4155,7 @@ class NativeGroupAdmissionTests(unittest.TestCase):
         write_text_atomic(fixture.staff_file, json.dumps({"schema": 2, "rows": [owner.to_json()]}))
         with (self.native_attempts(fixture.home, owner, source="codex1", unavailable="codex2",
                                    family="codex") as attempts,
+              patch.object(stop_resume, "_group_excludes_test_members", return_value=False),
               patch.object(accounts, "eligible_producers", return_value=(owner,))):
             for target in ("codex2", "codex3"):
                 set_test_account(target)
@@ -4343,6 +4349,7 @@ class NativeGroupAdmissionTests(unittest.TestCase):
         with (patch.dict(os.environ, {"HOME": str(mac), "XDG_STATE_HOME": str(mac / "state")}),
               patch.object(role_map, "is_role_map_host", return_value=False),
               patch.object(role_map, "ssh_role_map", side_effect=check),
+              patch.object(stop_resume, "_group_excludes_test_members", return_value=False),
               patch.object(stop_resume, "_read_move_source", return_value=stop_resume.StoppedMoveSource()),
               patch.object(stop_resume, "_resume_move") as resume):
             result, = stop_resume.move_sessions([identity], "claude5", why="Fixture remote move.",
@@ -4352,7 +4359,7 @@ class NativeGroupAdmissionTests(unittest.TestCase):
         self.assertIn("no longer owns this request", result.reason)
         resume.assert_not_called()
 
-    def test_slow_peer_test_preflight_does_not_delay_the_live_stop(self) -> None:
+    def test_scheduled_test_preflight_runs_after_the_live_restart(self) -> None:
         from scripts.accounts.test_stop_move import StopMoveTests
 
         fixture = set_up_fixture(self.addCleanup, StopMoveTests())
@@ -4361,26 +4368,16 @@ class NativeGroupAdmissionTests(unittest.TestCase):
         batch, source, destination = "a" * 32, "claude6", "claude5"
         _ = accounts.set_group_account("units", destination, why="Fixture group selection.", move_id=batch)
         set_test_account(destination)
-        group_reply = fixture.host_command(("role-map-read",))
-        peer = fixture.home / "peer"
-        peer.mkdir()
         pids: dict[str, int] = {live.current_session: 812, test_director.current_session: 813}
         native_ids = {pid: identity for identity, pid in pids.items()}
         stopped: set[int] = set()
-        live_stop = threading.Event()
+        resumed: list[str] = []
         test_preflight: list[bool] = []
-        stop_attempt = cast(ContextVar[object], vars(stop_resume)["_move_stop_target"])
+        test_account = moves.test_member_account
 
-        def send(arguments: tuple[str, ...], *, record_timeout: bool = True) -> str:
-            del record_timeout
-            if arguments == ("role-map-read",):
-                return group_reply
-            if arguments[0] == "group-move-check":
-                self.assertEqual(arguments, ("group-move-check", "units", batch, batch))
-                if not isinstance(stop_attempt.get(), stop_resume.MoveStopAttempt):
-                    test_preflight.append(live_stop.wait(3))
-                return ""
-            return fixture.host_command(arguments)
+        def check_test_account(group: role_map.Role, *, requested: str = "") -> note_file.NumberedAccountLabel:
+            test_preflight.append(resumed == [live.current_session])
+            return test_account(group, requested=requested)
 
         def read_source(member: stop_resume.ResolvedMoveMember, identity: str, record: staff.StaffSnapshot, *,
                         check_presence: bool) -> stop_resume.LiveMoveSource:
@@ -4397,8 +4394,6 @@ class NativeGroupAdmissionTests(unittest.TestCase):
         def send_signal(pid: int, number: int) -> None:
             self.assertEqual(number, signal.SIGTERM)
             stopped.add(pid)
-            if pid == pids[live.current_session]:
-                live_stop.set()
 
         def still_running(pid: int, started: str) -> bool:
             self.assertEqual(started, "fixture")
@@ -4407,15 +4402,15 @@ class NativeGroupAdmissionTests(unittest.TestCase):
         def resume(identity: str, target: str, *arguments: object) -> stop_results.ClaudeUp:
             del arguments
             self.assertIn(pids[identity], stopped)
+            resumed.append(identity)
             return stop_results.ClaudeUp(identity, "w1:p1", target)
 
-        selected: list[str] = [test_director.current_session, live.current_session]
+        selected = (test_director.id, live.id)
         listed = [inventory.ListedSession(row.current_session, pids[row.current_session], "fixture", row.name, row.kind,
                                          fixture.home / f".{source}", "fixture", "fixture", "")
                   for row in (live, test_director)]
-        with (patch.dict(os.environ, {"HOME": str(peer), "XDG_STATE_HOME": str(peer / "state")}),
-              patch.object(role_map, "is_role_map_host", return_value=False),
-              patch.object(role_map, "ssh_role_map", side_effect=send),
+        with (patch.object(role_map, "is_role_map_host", return_value=True),
+              patch.object(moves, "test_member_account", side_effect=check_test_account),
               patch.object(inventory, "listing", return_value=listed),
               patch.object(stop_resume, "_read_move_source", side_effect=read_source),
               patch.object(stop_resume, "_signal_process", side_effect=send_signal),
@@ -4425,11 +4420,14 @@ class NativeGroupAdmissionTests(unittest.TestCase):
               patch.object(herdr, "read_conversation", side_effect=conversation),
               patch.object(herdr, "native_process", side_effect=native_process),
               patch.object(herdr, "check_native_target", return_value=True)):
-            outcomes = stop_resume.move_sessions(selected, destination, why="Fixture group move.",
+            outcomes = stop_resume.move_sessions(list(selected), destination, why="Fixture group move.", cause="auto",
+                                                staff_members=selected,
                                                 intent=moves.SelectedGroupMove("units", batch, batch))
 
-        self.assertEqual(outcomes, [stop_results.ClaudeUp(identity, "w1:p1", destination) for identity in selected])
-        self.assertEqual(test_preflight, [True])
+        self.assertEqual(outcomes, [stop_results.ClaudeUp(row.current_session, "w1:p1", destination)
+                                    for row in (test_director, live)])
+        self.assertTrue(test_preflight)
+        self.assertTrue(all(test_preflight))
 
     def test_codex_group_admits_a_producer_before_the_stop(self) -> None:
         from scripts.accounts.test_stop_move import StopMoveTests
@@ -4514,6 +4512,7 @@ class NativeGroupAdmissionTests(unittest.TestCase):
         listed = inventory.ListedSession(identity, 812, "fixture", owner.name, "top-level",
                                          home / ("." + source), "fixture", "fixture", "")
         with (patch.object(inventory, "listing", return_value=[listed]),
+              patch.object(stop_resume, "_group_excludes_test_members", return_value=False),
               patch.object(stop_resume, "_stop_backend", return_value=family),
               patch.object(stop_resume, "_read_move_source", side_effect=read_source),
               patch.object(stop_resume, "_same_process", side_effect=still_running),

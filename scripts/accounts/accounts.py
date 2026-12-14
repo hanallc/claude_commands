@@ -2031,6 +2031,7 @@ class BackgroundClaudeWorker:
     """A worker launch whose caller holds the session folder."""
 
     role: staff.KnownWorkerRole | staff.WorkerRoleUnknown
+    kind: member_launch.WorkerStaffKind | member_launch.WorkerKindSource = member_launch.WorkerKindSource.LOOK_UP
 
 
 class AgentLaunchIdentity(Enum):
@@ -2038,12 +2039,15 @@ class AgentLaunchIdentity(Enum):
 
 
 def prepared_worker_exec_command(role: staff.KnownWorkerRole | staff.WorkerRoleUnknown,
-                                 program: str, arguments: list[str]) -> list[str]:
+                                 program: str, arguments: list[str], *,
+                                 kind: member_launch.WorkerStaffKind | member_launch.WorkerKindSource =
+                                 member_launch.WorkerKindSource.LOOK_UP) -> list[str]:
     """Run the Accounts gate in the worker child."""
     from scripts.production import staff
 
     return [sys.executable, str(Path(__file__).resolve()), "exec-prepared-worker",
-            role.value if isinstance(role, staff.KnownWorkerRole) else "", program, *arguments]
+            role.value if isinstance(role, staff.KnownWorkerRole) else "",
+            *([kind] if isinstance(kind, str) else []), program, *arguments]
 
 
 def configured_launch_environment(launch: member_launch.ConfiguredLaunch) -> dict[str, str]:
@@ -2088,17 +2092,25 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
 
             name = parse_claude_flags(arguments).value(frozenset({"--name", "-n"}))
             worker_id = staff.StaffId(environment.get("STAFF_ID", ""))
-            recorded_worker = staff.local_snapshot().by_id(worker_id) if worker_id else None
-            test_role = (development_roles.is_test_kind(recorded_worker.kind) if recorded_worker is not None
-                         else development_roles.is_test_role(name))
+            recorded_worker = None
+            kind = source.kind
+            if kind is member_launch.WorkerKindSource.LOOK_UP:
+                if worker_id:
+                    try:
+                        recorded_worker = staff.local_snapshot().by_id(worker_id)
+                    except staff.StaffAbsent:
+                        pass
+                test_role = (development_roles.is_test_kind(recorded_worker.kind) if recorded_worker is not None
+                             else development_roles.is_test_role(name))
+                kind = "test_worker" if test_role else "worker"
             if isinstance(source.role, staff.KnownWorkerRole):
                 configuration = models_registry.current_launch_snapshot()
                 worker: staff.StaffRow | staff.StaffId | member_launch.LaunchWithoutStaff = (
                     recorded_worker or (worker_id if worker_id else member_launch.LAUNCH_WITHOUT_STAFF))
-                configured = member_launch.worker_launch(source.role.value, "claude", member=worker, name=name,
+                configured = member_launch.worker_launch(source.role.value, "claude", member=worker, name=name, kind=kind,
                                                          configuration=configuration)
                 name = source.role.value
-            elif test_role:
+            elif kind == "test_worker":
                 try:
                     label = moves.test_member_account("showrunners").label
                 except (OSError, ValueError) as error:
@@ -4979,8 +4991,11 @@ def _move_worker_row(pane_moves: PaneMoves, row: staff.StaffRow, record: staff.S
                     and not _producer_recovery_keeps_family(owner)):
                 return SessionMoveRefused(row.id, "a family change requires an operator", 0)
             batch = cast(SessionBatchMove, import_module("scripts.agents.stop_resume").move_sessions)
-            result = batch([str(row.current_session)], target, why=why, cause=cause, source_accounts={},
-                           intent=moves.ExplicitMoveTarget.GROUP_ACCOUNT, user_command=user_command)[0]
+            outcomes = batch([str(row.current_session)], target, why=why, cause=cause, source_accounts={},
+                             intent=moves.ExplicitMoveTarget.GROUP_ACCOUNT, user_command=user_command)
+            if not outcomes:
+                return SessionMoveRefused(row.current_session, "the session is outside the live group", 0)
+            result, = outcomes
             if isinstance(result, stop_results.SessionNotFound):
                 return SessionMoveRefused(row.current_session, "no saved session was found")
             if isinstance(result, (stop_results.ClaudeUp, stop_results.MoveHandedOff, stop_results.ResumePending, moves.MoveWaitingForRow)):
@@ -9168,7 +9183,7 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
     )
     local_sessions = saved.sessions if saved is not None else _read_local_role_sessions(
         groups, include_models=include_models, include_session_starts=include_models)
-    rows, session_inputs = _count_role_sessions(rows, local_sessions)
+    rows, session_inputs = _count_role_sessions(rows, local_sessions, include_test=isinstance(source, AccountsPageUsage))
     if "producers" not in groups:
         rows = tuple(replace(row, inherited_roles=("producers",)) if "producers" in row.selected_roles else row
                      for row in rows)
@@ -10020,6 +10035,8 @@ def _encode_page_sessions(observed: LocalRoleSessions) -> dict[str, object]:
 
 
 def _decode_page_sessions(value: object) -> LocalRoleSessions:
+    from scripts.production.development_roles import TEST_KINDS
+
     fields = _model_fields(value)
     counts: dict[tuple[Path, str], dict[str, session_state.SessionState]] = {}
     models: dict[tuple[Path, str], ObservedSessionModel] = {}
@@ -10030,7 +10047,7 @@ def _decode_page_sessions(value: object) -> LocalRoleSessions:
         entry = _model_fields(item)
         home = Path(_page_text(entry, "home"))
         identity, role, state, name = (_page_text(entry, key) for key in ("id", "role", "state", "name"))
-        if state not in get_args(session_state.SessionState) or role not in (*CLAUDE_GROUPS, CODEX_ROLE, *DOCUMENT_ROLES):
+        if state not in get_args(session_state.SessionState) or role not in (*CLAUDE_GROUPS, CODEX_ROLE, *DOCUMENT_ROLES, *TEST_KINDS):
             raise ValueError("invalid Accounts observation session state")
         counts.setdefault((home, role), {})[identity] = cast(session_state.SessionState, state)
         key = home, identity
@@ -10791,10 +10808,11 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
         identity = member.current_session
         role = "workers"
         if member.kind == "test_worker":
-            if (job := document_job(identity)) is None or not native_owner(member, family):
+            if not native_owner(member, family):
                 return
-            document_workers[identity] = job
-            role = job.role
+            role = member.kind
+            if (job := document_job(identity)) is not None:
+                document_workers[identity] = job
         counts.setdefault((directory, role), {})[identity] = session_state.classify(
             member, session_state.LiveActivity(status), detached=detached)
         record_name(directory, identity, member.name)
@@ -10810,6 +10828,8 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
     live = {session["sessionId"]: session for session in running}
     directors = (*staff.active(membership, "unit"), *staff.active(membership, "showrunner"))
     producers = [member for member in staff.active(membership, "producer") if local_member(member)]
+    test_directors = (*staff.active(membership, "test_unit"), *staff.active(membership, "test_showrunner"),
+                      *staff.active(membership, "test_producer")) if include_activity else ()
 
     @cache
     def legacy_producer_family() -> str:
@@ -10856,8 +10876,15 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
                 record_start(directory, _session_started_at(session["pid"], session.get("procStart", "")))
         owner = membership.by_current_session(identity)
         if owner is not None and development_roles.is_test_kind(owner.kind):
-            if owner.kind == "test_worker" and include_workers and include_activity and directory is not None:
-                record_worker_activity(owner, directory, session.get("status", ""), "claude", pid=session["pid"])
+            if include_activity and directory is not None:
+                status = session.get("status", "")
+                if owner.kind == "test_worker" and include_workers:
+                    record_worker_activity(owner, directory, status, "claude", pid=session["pid"])
+                elif owner.kind != "test_worker" and native_owner(owner, "claude"):
+                    counts.setdefault((directory, owner.kind), {})[identity] = session_state.classify(
+                        owner, session_state.LiveActivity(status), detached=detached)
+                    record_name(directory, identity, owner.name)
+                    record_claude_model(directory, identity)
             continue
         candidates = [launch for reference, launch in launches.items()
                       if owner is not None and reference in (owner.id, owner.current_session)]
@@ -10935,8 +10962,7 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
 
         for states in _observe_worker_panes(worker_panes, parents, membership).values():
             for state in states:
-                if state.row.kind != "worker" and (
-                        state.row.kind != "test_worker" or document_job(state.row.current_session) is None):
+                if state.row.kind not in ("worker", "test_worker"):
                     continue
                 if isinstance(state, worker_panes.OpenWorker):
                     worker_pane_ids[state.row.current_session] = state.pane
@@ -10958,10 +10984,9 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
     unobserved_workers = [
         member for member in (*staff.active(membership, "worker"), *staff.active(membership, "test_worker"))
         if include_workers and member.current_session not in observed_workers
-        and isinstance(membership.backends.get(member.id), staff.CodexBackend) and local_member(member)
-        and (member.kind == "worker" or document_job(member.current_session) is not None)]
+        and isinstance(membership.backends.get(member.id), staff.CodexBackend) and local_member(member)]
     codex_producers = producers if producer_family == "codex" else []
-    if include_session_starts or unobserved_workers or codex_producers:
+    if include_session_starts or unobserved_workers or codex_producers or test_directors:
         codex_processes = read_codex_processes()
         if include_session_starts:
             for (directory, _), start in _codex_loaded_starts.read().items():
@@ -10979,6 +11004,20 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
                 if isinstance(directory, account.ProcessEnvironmentUnread):
                     continue
                 record_worker_activity(member, directory, process.activity, "codex", pid=process.pid)
+        for member in test_directors:
+            identity = member.current_session
+            process = codex_processes.get(identity)
+            if (identity in live or process is None or not native_owner(member, "codex")
+                    or not codex_process_verified(identity, process)):
+                continue
+            directory = codex_directory(process)
+            if isinstance(directory, account.ProcessEnvironmentUnread):
+                continue
+            counts.setdefault((directory, member.kind), {})[identity] = session_state.classify(
+                member, session_state.LiveActivity(process.activity), detached=detached)
+            record_name(directory, identity, member.name)
+            if include_models and isinstance(model := model_reader.codex(directory, identity, process=process), ObservedSessionModel):
+                models[directory, identity] = model
         for member in codex_producers:
             activity: session_state.LiveActivity | session_state.NoLiveSession = session_state.NoLiveSession()
             process = codex_processes.get(member.current_session)
@@ -11007,9 +11046,12 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
                              live_code_mode_sessions=frozenset(live_code_mode_sessions))
 
 
-def _count_role_sessions(rows: tuple[StatusRow, ...], observed: LocalRoleSessions) -> tuple[tuple[StatusRow, ...], tuple[str, ...]]:
+def _count_role_sessions(rows: tuple[StatusRow, ...], observed: LocalRoleSessions, *,
+                         include_test: bool = False) -> tuple[tuple[StatusRow, ...], tuple[str, ...]]:
     """Keep selected roles and each role observed on this account."""
-    counts = observed.counts.copy()
+    from scripts.production.development_roles import TEST_KINDS
+
+    counts = {key: states for key, states in observed.counts.items() if include_test or key[1] not in TEST_KINDS}
     for key, states in observed.counts.items():
         if key[1] not in DOCUMENT_ROLES or not states.keys() & observed.document_workers.keys():
             continue
@@ -11082,12 +11124,14 @@ def _session_counts_document(counts: dict[tuple[Path, str], dict[str, session_st
                              models: Mapping[tuple[Path, str], ObservedSessionModel] | None = None,
                              names: Mapping[tuple[Path, str], str] | None = None) -> MachineSessionCounts:
     """Publish the four session states for each account and role."""
+    from scripts.production.development_roles import TEST_KINDS
+
     mapped: dict[tuple[str, str], dict[str, tuple[session_state.SessionState, SessionModel, str]]] = {}
     unknown = SessionModelUnknown()
     models = models or {}
     names = names or {}
     for (directory, role), members in counts.items():
-        if role in DOCUMENT_ROLES:
+        if role in (*DOCUMENT_ROLES, *TEST_KINDS):
             continue
         label = directory.name.removeprefix(".")
         if re.fullmatch(r"codex(?:[1-9][0-9]*)?", label):
@@ -12028,8 +12072,13 @@ def _test_account_route_command(options: CommandLine) -> int:
     except ValueError as error:
         raise AccountsError(str(error)) from error
     if options.test_route_action == "preview":
-        current = read_authoritative_role_map().test
-        print(f"Test accounts before change · Claude {current.claude or 'unset'} · Codex {current.codex or 'unset'}")
+        routes = read_authoritative_role_map()
+        change.check_live_routes(routes)
+        current = routes.test
+        if isinstance(current, role_map.MalformedTestAccounts):
+            print("Test accounts before change · invalid test account route")
+        else:
+            print(f"Test accounts before change · Claude {current.claude or 'unset'} · Codex {current.codex or 'unset'}")
         print(f"Proposed test accounts · Claude {change.claude} · Codex {change.codex}")
     else:
         write_role_map(change)
@@ -12061,12 +12110,20 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
     if argv[:1] == ["exec-prepared-worker"]:
         from scripts.production import staff
 
-        match argv[1:]:
+        command = argv[1:]
+        kind: member_launch.WorkerStaffKind | member_launch.WorkerKindSource = member_launch.WorkerKindSource.LOOK_UP
+        match command:
+            case [role, ("worker" | "test_worker") as admitted, *rest]:
+                kind = admitted
+                command = [role, *rest]
+            case _:
+                pass
+        match command:
             case [role, program, "--bg", *arguments] if not role or role in staff.WORKER_ROLES:
                 worker_role = staff.KnownWorkerRole(role) if role in staff.WORKER_ROLES else staff.WorkerRoleUnknown()
                 try:
                     return _exec_program("claude", _launch_program("claude", os.environ, override=program),
-                                         ["--bg", *arguments], dict(os.environ), source=BackgroundClaudeWorker(worker_role))
+                                         ["--bg", *arguments], dict(os.environ), source=BackgroundClaudeWorker(worker_role, kind))
                 except (OSError, ValueError) as error:
                     print(" ".join(str(error).splitlines()), file=sys.stderr)
             case _:

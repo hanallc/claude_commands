@@ -178,7 +178,6 @@ class TestAccountDocument(TypedDict, total=False):
 class TestAccounts:
     claude: str | None = None
     codex: str | None = None
-    malformed: bool = False
 
     def __post_init__(self) -> None:
         for family in ("claude", "codex"):
@@ -189,8 +188,6 @@ class TestAccounts:
                     raise ValueError(f"invalid {family} test account")
 
     def account(self, family: Literal["claude", "codex"], *, requested: str = "") -> NumberedAccountLabel:
-        if self.malformed:
-            raise RoleAccountUnavailable("invalid test account route")
         label = self.claude if family == "claude" else self.codex
         account = parse_account_label(label or "")
         if not isinstance(account, NumberedAccountLabel):
@@ -200,7 +197,14 @@ class TestAccounts:
         return account
 
 
-def test_accounts(document: Mapping[str, object]) -> TestAccounts:
+@dataclass(frozen=True)
+class MalformedTestAccounts:
+    def account(self, family: Literal["claude", "codex"], *, requested: str = "") -> NumberedAccountLabel:
+        del family, requested
+        raise RoleAccountUnavailable("invalid test account route")
+
+
+def test_accounts(document: Mapping[str, object]) -> TestAccounts | MalformedTestAccounts:
     if "test" not in document:
         return TestAccounts()
     raw = document["test"]
@@ -213,7 +217,7 @@ def test_accounts(document: Mapping[str, object]) -> TestAccounts:
                 raise ValueError(f"invalid {family} test account")
         return TestAccounts(cast(str | None, fields.get("claude")), cast(str | None, fields.get("codex")))
     except ValueError:
-        return TestAccounts(malformed=True)
+        return MalformedTestAccounts()
 
 
 @dataclass(frozen=True)
@@ -223,7 +227,7 @@ class RoleMap:
     workers_claude: WorkersClaudeAccount = DEFAULT_WORKERS_CLAUDE_ACCOUNT
     provenance: RoleMapProvenance = field(default_factory=CurrentRoleMap, compare=False)
     upcoming_moves: tuple[str, ...] = ()
-    test: TestAccounts = field(default_factory=TestAccounts)
+    test: TestAccounts | MalformedTestAccounts = field(default_factory=TestAccounts)
 
 
 @dataclass(frozen=True)
@@ -245,6 +249,19 @@ class TestAccountRouteChange:
 
     def __post_init__(self) -> None:
         _ = TestAccounts(self.claude, self.codex)
+
+    def check_live_routes(self, routes: RoleMap) -> None:
+        workers_claude = routes.workers_claude
+        if isinstance(workers_claude, NamedWorkersClaudeAccount) and workers_claude.until > datetime.now(timezone.utc):
+            if parse_account_label(workers_claude.label) == parse_account_label(self.claude):
+                raise RoleMapWriteRefused(f"{self.claude}: the live Claude workers route uses this account")
+        for group in CLAUDE_GROUPS:
+            selected = cast(str | StoredGroupSelection | None, routes.groups.get(group))
+            label = selected["label"] if isinstance(selected, dict) else selected
+            if label and parse_account_label(label) == parse_account_label(self.claude):
+                raise RoleMapWriteRefused(f"{self.claude}: the live {group} group uses this account")
+        if routes.workers and parse_account_label(routes.workers) == parse_account_label(self.codex):
+            raise RoleMapWriteRefused(f"{self.codex}: the live workers group uses this account")
 
 
 class RoleMapUnavailable(ValueError):
@@ -634,15 +651,16 @@ def _map_document(value: RoleMap) -> RoleMapDocument:
     if isinstance(value.workers_claude, NamedWorkersClaudeAccount):
         document["workers_claude"] = WorkersClaudeRouteDocument(
             label=value.workers_claude.label, until=value.workers_claude.until.isoformat())
-    test = TestAccountDocument()
-    if value.test.claude is not None:
-        test["claude"] = value.test.claude
-    if value.test.codex is not None:
-        test["codex"] = value.test.codex
-    if value.test.malformed:
+    if isinstance(value.test, MalformedTestAccounts):
         document["test"] = None
-    elif test:
-        document["test"] = test
+    else:
+        test = TestAccountDocument()
+        if value.test.claude is not None:
+            test["claude"] = value.test.claude
+        if value.test.codex is not None:
+            test["codex"] = value.test.codex
+        if test:
+            document["test"] = test
     return document
 
 
@@ -1132,7 +1150,8 @@ def _write_test_account_route(change: TestAccountRouteChange) -> None:
         if not is_role_map_host():
             _ = ssh_role_map(("role-map-write", json.dumps(_change_document(change), sort_keys=True)))
         else:
-            with group_map_write_lock():
+            with group_map_write_lock(), worker_names.roles_lock():
+                change.check_live_routes(_local_role_map())
                 path = groups_file()
                 document = _object(path) if path.exists() else {}
                 route = {"claude": change.claude, "codex": change.codex}

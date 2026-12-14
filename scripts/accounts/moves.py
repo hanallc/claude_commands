@@ -278,6 +278,8 @@ def member_pin(staff_id: staff.StaffId, group: role_map.Role, *,
     """Read the pin while its group selection is current."""
     launch = _move_launch_account.get()
     if launch is not None and (staff_id, group) == (launch.member, launch.group):
+        if test_pin and test_role:
+            _ = test_member_account(group)
         return launch.account
     if role_map.is_role_map_host():
         return _local_member_pin(staff_id, group, test_pin=test_pin, test_role=test_role)

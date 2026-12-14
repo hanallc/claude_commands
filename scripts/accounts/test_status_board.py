@@ -253,7 +253,8 @@ class StatusBoardTests(unittest.TestCase):
                        ownership=staff.RecordedOwnership(2, "claude", workspace.machine, fenced=True))
         parent = staff.ReportsTo(unit.id)
         claude_roles = (unit, make_member("showrunner", "fixture-showrunner"),
-                        make_member("test_producer", "i1716-fixture-claude-producer"), make_member("worker", "fixture-claude-worker", parent))
+                        make_member("test_producer", "i1716-fixture-claude-producer"), make_member("worker", "fixture-claude-worker", parent),
+                        make_member("test_worker", "fixture-test-worker", parent))
         millisecond = int(NOW.timestamp() * 1000)
         thread_prefix = (millisecond << 80) | (7 << 76) | (2 << 62)
         codex_roles = tuple(replace(member, current_session=staff.StaffId(str(UUID(int=thread_prefix + index))))
@@ -274,14 +275,15 @@ class StatusBoardTests(unittest.TestCase):
                               current_session=staff.StaffId(str(UUID(int=thread_prefix + len(codex_roles)))))
         claude_roles = (*claude_roles[:2], replace(claude_roles[2],
             ownership=staff.RecordedOwnership(1, "claude", workspace.machine)), replace(claude_roles[3],
-            ownership=staff.RecordedOwnership(1, "claude", workspace.machine), role=staff.KnownWorkerRole("review")))
+            ownership=staff.RecordedOwnership(1, "claude", workspace.machine), role=staff.KnownWorkerRole("review")),
+            replace(claude_roles[4], ownership=staff.RecordedOwnership(1, "claude", workspace.machine)))
         codex_roles = (replace(codex_roles[0], ownership=staff.RecordedOwnership(1, "codex", workspace.machine)),
                        replace(codex_roles[1], role=staff.KnownWorkerRole("review")),
                        *(replace(member, ownership=staff.RecordedOwnership(1, "codex", workspace.machine))
                          for member in codex_roles[2:4]), *codex_roles[4:])
         members = (*claude_roles, *codex_roles, open_worker)
-        claude_models = ("claude-opus-5-5", "claude-opus-5-5", "claude-fable-5-1", "claude-opus-5-5")
-        claude_labels = ("Opus 5.5", "Opus 5.5", "Fable 5.1", "Opus 5.5")
+        claude_models = ("claude-opus-5-5", "claude-opus-5-5", "claude-fable-5-1", "claude-opus-5-5", "claude-opus-5-5")
+        claude_labels = ("Opus 5.5", "Opus 5.5", "Fable 5.1", "Opus 5.5", "Opus 5.5")
         efforts = ("xhigh", "max", "high", "medium")
         codex_models = ("gpt-6.2-sol", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-astra")
         codex_labels = ("GPT-6.2-Sol", "GPT-6.2-Sol", "GPT-6.2-Astra", "GPT-6.2-Astra", "GPT-6.2-Sol", "GPT-6.2-Astra")
@@ -297,7 +299,7 @@ class StatusBoardTests(unittest.TestCase):
         codex_efforts = (*efforts, "low", "high")
         footers: dict[str, tuple[bool, tuple[str, ...]]] = {
             **{member.current_session: (False, (f"  fixture | {label} {effort} | 1,000 | weekly 80% left",))
-               for member, label, effort in zip(claude_roles, claude_labels, efforts)},
+               for member, label, effort in zip(claude_roles, claude_labels, (*efforts, "medium"))},
             **{member.current_session: (True, (f"  {label} {effort} · fixture/worktree",))
                for member, label, effort in zip(codex_roles, codex_labels, codex_efforts)},
             open_worker.current_session: (True, ("  gpt-6.2-sol low fast · fixture/worktree",)),
@@ -389,7 +391,8 @@ class StatusBoardTests(unittest.TestCase):
                     live_staff = staff.StaffSnapshot(tuple(
                         replace(member, kind="producer", name=member.name.removeprefix("i1716-"),
                                 ownership=staff.RecordedOwnership(2, "claude", "other-host", fenced=True))
-                        if member.kind == "test_producer" else member for member in membership.rows))
+                        if member.kind == "test_producer" else replace(member, kind="worker")
+                        if member.kind == "test_worker" else member for member in membership.rows))
                     missing = make_member("producer", "fixture-producer-without-home")
                     if family == "codex":
                         live_staff = replace(live_staff, rows=(*live_staff.rows, missing))
@@ -422,12 +425,12 @@ class StatusBoardTests(unittest.TestCase):
             expected = {
                 (home, member.current_session): accounts.ObservedSessionModel(model, effort)
                 for home, members, models, model_efforts in (
-                    (claude_home, claude_roles, claude_models, efforts),
+                    (claude_home, claude_roles, claude_models, (*efforts, "medium")),
                     (codex_home, codex_roles[:-1], codex_models[:-1], codex_efforts[:-1]),
                     (second_codex_home, codex_roles[-1:], codex_models[-1:], codex_efforts[-1:]),
                 )
                 for member, model, effort in zip(members, models, model_efforts)
-                if member.kind in ("unit", "showrunner", "producer", "worker")
+                if not unreadable or member.current_session != codex_threads[unreadable_pid]
             }
             expected[codex_home, open_worker.current_session] = accounts.ObservedSessionModel("gpt-6.2-sol", "low")
             fixture_names = {member.current_session: member.name for member in membership.rows}
@@ -441,6 +444,10 @@ class StatusBoardTests(unittest.TestCase):
             self.assertNotIn((claude_home, "producers"), observed.counts)
             self.assertNotIn((codex_home, "producers"), observed.counts)
             self.assertIn(codex_roles[1].current_session, observed.counts[codex_home, "workers"])
+            self.assertEqual(set(observed.counts[claude_home, "test_worker"]), {claude_roles[4].current_session})
+            self.assertEqual(set(observed.counts[claude_home, "test_producer"]), {claude_roles[2].current_session})
+            self.assertEqual(set(observed.counts[codex_home, "test_producer"]), {codex_roles[0].current_session})
+            self.assertEqual(set(observed.counts[second_codex_home, "test_showrunner"]), {codex_roles[-1].current_session})
             if unreadable:
                 continue
             closed_identity = closed_worker.current_session

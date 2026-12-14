@@ -3571,6 +3571,24 @@ worker.{row.id}=320000
         self.assertIsInstance(result, worker_panes.ProcessUnknownWorker)
         self.assertEqual(len(self.world.launches), 1)
 
+    def test_interrupted_test_start_requires_the_test_account_to_adopt(self) -> None:
+        self.use_test_parent()
+        self.world.interrupt = "agent"
+        name = "i1716-fixture-interrupted-reviewer"
+        _ = self.start(name, "review")
+        self.assertEqual(len(self.world.launches), 1)
+        groups = role_map.groups_file()
+        selections = cast(dict[str, object], json.loads(groups.read_text()))
+        _ = selections.pop("test")
+        _ = groups.write_text(json.dumps(selections))
+        with patch.object(worker_admission, "publish", wraps=worker_admission.publish) as publish:
+            result = self.start(name, "review")
+            publish.assert_not_called()
+        assert isinstance(result, worker_panes.StartRefused), result
+        self.assertIn("missing", result.detail)
+        self.assertIn("test account", result.detail)
+        self.assertEqual(staff.snapshot().find(kind="test_worker", parent=self.parent.id), [])
+
     def test_start_rerun_after_row_write_retains_the_published_native_row(self) -> None:
         publish = staff.ensure_worker
 

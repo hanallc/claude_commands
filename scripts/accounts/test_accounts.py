@@ -1664,7 +1664,8 @@ class AccountsTests(unittest.TestCase):
                                  getattr(accounts, "_read_local_role_sessions"))
             observed = read_sessions({"showrunners": "claude1"})
         self.assertEqual(observed.counts, {
-            (self.home / ".claude4", "showrunners"): {runner.current_session: "busy"}})
+            (self.home / ".claude4", "showrunners"): {runner.current_session: "busy"},
+            (self.home / ".codex2", "test_producer"): {codex.current_session: "idle", paused.current_session: "paused"}})
         self.assertEqual({member.session_id for member in observed.members["showrunners"]}, {runner.current_session})
         self.assertEqual(observed.members["producers"], [])
         self.assertEqual(observed.native_account_problems, ())

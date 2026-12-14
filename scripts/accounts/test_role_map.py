@@ -114,6 +114,19 @@ class RoleMapTests(unittest.TestCase):
             self.assertIn("invalid claude test account", error)
             self.assertEqual(path.read_bytes(), saved)
 
+        with patch.object(role_map, "ssh_role_map", side_effect=self.remote):
+            for claude, codex, group in (("claude2", "codex3", "units"), ("claude3", "codex1", "workers")):
+                code, _, error = self.cli("test-accounts", "preview", claude, codex)
+                self.assertEqual(code, 1)
+                self.assertIn(f"the live {group} group uses this account", error)
+        with (scratch_account_home(self.server_home, {}, clear=False),
+              patch.object(socket, "gethostname", return_value="natedev")):
+            for claude, codex, group in (("claude2", "codex3", "units"), ("claude3", "codex1", "workers")):
+                code, _, error = self.cli("test-accounts", "submit", claude, codex)
+                self.assertEqual(code, 1)
+                self.assertIn(f"the live {group} group uses this account", error)
+                self.assertEqual(path.read_bytes(), saved)
+
     def test_named_workers_route_reaches_a_mac_launch_and_its_offline_cache(self) -> None:
         self.seed(self.home, groups={"showrunners": "claude1"})
         self.seed(self.server_home, groups={"showrunners": "claude2"})
@@ -841,8 +854,8 @@ class RoleMapTests(unittest.TestCase):
             with self.subTest(test=test), redirect_stderr(io.StringIO()) as errors:
                 decoded = role_map.decode_role_map_strict(json.dumps({**original, "test": test}))
                 self.assertEqual(replace(decoded, test=role_map.TestAccounts()), legacy)
-                self.assertIsNone(decoded.test.claude)
-                self.assertIsNone(decoded.test.codex)
+                self.assertIsInstance(decoded.test, role_map.MalformedTestAccounts)
+                self.assertIn('"test": null', role_map.encode_role_map(decoded))
                 with self.assertRaisesRegex(role_map.RoleAccountUnavailable, "invalid test account route"):
                     _ = decoded.test.account("claude")
                 self.assertEqual(errors.getvalue(), "")

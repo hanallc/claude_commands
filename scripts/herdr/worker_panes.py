@@ -2657,6 +2657,8 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
                   dispatch_run: DispatchRun | HolderRun,
                   recorder_lock: ExitStack, berth_session: str,
                   binding: WorkerLaunchBinding | BaseWorkerLaunch = BaseWorkerLaunch.CURRENT) -> WorkerStart:
+    from scripts.accounts import accounts
+
     started = time.monotonic()
     try:
         settings = conf.read("direct")
@@ -2738,12 +2740,25 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
             if not isinstance(activity, herdr.PaneAtShell):
                 if isinstance(claim, staff.DesignWorkerClaim):
                     return _uncertain(owner, "the interrupted design worker lacks published policy proof")
-                if explicit:
+                test_worker = staff.admission_kind("worker", name.value) == "test_worker"
+                if explicit or test_worker:
                     try:
+                        family = policy.settings.kind
+                        target = (moves.test_member_account("workers" if family == "codex" else "showrunners")
+                                  if test_worker else None)
                         running = client.native_pane_process(identity, policy.settings.kind,
                             herdr.PROGRAM_TIMEOUT_SECONDS, pane_row=pane)
-                        if not _uses_dispatch_run(running, allowed.run):
+                        if target is not None:
+                            variable = "CODEX_HOME" if family == "codex" else "CLAUDE_CONFIG_DIR"
+                            home = Path(running.environment.get(variable) or Path.home() / f".{family}")
+                            label = accounts.codex_home_label(home) if family == "codex" else accounts.claude_config_label(home)
+                            if note_file.canonical_label(label) != target.label:
+                                return StartRefused(StartRefusal.ACCOUNT_UNAVAILABLE,
+                                    f"{label}: the {family} test account is {target.label}")
+                        if explicit and not _uses_dispatch_run(running, allowed.run):
                             return StartRefused(StartRefusal.PANE_NOT_AT_SHELL, "interrupted worker uses another run")
+                    except role_map.RoleAccountUnavailable as error:
+                        return StartRefused(StartRefusal.ACCOUNT_UNAVAILABLE, str(error))
                     except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
                         return _uncertain(owner, f"running launch environment is unproved: {error}")
                 if isinstance(paths, EnrolledPaths):
@@ -2781,8 +2796,6 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
                     return state
                 else:
                     return _uncertain(row, "retained launch proof is incomplete")
-    from scripts.accounts import accounts
-
     try:
         configuration = (models_registry.current_launch_snapshot()
                          if isinstance(account, DestinationWorkerAccount) and not keep_model

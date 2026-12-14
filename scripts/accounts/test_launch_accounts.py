@@ -240,6 +240,41 @@ class ExecLaunchShellTests(unittest.TestCase):
             self.assertEqual(accounts.main(["exec-prepared-worker", "impl", "claude", "--bg", "--name", worker.name]), 2)
         self.assertEqual(resolve.call_args.kwargs["member"], worker)
 
+    def test_background_launch_without_local_staff_uses_the_admitted_kind(self) -> None:
+        groups = role_map.groups_file()
+        groups.parent.mkdir(parents=True, exist_ok=True)
+        configuration = models_registry.LaunchModelConfiguration(self.root / "models.conf", "", ())
+        cases: tuple[tuple[member_launch.WorkerStaffKind | member_launch.WorkerKindSource, str, str, str], ...] = (
+            ("worker", "i1716-fixture-live-worker", "", "claude2"),
+            (member_launch.WorkerKindSource.LOOK_UP, "fixture-live-worker", "", "claude2"),
+            ("test_worker", "fixture-test-worker", ',"test":{"claude":"claude3"}', "claude3"),
+            ("test_worker", "fixture-test-worker", "", ""),
+            (member_launch.WorkerKindSource.LOOK_UP, "i1716-fixture-test-worker", "", ""),
+        )
+        for kind, name, route, expected in cases:
+            _ = groups.write_text('{"showrunners":"claude2"' + route + '}')
+            argv = accounts.prepared_worker_exec_command(staff.KnownWorkerRole("impl"), "claude", ["--bg", "--name", name], kind=kind)
+            with (self.subTest(kind=kind, name=name, route=route),
+                  patch.dict(os.environ, {"STAFF_ID": str(self.launch_id)}),
+                  patch.object(staff, "local_snapshot", side_effect=staff.StaffAbsent("fixture staff is absent")),
+                  patch.object(role_map, "is_role_map_host", return_value=True),
+                  patch.object(models_registry, "current_launch_snapshot", return_value=configuration),
+                  patch.object(models_registry, "worker_launch_settings",
+                               return_value=models_registry.LaunchSettings("claude", "opus", "high", "")),
+                  patch.object(models_registry, "claude_model", return_value="fixture-opus"),
+                  patch.object(accounts, "_launch_program", return_value="claude"),
+                  patch.object(accounts, "prepare_claude_launch",
+                               return_value=accounts.PreparedAccount({}, frozenset())) as prepare,
+                  patch.object(os, "execvpe", side_effect=OSError("fixture stops before exec")) as execute,
+                  redirect_stderr(io.StringIO()) as errors):
+                self.assertEqual(accounts.main(argv[2:]), 2)
+                if expected:
+                    prepare.assert_called_once_with(expected, resume=False)
+                    execute.assert_called_once()
+                else:
+                    self.assertIn("missing claude test account", errors.getvalue())
+                    execute.assert_not_called()
+
     def test_background_test_worker_without_a_role_uses_the_test_account(self) -> None:
         identity = staff.StaffId(str(self.launch_id))
         groups = role_map.groups_file()
