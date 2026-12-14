@@ -1210,6 +1210,9 @@ The move gives `<target> reset` as its reason.
 When Claude reports "hit your weekly limit" on the current group account, the watcher starts the head percent rule.
 The trigger does not require a fresh source reading or a completed hold.
 The watcher uses the same target checks and fallbacks, and writes no wait for the triggering session.
+The watcher skips the full usage refresh for this trigger.
+It uses the stored target reading when the reading passes the age and quota checks.
+For a missing or stale reading, it requests usage for that target only.
 A reset rule at the head retains its queue position and trigger.
 For a Fable threshold, the watcher checks the Fable weekly percent left on both accounts.
 If the source reading is unavailable, it reports `cannot read the Fable weekly window` and leaves the entry queued.
