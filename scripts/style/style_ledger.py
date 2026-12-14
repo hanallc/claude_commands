@@ -1720,22 +1720,6 @@ class NoRestamps:
 
 
 @dataclass(frozen=True)
-class StyleMergeChanges:
-    """A fast-forward of the unit branch to the pushed style tip changes the inputs of these judged cells."""
-
-    style_branch: str
-    cells: tuple[Cell, ...]
-
-
-@dataclass(frozen=True)
-class NoStyleMergeChange:
-    """No style branch is stored, the unit tip is not in the pushed style tip, or that tip has each judged input."""
-
-
-StyleMerge = StyleMergeChanges | NoStyleMergeChange
-
-
-@dataclass(frozen=True)
 class StoredStyleBranch:
     """The style merge branch the last sync stored."""
 
@@ -11147,20 +11131,6 @@ class Ledger:
     def judged_at_base(self, cells: Iterable[Cell], base: str) -> tuple[Cell, ...]:
         """Return the stale cells that a ticket based at base cannot change. Only a merge into base changes their inputs."""
         return tuple(cell for cell, _, _ in self._repeated_judgments(cells, base))
-
-    def style_merge_changes(self, cells: Iterable[Cell], base: str) -> StyleMerge:
-        """Return the cells judged at base whose inputs a fast-forward of base to the pushed style tip changes."""
-        style_branch = self._style_branch()
-        if isinstance(style_branch, NoStoredStyleBranch):
-            return NoStyleMergeChange()
-        # A missing pushed style branch is an error with its own line, not a quiet wait for sync.
-        pushed = pushed_branch_point_tip(self.repo, style_branch.name)
-        if not self._is_ancestor(base, pushed):
-            return NoStyleMergeChange()
-        tip = self._tip(pushed)
-        changed = tuple(cell for cell, row, scope in self._repeated_judgments(cells, base)
-                        if not self._judgment_inputs_match(row, tip, scope, cell.path, cell.family))
-        return StyleMergeChanges(style_branch.name, changed) if changed else NoStyleMergeChange()
 
     def _lint_coverage(self, tool: LintTool, tip: RepositoryTip) -> LintCoverage:
         config_hash = _config_hash(self.repo, tip, tool)
