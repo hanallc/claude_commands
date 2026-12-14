@@ -1588,9 +1588,11 @@ It then saves one local JSON file per unit ID, phase, and commit under the stall
 The command reads the unit ID and checkout path from local run data.
 It writes one diagnostic on stderr if the file write fails.
 A failed file write leaves the history event in place and the checkpoint command succeeds.
+When an older event lacks a repository path, the recorder resolves it from the saved worktree.
 `void-checkpoint` restores the latest valid event for the same unit, phase, and commit.
 It excludes events at or before the latest phase drop.
 It removes the file when no valid event remains.
+It keeps the file for repair when an unreadable ledger could hold an earlier event.
 `drop-phase` removes local checkpoint files for the phase that are no newer than the drop.
 
 Each stall-watch tick reads the checkpoint files on its machine.
@@ -1605,20 +1607,25 @@ A reported file can close when the local tracking ref shows its commit on `origi
 A reported file does not cause a fetch.
 
 The watcher reads the merge line and active bump claims before it fetches main.
+An active land without a recorded destination defers all checkpoint notices and closures for that tick.
+The watcher checks exact hashes before it opens destination documents.
 The destination identifies the repository for each merge row.
 The watcher can check ancestry in the destination checkout when the checkpoint repository lacks a tip.
-An unreadable row or unknown tip defers checks for its repository.
+Each malformed row keeps its error and readable hashes.
+An unreadable row or unknown tip defers checks for the repository that the row could affect.
 A failed file, Git, or queue read defers checks that need that evidence.
 An unreadable checkpoint file does not stop checks for other files.
 
 A checkpoint outside main and the merge line can get one notice.
 The watcher groups checkpoints by their unit's current showrunner.
-It sends one new group per showrunner per tick.
+It sends one group per showrunner per tick.
+The watcher rotates the first showrunner and bounds each attempt with the configured Send timeout.
 The existing `director_batch_bytes` limit sets the message size.
-When the full list exceeds the limit, the message shows a count of the omitted checkpoints.
-Before Send runs, the watcher saves the group key in each member file.
-A retry uses that key after a lost reply or a partial report write.
-The watcher saves the report time after Send confirms delivery, queueing, a held message, or earlier durable acceptance.
+When the full list exceeds the limit, the message names the first checkpoint and counts the rest.
+The watcher saves the report time in each member file before it starts Send.
+It clears those times when Send confirms that it did not submit the message.
+The next tick checks main and the merge line again before it can send another notice.
+An uncertain result keeps the report times to prevent another copy.
 
 Run the seed command on each machine that holds unit run histories.
 

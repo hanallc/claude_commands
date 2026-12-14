@@ -7132,9 +7132,11 @@ def _checkpoint_file(state: dict[str, object], event: dict[str, object], *,
         elif event.get("event_type") == "phase_dropped":
             checkpoint_store.remove_phase(directory, unit_id, event)
         else:
-            folder = Path(pass_recorder.string(event.get("checkpoint_repository")))
+            from scripts.production.stranded_checkpoints import event_repository
+
+            folder = event_repository(event, state)
             _ = checkpoint_store.save(directory, checkpoint_store.from_event(unit_id, event, folder))
-    except checkpoint_store.CHECKPOINT_ERRORS as error:
+    except (*checkpoint_store.CHECKPOINT_ERRORS, RuntimeError) as error:
         print("checkpoint file: " + " ".join(str(error).split()), file=sys.stderr)
 
 

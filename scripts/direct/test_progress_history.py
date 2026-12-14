@@ -2995,6 +2995,47 @@ print('two homes isolated; recorder lock retained; caller restored')
         _ = self.run_command(*void, third, at=1100)
         self.assertEqual(checkpoint_store.read_all(directory), ([], []))
 
+    def test_void_preserves_the_file_until_an_unreadable_older_ledger_is_repaired(self) -> None:
+        run = self.covered_wait_phase("checkpoint-unreadable-history", unit_owned=True)
+        directory = self.root / "stall-watch"
+        commit = self.fixture_commit("Repeated checkpoint")
+        latest = self.run_command("checkpoint", "--session-dir", str(run), "--phase", "6",
+                                  "--commit", commit, at=1040)
+        start = {**self.read_events(run.name)[0], "run_id": "earlier"}
+        recorded, = self.phase_events(run.name, "checkpoint")
+        earlier = {**recorded, "event_id": "earlier-checkpoint", "run_id": "earlier", "timestamp_epoch": 1020}
+        ledger = self.history_dir / "runs" / "earlier.jsonl"
+        _ = ledger.write_bytes(b"\xff")
+
+        args = ("void-checkpoint", "--session-dir", str(run), "--event-id", latest,
+                "--reason", "Correct the checkpoint")
+        _ = self.run_command(*args, at=1050)
+        self.assertIn("earlier.jsonl: incomplete history", self.last_recorder_stderr)
+        self.assertEqual([item.event_id for item in checkpoint_store.read_all(directory)[0]], [latest])
+
+        _ = ledger.write_text("".join(json.dumps(event) + "\n" for event in (start, earlier)))
+        _ = self.run_command(*args, at=1060)
+        self.assertEqual([item.event_id for item in checkpoint_store.read_all(directory)[0]], ["earlier-checkpoint"])
+
+    def test_checkpoint_repeat_rebuilds_a_file_from_an_event_without_a_repository(self) -> None:
+        run = self.covered_wait_phase("checkpoint-before-upgrade", unit_owned=True)
+        directory = self.root / "stall-watch"
+        commit = self.fixture_commit("Checkpoint before the upgrade")
+        args = ("checkpoint", "--session-dir", str(run), "--phase", "6", "--commit", commit)
+        event_id = self.run_command(*args, at=1020)
+        saved, = checkpoint_store.read_all(directory)[0]
+        self.assertTrue(checkpoint_store.update(directory, saved, None))
+        ledger = self.history_dir / "runs" / f"{run.name}.jsonl"
+        events = self.read_events(run.name)
+        event, = (row for row in events if row.get("event_id") == event_id)
+        del event["checkpoint_repository"]
+        _ = ledger.write_text("".join(json.dumps(row) + "\n" for row in events))
+
+        with patch.object(staff, "snapshot", side_effect=AssertionError("read staff")):
+            self.assertEqual(self.run_command(*args, at=1030), event_id)
+        self.assertEqual(checkpoint_store.read_all(directory), ([saved], []))
+        self.assertEqual(len(self.phase_events(run.name, "checkpoint")), 1)
+
     def test_checkpoint_checks_a_moved_working_dir_in_its_current_folder(self) -> None:
         session = self.start_run("moved-checkpoint", 1000, unit_owned=True)
         self.start_numbered_phase(session, "6", 1010)

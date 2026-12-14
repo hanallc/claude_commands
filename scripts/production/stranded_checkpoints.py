@@ -69,51 +69,75 @@ def contains(repository: Path, commit: str, tip: str, deadline: float) -> bool:
 
 class MergeRow(NamedTuple):
     destination: str
-    commits: object
-    batch: object = ""
+    tips: tuple[str, ...]
+    problem: str = ""
 
 
-def merge_rows() -> list[MergeRow]:
+class MergeLine(NamedTuple):
+    rows: list[MergeRow] | None
+    unknown_land: bool = False
+    problem: str = ""
+
+
+def _queue_row(value: object, index: int) -> MergeRow:
+    if not isinstance(value, dict):
+        return MergeRow("", (), f"merge row {index}: expected an object")
+    row = cast(dict[str, object], value)
+    destination, commits, batch = row.get("destination", ""), row.get("commits"), row.get("batch", "")
+    problems: list[str] = []
+    if not isinstance(destination, str):
+        problems.append("invalid destination")
+        destination = ""
+    raw_tips = cast(list[object], commits) if isinstance(commits, list) else []
+    valid_tips = [tip for tip in raw_tips if isinstance(tip, str) and MERGE_TIP.fullmatch(tip)]
+    tips = set(valid_tips)
+    if not isinstance(commits, list) or len(valid_tips) != len(raw_tips):
+        problems.append("invalid commits")
+    if not isinstance(batch, str):
+        problems.append("invalid batch path")
+    elif batch:
+        try:
+            entries = land_queue.batch_commits(batch, require_all=True) if Path(batch).is_file() else ()
+        except (OSError, ValueError):
+            entries = ()
+        if entries:
+            tips.update(entry.commit for entry in entries)
+        else:
+            problems.append(f"{batch}: cannot read merge batch")
+    if not tips and not problems:
+        problems.append("missing merge tips")
+    problem = f"merge row {index}: " + ". ".join(problems) if problems else ""
+    return MergeRow(destination, tuple(sorted(tips)), problem)
+
+
+def merge_rows() -> MergeLine:
     """Read the merge line before the watcher fetches main."""
     from scripts.production import merge_group_record
 
-    items = land_queue.read_items()
-    if not isinstance(items, land_queue.NoLine) and not isinstance(cast(object, items), list):
-        raise ValueError("expected a list of merge rows")
-    rows = [] if isinstance(items, land_queue.NoLine) else items
-    if (bump := land_queue._pending_bump()) is not None:  # pyright: ignore[reportPrivateUsage]
-        rows = [*rows, bump]
+    problem = ""
+    try:
+        items = land_queue.read_items()
+        if not isinstance(items, land_queue.NoLine) and not isinstance(cast(object, items), list):
+            raise ValueError("expected a list of merge rows")
+        rows = [] if isinstance(items, land_queue.NoLine) else items
+        if (bump := land_queue._pending_bump()) is not None:  # pyright: ignore[reportPrivateUsage]
+            rows = [*rows, bump]
+    except (*checkpoint_store.CHECKPOINT_ERRORS, TypeError) as error:
+        rows = []
+        problem = str(error)
     evidence: list[MergeRow] = []
-    for row in rows:
-        if not isinstance(cast(object, row), dict):
-            raise ValueError("expected a merge row")
-        destination = row.get("destination", "")
-        if not isinstance(cast(object, destination), str):
-            raise ValueError("invalid merge destination")
-        evidence.append(MergeRow(destination, row.get("commits"), row.get("batch", "")))
     for running in land_runs.running_land_records():
-        destination = ""
-        if group := running.get("group_id"):
-            try:
-                destination = merge_group_record.load(group).pinned.production
-            except (*checkpoint_store.CHECKPOINT_ERRORS, TypeError):
-                pass
-        evidence.append(MergeRow(destination, running["commits"]))
-    return evidence
-
-
-def row_tips(row: MergeRow) -> tuple[str, ...]:
-    if not isinstance(row.commits, list) or not isinstance(row.batch, str):
-        raise ValueError("invalid merge row")
-    tips = cast(list[object], row.commits).copy()
-    if row.batch:
-        entries = land_queue.batch_commits(row.batch, require_all=True) if Path(row.batch).is_file() else ()
-        if not entries:
-            raise ValueError(f"{row.batch}: cannot read merge batch")
-        tips.extend(entry.commit for entry in entries)
-    if not tips or any(not isinstance(tip, str) or not MERGE_TIP.fullmatch(tip) for tip in tips):
-        raise ValueError("invalid merge tip")
-    return tuple(sorted(set(cast(list[str], tips))))
+        if not (group := running.get("group_id")):
+            return MergeLine([], unknown_land=True)
+        try:
+            destination = merge_group_record.load(group).pinned.production
+        except (*checkpoint_store.CHECKPOINT_ERRORS, TypeError):
+            return MergeLine([], unknown_land=True)
+        if not destination:
+            return MergeLine([], unknown_land=True)
+        evidence.append(_queue_row({"destination": destination, "commits": running["commits"]}, len(evidence) + 1))
+    evidence.extend(_queue_row(row, index) for index, row in enumerate(rows, len(evidence) + 1))
+    return MergeLine(evidence if not problem else None, problem=problem)
 
 
 class Repository(NamedTuple):
@@ -137,7 +161,7 @@ def same_repository(left: Repository, right: Repository) -> bool:
     return left.common_dir == right.common_dir or bool(left.origin and left.origin == right.origin)
 
 
-def _event_repository(event: dict[str, object], start: dict[str, object]) -> Path:
+def event_repository(event: dict[str, object], start: dict[str, object]) -> Path:
     saved = pass_record.string(event.get("checkpoint_repository"))
     if saved and Path(saved).is_absolute():
         return resolve_saved_path(Path(saved))
@@ -161,9 +185,9 @@ def _history_checkpoints(selection: tuple[str, str, str] | None = None
         if path.suffix != ".jsonl":
             continue
         history = plan_history.read_run_history(path)
-        start = history.events[0] if history.events else {}
+        start = (history.events[0] if history.events and history.events[0].get("event_type") == "run_started" else {})
         unit = pass_record.string(start.get(unit_runs.OWNER_FIELD))
-        if selection is not None and unit != selection[0]:
+        if selection is not None and unit and unit != selection[0]:
             continue
         if isinstance(history, plan_history.IncompleteRunHistory):
             problems.append(f"{path}: incomplete history")
@@ -183,7 +207,7 @@ def _history_checkpoints(selection: tuple[str, str, str] | None = None
                     when = finite_timestamp(event["timestamp_epoch"])
                     drops[unit, phase] = max(when, drops.get((unit, phase), when))
                     continue
-                record = checkpoint_store.from_event(unit, event, _event_repository(event, start))
+                record = checkpoint_store.from_event(unit, event, event_repository(event, start))
                 key = unit, phase, record.commit
                 previous = candidates.get(key)
                 if previous is None or (record.time, record.event_id) > (previous.time, previous.event_id):
