@@ -3861,6 +3861,9 @@ class AdmissionServer:
         self.reader_requested: bool = False
         self.deferred_requests: list[DeferredOwnerRequest] = []
         self.parked_placements: list[ParkedPlacement] = []
+        # Placement requests read in the loop drain wait until every ready query has its answer.
+        self.drained_placements: list[ParkedPlacement] = []
+        self.park_placements: bool = False
         self.repository_identities: RepositoryIdentities = RepositoryIdentities()
         self.last_pass_started: float = float("-inf")
         self.receiving_requests: bool = False
@@ -10751,7 +10754,7 @@ done
             if self._placement_waiting(request):
                 self._save_place(request, self._placement_row(request))
             self._watch_owner(request.owner)
-            if isinstance(connection, Connection) and not self._pass_gap_open():
+            if isinstance(connection, Connection) and (self.park_placements or not self._pass_gap_open()):
                 self.persist()
                 self.parked_placements.append(ParkedPlacement(request, connection))
                 return []
@@ -12237,6 +12240,7 @@ done
         self.deferred_requests = [pending for pending in self.deferred_requests
                                   if pending.connection is not connection]
         self.parked_placements = [item for item in self.parked_placements if item.connection is not connection]
+        self.drained_placements = [item for item in self.drained_placements if item.connection is not connection]
 
     def _disconnect(self, connection: Connection) -> None:
         if self.stopped:
@@ -12374,6 +12378,9 @@ done
                              or process.start != request.owner.start_time)):
                     self.deferred_requests.append(DeferredOwnerRequest(request, connection, self.clock.monotonic()))
                     self.system_reader.request_read()
+                    return
+                if self.receiving_requests and isinstance(request, wire.PlacementRequest):
+                    self.drained_placements.append(ParkedPlacement(request, connection))
                     return
                 replies = self.handle_request(request, connection)
                 # Admission replies were delivered as part of the pass.
@@ -12660,6 +12667,9 @@ done
             self.receiving_requests = False
         if self.stopped:
             return
+        self._handle_drained_placements()
+        if self.stopped:
+            return
         for descriptor, events in ready:
             connection_ready = connections.get(descriptor)
             watch = watches.get(descriptor)
@@ -12701,6 +12711,23 @@ done
         if not self.stopped:
             self._check_outage_alert()
             _notify("WATCHDOG=1")
+
+    def _handle_drained_placements(self) -> None:
+        """Handle the placement requests of the drain: the last one runs the pass, and the pass answers the others."""
+        drained, self.drained_placements = self.drained_placements, []
+        drained = [item for item in drained if not item.connection.finished
+                   and self.connections.get(item.connection.socket.fileno()) is item.connection]
+        for index, item in enumerate(drained):
+            self.park_placements = index < len(drained) - 1
+            try:
+                replies = self.handle_request(item.request, item.connection)
+            finally:
+                self.park_placements = False
+            for reply in replies:
+                if not item.connection.sending:
+                    self._send(item.connection, reply)
+            if self.stopped:
+                return
 
     def _receive_requests(self, ready: dict[int, ConnectionReadiness], listener_ready: bool) -> None:
         readable = [(descriptor, connection) for descriptor, connection in self.connections.items()
@@ -12795,6 +12822,7 @@ done
         os.close(self.priority_events)
         self.deferred_requests.clear()
         self.parked_placements.clear()
+        self.drained_placements.clear()
         for connection in tuple(self.connections.values()):
             self._close_connection(connection)
         for descriptor in self.watchers:

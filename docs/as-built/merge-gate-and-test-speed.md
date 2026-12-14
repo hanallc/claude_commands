@@ -287,6 +287,8 @@ The gate saves the completed test result before the AWS wait and combines it wit
 A cloud result that reports a time limit ends the gate before it queues a type check.
 
 The AWS controller wait uses `wait.sh` under the original gate PID.
+`wait.sh --pid` treats Linux process states `Z` and `X` as ended.
+If it cannot read `/proc/<pid>/stat`, it uses the result of `kill -0`.
 The gate records its operation and checkout lock descriptors so they stay open during the wait.
 When a gate owns an AWS placement, it saves the original queue request beside the assignment.
 After resume, an AWS decline can use that request to obtain a replacement assignment.
