@@ -5061,6 +5061,8 @@ def _complete_group_part(batch: _GroupBatch, group: merge_group_record.GroupReco
             delete_landed_branch(request, checkpoint_work_branch(request, already_merged=True), published, tip)
         finish_promotion(shared, published)
         group = group.begin(merge_group_record.Step.PROMOTED, tip=tip)
+    # A resumed completion can wake again; the key of the notice collapses the repeat.
+    land_queue.wake_published(group.pinned.production, group.pinned.merge_branch, group.group_id, tip)
     group = group.begin(merge_group_record.Step.COMPLETING, tip=tip)
     _clear_ancestor_holds(frozenset(f"ancestor:{request.commit}" for _, request, _ in rows))
     for member, request, head in rows:
