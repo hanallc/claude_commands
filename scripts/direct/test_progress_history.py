@@ -9776,20 +9776,32 @@ class PublicPhaseHelperTests(unittest.TestCase):
 
     def test_plan_phases_classifies_and_cleans_every_heading_form(self) -> None:
         plan = self.root / "plan.md"
-        for identifier in ("1", "4b", "44al", "14.5", "D0a", "N4", "N4b", "N15", "S1", "M3"):
-            with self.subTest(identifier=identifier):
+        cases = [
+            (identifier, " — ", "", True)
+            for identifier in ("1", "4b", "44al", "14.5", "D0a", "N4", "N4b", "N15", "S1", "M3")
+        ]
+        cases.extend((
+            ("P114", ": ", "", True),
+            ("3", ": ", "", True),
+            ("1", " – ", "", True),
+            ("1", " - ", "", True),
+            ("1", " ", "  · status: todo", False),
+            ("1", ": ", "  · status: todo", False),
+        ))
+        for identifier, separator, status, done in cases:
+            with self.subTest(identifier=identifier, separator=separator, status=status):
                 _ = plan.write_text(
                     "\n".join(
                         (
-                            f"### Phase {identifier} — Archived delivery (`abc1234`)",
+                            f"### Phase {identifier}{separator}First delivery (`abc1234`){status}",
                             "",
                             "### Phase 2 — Finished delivery  · status: done",
                             "",
                             "#### Phase 2 — Duplicate is ignored  · status: done",
                             "",
-                            "### Phase 2 Review",
+                            "### Phase 12 Review",
                             "",
-                            "### Phase 3 — Live delivery  · status: todo",
+                            "### Phase 5 — Live delivery  · status: todo",
                             f"**Depends on:** {identifier}, 2, N, Review",
                             "",
                             "### Phase N — Template",
@@ -9801,14 +9813,13 @@ class PublicPhaseHelperTests(unittest.TestCase):
                     encoding="utf-8",
                 )
 
-                self.assertEqual(
-                    plan_history.plan_phases(plan),
-                    [
-                        {"id": identifier, "title": "Archived delivery", "done": True},
-                        {"id": "2", "title": "Finished delivery", "done": True},
-                        {"id": "3", "title": "Live delivery", "done": False, "depends_on": (identifier, "2")},
-                    ],
-                )
+                phases, duplicates = plan_history.plan_phase_details(plan)
+                self.assertEqual(phases, [
+                    {"id": identifier, "title": "First delivery", "done": done},
+                    {"id": "2", "title": "Finished delivery", "done": True},
+                    {"id": "5", "title": "Live delivery", "done": False, "depends_on": (identifier, "2")},
+                ])
+                self.assertEqual(duplicates, ["2"])
 
     def test_plan_phases_preserves_descriptive_parentheticals(self) -> None:
         plan = self.root / "plan.md"

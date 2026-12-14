@@ -39,10 +39,10 @@ PHASE_HEADING_PATTERN = re.compile(
     re.MULTILINE,
 )
 PHASE_STATUS_PATTERN = re.compile(r"·[ \t]*status:[ \t]*(?P<status>todo|done)\b")
-# `### Phase 12 Review` sits at the same heading level as a phase but is a
-# section inside one. A real phase heading always names a title after an
-# em-dash separator.
-PHASE_TITLE_PATTERN = re.compile(r"^[ \t]*[—–-][ \t]*\S")
+# `### Phase 12 Review` is a section within a phase.
+# A phase heading needs a status marker or a separator followed by a title.
+PHASE_TITLE_SEPARATOR = r"^[ \t]*[:—–-][ \t]*"
+PHASE_TITLE_PATTERN = re.compile(rf"{PHASE_TITLE_SEPARATOR}\S")
 
 
 class PlanPhase(TypedDict):
@@ -200,16 +200,13 @@ def plan_phase_details(plan_path: Path) -> tuple[list[PlanPhase], list[str]]:
     for index, match in enumerate(headings):
         rest = match.group("rest")
         status_match = PHASE_STATUS_PATTERN.search(rest)
-        # `### Phase 12 Review` and its like are sections, not phases.
-        if status_match is None and not PHASE_TITLE_PATTERN.match(rest):
-            continue
         identifier = match.group("id")
         if identifier in seen:
             duplicates.append(identifier)
             continue
         seen.add(identifier)
         title_text = rest if status_match is None else rest[: status_match.start()]
-        title_text = re.sub(r"^[ \t]*[—–-][ \t]*", "", title_text, count=1)
+        title_text = re.sub(PHASE_TITLE_SEPARATOR, "", title_text, count=1)
         title = re.sub(
             r"[ \t]+\((?:commit[ \t]+)?(?:`[0-9a-fA-F]{7,40}`|[0-9a-fA-F]{7,40})\)[ \t]*$",
             "",
