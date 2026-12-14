@@ -450,6 +450,8 @@ Each member stores elapsed seconds for the row operation, move request claim, an
 The member keeps the first result for each step when the batch checks the row again.
 The first signal time measures the stop attempt through successful SIGTERM.
 The confirmed exit time measures from SIGTERM until the stop confirms exit.
+A local scheduled group move also records the elapsed time from its trigger to each SIGTERM and confirmed exit.
+The same monotonic clock measures these times across the batch handoff.
 The writer uses its next progress write to save these times.
 The clock is monotonic. A record can omit any step that the writer did not reach or measure.
 The reader accepts records without `step_times`.

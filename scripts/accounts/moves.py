@@ -1599,6 +1599,8 @@ class MoveStep(Enum):
     CLAIM = "claim"
     FIRST_SIGNAL = "first_signal"
     CONFIRMED_EXIT = "confirmed_exit"
+    TRIGGER_TO_SIGNAL = "trigger_to_signal"
+    TRIGGER_TO_EXIT = "trigger_to_exit"
 
 
 @dataclass(frozen=True)

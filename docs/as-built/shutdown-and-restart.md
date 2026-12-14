@@ -405,7 +405,13 @@ A hand move starts its `move.stuck_seconds` timer when it first records a held r
 A detached hand move requires the parent's monotonic deadline from `--move-deadline`.
 If the parent finds no held row, it sets the deadline at handoff.
 A detached automatic move takes no deadline.
-The child takes every claim before it confirms readiness. The parent cleans up untaken claims if the handoff fails.
+The child takes transferred hand move claims before it confirms readiness.
+The parent cleans up untaken hand move claims if the handoff fails.
+A local scheduled group move hands off the batch before it takes member locks or claims.
+The child takes the batch record before it confirms readiness.
+It locks and claims one member, then checks its source and sends SIGTERM before it takes the next member.
+A member that cannot stop does not delay other members.
+The batch confirms all stops before it starts sessions on the target.
 On the Mac, the child waits for the parent to acknowledge readiness before it starts a move.
 If a hand move includes a held row and the caller, the parent transfers the batch before it reads source accounts.
 The child starts the watch when it records a held row and keeps the parent's deadline.
