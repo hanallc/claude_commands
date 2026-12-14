@@ -386,6 +386,32 @@ class FinishedFolderTests(unittest.TestCase):
                                worktree=staff.PresentWorktree(local_machine(), source))
             self.assertNotIn(f"{path} (sweep, expired build folder)", self.sweep())
 
+    def git_worktree(self, source: Path, *, ahead: bool) -> None:
+        def git(*args: str) -> None:
+            _ = subprocess.run(["git", "-C", str(source), "-c", "user.name=proof", "-c", "user.email=proof@invalid",
+                                *args], check=True, capture_output=True, timeout=30)
+
+        git("init", "-q")
+        _ = (source / ".git/info/exclude").write_text("target\n")
+        git("commit", "-q", "--allow-empty", "-m", "on main")
+        git("update-ref", "refs/remotes/origin/main", "HEAD")
+        if ahead:
+            git("commit", "-q", "--allow-empty", "-m", "not on main")
+
+    def test_expired_output_of_a_worktree_with_commits_outside_main_stays(self) -> None:
+        # The 17:15 HKT sweep of Dec 14 listed tonnage/p5 and praxis/p11 while their worktrees had unmerged commits.
+        source, path = self.old_output()
+        self.git_worktree(source, ahead=True)
+        printed = self.sweep()
+        self.assertNotIn(f"{path} (sweep, expired build folder)", printed)
+        self.assertIn(f"kept {str(path)!r}: {checkout_safety.WorktreeKeepReason.AWAITING_MAIN.value}", printed)
+        self.assertTrue(path.is_dir())
+
+    def test_expired_output_of_a_worktree_on_main_is_listed(self) -> None:
+        source, path = self.old_output()
+        self.git_worktree(source, ahead=False)
+        self.assertIn(f"{path} (sweep, expired build folder)", self.sweep())
+
     def test_expired_output_without_a_process_or_staff_home_is_listed(self) -> None:
         _source, path = self.old_output()
         platforms = ("linux", "darwin") if sys.platform == "linux" else ("darwin",)
