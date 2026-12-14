@@ -156,21 +156,37 @@ class BoundDirectorLifecycleTests(unittest.TestCase):
             selected = (accounts.CodexWorkersAccount("codex1", owner.home.path) if family == "codex"
                         else accounts.NamedAccount("claude2", owner.home.path))
             receipt = herdr.PromptSubmitted(datetime.now(UTC))
-            submitted = herdr.AgentLaunched("w1:p2", receipt)
-            director_pane = add_unit.VerifiedDirectorPane(herdr.HerdrPlace("fixture", "w1:p2"),
-                                                   herdr.SessionTranscript(owner.home.path, owner.current_session))
+            place = herdr.HerdrPlace("fixture", "w1:p2")
+            submitted = herdr.AgentLaunched(place.pane, receipt)
+            terminal = "director-terminal"
+            generation = herdr.AgentProcessIdentity(4242, 123)
+            native = herdr.NativeAgentProcess(herdr.EnvironmentThread(owner.current_session), "fixture-start", {})
+            entry = pane_launch.launch(place.pane, owner.current_session, str(case.child_tree),
+                                       {"CODEX_HOME": str(owner.home.path)}, ["codex"], kind="codex")
+            entry.update(pid=generation.pid, proc_start=native.started)
+            director_pane = add_unit.VerifiedCodexLaunch(
+                place, herdr.SessionTranscript(owner.home.path, owner.current_session), entry, ["codex"])
+            pane_row = herdr.PaneIdentity(pane_id=place.pane, terminal_id=terminal, workspace_id="w1",
+                                          label=name, session_id=owner.current_session)
             configuration = models_registry.launch_snapshot()
             resolved_profile = models_registry.resolve_owned_profile(
                 models_registry.resolve_profile_owner("showrunner", promoted.id, staff.snapshot()), configuration)
             with (mock.patch.object(herdr, "start_server"),
                   mock.patch.object(herdr, "shared_session", return_value="fixture"),
                   mock.patch.object(herdr, "launch_agent", return_value=submitted) as launch,
+                  mock.patch.object(herdr.Herdr, "panes", return_value=[pane_row]),
+                  mock.patch.object(herdr.Herdr, "pane_agent_process", return_value=generation) as process,
+                  mock.patch.object(herdr, "native_process", return_value=native),
                   mock.patch.object(add_unit, "verify_codex_director", return_value=director_pane),
-                  mock.patch.object(add_unit, "submit_codex_director", return_value=receipt)):
+                  mock.patch.object(add_unit, "submit_codex_director", return_value=receipt) as submit):
                 _ = add_showrunner.launch(read_production(promoted), "", "", promoted.current_session,
                                           case.child_tree, selected, retained_owner=promoted,
                                           before_prompt=lambda transcript: self.assertEqual(transcript, director_pane.transcript),
                                           configuration=configuration, profile=resolved_profile)
+            if family == "codex":
+                process.assert_called_once_with(place.pane, terminal)
+                self.assertEqual(submit.call_args.kwargs["claimed_recipient"], herdr.ClaimedPromptRecipient(
+                    terminal, herdr.PromptRecipientProcess(generation.pid, native.started), generation))
             self.assertEqual(launch.call_args.kwargs["kind"], family)
             environment = cast(dict[str, str], launch.call_args.args[4])
             self.assertEqual(environment[phase_reservation.SESSION_ENVIRONMENT], source.current_session)
