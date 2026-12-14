@@ -510,6 +510,13 @@ Phase 5 connects the endpoint and its recovery. This phase changes the live page
 2. `agents status` and the Roles table show a test kind under its own kind name, never under a real kind.
 3. Group move (`accounts.py:3863`), group set-model (`set_model.py:85`, `:626`), automatic moves (`refusal_watch.py:1470`, `:1523`) and broadcast (`broadcast.py:241`) select no test kind.
 4. The unit watchdog treats a test unit by its own kind.
+5. brain's Phase 13 points (Dec 14 23:49 HKT), closed in the joint 12+13+14 tip:
+   1. Mixed move: a real move never waits for or reports a test row (`stop_resume.py:5800-5806`, `:5865`, `:6007`). Prove with a test that no real group batch holds a test row.
+   2. `accounts.py:2091` and `claude_worker.py:170` select the staff row by its kind, not by the `i1716-` name start.
+   3. Remove the test key from the status and roster data (`role_map.py:630-631`, `status_entry.py:135`, `roster.py:1683`).
+   4. Rollback (`stop_resume.py:2026`) resumes a test member on its old account: state the intent and why, or route it to the test route.
+   5. Put back the live pin proofs in `test_models_registry.py:597-632` and `:1015-1020` beside the test pin cases. Add a test for a test worker with no known role (`accounts.py:2098-2102`).
+   6. Add the command that sets the `groups.json` test key (for nate's go). No hand edit.
 
 **Acceptance gate:** One test for each path in specs 1–4, and the affected gate.
 
