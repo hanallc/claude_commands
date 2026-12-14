@@ -660,6 +660,34 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         _ = self.wait_bump_result(tip)
         self.assertEqual(finished, [False])
 
+    def test_an_item_mismatch_at_the_merge_returns_the_bump_claim(self) -> None:
+        # sdlc, Dec 15: a main red fix bump stopped at its merge for an item mismatch, and take-bump ran it again.
+        from scripts.production import merge_records
+
+        self.prepare_bump_gate(red=False, blocked=False)
+        self.production_doc()
+        finished: list[bool] = []
+
+        @final
+        class Claim(land_queue.BumpExecution):
+            @override
+            def finish(self, *, refused: bool = False) -> None:
+                finished.append(refused)
+
+        @contextmanager
+        def held(claim_id: str, _arguments: list[str]) -> Generator[land_queue.BumpExecution]:
+            yield Claim(claim_id, ("example", "production"))
+
+        start = self.git("rev-parse", "production", cwd=self.origin)
+        conflict = merge_records.DeliveryItemConflict("546a8f9786 names L2451, but --list-item is L1716")
+        with (mock.patch.object(land_queue, "run_bump_claim", side_effect=held),
+              mock.patch.object(merge_checkpoint, "request_items", side_effect=conflict)):
+            result = self.run_checkpoint(self.checkpoint(), "--bump", "--bump-claim", "c" * 64)
+        self.assertEqual(result.process.returncode, 1, result.process.stdout + result.process.stderr)
+        self.assertIn("merge: held", result.process.stdout)
+        self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), start)
+        self.assertEqual(finished, [True])
+
     def assert_promotion_releases_lock_before_notices_and_mac(self, *, handoff: bool) -> None:
         self.promotions = str(self.promote) + ", mac " + str(self.root / "mac-installed")
         self.production_doc()
