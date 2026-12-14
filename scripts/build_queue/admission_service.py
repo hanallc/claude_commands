@@ -2134,7 +2134,105 @@ def _file_stamp(path: Path) -> _FileStamp:
 def _global_git_configs() -> tuple[Path, ...]:
     home = Path.home()
     xdg = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
-    return home / ".gitconfig", xdg / "git" / "config", Path("/etc/gitconfig")
+    named = tuple(Path(os.environ[name]) for name in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM") if os.environ.get(name))
+    return home / ".gitconfig", xdg / "git" / "config", Path("/etc/gitconfig"), *named
+
+
+@dataclass
+class _GitConfigFacts:
+    """The facts of the Git config files that a repository identity read depends on."""
+    includes: list[Path] = field(default_factory=list)
+    origins: list[str] = field(default_factory=list)
+    rewrites: list[tuple[str, str]] = field(default_factory=list)
+
+
+_SECTION = re.compile(r'^\[\s*([A-Za-z0-9.-]+)(?:\s+"((?:[^"\\]|\\.)*)")?\s*\]')
+
+
+def _config_value(text: str) -> str:
+    value = text.strip()
+    if value.startswith('"'):
+        return value[1:].split('"', 1)[0]
+    return re.split(r"\s[#;]", value, maxsplit=1)[0].strip()
+
+
+def _read_git_config(path: Path, facts: _GitConfigFacts) -> None:
+    """Add the include paths, the origin URLs and the URL rewrites of one config file.
+
+    Every conditional include counts, so the files are a superset of what Git reads.
+    """
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return
+    section, subsection = "", ""
+    for line in lines:
+        text = line.strip()
+        match = _SECTION.match(text)
+        if match is not None:
+            name = match.group(1).lower()
+            section, _, dotted = name.partition(".")
+            subsection = match.group(2) if match.group(2) is not None else dotted
+            text = text[match.end():].strip()
+        key, equals, value = text.partition("=")
+        key = key.strip().lower()
+        if not equals or not key:
+            continue
+        value = _config_value(value)
+        if section in ("include", "includeif") and key == "path" and value:
+            included = Path(value).expanduser()
+            facts.includes.append(included if included.is_absolute() else path.parent / included)
+        elif section == "remote" and subsection == "origin" and key == "url":
+            facts.origins.append(value)
+        elif section == "url" and key == "insteadof" and subsection:
+            facts.rewrites.append((value, subsection))
+
+
+def _read_git_configs(paths: Iterable[Path], files: set[Path], facts: _GitConfigFacts) -> None:
+    pending = list(paths)
+    while pending:
+        path = pending.pop()
+        if path in files:
+            continue
+        files.add(path)
+        start = len(facts.includes)
+        _read_git_config(path, facts)
+        pending.extend(facts.includes[start:])
+
+
+def _identity_files(worktree: str) -> set[Path]:
+    """Name every file that a repository identity read of this worktree depends on, without a Git process.
+
+    The files are the checkout link, each repository config with its includes, the alternates file,
+    and the same files of each lender and each local origin.
+    """
+    files: set[Path] = {Path(worktree) / ".git"}
+    global_facts = _GitConfigFacts()
+    _read_git_configs(_global_git_configs(), files, global_facts)
+    common = repository.git_common_dir(worktree)
+    pending: list[tuple[str, str]] = [] if common is None else [(common, worktree)]
+    seen: set[str] = set()
+    while pending:
+        common, directory = pending.pop()
+        if common in seen:
+            continue
+        seen.add(common)
+        shared = Path(common)
+        files.add(shared / repository.ALTERNATES_FILE)
+        facts = _GitConfigFacts(rewrites=list(global_facts.rewrites))
+        _read_git_configs((shared / "config", shared / "config.worktree"), files, facts)
+        lender = repository.borrowed_git_dir(common)
+        if lender is not None:
+            pending.append((lender, str(Path(lender).parent)))
+        origins = set(facts.origins)
+        origins.update(base + origin.removeprefix(prefix) for origin in facts.origins
+                       for prefix, base in facts.rewrites if prefix and origin.startswith(prefix))
+        for origin in origins:
+            for base in {directory, str(shared.parent)}:
+                source = repository.local_origin_git_dir(origin, base)
+                if source is not None:
+                    pending.append((source, str(Path(source).parent)))
+    return files
 
 
 @dataclass(frozen=True)
@@ -2147,7 +2245,7 @@ class _SavedIdentity[T]:
 class RepositoryIdentities:
     """Keep the repository identity of each worktree for the service life.
 
-    Each read starts Git processes. A changed checkout link or Git config file reads it again.
+    Each read starts Git processes. A change in any file the read depends on reads it again.
     """
 
     def __init__(self) -> None:
@@ -2157,9 +2255,7 @@ class RepositoryIdentities:
 
     @staticmethod
     def _paths(worktree: str) -> tuple[Path, ...]:
-        common = repository.git_common_dir(worktree)
-        shared = () if common is None else (Path(common) / "config", Path(common) / "config.worktree")
-        return (Path(worktree) / ".git", *shared, *_global_git_configs())
+        return tuple(sorted(_identity_files(worktree)))
 
     def _read[T](self, saved: dict[str, _SavedIdentity[T]], worktree: str, read: Callable[[], T]) -> T:
         with self.lock:
