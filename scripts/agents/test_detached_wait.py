@@ -1,5 +1,6 @@
 """Check the shell waiter's memory, module budgets, and result recovery."""
 
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ from unittest.mock import patch
 
 from scripts.agents import detached_run_process, detached_run_record, detached_runs
 from scripts.agents.detached_wait_test_support import private_waiter
+from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib import conf, module_budget, process_group, process_start
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.process_supervisor import launch
@@ -29,6 +31,12 @@ from scripts.production.staff_test_support import fixture_member, isolated_staff
 SCRIPT = Path(detached_runs.__file__).resolve()
 CONFIG = SCRIPT.parents[2] / "config/detached_runs.conf"
 
+
+@dataclass(frozen=True)
+class _Waiter:
+    """The detached waiter process that a start command left behind."""
+
+    pid: int
 
 
 class DetachedWaitTests(unittest.TestCase):
@@ -324,3 +332,8 @@ wait
                     self.assertEqual(module_budget.extra_modules(start_modules, detached_runs.START_MODULES), [])
                     count = sum(module.startswith("scripts.") for module in start_modules)
                     print(f"start: {count} repo modules")
+                # The waiter writes its record and log after the command ends; wait for it before cleanup.
+                path, = (root / detached_runs.DETACHED_RUNS_DIR).glob("*.json")
+                waiter = _Waiter(detached_run_record.read_detached_record(path)["pid"])
+                wait_until(lambda: not detached_run_process.supervises(waiter.pid, path), path.parent,
+                           processes=(waiter,))
