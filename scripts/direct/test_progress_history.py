@@ -2975,6 +2975,26 @@ print('two homes isolated; recorder lock retained; caller restored')
         remaining, = checkpoint_store.read_all(state)[0]
         self.assertEqual(remaining.phase, "7")
 
+    def test_void_restores_the_repeat_checkpoint_only_after_the_phase_drop(self) -> None:
+        run = self.covered_wait_phase("checkpoint-void-repeat", unit_owned=True)
+        directory = self.root / "stall-watch"
+        commit = self.fixture_commit("Repeat checkpoint")
+        args = ("checkpoint", "--session-dir", str(run), "--phase", "6", "--commit", commit)
+        void = ("void-checkpoint", "--session-dir", str(run), "--reason", "Correct the checkpoint", "--event-id")
+        first = self.run_command(*args, at=1020)
+        self.finish_numbered_phase(run, 1030, "--phase-id", "6")
+        self.start_numbered_phase(run, "6", 1040)
+        second = self.run_command(*args, at=1050)
+        self.assertEqual([item.event_id for item in checkpoint_store.read_all(directory)[0]], [second])
+        _ = self.run_command(*void, second, at=1060)
+        self.assertEqual([item.event_id for item in checkpoint_store.read_all(directory)[0]], [first])
+        _ = self.run_command("drop-phase", "--session-dir", str(run), "--phase-id", "6",
+                             "--reason", "Remove this phase", at=1070)
+        self.start_numbered_phase(run, "6", 1080)
+        third = self.run_command(*args, at=1090)
+        _ = self.run_command(*void, third, at=1100)
+        self.assertEqual(checkpoint_store.read_all(directory), ([], []))
+
     def test_checkpoint_checks_a_moved_working_dir_in_its_current_folder(self) -> None:
         session = self.start_run("moved-checkpoint", 1000, unit_owned=True)
         self.start_numbered_phase(session, "6", 1010)

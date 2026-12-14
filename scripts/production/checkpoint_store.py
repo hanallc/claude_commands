@@ -9,7 +9,7 @@ import os
 import re
 import stat
 from pathlib import Path
-from collections.abc import Generator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from typing import NamedTuple, cast
 
@@ -29,6 +29,7 @@ class Checkpoint(NamedTuple):
     event_id: str
     seen_tick: int | None = None
     reported: float | None = None
+    send_key: str | None = None
 
 
 def _text(fields: Mapping[str, object], key: str) -> str:
@@ -74,12 +75,15 @@ def _read(path: Path) -> Checkpoint | None:
                             {"phase_id": fields["phase"], "checkpoint_commit": fields["commit"],
                              "timestamp_epoch": fields["time"], "event_id": fields["event_id"]},
                             Path(_text(fields, "repository")))
-    tick, reported = fields.get("seen_tick"), fields.get("reported")
+    tick, reported, send_key = fields.get("seen_tick"), fields.get("reported"), fields.get("send_key")
     if tick is not None and type(tick) is not int:
         raise ValueError("invalid checkpoint tick")
+    if send_key is not None and (not isinstance(send_key, str) or not send_key):
+        raise ValueError("invalid checkpoint send key")
     if path != checkpoint_path(path.parent.parent, checkpoint.unit_id, checkpoint.phase, checkpoint.commit):
         raise ValueError("checkpoint does not match its path")
-    return checkpoint._replace(seen_tick=tick, reported=None if reported is None else finite_timestamp(reported))
+    return checkpoint._replace(seen_tick=tick, reported=None if reported is None else finite_timestamp(reported),
+                               send_key=send_key)
 
 
 def _encode(checkpoint: Checkpoint) -> str:
@@ -106,7 +110,7 @@ def save(state_dir: Path, checkpoint: Checkpoint, *, only_if_absent: bool = Fals
         if previous is not None:
             if (previous.time, previous.event_id) >= (checkpoint.time, checkpoint.event_id):
                 return False
-            checkpoint = checkpoint._replace(reported=previous.reported)
+            checkpoint = checkpoint._replace(reported=previous.reported, send_key=previous.send_key)
         write_text_atomic(path, _encode(checkpoint))
         return True
 
@@ -127,14 +131,20 @@ def update(state_dir: Path, expected: Checkpoint, replacement: Checkpoint | None
         return True
 
 
-def remove_void(state_dir: Path, unit_id: str, event: Mapping[str, object]) -> None:
+def replace_void(state_dir: Path, unit_id: str, event: Mapping[str, object],
+                 latest: Callable[[], Checkpoint | None]) -> None:
     path = checkpoint_path(state_dir, unit_id, _text(event, "phase_id"), _text(event, "checkpoint_commit"))
     if not path.parent.exists():
         return
     with _locked(path.parent):
         previous = _read(path)
         if previous is not None and previous.event_id == event.get("event_id"):
-            path.unlink()
+            replacement = latest()
+            if replacement is None:
+                path.unlink()
+            else:
+                write_text_atomic(path, _encode(replacement._replace(reported=previous.reported,
+                                                                    send_key=previous.send_key)))
 
 
 def remove_phase(state_dir: Path, unit_id: str, event: Mapping[str, object]) -> None:

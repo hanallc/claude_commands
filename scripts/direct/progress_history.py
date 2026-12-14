@@ -7123,7 +7123,12 @@ def _checkpoint_file(state: dict[str, object], event: dict[str, object], *,
     try:
         directory = stall_watch_state_dir()
         if void:
-            checkpoint_store.remove_void(directory, unit_id, event)
+            from scripts.production.stranded_checkpoints import latest_checkpoint
+
+            phase = pass_recorder.string(event.get("phase_id"))
+            commit = pass_recorder.string(event.get("checkpoint_commit"))
+            checkpoint_store.replace_void(directory, unit_id, event,
+                                          lambda: latest_checkpoint(unit_id, phase, commit))
         elif event.get("event_type") == "phase_dropped":
             checkpoint_store.remove_phase(directory, unit_id, event)
         else:
