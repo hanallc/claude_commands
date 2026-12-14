@@ -18,7 +18,7 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator, Iterable, Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from copy import deepcopy
@@ -262,6 +262,34 @@ class AutoMoveRule:
     def from_entry(cls, entry: next_moves.ClaudeGroupMove) -> AutoMoveRule:
         return cls(entry.id, entry.group, entry.to, LeftAtMost(entry.at_percent, entry.hold_mode, entry.measure),
                    entry.fallback_targets, entry.at_reset)
+
+
+@dataclass(frozen=True)
+class WeeklyLimitMove:
+    rule: AutoMoveRule
+    selection: GroupSelection
+    preparation: moves.MovePreparation
+
+
+def _auto_move_heads(rules: Iterable[AutoMoveRule | UnreadableNextMoveLog]) -> dict[accounts.ClaudeGroup, AutoMoveRule]:
+    heads: dict[accounts.ClaudeGroup, AutoMoveRule] = {}
+    for rule in rules:
+        if isinstance(rule, AutoMoveRule):
+            _ = heads.setdefault(rule.group, rule)
+    return heads
+
+
+def _current_weekly_limit(event: TranscriptRefusal | ProofRefusal, selection: GroupSelection,
+                          source_dir: Path, now: datetime, stale_after: timedelta) -> bool:
+    if (not isinstance(event, TranscriptRefusal) or event.window != refusals.KnownWindow("weekly")
+            or not isinstance(event.family, refusals.AllModels) or CLAUDE_LIMIT_PHRASES[1] not in event.text.casefold()
+            or not isinstance(selection.account, str) or accounts.claude_config_label(source_dir) != selection.account):
+        return False
+    at = event.refused_at.at
+    selected_at = selection.transition.at if isinstance(selection.transition, accounts.GroupTransition) else None
+    if at > now or selected_at is not None and at < selected_at:
+        return False
+    return now < event.reset.at if isinstance(event.reset, refusals.KnownReset) else now - at <= stale_after
 
 
 @dataclass(frozen=True)
@@ -1088,7 +1116,7 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
     state = _load_state()
     original_state = deepcopy(state)
     configured = read_auto_move_rules() if not proof_group else ()
-    pending_groups = {rule.group for rule in configured if isinstance(rule, AutoMoveRule)}
+    heads = _auto_move_heads(configured)
     entries = moves.read_moves()
     ended = {entry["move_id"] for entry in entries if entry["kind"] == "wait ended"}
     for entry in entries:
@@ -1142,6 +1170,7 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
         refresh_usage()
         now = max(now, datetime.now(timezone.utc))
     waiting_groups: set[accounts.ClaudeGroup] = set()
+    weekly_limits: dict[accounts.ClaudeGroup, WeeklyLimitMove] = {}
     tick_logins = frozenset(identity.login.casefold() for session in owners
         if isinstance(detected[session["session_id"]], TranscriptRefusal)
         if isinstance(identity := accounts.account_identity(Path(session.get("config_dir", str(accounts.main_config_dir())))),
@@ -1172,7 +1201,7 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
     # A short reset wait applies to the whole group.
     for session in owners:
         group_name = owner_groups.get(session["session_id"], "ungrouped")
-        if group_name == "ungrouped" or group_name in pending_groups:
+        if group_name == "ungrouped" or group_name in heads:
             continue
         if group_name in unconfigured:
             if group_name not in reported_unconfigured:
@@ -1222,7 +1251,8 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
         if (group_name in unconfigured
                 and not (previous and previous["entry_id"] == refusal.entry_id and previous["state"] == "waited")):
             continue
-        login = accounts.claude_login(Path(session.get("config_dir", str(accounts.main_config_dir()))))
+        source_dir = Path(session.get("config_dir", str(accounts.main_config_dir())))
+        login = accounts.claude_login(source_dir)
         if previous and previous["entry_id"] == refusal.entry_id and "refusal" in previous:
             account_refusal = _first_refusal(previous["refusal"])
         else:
@@ -1273,7 +1303,14 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
         if isinstance(refusal, TranscriptRefusal):
             refusing_logins.add(login.casefold())
         subject = session_id + ": " + session["name"]
-        pending_head = group_name in pending_groups
+        head = heads.get(group_name) if group_name != "ungrouped" else None
+        if (head is not None and isinstance(head.at_reset, next_moves.NoTargetReset)
+                and login and login.casefold() == account_refusal.login.casefold()
+                and _current_weekly_limit(refusal, selection_checks[head.group], source_dir, now, stale_after)):
+            weekly_limits[head.group] = WeeklyLimitMove(
+                head, selection_checks[head.group], moves.MovePreparation(trigger_started, dict(step_times)))
+            continue
+        pending_head = head is not None
         if (isinstance(wait_reset, refusals.KnownReset) and (pending_head
                 or isinstance(window, refusals.KnownWindow) and window.name == "five_hour"
                 and timedelta(0) < wait_reset.at - now < reset_wait)):
@@ -1454,7 +1491,8 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
                 _save_state(state)
     if not proof_group:
         before_rules = dict(selected_groups)
-        lines.extend(run_auto_moves(now, dry_run=dry_run, moved_groups=frozenset(moved_groups | busy_groups), account_config=account_config))
+        lines.extend(run_auto_moves(now, dry_run=dry_run, moved_groups=frozenset(moved_groups | busy_groups),
+                                    account_config=account_config, weekly_limits=tuple(weekly_limits.values())))
         if not dry_run:
             selected_groups = accounts.group_accounts()
             moved_groups.update(group for group in accounts.CLAUDE_GROUPS
@@ -1941,7 +1979,7 @@ _READ_LOCAL_AUTO_MOVE_SOURCES = ReadLocalAutoMoveSources()
 def _check_auto_move(rule: AutoMoveRule, selection: GroupSelection, observed_at: datetime,
                      hold: HoldStarted | NoActiveAutoHold, now: datetime, account_config: conf.ConfigRead,
                      *, dry_run: bool, moved_groups: frozenset[accounts.ClaudeGroup],
-                     source_readings: AutoMoveSourceReadings) -> AutoMoveCheck:
+                     source_readings: AutoMoveSourceReadings, weekly_limit: bool) -> AutoMoveCheck:
     if selection.account == rule.to:
         return AutoMoveCheck(AutoMoveTargetSelected(), NoActiveAutoHold())
     if isinstance(selection.account, accounts.GroupNotConfigured) or rule.group in moved_groups:
@@ -1949,6 +1987,8 @@ def _check_auto_move(rule: AutoMoveRule, selection: GroupSelection, observed_at:
     if isinstance(rule.at_reset, next_moves.TargetReset):
         if now < rule.at_reset.at:
             return AutoMoveCheck(AutoMoveNotDue(), NoActiveAutoHold())
+        return _chosen_auto_move(rule, selection.account, now, account_config, NoActiveAutoHold(), dry_run=dry_run)
+    if weekly_limit:
         return _chosen_auto_move(rule, selection.account, now, account_config, NoActiveAutoHold(), dry_run=dry_run)
     stale_after = timedelta(minutes=account_config.whole("usage_stale_minutes"))
     if isinstance(source_readings, ReadLocalAutoMoveSources):
@@ -1989,7 +2029,8 @@ def _chosen_auto_move(rule: AutoMoveRule, account: str, now: datetime, account_c
 
 def _apply_auto_move_check(rule: AutoMoveRule, selection: GroupSelection, check: AutoMoveCheck,
                            state: WatchState, now: datetime, account_config: conf.ConfigRead,
-                           claim: accounts.GroupSelectionClaim | PreviewSelection, trigger_started: float) -> list[str]:
+                           claim: accounts.GroupSelectionClaim | PreviewSelection, preparation: moves.MovePreparation,
+                           *, weekly_limit: bool) -> list[str]:
     action = check.action
     dry_run = isinstance(claim, PreviewSelection)
     before = deepcopy(state)
@@ -2016,8 +2057,7 @@ def _apply_auto_move_check(rule: AutoMoveRule, selection: GroupSelection, check:
             return [f"{rule.group}: {why}; would move from {selection.account} to {action.to}"]
         discovery_started = monotonic()
         members = _action_group_members()
-        preparation = moves.MovePreparation(trigger_started, {
-            moves.MoveStep.MEMBER_DISCOVERY: monotonic() - discovery_started})
+        preparation = preparation.with_step(moves.MoveStep.MEMBER_DISCOVERY, monotonic() - discovery_started)
         destination = accounts.NamedAccount(action.to, accounts.account_dir(action.to))
         checked_at = datetime.now(timezone.utc)
         admission = accounts.move_target_sign_in(destination, checked_at)
@@ -2029,7 +2069,11 @@ def _apply_auto_move_check(rule: AutoMoveRule, selection: GroupSelection, check:
         if isinstance(admission, accounts.MoveRefused):
             lines = [_record_blocked_head(state, rule, TargetPreparationRefused(admission.reason), checked_at, False)]
         else:
-            return _start_scheduled_move(rule, action, selection.account, members, state, now, claim, why, preparation)
+            trigger = (f"{selection.account} reached its weekly limit" if weekly_limit else
+                       f"{rule.to} reset" if isinstance(rule.at_reset, next_moves.TargetReset) else
+                       f"{selection.account} at {next_moves.format_next_move_threshold(rule.when.percent, rule.when.measure)}")
+            return _start_scheduled_move(rule, action, selection.account, members, state, now, claim, why, preparation,
+                                         trigger=trigger)
     if not dry_run and state != before:
         _save_state(state)
     return lines
@@ -2041,7 +2085,8 @@ def _scheduled_batch_id(rule: AutoMoveRule) -> str:
 
 def _start_scheduled_move(rule: AutoMoveRule, action: AutoMoveRule, source: str,
                           members: Mapping[accounts.ClaudeGroup, list[accounts.LiveGroupMember]], state: WatchState, now: datetime,
-                          claim: accounts.GroupSelectionClaim, why: str, preparation: moves.MovePreparation) -> list[str]:
+                          claim: accounts.GroupSelectionClaim, why: str, preparation: moves.MovePreparation, *,
+                          trigger: str) -> list[str]:
     startup = moves.HandMoveWait(rule.group, action.to, moves.MoveInitiator.AUTOMATIC, _scheduled_batch_id(rule))
     with ExitStack() as startup_scope:
         try:
@@ -2058,8 +2103,6 @@ def _start_scheduled_move(rule: AutoMoveRule, action: AutoMoveRule, source: str,
         if transition is None:
             return [f"{rule.group}: {moves.USER_STOP_REASON}"]
         ids = tuple(member.session_id for member in members.get(rule.group, ()))
-        trigger = (f"{rule.to} reset" if isinstance(rule.at_reset, next_moves.TargetReset) else
-                   f"{source} at {next_moves.format_next_move_threshold(rule.when.percent, rule.when.measure)}")
         with moves.use_move_preparation(preparation):
             outcomes = accounts.move_sessions(ids, action.to, why=trigger, cause="auto",
                                               intent=moves.SelectedGroupMove(rule.group, transition.move_id, startup.batch_id)) if ids else ()
@@ -2103,6 +2146,7 @@ def _replay_auto_moves(rules: list[AutoMoveRule], state: WatchState, now: dateti
 
 
 def _run_auto_moves_locked(now: datetime, *, source_readings: AutoMoveSourceReadings, dry_run: bool = False,
+                   weekly_limits: tuple[WeeklyLimitMove, ...] = (),
                    moved_groups: frozenset[accounts.ClaudeGroup] = NO_MOVED_GROUPS, account_config: conf.ConfigRead | accounts.ReadCurrentAccountSettings = accounts.CURRENT_ACCOUNT_SETTINGS) -> list[str]:
     """Apply log entries after the refusal pass while holding the log lock."""
     account_config = accounts.read_account_settings(account_config)
@@ -2119,9 +2163,7 @@ def _run_auto_moves_locked(now: datetime, *, source_readings: AutoMoveSourceRead
     lines = [rule.reason for rule in configured if isinstance(rule, UnreadableNextMoveLog)]
     state = _load_state()
     original = deepcopy(state)
-    heads: dict[accounts.ClaudeGroup, AutoMoveRule] = {}
-    for rule in rules:
-        _ = heads.setdefault(rule.group, rule)
+    heads = _auto_move_heads(rules)
     head_ids = {rule.entry_id for rule in heads.values()}
     for hold_ids in (state.get("auto_move_holds", {}), state.get("auto_move_notices", {})):
         for entry_id in set(hold_ids) - head_ids:
@@ -2135,12 +2177,15 @@ def _run_auto_moves_locked(now: datetime, *, source_readings: AutoMoveSourceRead
         selection = _read_group_selection(rule.group)
         observed_at = datetime.now(timezone.utc)
         hold = _current_saved_hold(state.get("auto_move_holds", {}), rule, selection)
-        trigger_started = monotonic()
+        limit = next((limit for limit in weekly_limits if limit.rule == rule and limit.selection == selection), None)
+        preparation = limit.preparation if limit is not None else moves.MovePreparation(monotonic())
         check = _check_auto_move(rule, selection, observed_at, hold, now, account_config,
-                                 dry_run=dry_run, moved_groups=moved_groups, source_readings=source_readings)
+                                 dry_run=dry_run, moved_groups=moved_groups, source_readings=source_readings,
+                                 weekly_limit=limit is not None)
         try:
             with nullcontext(PreviewSelection()) if dry_run else _write_for_selection(rule.group, selection) as claim:
-                lines.extend(_apply_auto_move_check(rule, selection, check, state, now, account_config, claim, trigger_started))
+                lines.extend(_apply_auto_move_check(rule, selection, check, state, now, account_config, claim, preparation,
+                                                    weekly_limit=limit is not None))
         except (accounts.GroupMoveBusy, ObservedGroupSelectionChanged):
             continue
     return lines
@@ -2149,6 +2194,7 @@ def _run_auto_moves_locked(now: datetime, *, source_readings: AutoMoveSourceRead
 @role_map.role_map_command
 def run_auto_moves(now: datetime, *, dry_run: bool = False,
                    source_readings: AutoMoveSourceReadings = _READ_LOCAL_AUTO_MOVE_SOURCES,
+                   weekly_limits: tuple[WeeklyLimitMove, ...] = (),
                    moved_groups: frozenset[accounts.ClaudeGroup] = NO_MOVED_GROUPS, account_config: conf.ConfigRead | accounts.ReadCurrentAccountSettings = accounts.CURRENT_ACCOUNT_SETTINGS) -> list[str]:
     """Consume entries under the log lock. Supplied source readings use account labels."""
     account_config = accounts.read_account_settings(account_config)
@@ -2156,10 +2202,10 @@ def run_auto_moves(now: datetime, *, dry_run: bool = False,
         return []
     if dry_run:
         return _run_auto_moves_locked(now, dry_run=True, moved_groups=moved_groups,
-                                      source_readings=source_readings, account_config=account_config)
+                                      source_readings=source_readings, account_config=account_config, weekly_limits=weekly_limits)
     with next_moves.next_moves_lock():
         return _run_auto_moves_locked(now, moved_groups=moved_groups, source_readings=source_readings,
-                                      account_config=account_config)
+                                      account_config=account_config, weekly_limits=weekly_limits)
 
 
 def renew_expired_logins(now: datetime, dry_run: bool, *, account_config: conf.ConfigRead | accounts.ReadCurrentAccountSettings = accounts.CURRENT_ACCOUNT_SETTINGS) -> list[str]:

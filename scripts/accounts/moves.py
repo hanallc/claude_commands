@@ -1606,6 +1606,9 @@ class MovePreparation:
     triggered_at: float
     step_times: Mapping[MoveStep, float] = field(default_factory=dict[MoveStep, float])
 
+    def with_step(self, step: MoveStep, seconds: float) -> MovePreparation:
+        return replace(self, step_times={**self.step_times, step: self.step_times.get(step, 0) + seconds})
+
     def admitted(self) -> MovePreparation:
         if MoveStep.TRIGGER_TO_ADMISSION in self.step_times:
             return self

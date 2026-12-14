@@ -2285,6 +2285,24 @@ class RefusalWatchTests(unittest.TestCase):
                 self.assertEqual(self.moves.calls, [])
                 self.assertEqual(self.notifications, [])
 
+    def test_weekly_limit_starts_the_head_with_a_stale_source_reading(self) -> None:
+        path = self.groups()
+        _ = self.owner("limited-unit", host="unit")
+        _ = self.transcript("limited-unit", "You've hit your weekly limit.")
+        head = self.hold_rule()
+        later = self.low_rule("later", target="claude3")
+        self.next_entries(head, later)
+        self.reading(SOURCE_LOGIN, 80, at=NOW - timedelta(hours=1))
+
+        code, _, error = self.cli()
+
+        self.assertEqual((code, error), (0, ""))
+        self.assertEqual(stored_group_labels(path)["units"], "claude2")
+        self.assertEqual(next_moves.read_next_moves(), (later,))
+        self.assertFalse(any(row["kind"] == "waited" for row in moves.read_moves()))
+        moved, = self.moves.calls
+        self.assertEqual((moved.session_id, moved.target), ("limited-unit", "claude2"))
+
     def test_second_entry_starts_its_own_hold_on_the_pass_after_the_head_is_consumed(self) -> None:
         path = self.groups()
         first, second = self.hold_rule("first", target="claude3", minutes=5), self.hold_rule("second", minutes=5)
