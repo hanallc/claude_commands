@@ -1008,6 +1008,39 @@ runpy.run_path(str(script), run_name='__main__')
         self.assertTrue(all(isinstance(row.report, checkpoint_store.ReportedCheckpoint)
                             for row in self.checkpoint_records()))
 
+    def test_checkpoint_regroups_after_a_definitive_send_failure_and_a_land(self) -> None:
+        self.configure({"showrunner": ["unit-one"]}, stall_minutes=10)
+        first = self.open_checkpoint()
+        checkout = first.repository
+        _ = subprocess.run(["git", "-C", str(checkout), "checkout", "-qb", "other", "main"],
+                           env=fixture_git_environment(self.root), capture_output=True, check=True,
+                           timeout=TEST_HANG_GUARD_SECS)
+        other = first._replace(phase="other", commit=commit_repository(
+            checkout, "Independent checkpoint", allow_empty=True, env=fixture_git_environment(self.root)))
+        self.assertTrue(stranded_checkpoints.save_checkpoint(self.state, other))
+        self.assertEqual(self.tick(START).returncode, 0)
+        self.environment["STALL_TEST_CHECKPOINT_SEND_REPLY"] = "FAILED: fixture rejected the notice"
+        self.environment["STALL_TEST_CHECKPOINT_SEND_STATUS"] = "3"
+        failed = self.tick(START + 60)
+        self.assertEqual(failed.returncode, 0, failed.stderr)
+        group, = self.sent()
+        self.assertIn(f"phase {first.phase}:", group["text"])
+        self.assertIn(f"phase {other.phase}:", group["text"])
+        saved = stall_watch.read_checkpoint_receipts(self.state / "checkpoints" / "notice_receipts.json")
+        self.assertTrue(saved[first.key.notice_key].failed)
+        self.assertTrue(saved[other.key.notice_key].failed)
+
+        self.checkpoint_main(checkout, other.commit)
+        del self.environment["STALL_TEST_CHECKPOINT_SEND_REPLY"]
+        del self.environment["STALL_TEST_CHECKPOINT_SEND_STATUS"]
+        result = self.tick(START + 120)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        _, retried = self.sent()
+        self.assertEqual(retried["key"], first.key.notice_key)
+        self.assertNotIn(f"phase {other.phase}:", retried["text"])
+        self.assertEqual(self.checkpoint_records(), (
+            first._replace(report=checkpoint_store.ReportedCheckpoint(START + 120)),))
+
     def test_checkpoint_watch_fetches_main_once_for_a_shared_repository(self) -> None:
         record = self.open_checkpoint()
         self.assertTrue(stranded_checkpoints.save_checkpoint(self.state, record._replace(phase="second")))
@@ -1017,6 +1050,30 @@ runpy.run_path(str(script), run_name='__main__')
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         fetch.assert_called_once()
         self.assertEqual(self.checkpoint_records(), ())
+
+    def test_checkpoint_fetch_budget_does_not_shrink_with_record_count(self) -> None:
+        first = self.open_checkpoint()
+        records = tuple(first._replace(phase=str(phase)) for phase in range(30))
+        clock = [100.0]
+
+        def fetch(record: checkpoint_store.OpenCheckpoint, deadline: float) -> None:
+            self.assertEqual(record.repository, first.repository)
+            clock[0] += 2
+            if clock[0] >= deadline:
+                raise TimeoutError("The repository fetch ran past its deadline.")
+
+        with (mock.patch.dict(os.environ, self.environment),
+              mock.patch.object(stall_watch, "STATE_DIR", self.state),
+              mock.patch.object(time, "monotonic", side_effect=lambda: clock[0]),
+              mock.patch.object(checkpoint_store, "open_checkpoints",
+                                return_value=checkpoint_store.OpenCheckpoints(records, ())),
+              mock.patch.object(stranded_checkpoints, "refresh_main", side_effect=fetch) as refresh,
+              mock.patch.object(stranded_checkpoints, "checkpoint_state",
+                                return_value=stranded_checkpoints.CheckpointOutsideMerge()) as check):
+            _ = stall_watch.checkpoint_deliveries({}, START, 5, deadline=130.0)
+        self.assertEqual(refresh.call_count, 1)
+        self.assertEqual(check.call_count, len(records))
+        self.assertGreater(cast(float, check.call_args_list[0].kwargs["deadline"]), clock[0])
 
     def test_checkpoint_notice_names_a_queue_row_that_has_not_started(self) -> None:
         self.configure({"showrunner": ["unit-one"]}, stall_minutes=10)

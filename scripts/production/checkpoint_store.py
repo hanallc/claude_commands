@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import math
@@ -91,12 +92,14 @@ def fields(raw: object) -> dict[str, object]:
     return cast(dict[str, object], raw)
 
 
-def read_text(path: Path) -> str:
+def read_text(path: Path, *, lock_history: bool = False) -> str:
     descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
     try:
         if not stat.S_ISREG(os.fstat(descriptor).st_mode):
             raise ValueError(f"{path}: expected a regular file")
         with open(descriptor, encoding="utf-8", newline="", closefd=False) as stream:
+            if lock_history:
+                fcntl.flock(descriptor, fcntl.LOCK_SH)
             return stream.read()
     finally:
         os.close(descriptor)
@@ -146,22 +149,41 @@ class SlotEvent(NamedTuple):
     id: str
 
 
-class VoidedCheckpoint(NamedTuple):
+class CheckpointIdentity(NamedTuple):
     commit: str
     time: float
     event_id: str
 
-    def matches(self, checkpoint: OpenCheckpoint) -> bool:
-        return ((self.commit, self.time) == (checkpoint.commit, checkpoint.checkpoint_time)
+    @classmethod
+    def from_record(cls, record: OpenCheckpoint) -> CheckpointIdentity:
+        return cls(record.commit, record.checkpoint_time, record.event_id)
+
+    def matches(self, checkpoint: CheckpointIdentity) -> bool:
+        return ((self.commit, self.time) == (checkpoint.commit, checkpoint.time)
                 and (not self.event_id or not checkpoint.event_id or self.event_id == checkpoint.event_id))
+
+
+class ClosedCheckpoint(NamedTuple):
+    identity: CheckpointIdentity
+    replacement: CheckpointIdentity | None = None
+    voided: bool = False
+
+    def encode(self) -> dict[str, object]:
+        row: dict[str, object] = dict(self.identity._asdict())
+        if self.replacement is not None:
+            row["replacement"] = self.replacement._asdict()
+        if self.voided:
+            row["voided"] = True
+        return row
 
 
 class CheckpointSlot(NamedTuple):
     event: SlotEvent
     record: OpenCheckpoint | CheckpointAbsent
     seeded: bool = False
-    voided: VoidedCheckpoint | None = None
     retained: tuple[OpenCheckpoint, ...] = ()
+    closed: tuple[ClosedCheckpoint, ...] = ()
+    drop: SlotEvent | None = None
 
     @property
     def records(self) -> tuple[OpenCheckpoint, ...]:
@@ -174,21 +196,36 @@ def read_slot(path: Path) -> CheckpointSlot | CheckpointAbsent | EvidenceUnavail
         if "slot_event" not in row:
             record = decode_record(row)
             return CheckpointSlot(SlotEvent(record.checkpoint_time, record.event_id), record)
-        stamp = fields(row["slot_event"])
-        event = SlotEvent(checkpoint_timestamp(stamp["time"]), string(stamp, "id"))
-        voided = None
-        if "voided" in row:
-            target = fields(row["voided"])
+        def stamp(raw: object) -> SlotEvent:
+            value = fields(raw)
+            return SlotEvent(checkpoint_timestamp(value["time"]), string(value, "id"))
+
+        event = stamp(row["slot_event"])
+        saved_closed = row.get("closed", [row["voided"]] if "voided" in row else [])
+        if not isinstance(saved_closed, list):
+            raise ValueError("expected a list of closed checkpoints")
+        def identity(target: dict[str, object]) -> CheckpointIdentity:
             target_id = target.get("event_id", "")
             if not isinstance(target_id, str):
-                raise ValueError("invalid voided event ID")
-            voided = VoidedCheckpoint(string(target, "commit"), checkpoint_timestamp(target["time"]), target_id)
+                raise ValueError("invalid closed event ID")
+            return CheckpointIdentity(string(target, "commit"), checkpoint_timestamp(target["time"]), target_id)
+
+        closed: list[ClosedCheckpoint] = []
+        for item in cast(list[object], saved_closed):
+            target = fields(item)
+            replacement = identity(fields(target["replacement"])) if "replacement" in target else None
+            closed.append(ClosedCheckpoint(identity(target), replacement, target.get("voided") is True or "voided" in row))
         retained = row.get("retained", [])
         if not isinstance(retained, list):
             raise ValueError("expected a list of retained checkpoints")
+        drop = stamp(row["drop"]) if "drop" in row else None
+        # An empty legacy recorder slot can record a phase drop.
+        if "closed" not in row and not (closed or retained or "commit" in row or row.get("seeded") is True):
+            drop = event
         return CheckpointSlot(event, decode_record(row) if "commit" in row else CheckpointAbsent(),
-                              row.get("seeded") is True, voided,
-                              tuple(decode_record(fields(item)) for item in cast(list[object], retained)))
+                              row.get("seeded") is True,
+                              tuple(decode_record(fields(item)) for item in cast(list[object], retained)),
+                              tuple(closed), drop)
     except FileNotFoundError:
         return CheckpointAbsent()
     except (OSError, ValueError, KeyError, OverflowError, RecursionError) as error:
@@ -223,15 +260,17 @@ def open_checkpoints(state_dir: Path) -> OpenCheckpoints:
     return OpenCheckpoints(tuple(records), tuple(problems))
 
 
-def publish(path: Path, event: SlotEvent, record: OpenCheckpoint | CheckpointAbsent, *, seeded: bool = False,
-            voided: VoidedCheckpoint | None = None, retained: tuple[OpenCheckpoint, ...] = ()) -> None:
+def publish(path: Path, event: SlotEvent, record: OpenCheckpoint | CheckpointAbsent, *, seeded: bool,
+            retained: tuple[OpenCheckpoint, ...], closed: tuple[ClosedCheckpoint, ...],
+            drop: SlotEvent | None) -> None:
     row = encode_record(record) if isinstance(record, OpenCheckpoint) else {}
     if event.id:
         row["slot_event"] = event._asdict()
     if seeded:
         row["seeded"] = True
-    if voided is not None:
-        row["voided"] = voided._asdict()
+    row["closed"] = [item.encode() for item in closed]
+    if drop is not None:
+        row["drop"] = drop._asdict()
     if retained:
         row["retained"] = [encode_record(item) for item in retained]
     write_text_atomic(path, json.dumps(row, allow_nan=False) + "\n")
@@ -257,7 +296,10 @@ def replace_checkpoint(path: Path, expected: OpenCheckpoint, replacement: OpenCh
             record = current.record
             retained = tuple(item for old in current.retained
                              if isinstance(item := replacement if old == expected else old, OpenCheckpoint))
-        publish(path, event, record, seeded=current.seeded, voided=current.voided, retained=retained)
+        closed = current.closed
+        if isinstance(replacement, CheckpointAbsent):
+            closed = (*closed, ClosedCheckpoint(CheckpointIdentity.from_record(expected)))
+        publish(path, event, record, seeded=current.seeded, retained=retained, closed=closed, drop=current.drop)
         return True
 
 
@@ -285,29 +327,34 @@ def contains_checkpoint(new: OpenCheckpoint, old: OpenCheckpoint, deadline: floa
     return result.returncode == 0
 
 
-def can_seed(slot: CheckpointSlot | CheckpointAbsent, event: SlotEvent,
-             record: OpenCheckpoint | CheckpointAbsent) -> bool:
-    if isinstance(slot, CheckpointAbsent):
+def record_stamp(record: OpenCheckpoint) -> SlotEvent:
+    return SlotEvent(record.checkpoint_time,
+                     record.event_id or f"checkpoint:{record.commit}:{record.checkpoint_time}")
+
+
+def superseded(record: OpenCheckpoint, event: SlotEvent, slot: CheckpointSlot, *, seeded: bool) -> bool:
+    if event.id == slot.event.id or (slot.drop is not None and event <= slot.drop):
         return True
-    current = slot.record
-    if slot.records and not slot.seeded:
-        return False
-    if slot.voided is not None and isinstance(record, OpenCheckpoint):
-        if slot.voided.matches(record):
-            return False
-        if event <= slot.event:
-            return isinstance(current, CheckpointAbsent) or event.time > current.checkpoint_time
-    return event > slot.event
+    identity = CheckpointIdentity.from_record(record)
+    for item in slot.closed:
+        if item.identity.matches(identity):
+            if seeded and item.replacement is not None and any(
+                    void.voided and void.identity.matches(item.replacement) for void in slot.closed):
+                continue
+            return True
+    return any(record.commit == old.commit and
+               (event <= record_stamp(old) or old.checkpoint_time == event.time and not old.event_id)
+               for old in slot.records)
 
 
 def apply_change(state_dir: Path, change: dict[str, object], *,
                  seed_outside_merge: Callable[[OpenCheckpoint], bool] | None = None) -> bool:
-    """Apply a history event once. Keep its order when it closes the slot."""
+    """Reconcile a history event with the checkpoints and the last phase drop."""
     action = string(change, "action")
     if action in ("save", "seed"):
         record = decode_record(fields(change["record"]))
         unit_id, phase = record.unit_id, record.phase
-    elif action in ("drop", "seed-drop", "void"):
+    elif action in ("drop", "seed-drop", "void", "seed-void"):
         record = CheckpointAbsent()
         unit_id, phase = staff.StaffId(string(change, "unit_id")), string(change, "phase")
     else:
@@ -317,12 +364,14 @@ def apply_change(state_dir: Path, change: dict[str, object], *,
             record.checkpoint_time != event.time or record.event_id and record.event_id != event.id):
         raise ValueError("the checkpoint does not match the save event")
     path = checkpoint_path(state_dir, unit_id, phase)
-    seeded = action in ("seed", "seed-drop")
+    seeded = action.startswith("seed")
     if seeded:
         observed = read_slot(path)
         if isinstance(observed, EvidenceUnavailable):
             raise ValueError(observed.reason)
-        if not can_seed(observed, event, record):
+        if isinstance(observed, CheckpointSlot) and (
+                (observed.records and not observed.seeded)
+                or (isinstance(record, OpenCheckpoint) and superseded(record, event, observed, seeded=True))):
             return False
     if action == "seed" and isinstance(record, OpenCheckpoint):
         if seed_outside_merge is None:
@@ -335,37 +384,57 @@ def apply_change(state_dir: Path, change: dict[str, object], *,
         slot = read_slot(path)
         if isinstance(slot, EvidenceUnavailable):
             raise ValueError(slot.reason)
-        if isinstance(slot, CheckpointSlot) and event.id == slot.event.id:
+        if isinstance(slot, CheckpointAbsent):
+            slot = CheckpointSlot(SlotEvent(-math.inf, ""), slot, seeded)
+        if seeded and slot.records and not slot.seeded:
             return False
-        if seeded and not can_seed(slot, event, record):
-            return False
-        if not seeded and isinstance(slot, CheckpointSlot) and event <= slot.event:
-            return False
-        voided = None
-        retained: tuple[OpenCheckpoint, ...] = ()
-        if isinstance(slot, CheckpointSlot) and isinstance(record, OpenCheckpoint):
-            deadline = time.monotonic() + GIT_SECONDS
-            retained = tuple(old for old in slot.records if not contains_checkpoint(record, old, deadline))
-        if action == "void":
-            if not isinstance(slot, CheckpointSlot):
+        records = slot.records
+        closed = slot.closed
+        drop = slot.drop
+        opened = False
+        if action in ("drop", "seed-drop"):
+            if drop is not None and event <= drop:
                 return False
+            drop = event
+            records = tuple(old for old in records if record_stamp(old) > event)
+            closed = tuple(item for item in closed if item.identity.time >= event.time)
+        elif action in ("void", "seed-void"):
             target_id = change.get("voided_event_id", "")
             if not isinstance(target_id, str):
                 raise ValueError("invalid voided event ID")
-            voided = VoidedCheckpoint(string(change, "commit").lower(), checkpoint_timestamp(change["time"]), target_id)
-            if not any(voided.matches(old) for old in slot.records):
+            target = CheckpointIdentity(string(change, "commit").lower(), checkpoint_timestamp(change["time"]), target_id)
+            if (target.time > event.time or (drop is not None and target.time < drop.time)
+                    or any(item.identity.matches(target) and (item.voided or not seeded) for item in closed)):
                 return False
-            if isinstance(slot.record, OpenCheckpoint) and not voided.matches(slot.record):
-                record = slot.record
-            retained = tuple(old for old in slot.retained if not voided.matches(old))
-        if seeded and isinstance(slot, CheckpointSlot) and event < slot.event:
-            if not outside_merge:
+            closed = (*closed, ClosedCheckpoint(target, voided=True))
+            records = tuple(old for old in records if not target.matches(CheckpointIdentity.from_record(old)))
+        elif isinstance(record, OpenCheckpoint):
+            if superseded(record, event, slot, seeded=seeded):
                 return False
-            event, voided = slot.event, slot.voided
-        if not outside_merge:
-            record = CheckpointAbsent()
-        publish(path, event, record, seeded=seeded, voided=voided, retained=retained)
-        return not seeded or isinstance(record, OpenCheckpoint)
+            deadline = time.monotonic() + GIT_SECONDS
+            identity = CheckpointIdentity.from_record(record)
+            replacement = next((old for old in records if event < record_stamp(old) and
+                                contains_checkpoint(old, record, deadline)), None)
+            if replacement is not None:
+                closed = (*closed, ClosedCheckpoint(identity, CheckpointIdentity.from_record(replacement)))
+            else:
+                removed = tuple(old for old in records
+                                if record_stamp(old) < event and contains_checkpoint(record, old, deadline))
+                closed = (*closed, *(ClosedCheckpoint(CheckpointIdentity.from_record(old), identity) for old in removed))
+                records = tuple(old for old in records if old not in removed)
+                closed = tuple(item for item in closed if not item.identity.matches(identity))
+                if outside_merge:
+                    previous = next((old for old in removed if old.commit == record.commit), None)
+                    if previous is not None:
+                        record = record._replace(report=previous.report)
+                    records = (*records, record)
+                    opened = True
+                else:
+                    closed = (*closed, ClosedCheckpoint(identity))
+        records = tuple(sorted(records, key=record_stamp, reverse=True))
+        primary = records[0] if records else CheckpointAbsent()
+        publish(path, max(event, slot.event), primary, seeded=seeded, retained=records[1:], closed=closed, drop=drop)
+        return opened if action in ("save", "seed") else not seeded
 
 
 def contact_peer(host: str, command: str, body: str = "", *, timeout: float = 10) -> str:
@@ -399,6 +468,7 @@ class PendingChange(NamedTuple):
     phase: str
     event: SlotEvent
     checkpoint: OpenCheckpoint | None
+    history_file: Path | None = None
 
     @property
     def notice_key(self) -> str:
@@ -421,17 +491,24 @@ def pending_changes(state_dir: Path) -> tuple[PendingChange, ...]:
         change = fields(row["change"])
         checkpoint = decode_record(fields(change["record"])) if change["action"] == "save" else None
         event = SlotEvent(checkpoint_timestamp(change["event_time"]), string(change, "event_id"))
+        history = Path(string(row, "history_file")) if "history_file" in row else None
         pending.append(PendingChange(change, staff.StaffId(string(row, "unit_id")), string(row, "unit"),
-                                     string(row, "phase"), event, checkpoint))
+                                     string(row, "phase"), event, checkpoint, history))
     return tuple(sorted(pending, key=lambda item: item.event))
 
 
 def write_pending(state_dir: Path, pending: tuple[PendingChange, ...]) -> None:
-    rows = [dict(change=item.change, unit_id=item.unit_id, unit=item.unit, phase=item.phase) for item in pending]
+    rows: list[dict[str, object]] = []
+    for item in pending:
+        row: dict[str, object] = dict(change=item.change, unit_id=item.unit_id, unit=item.unit, phase=item.phase)
+        if item.history_file is not None:
+            row["history_file"] = str(item.history_file)
+        rows.append(row)
     write_text_atomic(store_dir(state_dir) / "pending.json", json.dumps(rows, allow_nan=False) + "\n")
 
 
-def queue_change(change: dict[str, object], member: staff.StaffRow, phase: str) -> None:
+def queue_change(change: dict[str, object], member: staff.StaffRow, phase: str, *,
+                 history: tuple[Path, Callable[[], None]] | None = None) -> None:
     _ = string({"phase": phase}, "phase")
     state_dir = stall_watch_state_dir()
     folder = store_dir(state_dir)
@@ -441,7 +518,30 @@ def queue_change(change: dict[str, object], member: staff.StaffRow, phase: str) 
         event = SlotEvent(checkpoint_timestamp(change["event_time"]), string(change, "event_id"))
         if not any(item.event.id == event.id for item in pending):
             checkpoint = decode_record(fields(change["record"])) if change["action"] == "save" else None
-            write_pending(state_dir, (*pending, PendingChange(change, member.id, member.name, phase, event, checkpoint)))
+            history_file = history[0] if history is not None else None
+            write_pending(state_dir, (*pending, PendingChange(change, member.id, member.name, phase, event,
+                                                             checkpoint, history_file)))
+        if history is not None:
+            history[1]()
+
+
+def history_committed(item: PendingChange) -> bool:
+    if item.history_file is None:
+        return True
+    invalid = False
+    for line in read_text(item.history_file, lock_history=True).splitlines():
+        if not line.strip():
+            continue
+        try:
+            row = fields(cast(object, json.loads(line)))
+        except (ValueError, RecursionError):
+            invalid = True
+            continue
+        if row.get("event_id") == item.event.id:
+            return True
+    if invalid:
+        raise ValueError(f"{item.history_file}: cannot verify pending event {item.event.id}")
+    return False
 
 
 def drain_pending(state_dir: Path | None = None, *, deadline: float = math.inf, wait: bool = True) -> bool:
@@ -457,7 +557,8 @@ def drain_pending(state_dir: Path | None = None, *, deadline: float = math.inf, 
         for index, item in enumerate(pending):
             if time.monotonic() >= deadline:
                 break
-            sent = record_change(item.change, state_dir=state_dir) or sent
+            if history_committed(item):
+                sent = record_change(item.change, state_dir=state_dir) or sent
             write_pending(state_dir, pending[index + 1:])
     return sent
 
@@ -476,7 +577,20 @@ def board_checkpoints() -> OpenCheckpoints:
         return OpenCheckpoints((), (str(error),))
 
 
-def from_event(owner: staff.StaffRow, parent: staff.StaffId, event: dict[str, object]) -> OpenCheckpoint:
+def retired_repository(repository: Path, commit: str) -> Path:
+    if not repository.is_absolute():
+        raise ValueError("the retirement record has no absolute repository path")
+    result = subprocess.run(["git", "-C", str(repository), "rev-parse", "--path-format=absolute", "--git-common-dir",
+                             "--verify", "--quiet", "--end-of-options", f"{commit}^{{commit}}"],
+                            capture_output=True, text=True, check=False, timeout=GIT_SECONDS)
+    lines = result.stdout.splitlines()
+    if result.returncode or len(lines) != 2 or lines[1] != commit:
+        raise ValueError(f"{repository}: cannot verify checkpoint {commit}")
+    return Path(lines[0])
+
+
+def from_event(owner: staff.StaffRow, parent: staff.StaffId, event: dict[str, object], *,
+               retired_checkout: Callable[[], Path] | None = None) -> OpenCheckpoint:
     """Resolve a checkpoint source, including events from before the store."""
     recorded = event.get("checkpoint_repository")
     if isinstance(recorded, str) and Path(recorded).is_absolute():
@@ -485,15 +599,21 @@ def from_event(owner: staff.StaffRow, parent: staff.StaffId, event: dict[str, ob
         recorded = event.get("working_dir")
         folder = Path(recorded) if isinstance(recorded, str) and recorded else Path(".")
         try:
-            if not folder.is_absolute():
+            if not folder.is_absolute() or not folder.is_dir():
                 raise ValueError("checkpoint worktree is unavailable")
             repository = git_files.locate(folder).common_dir
         except (OSError, ValueError, RuntimeError):
-            if (not isinstance(owner.worktree, staff.PresentWorktree)
-                    or not staff.is_owner() and staff.worktree_host(owner.worktree.machine) !=
-                    staff.worktree_host(remote.local_machine())):
+            location = owner.worktree
+            if (retired_checkout is not None and isinstance(location, staff.RemovedWorktree)
+                    and folder.is_relative_to(location.path)
+                    and staff.worktree_host(location.machine) == staff.worktree_host(remote.local_machine())):
+                repository = retired_repository(retired_checkout(), string(event, "checkpoint_commit").lower())
+            elif (isinstance(location, staff.PresentWorktree)
+                  and (staff.is_owner() or staff.worktree_host(location.machine) ==
+                       staff.worktree_host(remote.local_machine()))):
+                repository = git_files.locate(location.path).common_dir
+            else:
                 raise ValueError(f"{owner.name}: checkpoint repository is unavailable") from None
-            repository = git_files.locate(owner.worktree.path).common_dir
     row = {"unit": owner.name, "unit_id": owner.id, "parent": parent, "phase": event.get("phase_id"),
            "commit": event.get("checkpoint_commit"), "checkpoint_time": event.get("timestamp_epoch"),
            "repository": str(repository)}

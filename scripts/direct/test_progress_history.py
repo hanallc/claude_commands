@@ -3013,6 +3013,37 @@ print('two homes isolated; recorder lock retained; caller restored')
         self.assertEqual(checkpoint_store.pending_changes(state), ())
         self.assertEqual([record.commit for record in checkpoint_store.open_checkpoints(state).records], [second])
 
+    def test_checkpoint_queue_write_failure_prevents_an_untracked_history_event(self) -> None:
+        run = self.covered_wait_phase("checkpoint-queue-failure", unit_owned=True)
+        state = self.root / "stall-watch"
+        commit = self.fixture_commit("Checkpoint after the local queue fails")
+        arguments = ("checkpoint", "--session-dir", str(run), "--phase", "6", "--commit", commit)
+        with patch.object(checkpoint_store, "write_pending", side_effect=OSError("Local queue unavailable")):
+            result = self.run_failing_command(*arguments, at=1020)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("Local queue unavailable", result.stderr)
+        self.assertEqual(self.phase_events(run.name, "checkpoint"), [])
+        self.assertEqual(checkpoint_store.pending_changes(state), ())
+        event = self.run_command(*arguments, at=1030)
+        stored, = checkpoint_store.open_checkpoints(state).records
+        self.assertEqual((stored.event_id, stored.commit), (event, commit))
+
+    def test_checkpoint_discards_a_pending_intent_without_a_history_event(self) -> None:
+        run = self.covered_wait_phase("checkpoint-history-failure", unit_owned=True)
+        state = self.root / "stall-watch"
+        commit = self.fixture_commit("Checkpoint without a history event")
+        with patch.object(progress_history, "_append_event", side_effect=OSError("History unavailable")):
+            result = self.run_failing_command("checkpoint", "--session-dir", str(run), "--phase", "6",
+                                              "--commit", commit, at=1020)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("History unavailable", result.stderr)
+        pending, = checkpoint_store.pending_changes(state)
+        self.assertIsNotNone(pending.history_file)
+        self.assertFalse(checkpoint_store.drain_pending(state))
+        self.assertEqual(checkpoint_store.pending_changes(state), ())
+        self.assertEqual(checkpoint_store.open_checkpoints(state).records, ())
+
     def test_checkpoint_checks_a_moved_working_dir_in_its_current_folder(self) -> None:
         session = self.start_run("moved-checkpoint", 1000, unit_owned=True)
         self.start_numbered_phase(session, "6", 1010)

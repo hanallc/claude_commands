@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import cast
 from unittest.mock import ANY, patch
 
-from scripts.agents import remote
+from scripts.agents import remote, shutdown
 from scripts.lib.git_test_support import commit_repository
 from scripts.production import checkpoint_store, land_runs, staff, stranded_checkpoints
 from scripts.production.cli_fixture import invoke_cli
@@ -77,6 +77,72 @@ class StrandedCheckpointTests(StaffTestCase):
         _ = self.git(repo, "update-ref", "-d", "refs/remotes/origin/main", main)
         self.assertIsInstance(stranded_checkpoints.checkpoint_state(record, evidence),
                               checkpoint_store.EvidenceUnavailable)
+
+    def test_queue_uses_the_carrier_checkout_and_requires_its_tip(self) -> None:
+        repo, _ = self.checkpoint_repository()
+        checkpoint = commit_repository(repo, "Checkpoint", allow_empty=True)
+        checkout = self.root / "showrunner-checkout"
+        _ = self.git(repo, "clone", "--quiet", str(repo), str(checkout))
+        _ = self.git(repo, "remote", "add", "origin", str(repo))
+        carrier = commit_repository(checkout, "Carrier", allow_empty=True)
+        record = checkpoint_store.OpenCheckpoint(
+            "unit", staff.StaffId("unit"), staff.StaffId("parent"), "1", checkpoint, 10, repo)
+        gate = self.root / "gate"
+        gate.mkdir()
+        line = gate / "land_queue.json"
+        row = dict(label="showrunner checkpoint", batch="", commits=[carrier], repository=str(checkout),
+                   added="2026-11-15T17:55:00+00:00")
+        with patch.dict(os.environ, {"GATE_STATE_DIR": str(gate)}):
+            _ = line.write_text(json.dumps([row]))
+            evidence = stranded_checkpoints.lands()
+            assert isinstance(evidence, stranded_checkpoints.MergeEvidence), evidence
+            self.assertIsInstance(stranded_checkpoints.checkpoint_state(record, evidence),
+                                  stranded_checkpoints.CheckpointQueued)
+
+            _ = line.write_text(json.dumps([{**row, "commits": ["f" * 40]}]))
+            evidence = stranded_checkpoints.lands()
+            assert isinstance(evidence, stranded_checkpoints.MergeEvidence), evidence
+            unknown = stranded_checkpoints.checkpoint_state(record, evidence)
+            assert isinstance(unknown, checkpoint_store.EvidenceUnavailable), unknown
+            self.assertIn(str(checkout), unknown.reason)
+
+            _ = self.git(checkout, "remote", "set-url", "origin", str(self.root / "another-repository"))
+            self.assertIsInstance(stranded_checkpoints.checkpoint_state(record, evidence),
+                                  stranded_checkpoints.CheckpointOutsideMerge)
+
+    def test_delayed_writes_reconcile_the_checkpoint_and_phase_drop(self) -> None:
+        repo, main = self.checkpoint_repository()
+        first = commit_repository(repo, "Older independent checkpoint", allow_empty=True)
+        latest = self.git(repo, "commit-tree", f"{main}^{{tree}}", "-p", main, "-m", "Newer independent checkpoint")
+        state = self.root / "stall-watch"
+        older = checkpoint_store.OpenCheckpoint(
+            "unit", staff.StaffId("unit"), staff.StaffId("parent"), "1", first, 20, repo, event_id="older")
+        newer = older._replace(commit=latest, checkpoint_time=40, event_id="newer")
+        slot = {"unit_id": older.unit_id, "phase": older.phase}
+        self.assertTrue(stranded_checkpoints.save_checkpoint(state, newer))
+        self.assertTrue(stranded_checkpoints.save_checkpoint(state, older))
+        self.assertEqual(checkpoint_store.open_checkpoints(state).records, (newer, older))
+        self.assertFalse(stranded_checkpoints.save_checkpoint(
+            state, older._replace(commit=main, checkpoint_time=15, event_id="older-ancestor")))
+        self.assertTrue(checkpoint_store.apply_change(
+            state, {**slot, "action": "void", "event_id": "void", "event_time": 30,
+                    "commit": older.commit, "time": 20, "voided_event_id": "older"}))
+        self.assertEqual(checkpoint_store.open_checkpoints(state).records, (newer,))
+        self.assertFalse(stranded_checkpoints.save_checkpoint(state, older))
+
+        self.assertTrue(checkpoint_store.apply_change(
+            state, {**slot, "action": "drop", "event_id": "drop", "event_time": 35}))
+        self.assertFalse(stranded_checkpoints.save_checkpoint(
+            state, older._replace(checkpoint_time=34, event_id="before-drop")))
+        self.assertTrue(stranded_checkpoints.save_checkpoint(
+            state, older._replace(checkpoint_time=36, event_id="after-drop")))
+        self.assertEqual([item.checkpoint_time for item in checkpoint_store.open_checkpoints(state).records], [40, 36])
+
+        self.assertTrue(checkpoint_store.apply_change(
+            state, {**slot, "action": "void", "event_id": "later-void", "event_time": 50,
+                    "commit": older.commit, "time": 45, "voided_event_id": "in-transit"}))
+        self.assertFalse(stranded_checkpoints.save_checkpoint(
+            state, older._replace(checkpoint_time=45, event_id="in-transit")))
 
     def test_divergent_checkpoints_stay_open_and_close_independently(self) -> None:
         repo, main = self.checkpoint_repository()
@@ -192,10 +258,12 @@ class StrandedCheckpointTests(StaffTestCase):
         self.assertFalse(stranded_checkpoints.save_checkpoint(state, last, seed=True))
         self.assertIsInstance(checkpoint_store.read_checkpoint(path), checkpoint_store.CheckpointAbsent)
 
-    def test_seed_selects_latest_stranded_checkpoints_and_preserves_existing_records(self) -> None:
+    def test_seed_replays_divergent_queued_voided_and_dropped_checkpoints(self) -> None:
         repo, main = self.checkpoint_repository()
         commits = {name: self.git(repo, "commit-tree", f"{main}^{{tree}}", "-p", main, "-m", name)
-                   for name in ("older", "latest", "queued", "running", "dropped", "existing", "landed", "prior-run")}
+                   for name in ("older", "latest", "running", "dropped", "existing", "landed", "prior-run")}
+        commits["voided"] = self.git(repo, "commit-tree", f"{main}^{{tree}}", "-p", commits["prior-run"], "-m", "voided")
+        commits["queued"] = self.git(repo, "commit-tree", f"{main}^{{tree}}", "-p", commits["older"], "-m", "queued")
         parent = fixture_member("showrunner", name="seed-owner")
         unit = fixture_member("unit", name="seed-unit", parent=parent.id,
                               worktree=staff.PresentWorktree("natedev", repo))
@@ -213,7 +281,11 @@ class StrandedCheckpointTests(StaffTestCase):
             _ = (runs / f"{name}.jsonl").write_text("".join(json.dumps(event) + "\n" for event in (header, *events)))
 
         write_history("first", 10, checkpoint("10", commits["older"], 20), checkpoint("20", commits["older"], 21),
-                      checkpoint("50", commits["dropped"], 22), checkpoint("80", commits["prior-run"], 23))
+                      checkpoint("30", commits["older"], 22),
+                      checkpoint("50", commits["dropped"], 22), checkpoint("80", commits["prior-run"], 23),
+                      {**checkpoint("80", commits["voided"], 24), "event_id": "voided-checkpoint"},
+                      {"event_type": "checkpoint_voided", "phase_id": "80", "event_id": "void",
+                       "timestamp_epoch": 25, "voided_event_id": "voided-checkpoint"})
         write_history("second", 30, checkpoint("10", commits["latest"], 40), checkpoint("20", main, 41),
                       checkpoint("30", commits["queued"], 42), checkpoint("40", commits["running"], 43),
                       {"event_type": "phase_dropped", "phase_id": "50", "timestamp_epoch": 44},
@@ -223,6 +295,15 @@ class StrandedCheckpointTests(StaffTestCase):
             unit.name, unit.id, parent.id, "60", commits["older"], 15, repo / ".git",
             checkpoint_store.ReportedCheckpoint(25))
         self.assertTrue(stranded_checkpoints.save_checkpoint(state, preserved))
+        prior_run = checkpoint_store.OpenCheckpoint(
+            unit.name, unit.id, parent.id, "80", commits["prior-run"], 23, repo / ".git")
+        self.assertTrue(stranded_checkpoints.save_checkpoint(state, prior_run))
+        self.assertTrue(stranded_checkpoints.save_checkpoint(
+            state, prior_run._replace(commit=commits["voided"], checkpoint_time=24, event_id="voided-checkpoint")))
+        self.assertTrue(checkpoint_store.apply_change(
+            state, dict(action="void", unit_id=unit.id, phase="80", event_id="void", event_time=25,
+                        time=24, commit=commits["voided"], voided_event_id="voided-checkpoint")))
+        self.assertEqual(checkpoint_store.open_checkpoints(state).records, (preserved,))
         gate = self.root / "gate"
         gate.mkdir()
         _ = (gate / "land_queue.json").write_text(json.dumps([
@@ -237,16 +318,51 @@ class StrandedCheckpointTests(StaffTestCase):
             second = invoke_cli(stranded_checkpoints, stranded_checkpoints.main, ["seed"], environment, self.root)
         self.assertEqual((first.returncode, first.stderr), (0, ""))
         self.assertEqual(first.stdout.splitlines(), [
-            f"{unit.name} phase 10: {commits['latest']}", f"{unit.name} phase 80: {commits['prior-run']}",
-            "Seeded 2 checkpoint records."])
+            f"{unit.name} phase 10: {commits['older']}", f"{unit.name} phase 10: {commits['latest']}",
+            f"{unit.name} phase 20: {commits['older']}", f"{unit.name} phase 30: {commits['queued']}",
+            f"{unit.name} phase 80: {commits['prior-run']}", "Seeded 5 checkpoint records."])
         self.assertEqual((second.returncode, second.stdout, second.stderr), (0, "Seeded 0 checkpoint records.\n", ""))
         seeded = checkpoint_store.OpenCheckpoint(
             unit.name, unit.id, parent.id, "10", commits["latest"], 40, repo / ".git")
         opened = checkpoint_store.open_checkpoints(state)
         self.assertEqual(opened.problems, ())
-        prior_run = checkpoint_store.OpenCheckpoint(
-            unit.name, unit.id, parent.id, "80", commits["prior-run"], 23, repo / ".git")
-        self.assertCountEqual(opened.records, (preserved, seeded, prior_run))
+        older = seeded._replace(commit=commits["older"], checkpoint_time=20)
+        self.assertCountEqual(opened.records, (
+            preserved, seeded, prior_run, older, older._replace(phase="20", checkpoint_time=21),
+            seeded._replace(phase="30", commit=commits["queued"], checkpoint_time=42)))
+
+    def test_seed_resolves_a_missing_worktree_from_the_retirement_journal(self) -> None:
+        repo, _ = self.checkpoint_repository()
+        commit = commit_repository(repo, "Parked checkpoint", allow_empty=True)
+        _ = self.git(repo, "branch", "parked", commit)
+        parent = fixture_member("showrunner", name="parked-owner")
+        removed = self.root / "retired-worktree"
+        unit = fixture_member("unit", name="parked-unit", parent=parent.id,
+                              worktree=staff.RemovedWorktree(remote.local_machine(), removed, staff.ParkedBranch("parked")))
+        events: list[dict[str, object]] = [
+            {"event_type": "checkpoint", "phase_id": "10", "event_id": "parked-checkpoint",
+             "timestamp_epoch": 20, "checkpoint_commit": commit, "working_dir": str(removed)}]
+        journal = self.root / "retirement.json"
+        state = self.root / "stall-watch"
+        gate = self.root / "gate"
+        gate.mkdir()
+        _ = (gate / "land_queue.json").write_text("[]")
+        history = stranded_checkpoints.HistoryCandidates({(unit.id, "10"): events}, {}, ())
+        with (patch.object(shutdown, "retirement_journal", return_value=journal),
+              patch.object(stranded_checkpoints, "history_candidates", return_value=history),
+              patch.dict(os.environ, {"GATE_STATE_DIR": str(gate)})):
+            missing_errors = io.StringIO()
+            with patch.object(sys, "stderr", missing_errors), patch.object(sys, "stdout", io.StringIO()):
+                self.assertEqual(stranded_checkpoints.seed(state, staff.snapshot()), 1)
+            self.assertIn("the retirement record has no repository", missing_errors.getvalue())
+            self.assertEqual(checkpoint_store.open_checkpoints(state).records, ())
+
+            _ = journal.write_text(json.dumps(dict(branch="parked", checkout=str(repo), worktree=str(removed),
+                                                    session=unit.current_session, pane_id="", pane_session="")))
+            with patch.object(sys, "stdout", io.StringIO()):
+                self.assertEqual(stranded_checkpoints.seed(state, staff.snapshot()), 0)
+            opened, = checkpoint_store.open_checkpoints(state).records
+            self.assertEqual((opened.repository, opened.commit), (repo / ".git", commit))
 
     def test_remote_seed_publishes_proven_slots_and_reports_incomplete_history(self) -> None:
         repo, _ = self.checkpoint_repository()

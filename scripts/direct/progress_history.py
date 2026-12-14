@@ -7106,17 +7106,21 @@ def _finished_phase(events: list[dict[str, object]], phase_id: str) -> _Finished
 
 
 def _store_checkpoint_event(state: dict[str, object], event: dict[str, object], *,
-                            voided: dict[str, object] | None = None) -> bool:
-    """Update the checkpoint store after the history event is durable."""
+                            voided: dict[str, object] | None = None, append: bool = False) -> bool:
+    """Queue a store change before saving a new history event."""
     from scripts.production import checkpoint_store
 
     if not state.get(unit_runs.OWNER_FIELD):
+        if append:
+            _append_event(state, event)
         return False
     phase = pass_recorder.string(event.get("phase_id"))
     try:
         membership = staff.snapshot()
         member = unit_runs.run_owner(state, membership)
         if not isinstance(member, staff.StaffRow) or member.kind != "unit":
+            if append:
+                _append_event(state, event)
             return False
         if not isinstance(member.parent, staff.ReportsTo):
             raise ValueError(f"{member.name}: the parent showrunner is unavailable")
@@ -7130,7 +7134,18 @@ def _store_checkpoint_event(state: dict[str, object], event: dict[str, object], 
         else:
             record = checkpoint_store.from_event(member, member.parent.id, event)
             change.update(action="save", record=checkpoint_store.encode_record(record))
-        checkpoint_store.queue_change(change, member, phase)
+        if append:
+            history_file = Path(pass_recorder.string(state.get("history_file")))
+            checkpoint_store.queue_change(change, member, phase, history=(history_file, lambda: _append_event(state, event)))
+        else:
+            checkpoint_store.queue_change(change, member, phase)
+    except (OSError, ValueError, KeyError, OverflowError, RuntimeError, subprocess.TimeoutExpired) as error:
+        message = "checkpoint store: " + " ".join(str(error).split())
+        if append:
+            raise SystemExit(message) from error
+        print(message, file=sys.stderr)
+        return False
+    try:
         return checkpoint_store.drain_pending()
     except (OSError, ValueError, KeyError, OverflowError, RuntimeError) as error:
         print("checkpoint store: " + " ".join(str(error).split()), file=sys.stderr)
@@ -7184,8 +7199,7 @@ def _checkpoint(args: argparse.Namespace) -> None:
     event.update(checkpoint_commit=commit, checkpoint_repository=str(repository), session_dir=str(session_dir))
     if not staff.is_owner():
         event["checkpoint_repository_host"] = local_machine()
-    _append_event(state, event)
-    _ = _store_checkpoint_event(state, event)
+    _ = _store_checkpoint_event(state, event, append=True)
     print(event["event_id"])
 
 
@@ -7268,8 +7282,7 @@ def _void_checkpoint(args: argparse.Namespace) -> None:
                   ("phase_instance_id", "phase_id", "phase_title", "phase_started_at", "checkpoint_commit")
                   if key in checkpoint})
     event.update(voided_event_id=event_id, reason=reason, session_dir=str(session_dir))
-    _append_event(state, event)
-    _ = _store_checkpoint_event(state, event, voided=checkpoint)
+    _ = _store_checkpoint_event(state, event, voided=checkpoint, append=True)
 
 
 def resolve_checkpoint(commit: str, working_dir: Path, phase_id: str) -> (
@@ -8142,8 +8155,7 @@ def _drop_phase(args: argparse.Namespace) -> InterruptedWorkerPasses:
         return passes
     event = pass_recorder.record_event(state, "phase_dropped", pass_recorder.now_epoch(), phase_record=phase.phase_record())
     event["reason"] = reason
-    _append_event(state, event)
-    _ = _store_checkpoint_event(state, event)
+    _ = _store_checkpoint_event(state, event, append=True)
     _refresh_phase_table(session_dir)
     return passes
 

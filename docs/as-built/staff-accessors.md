@@ -449,7 +449,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/log_backup.py` | read | none (StaffRefused, StaffUnreadable exceptions) |
 | `scripts/backup/state_backup_peer.py` | read and write | Read the test member, owner generation, receipt, open run, and delivery evidence from the staff record. Use `row_operation`, `fence_switch_owner`, and `publish_switch_owner` for managed recovery. |
 | `scripts/production/checkpoint_gate.py` | read | snapshot |
-| `scripts/production/checkpoint_store.py` | read | StaffId identifies slots. PresentWorktree supplies repository paths. is_owner and OWNER_MACHINE route requests to the store. |
+| `scripts/production/checkpoint_store.py` | read | StaffId identifies slots. PresentWorktree and RemovedWorktree identify checkout locations. is_owner and OWNER_MACHINE route requests to the store. |
 | `scripts/production/merge_checkpoint.py` | read | snapshot |
 | `scripts/production/merge_checkpoint_test_support.py` | write | native_id, update_current_session |
 | `scripts/production/bump_gate.py` | read | read_production.owner.id |

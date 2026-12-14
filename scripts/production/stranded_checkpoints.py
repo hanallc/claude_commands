@@ -18,10 +18,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import NamedTuple, cast
 
-from scripts.direct import plan_history
+from scripts.direct import pass_record, plan_history
 from scripts.lib import unit_runs
 from scripts.lib.process_start import Started, Unreadable, process_start
-from scripts.production import checkpoint_store, land_queue, land_runs, staff, waits_on
+from scripts.production import checkpoint_store, land_queue, land_runs, production_doc, staff, waits_on
 from scripts.production.stall_watch_config import finite_timestamp, stall_watch_state_dir
 
 
@@ -43,11 +43,18 @@ def commits(raw: object) -> tuple[str, ...]:
     return tuple(hashes)
 
 
+class QueueTip(NamedTuple):
+    commit: str
+    added: float
+    repository: Path | None = None
+    remote: str = ""
+
+
 class MergeEvidence(NamedTuple):
     queued: tuple[str, ...]
     running: tuple[str, ...]
     landed: tuple[str, ...]
-    queue_times: tuple[tuple[str, float], ...] = ()
+    queue_rows: tuple[QueueTip, ...] = ()
 
 
 class CheckpointLanded(NamedTuple):
@@ -74,7 +81,8 @@ def lands() -> MergeEvidence | checkpoint_store.EvidenceUnavailable:
         if not isinstance(line, list):
             raise ValueError("expected a list of merge rows")
         queued: list[str] = []
-        queue_times: list[tuple[str, float]] = []
+        queue_rows: list[QueueTip] = []
+        destinations: dict[str, Path] = {}
         for item in cast(list[object], line):
             row = checkpoint_store.fields(item)
             _ = checkpoint_store.string(row, "label")
@@ -95,8 +103,18 @@ def lands() -> MergeEvidence | checkpoint_store.EvidenceUnavailable:
                     raise ValueError("merge batch is unreadable or empty")
                 hashes += tuple(entry.row.commit.lower() for entry in entries)
                 source = land_queue.line_path()
+            repository, remote, destination = (row.get(name, "") for name in ("repository", "remote", "destination"))
+            if not isinstance(repository, str) or not isinstance(remote, str) or not isinstance(destination, str):
+                raise ValueError("invalid merge row repository")
+            path = Path(repository) if repository else None
+            if path is not None and not path.is_absolute():
+                raise ValueError("merge row repository must be an absolute path")
+            if path is None and destination:
+                if destination not in destinations:
+                    destinations[destination] = production_doc.read_production(destination).checkout
+                path = destinations[destination]
             queued.extend(hashes)
-            queue_times.extend((commit, added.timestamp()) for commit in hashes)
+            queue_rows.extend(QueueTip(commit, added.timestamp(), path, remote) for commit in hashes)
 
         source = land_runs.lands_dir()
         try:
@@ -147,8 +165,9 @@ def lands() -> MergeEvidence | checkpoint_store.EvidenceUnavailable:
                     landed.append(commit)
             except (ValueError, KeyError, RecursionError) as error:
                 return checkpoint_store.EvidenceUnavailable(f"{source} line {number}: {error}")
-        return MergeEvidence(tuple(queued), tuple(running), tuple(landed), tuple(queue_times))
-    except (OSError, ValueError, KeyError, RecursionError, OverflowError) as error:
+        return MergeEvidence(tuple(queued), tuple(running), tuple(landed), tuple(queue_rows))
+    except (OSError, ValueError, KeyError, RecursionError, OverflowError, production_doc.Refusal,
+            staff.StaffRefused) as error:
         return checkpoint_store.EvidenceUnavailable(f"{source}: {error}")
 
 
@@ -182,6 +201,55 @@ def known_tips(record: checkpoint_store.OpenCheckpoint, tips: tuple[str, ...], d
     return known
 
 
+def git_output(record: checkpoint_store.OpenCheckpoint, args: list[str], deadline: float, *,
+               missing_remote: bool = False) -> str:
+    result = checkpoint_git(record, args, deadline)
+    if result.returncode and not (missing_remote and result.returncode == 2):
+        raise ValueError(result.stderr.strip() or f"Git exit {result.returncode}")
+    return result.stdout.strip()
+
+
+def queue_carry(record: checkpoint_store.OpenCheckpoint, rows: tuple[QueueTip, ...],
+                local: set[str], deadline: float) -> CheckpointQueued | None:
+    # Resolve each row's repository before using the row as evidence.
+    grouped: dict[tuple[Path | None, str], list[QueueTip]] = {}
+    for row in rows:
+        grouped.setdefault((row.repository, row.remote), []).append(row)
+    candidates: list[tuple[QueueTip, checkpoint_store.OpenCheckpoint]] = []
+    origin: str | None = None
+    common: str | None = None
+    for (repository, remote), tips in grouped.items():
+        if repository is None and not remote:
+            candidates.extend((row, record) for row in tips if row.commit in local)
+            continue
+        source = record._replace(repository=repository, repository_host="") if repository is not None else record
+        same = False
+        if repository is not None and record.repository_host in ("", staff.OWNER_MACHINE):
+            if common is None:
+                common = git_output(record, ["rev-parse", "--path-format=absolute", "--git-common-dir"], deadline)
+            same = git_output(source, ["rev-parse", "--path-format=absolute", "--git-common-dir"], deadline) == common
+        if not same:
+            if origin is None:
+                origin = git_output(record, ["remote", "get-url", "origin"], deadline, missing_remote=True)
+            if not remote and repository is not None:
+                remote = git_output(source, ["remote", "get-url", "origin"], deadline, missing_remote=True)
+            if not origin or not remote or origin != remote:
+                continue
+        commits = tuple(dict.fromkeys(row.commit for row in tips))
+        known = known_tips(source, commits, deadline)
+        for commit in commits:
+            if commit not in known:
+                raise ValueError(f"{source.repository}: cannot verify queued tip {commit}")
+        candidates.extend((row, source) for row in tips)
+    for row, source in sorted(candidates, key=lambda item: item[0].added):
+        result = checkpoint_git(source, ["merge-base", "--is-ancestor", record.commit, row.commit], deadline)
+        if result.returncode == 0:
+            return CheckpointQueued(row.added)
+        if result.returncode != 1:
+            raise ValueError(result.stderr.strip() or f"Git exit {result.returncode}")
+    return None
+
+
 def checkpoint_state(record: checkpoint_store.OpenCheckpoint, evidence: MergeEvidence, *, deadline: float = math.inf) -> (
         CheckpointLanded | CheckpointInMerge | CheckpointQueued | CheckpointOutsideMerge
         | checkpoint_store.EvidenceUnavailable):
@@ -203,21 +271,15 @@ def checkpoint_state(record: checkpoint_store.OpenCheckpoint, evidence: MergeEvi
                 raise ValueError(carried.reason)
             return land_runs.holds(carried, record.commit)
 
-        known = known_tips(record, tuple(dict.fromkeys((*evidence.running, *evidence.queued))), deadline)
+        local = (tuple(row.commit for row in evidence.queue_rows if row.repository is None and not row.remote)
+                 if evidence.queue_rows else evidence.queued)
+        known = known_tips(record, tuple(dict.fromkeys((*evidence.running, *local))), deadline)
         if carries(tuple(tip for tip in evidence.running if tip in known)):
             return CheckpointInMerge()
-        queued = tuple(tip for tip in evidence.queued if tip in known)
-        if not carries(queued):
-            return CheckpointOutsideMerge()
-        for tip, added in sorted(evidence.queue_times, key=lambda row: row[1]):
-            if tip not in known:
-                continue
-            result = checkpoint_git(record, ["merge-base", "--is-ancestor", record.commit, tip], deadline)
-            if result.returncode == 0:
-                return CheckpointQueued(added)
-            if result.returncode != 1:
-                raise ValueError(result.stderr.strip() or f"Git exit {result.returncode}")
-        return CheckpointInMerge()
+        if evidence.queue_rows:
+            queued = queue_carry(record, evidence.queue_rows, known, deadline)
+            return queued if queued is not None else CheckpointOutsideMerge()
+        return CheckpointInMerge() if carries(tuple(tip for tip in local if tip in known)) else CheckpointOutsideMerge()
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
         return checkpoint_store.EvidenceUnavailable(f"{record.repository}: {error}")
 
@@ -242,7 +304,7 @@ def seed_outside_merge(record: checkpoint_store.OpenCheckpoint) -> bool:
     result = checkpoint_state(record, evidence)
     if isinstance(result, checkpoint_store.EvidenceUnavailable):
         raise ValueError(result.reason)
-    return isinstance(result, CheckpointOutsideMerge)
+    return isinstance(result, (CheckpointOutsideMerge, CheckpointQueued))
 
 
 def save_checkpoint(state_dir: Path, record: checkpoint_store.OpenCheckpoint, *, seed: bool = False) -> bool:
@@ -259,14 +321,41 @@ type HistorySlot = tuple[staff.StaffId, str]
 
 
 class HistoryCandidates(NamedTuple):
-    events: dict[HistorySlot, dict[str, object]]
+    events: dict[HistorySlot, list[dict[str, object]]]
     problems: dict[HistorySlot, str]
     unreadable: tuple[str, ...]
 
 
+def checkpoint_history(path: Path) -> plan_history.CompleteRunHistory | plan_history.IncompleteRunHistory:
+    """Read the history before its report reader removes voided checkpoints."""
+    try:
+        lines = checkpoint_store.read_text(path, lock_history=True).splitlines()
+    except (OSError, ValueError):
+        return plan_history.IncompleteRunHistory([])
+    events: list[dict[str, object]] = []
+    complete = True
+    for line in lines:
+        try:
+            event = pass_record.json_object(line)
+        except RecursionError:
+            event = None
+        if event is None:
+            complete = False
+            continue
+        kind = event.get("event_type")
+        if not isinstance(kind, str) or not kind or (
+                kind == "phase_started" and not all(pass_record.string(event.get(key))
+                                                    for key in ("phase_id", "phase_instance_id"))):
+            complete = False
+        events.append(event)
+    if complete and events and events[0].get("event_type") == "run_started":
+        return plan_history.CompleteRunHistory(events)
+    return plan_history.IncompleteRunHistory(events)
+
+
 def history_candidates(owners: frozenset[staff.StaffId]) -> HistoryCandidates:
-    """Find the last checkpoint or drop for each slot in local run histories."""
-    candidates: dict[HistorySlot, dict[str, object]] = {}
+    """Read checkpoint saves, voids and drops from local run histories."""
+    candidates: dict[HistorySlot, list[dict[str, object]]] = {}
     problems: dict[HistorySlot, str] = {}
     unreadable: list[str] = []
     affected: dict[staff.StaffId, str] = {}
@@ -289,7 +378,7 @@ def history_candidates(owners: frozenset[staff.StaffId]) -> HistoryCandidates:
         owner_id = start.get(unit_runs.OWNER_FIELD)
         if not isinstance(owner_id, str) or (owner := staff.StaffId(owner_id)) not in owners:
             continue
-        history = plan_history.read_run_history(path)
+        history = checkpoint_history(path)
         if isinstance(history, plan_history.IncompleteRunHistory):
             reason = f"{path}: run history is incomplete"
             phases = {phase for event in history.events if isinstance(phase := event.get("phase_id"), str) and phase}
@@ -299,11 +388,13 @@ def history_candidates(owners: frozenset[staff.StaffId]) -> HistoryCandidates:
                 affected[owner] = reason
             continue
         working_dirs: dict[str, str] = {}
+        checkpoints = {identity: row for row in history.events if row.get("event_type") == "checkpoint"
+                       and isinstance(identity := row.get("event_id"), str)}
         for event in history.events:
             instance = event.get("phase_instance_id")
             if event.get("event_type") == "phase_started" and isinstance(instance, str):
                 working_dirs[instance] = str(event.get("working_dir") or start.get("working_dir") or "")
-            if event.get("event_type") not in ("checkpoint", "phase_dropped"):
+            if event.get("event_type") not in ("checkpoint", "phase_dropped", pass_record.CHECKPOINT_VOIDED):
                 continue
             phase = event.get("phase_id")
             if not isinstance(phase, str) or not phase:
@@ -311,14 +402,19 @@ def history_candidates(owners: frozenset[staff.StaffId]) -> HistoryCandidates:
                 continue
             slot = owner, phase
             try:
-                if slot in candidates and checkpoint_store.history_stamp(event) < checkpoint_store.history_stamp(candidates[slot]):
-                    continue
                 _ = checkpoint_store.history_stamp(event)
+                if event.get("event_type") == pass_record.CHECKPOINT_VOIDED:
+                    target = checkpoints[checkpoint_store.string(event, "voided_event_id")]
+                    if target.get("phase_id") != phase:
+                        raise ValueError("void names a checkpoint from another phase")
+                    event = {**event, "voided_time": checkpoint_store.history_stamp(target).time,
+                             "checkpoint_commit": target["checkpoint_commit"]}
             except (ValueError, KeyError, OverflowError) as error:
                 problems[slot] = f"{path}: {error}"
                 continue
             working_dir = working_dirs.get(instance, "") if isinstance(instance, str) else ""
-            candidates[slot] = {**event, "working_dir": event.get("working_dir") or working_dir or start.get("working_dir")}
+            candidates.setdefault(slot, []).append(
+                {**event, "working_dir": event.get("working_dir") or working_dir or start.get("working_dir")})
     for owner, reason in affected.items():
         phases = [phase for unit_id, phase in candidates if unit_id == owner]
         if phases:
@@ -328,35 +424,85 @@ def history_candidates(owners: frozenset[staff.StaffId]) -> HistoryCandidates:
     return HistoryCandidates(candidates, problems, tuple(unreadable))
 
 
+def seed_changes(owner: staff.StaffRow, phase: str, events: list[dict[str, object]]) -> (
+        tuple[list[dict[str, object]], list[str]]):
+    assert isinstance(owner.parent, staff.ReportsTo)
+    ordered = sorted(events, key=checkpoint_store.history_stamp)
+    drop = next((event for event in reversed(ordered) if event["event_type"] == "phase_dropped"), None)
+    first = checkpoint_store.history_stamp(drop) if drop is not None else None
+    events_after_drop = [event for event in ordered
+                         if first is None or checkpoint_store.history_stamp(event) > first]
+    voids = [event for event in events_after_drop if event["event_type"] == pass_record.CHECKPOINT_VOIDED]
+    voided = {checkpoint_store.string(event, "voided_event_id") for event in voids}
+    saves = [event for event in events_after_drop
+             if event["event_type"] == "checkpoint" and checkpoint_store.history_stamp(event).id not in voided]
+    changes: list[dict[str, object]] = []
+    problems: list[str] = []
+    for event in ([drop] if drop is not None else []) + voids + saves:
+        stamp = checkpoint_store.history_stamp(event)
+        change: dict[str, object] = {"event_id": stamp.id, "event_time": stamp.time}
+        if event["event_type"] == "checkpoint":
+            try:
+                checkpoint = checkpoint_store.from_event(owner, owner.parent.id, event,
+                                                         retired_checkout=lambda: retirement_checkout(owner))
+            except (OSError, ValueError, KeyError, OverflowError, RuntimeError, subprocess.TimeoutExpired) as error:
+                problems.append(str(error))
+                continue
+            change.update(action="seed", record=checkpoint_store.encode_record(checkpoint))
+        elif event is drop:
+            change.update(action="seed-drop", unit_id=owner.id, phase=phase)
+        elif event["event_type"] == pass_record.CHECKPOINT_VOIDED:
+            change.update(action="seed-void", unit_id=owner.id, phase=phase, commit=event["checkpoint_commit"],
+                          time=event["voided_time"], voided_event_id=event["voided_event_id"])
+        changes.append(change)
+    return changes, problems
+
+
+def retirement_checkout(owner: staff.StaffRow) -> Path:
+    from scripts.agents import shutdown
+
+    location = shutdown.saved_retirement(owner).get("checkout")
+    if not isinstance(location, str) or not location:
+        raise ValueError("the retirement record has no repository")
+    return Path(location)
+
+
 def seed(state_dir: Path, snapshot: staff.StaffSnapshot) -> int:
     owners = {row.id: row for row in snapshot.all_rows
               if row.kind == "unit" and isinstance(row.parent, staff.ReportsTo)}
     history = history_candidates(frozenset(owners))
-    count = 0
+    applied: list[checkpoint_store.OpenCheckpoint] = []
     failed = bool(history.problems or history.unreadable)
     for (unit_id, phase), reason in sorted(history.problems.items()):
         print(f"checkpoint seed: {owners[unit_id].name} phase {phase}: {reason}", file=sys.stderr)
     for reason in history.unreadable:
         print(f"checkpoint seed: {reason}", file=sys.stderr)
-    for (unit_id, phase), event in sorted(history.events.items()):
+    for (unit_id, phase), events in sorted(history.events.items()):
         if (unit_id, phase) in history.problems:
             continue
         owner = owners[unit_id]
-        assert isinstance(owner.parent, staff.ReportsTo)
-        try:
-            stamp = checkpoint_store.history_stamp(event)
-            change: dict[str, object] = {"event_id": stamp.id, "event_time": stamp.time}
-            if event["event_type"] == "checkpoint":
-                checkpoint = checkpoint_store.from_event(owner, owner.parent.id, event)
-                change.update(action="seed", record=checkpoint_store.encode_record(checkpoint))
-            else:
-                change.update(action="seed-drop", unit_id=unit_id, phase=phase)
-            if checkpoint_store.record_change(change, state_dir=state_dir, seed_outside_merge=seed_outside_merge):
-                print(f"{owner.name} phase {phase}: {event['checkpoint_commit']}")
-                count += 1
-        except (OSError, ValueError, KeyError, OverflowError, RuntimeError) as error:
-            print(f"checkpoint seed: {owner.name} phase {phase}: {error}", file=sys.stderr)
+        changes, problems = seed_changes(owner, phase, events)
+        for change in changes:
+            try:
+                if checkpoint_store.record_change(change, state_dir=state_dir, seed_outside_merge=seed_outside_merge):
+                    applied.append(checkpoint_store.decode_record(checkpoint_store.fields(change["record"])))
+            except (OSError, ValueError, KeyError, OverflowError, RuntimeError) as error:
+                problems.append(str(error))
+        for reason in problems:
+            print(f"checkpoint seed: {owner.name} phase {phase}: {reason}", file=sys.stderr)
             failed = True
+    count = 0
+    if applied:
+        store = (checkpoint_store.open_checkpoints(state_dir) if staff.is_owner()
+                 else checkpoint_store.board_checkpoints())
+        for problem in store.problems:
+            print(f"checkpoint seed: {problem}", file=sys.stderr)
+            failed = True
+        stored = {record._replace(report=checkpoint_store.UnreportedCheckpoint()) for record in store.records}
+        for record in applied:
+            if record in stored:
+                print(f"{record.unit} phase {record.phase}: {record.commit}")
+                count += 1
     print(f"Seeded {count} checkpoint records.")
     return int(failed)
 
