@@ -8742,6 +8742,32 @@ class PassGapTests(unittest.TestCase):
                 self.assertIsInstance(reply[0], wire.Assignment | wire.PlacementWait)
             self.assertFalse(fixture.server.parked_placements)
 
+    def test_one_loop_turn_answers_the_query_first_and_runs_one_pass_for_all_placements(self) -> None:
+        with PlacementFixture() as fixture:
+            self.gap_fixture(fixture)
+            fixture.clock.advance(0.25)
+            requests = [placement_request(fixture) for _ in range(2)]
+            for request in requests:
+                _ = publish_candidate(fixture, request)
+            peers = [fixture.connect(request) for request in requests]
+            view = fixture.connect(wire.ViewRequest())
+            view_answered_before_pass: list[bool] = []
+            run_pass = fixture.server.run_pass
+
+            def checked_pass() -> gate.PassResult | gate.UnusableAdmissionConfiguration:
+                view_answered_before_pass.append(bool(select.select([view.socket], [], [], 0)[0]))
+                return run_pass()
+
+            with mock.patch.object(fixture.server, "run_pass", side_effect=checked_pass):
+                fixture.server.run_once(0)
+            self.assertEqual(view_answered_before_pass, [True])
+            view_reply, = view.replies()
+            self.assertIsInstance(view_reply, wire.ViewReply)
+            for peer in peers:
+                reply, = peer.replies()
+                self.assertIsInstance(reply, wire.Assignment | wire.PlacementWait)
+            self.assertFalse(fixture.server.parked_placements)
+
     def test_a_closed_connection_drops_its_parked_placement(self) -> None:
         with PlacementFixture() as fixture:
             self.gap_fixture(fixture)
