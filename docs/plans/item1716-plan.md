@@ -233,45 +233,42 @@ gomez phase 3 restores reservations. pugsley phase 5 supplies fresh jobs, recove
 
 **Acceptance gate:** Run `./scripts/lib/py -m unittest scripts.production.test_role_family_pilot` and the affected gate. Record a continuation proof for each of the 6 switches. Confirm no live role changed and every test role is retired.
 
-### Phase 7 — Compare the two rollout observation windows  · status: todo
+### Phase 7 — Record the pilot switch proofs  · status: todo
 
 **Depends on:** Phase 6
 
-Phase 6 supplies functional acceptance, the two private work schedules and the receipt handoff.
+Phase 6 supplies the six switch proofs, `switch-1.md` to `switch-6.md`, and the cleanup result. They replace the two observation windows (brain's call, December 13).
 
 #### Work Order
 
-**Goal:** Decide rollout eligibility from two measured 24-hour windows.
+**Goal:** Decide rollout eligibility from the six Phase 6 switch proofs.
 
-**Test roles.** Phase 6’s four continuing pilot roles and two fresh document roles on each host in each window. The Phase 6 test parents dispatch the work.
+**Test roles.** None. This phase reads the Phase 6 evidence only.
 
 **Spec:**
 
-1. Observe two consecutive 24-hour windows after functional acceptance. Record their exact boundaries and the two schedules. The observer reads the receipts and usage on natedev and the Mac. Only the test parents start the scheduled work.
-   In each window, the test parents assign one task per continuing role on each host and one fresh job per document role on each host. Run the first window under the control profiles and the second under the comparison profiles. Match task, host, acceptance rule and time within the window. Each parent records the dispatch or job ID and supplies the acceptance receipt ID to the observer. Include the native usage reference for continuing roles and the usage receipt keyed by job ID for each fresh job. Keep earlier functional receipts separate.
-2. Match each request to its caller, host and acceptance receipt. Verify the continuing staff ID or the fresh document job ID. Count only work started and accepted in its assigned window. Count each accepted request once. Record retries, extra work, failures, missing receipts and shared resource use separately. After job cleanup, join each job ID to its usage receipt and each continuing session to its dated role. Compare provider categories with the local and Mac ledger totals for all six roles. Deduplicate shared turns across sources.
-3. Require at least one matched accepted pair for each of six roles on each host. This requires 12 accepted results per window, including four fresh document jobs. Require different job IDs across windows. Match the accepted outputs before comparing resource use. An incomplete pair makes rollout eligibility inconclusive. Report the shortfall and retain the pilot limit.
+1. Read the six switch proofs. For each switch, check the same staff ID and conversation, the same task, the same worker threads and the next step done.
+2. Check the cleanup result: every `i1716-` test role is retired and every `i1716-` row is reset.
+3. Record each switch with its role, direction and result. A failed or missing proof makes rollout eligibility inconclusive. Report the shortfall and keep the pilot limit.
 
 **Files:**
 
-- `docs/as-built/accounts.md` — impl owns window measurements and measured resource changes.
-- `docs/as-built/agent-registry.md` — test owns the cross-check of work receipts and resulting rollout limits.
+- `docs/as-built/agent-registry.md` — impl owns the switch proof record and the rollout result.
 
-**Workers:** 2 writers
+**Workers:** 1 writer
 
-- `impl` — hub: `docs/as-built/accounts.md`. Own the account and resource record.
-- `test` — opens as impl. Own the independent receipt cross-check and rollout evidence.
+- `impl` — hub: `docs/as-built/agent-registry.md`. Own the proof record.
 
-**Constraints from prior phases:** Phase 6 owns the schedules and parent delivery. The observer has read-only access to receipts and usage. Both windows exclude production staff.
+**Constraints from prior phases:** Phase 6 owns the proofs. This phase changes no role and no account.
 
-**Acceptance gate:** Reconcile both windows against the parents’ receipt IDs and installed usage totals. Require matching native and ledger counts for each token category, role, family and host. Treat missing, duplicate or incomplete usage as an inconclusive comparison. Publish the sample by role and host after the second window. Report rollout eligibility to Nate before wider use. Verify both as-built documents with `git diff --check`.
+**Acceptance gate:** All six proofs pass and the cleanup is complete. Report rollout eligibility to nate before wider use. Verify the as-built document with `git diff --check`.
 
 ### Phase 8 — Remove the old role configuration  · status: todo
 
 **Depends on:** Phase 7
 **Waits for:** wednesday phase 5 on `familyplan-worktree`.
 
-wednesday phase 5 supplies both installed publication receipts. Phase 7 finishes the two shared as-built guides and records both observation windows. Keep one compatible reader revision throughout those windows.
+wednesday phase 5 supplies both installed publication receipts. Phase 7 records the six pilot switch proofs. Keep one compatible reader revision until Phase 7 closes.
 
 #### Work Order
 
@@ -412,7 +409,7 @@ wednesday phase 5 supplies both installed publication receipts. Phase 7 finishes
 - `impl` — hub: `scripts/lib/models_registry.py`. Own the readers, writers, runtime callers, commands and guides.
 - `test` — opens as impl. Own the test files and fixture helpers, including `scripts/lib/conf_fixture.py`.
 
-**Constraints from prior phases:** Keep both wednesday phase 5 receipts and the closed observation record from Phase 7. Preserve both live configuration files and the observed rollout results during strict-reader deployment. These are on `familyplan-worktree` before this phase starts: wednesday phase 5.
+**Constraints from prior phases:** Keep both wednesday phase 5 receipts and the switch proof record from Phase 7. Preserve both live configuration files and the observed rollout results during strict-reader deployment. These are on `familyplan-worktree` before this phase starts: wednesday phase 5.
 
 **Acceptance gate:** Run `./scripts/lib/py -m unittest scripts.lib.test_models_registry scripts.lib.test_models_registry_fixture scripts.agents.test_models_conf_publish scripts.direct.test_assign_claude_effort` and the affected gate. Run `bash scripts/agents/test_models_config.sh` with private homes. Repeat the wednesday phase 5 launch, pacer and named pin checks with the strict reader. Run the hold-history, hold-wait and token-wait tests. Verify newly recorded task keys through the public recorder. Exercise both CLI entry points and generated help. Run `git grep` across the entire tracked tree for retired sections, task literals, constructed prefixes and command examples. Classify each match, including matches outside this file list. Require zero active old-form writers, readers, instructions or positive fixtures. Keep refusal examples and historical evidence identifiable. Verify both host receipts and zero production member actions.
 
@@ -471,7 +468,7 @@ The table supplies the proposed List titles and predecessor items. Use 1716 as t
 | 17 | morticia 4 | Use one Accounts move form | — | M | 3.24 | 2.91 | 0 | 0.00–2.91 |
 | 18 | morticia 5 | Connect the Accounts move endpoint | 11, 17 | T | 0.97 | 1.29 | 0 | 35.57–36.86 |
 | 19 | morticia 6 | Run the six-role acceptance pilot | 13, 15, 16, 18 | 1.5T + 0.5H + 0.5F | 2.05 | 2.78 | 0 | 48.54–51.32 |
-| 20 | morticia 7 | Compare the two rollout observation windows | 19 | T | 0.97 | 1.29 | 48 | 51.32–100.61 |
+| 20 | morticia 7 | Record the pilot switch proofs | 19 | T | 0.97 | 1.29 | 48 | 51.32–100.61 |
 | 21 | morticia 8 | Remove the old role configuration | 9, 20 | 3M + G | 11.39 | 10.85 | 0 | 100.61–111.46 |
 
 1. Start **1, 2, 3, 7, 8 and 17** together. Prioritize 1, 2 and 3 for the first unit.
