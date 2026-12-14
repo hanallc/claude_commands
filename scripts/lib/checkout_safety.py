@@ -89,7 +89,8 @@ def linux_process_directories(proc: Path) -> ProcessDirectoriesRead | ProcessDir
                 if not cwd.is_absolute():
                     return ProcessDirectoriesUnreadable()
                 paths.append(cwd)
-            if len(paths) == before and not permission_denied:
+            # Each thread is in exit. The process is in exit too, unless its own stat shows a live process.
+            if len(paths) == before and not permission_denied and not thread_in_exit(process / "stat"):
                 state = process_start.proc_table_start(int(process.name), proc)
                 if not isinstance(state, (process_start.Gone, process_start.Zombie)):
                     return ProcessDirectoriesUnreadable()
