@@ -10983,6 +10983,250 @@ class MoveNowTests(unittest.TestCase):
             _ = stack.enter_context(patch.object(stop_resume, "_resume_move", new=resume))
             self.assertEqual(stop_resume.move_sessions([identity], "claude3", why="fixture"), [self.up(identity)])
 
+    def test_first_scheduled_signal_precedes_the_second_members_claim_and_source_read(self) -> None:
+        first, second = str(uuid4()), str(uuid4())
+        target = "claude3"
+        operation = "a" * 32
+        intent = moves.SelectedGroupMove("units", operation)
+        sources = {identity: stop_resume.LiveMoveSource(self.up(identity, "claude1"), pid, "fixture")
+                   for identity, pid in ((first, 123), (second, 124))}
+        signals: list[int] = []
+        prepared: list[str] = []
+        progress_writes: list[tuple[type[object], ...]] = []
+        write_progress = moves.write_move_progress
+
+        def save_progress(record: moves.TrackedMove) -> None:
+            progress_writes.append(tuple(type(member.state) for member in record.progress.members))
+            write_progress(record)
+
+        def source(identity: str, *_args: object, **_options: object) -> stop_resume.LiveMoveSource:
+            prepared.append(identity)
+            return sources[identity]
+
+        def conversation(identity: str, *_args: object, **_options: object) -> herdr.LiveConversation:
+            return herdr.LiveConversation("claude", (sources[identity].pid,))
+
+        def native(pid: int, _kind: str) -> herdr.NativeAgentProcess:
+            identity = first if pid == 123 else second
+            return herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), sources[identity].started, {})
+
+        def stop_target(identity: str, *, strict: bool = False) -> str:
+            self.assertTrue(strict)
+            return identity
+
+        def same_process(pid: int, _started: str) -> bool:
+            return pid not in signals
+
+        def signal_process(pid: int, number: int) -> None:
+            self.assertEqual(number, signal.SIGTERM)
+            if pid == 123:
+                self.assertIsInstance(moves.read_latest_request(second), moves.NoLatestMoveRequest)
+                self.assertEqual(prepared, [first])
+                self.assertIsInstance(staff.row_activity(moves.native_row_key(second)), staff.RowAvailable)
+            signals.append(pid)
+
+        def resume(identity: str, account: str, *_args: object) -> stop_resume.ClaudeUp:
+            self.assertEqual(signals, [123, 124])
+            return self.up(identity, account)
+
+        log = self.root / "scheduled.log"
+        with ExitStack() as stack:
+            _ = stack.enter_context(patch.object(role_map, "is_role_map_host", return_value=True))
+            _ = stack.enter_context(patch.object(accounts, "group_member_admission", return_value=nullcontext()))
+            _ = stack.enter_context(patch.object(stop_resume, "_move_now", new=REAL_MOVE_NOW))
+            _ = stack.enter_context(patch.object(accounts, "check_move_target", return_value=accounts.MoveTargetReady(
+                accounts.NamedAccount(target, self.root / ".claude3"))))
+            _ = stack.enter_context(patch.object(stop_resume, "running_on_account", new=source))
+            _ = stack.enter_context(patch.object(stop_resume, "stop_target", new=stop_target))
+            _ = stack.enter_context(patch.object(stop_resume, "_stop_backend", return_value="claude"))
+            _ = stack.enter_context(patch.object(stop_resume, "_record_launches"))
+            _ = stack.enter_context(patch.object(herdr, "read_conversation", new=conversation))
+            _ = stack.enter_context(patch.object(herdr, "native_process", new=native))
+            _ = stack.enter_context(patch.object(herdr, "check_native_target", return_value=True))
+            _ = stack.enter_context(patch.object(stop_resume, "_same_process", new=same_process))
+            _ = stack.enter_context(patch.object(stop_resume, "_signal_process", new=signal_process))
+            _ = stack.enter_context(patch.object(stop_resume, "_resume_move", new=resume))
+            _ = stack.enter_context(patch.object(stop_resume, "_load_batch_modules"))
+            _ = stack.enter_context(patch.object(stop_resume, "notify_ready"))
+            _ = stack.enter_context(patch.object(moves, "write_move_progress", new=save_progress))
+            detach = stack.enter_context(patch.object(stop_resume, "_detach", return_value=log))
+            with stop_resume.detached_moves():
+                self.assertEqual(stop_resume.move_sessions([first, second], target, why="weekly limit", cause="auto",
+                                                           intent=intent, operation=operation),
+                                 [stop_resume.MoveHandedOff(first), stop_resume.MoveHandedOff(second)])
+            self.assertEqual(prepared, [])
+            self.assertEqual(signals, [])
+            self.assertIsInstance(moves.read_latest_request(first), moves.NoLatestMoveRequest)
+            arguments = cast(list[str], detach.call_args.args[0])
+            self.assertEqual(stop_resume.main(["batch", "--log", str(log), *arguments[1:]]), 0, log.read_text())
+
+        batch = moves.read_tracked_move(operation).progress
+        self.assertEqual(progress_writes.count((moves.MoveQueued, moves.MoveQueued)), 2)
+        self.assertEqual([type(member.state) for member in batch.members], [moves.MemberMoved, moves.MemberMoved])
+        for member in batch.members:
+            times = member.step_times
+            self.assertLessEqual(times[moves.MoveStep.TRIGGER_TO_SIGNAL], times[moves.MoveStep.TRIGGER_TO_EXIT])
+
+    def _scheduled_sources(self, stack: ExitStack, identities: tuple[str, str], signals: list[int]
+                           ) -> dict[str, stop_resume.LiveMoveSource]:
+        sources = {identity: stop_resume.LiveMoveSource(self.up(identity, "claude1"), pid, "fixture")
+                   for identity, pid in zip(identities, (123, 124), strict=True)}
+
+        def native(pid: int, _kind: str) -> herdr.NativeAgentProcess:
+            identity = identities[pid - 123]
+            return herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), sources[identity].started, {})
+
+        def send_signal(pid: int, number: int) -> None:
+            self.assertEqual(number, signal.SIGTERM)
+            signals.append(pid)
+
+        def stop_target(identity: str, *, strict: bool = False) -> str:
+            self.assertTrue(strict)
+            return identity
+
+        def same_process(pid: int, _started: str) -> bool:
+            return pid not in signals
+
+        def conversation(identity: str, _kind: str) -> herdr.LiveConversation:
+            return herdr.LiveConversation("claude", (sources[identity].pid,))
+
+        _ = stack.enter_context(patch.object(role_map, "is_role_map_host", return_value=True))
+        _ = stack.enter_context(patch.object(accounts, "group_member_admission", return_value=nullcontext()))
+        _ = stack.enter_context(patch.object(accounts, "check_move_target", return_value=accounts.MoveTargetReady(
+            accounts.NamedAccount("claude3", self.root / ".claude3"))))
+        _ = stack.enter_context(patch.object(stop_resume, "_move_now", new=REAL_MOVE_NOW))
+        _ = stack.enter_context(patch.object(stop_resume, "stop_target", new=stop_target))
+        _ = stack.enter_context(patch.object(stop_resume, "_stop_backend", return_value="claude"))
+        _ = stack.enter_context(patch.object(stop_resume, "_record_launches"))
+        _ = stack.enter_context(patch.object(stop_resume, "_same_process", new=same_process))
+        _ = stack.enter_context(patch.object(stop_resume, "_signal_process", new=send_signal))
+        _ = stack.enter_context(patch.object(herdr, "read_conversation", new=conversation))
+        _ = stack.enter_context(patch.object(herdr, "native_process", new=native))
+        _ = stack.enter_context(patch.object(herdr, "check_native_target", return_value=True))
+        return sources
+
+    def test_later_scheduled_member_error_preserves_the_first_members_restart(self) -> None:
+        for where in ("prepare", "start_stops"):
+            with self.subTest(where=where), ExitStack() as stack:
+                first, second = str(uuid4()), str(uuid4())
+                operation = uuid4().hex
+                signals: list[int] = []
+                sources = self._scheduled_sources(stack, (first, second), signals)
+
+                def source(identity: str, *_args: object, **_options: object) -> stop_resume.LiveMoveSource:
+                    if where == "prepare" and identity == second:
+                        self.assertEqual(signals, [123])
+                        raise RuntimeError("fixture preparation failed")
+                    return sources[identity]
+
+                def launches(selected: list[str]) -> None:
+                    if where == "start_stops" and selected == [second]:
+                        self.assertEqual(signals, [123])
+                        raise RuntimeError("fixture stop startup failed")
+
+                _ = stack.enter_context(patch.object(stop_resume, "running_on_account", new=source))
+                _ = stack.enter_context(patch.object(stop_resume, "_record_launches", new=launches))
+                resume = stack.enter_context(patch.object(stop_resume, "_resume_move", return_value=self.up(first)))
+                restarted, failed = stop_resume.move_sessions([first, second], "claude3", why="weekly limit",
+                    cause="auto", intent=moves.SelectedGroupMove("units", operation), operation=operation)
+                self.assertEqual(restarted, self.up(first))
+                reason = "fixture preparation failed" if where == "prepare" else "fixture stop startup failed"
+                self.assertEqual(failed, stop_resume.StopFailed(second, reason))
+                self.assertEqual(signals, [123])
+                resume.assert_called_once()
+                self.assertEqual(resume.call_args.args[:2], (first, "claude3"))
+                progress = moves.read_tracked_move(operation).progress
+                self.assertEqual([type(member.state) for member in progress.members],
+                                 [moves.MemberMoved, moves.MemberMoveFailed])
+
+    def test_scheduled_move_rechecks_the_row_claim_after_preparation(self) -> None:
+        first, second = str(uuid4()), str(uuid4())
+        operation = uuid4().hex
+        signals: list[int] = []
+        with ExitStack() as stack:
+            sources = self._scheduled_sources(stack, (first, second), signals)
+
+            def source(identity: str, *_args: object, **_options: object) -> stop_resume.LiveMoveSource:
+                if identity == second:
+                    moves.write_latest_request(second, moves.LatestMoveRequest("new-request", "claude2"))
+                return sources[identity]
+
+            _ = stack.enter_context(patch.object(stop_resume, "running_on_account", new=source))
+            resume = stack.enter_context(patch.object(stop_resume, "_resume_move", return_value=self.up(first)))
+            self.assertEqual(stop_resume.move_sessions([first, second], "claude3", why="weekly limit", cause="auto",
+                intent=moves.SelectedGroupMove("units", operation), operation=operation),
+                [self.up(first), moves.MoveSuperseded(second)])
+        resume.assert_called_once()
+        self.assertEqual(signals, [123])
+        self.assertEqual(moves.read_latest_request(second), moves.LatestMoveRequest("new-request", "claude2"))
+
+    def test_scheduled_stop_wait_allows_the_next_member_and_keeps_the_late_stop(self) -> None:
+        first, second = str(uuid4()), str(uuid4())
+        operation = uuid4().hex
+        signals: list[int] = []
+        second_prepared = Event()
+
+        with ExitStack() as stack:
+            sources = self._scheduled_sources(stack, (first, second), signals)
+
+            def source(identity: str, *_args: object, **_options: object) -> stop_resume.LiveMoveSource:
+                if identity == second:
+                    second_prepared.set()
+                return sources[identity]
+
+            def conversation(identity: str, _kind: str) -> herdr.LiveConversation:
+                if identity == first:
+                    _ = second_prepared.wait()
+                return herdr.LiveConversation("claude", (sources[identity].pid,))
+
+            def resume(identity: str, target: str, *_args: object) -> stop_resume.ClaudeUp:
+                self.assertCountEqual(signals, [123, 124])
+                return self.up(identity, target)
+
+            _ = stack.enter_context(patch.object(stop_resume, "running_on_account", new=source))
+            _ = stack.enter_context(patch.object(herdr, "read_conversation", new=conversation))
+            _ = stack.enter_context(patch.object(stop_resume, "_move_lookup_deadline", return_value=-1.0))
+            _ = stack.enter_context(patch.object(stop_resume, "_resume_move", new=resume))
+            results = stop_resume.move_sessions([first, second], "claude3", why="weekly limit", cause="auto",
+                intent=moves.SelectedGroupMove("units", operation), operation=operation)
+        self.assertEqual(results, [self.up(first), self.up(second)])
+        progress = moves.read_tracked_move(operation).progress
+        self.assertEqual([type(member.state) for member in progress.members], [moves.MemberMoved, moves.MemberMoved])
+
+    def test_scheduled_member_keeps_its_stop_and_restart_after_an_error_after_submit(self) -> None:
+        first, second = str(uuid4()), str(uuid4())
+        operation = uuid4().hex
+        signals: list[int] = []
+        first_signal_or_exit, second_signal_or_exit = Event(), Event()
+
+        def resume(identity: str, target: str, *_args: object) -> stop_resume.ClaudeUp:
+            progress = moves.read_tracked_move(operation).progress
+            row = next(row for row in progress.members if row.member.reference == identity)
+            if not isinstance(row.state, moves.MemberMoving):
+                self.fail(f"expected a stop record for {identity}, found {row.state}")
+            self.assertTrue(row.state.stopped)
+            self.assertCountEqual(signals, [123, 124])
+            return self.up(identity, target)
+
+        with ExitStack() as stack:
+            sources = self._scheduled_sources(stack, (first, second), signals)
+
+            def source(identity: str, *_args: object, **_options: object) -> stop_resume.LiveMoveSource:
+                return sources[identity]
+
+            _ = stack.enter_context(patch.object(stop_resume, "running_on_account", new=source))
+            _ = stack.enter_context(patch.object(stop_resume, "_resume_move", new=resume))
+            _ = stack.enter_context(patch.object(stop_resume, "Event",
+                side_effect=[first_signal_or_exit, second_signal_or_exit]))
+            wait = stack.enter_context(patch.object(first_signal_or_exit, "wait",
+                side_effect=RuntimeError("fixture failed after submit")))
+            results = stop_resume.move_sessions([first, second], "claude3", why="weekly limit", cause="auto",
+                intent=moves.SelectedGroupMove("units", operation), operation=operation)
+        wait.assert_called_once()
+        self.assertEqual(results, [self.up(first), self.up(second)])
+        progress = moves.read_tracked_move(operation).progress
+        self.assertEqual([type(member.state) for member in progress.members], [moves.MemberMoved, moves.MemberMoved])
+
     def test_failed_stop_keeps_elapsed_steps_without_confirming_exit(self) -> None:
         identity = str(uuid4())
         source = stop_resume.LiveMoveSource(self.up(identity, "claude1"), 123, "fixture")

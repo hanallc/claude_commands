@@ -450,6 +450,15 @@ Each member stores elapsed seconds for the row operation, move request claim, an
 The member keeps the first result for each step when the batch checks the row again.
 The first signal time measures the stop attempt through successful SIGTERM.
 The confirmed exit time measures from SIGTERM until the stop confirms exit.
+A local scheduled group move also records the elapsed time from its trigger to each SIGTERM and confirmed exit.
+Each member checks its latest move request again after source preparation.
+Each member records the elapsed time for this check.
+The batch records the time to read its saved progress and shutdown configuration.
+The scheduled stops share one read of the shutdown configuration.
+The next member can proceed when the wait for a signal ends.
+A stop that exceeds this wait can still send its signal and restart its member.
+A preparation failure affects only its member. The batch still restarts the members that it stopped.
+The same monotonic clock measures these times across the batch handoff.
 The writer uses its next progress write to save these times.
 The clock is monotonic. A record can omit any step that the writer did not reach or measure.
 The reader accepts records without `step_times`.
@@ -1205,6 +1214,14 @@ After it, the target must have more than 0% left of all models; a group with Fab
 The watcher reads the target again after a passed reset, as for a percent entry.
 A blocked reset entry stays queued, and each pass tries it again with no limit.
 The move gives `<target> reset` as its reason.
+When Claude reports "hit your weekly limit" on the current group account, the watcher starts the head percent rule.
+The trigger does not require a fresh source reading or a completed hold.
+The watcher uses the same target checks and fallbacks, and writes no wait for the triggering session.
+The watcher starts the weekly-limit move before it refreshes usage for other work in the same pass.
+It uses the stored target reading when the reading passes the age and quota checks.
+During target selection, the watcher requests usage for that target only if its reading is missing or stale.
+At admission, the watcher checks target sign-in and applies the quota check to any fresh stored reading.
+A reset rule at the head retains its queue position and trigger.
 For a Fable threshold, the watcher checks the Fable weekly percent left on both accounts.
 If the source reading is unavailable, it reports `cannot read the Fable weekly window` and leaves the entry queued.
 The **now** choice starts the hand group move and leaves the next-move log unchanged.
