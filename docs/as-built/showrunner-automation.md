@@ -1455,6 +1455,11 @@ An unstaffed session requires an explicit native id and an explicit unit name.
     `SentCommit` retains the checkpoint's `timestamp_epoch`, or `CheckpointTimeUnrecorded` when the event has no time.
     A checkpoint outside the line uses `Checkpoint <9 hash characters> at <time>; not in <production>'s merge line`.
     Without a production name, the text ends with `not in the merge line`.
+    An open checkpoint store record supplies one merge row for its unit and phase.
+    A queued or running merge keeps its current merge state when it contains the checkpoint.
+    A stranded row uses `Checkpoint <9 hash characters> at <time>; on neither main nor the merge line`.
+    When the store has a report time, the row adds `; reported <time>`.
+    The board reads the store without changing it.
     A finished phase counts as merged through checkpoint ancestry, a successful result for its unit and phase, or a matching merge subject.
     A finished phase also counts as merged when main has a non-merge commit with the same author time and subject as its checkpoint.
     The board reads main's non-merge commits once per render and caches each unresolved checkpoint's identity check.
@@ -1579,6 +1584,46 @@ A unit uses its Unit value or its current session name.
 `named_unit` (`scratch-test`, `eta-request`) refuses a retired unit as `unknown unit <name>`.
 
 ### Status and stall watch
+
+After the unit pass, stall-watch on natedev reads the open checkpoint store and merge evidence.
+The store is under `stall_watch_state_dir()/checkpoints` and has one slot per unit staff ID and phase.
+`progress_history.py checkpoint` opens the slot after it saves the history event.
+`void-checkpoint` closes the slot when it holds the checkpoint named by the void.
+A manual seed can open the slot with an earlier checkpoint that the history still proves.
+`drop-phase` closes the slot.
+A closed slot retains its last event ID and time to prevent a delayed recorder write from opening it.
+When the store write fails, run the same command again to apply the saved event.
+
+A child process reads the store, merge line, running merges and merge results once per tick.
+The child also checks the slot before sending and saves the report time.
+Stall-watch stops the child and its process group at the pass deadline.
+A successful merge result closes the slot without a Git check.
+The watcher checks `origin/main` and the ancestry of queued or running commits in the recorded repository.
+For a checkpoint from another machine, the watcher runs Git over SSH.
+Each record gets a share of the tick budget. The first record changes on each tick.
+A checkpoint on main closes the slot.
+The checkpoint age must exceed `stall_minutes` from `config/showrunners.conf` on two consecutive ticks.
+The age starts at the recorded checkpoint time.
+A checkpoint in a queued or running merge clears its sighting.
+A failed evidence read prints one diagnostic and breaks the sequence for the affected checkpoint.
+A missed timer tick also breaks the sequence.
+
+Before it starts Send, stall-watch checks that the slot is open and reads the unit's current parent showrunner.
+Stall-watch sends one notice per unit, phase and commit.
+It records the report time after Send confirms delivery or durable queueing.
+If the reply is lost, a send key receipt can confirm the earlier delivery.
+A held send has no report time.
+
+After the change merges, run this command once on each machine that holds unit run histories.
+
+```sh
+~/.claude/scripts/lib/py ~/.claude/scripts/production/stranded_checkpoints.py seed
+```
+
+The command resolves repository paths on the machine that holds the history and sends records to the store on natedev.
+It preserves records from the recorder and uses event order for records from earlier seed runs.
+It saves proven records, prints the count, and exits 1 when a slot has incomplete evidence.
+The watcher does not run the command.
 
 The stall watch reads each live showrunner pane from the shared pane scan, including panes for wrapped productions.
 It checks the screen for a permission prompt and uses the same notice delay and phone alert grace as for a unit.

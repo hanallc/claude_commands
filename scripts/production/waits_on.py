@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import subprocess
 import re
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Sequence
 from pathlib import Path
 from typing import NamedTuple
 
@@ -55,10 +55,31 @@ def on_main(repo: Path, commit: str) -> bool:
     return git(repo, "merge-base", "--is-ancestor", commit, "origin/main").returncode == 0
 
 
+class CarryUnavailable(NamedTuple):
+    reason: str
+
+
+def read_carried(commits: Sequence[str],
+                 run_git: Callable[[list[str], str], subprocess.CompletedProcess[str]]) -> list[str] | CarryUnavailable:
+    """Read the commits that the listed tips carry beyond main."""
+    if not commits:
+        return []
+    try:
+        result = run_git(["rev-list", "--stdin", "--not", "origin/main"], "\n".join(commits) + "\n")
+    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+        return CarryUnavailable(str(error))
+    if result.returncode != 0:
+        return CarryUnavailable(result.stderr.strip() or f"Git exit {result.returncode}")
+    return result.stdout.split()
+
+
 def carried(repo: Path, commit: str) -> list[str]:
-    """The commits a land of this commit takes: the commit and its ancestors that are not on main."""
-    result = git(repo, "rev-list", commit, "--not", "origin/main")
-    return result.stdout.split() if result.returncode == 0 else []
+    """Read carry evidence for the board."""
+    def run_git(args: list[str], tips: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["git", "-C", str(repo), *args], input=tips, capture_output=True, text=True, check=False)
+
+    result = read_carried((commit,), run_git)
+    return [] if isinstance(result, CarryUnavailable) else result
 
 
 def commit_of(repo: Path, ref: str) -> str:

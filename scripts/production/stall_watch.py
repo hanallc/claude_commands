@@ -23,6 +23,7 @@ import signal
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -42,14 +43,16 @@ from scripts.build_targets.targets import (
     ConfigError, Held, LocalTarget, StateUnreadable, local_hold_states, read_targets, ssh_target_state,
 )
 from scripts.lib import conf as tunables
+from scripts.lib import file_lock, machines
 from scripts.message import session_send
+from scripts.message.send_result import ConfirmedSendOutcome, HandoffWait, send_outcome
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.process_failure import failure_detail
 from scripts.lib.process_group import send_process_group
 from scripts.lib.user_zone import user_zone
 
 from scripts.production import showrunners, staff, session_staff
-from scripts.production import unit_lookup
+from scripts.production import stranded_checkpoints, unit_lookup
 from scripts.production.development_roles import is_test_role
 from scripts.production.session_pane import HerdrFailure, agent_status, read_place
 from scripts.production.stall_watch_config import PROMPT_ALERT_SOURCE, finite_timestamp, stall_watch_state_dir
@@ -206,6 +209,10 @@ class Delivery(NamedTuple):
     command: list[str]
     # The prompt alert's facts: once the alert is sent, rca.py opens a case to fix why the prompt came up.
     report: rca.Report | None = None
+    checkpoint: stranded_checkpoints.OpenCheckpoint | stranded_checkpoints.CheckpointAbsent = (
+        stranded_checkpoints.CheckpointAbsent()
+    )
+    checkpoint_recipients: dict[staff.StaffId, CheckpointRecipient] | None = None
 
 
 class PromptCancellation(NamedTuple):
@@ -1540,6 +1547,215 @@ def watch_showrunner_prompt(inspection: ShowrunnerPromptInspection, watch: Watch
                  pending, claude=claude)
 
 
+class CheckpointRecipient(NamedTuple):
+    route: str
+    zone: ZoneInfo
+
+
+def checkpoint_command(checkpoint: stranded_checkpoints.OpenCheckpoint, recipient: CheckpointRecipient) -> list[str]:
+    key = checkpoint.key
+    when = datetime.fromtimestamp(checkpoint.checkpoint_time, recipient.zone).strftime("%Y-%m-%d %H:%M %Z")
+    text = (f"{key.unit} phase {key.phase}: checkpoint {key.commit[:9]} from {when} "
+            + "is on neither main nor the merge line. Add its row or tell the unit.")
+    address = recipient.route if recipient.route.startswith("staff:") else f"uds:{recipient.route}"
+    return session_send.send_argv("--to", address, "--from", "stall-watch", "--key", key.notice_key,
+                                  "--once-per-key", "--text", text, send_script=SEND, urgent=False)
+
+
+def current_checkpoint_command(item: Delivery, expected: stranded_checkpoints.OpenCheckpoint) -> list[str]:
+    """Check the slot and the unit's current parent before starting Send."""
+    current = stranded_checkpoints.read_checkpoint(item.state_path)
+    if isinstance(current, stranded_checkpoints.EvidenceUnavailable):
+        raise ValueError(current.reason)
+    if current != expected:
+        return []
+    membership = staff.snapshot()
+    unit = membership.by_id(expected.unit_id)
+    if unit is None or unit.kind != "unit" or not isinstance(unit.parent, staff.ReportsTo):
+        return []
+    parent = membership.by_id(unit.parent.id)
+    if parent is None or parent.kind != "showrunner" or isinstance(parent.worktree, staff.RemovedWorktree):
+        return []
+    recipient = (item.checkpoint_recipients or {}).get(parent.id)
+    return checkpoint_command(expected, recipient) if recipient is not None else []
+
+
+def checkpoint_send_accepted(result: subprocess.CompletedProcess[str], key: str, *,
+                             deadline: float = math.inf) -> bool:
+    reply = send_outcome(result.returncode, result.stdout)
+    if not isinstance(reply, ConfirmedSendOutcome):
+        return False
+    header = reply.header
+    # Send prints QUEUED for a copy that it saved for delivery.
+    if header.outcome in ("sent", "queued"):
+        return True
+    if header.outcome != "skipped":
+        return False
+    if header.wait is not None:
+        return header.wait is HandoffWait.QUEUED
+    if header.detail == "the earlier copy has confirmed delivery":
+        return True
+    if header.detail != "the earlier copy has durable acceptance":
+        return False
+    if stranded_checkpoints.notice_receipt(key):
+        return True
+    if os.environ.get("STAFF_FILE"):
+        return False
+    # A lost SSH reply can leave the receipt only on the peer.
+    proof = stranded_checkpoints.contact_peer(machines.other_machine(), "receipt", json.dumps({"key": key}),
+                                              timeout=min(2.0, stranded_checkpoints.time_left(deadline)))
+    return proof.strip() == "true"
+
+
+def checkpoint_diagnostic(reason: str) -> None:
+    print("stall-watch: checkpoint evidence: " + " ".join(reason.split()), file=sys.stderr)
+
+
+def checkpoint_deliveries(recipients: dict[staff.StaffId, CheckpointRecipient], now: float, stall_minutes: float, *,
+                          deadline: float) -> list[Delivery]:
+    """Queue a notice after two consecutive observations of an overdue checkpoint."""
+    if not staff.is_owner():
+        return []
+    from scripts.production.update_registration import STALL_WATCH_INTERVAL_MINUTES
+
+    path = stranded_checkpoints.store_dir(STATE_DIR) / "sightings.json"
+    try:
+        timer_slot = int(now // (STALL_WATCH_INTERVAL_MINUTES * 60))
+        previous = stranded_checkpoints.previous_sightings(path, timer_slot)
+        store = stranded_checkpoints.open_checkpoints(STATE_DIR)
+        for problem in store.problems:
+            checkpoint_diagnostic(problem)
+        if not store.records:
+            return []
+        if time.monotonic() >= deadline:
+            raise TimeoutError("deadline expired")
+        lands = stranded_checkpoints.lands()
+        if isinstance(lands, stranded_checkpoints.EvidenceUnavailable):
+            checkpoint_diagnostic(lands.reason)
+            return []
+        sightings: dict[str, float] = {}
+        pending: list[Delivery] = []
+        start = timer_slot % len(store.records)
+        records = store.records[start:] + store.records[:start]
+        for index, checkpoint in enumerate(records):
+            now_mono = time.monotonic()
+            share = max(0.0, deadline - now_mono) / (len(records) - index)
+            record_deadline = min(deadline, now_mono + share)
+            state = stranded_checkpoints.checkpoint_state(checkpoint, lands, deadline=record_deadline)
+            key = checkpoint.key
+            slot = stranded_checkpoints.checkpoint_path(STATE_DIR, checkpoint.unit_id, key.phase)
+            if isinstance(state, stranded_checkpoints.EvidenceUnavailable):
+                checkpoint_diagnostic(f"{key.unit} phase {key.phase}: {state.reason}")
+                continue
+            if isinstance(state, stranded_checkpoints.CheckpointLanded):
+                try:
+                    _ = stranded_checkpoints.replace_checkpoint(
+                        slot, checkpoint, stranded_checkpoints.CheckpointAbsent(), wait=False)
+                except (OSError, ValueError) as error:
+                    checkpoint_diagnostic(str(error))
+                continue
+            if (isinstance(state, stranded_checkpoints.CheckpointInMerge)
+                    or isinstance(checkpoint.report, stranded_checkpoints.ReportedCheckpoint)
+                    or now - checkpoint.checkpoint_time <= stall_minutes * 60):
+                continue
+            sighting = f"{slot.stem}:{checkpoint.commit}:{checkpoint.checkpoint_time}"
+            sightings[sighting] = previous.get(sighting, now)
+            if sighting in previous:
+                pending.append(Delivery(slot, "checkpoint", [], checkpoint=checkpoint, checkpoint_recipients=recipients))
+        if sightings:
+            write_text_atomic(path, json.dumps({"tick": timer_slot, "first_seen": sightings}) + "\n")
+        return pending
+    except (OSError, ValueError, KeyError, OverflowError) as error:
+        checkpoint_diagnostic(str(error))
+        return []
+
+
+def send_checkpoints(pending: list[Delivery], now: float, *, deadline: float) -> None:
+    """Send checkpoint notices in the same process group as the checkpoint pass."""
+    started: list[tuple[Path, stranded_checkpoints.OpenCheckpoint, subprocess.Popen[str]]] = []
+    for item in pending:
+        if not isinstance(item.checkpoint, stranded_checkpoints.OpenCheckpoint):
+            continue
+        try:
+            with file_lock.exclusive(item.state_path.parent.parent / "write.lock", wait=False) as locked:
+                if locked is file_lock.LockResult.BUSY:
+                    continue
+                command = current_checkpoint_command(item, item.checkpoint)
+                if command:
+                    started.append((item.state_path, item.checkpoint, subprocess.Popen(
+                        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)))
+        except (OSError, ValueError) as error:
+            checkpoint_diagnostic(str(error))
+    for path, checkpoint, process in started:
+        try:
+            out, err = process.communicate()
+            result = subprocess.CompletedProcess(process.args, process.returncode, out, err)
+            if checkpoint_send_accepted(result, checkpoint.key.notice_key, deadline=deadline):
+                reported = checkpoint._replace(report=stranded_checkpoints.ReportedCheckpoint(now))
+                _ = stranded_checkpoints.replace_checkpoint(path, checkpoint, reported, wait=False)
+            elif result.returncode != 0:
+                checkpoint_diagnostic(f"send: {failure_detail(result)}")
+        except (OSError, ValueError) as error:
+            checkpoint_diagnostic(str(error))
+
+
+def start_checkpoint_pass(recipients: dict[staff.StaffId, CheckpointRecipient], now: float, stall_minutes: float, *,
+                          inspection_deadline: float, deadline: float) -> subprocess.Popen[str] | None:
+    if not staff.is_owner() or time.monotonic() >= inspection_deadline:
+        return None
+    request = json.dumps({"recipients": {identity: (recipient.route, recipient.zone.key)
+                                         for identity, recipient in recipients.items()},
+                          "now": now, "stall_minutes": stall_minutes, "inspection_deadline": inspection_deadline,
+                          "deadline": deadline}, allow_nan=False)
+    return subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "checkpoint-pass", request],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+
+
+def run_checkpoint_pass(recipients: dict[staff.StaffId, CheckpointRecipient], now: float, stall_minutes: float, *,
+                        inspection_deadline: float, deadline: float, cleanup_seconds: float,
+                        while_running: Callable[[], None] | None = None) -> None:
+    """Stop the checkpoint process group at the pass deadline."""
+    process = None
+    work_deadline = deadline - cleanup_seconds
+    try:
+        process = start_checkpoint_pass(recipients, now, stall_minutes,
+                                        inspection_deadline=min(inspection_deadline, work_deadline),
+                                        deadline=work_deadline)
+    except (OSError, ValueError) as error:
+        checkpoint_diagnostic(str(error))
+    if process is None:
+        if while_running is not None:
+            while_running()
+        return
+    if while_running is None:
+        result = finish_process(process, work_deadline, deadline)
+    else:
+        with ThreadPoolExecutor(max_workers=1) as supervisor:
+            completion = supervisor.submit(finish_process, process, work_deadline, deadline)
+            while_running()
+            result = completion.result()
+    if isinstance(result, CommandFailure):
+        checkpoint_diagnostic(result.reason)
+    elif result.stderr:
+        print(result.stderr, file=sys.stderr, end="")
+    elif result.returncode:
+        checkpoint_diagnostic(f"checkpoint pass exited {result.returncode}")
+
+
+def checkpoint_pass(payload: str) -> None:
+    request = stranded_checkpoints.fields(cast(object, json.loads(payload)))
+    recipients: dict[staff.StaffId, CheckpointRecipient] = {}
+    for identity, route in stranded_checkpoints.fields(request["recipients"]).items():
+        if isinstance(route, list):
+            address, zone = cast(list[object], route)
+            if isinstance(address, str) and isinstance(zone, str):
+                recipients[staff.StaffId(identity)] = CheckpointRecipient(address, ZoneInfo(zone))
+    now = finite_timestamp(request["now"])
+    pending = checkpoint_deliveries(recipients, now, finite_timestamp(request["stall_minutes"]),
+                                    deadline=finite_timestamp(request["inspection_deadline"]))
+    send_checkpoints(pending, now, deadline=finite_timestamp(request["deadline"]))
+
+
 def tick(now: float, *, deadline: float = math.inf) -> int:
     with herdr.pane_snapshot() as read_panes:
         return watch_pass(now, deadline=deadline, read_panes=read_panes)
@@ -1567,6 +1783,7 @@ def watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list[
     runners = showrunners.ShowrunnerDiscovery()
     record = staff.StaffSnapshot(())
     work: list[PaneInspection | ShowrunnerPromptInspection] = []
+    checkpoint_recipients: dict[staff.StaffId, CheckpointRecipient] = {}
     try:
         record = staff.snapshot()
         for row in record.find(kind="unit"):
@@ -1587,17 +1804,23 @@ def watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list[
     else:
         showrunner_names = tuple(member.name for member in record.find(kind="showrunner")
                                  if not isinstance(member.worktree, staff.RemovedWorktree))
+        showrunner_ids = {member.name: member.id for member in record.find(kind="showrunner")}
         sibling_names_by_parent: dict[staff.ReportsTo | staff.StaffRoot, dict[staff.StaffId, str]] = {}
         runners = showrunners.registered_showrunners(deadline=inspection_deadline, membership=record)
         for configured in runners:
             # A showrunner that is not running has no one to tell: its units are not watched.
             showrunner_socket = _showrunner_route(configured, record)
-            if not showrunner_socket:
+            checkpoint_route = showrunner_socket or configured.get("address", "")
+            if not checkpoint_route:
                 continue
             try:
                 zone = ZoneInfo(configured["zone"])
             except (KeyError, ValueError):
                 print(f"stall-watch: invalid zone for {configured['name']}: {configured['zone']}", file=sys.stderr)
+                continue
+            if (identity := showrunner_ids.get(configured["name"])) is not None:
+                checkpoint_recipients[identity] = CheckpointRecipient(checkpoint_route, zone)
+            if not showrunner_socket:
                 continue
             try:
                 production_name = configured["name"]
@@ -1845,7 +2068,9 @@ def watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list[
             if not holding and socket and not stretch["tell_sent"] and showrunner_socket:
                 text = f"{name} idle since {since_text}, nothing running; bumped. Last status: {last}"
                 pending.append(delivery(path, "tell", showrunner_socket, f"{key}:tell", text))
-    send_all(pending, now, deadline=deadline, limits=sender.limits)
+    run_checkpoint_pass(checkpoint_recipients, now, settings["stall_minutes"], inspection_deadline=inspection_deadline,
+                        deadline=deadline, cleanup_seconds=sender.limits.cleanup_seconds,
+                        while_running=lambda: send_all(pending, now, deadline=deadline, limits=sender.limits))
     finish_cancellations(cancellations.requests)
     return max(runners.exit_code, int(snapshot_failed), sender.exit_code)
 
@@ -1894,6 +2119,9 @@ def migrate_staff_ids() -> int:
 
 
 def main() -> int:
+    if len(sys.argv) == 3 and sys.argv[1] == "checkpoint-pass":
+        checkpoint_pass(sys.argv[2])
+        return 0
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     with (STATE_DIR / "lock").open("a+", encoding="utf-8") as lock:
         try:

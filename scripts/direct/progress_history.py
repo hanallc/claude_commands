@@ -7105,9 +7105,42 @@ def _finished_phase(events: list[dict[str, object]], phase_id: str) -> _Finished
                           pass_recorder.string(finished.get("status")))
 
 
+def _store_checkpoint_event(state: dict[str, object], event: dict[str, object], *,
+                            voided: dict[str, object] | None = None) -> bool:
+    """Update the checkpoint store after the history event is durable."""
+    from scripts.production import stranded_checkpoints
+
+    if not state.get(unit_runs.OWNER_FIELD):
+        return False
+    phase = pass_recorder.string(event.get("phase_id"))
+    try:
+        membership = staff.snapshot()
+        member = unit_runs.run_owner(state, membership)
+        if not isinstance(member, staff.StaffRow) or member.kind != "unit":
+            return False
+        if not isinstance(member.parent, staff.ReportsTo):
+            raise ValueError(f"{member.name}: the parent showrunner is unavailable")
+        stamp = stranded_checkpoints.history_stamp(event)
+        change: dict[str, object] = {"event_id": stamp.id, "event_time": stamp.time}
+        if voided is not None:
+            change.update(action="void", unit_id=member.id, phase=phase, commit=voided["checkpoint_commit"],
+                          time=voided["timestamp_epoch"], voided_event_id=voided["event_id"])
+        elif event.get("event_type") == "phase_dropped":
+            change.update(action="drop", unit_id=member.id, phase=phase)
+        else:
+            record = stranded_checkpoints.from_event(member, member.parent.id, event)
+            change.update(action="save", record=stranded_checkpoints.encode_record(record))
+        return stranded_checkpoints.record_change(change)
+    except (OSError, ValueError, KeyError, OverflowError, RuntimeError) as error:
+        print("checkpoint store: " + " ".join(str(error).split()) + ". Run the same command again.", file=sys.stderr)
+        return False
+
+
 def _checkpoint(args: argparse.Namespace) -> None:
     if os.environ.get(PROBE_ENV) == "1":
         return
+    from scripts.agents.remote import local_machine
+
     session_dir = pass_recorder.argument_session_dir(args)
     state = _read_state(session_dir)
     commit = pass_recorder.arg_string(args, "commit")
@@ -7129,6 +7162,12 @@ def _checkpoint(args: argparse.Namespace) -> None:
         if phase is None:
             raise SystemExit("checkpoint requires the named open phase")
         events = _run_events(state)
+    for event in events:
+        if (event.get("event_type") == "checkpoint" and event.get("checkpoint_commit") == commit
+                and event.get("phase_instance_id") == phase.get("instance_id")):
+            _ = _store_checkpoint_event(state, event)
+            print(pass_recorder.string(event.get("event_id")))
+            return
     checked: list[str] = []
     for folder in _phase_working_dirs(session_dir, state, events, phase):
         if _is_commit(folder, commit):
@@ -7136,14 +7175,16 @@ def _checkpoint(args: argparse.Namespace) -> None:
         checked.append(str(folder))
     else:
         raise SystemExit(f"checkpoint refused: {commit} is not a commit in {' or '.join(checked)}")
-    for event in events:
-        if (event.get("event_type") == "checkpoint" and event.get("checkpoint_commit") == commit
-                and event.get("phase_instance_id") == phase.get("instance_id")):
-            print(pass_recorder.string(event.get("event_id")))
-            return
     event = pass_recorder.record_event(state, "checkpoint", pass_recorder.now_epoch(), phase_record=phase)
-    event.update(checkpoint_commit=commit, session_dir=str(session_dir))
+    try:
+        repository = git_files.locate(folder).common_dir
+    except (OSError, ValueError, RuntimeError):
+        repository = folder.absolute()
+    event.update(checkpoint_commit=commit, checkpoint_repository=str(repository), session_dir=str(session_dir))
+    if not os.environ.get("STAFF_FILE") and (host := local_machine()) != staff.OWNER_MACHINE:
+        event["checkpoint_repository_host"] = host
     _append_event(state, event)
+    _ = _store_checkpoint_event(state, event)
     print(event["event_id"])
 
 
@@ -7214,15 +7255,20 @@ def _void_checkpoint(args: argparse.Namespace) -> None:
     if checkpoint.get("event_type") != "checkpoint":
         raise SystemExit(f"void-checkpoint refused: event {event_id} is a "
                          + f"{pass_recorder.string(checkpoint.get('event_type'))} event, not a checkpoint")
-    if any(event.get("event_type") == pass_recorder.CHECKPOINT_VOIDED and event.get("voided_event_id") == event_id
-           for event in events):
-        raise SystemExit(f"void-checkpoint refused: checkpoint {event_id} is already voided")
+    previous = next((event for event in events if event.get("event_type") == pass_recorder.CHECKPOINT_VOIDED
+                     and event.get("voided_event_id") == event_id), None)
+    if previous is not None:
+        if previous.get("reason") != reason:
+            raise SystemExit(f"void-checkpoint refused: checkpoint {event_id} is already voided")
+        _ = _store_checkpoint_event(state, previous, voided=checkpoint)
+        return
     event = pass_recorder.record_event(state, pass_recorder.CHECKPOINT_VOIDED, pass_recorder.now_epoch())
     event.update({key: checkpoint[key] for key in
                   ("phase_instance_id", "phase_id", "phase_title", "phase_started_at", "checkpoint_commit")
                   if key in checkpoint})
     event.update(voided_event_id=event_id, reason=reason, session_dir=str(session_dir))
     _append_event(state, event)
+    _ = _store_checkpoint_event(state, event, voided=checkpoint)
 
 
 def resolve_checkpoint(commit: str, working_dir: Path, phase_id: str) -> (
@@ -8091,10 +8137,12 @@ def _drop_phase(args: argparse.Namespace) -> InterruptedWorkerPasses:
                      if event.get("event_type") == "phase_dropped" and event.get("phase_instance_id") == phase.instance_id),
                     None)
     if previous is not None and previous.get("reason") == reason:
+        _ = _store_checkpoint_event(state, previous)
         return passes
     event = pass_recorder.record_event(state, "phase_dropped", pass_recorder.now_epoch(), phase_record=phase.phase_record())
     event["reason"] = reason
     _append_event(state, event)
+    _ = _store_checkpoint_event(state, event)
     _refresh_phase_table(session_dir)
     return passes
 

@@ -45,7 +45,7 @@ from scripts.style import style_config
 from scripts.direct import phase_table, phase_waits
 from scripts.direct import plan_history, recorder_state
 
-from scripts.production import display_cells, land_queue, land_runs
+from scripts.production import display_cells, land_queue, land_runs, stranded_checkpoints
 from scripts.production import unit_queue, waits_on
 from scripts.lib import unit_runs
 from scripts.whoami import quota_state
@@ -528,10 +528,14 @@ def unit_lands(unit: str, land: land_queue.LandView, *, open_sent: dict[str, Pha
                production: str = "", merged_ids: Collection[str] = (), dropped_ids: Collection[str] = (),
                repository_available: bool = True,
                destination_lands: Mapping[str, RecordedDestinationLand] = NO_RECORDED_DESTINATION_LANDS,
-               checkpoint_merged: Callable[[str, str], bool] | None = None) -> UnitMergeNotes:
+               checkpoint_merged: Callable[[str, str], bool] | None = None,
+               stored: Sequence[stranded_checkpoints.OpenCheckpoint] = ()) -> UnitMergeNotes:
     """Describe each merge group once and retain failed results without open rows."""
     prefix = f"{unit} "
-    hidden = set(merged_ids) | set(dropped_ids)
+    stored = tuple(checkpoint for checkpoint in stored if checkpoint.phase not in merged_ids
+                   and checkpoint.phase not in dropped_ids)
+    stored_phases = {checkpoint.phase for checkpoint in stored}
+    hidden = set(merged_ids) | set(dropped_ids) | stored_phases
     titles = dict(phase_titles)
     phase_ids = set(titles) | set(open_sent)
     phase_ids.update(result["phase"] for result in land.results.values() if result["unit"] == unit)
@@ -589,7 +593,7 @@ def unit_lands(unit: str, land: land_queue.LandView, *, open_sent: dict[str, Pha
         previous_result = newest_results.get(phase)
         if previous_result is None or result["time"] > previous_result["time"]:
             newest_results[phase] = result
-    wait_targets: set[str] = set()
+    wait_targets = set(stored_phases)
     holds: dict[str, phase_waits.UnitWait] = {}
     for wait in unit_waits:
         if helper(wait.target) or wait.target in hidden:
@@ -665,6 +669,23 @@ def unit_lands(unit: str, land: land_queue.LandView, *, open_sent: dict[str, Pha
                 and not merged(phase, result["commit"])):
             parts.append(WorkItem(named(phase), merge_state_text(land_queue.LandEnded(result), production)))
             pending = True
+    for checkpoint in stored:
+        state = land_queue.land_state(phase_land(checkpoint.phase), checkpoint.commit)
+        if isinstance(state, land_queue.LandRunning | land_queue.InLine):
+            actor = phase_production(checkpoint.phase)
+            if isinstance(state, land_queue.InLine) and state.carried:
+                actor = state.place.carrier_name or actor
+            parts.append(WorkItem(named(checkpoint.phase), merge_state_text(state, actor)))
+            pending = True
+            continue
+        if isinstance(state, land_queue.LandEnded) and state.result["landed"]:
+            continue
+        when = event_time({"timestamp_epoch": checkpoint.checkpoint_time}, now=now, zone=zone)
+        text = f"Checkpoint {checkpoint.commit[:9]} at {when}; on neither main nor the merge line"
+        if isinstance(checkpoint.report, stranded_checkpoints.ReportedCheckpoint):
+            text += "; reported " + event_time({"timestamp_epoch": checkpoint.report.time}, now=now, zone=zone)
+        parts.append(WorkItem(named(checkpoint.phase), text))
+        pending = True
     return UnitMergeNotes(frozenset(grouped), tuple(parts), pending, frozenset(wait_targets))
 
 
@@ -1615,6 +1636,13 @@ def table(units: list[live_units.LiveUnit], records: dict[str, object], *,
             wait_states[key] = found, land
         return wait_states[key]
 
+    checkpoints = stranded_checkpoints.board_checkpoints()
+    stored_checkpoints: dict[staff.StaffId, list[stranded_checkpoints.OpenCheckpoint]] = {}
+    for problem in checkpoints.problems:
+        print(f"unit_phases: checkpoint store: {problem}", file=sys.stderr)
+    for checkpoint in checkpoints.records:
+        stored_checkpoints.setdefault(checkpoint.unit_id, []).append(checkpoint)
+
     machines = display_cells.machine_column([unit.machine for unit in units])
     owner_machine = remote.local_machine()
     no_workers = quota_state.no_worker_mode()
@@ -1629,7 +1657,7 @@ def table(units: list[live_units.LiveUnit], records: dict[str, object], *,
         source = member_repository(member) if isinstance(member, staff.StaffRow) else repository
         unit_evidence = repository_evidence(source) if isinstance(source, Path) else current_evidence
         repository_available = isinstance(source, Path)
-        land = unit_evidence.land if repository_available else recorded_land
+        land = unit_evidence.land
         on_main: Callable[[str], bool] = unit_evidence.on_main if repository_available else lambda _commit: False
         status = director_status(unit)
         busy = status == "busy"
@@ -1721,7 +1749,8 @@ def table(units: list[live_units.LiveUnit], records: dict[str, object], *,
                            unit_waits=waits, done_ids=tuple(done), phase_titles=tuple(titles.items()),
                            production=production_name, merged_ids=frozenset(merged_phases), dropped_ids=dropped,
                            repository_available=repository_available, destination_lands=destination_lands,
-                           checkpoint_merged=lambda phase, commit: checkpoint_merged(unit.unit, phase, commit, source))
+                           checkpoint_merged=lambda phase, commit: checkpoint_merged(unit.unit, phase, commit, source),
+                           stored=stored_checkpoints.get(member.id, ()) if isinstance(member, staff.StaffRow) else ())
         open_ids = tuple(dict.fromkeys([*(phase.phase for phase in phases),
                                        *(attempt.phase for attempt in facts.attempts)]))
         next_item = next_work(queue, record, open_ids=open_ids, read_plan=read_plan,

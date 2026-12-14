@@ -34,6 +34,7 @@ from scripts.message import send as message_send
 from scripts.production import showrunners
 from scripts.production import unit_lookup
 from scripts.production import session_staff, unit_config
+from scripts.production import stranded_checkpoints
 from scripts.production import waits_on
 from scripts.astra import astra_work
 from scripts.herdr import herdr, worker_panes
@@ -164,6 +165,7 @@ class UnitPhasesTests(unittest.TestCase):
         sessions = self.root / "sessions"
         sessions.mkdir()
         self.enterContext(patch.dict(os.environ, {"NOTIFIER_SESSIONS_DIR": str(sessions),
+                                                    "STALL_WATCH_STATE_DIR": str(self.root / "stall-watch"),
                                                     "UNIT_HISTORY_DIR": str(self.root / "history"),
                                                     "UNIT_QUEUE_STATE_DIR": str(self.root / "queue"),
                                                     "XDG_STATE_HOME": str(self.root / "state"),
@@ -1299,6 +1301,94 @@ class UnitPhasesTests(unittest.TestCase):
                                        now=now, zone=ZoneInfo("UTC"), on_main=lambda _: False)
         self.assertEqual(result.entries, (unit_phases.WorkItem("Acctload",
                          "Checkpoint e34ccac01 at 17:20; not in the merge line"),))
+
+    def test_checkpoint_store_replaces_one_board_row_and_shows_report_time(self) -> None:
+        member = self.member("devtools")
+        assert isinstance(member.parent, staff.ReportsTo)
+        _ = self.repository()
+        commit = commit_repository(self.root, "Load the account", allow_empty=True)
+        now = datetime(2026, 11, 15, 18, tzinfo=UTC).timestamp()
+        _ = self.write_run(member, "checkpoint", [
+            ("acctload", "Load the account"), ("release", "Release the package")], [
+            self.phase_event("checkpoint", "acctload", checkpoint_commit="a" * 40, timestamp_epoch=now - 600),
+            self.phase_event("checkpoint", "release", checkpoint_commit="b" * 40, timestamp_epoch=now - 300)])
+        state = self.root / "stall-watch"
+        checkpoint = stranded_checkpoints.OpenCheckpoint(
+            member.name, member.id, member.parent.id, "acctload", commit, now - 600, self.root)
+        view = land_queue.LandView({}, {}, {}, frozenset(), {})
+        summary = f"Checkpoint {commit[:9]} at 17:50; on neither main nor the merge line"
+
+        _ = stranded_checkpoints.save_checkpoint(state, checkpoint)
+        path = stranded_checkpoints.checkpoint_path(state, member.id, checkpoint.phase)
+        with patch.object(land_queue, "land_view", return_value=view):
+            for suffix in ("", "; reported 17:58"):
+                with self.subTest(suffix=suffix):
+                    if suffix:
+                        self.assertTrue(stranded_checkpoints.replace_checkpoint(
+                            path, checkpoint, checkpoint._replace(report=stranded_checkpoints.ReportedCheckpoint(now - 120))))
+                    before = {path: (path.read_bytes(), path.stat().st_mtime_ns)
+                              for path in state.rglob("*") if path.is_file()}
+                    rows = detail_rows(self.blocks([member], {}), member.name)
+                    self.assertEqual([row.state for row in rows if row.work == "Load the account (acctload)"],
+                                     [summary + suffix])
+                    self.assertEqual([row.state for row in rows if row.work == "Release the package (release)"],
+                                     ["Checkpoint bbbbbbbbb at 17:55; not in sdlc's merge line"])
+                    self.assertNotIn("Checkpoint aaaaaaaaa", "\n".join(row.state for row in rows))
+                    self.assertEqual({path: (path.read_bytes(), path.stat().st_mtime_ns)
+                                      for path in state.rglob("*") if path.is_file()}, before)
+
+    def test_checkpoint_store_row_uses_the_current_merge_state(self) -> None:
+        member = self.member("devtools")
+        assert isinstance(member.parent, staff.ReportsTo)
+        _ = self.repository()
+        commit = commit_repository(self.root, "Checkpoint", allow_empty=True)
+        carrier = commit_repository(self.root, "Carry the checkpoint", allow_empty=True)
+        now = datetime(2026, 11, 15, 18, tzinfo=UTC).timestamp()
+        _ = self.write_run(member, "checkpoint", [("acctload", "Load the account")], [
+            self.phase_event("checkpoint", "acctload", checkpoint_commit=commit, timestamp_epoch=now - 600)])
+        _ = stranded_checkpoints.save_checkpoint(self.root / "stall-watch", stranded_checkpoints.OpenCheckpoint(
+            member.name, member.id, member.parent.id, "acctload", commit, now - 600, self.root))
+        place = land_queue.Place(2, "sdlc carrier", "carrier delivery")
+        cases = (
+            (land_queue.LandView({}, {commit: place}, {}, frozenset(), {}), "2nd in sdlc's merge line"),
+            (land_queue.LandView({commit: "devtools acctload"}, {}, {}, frozenset(), {}), "sdlc merges it now"),
+            (land_queue.LandView({}, {carrier: place}, {}, frozenset(), {commit: place}),
+             "2nd in carrier delivery's merge line"),
+            (land_queue.LandView({carrier: "carrier delivery"}, {}, {}, frozenset({commit}), {}),
+             "sdlc merges it now"),
+        )
+        for view, expected in cases:
+            with self.subTest(expected=expected), patch.object(land_queue, "land_view", return_value=view):
+                rows = detail_rows(self.blocks([member], {}), member.name)
+                self.assertEqual([row.state for row in rows if row.work == "Load the account (acctload)"], [expected])
+                self.assertNotIn("on neither main nor the merge line", "\n".join(row.state for row in rows))
+
+    def test_checkpoint_store_uses_carried_merge_state_for_a_remote_worktree(self) -> None:
+        member = self.member("devtools")
+        assert isinstance(member.parent, staff.ReportsTo)
+        _ = self.repository()
+        commit = commit_repository(self.root, "Checkpoint", allow_empty=True)
+        carrier = commit_repository(self.root, "Carry the checkpoint", allow_empty=True)
+        tree = staff.PresentWorktree("mac", self.root / "remote-worktree")
+        member = staff.set_worktree(member.id, tree, expected=member.worktree)
+        assert isinstance(member.parent, staff.ReportsTo)
+        now = datetime(2026, 11, 15, 18, tzinfo=UTC).timestamp()
+        _ = self.write_run(member, "checkpoint", [("acctload", "Load the account")], [
+            self.phase_event("checkpoint", "acctload", checkpoint_commit=commit, timestamp_epoch=now - 600)])
+        _ = stranded_checkpoints.save_checkpoint(self.root / "stall-watch", stranded_checkpoints.OpenCheckpoint(
+            member.name, member.id, member.parent.id, "acctload", commit, now - 600, tree.path,
+            repository_host=tree.machine))
+        place = land_queue.Place(2, "sdlc carrier", "carrier delivery")
+        cases = (
+            (land_queue.LandView({}, {carrier: place}, {}, frozenset(), {commit: place}),
+             "2nd in carrier delivery's merge line"),
+            (land_queue.LandView({carrier: "carrier delivery"}, {}, {}, frozenset({commit}), {}),
+             "sdlc merges it now"),
+        )
+        for view, expected in cases:
+            with self.subTest(expected=expected), patch.object(land_queue, "land_view", return_value=view):
+                rows = detail_rows(self.blocks([member], {}), member.name)
+                self.assertEqual([row.state for row in rows if row.work == "Load the account (acctload)"], [expected])
 
     def test_finished_checkpoints_remain_visible_until_they_merge(self) -> None:
         member = self.member("finished")

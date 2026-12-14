@@ -8,7 +8,7 @@ import unittest
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import override
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
 from scripts.direct import phase_waits, plan_history
@@ -31,6 +31,17 @@ class WaitsOnTests(unittest.TestCase):
 
     def git(self, *args: str) -> str:
         return subprocess.run(["git", "-C", str(self.repo), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+    def test_carry_read_reports_a_git_failure_and_the_board_treats_it_as_empty(self) -> None:
+        commit = "a" * 40
+        failure = subprocess.CompletedProcess(["git", "rev-list"], 128, "", "Fixture Git failure")
+        read = Mock(return_value=failure)
+        self.assertEqual(waits_on.read_carried((commit,), read), waits_on.CarryUnavailable("Fixture Git failure"))
+        read.assert_called_once_with(["rev-list", "--stdin", "--not", "origin/main"], commit + "\n")
+        with (patch.object(subprocess, "run", return_value=failure),
+              patch.object(waits_on, "read_carried", wraps=waits_on.read_carried) as carry):
+            self.assertEqual(waits_on.carried(self.repo, commit), [])
+        carry.assert_called_once()
 
     def test_bulk_phase_merges_keep_the_newest_commit_time_with_one_read(self) -> None:
         output = ("a" * 40 + "\0" + "200\0Merge builds phase 5 (1234567) into sdlc\n"
