@@ -102,6 +102,7 @@ class FinishedFolderTests(unittest.TestCase):
         self.proc.mkdir()
         _ = self.enterContext(mock.patch.object(tmp_sweep, "PROC_DIR", str(self.proc)))
         _ = self.enterContext(private_mac_process_reads())
+        _ = self.enterContext(mock.patch.object(sweep, "mac_sweep_proved", return_value=True))
 
     def assess(self, guard: removal_guard.RemovalGuard, path: Path,
                plan: removal_guard.RemovalList | removal_guard.ListMode, reason: str,
@@ -257,8 +258,7 @@ class FinishedFolderTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "linux", "requires Linux process data")
     def test_nightly_sweep_removes_finished_output_with_unreadable_pid(self) -> None:
-        with (mock.patch.object(sweep, "_mac_switched_off", return_value=True),
-              mock.patch.object(sweep, "sweep_scratch_folders", return_value=0),
+        with (mock.patch.object(sweep, "sweep_scratch_folders", return_value=0),
               mock.patch.object(switch, "allowed", return_value=False)):
             self.check_sweep_ignores_unreadable_pid(["--unused-folders", "--all-machines"])
 
@@ -407,11 +407,20 @@ class FinishedFolderTests(unittest.TestCase):
         self.assertIn(f"{selected} (sweep, expired build folder)", listed)
         self.assertIn(f"{other} (sweep, expired build folder)", listed)
 
-        with redirect_stdout(io.StringIO()) as printed:
+        fixed = self.build / "proof/mac"
+        other_fixed = self.build / "other/mac"
+        fixed.mkdir()
+        other_fixed.mkdir()
+        with (redirect_stdout(io.StringIO()) as printed,
+              mock.patch.object(sweep, "list_leftover_parts", wraps=sweep.list_leftover_parts) as parts):
             status = sweep.main(["--unused-folders", "--dry-run", "--repo", str(checkout)])
         self.assertEqual(status, 0, printed.getvalue())
         self.assertIn(f"{selected} (sweep, expired build folder)", printed.getvalue())
         self.assertNotIn(str(other), printed.getvalue())
+        assert parts.call_args is not None
+        selected_outputs = cast(tuple[Path, ...], parts.call_args.args[0])
+        self.assertIn(fixed, selected_outputs)
+        self.assertNotIn(other_fixed, selected_outputs)
         for path in (source, selected, other_source, other):
             self.assertTrue(path.is_dir(), path)
 
@@ -812,6 +821,7 @@ class FinishedWorktreeTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
+        _ = self.enterContext(mock.patch.object(sweep, "mac_sweep_proved", return_value=True))
         self.base = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-worktrees-"))).resolve()
         self.workspace = self.base / "worktrees"
         self.source = self.base / "source"
@@ -1018,6 +1028,7 @@ class FinishedNumberedCopyTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
+        _ = self.enterContext(mock.patch.object(sweep, "mac_sweep_proved", return_value=True))
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-copies-"))).resolve()
         configuration = private_copy_config(self.root)
         self.settings = configuration.settings
@@ -1696,8 +1707,41 @@ print(result.stdout, end="")
 print(result.stderr, end="", file=sys.stderr)
 raise SystemExit(result.returncode)
 """
+LOCAL_CLAIM_PROOF = """
+from functools import partial
+import sys
+from unittest.mock import patch
+
+sys.path.insert(0, sys.argv[1])
+from scripts.lib import finished_output
+from scripts.lint import sweep
+from scripts.mac_test import floor_claims
+
+read_reply = floor_claims.claim_reader_reply
+
+def local_reply(command, deadline):
+    assert command[-1] == "--serve", command
+    return read_reply(command, deadline)
+
+with (patch.object(floor_claims, "claim_reader_reply", side_effect=local_reply),
+      patch.object(finished_output, "form_folder_use", partial(finished_output.form_folder_use, platform="darwin"))):
+    raise SystemExit(sweep.main(["--unused-folders"]))
+"""
 OLD = 1_000_000_000
 NEW = OLD + 1000
+
+
+def write_fixed_folder_claim(sandbox: RemovalSandbox) -> Path:
+    path = sandbox.host_path(sandbox.home / ".local/state/mac-test/claims/proof.json")
+    path.parent.mkdir(parents=True)
+    _ = path.write_text(json.dumps({
+        "claim_id": "fixture-claim", "episode": "fixture-episode", "attempt": "fixture-attempt",
+        "submitting_session": "fixture-session", "pid": 1, "proc_start": "fixture-start",
+        "what": "proof tests", "worktree": str(sandbox.home / "rust/proof"),
+        "since": "2026-01-01T00:00:00+00:00", "repo_key": "proof-key", "repo_name": "proof",
+        "remote_host": "fixture-host",
+    }))
+    return path
 
 
 def cargo_output(build: Path, name: str) -> dict[str, Path]:
@@ -1791,7 +1835,8 @@ class LeftoverPartProofTests(unittest.TestCase):
 class FixedFolderPartProofTests(unittest.TestCase):
     """L2828 part 6: a per-repository build folder stays whole; the sweep lists and removes only its parts."""
 
-    def run_sweep(self, mode: str, *, build_holds: bool = False) -> tuple[RemovalSandbox, dict[str, Path], str]:
+    def run_sweep(self, mode: str, *, build_holds: bool = False,
+                  local_claim: bool = False) -> tuple[RemovalSandbox, dict[str, Path], str]:
         parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-fixed-proof-"))).resolve()
         sandbox = RemovalSandbox(parent / "fixture")
         sandbox.configure()
@@ -1803,12 +1848,15 @@ class FixedFolderPartProofTests(unittest.TestCase):
         _ = (fixed / "Cargo.toml").write_text(CANARY)
         for path in (fixed / "target", fixed / "target" / "debug", fixed):
             os.utime(path, (OLD, OLD))
+        if local_claim:
+            _ = write_fixed_folder_claim(sandbox)
         with ExitStack() as held:
             if build_holds:
                 # A build of the repository holds the folder's own lease.
                 lease = held.enter_context((fixed.parent / "mac.lock").open("w"))
                 fcntl.flock(lease, fcntl.LOCK_EX)
-            result = sandbox.python("-c", LEFTOVER_PROOF, str(LINUX_CHECKOUT))
+            program = LOCAL_CLAIM_PROOF if local_claim else LEFTOVER_PROOF
+            result = sandbox.python("-c", program, str(LINUX_CHECKOUT))
         printed = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, printed)
         target = PRIVATE.parent / "mac/target"
@@ -1846,6 +1894,13 @@ class FixedFolderPartProofTests(unittest.TestCase):
         self.assertIn(f"kept '{PRIVATE.parent / 'mac/target/debug/deps'}': ", printed)
         for key in ("deps", "fingerprint", "older"):
             self.assertEqual((parts[key] / "output").read_text(), CANARY, f"{key}: {printed}")
+
+    def test_mac_remove_mode_keeps_the_parts_with_a_local_repository_claim(self) -> None:
+        sandbox, parts, printed = self.run_sweep("remove", local_claim=True)
+        for key in ("deps", "fingerprint", "older"):
+            path = Path("/") / parts[key].relative_to(sandbox.fixture)
+            self.assertIn(f"kept {str(path)!r}: a Mac claim protects this folder", printed)
+            self.assertEqual((parts[key] / "output").read_text(), CANARY)
 
 
 CONDITION_TWO_PROOF = """

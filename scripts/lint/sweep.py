@@ -5866,6 +5866,23 @@ def worktree_locked(path: Path) -> bool:
 
 
 UNUSED_FOLDER_SWEEP_LOCK = "unused-folders.lock"
+MAC_SWEEP_PROOF = "mac-sandbox-proof.commit"
+
+
+def mac_sweep_proof_path() -> Path:
+    return cargo_output.sweep_state_dir() / MAC_SWEEP_PROOF
+
+
+def mac_sweep_proved() -> bool:
+    try:
+        path = mac_sweep_proof_path()
+        if not path.is_file():
+            return False
+        with path.open("rb") as record:
+            commit = record.read(42)
+    except OSError:
+        return False
+    return re.fullmatch(rb"[0-9a-f]{40}\n", commit) is not None
 
 
 def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.ConfigRead,
@@ -5878,6 +5895,9 @@ def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.Confi
     from scripts.lint import tmp_sweep
 
     _ = lint_settings
+    if sys.platform == "darwin" and not dry_run and not mac_sweep_proved():
+        print("lint sweep: report only. The macOS sandbox-exec proof is missing or invalid.")
+        dry_run = True
     with ExitStack() as held:
         if not dry_run:
             lock_path = tmp_sweep.state_dir() / UNUSED_FOLDER_SWEEP_LOCK
@@ -5907,15 +5927,19 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
     cutoff = now - settings.whole("folders.unused_days") * 86400
     plan = removal_guard.ListMode.PRINT_ONLY if dry_run else removal_guard.RemovalList(removal_guard.Tool.BUILD)
     remove_copies = not dry_run and settings.text("removal.mode") == "remove"
+    has_root = removal_guard.is_real_directory(root)
     finished = (finished_output.finished_build_folders(
         root, plan, cutoff, scope=scope, on_assess=notices.observed.add, on_failure=notices.record_failure,
         on_kept=notices.kept_checkouts.__setitem__,
         remove_copies=remove_copies)
-                if removal_guard.is_real_directory(root)
+                if has_root
                 else finished_output.FinishedBuildFolders())
     worktree_rows = (finished_worktree_rows(plan) if isinstance(scope, finished_output.AllSweepFolders)
                      else finished_worktree_rows(plan, scope=scope))
-    outputs = (*finished.kept_outputs, *finished_output.fixed_build_folders(root)) if removal_guard.is_real_directory(root) else ()
+    fixed = finished_output.fixed_build_folders(root) if has_root else ()
+    if isinstance(scope, finished_output.RepositorySweep):
+        fixed = tuple(path for path in fixed if path.parent == root / scope.word)
+    outputs = (*finished.kept_outputs, *fixed)
     parts = list_leftover_parts(tuple(dict.fromkeys(outputs)), plan)
     if not isinstance(plan, removal_guard.RemovalList):
         return 0
@@ -5953,86 +5977,36 @@ def switch_removal_list() -> int:
     return 0
 
 
-def _sweep_mac_unused_folders() -> None:
-    from scripts.build_queue import admission_records
-    from scripts.lib import waits
-
-    timeout = waits.read(waits.WaitSize.MAXIMUM).seconds
-    # The queue confirms the remote stop and removes its receipts in this time.
-    cleanup_timeout = waits.read(waits.WaitSize.MEDIUM).seconds
-    scripts = Path(__file__).resolve().parents[1]
-    # The queue checks the installed script path.
-    mac_queue_run = worktree_records.main_checkout_path("claude") / "scripts/mac_test/mac_queue_run.py"
-    caller, lifetime = os.pipe()
-    argv = [sys.executable, str(scripts / "lib/nix_env.py"), "exec", sys.executable, str(mac_queue_run),
-            "--kind", "run", "--what", "Sweep unused Mac build folders", "--package", "claude",
-            "--worktree", str(scripts.parent), "--caller-fd", str(caller), "--", "/bin/zsh", "-c",
-            '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/lint/sweep.py" --unused-folders']
-    with (os.fdopen(caller, "rb"), os.fdopen(lifetime, "wb") as caller_lifetime,
-          admission_records.default_owner("nightly")):
-        process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                   pass_fds=(caller,), start_new_session=True)
-        try:
-            stdout, stderr = process.communicate(timeout=timeout)
-        except BaseException:
-            # Closing the pipe lets the queue clean up its remote run.
-            caller_lifetime.close()
-            try:
-                with suppress(subprocess.TimeoutExpired):
-                    # Read both pipes, so a full pipe cannot block the queue cleanup.
-                    _ = process.communicate(timeout=cleanup_timeout)
-            finally:
-                process_group.stop_process_group(process)
-                with suppress(subprocess.TimeoutExpired):
-                    _ = process.wait(timeout=cleanup_timeout)
-            raise
-        subprocess.CompletedProcess(argv, process.returncode, stdout, stderr).check_returncode()
-
-
-def _mac_switched_off() -> bool:
-    """A Mac that is off by its switch is not a sweep failure."""
-    from scripts.mac_test import mac_test
-
-    return mac_test.machine_switched_off("mac")
-
-
 def sweep_unused_folders_all_machines() -> int:
-    """Sweep unused build folders on natedev and the Mac."""
-    status = 0
-    for machine in ("natedev", "Mac"):
-        try:
-            if machine == "natedev":
-                if main(["--unused-folders"]):
-                    raise RuntimeError("the build folder sweep failed")
-            elif _mac_switched_off():
-                print("Nightly build folder sweep on Mac skipped: the Mac is off by its switch (enabled.mac=off).")
-            else:
-                _sweep_mac_unused_folders()
-        except (Exception, KeyboardInterrupt) as error:
-            status = 1
-            reason = "interrupted by SIGINT" if isinstance(error, KeyboardInterrupt) else " ".join(str(error).splitlines())
-            detail = f"Nightly build folder sweep on {machine} failed: {reason}"
-            if isinstance(error, (subprocess.CalledProcessError, subprocess.TimeoutExpired)):
-                streams = (cast(str | bytes | None, error.stderr), cast(str | bytes | None, error.stdout))
-                output = "".join(stream.decode(errors="replace") if isinstance(stream, bytes) else stream or ""
-                                 for stream in streams)
-                if output:
-                    detail += " " + " ".join(output.splitlines())
-            print(detail, flush=True)
-            if switch.allowed(NIGHTLY_SWEEP_ALERT):
-                try:
-                    recipient = duty_alert.recipient(staff.Duty.BUILD_FOLDER_SWEEP_ALERTS)
-                    _ = subprocess.run(session_send.send_argv("--to", recipient.address, "--from", "nightly", urgent=False),
-                                       input=recipient.message(detail),
-                                       check=True, capture_output=True, text=True, timeout=send_budget.seconds())
-                except (Exception, KeyboardInterrupt) as notice_error:
-                    print(f"Nightly build folder sweep on {machine}: notice failed: "
-                          + " ".join(str(notice_error).splitlines()), flush=True)
-                    if isinstance(notice_error, KeyboardInterrupt):
-                        raise
-            if isinstance(error, KeyboardInterrupt):
-                raise
-    return status
+    """Sweep unused build folders on natedev."""
+    try:
+        if main(["--unused-folders"]):
+            raise RuntimeError("the build folder sweep failed")
+    except (Exception, KeyboardInterrupt) as error:
+        reason = "interrupted by SIGINT" if isinstance(error, KeyboardInterrupt) else " ".join(str(error).splitlines())
+        detail = f"Nightly build folder sweep on natedev failed: {reason}"
+        if isinstance(error, (subprocess.CalledProcessError, subprocess.TimeoutExpired)):
+            streams = (cast(str | bytes | None, error.stderr), cast(str | bytes | None, error.stdout))
+            output = "".join(stream.decode(errors="replace") if isinstance(stream, bytes) else stream or ""
+                             for stream in streams)
+            if output:
+                detail += " " + " ".join(output.splitlines())
+        print(detail, flush=True)
+        if switch.allowed(NIGHTLY_SWEEP_ALERT):
+            try:
+                recipient = duty_alert.recipient(staff.Duty.BUILD_FOLDER_SWEEP_ALERTS)
+                _ = subprocess.run(session_send.send_argv("--to", recipient.address, "--from", "nightly", urgent=False),
+                                   input=recipient.message(detail),
+                                   check=True, capture_output=True, text=True, timeout=send_budget.seconds())
+            except (Exception, KeyboardInterrupt) as notice_error:
+                print("Nightly build folder sweep on natedev: notice failed: "
+                      + " ".join(str(notice_error).splitlines()), flush=True)
+                if isinstance(notice_error, KeyboardInterrupt):
+                    raise
+        if isinstance(error, KeyboardInterrupt):
+            raise
+        return 1
+    return 0
 
 
 def sweep_scratch_folders() -> int:
@@ -6056,7 +6030,8 @@ class UnusedFolderArguments(argparse.Namespace):
 
 def unused_folders_main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="sweep.py --unused-folders", allow_abbrev=False)
-    _ = parser.add_argument("--all-machines", action="store_true", help="sweep unused folders on natedev and the Mac")
+    _ = parser.add_argument("--all-machines", action="store_true",
+                            help="run the nightly build and scratch sweeps on natedev")
     _ = parser.add_argument("--dry-run", action="store_true")
     _ = parser.add_argument("--repo", type=Path)
     args = parser.parse_args(argv, namespace=UnusedFolderArguments())
