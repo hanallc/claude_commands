@@ -37,6 +37,7 @@ import zlib
 from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -21592,9 +21593,15 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude2", "Fixture group.", now.isoformat()))
         reading = accounts.StatusReading((status_row("claude1"), status_row("claude2")), (), (), timezone.utc, now)
         effort = "high"
-        peer = WorkerGroupAdmissionTests().use_pane_peer(fixture)
+        authority_store = moves.store_file()
+        worker_store = fixture.root / "worker-state" / "moves.jsonl"
+        on_authority = ContextVar("on_authority", default=False)
+        peer_lock = threading.Lock()
         finishes: list[tuple[str, ...]] = []
         browser = shared_chrome(self)
+
+        def move_store() -> Path:
+            return authority_store if on_authority.get() else worker_store
 
         def send(arguments: tuple[str, ...], *, record_timeout: bool = True) -> str:
             del record_timeout
@@ -21602,7 +21609,14 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                 finishes.append(arguments)
                 if len(finishes) <= 2:
                     raise OSError("The fixture peer did not confirm the move.")
-            return peer(arguments)
+            # Keep authority state local to this request while another HTTP request can run.
+            with peer_lock, redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as errors:
+                token = on_authority.set(True)
+                try:
+                    self.assertEqual(accounts.main(list(arguments)), 0, errors.getvalue())
+                finally:
+                    on_authority.reset(token)
+                return output.getvalue()
 
         def observe(*, probe_address: bool) -> session_staff.SessionLabelObservations:
             self.assertFalse(probe_address)
@@ -21634,7 +21648,8 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
               patch.object(review_link, "review_root", return_value=self.root),
               patch.object(accounts, "read_status", return_value=reading),
               patch.object(accounts, "read_authoritative_role_map", return_value=routes) as read_routes,
-              patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(moves, "store_file", side_effect=move_store),
+              patch.object(role_map, "is_role_map_host", side_effect=on_authority.get),
               patch.object(role_map, "ssh_role_map", side_effect=send),
               patch.object(unit_lookup, "observed_session_labels", side_effect=observe),
               patch.object(codex_daemon, "read_daemons", return_value=[]),
