@@ -5514,7 +5514,7 @@ class StopResumeTests(unittest.TestCase):
             with self.subTest(failure=failure):
                 self.check_profile_source_recovery(failure)
 
-    def test_profile_switch_rolls_back_to_the_proved_live_account(self) -> None:
+    def test_profile_switch_rolls_back_to_the_configured_test_account(self) -> None:
         self.check_profile_source_recovery("start-refused", test_claude="claude9")
 
     def check_profile_source_recovery(self, failure: str, *, test_claude: str = "claude3") -> None:
@@ -5524,6 +5524,7 @@ class StopResumeTests(unittest.TestCase):
         member = fixture_member("test_producer", name=f"i1716-gomez-8-rollback-{failure}",
                                 worktree=staff.PresentWorktree(remote.local_machine(), self.root))
         home = staff.SessionHome(self.root / ".claude3")
+        rollback_home = staff.SessionHome(self.root / f".{test_claude}")
         member = staff.set_home(member.id, home)
         member = staff.publish_owner(member, member.current_session, "claude", remote.local_machine(),
                                      started_at=datetime.now(timezone.utc))
@@ -5557,10 +5558,10 @@ class StopResumeTests(unittest.TestCase):
             if family == "codex":
                 self.assertEqual(label, "codex1")
                 return accounts.CodexWorkersAccount(label, self.root / ".codex1")
-            self.assertEqual(label, "claude3")
+            self.assertEqual(label, test_claude)
             if failure == "source-quota":
                 raise accounts.AccountsError("Fixture source quota is exhausted.")
-            return accounts.NamedAccount(label, home.path)
+            return accounts.NamedAccount(label, rollback_home.path)
 
         def stop_source(native: str, kind: str, *, exact_native: bool = False) -> stop_resume.Stopped:
             nonlocal destination_running
@@ -5596,7 +5597,7 @@ class StopResumeTests(unittest.TestCase):
                 events.append("refuse")
                 raise restart.ProfileDestinationNotStarted("Fixture destination remained at its shell.")
             self.assertEqual(launch.settings, original)
-            self.assertEqual(launch.home, home)
+            self.assertEqual(launch.home, rollback_home)
             self.assertIn(member.current_session, launch.arguments)
             self.assertFalse(destination_running)
             events.append("resume")

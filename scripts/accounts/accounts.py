@@ -10816,6 +10816,8 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
         settings = producer_settings()
         return settings.kind if isinstance(settings, models_registry.LaunchSettings) else ""
 
+    producer_family = legacy_producer_family() if producers else ""
+
     @cache
     def read_codex_processes() -> dict[str | int, CodexRoleProcess]:
         return _local_codex_processes()
@@ -10910,7 +10912,6 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
     if not include_activity:
         return LocalRoleSessions({}, members, (), tuple(session_lines), (), bool(registry.unreadable), frozenset(live),
                                  staff_unreadable=staff_unreadable)
-    producer_family = legacy_producer_family() if producers else ""
     stopped_producers = producers if producer_family == "claude" else []
     for member in (*directors, *stopped_producers):
         if not local_member(member) or member.current_session in live:

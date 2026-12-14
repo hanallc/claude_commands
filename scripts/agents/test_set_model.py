@@ -523,7 +523,7 @@ unit.director=flex
         native = replace(self.native_pane_process(pane, "codex", 1), started=started)
         launch = herdr.ForegroundLaunch(native, 11, str(self.root),
                                        ["codex", "--model", "gpt-6-astra", "-c", "model_reasoning_effort=medium"])
-        routes = role_map.RoleMap(role_map.StoredGroupSelections(), "codex1")
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(), "codex1", test=role_map.TestAccounts(codex="codex1"))
         now = datetime.now(timezone.utc).isoformat()
         earlier = datetime(2000, 1, 1, tzinfo=timezone.utc).isoformat()
         header = {"timestamp": earlier, "type": "session_meta", "payload": {"id": identity}}

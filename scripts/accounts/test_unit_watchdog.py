@@ -98,15 +98,17 @@ class QualifiedRecoveryTests(StaffTestCase):
     def test_watchdog_selects_the_test_unit_route_by_kind(self) -> None:
         live_parent = fixture_member("showrunner", name="fixture-live-parent")
         test_parent = fixture_member("test_showrunner", name="fixture-test-parent")
-        worktree = staff.PresentWorktree("natedev", self.root)
-        live = fixture_member("unit", name="fixture-live-unit", parent=live_parent.id, worktree=worktree)
-        test = fixture_member("test_unit", name="fixture-test-unit", parent=test_parent.id, worktree=worktree)
+        live = fixture_member("unit", name="fixture-live", parent=live_parent.id,
+                              worktree=staff.PresentWorktree("natedev", self.root / "live"))
+        test = fixture_member("test_unit", name="fixture-test", parent=test_parent.id,
+                              worktree=staff.PresentWorktree("natedev", self.root / "test"))
         groups = role_map.groups_file()
         groups.parent.mkdir(parents=True, exist_ok=True)
         _ = groups.write_text('{"units":"claude2","test":{"claude":"claude3"}}')
         sources = unit_watchdog._sources  # pyright: ignore[reportPrivateUsage]
         with (patch.object(unit_watchdog, "local_machine", return_value="natedev"),
               patch.object(role_map, "is_role_map_host", return_value=True),
+              patch.object(accounts, "role_account", return_value=accounts.NamedAccount("claude2", self.root / ".claude2")),
               patch.object(pane_record, "launch_for_session", return_value={"ended": False})):
             observed = sources()
         live_source = observed[live_parent.name, live.name]
@@ -115,6 +117,16 @@ class QualifiedRecoveryTests(StaffTestCase):
         assert isinstance(test_source, unit_watchdog.RecoverySource)
         self.assertEqual((live_source.kind, live_source.label), ("unit", "claude2"))
         self.assertEqual((test_source.kind, test_source.label), ("test_unit", "claude3"))
+
+    def test_watchdog_checks_a_retained_test_unit_without_the_live_listing(self) -> None:
+        parent = fixture_member("test_showrunner", name="fixture-test-parent")
+        test = fixture_member("test_unit", name="fixture-test", parent=parent.id)
+        test_owner = unit_watchdog._checked_test_unit  # pyright: ignore[reportPrivateUsage]
+        with (patch.object(unit_lookup, "every_labeled_session", side_effect=AssertionError("live unit listing")),
+              patch.object(unit_lookup, "observed_session_labels",
+                           return_value=session_staff.SessionLabelObservations(())),
+              patch.object(unit_lookup, "member_sources", return_value=session_staff.MemberSources(()))):
+            self.assertIsInstance(test_owner(parent.name, test.id), unit_lookup.ProvedAbsentUnit)
 
     def test_queued_recovery_leaves_the_successor_alone(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-1"
@@ -159,7 +171,8 @@ class QualifiedRecoveryTests(StaffTestCase):
                 with (self.subTest(family=family, native=native),
                       patch.object(unit_watchdog, "local_machine", return_value="natedev"),
                       patch.object(remote, "local_machine", return_value="natedev"),
-                      patch.object(unit_lookup, "every_labeled_session", return_value=observations),
+                      patch.object(unit_watchdog, "_checked_test_unit",
+                                   return_value=observations.checked_unit(parent.name, director.name)),
                       patch.object(herdr, "read_conversation", return_value=codex),
                       patch.object(sessions, "session_liveness", return_value=claude),
                       patch.object(stop_resume, "resume",
@@ -188,7 +201,8 @@ class QualifiedRecoveryTests(StaffTestCase):
                                           moves.LatestMoveRequest("fixture-move", "claude2"))
         with (patch.object(unit_watchdog, "local_machine", return_value="natedev"),
               patch.object(remote, "local_machine", return_value="natedev"),
-              patch.object(unit_lookup, "every_labeled_session", return_value=observations),
+              patch.object(unit_watchdog, "_checked_test_unit",
+                           return_value=observations.checked_unit(parent.name, director.name)),
               patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
               patch.object(moves, "read_member_move_claims", return_value=claims),
               patch.object(role_map, "is_role_map_host", return_value=True),
@@ -252,7 +266,8 @@ class QualifiedRecoveryTests(StaffTestCase):
             observed = session_staff.LabeledProductions({}, members={parent.name: (adopted.name,)},
                                                         staff_owners={parent.name: {adopted.name: owner}})
             with (patch.object(remote, "local_machine", return_value="mac"),
-                  patch.object(unit_lookup, "every_labeled_session", return_value=observed),
+                  patch.object(unit_watchdog, "_checked_test_unit",
+                               return_value=observed.checked_unit(parent.name, adopted.name)),
                   patch.object(pane_record, "launch_for_session", return_value=None),
                   patch.object(moves, "store_file", return_value=destination_store),
                   patch.object(role_map, "is_role_map_host", return_value=False),

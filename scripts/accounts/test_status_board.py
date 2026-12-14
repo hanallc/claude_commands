@@ -231,6 +231,7 @@ class StatusBoardTests(unittest.TestCase):
               patch.object(sessions, "sessions_dir", return_value=root / "registry"),
               patch.object(sessions, "read_registry", return_value=session_records.RegistryRead((), ())),
               patch.object(sessions, "running_sessions", return_value=[session]),
+              patch.object(accounts, "_session_counts_machine", return_value="natedev"),
               patch.object(pane_launch, "record_directory", return_value=root),
               patch.object(pane_launch, "read_valid_entries", return_value={
                   old: {"session_id": old, "staff_id": test.id, "written_at": 1}}),

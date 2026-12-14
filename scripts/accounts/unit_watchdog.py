@@ -132,6 +132,7 @@ class RecoverySource:
 class NoRecovery:
     """The unit has no launch record or its newest launch has ended."""
     session_id: str
+    kind: Literal["unit", "test_unit"] = "unit"
 
 
 def _state_file() -> Path:
@@ -264,7 +265,7 @@ def _sources(report_failure: Callable[[str], None] = lambda _message: None) -> d
                 generation, family = owner.generation, owner.family
             case staff.OwnerStopped(owner=owner):
                 if staff.worktree_host(owner.host) == staff.worktree_host(local_machine()):
-                    sources[(production, member.name)] = NoRecovery(member.current_session)
+                    sources[(production, member.name)] = NoRecovery(member.current_session, kind)
                 continue
             case staff.OwnerFenced() | staff.OwnerUnproved() as unavailable:
                 report_failure(f"watchdog: {production}/{member.name}: {unavailable.reason}")
@@ -289,7 +290,7 @@ def _sources(report_failure: Callable[[str], None] = lambda _message: None) -> d
                     report_failure(f"watchdog: {production}/{member.name}: {error}")
                     continue
             if not target:
-                sources[(production, member.name)] = NoRecovery(member.current_session)
+                sources[(production, member.name)] = NoRecovery(member.current_session, kind)
                 continue
             session = RecoverableUnit(session_id=member.current_session, name=member.name,
                 cwd=str(member.worktree.path), unit=member.name, production=production)
@@ -366,7 +367,9 @@ def _restart(label: str, identity: str, source: str, generation: int = 0) -> str
             identity = member.current_session
             parent = record.parent_of(member)
             if base_kind(member.kind) == "unit" and parent is not None:
-                match live_units.listing_in(parent.name, _fresh_units()).checked_unit(member.name):
+                owner = (_checked_test_unit(parent.name, member.id) if member.kind == "test_unit"
+                         else live_units.listing_in(parent.name, _fresh_units()).checked_unit(member.name))
+                match owner:
                     case unit_lookup.ProvedAbsentUnit() | unit_lookup.NonAgentPaneHolders():
                         pass
                     case unit_lookup.UnknownUnit(reason=reason):
@@ -513,6 +516,19 @@ def _fresh_units() -> unit_lookup.LabeledProductions:
     return unit_lookup.every_labeled_session()
 
 
+def _checked_test_unit(production: str, reference: str) -> unit_lookup.UnitOwner:
+    record = staff.snapshot()
+    row = record.by_member_reference(reference)
+    parent = record.parent_of(row) if row is not None else None
+    if (row is None or row.kind != "test_unit" or parent is None
+            or parent.kind != "test_showrunner" or parent.name != production):
+        return unit_lookup.UnknownUnit("the recorded test unit owner changed")
+    observed = unit_lookup.observed_session_labels(record=record)
+    retained = session_staff.retained_session_labels(observed, row, production, record=record,
+                                                     sources=unit_lookup.member_sources())
+    return retained.checked_unit(production, row.name)
+
+
 # Recovery decisions share one fresh observation, independent of earlier reports.
 _recovery_observations: ContextVar[Callable[[], unit_lookup.LabeledProductions]] = ContextVar(
     "watchdog_recovery_observations", default=_fresh_units)
@@ -531,8 +547,10 @@ def _live_restart_account(claude: unit_lookup.LiveClaude) -> str:
 def _live_account(production_name: str, unit: str, source: RecoverySource | None = None) -> str:
     from scripts.accounts import accounts
 
-    observed = live_units.listing_in(production_name, _recovery_observations.get()())
-    owner = observed.checked_unit(unit)
+    if source is not None and source.kind == "test_unit":
+        owner = _checked_test_unit(production_name, source.identity)
+    else:
+        owner = live_units.listing_in(production_name, _recovery_observations.get()()).checked_unit(unit)
     if source is not None and source.generation and not _live_recovery_session(owner, source):
         return ""
     match owner:
@@ -653,6 +671,7 @@ def _run(now: datetime, *, dry_run: bool, exited: ExitRecovery | None = None) ->
     """Check local production units, under the watcher's lock."""
     lines: list[str] = []
     runners = showrunners.ShowrunnerDiscovery()
+    test_runners = showrunners.ShowrunnerDiscovery()
     from scripts.maintenance.settings import settings
     limits = settings()
     dispatch_deadline = time.monotonic() + limits.recovery_dispatch_seconds
@@ -677,6 +696,8 @@ def _run(now: datetime, *, dry_run: bool, exited: ExitRecovery | None = None) ->
                 _retain_exit(exited, outage, state)
         sources = _sources(lines.append)
         runners = showrunners.registered_showrunners()
+        if any(source.kind == "test_unit" for source in sources.values()):
+            test_runners = showrunners.registered_showrunners(kind="test_showrunner")
         observed_at = time.time()
 
         @cache
@@ -684,23 +705,29 @@ def _run(now: datetime, *, dry_run: bool, exited: ExitRecovery | None = None) ->
             return unit_lookup.every_labeled_session()
 
         retained = dict(state)
-        for runner in runners:
+        scopes = [(runner["name"], False) for runner in runners] + [(runner["name"], True) for runner in test_runners]
+        for production, test_role in scopes:
             try:
                 @cache
                 def fresh_production() -> live_units.UnitListing:
-                    return live_units.listing_in(runner["name"], _recovery_observations.get()())
+                    return live_units.listing_in(production, _recovery_observations.get()())
 
-                for found in live_units.listing_in(runner["name"], unit_observations()).units:
-                    unit = found.unit
+                if test_role:
+                    observed = [(unit, _checked_test_unit(production, source.identity if isinstance(source, RecoverySource)
+                                                          else source.session_id))
+                                for (parent, unit), source in sources.items()
+                                if parent == production and source.kind == "test_unit"]
+                else:
+                    observed = [(unit.unit, unit.owner) for unit in live_units.listing_in(production, unit_observations()).units]
+                for unit, owner in observed:
                     try:
-                        source = sources.get((runner["name"], unit))
-                        if source is None:
+                        source = sources.get((production, unit))
+                        if source is None or (source.kind == "test_unit") != test_role:
                             continue
                         if isinstance(source, RecoverySource) and not isinstance(
                                 staff.row_activity(source.identity), staff.RowAvailable):
                             continue
-                        owner = found.owner
-                        if not isinstance(owner, unit_lookup.ProvedLiveUnit):
+                        if not test_role and not isinstance(owner, unit_lookup.ProvedLiveUnit):
                             owner = fresh_production().checked_unit(unit)
                         if isinstance(owner, unit_lookup.UnknownUnit) and not isinstance(owner, unit_lookup.NonAgentPaneHolders):
                             raise OSError(owner.reason)
@@ -713,8 +740,8 @@ def _run(now: datetime, *, dry_run: bool, exited: ExitRecovery | None = None) ->
                                 _ = state.pop(key, None)
                                 _ = retained.pop(key, None)
                             continue
-                        live_account = (partial(_live_account, runner["name"], unit, source) if source.generation
-                                        else partial(_live_account, runner["name"], unit))
+                        live_account = (partial(_live_account, production, unit, source) if test_role or source.generation
+                                        else partial(_live_account, production, unit))
                         live_session = _live_recovery_session(owner, source)
                         if live_session:
                             outage = state.get(live_session)
@@ -806,19 +833,20 @@ def _run(now: datetime, *, dry_run: bool, exited: ExitRecovery | None = None) ->
                     except (OSError, ValueError, herdr_types.HerdrFailure) as error:
                         # Preserve incomplete observations, then continue with the next unit.
                         retained.update({key: value for key, value in state.items() if key not in retained})
-                        lines.append(f"watchdog: {runner['name']}/{unit}: {error}")
+                        lines.append(f"watchdog: {production}/{unit}: {error}")
             except (OSError, ValueError, herdr_types.HerdrFailure) as error:
                 # Keep pending recovery evidence when discovery is incomplete.
                 retained.update({key: value for key, value in state.items() if key not in retained})
-                lines.append(f"watchdog: {runner['name']}: {error}")
+                lines.append(f"watchdog: {production}: {error}")
         if not dry_run and retained != before:
             _write_state(retained)
     except (OSError, ValueError) as error:
         lines.append(f"watchdog: {error}")
-    if runners.lookup_failures:
+    if runners.lookup_failures or test_runners.lookup_failures:
         for line in lines:
             print(line)
         _ = showrunners.require_complete(runners)
+        _ = showrunners.require_complete(test_runners)
     return lines
 
 
