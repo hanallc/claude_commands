@@ -54,7 +54,7 @@ from scripts.accounts.nix_env_fake import FakeShellRefusal, fake_nix_loader, imp
 from scripts.lib import atomic_file, conf, file_lock, process_start, session_folder, unit_runs
 from scripts.lib.process_stop import ProcessLifetime
 from scripts.lib.test_models_registry import write_registry
-from scripts.lib import models_registry
+from scripts.lib import models_registry, peer_reach
 from scripts.production import codex_hard_stop, showrunners, staff
 from scripts.production.staff_test_support import (
     StaffTestCase, fixture_member, fixture_runtime_id, fixture_worker, isolated_staff_file, private_publication_peer,
@@ -189,6 +189,8 @@ class PaneMoveFixture(Protocol):
     panes: Callable[[], list[herdr.PaneIdentity]]
     prompt: Callable[..., None]
     launch_directories: list[Path]
+
+    def bind_process_root(self, test: unittest.TestCase) -> None: ...
 
     def process_starts(self) -> AbstractContextManager[None]: ...
 
@@ -1106,6 +1108,22 @@ class AccountsTests(unittest.TestCase):
             "Claude", problem="Account unavailable (claude auth status failed)",
         ))
 
+    def test_peer_claude_labels_come_from_the_last_good_copy_when_the_peer_is_not_reached(self) -> None:
+        inventory = json.dumps({"accounts": [{"label": "claude2", "tool": "claude"}]})
+        with patch.object(accounts, "claude_status_labels", return_value=frozenset({"claude1"})):
+            with patch.object(role_map, "ssh_role_map", side_effect=OSError("ssh: connect to host: timed out")):
+                with self.assertRaisesRegex(conf.Unusable, "Cannot read the Claude account inventory"):
+                    _ = accounts.claude_status_labels_on_both_machines()
+            with patch.object(role_map, "ssh_role_map", return_value=inventory):
+                self.assertEqual(accounts.claude_status_labels_on_both_machines(), {"claude1", "claude2"})
+            errors = io.StringIO()
+            saved = os.stat(accounts._peer_claude_labels_copy()).st_mtime  # pyright: ignore[reportPrivateUsage]
+            with (patch.object(role_map, "ssh_role_map", side_effect=OSError("ssh: connect to host: timed out")),
+                  patch.object(time, "time", return_value=saved + 180),
+                  redirect_stderr(errors)):
+                self.assertEqual(accounts.claude_status_labels_on_both_machines(), {"claude1", "claude2"})
+        self.assertIn("its Claude labels come from a copy 3 min old", errors.getvalue())
+
     def test_reset_refresh_reads_only_the_destination_even_with_a_recent_prereset_reading(self) -> None:
         now = datetime.now(timezone.utc).replace(microsecond=0)
         reset = now - timedelta(seconds=30)
@@ -1531,6 +1549,7 @@ class AccountsTests(unittest.TestCase):
         from scripts.herdr import herdr, worker_panes
         from scripts.production.staff_test_support import fixture_worker
         world = pane_move_fixture()
+        world.bind_process_root(self)
         world.add(members["a"], "w1:p0")
         for index in range(4):
             child = fixture_worker(f"codex-{index}", members["a"].id,
@@ -2685,6 +2704,7 @@ class AccountsTests(unittest.TestCase):
         row = fixture_worker("shared-worker", owner.id, backend=staff.CodexBackend(numbered))
         _ = staff.set_home(row.id, staff.SessionHome(numbered))
         world = pane_move_fixture()
+        world.bind_process_root(self)
         world.add(owner, "w1:p0")
         world.add(row, "w1:p99", family="codex")
         read_sessions = cast(Callable[..., accounts.LocalRoleSessions], getattr(accounts, "_read_local_role_sessions"))
@@ -2821,6 +2841,7 @@ class AccountsTests(unittest.TestCase):
                                    expected=parent.worktree)
         row = fixture_worker("models-worker", parent.id, backend=staff.CodexBackend(home))
         world = pane_move_fixture()
+        world.bind_process_root(self)
         world.add(parent, "w1:p0")
         pane = "w1:p1"
         world.add(row, pane, family="codex")
@@ -3105,8 +3126,8 @@ class AccountsTests(unittest.TestCase):
         self.assertEqual({path: path.read_bytes() for path in self.home.rglob("*") if path.is_file()}, before)
         with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=text, stderr="")) as fetch:
             self.assertEqual(role_map.ssh_role_map(("session-counts-read",), machine=peer), text)
-        fetch.assert_called_once_with(("ssh", "-o", "BatchMode=yes", peer,
-            "~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py session-counts-read"),
+        fetch.assert_called_once_with(["ssh", *peer_reach.ssh_options(), peer,
+            "~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py session-counts-read"],
             capture_output=True, text=True, timeout=20)
 
     def run_cli(self, *arguments: str) -> tuple[int, str, str]:
@@ -8140,8 +8161,8 @@ with path.with_name(path.name + ".lock").open("a") as lock:
                            return_value=subprocess.CompletedProcess([], code, stdout=output, stderr=error)) as ssh,
               redirect_stderr(io.StringIO()) as errors):
             self.assertEqual(next_moves.read_next_moves(), (unit, runner))
-        ssh.assert_called_once_with(("ssh", "-o", "BatchMode=yes", role_map.ROLE_MAP_HOST,
-            "~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py next-read"),
+        ssh.assert_called_once_with(["ssh", *peer_reach.ssh_options(), role_map.ROLE_MAP_HOST,
+            "~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py next-read"],
             capture_output=True, text=True, timeout=20)
         self.assertEqual(errors.getvalue().splitlines(), ["next: anomaly: skipped entries for unknown groups 'future-role'"])
         self.assertEqual((code, output, error), (0, stored, ""))

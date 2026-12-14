@@ -376,7 +376,7 @@ class ProducerBatchTests(unittest.TestCase):
 class ClearReviewHoldTests(StaffTestCase):
     def test_review_hook_finds_an_old_hold_after_the_pane_hook_publishes(self) -> None:
         from scripts.agents import pane_record
-        from scripts.herdr import herdr, pane_launch
+        from scripts.herdr import pane_launch
         from scripts.herdr.test_herdr import ClaudeForegroundSocket
         from scripts.message import sessions
 
@@ -405,7 +405,7 @@ class ClearReviewHoldTests(StaffTestCase):
         with (mock.patch.dict(os.environ, environment),
               mock.patch.object(os, "getppid", return_value=pid),
               mock.patch.object(staff, "runtime_id", return_value=new_session),
-              mock.patch.object(herdr, "session_socket_request", side_effect=foreground.request),
+              foreground.installed(self.root / "clear-processes"),
               mock.patch.object(pane_record, "process_arguments", return_value=["claude"]),
               mock.patch.object(review_hold, "_start_release") as launch):
             with mock.patch("sys.stdin", io.StringIO(payload)):

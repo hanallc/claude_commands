@@ -258,6 +258,10 @@ These calls complete a pane publication that preceded its staff row.
 `Place = HerdrPlace` identifies the session and pane.
 `Claude = LiveClaude | ClaudeNotRunning | ClaudeUnknown` describes the observed process state.
 
+On Linux, Herdr supplies the foreground PID. Each argv read uses `/proc/<pid>/cmdline`.
+The reader checks `/proc/<pid>/stat` before and after the argv read. It discards argv if the start time changes.
+On the Mac, Herdr supplies both the PID and argv.
+
 1. Read the native runtime id from the process evidence.
 2. Select the staff row through `StaffSnapshot.by_current_session`.
 3. Read the name and parent from the selected row.

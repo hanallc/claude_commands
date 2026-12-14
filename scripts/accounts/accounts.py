@@ -6757,8 +6757,30 @@ def claude_status_labels() -> frozenset[str]:
     return frozenset(_noted_labels() | {named.label for named in _existing_named_accounts()})
 
 
+def _peer_claude_labels_copy() -> Path:
+    return _accounts_state_dir() / "peer_claude_labels.json"
+
+
+def _stored_peer_claude_labels(peer: str, error: Exception) -> frozenset[str]:
+    """Read the last good copy of the peer's Claude labels and name its age; refuse with no copy."""
+    path = _peer_claude_labels_copy()
+    try:
+        value = cast(object, json.loads(path.read_text(encoding="utf-8")))
+        saved = os.stat(path).st_mtime
+    except (OSError, ValueError):
+        raise conf.Unusable(f"Cannot read the Claude account inventory on {peer}: {error}") from error
+    if not isinstance(value, list) or not all(isinstance(label, str) for label in cast(list[object], value)):
+        raise conf.Unusable(f"Cannot read the Claude account inventory on {peer}: {error}") from error
+    age = max(0, int((time.time() - saved) // 60))
+    print(f"accounts: {peer} not reached ({error}); its Claude labels come from a copy {age} min old", file=sys.stderr)
+    return frozenset(cast(list[str], value))
+
+
 def claude_status_labels_on_both_machines() -> frozenset[str]:
-    """Combine this machine's labels with the peer's stored Accounts inventory."""
+    """Combine this machine's labels with the peer's stored Accounts inventory.
+
+    A peer that does not answer gives the last good copy of its labels, with its age on stderr.
+    """
     local = claude_status_labels()
     peer = remote.other_machine()
     try:
@@ -6780,7 +6802,12 @@ def claude_status_labels_on_both_machines() -> frozenset[str]:
                 raise ValueError("Invalid Claude account label.")
             labels.add(label)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
-        raise conf.Unusable(f"Cannot read the Claude account inventory on {peer}: {error}") from error
+        return local | _stored_peer_claude_labels(peer, error)
+    try:
+        _peer_claude_labels_copy().parent.mkdir(parents=True, exist_ok=True)
+        atomic_file.write_text_atomic(_peer_claude_labels_copy(), json.dumps(sorted(labels)))
+    except OSError:
+        pass
     return local | labels
 
 

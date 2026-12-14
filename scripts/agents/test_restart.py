@@ -1,6 +1,7 @@
 """Restart staff rows without a session journal."""
 from __future__ import annotations
 
+from scripts.herdr import foreground_test_support
 from scripts.lib.fixture_test_support import FixtureConfiguration, set_up_fixture
 from scripts.lint.memory_test_support import write_config_fixture
 
@@ -914,7 +915,8 @@ class MixedRestartTests(ShutdownTestCase):
             herdr.forget_pane_evidence(name, pane)
             with patch.object(client, "result", return_value=foreground):
                 scan = client.scan_row_panes(staff.initial_snapshot(), [dict(location)])
-            self.assertEqual([(item.pane, item.reason) for item in scan.unknown], [(pane, "starting or exiting")])
+            self.assertEqual([(item.pane, item.reason) for item in scan.unknown], [
+                (pane, "agent argv is unavailable: /proc read ENOENT. Foreground programs are codex")])
             return server
 
         with (patch.object(stop_resume, "_signal_process", stop), patch.object(herdr, "restore_server", restore)):
@@ -1564,6 +1566,7 @@ class RestartTests(RestartTestCase):
             publish_record(session, entry)
         _ = self.enterContext(patch.object(pane_record, "write", side_effect=write))
         _ = self.enterContext(patch.object(herdr.Herdr, "result", side_effect=self.layout_result))
+        foreground_test_support.write_argv(herdr.proc_root(), 990090, ["zsh"])
         _ = self.enterContext(patch.object(herdr.Herdr, "panes", side_effect=self.panes))
         _ = self.enterContext(patch.object(herdr.Herdr, "native_session", side_effect=self.native))
         def native_process(pid: int, _kind: str) -> herdr.NativeAgentProcess:
@@ -1604,6 +1607,7 @@ class RestartTests(RestartTestCase):
             return {"panes": [{**pane, "tab_id": f"w1:t{pane['pane_id'].rsplit('p', 1)[1]}"} for pane in self.panes()]}
         if arguments[:3] == ("pane", "process-info", "--pane"):
             index = int(arguments[3].rsplit("p", 1)[1])
+            foreground_test_support.write_argv(herdr.proc_root(), 990100 + index, ["claude"], only_missing=True)
             return {"process_info": {"shell_pid": 990090, "foreground_process_group_id": 990100 + index,
                 "foreground_processes": [{"pid": 990100 + index, "argv": ["claude"]}]}}
         raise AssertionError(arguments)
@@ -3535,7 +3539,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                 def process(pid: int, _started: str) -> sessions.LiveSessionProcess:
                     return sessions.LiveSessionProcess(pid)
 
-                def native(pid: int, _kind: str) -> herdr.NativeAgentProcess:
+                def native(pid: int, _kind: str, _reported: str = "") -> herdr.NativeAgentProcess:
                     identity = str(self.rows[pid - 990100].current_session)
                     evidence = herdr.PaneSessionReport(identity) if kind == "codex" else herdr.EnvironmentThread(identity)
                     return herdr.NativeAgentProcess(evidence, "fixture-start", {})
@@ -4212,6 +4216,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                 if workspace_label == "morty" and own_only:
                     pid = 990102
                 argv = ["claude"] if pid in (990101, 990102) else ["zsh"]
+                foreground_test_support.write_argv(herdr.proc_root(), pid, argv)
                 return {"process_info": {"shell_pid": 990000, "foreground_process_group_id": pid,
                     "foreground_processes": [{"pid": pid, "name": argv[0], "argv": argv}]}}
             raise AssertionError(arguments)
@@ -4342,6 +4347,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                 process_info = client.result
                 def current_process(*arguments: str, deadline: float = math.inf) -> dict[str, object]:
                     if arguments == ("pane", "process-info", "--pane", "new") and producer.current_session in self.running:
+                        foreground_test_support.write_argv(herdr.proc_root(), 456, ["claude"])
                         return {"process_info": {"shell_pid": 998042, "foreground_process_group_id": 456,
                             "foreground_processes": [{"pid": 456, "name": "claude", "argv": ["claude"]}]}}
                     return process_info(*arguments, deadline=deadline)
@@ -5533,6 +5539,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
             if arguments == ("pane", "list"):
                 return {"panes": [*self.panes(), pane]}
             if arguments == ("pane", "process-info", "--pane", "w1:p9"):
+                foreground_test_support.write_argv(herdr.proc_root(), 990109, ["codex"])
                 return {"process_info": {"foreground_processes": [{"pid": 990109, "argv": ["codex"]}]}}
             return self.layout_result(*arguments)
 
@@ -6018,6 +6025,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                 self.assertEqual(arguments, ("pane", "process-info", "--pane", "w1:p0"))
                 reads += 1
                 pid = 990100 if reads == 1 else 990090
+                foreground_test_support.write_argv(herdr.proc_root(), pid, ["claude"] if reads == 1 else ["zsh"])
                 return {"process_info": {"shell_pid": 990090, "foreground_process_group_id": pid,
                     "foreground_processes": [{"pid": pid, "name": "claude" if reads == 1 else "zsh",
                                                "argv": ["claude"] if reads == 1 else ["zsh"]}]}}
@@ -6073,6 +6081,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                     selected = arguments[-1]
                     shell = selected == "w1:p0" and now[0] >= exit_at
                     pid = 990090 if shell else 990100 if selected == "w1:p0" else 990101
+                    foreground_test_support.write_argv(herdr.proc_root(), pid, ["zsh"] if shell else ["claude"])
                     return {"process_info": {"shell_pid": 990090, "foreground_process_group_id": pid,
                         "foreground_processes": [{"pid": pid, "name": "zsh" if shell else "claude",
                                                    "argv": ["zsh"] if shell else ["claude"]}]}}
