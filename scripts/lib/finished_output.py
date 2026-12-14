@@ -63,7 +63,6 @@ LOCK_NAMES = (".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock")
 HASHED_DIRS = (".fingerprint", "build", "deps", "examples")
 INCREMENTAL_DIR = "incremental"
 DAY_SECONDS = 86_400
-NANOSECONDS_PER_SECOND = 1_000_000_000
 
 
 class SweepFailureKind(Enum):
@@ -817,12 +816,14 @@ def form_folder_use(path: Path, guard: removal_guard.RemovalGuard,
     if not process_paths_checked:
         root = path.resolve()
         paths = tmp_sweep.removal_process_paths(str(root))
-        if reason := _process_scan_keep_reason(_build_process_scan_verdict(paths), (root,)):
-            return reason
-        if isinstance(paths, tmp_sweep.ProcessUsesKnown):
-            for name, pid, how in paths.paths:
-                if Path(name).is_relative_to(root) and (pid != os.getpid() or how == tmp_sweep.WORKS_IN):
-                    return f"pid {pid} {how} {name}"
+        containing = _containing_form(root, guard.root)
+        ignore_unreadable = containing is not None and not isinstance(containing[1], build_folders.BuildCopy)
+        if failure := _build_process_scan_failure(paths, keep_kernel_hidden=True, ignore_unreadable=ignore_unreadable):
+            return removal_guard.single_line(failure)
+        assert isinstance(paths, tmp_sweep.ProcessUsesKnown)
+        for name, pid, how in paths.paths:
+            if Path(name).is_relative_to(root) and (pid != os.getpid() or how == tmp_sweep.WORKS_IN):
+                return f"pid {pid} {how} {name}"
     if use := (read_linux_uses([target]) if uses is None else uses).get(target):
         return f"pid {use.pid} {use.how}"
     return ""
@@ -1238,179 +1239,42 @@ def staff_home_output_use(path: Path, root: Path) -> str:
         return removal_guard.single_line(error)
 
 
-class FolderTimeUnavailable(Enum):
-    ABSENT = "absent"
-    UNREADABLE = "unreadable"
-
-
-def _confirmed_absent(path: Path) -> bool:
-    try:
-        _ = path.lstat()
-    except FileNotFoundError:
-        return True
-    except OSError:
-        pass
-    return False
-
-
-def _birth_time_batches(paths: Collection[Path], budget: int) -> Iterator[list[str]]:
-    batch: list[str] = []
-    remaining = budget
-    for path in paths:
-        # Count the encoded argument, its terminator, and its pointer.
-        size = len(os.fsencode(path)) + 9
-        if size > budget:
-            continue
-        if size > remaining:
-            yield batch
-            batch = []
-            remaining = budget
-        batch.append(str(path))
-        remaining -= size
-    if batch:
-        yield batch
-
-
-def _stat_folder_birth_times(batch: list[str], env: dict[str, str]) -> Iterator[tuple[Path, int]]:
-    try:
-        result = subprocess.run(
-            ["stat", r"--printf=%n\0%.9W\0", "--", *batch],
-            env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return
-    fields = result.stdout.split(b"\0")[:-1]
-    for name, timestamp in zip(fields[::2], fields[1::2]):
-        try:
-            seconds, fraction = timestamp.split(b".")
-            birth = int(seconds) * NANOSECONDS_PER_SECOND + int(fraction)
-        except ValueError:
-            continue
-        if len(fraction) == 9 and birth > 0:
-            yield Path(os.fsdecode(name)), birth
-
-
-def _read_folder_birth_times(batch: list[str], env: dict[str, str]) -> Iterator[tuple[Path, int]]:
-    """Retry unread birth times in smaller groups."""
-    times = dict(_stat_folder_birth_times(batch, env))
-    yield from times.items()
-    if len(batch) == 1:
-        return
-    missing = [str(path) for path in map(Path, batch) if path not in times and not _confirmed_absent(path)]
-    middle = (len(missing) + 1) // 2
-    for smaller in (missing[:middle], missing[middle:]):
-        if smaller:
-            yield from _read_folder_birth_times(smaller, env)
-
-
-def _folder_birth_times(paths: Collection[Path]) -> dict[Path, int | FolderTimeUnavailable]:
-    """Read birth times in batches within the command argument limit."""
-    env = {**os.environ, "LC_ALL": "C"}
-    env_bytes = sum(len(os.fsencode(key)) + len(os.fsencode(value)) + 10 for key, value in env.items())
-    # Reserve space for the command, its fixed arguments, and the executable path.
-    budget = os.sysconf("SC_ARG_MAX") - env_bytes - 4096
-    times: dict[Path, int | FolderTimeUnavailable] = {}
-    for batch in _birth_time_batches(paths, budget):
-        times.update(_read_folder_birth_times(batch, env))
-    for path in paths:
-        if path not in times:
-            times[path] = FolderTimeUnavailable.ABSENT if _confirmed_absent(path) else FolderTimeUnavailable.UNREADABLE
-    return times
-
-
-@dataclass(frozen=True)
-class ScanPermits:
-    """The process scan permits removal."""
-
-
-@dataclass(frozen=True)
-class KeepAll:
-    reason: str
-
-
-@dataclass(frozen=True)
-class KeepNewerThan:
-    reason: str
-    latest_start_ns: int
-
-    def kept_paths(self, paths: Collection[Path]) -> tuple[Path, ...]:
-        return tuple(
-            path for path, created in _folder_birth_times(paths).items()
-            if created is FolderTimeUnavailable.UNREADABLE
-            or (isinstance(created, int) and created <= self.latest_start_ns)
-        )
-
-
-type BuildScanVerdict = ScanPermits | KeepAll | KeepNewerThan
-
-
-def _process_scan_kept_paths(verdict: KeepAll | KeepNewerThan, paths: Collection[Path]) -> tuple[Path, ...]:
-    if isinstance(verdict, KeepAll):
-        return tuple(path for path in paths if not _confirmed_absent(path))
-    return verdict.kept_paths(paths)
-
-
-def _process_scan_keep_reason(verdict: BuildScanVerdict, paths: Collection[Path]) -> str:
-    if not isinstance(verdict, ScanPermits) and _process_scan_kept_paths(verdict, paths):
-        return removal_guard.single_line(verdict.reason)
-    return ""
-
-
-def _build_process_scan_verdict(
-        uses: tmp_sweep.ProcessUsesKnown | tmp_sweep.ProcessUsesUnavailable,
-) -> BuildScanVerdict:
-    """Find the scan result that keeps the most folders."""
+def _build_process_scan_failure(uses: tmp_sweep.ProcessUsesKnown | tmp_sweep.ProcessUsesUnavailable, *,
+                                keep_kernel_hidden: bool = False, ignore_unreadable: bool = False) -> str:
+    """Apply the unreadable process rule for this removal."""
     from scripts.lint import tmp_sweep
 
+    if ignore_unreadable and sys.platform == "linux" and isinstance(uses, tmp_sweep.ProcessUsesKnown):
+        return ""
     failure = tmp_sweep.removal_process_scan_failure(uses)
     if sys.platform != "linux" or not isinstance(uses, tmp_sweep.ProcessUsesKnown):
-        return KeepAll(failure) if failure else ScanPermits()
-    hidden = {process.pid: process for process in uses.kernel_hidden}
-    unreadable = set(uses.unreadable_process_pids)
-    unreadable.update(pid for pid in uses.unreadable_cwd_pids if pid not in hidden)
-    if not unreadable and not hidden:
-        return ScanPermits()
+        return failure
+    unreadable = {
+        process.pid: f"{tmp_sweep.PROCESS_SCAN_INCOMPLETE}: pid {process.pid} ({process.comm}): the kernel denies access"
+        for process in (uses.kernel_hidden if keep_kernel_hidden else ())
+    }
+    if failure:
+        for pid in (*uses.unreadable_cwd_pids, *uses.unreadable_process_pids):
+            _ = unreadable.setdefault(pid, failure)
+    if not unreadable:
+        return ""
 
     # A PID from proc must name the same process in the caller's namespace.
-    proc = Path(tmp_sweep.PROC_DIR)
     try:
-        status = (proc / "self/status").read_text(encoding="ascii", errors="replace").splitlines()
+        status = (Path(tmp_sweep.PROC_DIR) / "self/status").read_text(encoding="ascii", errors="replace").splitlines()
     except OSError:
         status = []
-    can_probe = any(line.split() == ["NSpid:", str(os.getpid())] for line in status if line.startswith("NSpid:"))
-
-    @cache
-    def start_clock() -> tuple[int, int]:
-        with (proc / "stat").open(encoding="ascii") as stats:
-            boot = next(int(line.split()[1]) for line in stats if line.startswith("btime "))
-        return boot, os.sysconf("SC_CLK_TCK")
-
-    latest: ScanPermits | KeepNewerThan = ScanPermits()
-    for pid in unreadable.union(hidden):
-        if can_probe:
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                continue
-            except OSError:
-                pass
-        if pid in unreadable:
-            return KeepAll(failure)
-        process = hidden[pid]
-        reason = f"{tmp_sweep.PROCESS_SCAN_INCOMPLETE}: pid {pid} ({process.comm}): the kernel denies access"
+    if not any(line.split() == ["NSpid:", str(os.getpid())] for line in status if line.startswith("NSpid:")):
+        return next(iter(unreadable.values()))
+    for pid, reason in unreadable.items():
         try:
-            boot, ticks_per_second = start_clock()
-            ticks = tmp_sweep.linux_process_stat(proc / str(pid)).start_ticks
-            if boot <= 0 or ticks < 0 or ticks_per_second <= 0:
-                return KeepAll(reason)
-            # Allow for one second of boot time precision and one clock tick.
-            latest_start_ns = (boot + 1) * NANOSECONDS_PER_SECOND
-            latest_start_ns += (ticks + 1) * NANOSECONDS_PER_SECOND // ticks_per_second
-        except (OSError, ValueError, IndexError, StopIteration):
-            return KeepAll(reason)
-        if isinstance(latest, ScanPermits) or latest_start_ns > latest.latest_start_ns:
-            latest = KeepNewerThan(reason, latest_start_ns)
-    return latest
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            continue
+        except OSError:
+            pass
+        return reason
+    return ""
 
 
 def copy_removal_use(paths: tuple[Path, ...], root: Path, held: ExitStack, ignored_fds: frozenset[int]) -> str:
@@ -1446,10 +1310,9 @@ def copy_removal_use(paths: tuple[Path, ...], root: Path, held: ExitStack, ignor
         prefix, ignored_self_fds=frozenset(descriptors),
         read_runner_uses=partial(_record_runner_use, owners, runner_uses, numbered_copies=True),
     )
-    if reason := _process_scan_keep_reason(_build_process_scan_verdict(uses), paths):
-        return reason
-    if not isinstance(uses, tmp_sweep.ProcessUsesKnown):
-        return ""
+    if failure := _build_process_scan_failure(uses):
+        return removal_guard.single_line(failure)
+    assert isinstance(uses, tmp_sweep.ProcessUsesKnown)
     for name, pid, how in uses.paths:
         if any(Path(name).is_relative_to(path) for path in paths):
             return f"pid {pid} {how} {name}"
@@ -1488,6 +1351,7 @@ def _record_runner_use(owners: TargetOwnerIndex, uses: dict[str, TargetUse], pro
 def unprotected_output_folders(paths: tuple[Path, ...], root: Path, *,
                                report_use: Collection[Path] = (),
                                report_checkouts: Mapping[Path, Path] | None = None,
+                               ignore_unreadable_for: Collection[Path] = (),
                                read_runner_uses: Callable[[str, int], None] | None = None) -> tuple[Path, ...]:
     """Keep staff home outputs and folders that a process uses.
 
@@ -1518,18 +1382,16 @@ def unprotected_output_folders(paths: tuple[Path, ...], root: Path, *,
         return ()
 
     uses = tmp_sweep.removal_process_paths(str(root) + os.sep, read_runner_uses=read_runner_uses)
-    verdict = _build_process_scan_verdict(uses)
-    if not isinstance(verdict, ScanPermits):
-        reason = removal_guard.single_line(verdict.reason)
-        kept = _process_scan_kept_paths(verdict, candidates.keys())
-        if kept and isinstance(verdict, KeepAll):
+    strict = frozenset(candidates.values()).difference(ignore_unreadable_for)
+    if failure := _build_process_scan_failure(uses, keep_kernel_hidden=True, ignore_unreadable=not strict):
+        reason = removal_guard.single_line(failure)
+        if len(strict) == len(candidates) or _build_process_scan_failure(uses, ignore_unreadable=True):
             print(f"kept, not listed: {root} ({reason})", file=sys.stderr)
-        for location in kept:
-            path = candidates.pop(location)
-            if isinstance(verdict, KeepNewerThan):
-                print(f"kept, not listed: {path} ({reason})", file=sys.stderr)
-    if not isinstance(uses, tmp_sweep.ProcessUsesKnown):
-        return tuple(candidates.values())
+            return ()
+        for location, path in tuple(candidates.items()):
+            if path in strict:
+                print(f"kept, not listed: {candidates.pop(location)} ({reason})", file=sys.stderr)
+    assert isinstance(uses, tmp_sweep.ProcessUsesKnown)
     for name, pid, how in uses.paths:
         location = Path(name)
         for parent in (location, *location.parents):
@@ -1642,9 +1504,10 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
 
     copy_locations = {location: path for path, locations in saved.items() for location in locations}
     copy_locations.update((path, path) for path in old if isinstance(expiry_candidates[path], build_folders.BuildCopy))
+    build_outputs = {*finished, *(path for path in old if path not in copy_locations)}
     unused = frozenset(unprotected_output_folders(
         (*old, *finished, *sorted(saved_locations)), root, report_use=frozenset(finished),
-        report_checkouts=copy_locations,
+        report_checkouts=copy_locations, ignore_unreadable_for=build_outputs,
         read_runner_uses=partial(_record_runner_use, owners, runner_uses) if finished else None,
     ))
     copy_paths: set[Path] = set()
