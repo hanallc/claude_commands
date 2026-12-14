@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from scripts.herdr import foreground_test_support
 from scripts.agents import remote
 
 import io
@@ -314,7 +315,7 @@ class PaneRecordTests(unittest.TestCase):
                               "session_id": fixture_runtime_id("pane-record-codex") if kind == "codex" and rows else ""}])
         arguments = ["codex"] if kind == "codex" else ["claude", "-n", "claude-name", "--model", "opus"]
         client.process_info = {"foreground_processes": [{"pid": 4242, "argv": arguments, "cwd": str(self.root)}]}
-        write_text_atomic(process / "cmdline", "\0".join(arguments))
+        foreground_test_support.write_argv(process.parent, 4242, arguments)
         output = io.StringIO()
         with (mock.patch.dict(os.environ, {"HOME": str(self.root), "HERDR_PROC": str(process.parent),
                                           "HERDR_PLATFORM": "linux", "NOTIFIER_SESSIONS_DIR": str(registry)}),

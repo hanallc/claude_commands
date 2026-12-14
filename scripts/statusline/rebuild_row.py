@@ -23,7 +23,7 @@ from threading import Lock
 from typing import Protocol, cast
 from urllib.parse import quote
 
-from scripts.lib import atomic_file, conf
+from scripts.lib import atomic_file, conf, peer_reach
 from scripts.rebuild import need
 
 DEFAULT_CONFIG: str | Path = "statusline"
@@ -269,10 +269,12 @@ def _probe_running_systems(settings: RebuildSettings, run: Callable[[list[str]],
     observations: dict[str, ConfirmedRunningSystem] = {}
     for machine, command in (
         ("natedev", ["realpath", "/run/current-system"]),
-        ("mac", ["ssh", "-o", "BatchMode=yes", settings.ssh, "realpath /run/current-system"]),
+        ("mac", ["ssh", *peer_reach.ssh_options(), settings.ssh, "realpath /run/current-system"]),
     ):
         try:
-            running = run(command)
+            # A Mac that did not answer a recent peer call is not probed again until its record ends.
+            down = machine == "mac" and peer_reach.recent_not_reached(settings.ssh) is not None
+            running = "" if down else run(command)
         except (OSError, ValueError):
             running = ""
         if system_path(running):

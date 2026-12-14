@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 
-from scripts.lib import ssh_text, unit_runs  # noqa: E402
+from scripts.lib import peer_reach, ssh_text, unit_runs  # noqa: E402
 from scripts.herdr import herdr_types  # noqa: E402
 from scripts.herdr.place import HerdrPlace  # noqa: E402
 from scripts.message import codex_daemon  # noqa: E402
@@ -1709,23 +1709,28 @@ def peer_snapshot(environment: Mapping[str, str],
                   authority: PeerAuthority | ReadPeerAuthority = READ_PEER_AUTHORITY) -> Roster | PeerNotReached:
     """Read only the peer, decoding states immediately at the ssh boundary."""
     host = remote.other_machine()
-    command = ["ssh", "-o", "BatchMode=yes", host,
-               '\"$HOME/.claude/scripts/lib/py\" \"$HOME/.claude/scripts/message/roster.py\" --here --snapshot --gzip']
-    try:
+
+    def call(command: list[str]) -> peer_reach.Reply:
         # Send only the supplied document. Never consume the caller's stdin.
         done = subprocess.run(command, capture_output=True, text=True, timeout=20, check=False,
                               input=ssh_text.pack(authority.encode()) if isinstance(authority, PeerAuthority) else None,
                               stdin=None if isinstance(authority, PeerAuthority) else subprocess.DEVNULL,
                               env={key: value for key, value in environment.items()
                                    if key not in {"CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"}})
+        return done.returncode, done.stdout, done.stderr
+
+    try:
+        _, output, errors = peer_reach.run(
+            host, ['\"$HOME/.claude/scripts/lib/py\" \"$HOME/.claude/scripts/message/roster.py\" --here --snapshot --gzip'],
+            call)
     except (OSError, subprocess.TimeoutExpired) as error:
         why = "timed out after 20 s" if isinstance(error, subprocess.TimeoutExpired) else str(error)
         lines = why.splitlines()
         return PeerNotReached(host, lines[0] if lines else type(error).__name__)
     try:
-        result = RosterSnapshot.decode_peer(ssh_text.unpack(done.stdout)).result
+        result = RosterSnapshot.decode_peer(ssh_text.unpack(output)).result
     except (ValueError, TypeError):
-        detail = (done.stderr or "invalid roster snapshot").strip().splitlines()
+        detail = (errors or "invalid roster snapshot").strip().splitlines()
         return PeerNotReached(host, detail[0] if detail else "invalid roster snapshot")
     problems = [UnreadableSessionRecordProblem(f"{host}: {problem}")
                 if isinstance(problem, UnreadableSessionRecordProblem) else f"{host}: {problem}"

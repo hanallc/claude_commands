@@ -18,6 +18,7 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager
 from types import SimpleNamespace
 
 
+from scripts.herdr import foreground_test_support
 from scripts.lib.helper_tree_test_support import copy_helpers
 
 from scripts.production import staff, fake_unit_host
@@ -99,7 +100,8 @@ class RenameDisplays:
         """Replace backend reads and writes, and retain the real retitle behavior."""
         from scripts.herdr import herdr
 
-        with (mock.patch.dict(os.environ, {"HERDR_BIN": MISSING_HERDR_BIN}),
+        with (tempfile.TemporaryDirectory(prefix="rename-proc-") as proc,
+              mock.patch.dict(os.environ, {"HERDR_BIN": MISSING_HERDR_BIN, "HERDR_PROC": proc}),
               mock.patch.object(herdr.Herdr, "panes", READ_HERDR_PANES),
               mock.patch.object(herdr.Herdr, "listed", side_effect=self.listed),
               mock.patch.object(herdr.Herdr, "run", side_effect=self.run),
@@ -111,6 +113,7 @@ class RenameDisplays:
               mock.patch.object(herdr, "_LayoutLock"),
               mock.patch.object(herdr.Herdr, "order_tabs", return_value=False),
               mock.patch.object(herdr.Herdr, "save_layout")):
+            foreground_test_support.write_argv(Path(proc), 998041, [self.backend], parent=998040)
             yield
 
 
@@ -548,6 +551,7 @@ class ProductionRenameFixture(StaffTestCase):
         write_staff_launch_accounts(self.home)
         _ = copy_helpers(self.home)
         (self.root / "state/sessions").mkdir(parents=True)
+        foreground_test_support.write_argv(self.root / "proc", 998041, ["claude"], parent=998040)
         self.write(self.root / "herdr-responses.json",
                    json.dumps({"default": {"stdout": '{"sessions": []}', "code": 0},
                                "--session agents pane list": {"stdout": '{"result": {"panes": []}}', "code": 0}}))

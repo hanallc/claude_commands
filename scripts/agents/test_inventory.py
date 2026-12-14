@@ -594,9 +594,8 @@ class InventoryTests(ShutdownTestCase):
 
     def herdr_process(self, pid: int, parent: int, arguments: list[str], environment: dict[str, str]) -> None:
         process = self.proc / str(pid)
-        process.mkdir(exist_ok=True)
-        _ = (process / "stat").write_text(f"{pid} (fixture) S {parent} 0 0\n")
-        _ = (process / "cmdline").write_bytes(("\0".join(arguments) + "\0").encode())
+        (process / "stat").unlink(missing_ok=True)
+        fake_herdr.write_argv(self.proc, pid, arguments, parent=parent)
         _ = (process / "environ").write_bytes(
             ("\0".join(f"{key}={value}" for key, value in environment.items()) + "\0").encode()
         )

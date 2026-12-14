@@ -307,7 +307,7 @@ Usage errors, the stderr-only refusals above, an unreadable `--file` and an empt
 `send.py` uses the checked relay for every Claude socket delivery on both hosts while postmaster is off.
 `_postmaster_recipient` returns `RecipientNotInRegistry` for all recipients.
 The direct relay receives the original timeout and logs `unresolved`.
-When Herdr reports one foreground Claude PID with unavailable argv, the relay can use the registry for the exact conversation.
+When the pane has one foreground Claude PID with unavailable argv, the relay can use the registry for the exact conversation.
 This route requires one registry record with the same live PID, process start, and a socket path.
 The conversation ID must be a canonical UUID.
 A pane report that names a different conversation or is unreadable prevents this route.

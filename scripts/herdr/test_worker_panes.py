@@ -15,6 +15,7 @@ import shutil
 import sys
 import time
 import subprocess
+import unittest
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from dataclasses import replace
@@ -48,7 +49,7 @@ from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
 from scripts.accounts import accounts, role_map
 from scripts.whoami import agent_accounts
-from scripts.herdr import herdr, pane_launch, worker_panes
+from scripts.herdr import foreground_test_support, herdr, pane_launch, worker_panes
 from scripts.direct import progress_history
 from scripts.agents import detached_run_process, detached_runs, worker_lifecycle
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
@@ -287,6 +288,11 @@ class PaneWorld(herdr.Herdr):
         """Use the configured process directory or this fixture's private directory."""
         return Path(os.environ.get("HERDR_PROC", self.process_directory.name))
 
+    def bind_process_root(self, test: unittest.TestCase) -> None:
+        """Use the fixture process directory for the test."""
+        test.addCleanup(self.process_directory.cleanup)
+        _ = cast(object, test.enterContext(patch.dict(os.environ, {"HERDR_PROC": str(self.process_root)})))
+
     def process_start(self, pid: int) -> str | None:
         """Read the process generation from the private stat file."""
         if pid in self.processes:
@@ -303,7 +309,8 @@ class PaneWorld(herdr.Herdr):
             if pid in self.processes:
                 return process_start.proc_table_start(pid, self.process_root)
             return observed_start(pid)
-        with patch.object(process_start, "process_start", side_effect=read):
+        with (patch.dict(os.environ, {"HERDR_PROC": str(self.process_root)}),
+              patch.object(process_start, "process_start", side_effect=read)):
             yield
 
     def signal(self, pid: int, number: int) -> None:
@@ -449,6 +456,7 @@ class PaneWorld(herdr.Herdr):
         write_text_atomic(process_root / "stat", f"{pid} (fixture) S " + "0 " * 18 + "1\n")
         write_text_atomic(process_root / "environ",
                           "\0".join(f"{key}={value}" for key, value in self.processes[pid].environment.items()) + "\0")
+        foreground_test_support.write_argv(self.process_root, pid, [kind, *agent_arguments])
         self.foreground[pane] = pid, family, [kind, *agent_arguments]
         if kind == "codex" and "resume" not in agent_arguments:
             process = self.processes[pid]
@@ -532,6 +540,7 @@ class PaneWorld(herdr.Herdr):
                 raise herdr_types.HerdrFailure(self.unknown[pane])
             shell = self.shells.setdefault(pane, FIXTURE_PID_BASE + len(self.shells))
             pid, name, argv = self.foreground.get(pane, (shell, "zsh", ["zsh"]))
+            foreground_test_support.write_argv(self.process_root, pid, argv, parent=shell if pid != shell else 1)
             return {"process_info": {"shell_pid": shell, "foreground_process_group_id": pid,
                                       "foreground_processes": [{"pid": pid, "name": name, "argv": argv,
                                                                 "cwd": (self.locations[pane].get("cwd", str(Path.cwd()))
@@ -4593,6 +4602,7 @@ worker.{row.id}=320000
                 info = herdr.json_object(reply["process_info"], "fixture process info")
                 info["foreground_processes"] = [{"pid": codex_pid, "name": "codex"},
                                                 {"pid": claude_pid, "name": "claude", "argv": arguments}]
+                (self.world.process_root / str(codex_pid) / "cmdline").unlink()
             return reply
 
         record = staff.snapshot()
@@ -4607,7 +4617,7 @@ worker.{row.id}=320000
         self.assertEqual(self.prompts(), [])
         self.assertNotIn(claude.id, scan.found)
         self.assertEqual(scan.unknown, [herdr.UnknownPane(
-            pane, "w1:t1", "agent argv is unavailable: herdr omitted it; /proc read ENOENT. "
+            pane, "w1:t1", "agent argv is unavailable: /proc read ENOENT. "
             + "Foreground programs are codex, claude")])
         self.assertEqual(delivery, send.Result("sent", "fixture holder"))
         holder.assert_called_once()

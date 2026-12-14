@@ -1597,14 +1597,22 @@ class MoveStep(Enum):
     SOURCE_READ = "source_read"
     ROW_LOCK = "row_lock"
     CLAIM = "claim"
+    CLAIM_RECHECK = "claim_recheck"
+    SHUTDOWN_CONFIG_READ = "shutdown_config_read"
+    SCHEDULED_PROGRESS_READ = "scheduled_progress_read"
     FIRST_SIGNAL = "first_signal"
     CONFIRMED_EXIT = "confirmed_exit"
+    TRIGGER_TO_SIGNAL = "trigger_to_signal"
+    TRIGGER_TO_EXIT = "trigger_to_exit"
 
 
 @dataclass(frozen=True)
 class MovePreparation:
     triggered_at: float
     step_times: Mapping[MoveStep, float] = field(default_factory=dict[MoveStep, float])
+
+    def with_step(self, step: MoveStep, seconds: float) -> MovePreparation:
+        return replace(self, step_times={**self.step_times, step: self.step_times.get(step, 0) + seconds})
 
     def admitted(self) -> MovePreparation:
         if MoveStep.TRIGGER_TO_ADMISSION in self.step_times:

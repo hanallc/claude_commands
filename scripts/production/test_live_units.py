@@ -13,6 +13,7 @@ from typing import cast, override
 from unittest import mock
 
 
+from scripts.herdr import foreground_test_support
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.lib.shell_test_support import shell_functions
 from scripts.production import fake_showrunner
@@ -99,6 +100,7 @@ class RowDocumentLiveUnitsTests(StaffTestCase):
                     else:
                         self.assertTrue(listing.anomalies)
             scan.return_value = []
+            foreground_test_support.write_argv(herdr.proc_root(), 456, [])
             read.return_value = {"process_info": {"foreground_processes": [
                 {"pid": 456, "name": "node", "argv": []}]}}
             listing = live_units.read_units(fixture.name, check=staff_sources.CodexProcessThreads().check)

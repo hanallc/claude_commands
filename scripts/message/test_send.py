@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from scripts.herdr import foreground_test_support
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.message.test_send_budget import write_configs
 from scripts.lint.memory_test_support import commit_config_fixture, write_config_fixture
@@ -61,7 +62,7 @@ from scripts.message.roster import roster as read_roster
 from scripts.message import repeat_guard
 from scripts.message.relay_identity import publish_relay_identity, relay_session_name
 from scripts.message.relay_test_support import write_relay_record
-from scripts.lib import conf, names, operation_deadline, process_start, models_registry, transcripts
+from scripts.lib import conf, names, operation_deadline, process_start, models_registry, peer_reach, transcripts
 from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.production import fake_unit_host, session_staff, staff, stall_watch, the_list, unit_lookup
 from scripts.message import send_result
@@ -82,7 +83,7 @@ from scripts.message.codex_test_support import FakeDaemon, daemon_session_row, r
 from scripts.message import roster
 from scripts.message import sessions, session_records
 from scripts.accounts import accounts, role_map
-from scripts.agents import shutdown, staff_record
+from scripts.agents import remote, shutdown, staff_record
 from scripts.agents.test_support import ShutdownTestCase, write_machine_config
 from scripts.lib.user_zone import user_zone
 from scripts.notify.user_action import REFUSED_BEFORE_SENDING, ActionRequired, NoActionRequired
@@ -105,6 +106,14 @@ def setUpModule() -> None:
     notice_sender = mock.patch.object(failed_lookup, "send_notice")
     _ = notice_sender.start()
     unittest.addModuleCleanup(notice_sender.stop)
+
+
+def _ssh_host(arguments: list[str]) -> str:
+    """Return the host of an SSH call: the first argument after the "-o" options."""
+    index = 0
+    while arguments[index] == "-o":
+        index += 2
+    return arguments[index]
 
 
 def stream(*events: dict[str, object]) -> str:
@@ -498,6 +507,10 @@ send._bound_relay(message, 2, [], {}, attempt)
                     ("pane report has null kind after connection", pid, (observation,), conversation, "failed"),
                     ("registry changed during pane read", pid, (observation,), conversation, "failed")):
                 process = {"name": "claude", "pid": foreground, "argv": ["claude"] if case == "another owner" else []}
+                if case == "another owner":
+                    foreground_test_support.write_argv(proc, pid, ["claude"])
+                else:
+                    (proc / str(pid) / "cmdline").unlink(missing_ok=True)
                 info = {"process_info": {"foreground_processes": [process]}}
                 pane: dict[str, object] = {"pane_id": place.pane}
                 if pane_report:
@@ -9544,6 +9557,8 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         process = herdr.HerdrProcess(old_pid, place, {"CLAUDE_CODE_SESSION_ID": "recipient"}, "claude", "")
         successor = replace(process, pid=new_pid, place=new_place)
         read_liveness = sessions.process_liveness
+        proc = self.root / "restart-processes"
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"HERDR_PROC": str(proc)})))
 
         def read_native(pid: int, *_arguments: object) -> herdr.NativeAgentProcess:
             if pid == old_pid:
@@ -9590,6 +9605,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                                                        "pane_not_found")
                     if change == "shell":
                         old_file.unlink()
+                        foreground_test_support.write_argv(proc, new_pid, ["bash"])
                         return {"process_info": {"shell_pid": new_pid, "foreground_process_group_id": new_pid,
                                                  "foreground_processes": [{"pid": new_pid, "argv": ["bash"]}]}}
                     pid = old_pid
@@ -9597,6 +9613,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                         old_file.unlink()
                     if change in ("new process", "new pane"):
                         pid = new_pid
+                    foreground_test_support.write_argv(proc, pid, ["claude"])
                     return {"process_info": {"foreground_processes": [{"pid": pid, "argv": ["claude"]}]}}
 
                 with (mock.patch.object(unit_lookup, "checked_conversation", REAL_CHECKED_CONVERSATION),
@@ -12320,7 +12337,7 @@ with open(sys.argv[1], "a") as lock:
              mock.patch.object(send, "machine", return_value="macbook"):
             code, lines = self.clear_check()
         command = cast(list[str], channel.call_args.args[0])
-        self.assertEqual(command[:-1], ["ssh", "-o", "BatchMode=yes", "natedev"])
+        self.assertEqual(command[:-1], ["ssh", *peer_reach.ssh_options(), "natedev"])
         self.assertEqual(command[-1], f"{send.REMOTE} retire --to user --from hana --key github-cold --exact-tag-key")
         self.assertEqual((code, lines), (0, ["retired: github-cold from hana: its check passed; on natedev:"
                                              + " cancelled: the emergency push for github-cold stopped"]))
@@ -13566,6 +13583,21 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertNotIn(unrelated, errors.getvalue())
         self.assertIn("roster problems omitted: 1", errors.getvalue())
         self.assertEqual(self.relayed, [])
+
+    def test_a_member_of_this_machine_is_answered_here_when_the_peer_is_not_reached(self) -> None:
+        here = remote.local_machine()
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        down = roster.Roster([], [roster.PeerNotReachedProblem(f"{remote.other_machine()}: not reached: fixture")])
+        for machine, answered_here in ((here, True), (remote.other_machine(), False)):
+            with self.subTest(machine=machine):
+                row = staff.StaffRow(staff.StaffId("closed-member-id"), "producer", "closed-member", staff.StaffRoot(),
+                                     current_session=staff.StaffId("closed-session"),
+                                     doc=staff.LiveDoc(machine, folder), worktree=staff.PresentWorktree(machine, folder))
+                with mock.patch.object(roster, "peer_roster", return_value=down):
+                    found = send.matching_recipients("closed-member", send.LocalThenPeer(), roster.Roster([], []),
+                                                     membership=staff.StaffSnapshot((row,)))
+                here_answer = isinstance(found, send.RecipientMatches) and isinstance(found.destination, send.LocalOnly)
+                self.assertEqual(here_answer, answered_here, found)
 
     def test_peer_read_supplies_this_machines_staff_document(self) -> None:
         membership = staff.snapshot()
@@ -15711,7 +15743,7 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual((status, errors), (0, ""), output)
         forwarded = self.forwarded()[-1]
         self.assertEqual(forwarded[forwarded.index("--to") + 1], "session:registry-peer")
-        self.assertTrue(all(cast(list[str], call["args"])[2] == "mac" for call in self.ssh_calls()))
+        self.assertTrue(all(_ssh_host(cast(list[str], call["args"])) == "mac" for call in self.ssh_calls()))
         self.assertEqual(self.relayed + self.daemon_calls, [])
         status, output, errors = self.run_main("mac", "--machine", "mac", text="Explicit machine")
         self.assertEqual((status, errors), (0, ""), output)
@@ -15749,7 +15781,7 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
                 forwarded = self.forwarded()[-1]
                 self.assertEqual(forwarded[forwarded.index("--to") + 1], address)
                 self.assertIn("--here", forwarded)
-                self.assertTrue(all(cast(list[str], call["args"])[2] == host
+                self.assertTrue(all(_ssh_host(cast(list[str], call["args"])) == host
                                     for call in self.ssh_calls()))
         self.assertEqual(len(self.forwarded()), 4)
         self.assertEqual(self.relayed, [])
@@ -15801,14 +15833,14 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
         status, output, errors = self.run_main("bare name", "--machine", "mac")
         self.assertEqual((status, errors), (0, ""), output)
         self.assertEqual(len(self.ssh_calls()), 1)
-        self.assertEqual(cast(list[str], self.ssh_calls()[0]["args"])[2], "mac")
+        self.assertEqual(_ssh_host(cast(list[str], self.ssh_calls()[0]["args"])), "mac")
         self.assertEqual(self.forwarded()[0][self.forwarded()[0].index("--to") + 1], "staff:remote")
         self.assertIn("--here", self.forwarded()[0])
         for host in ("Nates-MacBook-Pro-2023", "MAC", "nates-MACBOOK-pro-2023"):
             with self.subTest(host=host):
                 status, output, errors = self.run_main("bare name", "--machine", host)
                 self.assertEqual((status, errors), (0, ""), output)
-                self.assertEqual(cast(list[str], self.ssh_calls()[-1]["args"])[2], "mac")
+                self.assertEqual(_ssh_host(cast(list[str], self.ssh_calls()[-1]["args"])), "mac")
         before = len(self.ssh_calls())
         status, output, errors = self.run_main("bare name", "--machine", "other-host")
         self.assertEqual(status, 2)

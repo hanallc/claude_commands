@@ -164,7 +164,7 @@ from scripts.lib import process_group, transcripts
 from scripts.message.address import CODEX_PREFIX, SESSION_PREFIX, SOCKET_PREFIX, STAFF_PREFIX, USER as USER, WORKER_PREFIX
 from scripts.production import session_staff, staff, unit_lookup, unit_names
 from scripts.production.development_roles import is_test_role
-from scripts.lib import agent_program, conf, file_lock, machines, operation_deadline, process_start, session_folder
+from scripts.lib import agent_program, conf, file_lock, machines, operation_deadline, peer_reach, process_start, session_folder
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, AtomicPublicationFailed, sync_folder, write_bytes_atomic
 from scripts.lib.atomic_file import write_text_atomic as write_atomic
 from scripts.notify import decision_priority
@@ -2003,8 +2003,8 @@ def retire_record(identity: PushIdentity, host: str) -> tuple[int, str]:
     # This host holds the key's window (remote() sends --repeat-minutes 0); the posting host holds the keys.
     forget_sent(identity)
     forwarded = shlex.join(["retire", "--to", USER, "--from", identity.sender, "--key", identity.key, "--exact-tag-key"])
-    command = ["ssh", "-o", "BatchMode=yes", host, f"{REMOTE} {forwarded}"]
-    code, out, err = run(command, "", user_cancel_timeout() + conf.read("send").number("remote_transport_seconds"))
+    budget = user_cancel_timeout() + conf.read("send").number("remote_transport_seconds")
+    code, out, err = peer_reach.run(host, [f"{REMOTE} {forwarded}"], lambda command: run(command, "", budget))
     lines = out.strip().splitlines()
     last = next((line for line in lines if line.startswith("FAILED:")), lines[-1] if lines else "")
     if code == 0:
@@ -4693,6 +4693,11 @@ def matching_recipients(
     if observed.problems and not addressed:
         return LocalRosterIncomplete(observed.diagnostics)
     peer = roster.peer_roster(os.environ, roster.peer_authority(membership))
+    if (isinstance(member, staff.StaffRow) and isinstance(thread, roster.NoCodexThread)
+            and any(isinstance(problem, roster.PeerNotReachedProblem) for problem in peer.problems)
+            and _on_this_machine(member, membership)):
+        # The peer did not answer and the staff record puts this member here, so this machine's roster answers.
+        return resolved(local, LocalOnly(), observed)
     problems = [*observed.diagnostics, *peer.diagnostics]
     member = NoStaffRecipient() if native else _staff_recipient_match(to, membership, observed=[*observed.entries, *peer.entries])
     if isinstance(member, RecipientLookupFailed):
@@ -4705,6 +4710,13 @@ def matching_recipients(
     if not matches and not local and peer.problems:
         return RecipientSearchFailed("; ".join(peer.problems), problems)
     return resolved(matches or local, NamedMachine(roster.remote.other_machine()), observed, peer)
+
+
+def _on_this_machine(member: staff.StaffRow, membership: staff.StaffSnapshot) -> bool:
+    machine = staff.member_machine(member)
+    if machine:
+        return staff.worktree_host(machine) == staff.worktree_host(machine_routes.local_machine())
+    return _local_worker(member, membership)
 
 
 def _local_worker(member: staff.StaffRow, membership: staff.StaffSnapshot) -> bool:
@@ -6551,7 +6563,7 @@ def remote(message: Message, host: str, options: Options) -> Result:
     elif message.to == USER and options.need == "blocked" and message.key is not None:
         # This host's claim holds the emergency's lifetime window; the run on host must not apply it again.
         forwarded += ["--repeat-minutes", "0"]
-    command = ["ssh", "-o", "BatchMode=yes", host, f"{'CLAUDE_PID= ' if message.to == USER else ''}{REMOTE} {shlex.join(forwarded)}"]
+    remote_command = f"{'CLAUDE_PID= ' if message.to == USER else ''}{REMOTE} {shlex.join(forwarded)}"
     once_key = message.key if options.once_per_key else None
     first_attempt = False
     if once_key is not None:
@@ -6563,7 +6575,8 @@ def remote(message: Message, host: str, options: Options) -> Result:
                 return Result("pending", ONCE_REMOTE_UNCONFIRMED)
             first_attempt = previous is None
             state["once_remote"] = destination
-    code, out, err = run(command, message.text, send_budget.remote_seconds(options.timeout))
+    budget = send_budget.remote_seconds(options.timeout)
+    code, out, err = peer_reach.run(host, [remote_command], lambda command: run(command, message.text, budget))
     receiver, err = recipient_report(err)
     error_lines = err.splitlines()
     repeat_guard_held = REPEAT_GUARD_REPORT in error_lines

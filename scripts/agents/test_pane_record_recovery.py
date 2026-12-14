@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import cast, final, override
 from unittest import mock
 
+from scripts.herdr import foreground_test_support
 from scripts.agents.test_support import write_machine_config
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production.rename_test_support import FolderMoveFixture
@@ -103,6 +104,9 @@ class FakeClient(herdr.Herdr):
             return {"tabs": [{"tab_id": row.get("tab_id", str(row["pane_id"]) + ":tab"),
                               "label": row["label"], "pane_count": 1} for row in self.rows]}
         if arguments[:2] == ("pane", "process-info"):
+            root = herdr.proc_root()
+            if root != Path("/proc"):
+                foreground_test_support.write_reply_argv(root, self.process_info, only_missing=True)
             return {"process_info": self.process_info}
         if arguments[:2] == ("agent", "list"):
             return {"agents": []}

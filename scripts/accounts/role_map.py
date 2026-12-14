@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Literal, NotRequired, ParamSpec, TypeVar, TypedDict, cast
 
 from scripts.accounts import worker_names
-from scripts.lib import atomic_file, conf, limit_stops
+from scripts.lib import atomic_file, conf, limit_stops, peer_reach
 from scripts.lib.user_zone import user_zone
 from scripts.whoami.note_file import NumberedAccountLabel, parse_account_label
 
@@ -400,7 +400,7 @@ def ssh_role_map(arguments: tuple[str, ...], *, machine: str = ROLE_MAP_HOST,
     """Run an Accounts command on the other machine."""
     configured = timeout = float(conf.read("accounts").whole("role_map_timeout_seconds"))
     command = _role_map_command_line(arguments)
-    ssh = ("ssh", "-o", "BatchMode=yes")
+    options: tuple[str, ...] = ()
     stdin: _StdinOverride = {}
     with ExitStack() as channel:
         if isinstance(lease, RequestChannelLease):
@@ -408,23 +408,28 @@ def ssh_role_map(arguments: tuple[str, ...], *, machine: str = ROLE_MAP_HOST,
             _ = channel.callback(os.close, receive)
             _ = channel.callback(os.close, send)
             stdin["stdin"] = receive
-            ssh = (*ssh, "-T", "-S", "none")
+            options = ("-T", "-S", "none")
             timeout = min(timeout, lease.seconds)
-        # run kills and reaps SSH on timeout before the caller can release its claims.
+
+        def call(ssh: list[str]) -> peer_reach.Reply:
+            # run kills and reaps SSH on timeout before the caller can release its claims.
+            result = subprocess.run(ssh, capture_output=True, text=True, timeout=timeout, **stdin)
+            return result.returncode, result.stdout, result.stderr
+
         try:
-            result = subprocess.run((*ssh, machine, command), capture_output=True, text=True, timeout=timeout, **stdin)
+            returncode, output, errors = peer_reach.run(machine, [command], call, options=options)
         except subprocess.TimeoutExpired:
             if record_timeout and timeout == configured:
                 limit_stops.record(limit_stops.ConfigLimit("accounts", "role_map_timeout_seconds"), configured,
                                    f"accounts {arguments[0] if arguments else 'command'} on {machine}")
             raise
-    if result.returncode:
-        message = next((line.strip() for line in reversed(result.stderr.splitlines()) if line.strip()),
+    if returncode:
+        message = next((line.strip() for line in reversed(errors.splitlines()) if line.strip()),
                        "remote role map command failed")
-        if result.returncode == 255:
+        if returncode == 255:
             raise OSError(message)
         raise RemoteCommandRefused(message)
-    return result.stdout
+    return output
 
 
 def _role_map_command_line(arguments: tuple[str, ...]) -> str:
