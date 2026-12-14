@@ -334,6 +334,7 @@ class GateProduction(Production):
     showrunner: Production
     start_tip: str
     shared_gate: bool
+    output: Path  # The build folder that the gate checkout's target links to.
     checkout_notice_attempts: set[str] = field(default_factory=set, init=False, repr=False, compare=False)
     pending_checkout_notices: list[str] = field(default_factory=list, init=False, repr=False, compare=False)
 
@@ -621,8 +622,10 @@ def open_gate_checkout(production: Production, record: staff.StaffSnapshot | Non
         _ = good(git(source, "worktree", "unlock", str(checkout)), "gate checkout")
     if reason:
         intent.unlink()
+    output = build_folders.output_path(build_folders.repo_word(source), owner_name, "gate")
     return GateProduction(production.doc, production.name, production.merge_branch, checkout,
                           production.log, production.zone, production.owner, production, start_tip, merge_unit is not None,
+                          output,
                           enrolled_main=production.enrolled_main)
 
 
@@ -639,6 +642,12 @@ def start_gate_checkout(production: GateProduction, published_tip: str) -> None:
     _ = good(git(checkout, "checkout", "--detach", "--force", "--no-recurse-submodules", production.start_tip),
              "gate checkout")
     _ = good(git(checkout, "clean", "-ffdx"), "gate checkout")
+    # The clean removes the target link; Cargo writes to the build disk only through the link.
+    try:
+        worktrees.ensure_target_link(checkout, production.output, save_existing=False)
+    except (OSError, ValueError) as error:
+        raise checkpoint_gate.Stop("gate checkout", "failed", f"target link: {error}",
+                                   "the showrunner will inspect the gate checkout") from error
     if not batch_ancestor(checkout, published_tip, production.start_tip):
         _ = good(git(checkout, "merge", "--ff-only", "--no-autostash", published_tip), "gate checkout")
     checkpoint_gate.report("gate checkout", "ok", f"{checkout} starts at {production.start_tip}")
@@ -1604,6 +1613,57 @@ class NoBatchGateRun(NamedTuple):
 NO_BATCH_GATE_RUN = NoBatchGateRun()
 
 
+def _checkpoint_work(request: MergeRequest, owner: staff.StaffRow) -> phase_reservation.CheckpointWork | None:
+    from scripts.direct import plan_history
+
+    checkout = request.production.checkout
+    commit = phase_reservation.commit_id(checkout, request.commit)
+    history = plan_history.history_root() / "runs"
+    try:
+        events, unreadable = progress_history.load_events(("checkpoint",), record=request.staff_record)
+    except (OSError, UnicodeError) as error:
+        raise phase_reservation.StateRefused(f"{history}: cannot read checkpoint history for {commit}: {error}") from error
+    if unreadable:
+        incomplete = [str(path) for path in sorted(history.glob("*.jsonl"))
+                      if isinstance(plan_history.read_run_history(path), plan_history.IncompleteRunHistory)]
+        location = ", ".join(incomplete) or str(history)
+        raise phase_reservation.StateRefused(f"{location}: {unreadable} unreadable checkpoint records for lookup of {commit}")
+    matches: set[phase_reservation.CheckpointWork] = set()
+    for event in events:
+        if event.get("phase_id") != request.phase or event.get("checkpoint_commit") != commit:
+            continue
+        recorded_owner = event.get("owner_staff_id")
+        if recorded_owner != owner.id and (recorded_owner or event.get("working_dir") != str(request.unit.worktree)):
+            continue
+        run = event.get("session_dir")
+        instance = event.get("phase_instance_id", "")
+        if run in (None, "") and instance == "":
+            # Older provenance records carry no Berth work identity.
+            continue
+        if not isinstance(run, str) or not Path(run).is_absolute() or not isinstance(instance, str):
+            raise phase_reservation.StateRefused(f"{history}: checkpoint {commit} has an invalid phase record")
+        matches.add(phase_reservation.CheckpointWork(Path(run), request.phase, instance))
+    if len(matches) > 1:
+        if (any(phase_reservation.checkpoint_has_berth_record(owner, work) for work in matches)
+                or phase_reservation.retained_checkpoint_key(owner, request.phase)):
+            raise phase_reservation.StateRefused(f"{history}: more than one phase instance recorded checkpoint {commit}")
+        return None
+    return next(iter(matches), None)
+
+
+def _checkpoint_work_name(request: MergeRequest) -> str:
+    staff_record = request.staff_record
+    owner = staff_record.by_id(request.unit.staff_id) if staff_record is not None else None
+    if owner is None:
+        return ""
+    work = _checkpoint_work(request, owner)
+    if work is None:
+        return phase_reservation.retained_checkpoint_key(owner, request.phase)
+    if not phase_reservation.checkpoint_has_berth_record(owner, work):
+        return ""
+    return phase_reservation.phase_session_for_owner(owner, work.run, work.phase, instance=work.instance)
+
+
 def merge(request: MergeRequest, *, batch_checkout: BatchGateRun | NoBatchGateRun = NO_BATCH_GATE_RUN,
           save_delivery: bool = True) -> str:
     checkout = request.production.checkout
@@ -1625,10 +1685,10 @@ def merge(request: MergeRequest, *, batch_checkout: BatchGateRun | NoBatchGateRu
     with build_folders.tool_folder("merge-message") as directory:
         message_path = Path(directory) / f"merge_{short}.msg"
         _ = message_path.write_text(message + "\n", encoding="utf-8")
-        owner = (request.staff_record.by_id(request.unit.staff_id)
-                 if request.staff_record is not None else None)
-        key = (phase_reservation.retained_phase_key(owner, request.phase)
-               if owner is not None and is_test_kind(owner.kind) else "")
+        try:
+            key = _checkpoint_work_name(request)
+        except (OSError, ValueError) as error:
+            raise checkpoint_gate.Stop("merge", "held", str(error), "Repair the checkpoint work record and retry.") from error
         options = ("--no-ff", "-q", "-F", str(message_path))
         result = (run_merge_command(checkout, batch_checkout, "merge", request.commit, *options, berth_session=key)
                   if key else run_merge_command(checkout, batch_checkout, "merge", request.commit, *options))
@@ -2802,8 +2862,9 @@ def finish_checkpoint(request: MergeRequest, merge_head: str, tests_green: str, 
              if request.staff_record is not None else None)
     if owner is not None and is_test_kind(owner.kind):
         try:
-            _ = phase_reservation.release_bound_checkpoint(owner, request.phase, request.commit, merge_head)
-        except (OSError, phase_reservation.StateRefused) as error:
+            work = _checkpoint_work(request, owner)
+            _ = phase_reservation.release_bound_checkpoint(owner, request.phase, request.commit, merge_head, work=work)
+        except (OSError, ValueError) as error:
             raise checkpoint_gate.Stop("record", "failed", str(error), "Retry the bound phase release.") from error
     end_phase_scratch(request)
     record_land(request, landed=True, group_id=group_id)
@@ -5062,6 +5123,8 @@ def _complete_group_part(batch: _GroupBatch, group: merge_group_record.GroupReco
             delete_landed_branch(request, checkpoint_work_branch(request, already_merged=True), published, tip)
         finish_promotion(shared, published)
         group = group.begin(merge_group_record.Step.PROMOTED, tip=tip)
+    # A resumed completion can wake again; the key of the notice collapses the repeat.
+    land_queue.wake_published(group.pinned.production, group.pinned.merge_branch, group.group_id, tip)
     group = group.begin(merge_group_record.Step.COMPLETING, tip=tip)
     _clear_ancestor_holds(frozenset(f"ancestor:{request.commit}" for _, request, _ in rows))
     for member, request, head in rows:

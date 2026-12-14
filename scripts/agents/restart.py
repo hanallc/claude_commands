@@ -398,7 +398,7 @@ def claude_pane_profile(client: herdr.Herdr, pane: str, terminal: str, identity:
 
 def verify_live_pane_profile(client: herdr.Herdr, pane: str, identity: str,
                              settings: models_registry.LaunchSettings, *, terminal: str = "") -> None:
-    """Check the model and effort the verified pane shows now."""
+    """Check the current model and effort of the verified pane."""
     terminal = terminal or client.command_terminal(pane)
     process = client.native_pane_process(pane, settings.kind, operation_deadline.remaining(herdr.PROGRAM_TIMEOUT_SECONDS))
     if process.current_identity != identity:
@@ -412,7 +412,7 @@ def verify_live_pane_profile(client: herdr.Herdr, pane: str, identity: str,
         home = process_account_home(process.environment, "CODEX_HOME", "codex")
         footer = client.command_footer(pane, terminal, target=identity, codex=True)
         wanted = settings.model
-        visible = session_footer.current_codex_models(footer, session_footer.codex_models(home))
+        visible = accounts.codex_pane_models(client, pane, terminal, identity, home, footer)
     if not any(current.model == wanted and (not settings.effort or current.effort == settings.effort)
                for current in visible):
         raise ValueError(f"{pane}: the live profile does not match {settings.model}:{settings.effort or 'native effort'}")

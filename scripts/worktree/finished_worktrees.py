@@ -124,6 +124,9 @@ def assess_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot: 
         if production_checkout(path):
             rows.append(KeptWorktree(path, WorktreeKeepReason.PRODUCTION_CHECKOUT))
             continue
+        if checkpoint_group_head(path):
+            rows.append(KeptWorktree(path, WorktreeKeepReason.CHECKPOINT_GROUP))
+            continue
         if (in_use := gate_or_lock_keep(path)) is not None:
             rows.append(KeptWorktree(path, in_use))
             continue
@@ -149,6 +152,17 @@ def production_checkout(path: Path) -> bool:
     except (production_doc.ProductionPathsError, OSError, ValueError, RuntimeError):
         return True
     return False
+
+
+def checkpoint_group_head(path: Path) -> bool:
+    """Tell if a merge checkpoint group ref points at HEAD; a check that fails counts as pointed at.
+
+    A checkpoint group names its merge tips with refs under refs/checkpoint-groups; a checkout on such a tip
+    is merge work, not a finished unit worktree.
+    """
+    result = worktree_records.git(path, "for-each-ref", "--points-at", "HEAD", "--format=%(refname)",
+                                  "refs/checkpoint-groups", check=False)
+    return bool(result.returncode or result.stdout.strip())
 
 
 def gate_or_lock_keep(path: Path) -> WorktreeKeepReason | None:

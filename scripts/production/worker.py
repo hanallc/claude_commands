@@ -126,6 +126,8 @@ class DispatchSubmitted:
     reply: str = ""
     compacted_after_prompt: bool = False
     turn: TranscriptTurn | NoTranscriptTurn = field(default=NoTranscriptTurn.UNRECORDED, compare=False)
+    # The delivered results whose turn ended with an error; no DONE follows them (List 2840).
+    failed_turn_runs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -845,8 +847,14 @@ def dispatch_receipt(row: staff.StaffRow, line: str, dispatch_id: str, *,
     pending = unseen | live_ids | reap_required
     pending.update(run_id for run_id, result in deliveries.items()
                    if result.requires_done_after_finish and run_id not in covered)
+    failed_turns = {run_id for run_id, result in deliveries.items()
+                    if result.delivered_at is detached_runs.WorkerResultDeliverySuppressed.TURN_FAILED}
     if isinstance(reply, DispatchAwaitingReply):
-        pending.update(reply.runs)
+        if reply.runs and failed_turns.issuperset(reply.runs):
+            # The turn that took these results ended with an error, so no DONE follows (List 2840).
+            reply = DispatchSubmitted(reply.last_reply, failed_turn_runs=tuple(sorted(failed_turns)))
+        else:
+            pending.update(reply.runs)
     if unseen and isinstance(reply, DispatchComplete) and isinstance(verified, VerifiedPassDone):
         done_at = verified.done_at
         after_done = tuple(sorted(run_id for run_id in unseen if not (
@@ -2303,7 +2311,7 @@ def dispatch_turn(parent: StaffId, started: worker_panes.OpenWorker, client: her
 def _blocked_question(client: herdr.Herdr, worker: worker_panes.OpenWorker, *, delivered_to: str = "") -> ExitCode:
     print(f"question: {worker.row.name} pane {worker.pane}", file=sys.stderr)
     try:
-        question = client.read(worker.pane, 40, joined=False, ansi=False)
+        question = client.read(worker.pane, herdr.VISIBLE_SCREEN_LINES, joined=False, ansi=False)
     except (herdr_types.HerdrFailure, OSError, subprocess.SubprocessError) as error:
         reason = f"anomaly: {worker.row.name}: {' '.join(str(error).splitlines())}"
         if delivered_to:
@@ -3230,7 +3238,8 @@ def _stop_pass_with_finished_results(row: staff.StaffRow, director: staff.StaffR
         raise ValueError("the open pass or its reply path is unavailable")
     results, _ = detached_runs.worker_results(directory, row, since=started,
                                                pane_dispatch_id=instance, include_legacy_pass=True)
-    runs = () if isinstance(receipt, DispatchSubmitted) else receipt.runs
+    # A turn that ended with an error after it took results still hands those results to the director (List 2840).
+    runs = receipt.failed_turn_runs if isinstance(receipt, DispatchSubmitted) else receipt.runs
     if (not isinstance(receipt, DispatchSubmitted) and not runs) or any(
             run_id not in results or results[run_id].run["status"] != "finished"
             or Path(results[run_id].run["session_dir"]).resolve() != run.resolve() for run_id in runs):
@@ -3310,6 +3319,9 @@ def end(parent: StaffId, name: WorkerName, *,
         retire: bool = True, expected_worker: StaffId | WorkerIdAtUse = WorkerIdAtUse.BY_NAME) -> ExitCode:
     expected = worker_admission.find_worker(staff.snapshot(), parent, name.value)
     with ExitStack() as operations:
+        # The failed turn notice goes after the worker lock is released (List 2840).
+        failed_turns: list[tuple[Path, staff.StaffRow, str]] = []
+        _ = operations.callback(lambda: [detached_runs.report_failed_turns(*failed) for failed in failed_turns])
         hold = operations.enter_context(worker_panes.worker_lock(parent, name, blocking=True)) if isinstance(lock, worker_panes.WorkerLockAtUse) else lock
         if isinstance(hold, worker_panes.Kept):
             print(hold.blocker, file=sys.stderr)
@@ -3349,10 +3361,12 @@ def end(parent: StaffId, name: WorkerName, *,
                 completion = progress_history.hook_completion(passed)
                 receipt = (dispatch_receipt(row, delivery.line, delivery.completion_id, run=run, require_transcript=True)
                            if passed.get("status") in ("active", "refused") and delivery.line else DispatchNotSubmitted())
+                if isinstance(receipt, DispatchSubmitted) and receipt.failed_turn_runs and isinstance(lock, worker_panes.WorkerLockAtUse):
+                    failed_turns.append((run, row, pass_recorder.string(passed.get("instance_id"))))
                 # A turn that ended with no DONE ends like a pass that waits for a DONE (List 2830).
                 if (isinstance(completion, progress_history.NoHookCompletion)
                         and isinstance(receipt, (DispatchAwaitingReply, DispatchWaitingForRuns, DispatchSubmitted))
-                        and (not isinstance(receipt, DispatchSubmitted) or receipt.reply.strip())):
+                        and (not isinstance(receipt, DispatchSubmitted) or receipt.reply.strip() or receipt.failed_turn_runs)):
                     observed = worker_panes.observe_worker(parent, row, record)
                     # An open pane with a live run keeps the normal path, which names the live run.
                     open_pane = (isinstance(observed, worker_panes.OpenWorker)

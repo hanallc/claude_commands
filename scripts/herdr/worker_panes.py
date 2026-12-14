@@ -1272,6 +1272,35 @@ def transcript_turn_boundary(fields: dict[str, object]) -> bool:
     return False
 
 
+def transcript_turn_error_since(source: Path, identity: str, since: float) -> str:
+    """Read the error that ended the last turn after a time; give "" when that turn ended without one or still runs."""
+    if not source.is_absolute() or not identity:
+        return ""
+    error = ""
+    try:
+        if file_lock.device_key(source) != identity:
+            return ""
+        records = worker_admission.transcript_records(
+            source, boundary=worker_admission.TranscriptRecordBoundary.COMPLETE_LINES_WITH_TAIL)
+        for fields in records:
+            if isinstance(fields, worker_admission.TornTranscriptRecord):
+                return ""
+            at = rollouts.parse_timestamp(fields.get("timestamp"))
+            payload = fields.get("payload")
+            if at is None or at.timestamp() <= since or fields.get("type") != "event_msg" or not isinstance(payload, dict):
+                continue
+            message = cast(dict[str, object], payload)
+            if message.get("type") == "task_started":
+                error = ""
+            elif transcript_turn_boundary(fields):
+                failure = message.get("error")
+                error = (str(cast(dict[str, object], failure).get("message", "")).strip() or "no error text"
+                         if isinstance(failure, dict) else "")
+        return error if file_lock.device_key(source) == identity else ""
+    except (OSError, ValueError, OverflowError, subprocess.SubprocessError):
+        return ""
+
+
 def transcript_shows_turn_end_without_result(source: Path, identity: str, run_id: str, attempted_at: float) -> bool:
     """Check the transcript that the send recorded for a later turn end and no receipt."""
     if not source.is_absolute() or not identity:
@@ -2417,14 +2446,6 @@ def _destination(parent: staff.StaffRow, name: str, evidence: PaneEvidence,
     return herdr.SplitPane(ordered[-1], "down", ratio, label)
 
 
-def _worker_berth_key(owner: staff.StaffRow, name: str, run: Path, phase: str, *,
-                      row: staff.StaffRow | None = None) -> str:
-    test_worker = is_test_kind(row.kind) if row is not None else is_test_role(name)
-    if test_worker:
-        return phase_reservation.phase_session_for_owner(owner, run, phase)
-    return phase_reservation.phase_session_id(owner.current_session, phase)
-
-
 def _worker_phase(state: dict[str, object], owner: staff.StaffRow, row: staff.StaffRow | None, run: Path,
                   record: staff.StaffSnapshot) -> str:
     """Read the worker's phase from the pass, the only open phase, or the saved launch."""
@@ -2441,23 +2462,22 @@ def _worker_phase(state: dict[str, object], owner: staff.StaffRow, row: staff.St
         if launch is not None:
             saved = launch.entry["environment"].get(phase_reservation.SESSION_ENVIRONMENT)
             return next((phase for phase in phases
-                         if _worker_berth_key(owner, row.name, run, phase, row=row) == saved), "")
+                         if saved and phase_reservation.phase_session_for_owner(owner, run, phase) == saved), "")
     return ""
 
 
 def profile_worker_berth_environment(row: staff.StaffRow, record: staff.StaffSnapshot, run: Path) -> dict[str, str]:
-    """Keep the assigned phase's Berth key when a test worker changes family."""
-    if not is_test_kind(row.kind):
-        return {}
+    """Keep the assigned work name when a worker changes family."""
     owner = record.parent_of(row)
-    if owner is None or not is_test_kind(owner.kind):
+    if owner is None or (owner.kind not in ("unit", "test_unit", "test_showrunner")):
         return {}
     phase = _worker_phase(unit_runs.read_run_fields(run), owner, row, run, record)
-    if not phase or phase in ("ad hoc", "adhoc", pass_recorder.AS_BUILT_PHASE):
+    key = phase_reservation.phase_session_for_owner(owner, run, phase) if phase else ""
+    if not key:
         return {}
-    environment = {"UNIT_RUN_DIR": str(run),
-                   phase_reservation.SESSION_ENVIRONMENT: phase_reservation.phase_session_for_owner(owner, run, phase)}
-    if phase_reservation.retained_phase_environment(owner).get("UNIT_RUN_DIR") == str(run):
+    environment = {"UNIT_RUN_DIR": str(run), phase_reservation.SESSION_ENVIRONMENT: key}
+    if (is_test_kind(row.kind)
+            and phase_reservation.retained_phase_environment(owner).get("UNIT_RUN_DIR") == str(run)):
         environment[BOUND_PHASE_ENVIRONMENT] = "1"
     return environment
 
@@ -2569,8 +2589,7 @@ def start_or_resume(parent: StaffId, name: WorkerName, role: WorkerRole | Worker
                         return locked_fields
                     fields = locked_fields
                 phase = _worker_phase(fields, owner, existing, run, record) if phase is None else phase
-                berth_session = (_worker_berth_key(owner, name.value, run, phase, row=existing)
-                                 if phase and phase not in ("ad hoc", "adhoc", pass_recorder.AS_BUILT_PHASE) else "")
+                berth_session = phase_reservation.phase_session_for_owner(owner, run, phase) if phase else ""
                 result = _start_locked(owner, name, role, policy, account, allowed, held, codex, paths,
                                        keep_model=keep_model, selection=target, dispatch_run=dispatch_run,
                                        recorder_lock=recorder_lock, berth_session=berth_session, binding=binding)

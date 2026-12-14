@@ -1,6 +1,7 @@
 """Worker commands preserve native identity and use transcripts as dispatch receipts."""
 from __future__ import annotations
 
+from scripts.berth import work_name
 from scripts.direct import pass_record as pass_recorder
 
 import io
@@ -269,8 +270,8 @@ class DispatchAgent:
             self.error = ""
             self.fixture.world.locations[pane]["agent_status"] = "working"
 
-        def question_input(pane: str) -> herdr.ComposerInput | herdr.NoComposer:
-            return herdr.ComposerInput(self.answer_inputs.get(pane, "")) if pane in self.questions else composer(pane)
+        def question_input(pane: str, *, codex: bool = False) -> herdr.ComposerInput | herdr.NoComposer:
+            return herdr.ComposerInput(self.answer_inputs.get(pane, "")) if pane in self.questions else composer(pane, codex=codex)
 
         def command(*arguments: str, deadline: float = math.inf) -> str:
             if arguments[:2] == ("agent", "prompt"):
@@ -2627,13 +2628,17 @@ class WorkerCommandTests(unittest.TestCase):
         parent = self.fixture.parent
         world = self.fixture.world
         run = self.run_dir
+        for label in ("7", "8"):
+            phase = run / "phases" / label
+            phase.mkdir(parents=True, exist_ok=True)
+            _ = (phase / work_name.WORK_NAME_FILE).write_text(work_name.legacy_work_name(parent.current_session, label))
         name = staff.WorkerName.parse("impl")
         policy = worker_panes.launch_policy("impl", family="codex")
         with patch.object(worker_admission, "publish", side_effect=KeyboardInterrupt):
             with self.assertRaises(KeyboardInterrupt):
                 _ = worker_panes.start_or_resume(parent.id, name, "impl", policy=policy,
                     dispatch_run=worker_panes.DispatchRun(run), phase="7")
-        self.assertEqual(world.requests[-1][2]["CARGO_BERTH_SESSION_ID"], f"{parent.current_session}.phase-7")
+        self.assertEqual(world.requests[-1][2]["CARGO_BERTH_SESSION_ID"], work_name.legacy_work_name(parent.current_session, "7"))
         self.assertEqual(staff.snapshot().find(kind="worker", parent=parent.id), [])
         native_session = cast(Callable[..., str], world.native_session)
 
@@ -5052,6 +5057,92 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertIsInstance(receipt, worker.DispatchComplete)
         self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], stalled)
 
+    def assert_alerted_result_after_a_turn_without_done_stops_holding_assign(self, *, stopped: bool) -> None:
+        opened = self.opened()
+        self.agent.without_done = True
+        path, record = self.detached_record(opened.row, "late-result")
+        with ExitStack() as processes:
+            def start_run() -> None:
+                supervisor = processes.enter_context(subprocess.Popen(
+                    [sys.executable, "-c", "import sys; sys.stdin.read()", "detached_runs.py", "supervise", str(path)],
+                    stdin=subprocess.PIPE, text=True))
+                record.update(status="running", pid=supervisor.pid)
+                atomic_file.write_text_atomic(path, json.dumps(record))
+                _ = processes.callback(supervisor.wait)
+                assert supervisor.stdin is not None
+                _ = processes.callback(supervisor.stdin.close)
+
+            self.agent.during_prompt = start_run
+            self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
+            self.assertEqual(self.finish(), turn_end.TurnOutcome.WAITING_ON_RUNS)
+        row = opened.row
+        instance = str(worker_panes.worker_pass(row, self.run_dir)["instance_id"])
+        backend = staff.backend(row)
+        assert isinstance(backend, (staff.ClaudeBackend, staff.CodexBackend))
+        source = worker_admission.transcript_source(row, backend)
+        record = cast(detached_runs.RunRecord, json.loads(path.read_text()))
+        record.update(status="finished", pane_dispatch_id=instance, exit_code=0, completion_pending=True,
+                      delivery=("unconfirmed: herdr agent prompt: agent_prompt_stalled: agent prompt produced no observed "
+                                "working or blocked state within 5000 ms; current status is idle"),
+                      push_alert_attempted=True, worker_result_attempt={
+                          "session": str(row.current_session), "submitted_at": time.time(),
+                          "transcript_path": str(source), "transcript_identity": file_lock.device_key(source)})
+        atomic_file.write_text_atomic(path, json.dumps(record))
+        self.fixture.world.locations[opened.pane]["agent_status"] = "idle"
+        if stopped:
+            _ = self.fixture.world.stop(row, self.fixture.world)
+        state = self.run_dir / unit_runs.STATE_FILE
+        fields = cast(dict[str, object], json.loads(state.read_text()))
+        pass_recorder.pass_slots(fields)["impl"]["status"] = "interrupted"
+        atomic_file.write_text_atomic(state, json.dumps(fields))
+        following = self.run_dir / "next-prompt.md"
+        atomic_file.write_text_atomic(following, "Start the next assignment.\n")
+        assign_next = ("assign", "impl", str(following), "--name", row.name, "--slot", "impl", "--phase", "8",
+                       "--kind", "assign", "--session-dir", str(self.run_dir), "--launcher-command", '["assign.sh"]')
+        self.assertEqual(self.command(*assign_next), (0, "submitted\n", ""))
+
+    def test_an_alerted_result_after_a_turn_without_done_stops_holding_assign(self) -> None:
+        self.assert_alerted_result_after_a_turn_without_done_stops_holding_assign(stopped=False)
+
+    def test_an_alerted_result_the_stopped_worker_never_took_stops_holding_assign(self) -> None:
+        self.assert_alerted_result_after_a_turn_without_done_stops_holding_assign(stopped=True)
+
+    def test_a_delivered_result_whose_turn_ended_with_an_error_lets_end_close_the_worker(self) -> None:
+        row, pane, path, _ = self.ended_pass_with_result("interrupted", "already delivered: late-result")
+        backend = staff.backend(row)
+        assert isinstance(backend, staff.CodexBackend)
+        source = worker_admission.transcript_source(row, backend)
+        delivered_at = time.time() - 1
+        record = cast(dict[str, object], json.loads(path.read_text()))
+        record.update(exit_code=0, delivered_at=delivered_at, worker_result_attempt={
+            "session": str(row.current_session), "submitted_at": delivered_at,
+            "transcript_path": str(source), "transcript_identity": file_lock.device_key(source)})
+        atomic_file.write_text_atomic(path, json.dumps(record))
+
+        def event(payload: dict[str, object], at: datetime | None = None) -> None:
+            self.agent.append_codex_record(pane, {"timestamp": (at or datetime.now(timezone.utc)).isoformat(),
+                                                  "type": "event_msg", "payload": payload})
+
+        def failed_turn() -> dict[str, object]:
+            return {"type": "task_complete", "last_agent_message": None,
+                    "error": {"message": "This content was flagged for possible cybersecurity risk."}}
+
+        def assert_kept() -> None:
+            code, _, errors = self.command("end", row.name)
+            self.assertEqual(code, worker.ExitCode.KEPT)
+            self.assertIn(worker.CompletionRecovery.WAITING_ON_REPLY.value, errors)
+
+        # An error before the result was submitted belongs to an earlier turn.
+        event(failed_turn(), datetime.fromtimestamp(delivered_at - 0.5, timezone.utc))
+        self.agent.append(pane, "user", "Detached run: late-result\nResult: PASS")
+        assert_kept()
+        event(failed_turn())
+        # A new turn after the error is live, so the worker holds.
+        event({"type": "task_started"})
+        assert_kept()
+        event(failed_turn())
+        self.assertEqual(self.command("end", row.name), (0, "done\n", ""))
+
     def test_an_alerted_result_still_holds_assign_after_the_transcript_moved(self) -> None:
         row, pane, path, assign_next = self.ended_pass_with_result(
             "interrupted", "unconfirmed: the worker transcript has no result receipt")
@@ -6090,6 +6181,76 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual(progress_history.pass_for_finalization(self.run_dir, instance)["status"], "canceled")
         saved = self.reply.read_text()
         self.assertIn("The patch is ready. The capture waits for the queue.", saved)
+        self.assertIn(worker.END_WITHOUT_DONE, saved)
+
+    def failed_turn_after_result(self, final: str) -> tuple[staff.StaffRow, str]:
+        """Open a pass whose worker took a result, and whose turn then ended with an error (List 2840)."""
+        self.agent.without_done = True
+        self.agent.final = final
+        self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        pane, _ = self.agent.submitted[-1]
+        row = self.agent.row(pane)
+        backend = staff.backend(row)
+        assert isinstance(backend, staff.CodexBackend)
+        source = worker_admission.transcript_source(row, backend)
+        instance = str(worker_panes.worker_pass(row, self.run_dir)["instance_id"])
+        path, record = self.detached_record(row, "late-result")
+        submitted_at = time.time()
+        # The usual order: the result completion settled before the turn failed.
+        record.update(pane_dispatch_id=instance, exit_code=0, delivery="already delivered: late-result",
+                      delivered_at=submitted_at)
+        _ = Path(record["log"]).write_text("private verification passed\n")
+        atomic_file.write_text_atomic(path, json.dumps({**record, "worker_result_attempt": {
+            "session": str(row.current_session), "submitted_at": submitted_at,
+            "transcript_path": str(source), "transcript_identity": file_lock.device_key(source)}}))
+        self.agent.append(pane, "user", "Detached run: late-result\nResult: PASS")
+        self.agent.append_codex_record(pane, {"timestamp": datetime.now(timezone.utc).isoformat(), "type": "event_msg",
+            "payload": {"type": "task_complete", "last_agent_message": None,
+                        "error": {"message": "This content was flagged. " + "x" * 400}}})
+        self.fixture.world.locations[pane]["agent_status"] = "idle"
+        return row, instance
+
+    @contextmanager
+    def director_notices(self) -> Generator[list[tuple[str, str]]]:
+        notices: list[tuple[str, str]] = []
+
+        def notice(_record: detached_runs.RunRecord, key: str, text: str) -> bool:
+            notices.append((key, text))
+            return True
+
+        with patch.object(detached_runs, "_send_director_notice", side_effect=notice):
+            yield notices
+
+    def end_after_failed_turn(self, final: str) -> tuple[str, list[tuple[str, str]]]:
+        row, instance = self.failed_turn_after_result(final)
+        with self.director_notices() as notices:
+            code, output, errors = self.command("end", row.name)
+        self.assertEqual((code, errors), (worker.ExitCode.OK, ""))
+        self.assertIn(str(self.reply), output)
+        self.assertEqual(progress_history.pass_for_finalization(self.run_dir, instance)["status"], "canceled")
+        return self.reply.read_text(), notices
+
+    def test_the_turn_end_of_a_failed_turn_tells_the_director(self) -> None:
+        row, _ = self.failed_turn_after_result("The work is complete.")
+        with self.director_notices() as notices:
+            _ = self.finish(row.name)
+        self.assertEqual([key for key, _ in notices], ["detached-turn-failed:late-result"])
+
+    def test_end_saves_the_result_of_a_turn_that_ended_with_an_error_and_tells_the_director(self) -> None:
+        saved, notices = self.end_after_failed_turn("The work is complete.")
+        self.assertIn("The work is complete.", saved)
+        self.assertIn("Detached run: late-result\n", saved)
+        self.assertIn("private verification", saved)
+        self.assertIn(worker.END_WITHOUT_DONE, saved)
+        self.assertEqual([key for key, _ in notices], ["detached-turn-failed:late-result"])
+        text = notices[0][1]
+        self.assertIn("Detached run late-result. The worker took the result, and its turn ended with an error.", text)
+        error = next(line for line in text.splitlines() if line.startswith("Error: "))
+        self.assertEqual(error, "Error: " + send.one_line("This content was flagged. " + "x" * 400))
+
+    def test_end_saves_the_result_of_a_failed_turn_with_a_blank_reply(self) -> None:
+        saved, _ = self.end_after_failed_turn("")
+        self.assertIn("Detached run: late-result\n", saved)
         self.assertIn(worker.END_WITHOUT_DONE, saved)
 
     def test_end_gives_no_answer_step_while_a_detached_run_is_live(self) -> None:

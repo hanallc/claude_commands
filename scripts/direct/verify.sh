@@ -4563,7 +4563,7 @@ exec_verify_wait() {
             "${VERIFY_REPO_ROOT:-$PWD}" "$HOLD_WAIT_DIR" "${PHASE_WAIT_SESSION:-}" "${TREE_WATCH_DIR:-}" \
             "${STEP_RECORD_PATH:-}" "${STEP_STATE_PATH:-}" "${TOKEN_WAITER_FILE:-}" \
             "${VERIFY_SESSION_TEMP_FD:+$VERIFY_SESSION_STEP_TEMP}" \
-            "${BOARD_DIR:-}" "${BOARD_SLOT:-}" "${MAC_RESULT_FILE:-}"); then
+            "${BOARD_DIR:-}" "${BOARD_SLOT:-}" "${MAC_RESULT_FILE:-}" "$exit_diagnostics"); then
         if [[ -n "$VERIFY_WAIT_HELPER_INPUT" ]]; then
             eval "exec $VERIFY_WAIT_HELPER_INPUT>&- $VERIFY_WAIT_HELPER_OUTPUT<&-"
         fi

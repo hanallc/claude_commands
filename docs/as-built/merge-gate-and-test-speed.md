@@ -1338,6 +1338,8 @@ A claim with no destination skips each destination with an unfinished group and 
 When every destination has an unfinished group, the claim refuses with the group to run first.
 `add` sends an urgent "merge line" notice to the merge unit that serves the destination of the row.
 When a group ends, each other merge unit with free rows gets the same notice. The unit of the ended group gets none.
+When a group publishes to the merge branch of a production, the merge unit of that production gets an urgent notice to run the CI and land of that branch.
+This notice has its own key, so it does not replace an unread notice about waiting rows.
 The calling merge unit gets no notice. A failed notice prints one line and does not stop the change.
 Before it takes the queue lock, the queue fetches each unit branch whose commit the merge checkout lacks.
 Each fetch has the configured git step deadline. A failed fetch refuses only that row.

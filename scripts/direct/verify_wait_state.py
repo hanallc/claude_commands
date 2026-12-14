@@ -25,7 +25,7 @@ from scripts.lib.process_start import STANDARD_PROCESS_READ_BUDGET, Started, Unr
 FIELDS = (
     "call", "owner", "start", "kind", "job", "group", "runner", "target", "settings", "repository",
     "folder", "phase_session", "tree", "step_record", "step_state", "token_waiter", "temp",
-    "board", "slot", "mac_result",
+    "board", "slot", "mac_result", "exit_diagnostics",
 )
 
 
@@ -66,7 +66,9 @@ def save(words: list[str]) -> Path:
     data["host"] = os.uname().nodename
     for key in ("job", "group", "runner"):
         data[f"{key}_start"] = current_start(data[key])
-    for key in ("folder", "tree", "temp", "mac_result"):
+    if data["exit_diagnostics"]:
+        data["exit_diagnostics"] = str(Path(data["exit_diagnostics"]).absolute())
+    for key in ("folder", "tree", "temp", "mac_result", "exit_diagnostics"):
         if data[key]:
             with suppress(FileNotFoundError):
                 entry = Path(data[key]).lstat()
@@ -218,9 +220,10 @@ def remove_step(data: dict[str, str]) -> None:
 
 
 def recorded_path(data: dict[str, str], key: str) -> tuple[Path, os.stat_result] | None:
-    if not data[key]:
+    value = data.get(key)
+    if not value:
         return None
-    path = Path(data[key])
+    path = Path(value)
     try:
         entry = path.lstat()
     except FileNotFoundError:
@@ -280,6 +283,11 @@ def prune(data: dict[str, str], boot: str) -> bool:
             path, entry = saved
             if not remove_build_folder(path, wait=False, expected=entry):
                 raise ValueError(f"cannot remove the Verify {name} folder")
+    diagnostics = recorded_path(data, "exit_diagnostics")
+    if diagnostics is not None:
+        path, entry = diagnostics
+        if stat.S_ISREG(entry.st_mode):
+            path.unlink(missing_ok=True)
     return True
 
 

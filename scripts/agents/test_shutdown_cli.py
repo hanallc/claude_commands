@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import ClassVar, Literal, cast, final, override
 from unittest import mock
 
-from scripts.accounts import accounts
+from scripts.accounts import accounts, role_map
 from scripts.lib.state_home_test_support import isolate_state_home
 from scripts.herdr import herdr_types
 from scripts.agents import code_mode, set_model, shutdown_record, status_entry, test_stop_resume, worker_lifecycle
@@ -994,6 +994,76 @@ class NamedModelCommandTests(StaffTestCase):
                     self.assertEqual(status, 2)
                     self.assertIn("--member requires a test role", errors.getvalue())
                     self.assertEqual(registry.read_bytes(), before)
+
+
+class RetiredTestStateTests(StaffTestCase):
+    def test_retiring_a_test_producer_removes_its_override_and_pins(self) -> None:
+        enrolled = fixture_member("producer", name="i1716-retiring-producer")
+        member = staff_test_support.legacy_producer_fixture(enrolled.id, "codex:sol:high")
+        with (mock.patch.object(producer_lifecycle, "_machinery_stop"),
+              mock.patch.object(staff, "require_stopped"),
+              mock.patch.object(producer_lifecycle, "_require_local"),
+              mock.patch.object(producer_lifecycle, "_protect_morty")):
+            self.check_cleanup(member, ["retire", member.name])
+        self.assertIsNone(staff.authority_snapshot().by_id(member.id))
+
+    def test_prune_removes_the_override_and_pins_of_an_absent_test_member(self) -> None:
+        member = replace(fixture_member("producer", name="live-source"),
+                         id=staff.native_id(fixture_runtime_id("absent-test-producer")), name="i1716-absent-producer")
+        self.check_cleanup(member, ["prune-test-state"])
+
+    def test_prune_removes_only_worker_rows_with_test_pin_evidence(self) -> None:
+        _ = fixture_member("producer", name="live-producer")
+        test_id = staff.native_id(fixture_runtime_id("retired-test-worker"))
+        unknown_id = staff.native_id(fixture_runtime_id("retired-unknown-worker"))
+        registry = self.root / "models.conf"
+        profiles = {"worker.implement": "codex:sol:high", f"worker.{unknown_id}": "codex:sol:high"}
+        _ = write_registry(registry, {"roles": {**profiles, f"worker.{test_id}": "codex:sol:high"}},
+                           replace_sections=("assignments",))
+        groups = self.root / "groups.json"
+        pins = {"codex": {"label": "codex2"}}
+        _ = groups.write_text(json.dumps({role_map.TEST_MEMBER_PINS: {test_id: pins}}))
+        with (mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"}),
+              mock.patch.object(role_map, "groups_file", return_value=groups),
+              mock.patch.object(role_map, "is_role_map_host", return_value=True),
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(shutdown.main(["prune-test-state"]), 0, errors.getvalue())
+            saved = registry.read_bytes(), groups.read_bytes()
+            self.assertEqual(shutdown.main(["prune-test-state"]), 0)
+            self.assertEqual((registry.read_bytes(), groups.read_bytes()), saved)
+        self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"], profiles)
+        self.assertEqual(json.loads(groups.read_text()), {role_map.TEST_MEMBER_PINS: {}})
+
+    def check_cleanup(self, member: staff.StaffRow, command: list[str]) -> None:
+        live = fixture_member("producer", name="live-producer")
+        other = fixture_member("producer", name="i1716-enrolled-producer")
+        registry = self.root / "models.conf"
+        retired_key = f"producer.{member.name}"
+        live_key = f"producer.{live.name}"
+        other_key = f"producer.{other.name}"
+        profiles = {"producer": "claude:opus:high", live_key: "claude:opus:high",
+                    other_key: "claude:opus:high"}
+        _ = write_registry(registry, {"roles": {**profiles, retired_key: "codex:sol:high"}},
+                           replace_sections=("assignments",))
+        groups = self.root / "groups.json"
+        pins = {"claude": {"label": "claude2"}, "codex": {"label": "codex2"}}
+        accounts_before = {
+            "producers": "claude2", role_map.LIVE_MEMBER_PINS: {live.id: pins, member.id: pins},
+            role_map.TEST_MEMBER_PINS: {member.id: pins, other.id: pins, live.id: pins},
+        }
+        _ = groups.write_text(json.dumps(accounts_before))
+        with (mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"}),
+              mock.patch.object(role_map, "groups_file", return_value=groups),
+              mock.patch.object(role_map, "is_role_map_host", return_value=True),
+              redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(shutdown.main(command), 0, output.getvalue() + errors.getvalue())
+        saved = models_registry.parse_registry(registry.read_text())["roles"]
+        self.assertNotIn(retired_key, saved)
+        for key, value in profiles.items():
+            self.assertEqual(saved[key], value)
+        self.assertEqual(json.loads(groups.read_text()), {
+            **accounts_before, role_map.TEST_MEMBER_PINS: {other.id: pins, live.id: pins},
+        })
 
 
 @final

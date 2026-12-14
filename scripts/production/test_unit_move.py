@@ -1,6 +1,7 @@
 """Move a private unit worktree with native session evidence and row lifecycle calls."""
 from __future__ import annotations
 
+from scripts.berth import work_name
 from scripts.herdr import foreground_test_support
 from scripts.agents import member_launch, remote
 from scripts.herdr import pane_launch, herdr_types
@@ -106,7 +107,7 @@ class BoundDirectorLifecycleTests(unittest.TestCase):
                     directory = phase_reservation.phase_directory(current.run.path, phase)
                     self.assertEqual(phase_reservation.phase_worktree(directory).root, case.child_tree)
                     self.assertEqual(phase_reservation.phase_session_for_owner(current, current.run.path, phase),
-                                     phase_reservation.phase_session_id(source.current_session, phase))
+                                     work_name.legacy_work_name(source.current_session, phase))
                 configuration = models_registry.launch_snapshot()
                 for kind, identity, expected in ((role, current.id, (key, profile)),
                                                  ("unit", namesake.id, (f"unit.{other.name}/{name}.model", other_profile))):
@@ -372,11 +373,14 @@ class BoundDirectorLifecycleTests(unittest.TestCase):
             state = directory / phase_reservation.STATE_FILE
             baseline = directory / phase_reservation.BASELINE_FILE
             identity = {"reservation_id": f"reservation-{phase}", "coordination_run_id": f"coordination-{phase}"}
-            identities[phase_reservation.phase_session_id(str(row.current_session), phase)] = identity
+            key = work_name.legacy_work_name(row.current_session, phase)
+            identities[key] = identity
+            name_file = directory / work_name.WORK_NAME_FILE
+            write_text_atomic(name_file, key)
             write_text_atomic(state, json.dumps({"kind": "active", "active_phase_reservation": {
                 **identity, "phase": phase, "phase_start_head": head}}))
             write_text_atomic(baseline, head + "\n")
-            saved_files.extend((state, baseline))
+            saved_files.extend((state, baseline, name_file))
         common = subprocess.run(["git", "-C", str(checkout), "rev-parse", "--path-format=absolute", "--git-common-dir"],
                                 capture_output=True, text=True, check=True, timeout=TEST_HANG_GUARD_SECS)
         session_map = Path(common.stdout.strip()) / phase_reservation.LEDGER_DIRECTORY / phase_reservation.SESSION_MAP_FILE

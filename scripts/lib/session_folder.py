@@ -439,6 +439,19 @@ def _take_hold(folder: Path, *, create: bool) -> int | FolderHold:
     return fd
 
 
+@contextmanager
+def ended_folder_hold(folder: Path, *, create: bool = False) -> Generator[bool]:
+    """Hold the folder lock so that no session takes the folder. Yield False when a process holds it.
+
+    With create, a folder with no lock file gets one, so that a removal holds the lock."""
+    hold = _take_hold(folder, create=create)
+    try:
+        yield hold is not FolderHold.BUSY
+    finally:
+        if isinstance(hold, int):
+            os.close(hold)
+
+
 def _check_selection_deadline(deadline: float) -> None:
     if time.monotonic() >= deadline:
         raise TimeoutError("timed out selecting a session folder")

@@ -26,6 +26,7 @@ def _usage() -> str:
   agents resume --production SHOWRUNNER
   agents clone NAME NEW_NAME
   agents retire NAME [--to PRODUCER] [--duty-to STAFF]
+  agents prune-test-state
   agents duty list
   agents duty move DUTY --to STAFF
   agents rename OLD NEW [--to-doc PATH] [--to-branch NAME]
@@ -74,7 +75,10 @@ from scripts.build_queue import admission_records
 from scripts.copies import copies
 from scripts.direct import progress_history, recorder_state
 from scripts.herdr import herdr, pane_launch, worker_panes
-from scripts.lib import process_group, process_start, conf, berth_board, git_exclude, git_files, git_merge_tree, unit_runs, build_folders, waiting_rows
+from scripts.lib import (
+    process_group, process_start, conf, berth_board, git_exclude, git_files, git_merge_tree, unit_runs, build_folders,
+    waiting_rows, models_registry,
+)
 from scripts.lib.file_lock import exclusive
 from scripts.lib.conf import UseConfiguredValue
 from scripts.message import review_hold, sessions, session_send, send_budget, send_result
@@ -928,6 +932,7 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     _ = command.add_argument("session")
     _ = command.add_argument("--to")
     _ = command.add_argument("--duty-to", metavar="STAFF")
+    _ = commands.add_parser("prune-test-state", help="Remove model overrides and pins for absent test members.")
     command = commands.add_parser("duty")
     duty_commands = command.add_subparsers(dest="duty_action", required=True)
     _ = duty_commands.add_parser("list", help="Show the holder of each duty.")
@@ -1019,11 +1024,39 @@ def _save_held_sessions(options: CommandLine) -> int:
     return 0
 
 
+def cleanup_retired_test_state(members: Sequence[staff.StaffRow] | None = None, *,
+                               on_authority: bool = False) -> None:
+    """Clean the selected test members, or prune absent test members."""
+    if members is not None:
+        members = tuple(row for row in members if is_test_role(row.name))
+        if not members:
+            return
+    try:
+        if not staff.is_owner() or not role_map.is_role_map_host():
+            if on_authority or other_machine() != role_map.ROLE_MAP_HOST:
+                raise ValueError("the staff and account authority is unavailable")
+            payload = None if members is None else [row.to_json() for row in members]
+            status, output = run_remote(["_cleanup-retired-test-state"], stdin=json.dumps(payload))
+            if status:
+                raise OSError(output or "the staff and account authority is unavailable")
+            return
+        pins = moves.test_pin_members() if members is None else frozenset(row.id for row in members)
+        models_registry.remove_retired_test_models(members, pins)
+        moves.remove_retired_test_pins(pins)
+    except (OSError, ValueError) as error:
+        raise staff.StaffRefused(f"test retirement cleanup is incomplete: {error}. Run agents prune-test-state.") from error
+
+
 def _retire_member(options: CommandLine) -> int:
     record = staff.initial_snapshot()
-    if (producer_lifecycle.pending_admission(options.session)
-            or producer_lifecycle.lookup(options.session, record) is not None):
+    if producer_lifecycle.pending_admission(options.session):
         return producer_lifecycle.retire(options.session, to=options.to, duty_to=options.duty_to)
+    producer = producer_lifecycle.lookup(options.session, record)
+    if producer is not None:
+        status = producer_lifecycle.retire(options.session, to=options.to, duty_to=options.duty_to)
+        if not status and is_test_role(producer.name) and staff.authority_snapshot().by_id(producer.id) is None:
+            cleanup_retired_test_state((producer,))
+        return status
     if "/" not in options.session and not any(options.session in (row.name, row.id, row.current_session)
                for row in record.all_rows) and producer_lifecycle.finish_removed(options.session, record):
         return 0
@@ -1150,6 +1183,18 @@ def main(argv: list[str] | None = None) -> int:
         return recover_director_groups(staff.StaffId(arguments[1]))
     if arguments == ["_scan-director-groups"]:
         return scan_director_group_recovery()
+    if arguments == ["_cleanup-retired-test-state"]:
+        try:
+            value = cast(object, json.loads(sys.stdin.read()))
+            if value is not None and not isinstance(value, list):
+                raise ValueError("invalid test retirement cleanup request")
+            cleanup_retired_test_state(None if value is None else
+                                       [staff.StaffRow.from_json(row) for row in cast(list[object], value)],
+                                       on_authority=True)
+            return 0
+        except (ValueError, staff.StaffRefused, staff.StaffUnreadable) as error:
+            print(error)
+            return 1
     if len(arguments) == 3 and arguments[0] == "_keep-workers-check":
         return _remote_keep_workers_check(arguments[1], arguments[2])
     options = _parse_command(arguments)
@@ -1222,6 +1267,10 @@ def main(argv: list[str] | None = None) -> int:
             return _rename_command(options)
         if options.command == "retire":
             return _retire_member(options)
+        if options.command == "prune-test-state":
+            cleanup_retired_test_state()
+            print("Removed unused test model overrides and pins.")
+            return 0
         if options.command == "duty":
             if options.duty_action == "list":
                 record = staff.snapshot()
@@ -3400,6 +3449,7 @@ def run_retirement_cleanup(unit: RetiringUnit, record: staff.StaffSnapshot, save
         if result is RetirementResult.COMPLETE:
             if not groups_delivered:
                 return RetirementResult.PENDING
+            cleanup_retired_test_state((row, *record.find(kind="worker", parent=row.id)))
             save_retirement_completion(unit, {**saved, "cleanup_complete": True})
         return result
     except RetirementDeferred as error:
@@ -4068,6 +4118,7 @@ def finish_showrunner_retirement(saved: PendingShowrunnerCleanup | CompletedShow
         save_showrunner_retirement(CompletedShowrunnerCleanup(members))
     if not groups_delivered:
         return False
+    cleanup_retired_test_state((row, *members.workers))
     restart_members = [row.id, *(worker.id for worker in members.workers)]
     if not staff.is_owner():
         shutdown_record.forget([str(member) for member in restart_members])
@@ -4208,6 +4259,7 @@ def remove_retired_record(unit: RetiringUnit, location: staff.RemovedWorktree, r
         elif isinstance(saved, LegacyRetirementJournal):
             _ = forget_retirement_journal(row.id, row.name)
     if isinstance(removal, staff.RetiredUnitRemoved):
+        cleanup_retired_test_state((row, *record.find(kind="worker", parent=row.id)))
         print(f"{unit.name}: retired record removed")
         return resume_retired_copy_cleanup(row.id, removal.cleanup)
     print(f"{unit.name}: staff record is absent")

@@ -3577,6 +3577,24 @@ if Path({marker!r}).is_file() and not (state / "validation-green").exists():
             self.assertEqual(land_runs.last_results()[beta.commit]["state"], "returned")
             self.assertEqual(land_queue.read_items(), [])
 
+    def test_a_group_publish_wakes_the_merge_unit_of_its_destination(self) -> None:
+        # List 2467 (Dec 14): a group published to cargo-liner-merges-integration, and its CI and land began 54 min late.
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2)
+        wakes: list[tuple[str, str, str, str]] = []
+
+        def wake(production: str, branch: str, group_id: str, tip: str) -> None:
+            wakes.append((production, branch, group_id, tip))
+
+        with self.gate(lambda _: self.red()), patch.object(land_queue, "wake_published", side_effect=wake):
+            _ = self.batch(alpha, beta)
+
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.MERGED)
+        group = self.group()
+        tips = {member.published_tip for member in group.members}
+        self.assertEqual(len(tips), 1)
+        self.assertEqual(wakes, [(group.pinned.production, group.pinned.merge_branch, group.group_id, *tips)])
+
     def test_a_push_with_no_connection_keeps_the_group_open_for_run_group(self) -> None:
         # List 2831 (Dec 14): a DNS fault failed a group push, and the stop told the units the showrunner would inspect it.
         alpha = self.row("alpha", 1)

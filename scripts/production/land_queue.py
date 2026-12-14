@@ -1278,16 +1278,36 @@ def wake_merge_units(destinations: Collection[str], reason: str, *, skip: str = 
     Without this notice, a row added during another group, or rows freed at the end of another unit's group,
     wait until someone messages the merge unit (sdlc, Dec 13). The merge unit of skip, and a merge unit that
     makes the change itself, get no notice.
+    """
+    for member, waiting in _merge_units_to_wake(destinations, skip=skip).items():
+        send_merge_wake(member, f"merge line: {reason}. Rows wait for {', '.join(waiting)}. "
+                        + "If no group of yours runs, run take-bump, then claim-group.")
+
+
+def wake_published(production: str, branch: str, group_id: str, tip: str) -> None:
+    """Tell the merge unit of a production that a group published to its branch.
+
+    A group that another merge unit claimed published to cargo-liner-merges-integration, and the CI and land of
+    that branch started 54 minutes late (List 2467, Dec 14). A merge unit that publishes itself gets no notice.
+    """
+    for member in _merge_units_to_wake((production,)):
+        send_merge_wake(member, f"merge line: group {group_id} published {tip[:10]} to {branch} of {production}. "
+                        + "Run the CI and land of that branch.", key=f"merge-published-{member}")
+
+
+def _merge_units_to_wake(destinations: Collection[str], *, skip: str = "") -> dict[staff.StaffId, list[str]]:
+    """The merge units of the destinations, each with its destinations, less the unit of skip and the caller.
+
     With no staff record there is no merge unit to tell. A failure prints one line and never stops the queue change.
     """
     unreadable = (CheckpointRefusal, OSError, ValueError, LookupError, staff.StaffRefused)
     try:
         record = staff.snapshot()
     except staff.StaffAbsent:
-        return
+        return {}
     except unreadable as error:
         print(f"land_queue: no merge wake: {error}", file=sys.stderr)
-        return
+        return {}
 
     served: dict[staff.StaffId, list[str]] = {}
     identity = staff.caller_identity()
@@ -1305,9 +1325,7 @@ def wake_merge_units(destinations: Collection[str], reason: str, *, skip: str = 
                 continue
             if unit is not None and unit.id not in {skipped.id if skipped else None, caller.id if caller else None}:
                 served.setdefault(unit.id, []).append(destination)
-    for member, waiting in served.items():
-        send_merge_wake(member, f"merge line: {reason}. Rows wait for {', '.join(waiting)}. "
-                        + "If no group of yours runs, run take-bump, then claim-group.")
+    return served
 
 
 def merge_unit_of(destination: str, record: staff.StaffSnapshot) -> staff.StaffRow | None:
@@ -1317,10 +1335,10 @@ def merge_unit_of(destination: str, record: staff.StaffSnapshot) -> staff.StaffR
     return staff.serving_merge_unit(read_production(destination, record).owner.id)
 
 
-def send_merge_wake(member: staff.StaffId, text: str) -> None:
+def send_merge_wake(member: staff.StaffId, text: str, *, key: str = "") -> None:
     """Send one urgent merge wake to the fixed staff id. Print a failure and continue.
 
-    The key collapses an unread earlier wake to the same unit, so repeats do not pile up.
+    The key collapses an unread earlier wake of the same kind to the same unit, so repeats do not pile up.
     """
     import subprocess
 
@@ -1329,7 +1347,7 @@ def send_merge_wake(member: staff.StaffId, text: str) -> None:
 
     try:
         command = [*session_send.session_send_argv(member, urgent=True, sender="land_queue"),
-                   "--key", f"merge-line-{member}"]
+                   "--key", key or f"merge-line-{member}"]
         result = subprocess.run(command, input=text, capture_output=True, text=True, check=False)
     except OSError as error:
         print(f"land_queue: merge wake for {member} failed: {error}", file=sys.stderr)

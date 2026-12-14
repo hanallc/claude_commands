@@ -17272,6 +17272,69 @@ class PaneWorkerMessageTests(unittest.TestCase):
         self.assertIn("Run result 42.", retained)
         self.assertEqual(self.fixture.world.commands, [])
 
+    def stalled_result(self, composer: object, screen: str) -> send.Result | send.WorkerResultHolderRelay | send.WorkerResultSubmitted:
+        world = self.fixture.world
+        world.locations["w1:p1"]["agent_status"] = "idle"
+        pane_run = world.run
+        prompted: list[bool] = []
+
+        def run(*arguments: str, deadline: float = math.inf) -> str:
+            if arguments[:2] == ("agent", "prompt"):
+                _ = pane_run(*arguments, deadline=deadline)
+                prompted.append(True)
+                raise herdr_types.HerdrFailure("agent_prompt_stalled: no working or blocked state",
+                                               code="agent_prompt_stalled")
+            if arguments[:2] == ("pane", "read"):
+                return screen
+            return pane_run(*arguments, deadline=deadline)
+
+        def read_composer(_pane: str, *, codex: bool = False) -> object:
+            del codex
+            # The input box is empty before the result is typed.
+            return composer if prompted else herdr.ComposerInput("")
+
+        with (mock.patch.object(world, "run", side_effect=run),
+              mock.patch.object(world, "composer", side_effect=read_composer)):
+            return send.deliver_worker_text(self.row, staff.snapshot(), "Detached run: stalled-run\nResult: PASS",
+                                            sender="detached-runs", timeout=60, receipt=send.WorkerResultSubmission())
+
+    def test_a_stalled_result_left_in_the_input_box_is_submitted_once(self) -> None:
+        from scripts.herdr import herdr
+
+        draft = herdr.ComposerInput(script_prompt("Detached run: stalled-run\nResult: PASS"))
+        result = self.stalled_result(draft, "")
+        self.assertIsInstance(result, send.WorkerResultUnconfirmed)
+        assert isinstance(result, send.WorkerResultUnconfirmed)
+        self.assertIn("the result stayed in the input box and was submitted once", result.detail)
+        keys = [command for command in self.fixture.world.commands if command[:2] == ("pane", "send-keys")]
+        self.assertEqual(keys, [("pane", "send-keys", "w1:p1", "Enter")])
+
+    def test_a_stalled_result_reports_the_visible_screen(self) -> None:
+        from scripts.herdr import herdr
+
+        result = self.stalled_result(herdr.NoComposer(), "Update available\n\n  Press enter to continue\n")
+        self.assertIsInstance(result, send.WorkerResultUnconfirmed)
+        assert isinstance(result, send.WorkerResultUnconfirmed)
+        self.assertTrue(result.detail.endswith("; screen: Update available | Press enter to continue"), result.detail)
+        self.assertEqual([command for command in self.fixture.world.commands if command[:2] == ("pane", "send-keys")], [])
+
+    def test_a_codex_result_waits_for_an_empty_input_box(self) -> None:
+        worker, pane, _ = self.live_codex_worker()
+        world = self.fixture.world
+        long_line = "Update available " + "y" * 400
+        # The screen is cut to one line; a draft in the input box is not shown (List 2840).
+        for screen, detail in ((f"{long_line}\n\n  Press enter to continue\n",
+                                "the Codex input box is not shown; screen: "
+                                + send.one_line(f"{long_line} | Press enter to continue")),
+                               ("› private draft\n", "the Codex input box holds other text")):
+            with self.subTest(detail=detail[:40]):
+                world.screens[pane] = screen
+                result = send.deliver_worker_text(worker, staff.snapshot(), "Detached run: codex-run\nResult: PASS",
+                                                  sender="detached-runs", timeout=60, receipt=send.WorkerResultSubmission())
+                assert isinstance(result, send.Result)
+                self.assertEqual((result.outcome, result.detail), ("retry", detail))
+                self.assertEqual([command for command in world.commands if command[:2] == ("agent", "prompt")], [])
+
     def test_transcript_read_failure_after_input_keeps_the_worker_result_unconfirmed(self) -> None:
         marker = "Detached run: fixture"
         pane = "w1:p1"

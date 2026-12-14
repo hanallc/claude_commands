@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from scripts.agents import remote
+from scripts.berth import work_name
 
 import io
 import json
@@ -189,6 +190,8 @@ with open(os.environ["LEDGER_BERTH_LOG"], "a") as log:
 path = os.environ["LEDGER_BOARD"]
 board = json.load(open(path)) if os.path.exists(path) else {}
 if sys.argv[1] == "release":
+    if os.environ.get("CARGO_BERTH_SESSION_ID") != os.environ["LEDGER_BERTH_NAME"]:
+        sys.exit("release requires the saved cargo-berth name")
     head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     board[sys.argv[2]] = {"status": "outstanding", "protected_tip": head}
     json.dump(board, open(path, "w"))
@@ -1083,18 +1086,22 @@ class LedgerTestCase(unittest.TestCase):
         return ledger, rule, path, self.commit("The file comes back")
 
     def held_reservation(self, ticket: str) -> Path:
-        """A unit run folder whose phase 7 checkpoint kept reservation r1 for the ticket's merge, and a cargo-berth on PATH."""
+        """Create phase 7 with reservation r1 held for the ticket merge."""
         binary = self.root / "bin"
         binary.mkdir()
         berth = binary / "cargo-berth"
         _ = berth.write_text(RELEASE_BERTH.replace("__PYTHON__", sys.executable))
         berth.chmod(0o755)
+        name = "style-fixture.2026-12-13.07:42:23"
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             "PATH": str(binary) + os.pathsep + os.environ.get("PATH", ""),
-            "LEDGER_BERTH_LOG": str(self.root / "berth.log"), "LEDGER_BOARD": str(self.root / "board.json")})))
+            "LEDGER_BERTH_LOG": str(self.root / "berth.log"), "LEDGER_BOARD": str(self.root / "board.json"),
+            "LEDGER_BERTH_NAME": name})))
         session = self.root / "unit run"
-        (session / "phases/7").mkdir(parents=True)
-        _ = (session / "phases/7/delegated_phase_reservation_state.json").write_text(json.dumps({
+        phase = session / "phases/7"
+        phase.mkdir(parents=True)
+        _ = (phase / work_name.WORK_NAME_FILE).write_text(name + "\n", encoding="utf-8")
+        _ = (phase / "delegated_phase_reservation_state.json").write_text(json.dumps({
             "kind": "checkpoint_committed_awaiting_release_confirmation",
             "checkpoint_release_confirmation_pending": {
                 "reservation_id": "r1", "coordination_run_id": "c1", "phase": "7", "phase_start_head": self.initial_tip,

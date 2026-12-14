@@ -11,8 +11,8 @@ a redirect) writes with no patch, so cargo-berth saw no path and made no claim. 
    record of those paths is a file in the worktree's git directory, so it goes with the worktree.
 3. When no path is left, it ends: a command that changed no new file costs one git call and no import
    of the berth code.
-4. Otherwise it gives the new paths to `berth_edit_check.refusal`, the same check that the edit hook
-   makes. A clear answer claims the paths and records them as checked.
+4. Give new paths to `berth_edit_check.check_edit`. The edit hook uses the same check.
+   A clear answer claims the paths and records them as checked.
 5. A refusal (a path of another unit, for example) stops the worker's turn at once, with the reason.
    The refused path stays unchecked, so each later shell command stops the worker again until the
    director resolves it.

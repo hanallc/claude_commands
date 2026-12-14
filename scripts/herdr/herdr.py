@@ -759,6 +759,9 @@ class _OpeningComposer(Enum):
     DRAFT = "matching draft"
 
 
+# The pane lines a report shows when an agent does not take input.
+VISIBLE_SCREEN_LINES = 40
+
 _SGR = re.compile(r"\x1b\[([0-9;:]*)m")
 _ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
@@ -3649,7 +3652,7 @@ class Herdr:
                 reason += "; sent once, not confirmed"
             if typed:
                 reason += "; prompt transport attempts: 1"
-            visible = "\n".join(screen.splitlines()[-40:]) if isinstance(screen, str) else screen
+            visible = "\n".join(screen.splitlines()[-VISIBLE_SCREEN_LINES:]) if isinstance(screen, str) else screen
             outcome = PromptNotSubmitted(reason, visible, opening.unconfirmed_state(typed))
             return outcome if opening.may_type else _resume_prompt_failure(outcome, pane)
 
