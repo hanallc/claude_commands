@@ -9,7 +9,9 @@ from scripts.build_queue.admission_test_support import (
 )
 from scripts.build_queue import placement
 from scripts.mac_test import claim_state
-from scripts.direct.verify_mac_offload_test_support import ASSIGNED_RUNNER_SETUP
+from scripts.direct.verify_mac_offload_test_support import (
+    ASSIGNED_RUNNER_SETUP, start_berth_install_on_fake_mac_answer,
+)
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
 
 import json
@@ -204,6 +206,7 @@ class VerifyTreeCancelFixture(VerifyTokenOwnershipFixture):
 
         self.admission.server.host_probe = provider
         _ = caller_provider_controls(self, self.admission)
+        start_berth_install_on_fake_mac_answer(self.admission.server)
 
     def release_lint_rewrites(self, process: ManagedProcess[str]) -> None:
         # Formatting runs before clippy fix, then runs again without rewriting.

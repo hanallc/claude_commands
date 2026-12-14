@@ -70,6 +70,38 @@ with patch.object(remote, "this_machine", return_value="mac"):
 '''
 
 
+def fake_mac_berth_install(test: unittest.TestCase) -> None:
+    """Return a successful install for the private admission service."""
+    from scripts.mac_test import offload
+
+    _ = test.enterContext(mock.patch.object(offload, "refresh_cargo_berth", return_value=""))
+
+
+def start_berth_install_on_fake_mac_answer(server: service.AdmissionServer) -> None:
+    """Start the install when the private provider reports an available Mac."""
+    from scripts.build_queue import admission_service as service, placement
+    from scripts.build_targets import target_config
+    from scripts.mac_test import eligibility
+
+    probe = server.host_probe
+
+    def read(key: placement.HostEvidenceKey) -> placement.HostEvidence:
+        evidence = probe(key)
+        if (key.destination.provider == "mac" and key.destination.target == "mac"
+                and isinstance(evidence, placement.FreshHostEvidence)
+                and isinstance(evidence.eligibility, placement.AllowedHost)
+                and server.mac_berth_return is not None):
+            configuration = service.ProviderConfiguration()
+            target = configuration.target("mac", key.settings)
+            if isinstance(target, target_config.SshTarget):
+                settings = eligibility.probe_settings(configuration.read(target.settings),
+                                                      configuration.read("build_targets"))
+                server._start_mac_berth_install(settings)  # pyright: ignore[reportPrivateUsage]
+        return evidence
+
+    server.host_probe = read
+
+
 def drop_released_mac_claim(reader: service.HostEvidenceReader, claim: placement.ProviderClaimReference) -> None:
     from scripts.build_queue import placement
     from scripts.build_queue.admission_test_support import PrivateHostEvidence
@@ -1098,6 +1130,7 @@ class VerifyMacOffloadFixture(unittest.TestCase):
             self.root.mkdir()
             self.build_fixture()
         self.addCleanup(self.assert_nothing_outlives)
+        fake_mac_berth_install(self)
         admission = caller_admission(self, self.root, self.environment)
         # A loaded gate host can hold one queue answer past the live 0.5 s; a slow answer is not this fixture's subject (List 2628).
         admission.configure(waiting_pass_seconds=0.25, query_timeout_seconds=5)
@@ -1185,6 +1218,7 @@ class VerifyMacOffloadFixture(unittest.TestCase):
 
         admission.server.host_probe = provider
         _ = caller_provider_controls(self, admission)
+        start_berth_install_on_fake_mac_answer(admission.server)
         handle_request = admission.server.handle_request
 
         def refresh_after_release(request: wire.Request,

@@ -4226,6 +4226,119 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 fixture.server.host_requests[key] = request
                 yield MacBackoffTestFixture(fixture, eligibility.backoff_path(target.name), key, probe)
 
+    def read_mac_return(self, server: service.AdmissionServer, key: placement.HostEvidenceKey
+                        ) -> placement.FreshHostEvidence:
+        cycle = service._MacHostProbeCycle(server.clock.now(), 0, (key,))  # pyright: ignore[reportPrivateUsage]
+        token = service._MAC_HOST_PROBE_CYCLE.set(cycle)  # pyright: ignore[reportPrivateUsage]
+        try:
+            answer = server.read_provider_evidence(key)
+        finally:
+            service._MAC_HOST_PROBE_CYCLE.reset(token)  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(answer, placement.FreshHostEvidence), answer
+        return answer
+
+    def test_mac_return_installs_before_builds_and_queued_commands(self) -> None:
+        from scripts.mac_test import offload
+
+        release = threading.Event()
+        guard = test_hang_guard.TEST_HANG_GUARD_SECS
+        with self.mac_backoff_fixture(backoff=False) as fixture:
+            server = fixture.admission.server
+            build = server.host_requests[fixture.key]
+            queued = replace(build, constraints=replace(build.constraints, command_kind="run",
+                                                        selection=placement.MacOnlyHost()))
+            registry = conf.path("build_targets")
+            _ = write_config_fixture(registry, "enabled.mac=off\n")
+            _ = server.run_pass()
+            off_key = server.host_evidence_key(build, fixture.key.destination)
+            server.host_requests[off_key] = build
+            self.assertEqual(self.read_mac_return(server, off_key).eligibility, placement.TemporaryExclusion("off"))
+            self.assertEqual(fixture.probe.call_count, 0)
+            _ = write_config_fixture(registry, "enabled.mac=on\n")
+            fixture.probe.reply(offload.CommandOutput(0, "free_gib=1000\nhost=fixture-mac\nrc=0\n", ""))
+
+            def install(_controller: offload.ProcessController, _settings: object) -> str:
+                if not release.wait(guard):
+                    raise RuntimeError("the test did not release the Mac install")
+                return ""
+
+            with mock.patch.object(offload, "refresh_cargo_berth", side_effect=install) as run_install:
+                build_key = server.host_evidence_key(build, fixture.key.destination)
+                queue_key = server.host_evidence_key(queued, fixture.key.destination)
+                requests = {build_key: build, queue_key: queued}
+                try:
+                    for key, request in requests.items():
+                        server.host_requests[key] = request
+                        evidence = self.read_mac_return(server, key)
+                        self.assertEqual(evidence.eligibility,
+                                         placement.TemporaryExclusion(service.MAC_BERTH_INSTALL_PENDING))
+                        self.assertTrue(evidence.probe_answered)
+                        server.publish_host_evidence(evidence)
+                    result, = server.handle_request(queued)
+                    assert isinstance(result, wire.PlacementWait), result
+                    self.assertEqual(result.eligibility, (placement.CandidateEligibility(
+                        queue_key.destination, placement.TemporaryExclusion(service.MAC_BERTH_INSTALL_PENDING)),))
+                    installing = server.mac_berth_install
+                    assert installing is not None
+                finally:
+                    release.set()
+                installing.thread.join(guard)
+                self.assertFalse(installing.thread.is_alive())
+                for key, request in requests.items():
+                    server.host_requests[key] = request
+                    evidence = self.read_mac_return(server, key)
+                    self.assertEqual(evidence.eligibility, placement.AllowedHost())
+                    server.publish_host_evidence(evidence)
+                result, = server.handle_request(queued)
+                self.assertIsInstance(result, wire.Assignment)
+                run_install.assert_called_once()
+                self.assertFalse(server.mac_berth_pending_file.exists())
+
+    def test_unreachable_mac_retries_a_failed_install_without_holding_natedev(self) -> None:
+        from scripts.build_queue.placement_test_support import local_candidate, placement_request
+        from scripts.mac_test import offload
+
+        with self.mac_backoff_fixture(backoff=False) as fixture:
+            server = fixture.admission.server
+            build = server.host_requests[fixture.key]
+            fixture.probe.reply(offload.CommandOutput(255, "", "fixture is unreachable"))
+            with mock.patch.object(offload, "refresh_cargo_berth", side_effect=("fixture build failed", "")) as install:
+                unreachable = self.read_mac_return(server, fixture.key)
+                self.assertIn(unreachable.eligibility, (
+                    placement.TemporaryExclusion("unreachable"), placement.TemporaryExclusion("backoff")))
+                self.assertFalse(unreachable.probe_answered)
+                install.assert_not_called()
+                self.assertTrue(server.mac_berth_pending_file.exists())
+
+                fixture.probe.reply(offload.CommandOutput(0, "free_gib=1000\nhost=fixture-mac\nrc=0\n", ""))
+                for number in (1, 2):
+                    server.host_requests[fixture.key] = build
+                    # Complete the install thread after the probe has returned its evidence.
+                    with mock.patch.object(threading.Thread, "start", autospec=True) as start:
+                        self.assertIsInstance(self.read_mac_return(server, fixture.key).eligibility,
+                                              placement.TemporaryExclusion)
+                        thread = server.mac_berth_install
+                        assert thread is not None
+                        start.assert_called_once_with(thread.thread)
+                    thread.thread.run()
+                    self.assertEqual(install.call_count, number)
+                    if number == 1:
+                        server.publish_host_evidence(replace(unreachable, eligibility=placement.AllowedHost()))
+                        evidence = server.host_evidence(fixture.key)
+                        assert isinstance(evidence, placement.FreshHostEvidence)
+                        self.assertEqual(evidence.eligibility,
+                            placement.TemporaryExclusion("cargo-berth install failed on the Mac: fixture build failed"))
+                        local = placement_request(fixture.admission)
+                        candidate = local_candidate(fixture.admission)
+                        local = replace(local, constraints=replace(build.constraints, candidates=(candidate,)))
+                        server.host_probe = lambda key: placement.FreshHostEvidence(
+                            key, server.clock.now(), "", placement.AllowedHost())
+                        reply, = server.handle_request(local)
+                        assert isinstance(reply, wire.LocalPlacementGranted), reply
+                        self.assertEqual(reply.assignment.destination, candidate.destination)
+                self.assertEqual(self.read_mac_return(server, fixture.key).eligibility, placement.AllowedHost())
+                self.assertEqual(install.call_count, 2)
+
     @contextmanager
     def mac_cycle_fixture(self, *, keys: int, probe_seconds: int = 0, blocked_key: bool = False,
                           repositories: Sequence[str] = (),
