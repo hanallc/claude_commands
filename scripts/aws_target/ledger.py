@@ -1476,21 +1476,26 @@ class LedgerLockDeadline:
     sample_seconds: float
 
     def acquire(self, descriptor: int, path: Path) -> None:
+        waiting_since: float | None = None
         while True:
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 return
             except BlockingIOError:
-                self.wait_after_contention(path)
+                waiting_since = self.wait_after_contention(path, waiting_since)
 
-    def wait_after_contention(self, path: Path) -> None:
-        remaining = self.at - time.monotonic()
+    def wait_after_contention(self, path: Path, waiting_since: float | None) -> float:
+        now = time.monotonic()
+        if waiting_since is None:
+            waiting_since = now
+        remaining = self.at - now
         if remaining <= 0:
             name = 'launch journal' if path.name == LAUNCH_JOURNAL_LOCK else 'cost ledger'
             holder = lock_holder(str(path))
             detail = f' (holder PID {holder})' if holder is not None else ''
-            raise LedgerLockBusy(f'The AWS {name} lock remains busy{detail}')
+            raise LedgerLockBusy(f'The AWS {name} lock remains busy after {now - waiting_since:.0f} s{detail}')
         time.sleep(min(self.sample_seconds, remaining))
+        return waiting_since
 
 
 class GateCleanupSuperseded(LedgerUnavailable):
@@ -5209,6 +5214,7 @@ class CostLedger:
                 if not read_only:
                     raise
                 lock = None
+            waiting_since: float | None = None
             while True:
                 journal = (self._existing_launch_journal_lock(journal_lock) if read_only
                            else exclusive(journal_lock, wait=lock_wait == 'until available'))
@@ -5229,7 +5235,8 @@ class CostLedger:
                 if lock_wait == 'no wait':
                     raise BlockingIOError('The AWS ledger is busy')
                 if isinstance(lock_wait, LedgerLockDeadline):
-                    lock_wait.wait_after_contention(ledger_lock if publication is LockResult.ACQUIRED else journal_lock)
+                    busy_lock = ledger_lock if publication is LockResult.ACQUIRED else journal_lock
+                    waiting_since = lock_wait.wait_after_contention(busy_lock, waiting_since)
                 elif lock is not None:
                     fcntl.flock(lock, fcntl.LOCK_EX)
                     fcntl.flock(lock, fcntl.LOCK_UN)

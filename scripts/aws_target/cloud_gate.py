@@ -665,7 +665,7 @@ class GateTermination:
 class GateTerminationProgress:
     pending: list[GateTermination]
     skipped: bool
-    booking_causes: tuple[str, ...] = ()
+    booking_pending: bool = False
 
     @property
     def termination_confirmed(self) -> bool:
@@ -709,10 +709,14 @@ def cleanup_error_message(operation: str, error: Exception) -> str:
     return f'paired cleanup: {operation}: {code or type(error).__name__}'
 
 
+def booking_close_pending_message(cause: str) -> str:
+    return f'AWS cleanup is confirmed. The booking close is pending: {cause}.'
+
+
 def cleanup_folder(folder: Path, worker: GateWorker) -> bool:
     """Clean one gate folder or all module folders in a trial."""
     paths = [folder / 'request.json'] if (folder / 'request.json').exists() else sorted(folder.glob('*/request.json'))
-    complete = cleanup_requests(paths, worker, record_pending=True)
+    complete = cleanup_requests(paths, worker)
     if complete and paths:
         discard_source_archive(folder)
     return complete
@@ -734,7 +738,7 @@ def discard_settled_source_archive(folder: Path, book: ledger.CostLedger, attemp
         print(f'Gate source archive cleanup failed. {error}', file=sys.stderr)
 
 
-def cleanup_requests(paths: Sequence[Path], worker: GateWorker, *, record_pending: bool = False) -> bool:
+def cleanup_requests(paths: Sequence[Path], worker: GateWorker) -> bool:
     """Clean only the attempts in the selected request files."""
     attempts: list[GateCleanupAttempt] = []
     complete = True
@@ -750,10 +754,10 @@ def cleanup_requests(paths: Sequence[Path], worker: GateWorker, *, record_pendin
         except (OSError, ValueError, KeyError, TypeError) as error:
             print('gate cleanup: ' + str(error), file=sys.stderr)
             complete = False
-    return cleanup_attempts(attempts, worker, record_pending=record_pending and complete) and complete
+    return cleanup_attempts(attempts, worker) and complete
 
 
-def cleanup_attempts(attempts: Sequence[GateCleanupAttempt], worker: GateWorker, *, record_pending: bool = False) -> bool:
+def cleanup_attempts(attempts: Sequence[GateCleanupAttempt], worker: GateWorker) -> bool:
     """Request terminations before discovery and retain unconfirmed bookings."""
     complete = True
     deadline = worker.clock() + settings().number('termination_timeout_s')
@@ -791,7 +795,7 @@ def cleanup_attempts(attempts: Sequence[GateCleanupAttempt], worker: GateWorker,
     progress = worker.request_terminations(boxes, deadline)
     boxes = progress.pending
     complete = complete and not progress.skipped
-    booking_causes = list(progress.booking_causes)
+    booking_pending = progress.booking_pending
     for launch in uncertain:
         reservation = launch.reservation
         try:
@@ -813,7 +817,7 @@ def cleanup_attempts(attempts: Sequence[GateCleanupAttempt], worker: GateWorker,
                     progress = worker.request_terminations((discovered,), deadline)
                     boxes.extend(progress.pending)
                     complete = complete and not progress.skipped
-                    booking_causes.extend(progress.booking_causes)
+                    booking_pending = booking_pending or progress.booking_pending
                     found = True
                     break
             if not found:
@@ -826,15 +830,11 @@ def cleanup_attempts(attempts: Sequence[GateCleanupAttempt], worker: GateWorker,
             print(cleanup_error_message('describe-instances', error), file=sys.stderr)
             complete = False
     confirmed = worker.confirm_terminations(boxes, deadline)
-    booking_causes.extend(confirmed.booking_causes)
     for item in attempts:
         reservation = item.reservation
         if isinstance(reservation.owner, ledger.GateWorkerOwner):
             discard_settled_source_archive(Path(reservation.owner.folder), worker.book, reservation.attempt)
-    termination_confirmed = complete and confirmed.termination_confirmed
-    if record_pending and termination_confirmed and booking_causes:
-        process_stop.record_gate_controller_booking_pending(' and '.join(dict.fromkeys(booking_causes)))
-    return termination_confirmed and not booking_causes
+    return complete and confirmed.termination_confirmed and not (booking_pending or confirmed.booking_pending)
 
 
 @dataclass(frozen=True)
@@ -1316,7 +1316,7 @@ class GateWorker:
                     observations: dict[str, ledger.GateRuntimeObservation], deadline: float) -> GateTerminationProgress:
         pending: list[GateTermination] = []
         skipped = False
-        booking_causes: list[str] = []
+        booking_pending = False
         for box in boxes:
             if box.targets.region != region:
                 pending.append(box)
@@ -1332,9 +1332,9 @@ class GateWorker:
                         instance_not_found=len(box.targets.instances) == 1 and
                         (observation is None or observation.state != 'terminated'))
                     if cause is not None:
-                        message = process_stop.gate_booking_close_pending_message(cause)
+                        message = booking_close_pending_message(cause)
                         print(f'gate cleanup for {box.attempt}: {message}', file=sys.stderr)
-                        booking_causes.append(cause)
+                        booking_pending = True
                     continue
                 except ledger.GateCleanupSuperseded as error:
                     print('gate cleanup: ' + str(error), file=sys.stderr)
@@ -1343,7 +1343,7 @@ class GateWorker:
                 except (OSError, ValueError, KeyError, TypeError) as error:
                     print('paired cleanup: ' + str(error), file=sys.stderr)
             pending.append(box)
-        return GateTerminationProgress(pending, skipped, tuple(booking_causes))
+        return GateTerminationProgress(pending, skipped, booking_pending)
 
     def record_cleanup_observations(self, boxes: Sequence[GateTermination], region: str,
                                     observations: dict[str, ledger.GateRuntimeObservation]) -> None:
@@ -1357,7 +1357,7 @@ class GateWorker:
         """Save the cleanup state before requesting termination."""
         pending: list[GateTermination] = []
         skipped = False
-        booking_causes: list[str] = []
+        booking_pending = False
         for region in dict.fromkeys(box.targets.region for box in boxes):
             current: list[GateTermination] = []
             superseded: list[str] = []
@@ -1393,8 +1393,8 @@ class GateWorker:
             progress = self.record_ends(current, region, ended, observations, deadline)
             pending.extend(progress.pending)
             skipped = skipped or progress.skipped
-            booking_causes.extend(progress.booking_causes)
-        return GateTerminationProgress(pending, skipped, tuple(booking_causes))
+            booking_pending = booking_pending or progress.booking_pending
+        return GateTerminationProgress(pending, skipped, booking_pending)
 
     def confirm_terminations(self, boxes: Sequence[GateTermination], deadline: float) -> GateTerminationProgress:
         """Record confirmed terminations under one shared deadline."""
@@ -1404,7 +1404,7 @@ class GateWorker:
         observations: dict[str, dict[str, ledger.GateRuntimeObservation]] = {region: {} for region in confirmed}
         pending = list(boxes)
         skipped = False
-        booking_causes: list[str] = []
+        booking_pending = False
         while pending and deadline - self.clock() >= poll_seconds:
             for region, known in confirmed.items():
                 instances = tuple(dict.fromkeys(instance for box in pending if box.targets.region == region
@@ -1415,7 +1415,7 @@ class GateWorker:
                 pending = progress.pending
                 self.record_cleanup_observations(pending, region, observations[region])
                 skipped = skipped or progress.skipped
-                booking_causes.extend(progress.booking_causes)
+                booking_pending = booking_pending or progress.booking_pending
             if pending:
                 remaining = deadline - self.clock()
                 if remaining < poll_seconds:
@@ -1426,7 +1426,7 @@ class GateWorker:
                 observations[region][instance].state if instance in observations[region] else 'unknown'
                 for box in pending if box.targets.region == region for instance in box.targets.instances}
             self.report_unconfirmed_termination(region, last_states)
-        return GateTerminationProgress(pending, skipped, tuple(booking_causes))
+        return GateTerminationProgress(pending, skipped, booking_pending)
 
     def cleanup_due(self, reservation: ledger.GateReservation) -> bool:
         return cleanup_due(reservation, int(self.clock()))
@@ -2554,9 +2554,7 @@ class GateWorker:
                         cause = self.terminate(attempt, poll.instance, poll.owner, result_seen_at=seen_at)
                         cleaned = cause is None
                         if cause is not None:
-                            print(process_stop.gate_booking_close_pending_message(cause), file=sys.stderr)
-                            if not paired:
-                                process_stop.record_gate_controller_booking_pending(cause)
+                            print(booking_close_pending_message(cause), file=sys.stderr)
                     except GateTerminationUnconfirmed as error:
                         if paired:
                             raise
