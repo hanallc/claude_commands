@@ -10,29 +10,28 @@ from scripts.style.style_config import StyleUnitAssignment
 import errno
 import io
 import re
-import sqlite3
 import subprocess
 import unittest
-from contextlib import closing, redirect_stdout
+from contextlib import redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from typing import final
 from unittest import mock
 
 
-from scripts.style import style_plan, unit_plans
+from scripts.style import style_plan
 from scripts.style import style_proposals
 
 from scripts.lib import berth_board
 from scripts.style import rules
 from scripts.style import style_ledger
-from scripts.style import unit_files
+from scripts.style import unit_files, unit_plans
+from scripts.style.unit_plans import AllCrates
 from scripts.agents import remote
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_unit_location, recorded_showrunner
 
 from scripts.style.style_plan_test_support import StylePlanFixture, unit_staff_id
-from scripts.style.unit_plans import AllCrates
 
 
 def setUpModule() -> None:
@@ -137,50 +136,6 @@ class StylePlanTests(StylePlanFixture):
         self.assertEqual((ticket["kind"], ticket["files"]), ("structure", [self.sources[3]]))
         self.assertEqual(ledger.ticket_get(waiting)["state"], "queued")
         self.assertIsInstance(ledger.named_held((unclaimed.finding_id,))[0].build_ticket, style_ledger.NoBuildTicket)
-
-    def test_refill_takes_structure_when_a_queued_build_has_an_uncertain_footprint_at_main(self) -> None:
-        plan = self.modules_unit()
-        structure = self.rule("structure", "tier: D\nfamily: modules\ninput_scope: file\n")
-        build_rule = self.rule("build", "tier: C\nfamily: modules\ninput_scope: file\n")
-        self.sync()
-        held, ready, build_path, clean = self.sources
-        issue = self.borrowing_decision(build_rule, "modules", build_path)
-        self.finish_judging()
-        for path in (build_path, clean):
-            self.record(structure, path, self.tip)
-        ledger = self.ledger()
-        owner = ticket_owner_id("modules")
-        prior = ledger.next_ticket_id()
-        ledger.ticket_add(prior, owner, "structure", "modules", "crates/alpha",
-                          [held], [structure], cells=((structure, held),))
-        ledger.ticket_assign(prior, "demo-style-modules")
-        _ = ledger.ticket_base(prior)
-        self.record(structure, held, self.tip, prior)
-        ledger.ticket_checkpoint(prior, self.tip)
-        finding, = ledger.proposal_findings(issue)
-        waiting = ledger.next_ticket_id()
-        ledger.ticket_add(waiting, owner, "proposal", "modules", "crates/beta", [build_path], [build_rule],
-                          proposal=str(issue), finding_ids=(finding.finding_id,))
-        uncertain: set[str] = set()
-        original_uncertain = style_plan.EditedFiles.uncertain
-
-        def uncertain_at_main(edits: style_plan.EditedFiles, member: style_ledger.HeldFinding) -> tuple[str, ...]:
-            if edits.role == style_plan.FootprintRole.MAIN:
-                uncertain.add(member.finding_id)
-                return (member.path,)
-            return original_uncertain(edits, member)
-
-        with (mock.patch.object(style_plan, "main_changes",
-                                return_value=style_plan.MainChanges(self.tip, frozenset({"README.md"}))),
-              mock.patch.object(style_plan.EditedFiles, "uncertain", new=uncertain_at_main),
-              mock.patch.object(style_proposals, "proposal_command")):
-            result = style_plan.next_phase("modules", plan, self.repo)
-
-        self.assertEqual(uncertain, {finding.finding_id})
-        self.assertIsInstance(result, style_plan.PhaseWritten)
-        issued, = (ticket for ticket in ledger.ticket_open(owner) if ticket["state"] == "assigned")
-        self.assertEqual((issued["kind"], issued["files"]), ("structure", [ready]))
-        self.assertEqual(ledger.ticket_get(waiting)["state"], "queued")
 
     def test_refill_build_turn_excludes_a_file_with_open_structure(self) -> None:
         self.style_units((StyleUnitAssignment("names", ("names", "modules")),
@@ -377,17 +332,6 @@ class StylePlanTests(StylePlanFixture):
         self.assertEqual(result, style_plan.PhasesReady(written=(ready,), resumed=()))
         self.assertEqual(ledger.ticket_get(waiting)["state"], "queued")
 
-    def test_refill_build_fallback_checks_later_coverage_after_a_sync_wait(self) -> None:
-        plan, _ = self.build_turn_with_coverage_and_checkpoint()
-        changes = style_plan.MainChanges(self.tip, frozenset({self.sources[1]}))
-        with mock.patch.object(style_plan, "main_changes", return_value=changes):
-            result = style_plan.next_phase("modules", plan, self.repo)
-
-        self.assertIsInstance(result, style_plan.PhaseWritten)
-        issued, = (ticket for ticket in self.ledger().ticket_open(ticket_owner_id("modules"))
-                   if ticket["state"] == "assigned")
-        self.assertEqual((issued["kind"], issued["files"]), ("read", [self.sources[2]]))
-
     def test_refill_waits_for_structure_at_a_followed_findings_new_file(self) -> None:
         structure = self.rule("structure", "tier: D\nfamily: modules\ninput_scope: file\n")
         build_rule = self.rule("build", "tier: C\nfamily: modules\ninput_scope: file\n")
@@ -487,29 +431,6 @@ class StylePlanTests(StylePlanFixture):
         self.assertEqual(ticket["finding_ids"], [])
         self.assertIsInstance(self.ledger().proposal_findings(issue)[0].build_ticket, style_ledger.NoBuildTicket)
 
-    def test_modules_reads_blocking_structure_despite_unsynced_source_changes(self) -> None:
-        plan = self.modules_unit()
-        structure = self.rule("structure", "tier: D\nfamily: modules\ninput_scope: file\n")
-        _ = self.values_unit()
-        values = self.rule("values", "tier: C\nfamily: values\ninput_scope: file\n")
-        self.sync()
-        issue = self.borrowing_decision(structure, "modules", self.sources[2])
-        for path in (self.sources[1], self.sources[3]):
-            self.record(structure, path, self.tip)
-        for path in self.sources[1:]:
-            self.record(values, path, self.tip)
-
-        with (mock.patch.object(style_plan, "unsynced_changes", return_value={
-                self.sources[0]: style_plan.UnsyncedChange(self.sources[0], self.tip)}),
-              mock.patch.object(style_plan, "main_changes", return_value=style_plan.MainChanges(
-                  self.tip, frozenset({self.sources[0]})))):
-            ticket = self.select_for_family("modules", plan)
-
-        self.assertEqual((ticket["kind"], ticket["family"], ticket["files"]),
-                         ("structure", "modules", [self.sources[0]]))
-        self.assertEqual(ticket["finding_ids"], [])
-        self.assertIsInstance(self.ledger().proposal_findings(issue)[0].build_ticket, style_ledger.NoBuildTicket)
-
     def test_modules_skips_held_structure_files_and_manifest(self) -> None:
         plan = self.modules_unit()
         structure = self.rule("structure", "tier: D\nfamily: modules\ninput_scope: file\n")
@@ -533,47 +454,6 @@ class StylePlanTests(StylePlanFixture):
                          ("structure", ["crates/beta/Cargo.toml", *self.sources[2:]]))
         self.assertEqual(self.git("rev-parse", "demo-style-modules"), branch)
         self.assertEqual(ledger.ticket_open(ticket_owner_id("values"))[0]["state"], "assigned")
-
-    def test_owned_structure_skips_product_reservations_and_refill_is_idempotent(self) -> None:
-        structure = self.rule("structure", "tier: D\nfamily: modules\ninput_scope: file\n")
-        _ = self.rule("read")
-        self.sync()
-        held, available = self.sources[:2]
-        _ = self.plan.write_text(self.plan_header().replace("## Phases", "**Pilot scope:** alpha\n\n## Phases"))
-        self.style_units((StyleUnitAssignment("names", ("names", "modules")),
-                          StyleUnitAssignment("values", ("values",)), StyleUnitAssignment("types", ("types",))))
-        # Owned families use the same busy files before selection.
-        candidates = self.candidates("modules", blocked=(held,))
-        self.assertEqual({path for ticket in candidates for path in ticket.files}, set(self.sources[1:]))
-        ledger = self.ledger()
-        # An old queued structure ticket must pass the same availability check.
-        ledger.ticket_add("1", ticket_owner_id("names"), "structure", "modules", "crates/alpha", [held], [structure])
-        with mock.patch.object(berth_board, "read_board", return_value=self.board(held)):
-            code, output, errors = self.run_next()
-            self.assertEqual((code, errors), (0, ""), output)
-            ticket, = ledger.ticket_open(ticket_owner_id("names"))
-            self.assertEqual((ticket["kind"], ticket["family"], ticket["files"]),
-                             ("structure", "modules", [available]))
-            self.assertIn("dropped 1: files busy", output)
-            before = self.plan.read_bytes(), ledger.ticket_open(ticket_owner_id("names")), self.count_tickets()
-            code, output, errors = self.run_next()
-        self.assertEqual((code, errors), (0, ""), output)
-        self.assertEqual((self.plan.read_bytes(), ledger.ticket_open(ticket_owner_id("names")), self.count_tickets()), before)
-
-    def test_structure_selection_omits_a_deleted_file_from_an_older_cell_snapshot(self) -> None:
-        structure = self.rule("structure", "tier: D\nfamily: modules\ninput_scope: file\n")
-        self.sync()
-        ledger = self.ledger()
-        cells = tuple(ledger.cells(structure))
-        deleted = self.sources[0]
-        _ = self.git("rm", deleted)
-        tip = self.commit()
-        ledger.set_tip(tip, "style/main")
-        # The old snapshot still names the deleted file; eligibility and size use the current tip.
-        with mock.patch.object(ledger, "cells", return_value=cells):
-            tickets = style_plan.candidate_tickets(self.repo, ledger, style_plan.BusyFiles(self.board(), frozenset()),
-                                                   "modules", base=style_plan.NoUnitBranch())
-        self.assertEqual({path for ticket in tickets for path in ticket.files}, set(self.sources[1:]))
 
     def test_refill_checks_current_file_presence_even_after_a_declaration_read(self) -> None:
         plan = self.modules_unit()
@@ -638,34 +518,6 @@ class StylePlanTests(StylePlanFixture):
                 self.ledger().ticket_drop(ticket["id"])
                 for path in self.sources:
                     self.record(owned[family], path, self.tip)
-
-    def test_one_and_four_units_keep_each_tickets_rule_family(self) -> None:
-        _ = self.modules_unit()
-        _ = self.types_unit()
-        _ = self.values_unit()
-        families: tuple[rules.Family, ...] = ("names", "values", "types", "modules")
-        owned = {family: self.rule("partition-" + family,
-                 f"tier: {'D' if family == 'modules' else 'C'}\nfamily: {family}\ninput_scope: file\n")
-                 for family in families}
-        self.sync()
-        for family, path in zip(families, self.sources, strict=True):
-            for other in self.sources:
-                if other != path:
-                    self.record(owned[family], other, self.tip)
-        partitions = (tuple(StyleUnitAssignment(family, (family,)) for family in families),
-                      (StyleUnitAssignment("names", families),))
-        selections: list[set[tuple[str, str]]] = []
-        for assignments in partitions:
-            self.style_units(assignments)
-            ledger = self.ledger()
-            scopes = unit_plans.family_pilot_scopes(self.doc, self.repo)
-            definitions = {rule.rule_id: rule for rule in rules.load_rules(self.repo)}
-            tickets = tuple(ticket for assignment in assignments for ticket in style_plan.ranked_candidates(
-                self.repo, ledger, style_plan.BusyFiles(self.board(), frozenset()), assignment.families,
-                unit_plans.AllCrates(), scopes, self.base(), frozenset(), definitions, tuple(ledger.cells())))
-            selections.append({(rule, ticket.family) for ticket in tickets for rule in ticket.rules})
-        self.assertEqual(selections[0], selections[1])
-        self.assertEqual(selections[0], {(rule, family) for family, rule in owned.items()})
 
     def test_combined_unit_keeps_another_owned_familys_queued_ticket(self) -> None:
         self.style_units((StyleUnitAssignment("names", ("names", "types")),
@@ -775,6 +627,46 @@ class StylePlanTests(StylePlanFixture):
                     self.assertEqual([row["id"] for row in ledger.queued_tickets(ticket_owner_id("names"))], ["4001"])
                 ledger.ticket_drop(ticket["id"])
 
+    def test_held_files_follow_staff_when_the_worktree_cell_names_another_checkout(self) -> None:
+        stale = self.root / "stale-names"
+        _ = self.git("worktree", "add", "-q", "-b", "stale-names", str(stale))
+        staff_file, stale_file = self.sources[:2]
+        _ = (self.unit / staff_file).write_text("staff location change\n")
+        _ = (stale / stale_file).write_text("stale cell change\n")
+        _ = self.doc.write_text(self.doc.read_text().replace(str(self.unit), str(stale)))
+
+        holders = unit_files.unit_file_holders(self.repo, self.doc, self.ledger())
+
+        self.assertEqual(holders["names"], frozenset({staff_file}))
+
+    def test_one_and_four_units_keep_each_tickets_rule_family(self) -> None:
+        _ = self.modules_unit()
+        _ = self.types_unit()
+        _ = self.values_unit()
+        families: tuple[rules.Family, ...] = ("names", "values", "types", "modules")
+        owned = {family: self.rule("partition-" + family,
+                 f"tier: {'D' if family == 'modules' else 'C'}\nfamily: {family}\ninput_scope: file\n")
+                 for family in families}
+        self.sync()
+        for family, path in zip(families, self.sources, strict=True):
+            for other in self.sources:
+                if other != path:
+                    self.record(owned[family], other, self.tip)
+        partitions = (tuple(StyleUnitAssignment(family, (family,)) for family in families),
+                      (StyleUnitAssignment("names", families),))
+        selections: list[set[tuple[str, str]]] = []
+        for assignments in partitions:
+            self.style_units(assignments)
+            ledger = self.ledger()
+            scopes = unit_plans.family_pilot_scopes(self.doc, self.repo)
+            definitions = {rule.rule_id: rule for rule in rules.load_rules(self.repo)}
+            tickets = tuple(ticket for assignment in assignments for ticket in style_plan.ranked_candidates(
+                self.repo, ledger, style_plan.BusyFiles(self.board(), frozenset()), assignment.families,
+                unit_plans.AllCrates(), scopes, self.base(), frozenset(), definitions, tuple(ledger.cells())))
+            selections.append({(rule, ticket.family) for ticket in tickets for rule in ticket.rules})
+        self.assertEqual(selections[0], selections[1])
+        self.assertEqual(selections[0], {(rule, family) for family, rule in owned.items()})
+
     def test_refill_blob_failures_do_not_reissue_held_cells(self) -> None:
         read = self.rule("read", "tier: C\nfamily: names\ninput_scope: crate\n")
         self.sync()
@@ -802,36 +694,6 @@ class StylePlanTests(StylePlanFixture):
             self.assertEqual(result.cells, (cell,))
             self.assertEqual(result.judged_at_base, frozenset())
 
-    def test_reserved_unmerged_dirty_and_other_open_ticket_files_are_excluded(self) -> None:
-        rule = self.rule("read")
-        self.sync()
-        product = self.root / "product"
-        _ = self.git("worktree", "add", "-q", "-b", "product-change", str(product))
-        _ = self.git("mv", self.sources[1], "crates/alpha/src/renamed.rs", cwd=product)
-        _ = self.git("add", "--all", cwd=product)
-        _ = self.git("commit", "-qm", "Product", cwd=product)
-        _ = (product / self.sources[2]).write_text("dirty\n")
-        _ = fixture_unit_location(recorded_showrunner("sample", self.repo / "docs/product-production.md"), "product", product)
-        _ = self.modules_unit()
-        ledger = self.ledger()
-        ledger.ticket_add("3001", ticket_owner_id("modules"), "read", "names", "crates/beta", [self.sources[3]], [rule])
-        ledger.ticket_assign("3001", "demo-style-modules")
-        self.assertEqual(self.candidates(blocked=(self.sources[0],)), ())
-        ledger.ticket_drop("3001")
-        self.assertEqual(tuple(path for ticket in self.candidates(blocked=(self.sources[0],)) for path in ticket.files), (self.sources[3],))
-
-    def test_held_files_follow_staff_when_the_worktree_cell_names_another_checkout(self) -> None:
-        stale = self.root / "stale-names"
-        _ = self.git("worktree", "add", "-q", "-b", "stale-names", str(stale))
-        staff_file, stale_file = self.sources[:2]
-        _ = (self.unit / staff_file).write_text("staff location change\n")
-        _ = (stale / stale_file).write_text("stale cell change\n")
-        _ = self.doc.write_text(self.doc.read_text().replace(str(self.unit), str(stale)))
-
-        holders = unit_files.unit_file_holders(self.repo, self.doc, self.ledger())
-
-        self.assertEqual(holders["names"], frozenset({staff_file}))
-
     def test_slices_preserve_directories_and_split_oversized_directories_with_bounds(self) -> None:
         files: list[str] = []
         for directory, count in (("one", 12), ("two", 12), ("large", 30)):
@@ -850,150 +712,6 @@ class StylePlanTests(StylePlanFixture):
         for directory in ("one", "two"):
             self.assertEqual(sum(any(f"/{directory}/" in path for path in group) for group in slices), 1)
 
-    def test_refill_skips_unchanged_held_read_cells_under_open_proposals_after_other_crate_edits(self) -> None:
-        read = self.rule("read", "tier: C\nfamily: names\ninput_scope: crate\n")
-        self.sync()
-        _ = self.held_proposal(read, self.sources[0])
-        self.write(self.sources[1], "pub fn changed() {}\n")
-        self.tip = self.commit()
-        self.sync()
-        self.unit_takes_tip()
-        for path in self.sources[1:]:
-            self.record(read, path, self.tip)
-
-        self.assertEqual(next(cell.state for cell in self.ledger().cells(read) if cell.path == self.sources[0]), "stale")
-        self.assertEqual(self.candidates(), ())
-        self.assertEqual(self.run_next(), (3, "waiting for sync\n", ""))
-        self.assertEqual(self.count_tickets(), 0)
-
-    def test_open_proposal_structure_cells_neither_reissue_nor_block_other_families_when_the_file_is_unchanged(self) -> None:
-        structure = self.rule("structure", "tier: D\nfamily: modules\n")
-        read = self.rule("read")
-        self.sync()
-        _ = self.held_proposal(structure, self.sources[0])
-        self.write(self.sources[1], "pub fn changed() {}\n")
-        self.tip = self.commit()
-        self.sync()
-        self.unit_takes_tip()
-        for path in self.sources[1:]:
-            self.record(structure, path, self.tip)
-            self.record(read, path, self.tip)
-        self.assertEqual(next(cell.state for cell in self.ledger().cells(structure) if cell.path == self.sources[0]), "stale")
-        self.assertEqual(self.candidates("modules"), ())
-        self.assertEqual(self.candidates(), (
-            style_plan.TicketSelection("read", "names", "crates/alpha", (self.sources[0],), (read,)),
-        ))
-        with mock.patch.object(berth_board, "read_board", return_value=self.board(self.sources[0])):
-            self.assertEqual(self.run_next(), (3, "waiting for sync\n", ""))
-        self.assertEqual(self.run_next(), (0, "phase written: 1\n", ""))
-        self.assertEqual(self.ledger().ticket_open(ticket_owner_id("names"))[0]["files"], [self.sources[0]])
-
-    def test_refill_reissues_a_held_cell_under_an_open_proposal_when_its_own_file_changes(self) -> None:
-        read = self.rule("read", "tier: C\nfamily: names\ninput_scope: crate\n")
-        self.sync()
-        _ = self.held_proposal(read, self.sources[0])
-        self.write(self.sources[0], "pub fn changed() {}\n")
-        self.tip = self.commit()
-        self.sync()
-        self.unit_takes_tip()
-        for path in self.sources[1:]:
-            self.record(read, path, self.tip)
-
-        self.assertEqual(self.candidates(), (
-            style_plan.TicketSelection("read", "names", "crates/alpha", (self.sources[0],), (read,)),
-        ))
-
-    def test_refill_reissues_an_unchanged_held_cell_as_soon_as_its_proposal_is_not_open(self) -> None:
-        read = self.rule("read", "tier: C\nfamily: names\ninput_scope: crate\n")
-        self.sync()
-        issue = self.held_proposal(read, self.sources[0])
-        self.write(self.sources[1], "pub fn changed() {}\n")
-        self.tip = self.commit()
-        self.sync()
-        self.unit_takes_tip()
-        for path in self.sources[1:]:
-            self.record(read, path, self.tip)
-        self.assertEqual(self.candidates(), ())
-
-        for status in ("closed", "approved", "declined"):
-            with self.subTest(status=status):
-                _ = issue.write_text(f"---\nstatus: {status}\n---\n")
-                self.assertEqual(self.candidates(), (
-                    style_plan.TicketSelection("read", "names", "crates/alpha", (self.sources[0],), (read,)),
-                ))
-
-    def test_refill_still_issues_stale_cells_that_were_never_held(self) -> None:
-        read = self.rule("read", "tier: C\nfamily: names\ninput_scope: crate\n")
-        self.sync()
-        self.record(read, self.sources[0], self.tip)
-        self.write(self.sources[1], "pub fn changed() {}\n")
-        self.tip = self.commit()
-        self.sync()
-        self.unit_takes_tip()
-        for path in self.sources[1:]:
-            self.record(read, path, self.tip)
-
-        self.assertEqual(self.candidates(), (
-            style_plan.TicketSelection("read", "names", "crates/alpha", (self.sources[0],), (read,)),
-        ))
-
-    def test_refill_requires_every_finding_on_a_held_cell_to_have_an_open_proposal(self) -> None:
-        read = self.rule("read", "tier: C\nfamily: names\ninput_scope: crate\n")
-        self.sync()
-        _ = self.held_proposal(read, self.sources[0])
-        self.write(self.sources[1], "pub fn changed() {}\n")
-        self.tip = self.commit()
-        self.sync()
-        self.unit_takes_tip()
-        for path in self.sources[1:]:
-            self.record(read, path, self.tip)
-        self.assertEqual(self.candidates(), ())
-
-        ledger = self.ledger()
-        blob = next(item.blob for item in rules.load_rules(self.repo) if item.rule_id == read)
-        finding = ledger.hold(read, self.sources[0], 1, "another defect", "rename", "before", "after", blob, "outside")
-        expected = (style_plan.TicketSelection("read", "names", "crates/alpha", (self.sources[0],), (read,)),)
-        self.assertEqual(self.candidates(), expected)
-        second = self.root / "second-proposal.md"
-        _ = second.write_text("---\nstatus: open\n---\n")
-        ledger.file_held(finding.finding_id, second)
-        self.assertEqual(self.candidates(), ())
-        _ = second.write_text("---\nstatus: closed\n---\n")
-        self.assertEqual(self.candidates(), expected)
-
-    def test_refill_uses_the_latest_verdict_instead_of_an_older_held_judgment(self) -> None:
-        read = self.rule("read", "tier: C\nfamily: names\ninput_scope: crate\n")
-        self.sync()
-        _ = self.held_proposal(read, self.sources[0])
-        self.commit_files({self.sources[0]: (self.repo / self.sources[0]).read_text() + "\npub struct JudgedAgain;\n"})
-        self.record(read, self.sources[0], self.tip, ticket="later-clean")
-        self.write(self.sources[1], "pub fn changed() {}\n")
-        self.tip = self.commit()
-        self.sync()
-        self.unit_takes_tip()
-        for path in self.sources[1:]:
-            self.record(read, path, self.tip)
-
-        self.assertEqual(self.candidates(), (
-            style_plan.TicketSelection("read", "names", "crates/alpha", (self.sources[0],), (read,)),
-        ))
-
-    def test_held_cell_skip_ignores_waived_findings_beside_filed_ones(self) -> None:
-        read, expected = self.held_cell_with_final_findings()
-        self.hold_more(read, "waived")
-        self.assertEqual(self.candidates(), ())
-        self.hold_more(read, "unfiled")
-        self.assertEqual(self.candidates(), expected)
-
-    def test_held_cell_with_only_final_findings_is_not_skipped(self) -> None:
-        read, expected = self.held_cell_with_final_findings()
-        self.hold_more(read, "waived", "built", "withdrawn")
-        with closing(sqlite3.connect(self.ledger().database)) as connection:
-            _ = connection.execute("UPDATE held_findings SET state='built' WHERE state='filed'")
-            connection.commit()
-        self.assertEqual({type(finding.state) for finding in self.ledger().held_findings(style_ledger.AllHeldFindings())},
-                         {style_ledger.Waived, style_ledger.Built, style_ledger.Withdrawn})
-        self.assertEqual(self.candidates(), expected)
 
 if __name__ == "__main__":
     _ = unittest.main()

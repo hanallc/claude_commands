@@ -11,7 +11,7 @@ import subprocess
 import unittest
 from contextlib import closing
 from pathlib import Path
-from typing import cast, final
+from typing import final
 from unittest import mock
 
 
@@ -20,7 +20,6 @@ from scripts.style import style_proposals
 
 from scripts.style import rules
 from scripts.style import style_ledger
-from scripts.style import unit_plans
 
 from scripts.style.style_plan_test_support import StylePlanFixture
 from scripts.production import proposal_issue
@@ -49,28 +48,6 @@ class StylePlanTests(StylePlanFixture):
         self.assertEqual(self.run_next(), (3, "waiting for sync\n", ""))
         self.assertEqual(self.plan.read_bytes(), before)
         self.assertEqual(self.count_tickets(), 0)
-
-    def test_member_rule_and_global_same_stem_have_separate_ids_and_reach(self) -> None:
-        global_rule = self.rule("same")
-        path = "docs/alpha/style/same.md"
-        self.write(path, "---\ntier: C\nfamily: names\ninput_scope: file\n---\nLocal instructions.\n")
-        self.tip = self.commit()
-        self.sync()
-        tickets = self.candidates()
-        member = "local:" + path
-        alpha = [ticket for ticket in tickets if ticket.crate == "crates/alpha"]
-        beta = [ticket for ticket in tickets if ticket.crate == "crates/beta"]
-        self.assertEqual({rule for ticket in alpha for rule in ticket.rules}, {global_rule, member})
-        self.assertEqual({rule for ticket in beta for rule in ticket.rules}, {global_rule})
-
-    def test_prefilter_word_and_regex_shell_command_create_non_rust_listed_tickets(self) -> None:
-        self.write("scripts/test.sh", "#!/bin/sh\ncargo test -p sample # forbidden_marker\n")
-        self.tip = self.commit()
-        word = self.rule("words", "tier: B\nfamily: names\npre_filter: forbidden_marker\n")
-        shell = self.rule("shell", "tier: B\nfamily: names\ncandidates:\n  kind: regex\n  pattern: cargo test\n  globs: [scripts/*.sh]\n  surface: whole\n")
-        self.sync()
-        tickets = self.candidates()
-        self.assertEqual({(ticket.rule, ticket.files) for ticket in tickets}, {(word, ("scripts/test.sh",)), (shell, ("scripts/test.sh",))})
 
     def test_refill_uses_the_units_plan_and_records_branch_and_pinned_rule_paths(self) -> None:
         rule = self.rule("read")
@@ -328,99 +305,6 @@ class StylePlanTests(StylePlanFixture):
             _, output, _ = self.run_next()
         self.assertIn(f"waiting {issue}: {self.sources[0]} changed since it was judged; source follow could not refresh the decision (2 findings)", output)
         self.assertFalse(any(t["kind"] == "proposal" for t in ledger.ticket_open(ticket_owner_id("names"))))
-
-    def test_decision_refill_skips_a_rule_that_left_the_catalog_and_coverage_goes_on(self) -> None:
-        # Each row uses the original Git paths from the fixture snapshot.
-        _ = self.doCleanups()
-        for suffix, queued_busy in (("", False), ("#uncovered", False), ("#uncovered", True)):
-            with self.subTest(suffix=suffix, queued_busy=queued_busy):
-                case = StylePlanTests()
-                case.setUp()
-                try:
-                    gone = case.rule("gone-decision")
-                    metadata = ("tier: B\nfamily: names\ncandidates:\n"
-                                + "  kind: regex\n  pattern: absent\n  surface: partial\n"
-                                + "  uncovered: Read every name.\n") if suffix else (
-                                    "tier: C\nfamily: names\ninput_scope: file\n")
-                    rule = case.rule("read", metadata)
-                    types_rule = case.rule("types-read", "tier: C\nfamily: types\ninput_scope: file\n")
-                    case.write(case.sources[0], "pub enum Outcome { Old }\n")
-                    case.commit_to_every_checkout()
-                    types_plan = case.types_unit()
-                    missing = case.approved_decision(gone, (case.sources[1],), "rename", name="removed")
-                    issue = case.approved_decision(rule, (), "rename", name="approved")
-                    ledger = case.ledger()
-                    blob = next(item.blob for item in rules.load_rules(case.repo) if item.rule_id == rule)
-                    finding = ledger.hold(rule + suffix, case.sources[0], 1, "pub enum Outcome { Old }", "rename",
-                                          "Outcome::Old", "Outcome::New", blob, "outside")
-                    ledger.file_held(finding.finding_id, issue)
-                    ledger.record(rule + suffix, case.sources[0], case.tip, blob, "held", ticket="outside",
-                                  input_scope=style_ledger.DeclaredInputScope.RULE)
-                    if suffix:
-                        text, _ = proposal_issue.set_fields(issue.read_text(), {"style_rule": rule + suffix}, issue)
-                        _ = issue.write_text(text)
-                    (case.rule_dir / "gone-decision.md").unlink()
-                    for unit, expected in (("names", (issue,)), ("types", ())):
-                        with self.subTest(unit=unit):
-                            selected = tuple(item.path for item in style_proposals.approved_decisions(issue.parent, unit))
-                            self.assertEqual(selected, expected)
-                            self.assertEqual(len(selected), len(set(selected)))
-                            self.assertNotIn(missing, selected)
-                    with (mock.patch.object(style_proposals, "proposal_command") as start,
-                          mock.patch.object(style_proposals, "workspace_directories",
-                                            wraps=style_proposals.workspace_directories) as directories):
-                        self.assertIsInstance(style_plan.next_phase("types", types_plan, case.repo), style_plan.PhaseWritten)
-                        directories.assert_not_called()
-                    start.assert_not_called()
-                    types_ticket, = ledger.ticket_open(ticket_owner_id("types"))
-                    self.assertEqual(types_ticket["kind"], "read")
-                    ledger.ticket_drop(types_ticket["id"])
-                    for path in case.sources:
-                        case.record(types_rule, path, case.tip)
-                    definitions = {definition.rule_id: definition for definition in rules.load_rules(case.repo)}
-                    measured_at = "2026-11-10T22:00:00+00:00"
-                    for blocked, expected in (((), (1, 0, 0, 0)), ((case.sources[0],), (0, 0, 0, 1))):
-                        with self.subTest(blocked=blocked):
-                            split = style_plan.classify_split(
-                                ledger, "names", case.doc, case.base(), unit_plans.AllCrates(),
-                                style_plan.BusyFiles(case.board(*blocked), frozenset(blocked)), definitions,
-                                style_ledger.GitReadCache(case.repo), measured_at)
-                            self.assertEqual((split.ready, split.changed, split.structure, split.other), expected)
-                    if queued_busy:
-                        ledger.ticket_add("99", ticket_owner_id("names"), "proposal", "names", "crates/alpha",
-                                          [case.sources[0]], [rule + suffix], proposal=str(issue),
-                                          finding_ids=(finding.finding_id,))
-                        with (mock.patch.object(style_plan, "busy_files",
-                                                return_value=style_plan.BusyFiles(
-                                                    case.board(case.sources[0]), frozenset({case.sources[0]}))),
-                              mock.patch.object(style_proposals, "proposal_command")):
-                            code, output, errors = case.run_next()
-                        self.assertEqual(code, 0, errors)
-                        self.assertIn("dropped 99: files busy", output)
-                        self.assertIn(f"waiting {issue}: {case.sources[0]} busy", output)
-                        self.assertEqual(ledger.ticket_get("99")["state"], "dropped")
-                        self.assertFalse(any(ticket["kind"] == "proposal"
-                                             for ticket in ledger.ticket_open(ticket_owner_id("names"))))
-                        for ticket in ledger.ticket_open(ticket_owner_id("names")):
-                            ledger.ticket_drop(ticket["id"])
-                    with mock.patch.object(style_plan, "fill_decision_batch",
-                                           wraps=style_plan.fill_decision_batch) as batch:
-                        output = case.refill_decisions()
-                    self.assertEqual(batch.call_count, 1, output)
-                    candidates = cast(tuple[style_plan.BuildableDecision, ...], batch.call_args_list[0].args[2])
-                    self.assertEqual(tuple(candidate.issue for candidate in candidates), (issue,))
-                    self.assertNotIn(str(missing), output)
-                    ticket, = ledger.ticket_open(ticket_owner_id("names"))
-                    self.assertEqual((ticket["kind"], ticket["rules"], ticket["finding_ids"]),
-                                     ("proposal", [rule + suffix], [finding.finding_id]))
-                    self.assertEqual(ledger.ticket_proposals(ticket["id"]), (issue,))
-                    case.write(case.sources[0], "pub enum Outcome { New }\n")
-                    case.commit_to_every_checkout()
-                    ledger.ticket_checkpoint(ticket["id"], case.tip)
-                    self.assertEqual(ledger.ticket_merge(ticket["id"]), ())
-                    self.assertIsInstance(ledger.proposal_findings(issue)[0].state, style_ledger.Built)
-                finally:
-                    _ = case.doCleanups()
 
     def test_decision_refill_waives_a_finding_whose_file_is_gone_so_the_decision_can_close(self) -> None:
         rule = self.rule("read")

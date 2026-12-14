@@ -31,7 +31,8 @@ from scripts.style import style_ledger
 from scripts.style import style_footprint
 from scripts.style.ledger_test_support import write_style_units
 from scripts.style.style_config import StyleUnitAssignment
-from scripts.style.style_plan_test_support import private_class_catalog, run_style_command, unit_staff_id
+from scripts.style.style_plan_test_support import (configure_selector_fixture, private_class_catalog,
+                                                  require_installed_selector, run_style_command, unit_staff_id)
 from scripts.style import style_rules
 from scripts.production import unit_config
 from scripts.production.cli_fixture import process_boundary, process_boundary_for_case
@@ -105,6 +106,7 @@ class StandingCheckpointTests(unittest.TestCase):
         self.catalog = self.root / "nate_style/rust"
         self.bin = self.root / "bin"
         private = copies_environment(self.root)
+        configure_selector_fixture(private)
         self.env = {
             **os.environ, **private, **interpreter_cache_environment(self.root / "cache"), "HOME": str(self.root / "home"),
             "STYLE_LEDGER_STATE_DIR": str(self.root / "state"),
@@ -160,7 +162,8 @@ class StandingCheckpointTests(unittest.TestCase):
         with (self.repo / ".git/info/exclude").open("a") as exclude:
             _ = exclude.write("/docs/product-production.md\n")
         self.write(parent, self.production("main"))
-        self.write(self.doc, self.production("style/main") + "\n- **Kind:** style\n- **Branch point:** main\n")
+        self.write(self.doc, self.production("style/main") + "\n- **Kind:** style\n- **Branch point:** main\n"
+                   + f"- **Proposals:** {self.root / 'issues'}\n")
         write_style_units(self.doc, (StyleUnitAssignment("names", ("names", "values", "types", "modules")),))
         _ = recorded_showrunner("sample", parent)
         owner = recorded_showrunner("sample-style", self.doc, parent="sample")
@@ -214,6 +217,7 @@ class StandingCheckpointTests(unittest.TestCase):
         ])
 
     def refill(self) -> subprocess.CompletedProcess[str]:
+        require_installed_selector()
         return self.cli("style_plan.py", "next-phase", "--unit", "names", "--plan", str(self.plan), "--repo", str(self.unit))
 
     def open_ticket(self) -> style_ledger.TicketRecord:
@@ -459,7 +463,7 @@ class StandingCheckpointTests(unittest.TestCase):
         _ = issue.write_text('---\nstatus: open\nstage: backlog\ntags: [issue, proposal, style]\n'
                              + f'unit: {unit_staff_id("names")}\nplan: "{self.plan} Phase 1"\nstyle_rule: {self.rule}\nstyle_crate: alpha\n'
                              + f'style_rule_blob: {rule_blob}\nstyle_count: 1\n---\n')
-        _ = self.doc.write_text(self.doc.read_text() + f"- **Proposals:** {issue.parent}\n")
+
         result = self.refill()
         self.assertEqual(result.returncode, 0, result.stderr)
         ticket = self.open_ticket()

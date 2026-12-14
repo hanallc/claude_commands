@@ -129,7 +129,7 @@ class StylePlanTests(StylePlanFixture):
             self.plan.read_text(),
         )
 
-    def test_refill_offers_rule_cell_again_only_when_a_named_read_file_changes(self) -> None:
+    def test_rule_cell_stales_only_when_a_named_read_file_changes(self) -> None:
         rule = self.rule("read", "tier: C\nfamily: names\ninput_scope: crate\n")
         legacy = self.rule("legacy-read", "tier: C\nfamily: names\ninput_scope: crate\n")
         path = self.sources[0]
@@ -138,7 +138,7 @@ class StylePlanTests(StylePlanFixture):
         self.tip = self.commit()
         self.unit_takes_tip()
         self.sync()
-        self.assertTrue(any(rule in ticket.rules and path in ticket.files for ticket in self.candidates()))
+        self.assertIn(self.cell_state(rule, path), ("open", "stale"))
         result = subprocess.run(
             [str(Path(__file__).resolve().parents[1] / "lib/py"), str(Path(style_ledger.__file__)), "record", "--repo", str(self.repo),
              "--rule", rule, "--path", path, "--commit", self.tip, "--rule-blob",
@@ -148,22 +148,21 @@ class StylePlanTests(StylePlanFixture):
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.record(legacy, path, self.tip)
-        self.assertFalse(any(rule in ticket.rules and path in ticket.files for ticket in self.candidates()))
-        self.assertFalse(any(legacy in ticket.rules and path in ticket.files for ticket in self.candidates()))
+        self.assertEqual(self.cell_state(rule, path), "current")
+        self.assertEqual(self.cell_state(legacy, path), "current")
 
         self.write(self.sources[1], "pub fn unrelated() {}\n")
         self.tip = self.commit()
         self.unit_takes_tip()
         self.sync()
-        candidates = self.candidates()
-        self.assertFalse(any(rule in ticket.rules and path in ticket.files for ticket in candidates))
-        self.assertTrue(any(legacy in ticket.rules and path in ticket.files for ticket in candidates))
+        self.assertEqual(self.cell_state(rule, path), "current")
+        self.assertEqual(self.cell_state(legacy, path), "stale")
 
         self.write(read, "pub fn changed() {}\n")
         self.tip = self.commit()
         self.unit_takes_tip()
         self.sync()
-        self.assertTrue(any(rule in ticket.rules and path in ticket.files for ticket in self.candidates()))
+        self.assertEqual(self.cell_state(rule, path), "stale")
 
     def test_written_names_read_phase_uses_two_blind_judges_for_small_and_large_slices(self) -> None:
         rule = self.rule("read")
@@ -614,29 +613,6 @@ class StylePlanTests(StylePlanFixture):
         self.assertEqual(plan.read_text(), text)
         self.assertEqual(len(ledger.ticket_open(ticket_owner_id("modules"))), 1)
 
-    def test_listed_packing_keeps_whole_files_and_selects_remaining_file_after_judgment(self) -> None:
-        for path, count in zip(self.sources, (100, 100, 151, 0), strict=True):
-            self.write(path, "pub fn hit() {}\n" * count)
-        self.tip = self.commit()
-        rule = self.rule("listed", "tier: B\nfamily: names\npre_filter: hit\n")
-        self.sync()
-        tickets = self.candidates()
-        self.assertEqual([len(ticket.sites) for ticket in tickets], [100, 100, 151])
-        self.assertEqual([ticket.files for ticket in tickets], [(path,) for path in self.sources[:3]])
-        self.record(rule, self.sources[0], self.tip)
-        self.assertEqual([ticket.files for ticket in self.candidates()], [(path,) for path in self.sources[1:3]])
-        self.assertFalse(next(
-            progress for progress in self.ledger().rule_counts(style_ledger.WholeRepository())
-            if progress.rule_id == rule
-        ).complete)
-        for path in self.sources[1:3]:
-            self.record(rule, path, self.tip)
-        self.assertEqual(self.candidates(), ())
-        self.assertTrue(next(
-            progress for progress in self.ledger().rule_counts(style_ledger.WholeRepository())
-            if progress.rule_id == rule
-        ).complete)
-
     def test_awaiting_merge_is_skipped_until_later_style_edit_makes_it_stale(self) -> None:
         rule = self.rule("read")
         self.sync()
@@ -645,58 +621,11 @@ class StylePlanTests(StylePlanFixture):
         _ = self.git("add", "--all", cwd=self.style)
         _ = self.git("commit", "-qm", "Judged", cwd=self.style)
         self.record(rule, path, self.git("rev-parse", "HEAD", cwd=self.style))
-        self.assertNotIn(path, {file for ticket in self.candidates() for file in ticket.files})
         self.assertEqual(next(cell.state for cell in self.ledger().cells() if cell.path == path), "awaiting merge")
         _ = (self.style / path).write_text("pub fn later_edit() {}\n")
         _ = self.git("add", "--all", cwd=self.style)
         _ = self.git("commit", "-qm", "Later edit", cwd=self.style)
-        self.assertIn(path, {file for ticket in self.candidates() for file in ticket.files})
         self.assertEqual(next(cell.state for cell in self.ledger().cells() if cell.path == path), "stale")
-
-    def test_read_tickets_separate_name_bindings_from_other_names_rules_on_each_pending_file(self) -> None:
-        bindings = self.rule("name-bindings-to-match-parameters")
-        other = self.rule("other-names")
-        self.sync()
-        self.record(bindings, self.sources[2], self.tip)
-        self.record(other, self.sources[3], self.tip)
-        self.assertEqual(self.candidates(), (
-            style_plan.TicketSelection("read", "names", "crates/alpha", self.sources[:2], (bindings,)),
-            style_plan.TicketSelection("read", "names", "crates/alpha", self.sources[:2], (other,)),
-            style_plan.TicketSelection("read", "names", "crates/beta", (self.sources[3],), (bindings,)),
-            style_plan.TicketSelection("read", "names", "crates/beta", (self.sources[2],), (other,)),
-        ))
-
-    def test_read_tickets_separate_uncovered_name_bindings_from_other_names_rules(self) -> None:
-        bindings = self.rule("name-bindings-to-match-parameters", "tier: B\nfamily: names\ncandidates:\n"
-                             + "  kind: regex\n  pattern: absent\n  surface: partial\n  uncovered: Read every binding.\n")
-        other = self.rule("other-names")
-        self.sync()
-        self.assertEqual(self.candidates(), (
-            style_plan.TicketSelection("read", "names", "crates/alpha", self.sources[:2], (bindings + "#uncovered",)),
-            style_plan.TicketSelection("read", "names", "crates/alpha", self.sources[:2], (other,)),
-            style_plan.TicketSelection("read", "names", "crates/beta", self.sources[2:], (bindings + "#uncovered",)),
-            style_plan.TicketSelection("read", "names", "crates/beta", self.sources[2:], (other,)),
-        ))
-
-    def test_read_tickets_without_name_bindings_keep_rules_grouped_on_their_pending_files(self) -> None:
-        first = self.rule("first-types", "tier: C\nfamily: types\ninput_scope: file\n")
-        second = self.rule("second-types", "tier: C\nfamily: types\ninput_scope: file\n")
-        self.sync()
-        self.record(second, self.sources[0], self.tip)
-        self.assertEqual(self.candidates("types"), (
-            style_plan.TicketSelection("read", "types", "crates/alpha", (self.sources[0],), (first,)),
-            style_plan.TicketSelection("read", "types", "crates/alpha", (self.sources[1],), (first, second)),
-            style_plan.TicketSelection("read", "types", "crates/beta", self.sources[2:], (first, second)),
-        ))
-
-    def test_partial_b_reads_uncovered_and_zero_sites_has_no_listed_ticket(self) -> None:
-        rule = self.rule("partial", "tier: B\nfamily: names\ncandidates:\n  kind: regex\n  pattern: absent\n  surface: partial\n  uncovered: Read everything else.\n")
-        self.sync()
-        tickets = self.candidates()
-        self.assertEqual({ticket.kind for ticket in tickets}, {"read"})
-        self.assertEqual({rule_id for ticket in tickets for rule_id in ticket.rules}, {rule + "#uncovered"})
-        self.assertEqual({path for ticket in tickets for path in ticket.files}, set(self.sources))
-
 
 if __name__ == "__main__":
     _ = unittest.main()

@@ -247,13 +247,29 @@ All phases reuse `selection.sqlite`; there is no second blob store. Since `s6-fa
 
 S7 and S8 have seven phases, from the S7 and S8 sections of the S5 to S8 scope read (style-unit, 2026-12-02). S7 runs in cargo-liner and `~/.claude` beside the S8 shadow replay. No production caller changes its route in S7. Python stays the default until nate's go.
 
-1. `s7-replay` (both repos): a timer around the complete opted-in `next-phase` on private copies, built on the `s8-harness` capture (`selection_compare.py`). It records start, board, dirty paths, SQLite, Git, cache, parse, selection, reply encode, publication and dispatch as exclusive stages. Proof: each run uses the same source inputs, the timed scope includes the adapter and the writes, and the final rows and bytes match. Done 2026-12-02: Rust on `style-s6` at 9a0dc5949 (`STYLE_STAGE_TIMES` report), Python `selection_compare.py measure` with the adapter stages (`style_stage_times.py`).
-2. `s7-preselect` (`~/.claude`, Rust only if needed): make the Python work before selection fast. `s7-replay` measured a refill of `cargo-liner-style` on a private copy at 17.6 s cold and 18.6 s warm, with the Rust `next` child at 0.09 s. The withdrawal of superseded tickets took 17.0 s, of which 15.9 s is the eager five-fact tip read of 1528 blobs (`withdraw_superseded` through `_superseded` and `_synced_tip`). Proposal completion took 4.2 s, start 1.3 to 1.7 s, the Berth board 1.8 s, the dirty-path read 0.8 s and `write_phase` on resume 1.1 s. First a Python fast path: read tip facts only for the tickets that need them, skip proposal completion when no proposal changed, and skip a renumber that repeats. Then the start, board, dirty-path and resume-write costs. Port the withdrawal plan to Rust (`coverage/superseding.rs`, `coverage/comparison.rs`) only if the refill still misses its targets. Proof: `selection_compare.py measure` before and after on the same capture, with the same replies, rows and files, on a resume capture and on a new-work capture (a unit with no open ticket). The new-work capture needs a private `tmpfs` at `~/.local/state/proposal-issue/locks` in each trial sandbox: today Python stops at `proposal_issue.py:267`, because the sandbox keeps that folder read-only (found 2026-12-02 for item 113).
+1. `s7-replay` (both repos, completed 2026-12-02). Time the full `next-phase` on private copies with the same inputs.
+   Verify that the final rows and bytes match.
+   The timer includes the adapter and the writes. It measures each stage separately.
+   It records start, board, dirty paths, SQLite, Git, cache, parse, selection, reply encoding, publication and dispatch.
+   Rust recorded the report on `style-s6` at 9a0dc5949 with `STYLE_STAGE_TIMES`. The Python adapter recorded its stages with `style_stage_times.py`.
+2. `s7-preselect` (`~/.claude`, Rust if necessary). Reduce the time that Python takes before selection.
+   On a private copy of `cargo-liner-style`, refill took 17.6 s cold and 18.6 s warm. Rust `next` took 0.09 s.
+   Withdrawing superseded tickets took 17.0 s. Reading five tip facts from each of 1,528 blobs took 15.9 s through `withdraw_superseded`, `_superseded` and `_synced_tip`.
+   Proposal completion took 4.2 s. Start took 1.3 to 1.7 s. The Berth board took 1.8 s.
+   Reading dirty paths took 0.8 s. On resume, `write_phase` took 1.1 s.
+   Read tip facts only for tickets that need them. Skip proposal completion when no proposal changed. Skip a repeated renumber.
+   Then reduce the time for start, the board, reading dirty paths and writing the phase on resume.
+   Port the withdrawal plan to Rust (`coverage/superseding.rs` and `coverage/comparison.rs`) only if refill still misses its targets.
+   The proof checks that replies, rows and files agree on the same inputs before and after the change.
+   Check both a resume and a unit with no open ticket.
 3. `s7-proof` (both hosts): the installed release on natedev and on the Mac, on the same capture. Scenarios: warm with no change (under 1 s), warm after one commit (under 3 s), one ticket assigned (under 3 s, `write_phase` under 0.1 s), cold (under 10 s, provisional), and ledger, decision and wide edits reported apart. At least three cold trials and twenty warm trials in fresh processes; each warm target applies to p95. Memory: 2 GiB charged and no swap on natedev; Mac RSS reported apart. A missed target goes to nate as a speed-target or design question.
 4. `s7-inventory`: each Python file in `scripts/style` that stays after S8, with its line count, test count, imports and commands, plus the measured release and each target result. Each proposed removal traces to a Rust check, a Python test that stays, or nate's removal approval.
-5. `s8-shadow`: the shadow replay. `selection_compare.py run --repo <checkout> --unit <staff unit>` runs the Python and the Rust selection on private copies of the same state and logs `same` or each difference beside the live ledger. The first replay ran 2026-12-02 (unit `cargo-liner-style`, tip 8d155ad6b): same reply, Python 26.19 s, Rust 22.39 s. The formal two days of shadow start after S7, with zero unresolved differences and coverage of the planned outcomes, on both hosts.
+5. `s8-shadow`. On 2026-12-02, the first replay used `cargo-liner-style` at tip 8d155ad6b.
+   Python and Rust returned the same reply. Python took 26.19 s. Rust took 22.39 s.
+   The two-day shadow period starts after S7. Check the planned outcomes on both hosts and resolve each difference.
 6. `s8-switch`: needs `s8-shadow` and nate's go. `next-phase` and `queue` default to the Rust selection, with a config route back to Python for the rollback window (one day unless nate sets another). Proof: normal writes and recovery on both hosts, and a rollback after a published assignment that resumes the same ticket with no duplicate.
-7. `s8-remove`: needs the rollback window and nate's removal approval. Removes the old Python selection. The adapter, ticket writers and live CLI entry points stay.
+7. `s8-remove` (item 1687). Refill and queue use Rust. Both commands refuse `selection=python`.
+   Item 1687 also removes the tool that compared Python and Rust selection.
 
 ### `syn` and reuse
 
@@ -305,7 +321,7 @@ Source: nate, 2026-12-02 18:49 EST (Studio page, item 113): split the item into 
 
 Parallel sets: 1683 with 1684; 1689 with 1683 to 1687; 1688, 1690 and 1703; 1694 with 1692 and 1693; 1695 with 1693; 1696 with 1697.
 
-Early build (proposed to the showrunner, 2026-12-02): R3 and R5a can be built before R1 behind a setting, the `membership=rust` way (nate, 2026-12-01: a setting moves only a part that Rust does completely, and each moved part is measured and compared). R3 uses `cargo style finding`, which already gives all four proofs. R5a follows R3, because ticket withdrawal uses the finding checks. R4 cannot: its files serve only the Python selection. The critical path is 1691, 1692, 1693, 1696, 2432, then 113. A Python check is removed only with nate's go. The `finding` and `ticket` settings are new keys in `config/style_reader.conf`, each `python` or `rust`, default `python`. nate approved both on 2026-12-05 14:39 EST (via dwight). That is not a go to set either one to `rust`. Item 2432 removes every python or rust setting when all parts run in Rust (nate, 2026-12-05 14:39 EST). The Rust selection runs live for at least 3 days before R1 merges.
+Early build (proposed to the showrunner, 2026-12-02): R3 and R5a can be built before R1 behind a setting, the `membership=rust` way (nate, 2026-12-01: a setting moves only a part that Rust does completely, and each moved part is measured and compared). R3 uses `cargo style finding`, which already gives all four proofs. R5a follows R3, because ticket withdrawal uses the finding checks. R4 follows the removal of Python selection. The Python ledger still uses the cache. The critical path is 1691, 1692, 1693, 1696, 2432, then 113. A Python check is removed only with nate's go. The `finding` and `ticket` settings are new keys in `config/style_reader.conf`, each `python` or `rust`, default `python`. nate approved both on 2026-12-05 14:39 EST (via dwight). That is not a go to set either one to `rust`. Item 2432 removes every python or rust setting when all parts run in Rust (nate, 2026-12-05 14:39 EST). The Rust selection runs live for at least 3 days before R1 merges.
 
 ## Milestones (messages to dwight)
 
