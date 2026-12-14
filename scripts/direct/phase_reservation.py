@@ -2416,15 +2416,14 @@ def _open_legacy_session(phase: OpenPhase, unit: staff.StaffRow, instances: dict
 
     run = phase.directory.parent.parent
     root = phase.worktree.root.resolve()
-    home = retained_phase_home(unit)
+    binding = _phase_owner_binding(unit, run)
+    base = binding["work"]["base_key"] if binding is not None else unit.current_session
+    home = Path(binding["work"]["home"]) if binding is not None else None
     if home is None and not isinstance(unit.worktree, staff.WorktreeUnfilled):
         home = unit.worktree.path
     has_recorder = (run / recorder_state.STATE_FILENAME).is_file()
     for sibling in _handoff_phases(run, instances):
         if sibling == phase.directory:
-            continue
-        name = work_name.read_work_name(sibling)
-        if not (session := work_name.legacy_session_id(name)):
             continue
         _, state = _read_located_phase_state(sibling)
         holds_reservation = _string(state.get("kind")) in HOLDS_RESERVATION
@@ -2433,7 +2432,10 @@ def _open_legacy_session(phase: OpenPhase, unit: staff.StaffRow, instances: dict
         checkout = phase_worktree_override(sibling) or home
         if checkout is None or checkout.resolve() != root:
             continue
-        if state or session_reservation(root, name) is not None:
+        name = read_phase_work_name(sibling, base, root=root)
+        if not (session := work_name.legacy_session_id(name)):
+            continue
+        if holds_reservation or (state and work_name.read_work_name(sibling)) or session_reservation(root, name) is not None:
             return session
     return ""
 
@@ -2490,7 +2492,8 @@ def _uses_explicit_claim(phase: OpenPhase, key: str, owner: staff.StaffRow | Non
 
     if work_name.has_start_time(key):
         return True
-    if not work_name.legacy_session_id(key) or work_name.read_work_name(phase.directory) != key:
+    session = work_name.legacy_session_id(key)
+    if not session or session == key or work_name.read_work_name(phase.directory) != key:
         return False
     unit = owner if owner is not None else _run_unit(phase.directory.parent.parent, staff.snapshot())
     return key in _allocated_work_names(_unit_work_names(unit))
@@ -2610,20 +2613,22 @@ def _adhoc_edit_phase(run: Path, root: Path) -> OpenPhase:
     return OpenPhase(name, phase_directory(run, name), KnownPhaseWorktree(root))
 
 
-def _require_clean_adhoc_files(root: Path, directory: Path) -> None:
+def _adhoc_files_are_clean(root: Path, directory: Path) -> bool:
     files = _read_phase_files(directory)
     if not files:
         raise StateRefused(f"{directory}: the ad hoc file list is empty")
     status = subprocess.run(
         ["git", "--literal-pathspecs", "-C", str(root), "status", "--porcelain=v1", "-z",
-         "--untracked-files=all", "--ignored=matching", "--no-renames", "--", *files],
+         "--untracked-files=all", "--no-renames", "--", *files],
         capture_output=True, check=False,
     )
     if status.returncode:
         raise StateRefused(f"{root}: Git cannot check the ad hoc files: {os.fsdecode(status.stderr).strip()}")
     if status.stdout:
         changed = [repr(os.fsdecode(entry[3:])) for entry in status.stdout.split(b"\0") if entry]
-        raise StateRefused(f"{root}: ad hoc files have uncommitted changes: {', '.join(changed)}")
+        print(f"{root}: ad hoc files have uncommitted changes: {', '.join(changed)}", file=sys.stderr)
+        return False
+    return True
 
 
 def release_adhoc_edit(run: Path, root: Path, checkpoint: str) -> str:
@@ -2662,7 +2667,8 @@ def release_adhoc_edit(run: Path, root: Path, checkpoint: str) -> str:
                 raise StateRefused(f"{root}: HEAD does not match checkpoint {checkpoint}")
             if session_reservation(root, key) != (reservation, fields["coordination_run_id"]):
                 raise StateRefused(f"{path}: the ad hoc reservation mapping changed")
-            _require_clean_adhoc_files(root, phase.directory)
+            if not _adhoc_files_are_clean(root, phase.directory):
+                return ""
             pending = {**fields, "checkpoint_commit": checkpoint}
             pending_state: dict[str, object] = {"kind": PENDING, PENDING_FIELD: pending}
             _write_state(phase.directory, pending_state)
@@ -2678,8 +2684,8 @@ def release_adhoc_edit(run: Path, root: Path, checkpoint: str) -> str:
             if (commit_id(root, "HEAD") != checkpoint
                     or session_reservation(root, key) != (reservation, fields.get("coordination_run_id"))):
                 raise StateRefused(f"{path}: HEAD or the ad hoc reservation mapping changed")
-            if kind == PENDING:
-                _require_clean_adhoc_files(root, phase.directory)
+            if kind == PENDING and not _adhoc_files_are_clean(root, phase.directory):
+                return ""
             _ = _berth(root, "release", reservation, session_key=key)
             board = _lifecycle(root, reservation)
         if board.get("status") not in CHECKPOINT_RELEASED or board.get("protected_tip") != checkpoint:

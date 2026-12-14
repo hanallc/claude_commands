@@ -12,8 +12,6 @@ import subprocess
 import sys
 from typing import cast
 
-from scripts.lib.berth_bound import BOUND_PHASE_ENVIRONMENT  # noqa: E402
-
 
 def _refuse(reason: str) -> int:
     print(json.dumps({"hookSpecificOutput": {
@@ -35,7 +33,12 @@ def decide(raw: str, *, claude: bool = False) -> int:
     except ValueError:
         return _native_claude_hook(raw) if claude else 0
     fields = cast(dict[str, object], payload) if isinstance(payload, dict) else {}
+    # Read the flag even if berth_bound fails to load.
+    bound_environment = "UNIT_BERTH_BOUND"
     try:
+        from scripts.lib.berth_bound import BOUND_PHASE_ENVIRONMENT
+
+        bound_environment = BOUND_PHASE_ENVIRONMENT
         from scripts.hooks import berth_edit_check
 
         answer = berth_edit_check.check_edit(fields, claude=claude)
@@ -43,7 +46,7 @@ def decide(raw: str, *, claude: bool = False) -> int:
         reason = f"The Berth edit check failed ({type(error).__name__}): {error}"
         if not claude:
             return _refuse(reason)
-        if os.environ.get(BOUND_PHASE_ENVIRONMENT) == "1":
+        if os.environ.get(bound_environment) == "1":
             print(reason, file=sys.stderr)
             return 2
         return _native_claude_hook(raw)

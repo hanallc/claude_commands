@@ -56,8 +56,10 @@ def has_start_time(name: str) -> bool:
 
 def legacy_session_id(name: str) -> str:
     """Read the session part of an old work name."""
+    if has_start_time(name):
+        return ""
     session, separator, work_id = name.partition(_LEGACY_SEPARATOR)
-    return session if separator and work_id and not has_start_time(name) else ""
+    return session if not separator or work_id else ""
 
 
 def legacy_work_name(session: str, directory_name: str) -> str:

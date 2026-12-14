@@ -187,6 +187,21 @@ class ClaudeBerthTests(unittest.TestCase):
                 self.assertEqual(self.decide(payload, claude=True), 7)
         self.assertEqual([(argv, raw) for argv, _, raw in self.calls], [(["hook", "pre-tool-use"], payload)] * 2)
 
+    def test_a_berth_bound_import_error_uses_the_hook_failure_rules(self) -> None:
+        self.native_status = 7
+        payload = self.payload()
+        with mock.patch.dict(sys.modules, {"scripts.lib.berth_bound": None}):
+            with mock.patch.dict(os.environ, {phase_reservation.BOUND_PHASE_ENVIRONMENT: "0"}):
+                self.assertEqual(self.decide(payload, claude=True), 7)
+            with (mock.patch.dict(os.environ, {phase_reservation.BOUND_PHASE_ENVIRONMENT: "1"}),
+                  redirect_stderr(io.StringIO()) as errors):
+                self.assertEqual(self.decide(payload, claude=True), 2)
+            with mock.patch("sys.stdout", new_callable=io.StringIO) as output:
+                self.assertEqual(self.decide(payload, claude=False), 0)
+        self.assertIn("scripts.lib.berth_bound", errors.getvalue())
+        self.assertIn('"permissionDecision": "deny"', output.getvalue())
+        self.assertEqual([(argv, raw) for argv, _, raw in self.calls], [(["hook", "pre-tool-use"], payload)])
+
     def test_the_claude_wrapper_passes_the_python_exit_status(self) -> None:
         source = Path(__file__).resolve().parents[1] / "berth" / "install" / "hooks" / "berth_pre_edit.sh"
         scripts = self.folder / "scripts"
@@ -303,19 +318,36 @@ class ClaudeBerthTests(unittest.TestCase):
             self.assertEqual(phase_reservation.main(args), 0)
         self.assertEqual(self.calls, [(["drift", "--full", "--reservation", "r1", "--json"], legacy, None)])
 
-    def test_the_adhoc_start_uses_the_open_legacy_group_in_its_checkout(self) -> None:
-        directory = phase_reservation.phase_directory(self.session_dir, "37")
-        _ = phase_reservation.enroll(directory, "37", "board_ready")
+    def record_legacy_work(self, phase: str, name: str) -> Path:
+        directory = phase_reservation.phase_directory(self.session_dir, phase)
+        _ = phase_reservation.enroll(directory, phase, "board_ready")
         _ = (directory / phase_reservation.WORKTREE_FILE).write_text(str(self.repo) + "\n")
-        _ = (directory / work_name.WORK_NAME_FILE).write_text(work_name.legacy_work_name("former-session", "37"))
+        if name:
+            _ = (directory / work_name.WORK_NAME_FILE).write_text(name)
         self.assertTrue(phase_reservation.record_active(directory, phase_reservation.Acquisition("old", "old-run", self.head)))
+        return directory
+
+    def assert_adhoc_uses_legacy_group(self, directory: Path, session: str) -> None:
         answer = phase_reservation.check_adhoc_edit(self.session_dir, self.repo, ["example.txt"], "fixture-session",
                                                    owner=self.record.rows[0])
         self.assertEqual(answer.status, phase_reservation.CLEAR)
         phase = next(phase for phase in phase_reservation.open_phases(self.session_dir) if phase.directory != directory)
-        key = work_name.legacy_work_name("former-session", phase.phase)
+        key = work_name.legacy_work_name(session, phase.phase)
         self.assertEqual(work_name.read_work_name(phase.directory), key)
         self.assertEqual([(call[0][0], call[1]) for call in self.calls], [("claim", key), ("check", key)])
+
+    def test_the_adhoc_start_uses_the_open_legacy_group_in_its_checkout(self) -> None:
+        directory = self.record_legacy_work("37", work_name.legacy_work_name("former-session", "37"))
+        self.assert_adhoc_uses_legacy_group(directory, "former-session")
+
+    def test_the_adhoc_start_uses_a_saved_bare_session_key(self) -> None:
+        directory = self.record_legacy_work("37", "former-session")
+        phase_reservation.committed(directory, self.head, repo=self.repo)
+        self.assert_adhoc_uses_legacy_group(directory, "former-session")
+
+    def test_the_adhoc_start_uses_active_legacy_work_without_a_saved_name(self) -> None:
+        directory = self.record_legacy_work("22", "")
+        self.assert_adhoc_uses_legacy_group(directory, self.record.rows[0].current_session)
 
     def test_the_checkpoint_releases_adhoc_edits_and_removes_the_name_from_history(self) -> None:
         self.assertEqual(self.decide(self.payload(), claude=True), 0)
@@ -368,10 +400,24 @@ class ClaudeBerthTests(unittest.TestCase):
                     _ = subprocess.run(["git", "-C", str(self.repo), "add", "example.txt"], check=True)
                 with (mock.patch.object(staff, "caller_identity", return_value="fixture-session"),
                       redirect_stderr(io.StringIO()) as errors):
-                    self.assertEqual(phase_reservation.main(args), 2)
+                    self.assertEqual(phase_reservation.main(args), 0)
                 self.assertIn("ad hoc files have uncommitted changes: 'example.txt'", errors.getvalue())
                 self.assertEqual(phase_reservation.read_state(phase.directory)["kind"], kind)
         self.assertNotIn("release", [argv[0] for argv, _, _ in self.calls])
+
+    def test_ignored_adhoc_files_allow_checkpoint_release(self) -> None:
+        self.assertEqual(self.decide(self.payload(), claude=True), 0)
+        phase, = phase_reservation.open_phases(self.session_dir)
+        name = work_name.read_work_name(phase.directory)
+        self.map_reservation(name)
+        _ = (self.repo / ".git" / "info" / "exclude").write_text("example.txt\n")
+        _ = (self.repo / "example.txt").write_text("Ignored work.\n")
+        args = ["release-adhoc-edit", "--session-dir", str(self.session_dir), "--repo", str(self.repo),
+                "--commit", self.head]
+        with mock.patch.object(staff, "caller_identity", return_value="fixture-session"):
+            self.assertEqual(phase_reservation.main(args), 0)
+        self.assertEqual([key for argv, key, _ in self.calls if argv[0] == "release"], [name])
+        self.assertEqual(phase_reservation.open_phases(self.session_dir), [])
 
     def test_a_standalone_repository_uses_its_own_integration_target(self) -> None:
         other = self.folder / "production"

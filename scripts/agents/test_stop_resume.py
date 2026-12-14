@@ -49,6 +49,7 @@ from scripts.agents import (code_mode, member_account, member_launch, producer_c
 from scripts.lib import (agent_program, atomic_file, autocompact, build_folders, conf, limit_stops, lock_holder, models_registry, operation_deadline,
                          process_start, process_stop, unit_runs)
 from scripts.lib.conf_fixture import TEST_CONFIG_DEFAULTS, write_session_retries_fixture
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.transcript_test_support import compressed_copy
 from scripts.lib.fixture_test_support import FixtureConfiguration, set_up_fixture
 from scripts.herdr import worker_panes
@@ -11176,7 +11177,7 @@ class MoveNowTests(unittest.TestCase):
 
             def conversation(identity: str, _kind: str) -> herdr.LiveConversation:
                 if identity == first:
-                    _ = second_prepared.wait()
+                    self.assertTrue(second_prepared.wait(TEST_HANG_GUARD_SECS))
                 return herdr.LiveConversation("claude", (sources[identity].pid,))
 
             def resume(identity: str, target: str, *_args: object) -> stop_resume.ClaudeUp:
@@ -11197,7 +11198,12 @@ class MoveNowTests(unittest.TestCase):
         first, second = str(uuid4()), str(uuid4())
         operation = uuid4().hex
         signals: list[int] = []
-        first_signal_or_exit, second_signal_or_exit = Event(), Event()
+        first_signal_or_exit = Event()
+        events = iter((first_signal_or_exit,))
+
+        def make_event() -> Event:
+            event = next(events, None)
+            return Event() if event is None else event
 
         def resume(identity: str, target: str, *_args: object) -> stop_resume.ClaudeUp:
             progress = moves.read_tracked_move(operation).progress
@@ -11216,8 +11222,7 @@ class MoveNowTests(unittest.TestCase):
 
             _ = stack.enter_context(patch.object(stop_resume, "running_on_account", new=source))
             _ = stack.enter_context(patch.object(stop_resume, "_resume_move", new=resume))
-            _ = stack.enter_context(patch.object(stop_resume, "Event",
-                side_effect=[first_signal_or_exit, second_signal_or_exit]))
+            _ = stack.enter_context(patch.object(stop_resume, "Event", new=make_event))
             wait = stack.enter_context(patch.object(first_signal_or_exit, "wait",
                 side_effect=RuntimeError("fixture failed after submit")))
             results = stop_resume.move_sessions([first, second], "claude3", why="weekly limit", cause="auto",
