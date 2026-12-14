@@ -133,8 +133,7 @@ class NativeHookEntryTests(unittest.TestCase):
         report.assert_called_once_with(replace(turn_end.WorkerEvent("native-thread", reply="The work is complete."),
                                                native_stop=value), failure)
 
-    def test_a_hook_failure_notice_names_the_worker_and_the_error(self) -> None:
-        event = turn_end.WorkerEvent("native-thread", reply="The work is complete.", source_event_id="native-thread:turn-1")
+    def failure_record(self) -> SimpleNamespace:
         row = SimpleNamespace(name="test211b")
         director = SimpleNamespace(id=staff.StaffId("director-id"))
 
@@ -144,12 +143,51 @@ class NativeHookEntryTests(unittest.TestCase):
         def parent_of(found: SimpleNamespace) -> SimpleNamespace | None:
             return director if found is row else None
 
-        record = SimpleNamespace(by_current_session=by_current_session, parent_of=parent_of)
+        return SimpleNamespace(by_current_session=by_current_session, parent_of=parent_of)
+
+    def failure_keys(self, events: list[tuple[turn_end.WorkerEvent, str]]) -> list[str]:
+        keys: list[str] = []
+        for event, error in events:
+            with (patch.object(staff, "snapshot", return_value=self.failure_record()),
+                  patch.object(turn_end, "_log_hook_event"),
+                  patch.object(send, "send", return_value=SimpleNamespace(outcome="sent", detail="")) as sent):
+                turn_end._report_hook_failure(event, OSError(error))  # pyright: ignore[reportPrivateUsage]
+            keys.append(str(cast(send.Options, sent.call_args.args[0]).key))
+        return keys
+
+    def test_a_hook_failure_without_a_source_event_id_keys_on_its_content(self) -> None:
+        # A Claude Stop input has no turn_id, so each later failure needs its own key.
+        first = turn_end.WorkerEvent("native-thread", reply="Turn one.")
+        later = turn_end.WorkerEvent("native-thread", reply="Turn nine.")
+        keys = self.failure_keys([(first, "disk full"), (first, "disk full"), (later, "disk full"), (first, "lock lost")])
+        self.assertEqual(keys[0], keys[1])
+        self.assertEqual(len(set(keys)), 3)
+        coded = turn_end.WorkerEvent("native-thread", reply="Turn one.", source_event_id="native-thread:turn-1")
+        self.assertEqual(self.failure_keys([(coded, "disk full")]), ["worker-turn-hook-failed:native-thread:native-thread:turn-1"])
+
+    def test_a_hook_failure_is_logged_when_staff_is_unreadable(self) -> None:
+        event = turn_end.WorkerEvent("native-thread", reply="The work is complete.")
+        error = "x" * 5000
+        with (patch.object(staff, "snapshot", side_effect=staff.StaffUnreadable("staff record is locked")),
+              patch.object(turn_end, "_log_hook_event") as log,
+              patch.object(send, "send") as sent,
+              redirect_stderr(io.StringIO()) as errors):
+            turn_end._report_hook_failure(event, OSError(error))  # pyright: ignore[reportPrivateUsage]
+        logged = cast(str, log.call_args.args[1])
+        self.assertEqual((log.call_args.args[0], log.call_args.args[2]), (event, "unknown"))
+        self.assertTrue(logged.startswith("turn hook failed: OSError: x"))
+        self.assertEqual(len(logged), 1600)
+        sent.assert_not_called()
+        self.assertIn("StaffUnreadable: staff record is locked", errors.getvalue())
+
+    def test_a_hook_failure_notice_names_the_worker_and_the_error(self) -> None:
+        event = turn_end.WorkerEvent("native-thread", reply="The work is complete.", source_event_id="native-thread:turn-1")
+        record = self.failure_record()
         with (patch.object(staff, "snapshot", return_value=record),
               patch.object(turn_end, "_log_hook_event") as log,
               patch.object(send, "send", return_value=SimpleNamespace(outcome="sent", detail="")) as sent):
             turn_end._report_hook_failure(event, herdr_types.HerdrFailure("agent_not_found"))  # pyright: ignore[reportPrivateUsage]
-        log.assert_called_once_with(event, "turn hook failed: HerdrFailure: agent_not_found", "test211b")
+        log.assert_called_once_with(event, "turn hook failed: HerdrFailure: agent_not_found", "unknown")
         options = cast(send.Options, sent.call_args.args[0])
         self.assertIn("director-id", repr(options.selection))
         self.assertEqual(options.text, "test211b: turn hook failed: HerdrFailure: agent_not_found")
@@ -2047,6 +2085,15 @@ class TurnEndTests(unittest.TestCase):
         probe.assert_any_call(shell.pane)
         self.assertIn("no DONE", self.case.agent.notices[-1])
         turn = self.case.reply.with_name(self.case.reply.stem + "_turn" + self.case.reply.suffix)
+        self.assertTrue(turn.read_text().strip())
+
+    def test_the_reply_stays_saved_when_a_later_call_fails(self) -> None:
+        self.case.agent.without_done = True
+        self.assertIs(self.case.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        turn = self.case.reply.with_name(self.case.reply.stem + "_turn" + self.case.reply.suffix)
+        with (patch.object(turn_end, "_friend_pending", side_effect=OSError("a later read failed")),
+              self.assertRaisesRegex(OSError, "a later read failed")):
+            _ = self.case.finish()
         self.assertTrue(turn.read_text().strip())
 
     def test_a_final_diff_event_before_the_review_reply_keeps_the_same_pass(self) -> None:

@@ -92,7 +92,10 @@ def _friend_pending(client: herdr.Herdr, state: worker_panes.WorkerPane | worker
                     row: staff.StaffRow) -> bool:
     if not isinstance(state, worker_panes.OpenWorker):
         return False
-    panes = client.panes()
+    try:
+        panes = client.panes()
+    except herdr_types.HerdrFailure:
+        return False
     tab = next((pane.get("tab_id") for pane in panes if pane["pane_id"] == state.pane), "")
     kind = "codex" if isinstance(staff.backend(row), staff.CodexBackend) else "claude"
     address = ("codex:" if kind == "codex" else "session:") + str(row.current_session)
@@ -104,13 +107,15 @@ def _friend_pending(client: herdr.Herdr, state: worker_panes.WorkerPane | worker
             if client.readiness(pane["pane_id"])["agent_status"] != herdr.AgentStatus.WORKING:
                 continue
             native = client.native_pane_process(pane["pane_id"], kind, herdr.PROGRAM_TIMEOUT_SECONDS, pane_row=pane)
-        except herdr_types.HerdrFailure:
+            backend = (staff.CodexBackend(Path(native.environment["CODEX_HOME"])) if kind == "codex"
+                       else staff.ClaudeBackend())
+            source = worker_admission.transcript_source(
+                replace(row, current_session=staff.native_id(native.current_identity)), backend)
+            prompts = [entry for entry in worker_admission.transcript_entries(source, set())
+                       if isinstance(entry, str) and entry.startswith("user:\n")]
+        except (herdr_types.HerdrFailure, KeyError, OSError, ValueError):
+            # A pane read failure makes the turn a "no DONE" turn, not a hook failure.
             continue
-        backend = (staff.CodexBackend(Path(native.environment["CODEX_HOME"])) if kind == "codex"
-                   else staff.ClaudeBackend())
-        source = worker_admission.transcript_source(replace(row, current_session=staff.native_id(native.current_identity)), backend)
-        prompts = [entry for entry in worker_admission.transcript_entries(source, set())
-                   if isinstance(entry, str) and entry.startswith("user:\n")]
         if prompts and f"--to {address} --text " in prompts[-1]:
             return True
     return False
@@ -864,27 +869,27 @@ def _report_missing_worker(event: WorkerEvent, record: staff.StaffSnapshot) -> N
 
 def _report_hook_failure(event: WorkerEvent, error: Exception) -> None:
     """Save a failed turn hook and tell the worker's director."""
-    text = " ".join(f"turn hook failed: {type(error).__name__}: {error}".splitlines())
+    text = " ".join(f"turn hook failed: {type(error).__name__}: {error}".splitlines())[:1600]
     try:
+        _log_hook_event(event, text, "unknown")
         record = staff.snapshot()
         row = record.by_current_session(event.thread_id) if event.thread_id else None
-        _log_hook_event(event, text, row.name if row is not None else "unknown")
         director = record.parent_of(row) if row is not None else None
         if row is None or director is None:
             return
-        from scripts.message import send
-
+        # A Claude Stop input and a run-finished event have no source event id.
+        source = event.source_event_id or hashlib.sha256(json.dumps((event.kind, event.reply, text)).encode()).hexdigest()
         options = send.parse(session_send.send_arguments(
             "--to", str(director.id), "--from", "worker-turn-end", "--text", f"{row.name}: {text}",
-            "--key", f"worker-turn-hook-failed:{event.thread_id}:{event.source_event_id}",
+            "--key", f"worker-turn-hook-failed:{event.thread_id}:{source}",
             "--recipient-key", f"staff:{director.id}",
             "--repeat-minutes", str(pass_notices.REPEAT_MINUTES), urgent=False,
         ))
         result = send.send(options)
         if result.outcome not in ("sent", "queued", "skipped"):
             _log_hook_event(event, f"hook failure notice failed: {result.detail}", row.name)
-    except (OSError, ValueError, staff.StaffUnreadable, staff.StaffRefused) as failure:
-        print(f"turn_end: {failure}", file=sys.stderr)
+    except Exception as failure:  # A failed report must not hide the hook failure.
+        print(f"turn_end: {text}; the report failed: {type(failure).__name__}: {failure}", file=sys.stderr)
 
 
 class WorkerByThread(Enum):
