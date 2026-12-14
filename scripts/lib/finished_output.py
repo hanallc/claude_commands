@@ -1252,6 +1252,20 @@ def staff_home_output_use(path: Path, root: Path) -> str:
         return removal_guard.single_line(error)
 
 
+def user_process_uses(prefix: str) -> tmp_sweep.ProcessUsesKnown | str:
+    """Read this user's process paths under a prefix, or why the scan failed.
+
+    The rule is the /build rule: on Linux, a process that the scan cannot read does not count.
+    """
+    from scripts.lint import tmp_sweep
+
+    uses = tmp_sweep.removal_process_paths(prefix)
+    if failure := _build_process_scan_failure(uses, ignore_unreadable=True):
+        return removal_guard.single_line(failure)
+    assert isinstance(uses, tmp_sweep.ProcessUsesKnown)
+    return uses
+
+
 def _build_process_scan_failure(uses: tmp_sweep.ProcessUsesKnown | tmp_sweep.ProcessUsesUnavailable, *,
                                 ignore_unreadable: bool) -> str:
     """Apply the unreadable process rule for this removal."""
