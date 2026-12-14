@@ -557,17 +557,18 @@ def _iso_epoch(value: str, context: str) -> float:
     return parsed.timestamp()
 
 
-def _count_plan_phases(plan_path: Path) -> dict[str, object]:
-    """Count a plan's phases by heading, classifying every form.
+def _print_unknown_phase_statuses(statuses: list[plan_history.UnknownPhaseStatus]) -> None:
+    for phase_id, word in statuses:
+        print(f"plan: phase {phase_id} has an unknown status word {word!r}; read as not finished", file=sys.stderr)
 
-    Returns done/todo/total plus any heading this could not classify. An
-    unclassifiable heading is reported, never counted by default: a miscount here
-    silently corrupts every project percentage the run reports.
-    """
+
+def _count_plan_phases(plan_path: Path) -> dict[str, object]:
+    """Count the phases in a plan and report unknown status words."""
     try:
-        phases, duplicates = plan_history.plan_phase_details(plan_path)
+        phases, duplicates, unknown_statuses = plan_history.plan_phase_details(plan_path)
     except OSError:
         return {"available": False, "reason": f"unable to read {plan_path}"}
+    _print_unknown_phase_statuses(unknown_statuses)
     done = sum(phase["done"] for phase in phases)
     todo = len(phases) - done
     total = done + todo
@@ -5814,7 +5815,7 @@ def _with_unlisted_phase(counts: dict[str, object], state: dict[str, object], co
 def _plan_lists_phase(plan: Path, phase_id: str) -> bool:
     """Return whether a numbered heading names `phase_id`."""
     try:
-        phases, _ = plan_history.plan_phase_details(plan)
+        phases = plan_history.plan_phases(plan)
     except OSError:
         return False
     return any(phase_id == phase["id"] for phase in phases)
@@ -5829,11 +5830,12 @@ def _phase_missing_from_plan(state: dict[str, object], phase_id: str, plan_doc: 
     if plan is None:
         return None
     try:
-        phases, _ = plan_history.plan_phase_details(plan)
+        phases, _, unknown_statuses = plan_history.plan_phase_details(plan)
     except OSError as error:
         if plan_doc:
             raise SystemExit(f"--plan-doc: cannot read plan file {plan}: {error.strerror}") from error
         return None
+    _print_unknown_phase_statuses(unknown_statuses)
     if numbered_phase and (plan_doc or phases) and not any(phase_id == phase["id"] for phase in phases):
         return plan
     return None

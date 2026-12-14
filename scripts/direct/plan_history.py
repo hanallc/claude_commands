@@ -28,17 +28,36 @@ from scripts.direct.recorder_state import STATE_FILENAME as STATE_FILENAME  # no
 # have shown; a run with enough matching samples replaces it with its own
 # measured error, so this only ever governs the first runs of a fresh history.
 DEFAULT_PERCENT_SPREAD = 10.0
-# Every phase heading in a worker plan, in all three forms it takes over a
-# plan's life. `· status: todo` and `· status: done` are the live-zone forms;
-# a shrunk or as-built phase drops the status marker and usually carries a
-# commit annotation instead. Counting on the status marker alone silently
-# ignores every already-archived phase, which is how a 67%-complete plan once
-# reported 36%. Match the `Phase <id>` heading itself and classify after.
+# Match the phase ID before reading the title and status.
 PHASE_HEADING_PATTERN = re.compile(
     rf"^(?P<hashes>#{{2,4}})[ \t]+Phase[ \t]+(?P<id>{PHASE_ID})\b(?!\.\d)(?P<rest>[^\n]*)$",
     re.MULTILINE,
 )
-PHASE_STATUS_PATTERN = re.compile(r"·[ \t]*status:[ \t]*(?P<status>todo|done)\b")
+PHASE_STATUS_DONE = {
+    "done": True,
+    "complete": True,
+    "implemented": True,
+    "merged": True,
+    "closed": True,
+    "dropped": True,
+    "replaced": True,
+    "superseded": True,
+    "folded": True,
+    "absorbed": True,
+    "moved": True,
+    "todo": False,
+    "open": False,
+    "planned": False,
+    "in progress": False,
+    "stopped": False,
+    "parked": False,
+}
+_STATUS_WORD = r"\w+(?:-\w+)*"
+_STATUS_VALUE = rf"[ \t]*(?P<first>{_STATUS_WORD})(?:[ \t]+(?P<second>{_STATUS_WORD}))?"
+PHASE_STATUS_PATTERN = re.compile(rf"·[ \t]*status:{_STATUS_VALUE}", re.IGNORECASE)
+PHASE_BODY_STATUS_PATTERN = re.compile(
+    rf"^[ \t]*(?:[-*][ \t]+)?\*\*Status:\*\*{_STATUS_VALUE}", re.IGNORECASE | re.MULTILINE,
+)
 # `### Phase 12 Review` is a section within a phase.
 # A phase heading needs a status marker or a separator followed by a title.
 PHASE_TITLE_SEPARATOR = re.compile(r"^[ \t]*(?:(?P<dash>[—–-])|:)[ \t]*")
@@ -62,6 +81,17 @@ class PlanPhase(TypedDict):
     done: bool
     waits_for: NotRequired[str]
     depends_on: NotRequired[tuple[str, ...]]
+
+
+class UnknownPhaseStatus(NamedTuple):
+    phase_id: str
+    word: str
+
+
+class PlanPhaseDetails(NamedTuple):
+    phases: list[PlanPhase]
+    duplicates: list[str]
+    unknown_statuses: list[UnknownPhaseStatus]
 
 
 class EtaBand(NamedTuple):
@@ -94,7 +124,7 @@ class HistorySnapshot:
 
     record: staff.StaffSnapshot
     histories: dict[Path, CompleteRunHistory | IncompleteRunHistory] = field(default_factory=dict)
-    plans: dict[Path, tuple[list[PlanPhase], list[str]]] = field(default_factory=dict)
+    plans: dict[Path, PlanPhaseDetails] = field(default_factory=dict)
 
     @cached_property
     def starts(self) -> list[tuple[Path, dict[str, object]]]:
@@ -200,8 +230,19 @@ def _fenced_ranges(text: str) -> list[range]:
     return [range(match.start(), match.end()) for match in MARKDOWN_FENCE_PATTERN.finditer(text)]
 
 
-def plan_phase_details(plan_path: Path) -> tuple[list[PlanPhase], list[str]]:
-    """Read phase headings and their recorded waits from one plan read."""
+def _status_word(status: re.Match[str]) -> str:
+    """Return the first status word or a known two-word status."""
+    first = status["first"].casefold()
+    second = status["second"]
+    if second is not None:
+        pair = f"{first} {second.casefold()}"
+        if pair in PHASE_STATUS_DONE:
+            return pair
+    return first
+
+
+def plan_phase_details(plan_path: Path) -> PlanPhaseDetails:
+    """Read phase headings, status, and fields from a plan."""
     snapshot = _history_snapshot.get()
     if isinstance(snapshot, HistorySnapshot) and plan_path in snapshot.plans:
         return snapshot.plans[plan_path]
@@ -209,6 +250,7 @@ def plan_phase_details(plan_path: Path) -> tuple[list[PlanPhase], list[str]]:
     phases: list[PlanPhase] = []
     seen: set[str] = set()
     duplicates: list[str] = []
+    unknown_statuses: list[UnknownPhaseStatus] = []
     fenced_ranges = _fenced_ranges(text)
     headings = [
         match for match in PHASE_HEADING_PATTERN.finditer(text)
@@ -232,13 +274,22 @@ def plan_phase_details(plan_path: Path) -> tuple[list[PlanPhase], list[str]]:
             "",
             title_text,
         ).strip()
-        # An as-built heading has a dash and no status marker.
+        section_end = headings[index + 1].start() if index + 1 < len(headings) else len(text)
         if status_match is None:
+            status_match = next((
+                body_status for body_status in PHASE_BODY_STATUS_PATTERN.finditer(text, match.end(), section_end)
+                if not any(body_status.start() in fence for fence in fenced_ranges)
+            ), None)
+        if status_match is None:
+            # An as-built heading has a dash and no recorded status.
             done = separator is not None and separator["dash"] is not None
         else:
-            done = status_match["status"] == "done"
+            word = _status_word(status_match)
+            done = PHASE_STATUS_DONE.get(word, False)
+            if word not in PHASE_STATUS_DONE:
+                unknown_statuses.append(UnknownPhaseStatus(identifier, word))
         phase = PlanPhase(id=identifier, title=title, done=done)
-        section = text[match.end():headings[index + 1].start() if index + 1 < len(headings) else len(text)]
+        section = text[match.end():section_end]
         waits = re.search(r"(?im)^[ \t]*(?:[-*][ \t]+)?\*\*Waits for:\*\*[ \t]*(.+)$", section)
         depends = re.search(r"(?im)^[ \t]*(?:[-*][ \t]+)?\*\*Depends on:\*\*[ \t]*(.+)$", section)
         if waits:
@@ -246,15 +297,15 @@ def plan_phase_details(plan_path: Path) -> tuple[list[PlanPhase], list[str]]:
         if depends:
             phase["depends_on"] = tuple(re.findall(rf"(?<![\w.]){PHASE_ID}\b(?!\.\d)", depends.group(1)))
         phases.append(phase)
+    details = PlanPhaseDetails(phases, duplicates, unknown_statuses)
     if isinstance(snapshot, HistorySnapshot):
-        snapshot.plans[plan_path] = (phases, duplicates)
-    return phases, duplicates
+        snapshot.plans[plan_path] = details
+    return details
 
 
 def plan_phases(plan_path: Path) -> list[PlanPhase]:
     """Return the plan's unique phase headings in document order."""
-    phases, _ = plan_phase_details(plan_path)
-    return phases
+    return plan_phase_details(plan_path).phases
 
 
 def run_started_event(path: Path) -> dict[str, object] | None:
