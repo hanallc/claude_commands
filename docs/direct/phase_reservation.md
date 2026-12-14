@@ -17,7 +17,9 @@ Use `--staff-file <file>` to read the owners from a copied staff record.
 Repeat `--session-dir` for more runs.
 Verify the output on a copy, then add `--apply` to save the names.
 Open legacy work keeps its name until release.
-The command reports an ambiguous bare mapping and saves separate verified phase names.
+The command skips phases with missing checkouts and prints their paths.
+It reports each refusal and continues with the other phases.
+It exits with status 2 if any phase was refused.
 
 Persist exactly one tagged `PhaseReservationState` for each open
 phase at `${PHASE_DIR}/delegated_phase_reservation_state.json`. A script verb

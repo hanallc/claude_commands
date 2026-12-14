@@ -456,7 +456,19 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                 with self.assertRaisesRegex(checkpoint_gate.Stop, r"checkpoint\.jsonl: .*unreadable checkpoint records"):
                     _ = merge_checkpoint.merge(request, save_delivery=False)
                 merge.assert_not_called()
+                second_event = clean_history.replace('"old-instance"', '"new-instance"')
+                _ = history.write_text(clean_history + second_event)
+                with self.assertRaisesRegex(checkpoint_gate.Stop, "more than one phase instance recorded checkpoint"):
+                    _ = merge_checkpoint.merge(request, save_delivery=False)
+                merge.assert_not_called()
                 _ = history.write_text(clean_history)
+                archive = directory / phase_reservation.INSTANCE_NAMES_DIR
+                parked = archive.with_name("parked-names")
+                _ = archive.rename(parked)
+                with self.assertRaisesRegex(checkpoint_gate.Stop, "no saved Berth name for phase instance old-instance"):
+                    _ = merge_checkpoint.merge(request, save_delivery=False)
+                merge.assert_not_called()
+                _ = parked.rename(archive)
                 _ = merge_checkpoint.merge(request, save_delivery=False)
             merge.assert_called_once()
             self.assertEqual(cast(object, merge.call_args.kwargs["berth_session"]), earlier_key)

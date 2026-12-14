@@ -275,6 +275,45 @@ class WorktreeAttributionTests(unittest.TestCase):
             self.assertEqual(phase_reservation.main(args), 0)
         self.assertEqual(work_name.read_work_name(directory), old)
 
+    def test_migrate_skips_a_missing_checkout_and_saves_the_next_phase(self) -> None:
+        first, second = self.phases({"1": self.second, "2": self.first})
+        for phase in (first, second):
+            (phase.directory / work_name.WORK_NAME_FILE).unlink()
+            _ = phase_reservation.enroll(phase.directory, phase.phase, "board_ready")
+        head = phase_reservation.commit_id(self.second, "HEAD")
+        self.assertTrue(phase_reservation.record_active(first.directory, phase_reservation.Acquisition("r1", "c1", head)))
+        _ = subprocess.run(["git", "-C", str(self.main), "worktree", "remove", str(self.second)],
+                           check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+        args = ["migrate-work-names", "--session-dir", str(self.session), "--apply"]
+        with (contextlib.redirect_stdout(io.StringIO()) as output,
+              contextlib.redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(phase_reservation.main(args), 0, errors.getvalue())
+        self.assertEqual(output.getvalue().splitlines()[0], f"{first.directory}: skipped missing checkout {self.second}")
+        self.assertEqual(errors.getvalue(), "")
+        self.assertEqual(work_name.read_work_name(first.directory), "")
+        self.assertTrue(work_name.read_work_name(second.directory))
+
+    def test_migrate_reports_a_refused_phase_and_saves_its_sibling(self) -> None:
+        first, second = self.phases({"1": self.first, "2": self.first})
+        for phase in (first, second):
+            (phase.directory / work_name.WORK_NAME_FILE).unlink()
+            _ = phase_reservation.enroll(phase.directory, phase.phase, "board_ready")
+        head = phase_reservation.commit_id(self.first, "HEAD")
+        self.assertTrue(phase_reservation.record_active(first.directory, phase_reservation.Acquisition("r1", "c1", head)))
+        ledger = self.main / ".git" / phase_reservation.LEDGER_DIRECTORY
+        ledger.mkdir()
+        _ = (ledger / phase_reservation.SESSION_MAP_FILE).write_text(json.dumps({"identities": {
+            name: {"reservation_id": "r1", "coordination_run_id": "c1"} for name in ("old-one", "old-two")
+        }}))
+        args = ["migrate-work-names", "--session-dir", str(self.session), "--apply"]
+        with (contextlib.redirect_stdout(io.StringIO()),
+              contextlib.redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(phase_reservation.main(args), 2)
+        self.assertIn(f"{first.directory}: migration refused:", errors.getvalue())
+        self.assertIn("several keys name reservation r1", errors.getvalue())
+        self.assertEqual(work_name.read_work_name(first.directory), "")
+        self.assertTrue(work_name.read_work_name(second.directory))
+
     def test_migrate_matches_a_bare_mapping_only_to_one_open_phase(self) -> None:
         from scripts.lib import berth_board
 

@@ -1632,7 +1632,10 @@ def _checkpoint_work(request: MergeRequest, owner: staff.StaffRow) -> phase_rese
             raise phase_reservation.StateRefused(f"{history}: checkpoint {commit} has an invalid phase record")
         matches.add(phase_reservation.CheckpointWork(Path(run), request.phase, instance))
     if len(matches) > 1:
-        raise phase_reservation.StateRefused(f"{history}: more than one phase instance recorded checkpoint {commit}")
+        if (any(phase_reservation.checkpoint_has_berth_record(owner, work) for work in matches)
+                or phase_reservation.retained_checkpoint_key(owner, request.phase)):
+            raise phase_reservation.StateRefused(f"{history}: more than one phase instance recorded checkpoint {commit}")
+        return None
     return next(iter(matches), None)
 
 
@@ -1644,6 +1647,8 @@ def _checkpoint_work_name(request: MergeRequest) -> str:
     work = _checkpoint_work(request, owner)
     if work is None:
         return phase_reservation.retained_checkpoint_key(owner, request.phase)
+    if not phase_reservation.checkpoint_has_berth_record(owner, work):
+        return ""
     return phase_reservation.phase_session_for_owner(owner, work.run, work.phase, instance=work.instance)
 
 

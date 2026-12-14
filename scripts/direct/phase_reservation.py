@@ -121,6 +121,7 @@ FAILS_OPEN = frozenset({UNCONFIGURED, LEDGER_UNREADABLE})
 SESSION_ENVIRONMENT = "CARGO_BERTH_SESSION_ID"
 BOUND_PHASE_ENVIRONMENT = "UNIT_BERTH_BOUND"
 PHASE_BINDINGS = "berth-owner-bindings"
+INSTANCE_NAMES_DIR = "berth_instances"
 EDIT_WORK_PREFIX = "adhoc-edit-"
 # The engine leaves the phase unmapped when another session holds every checked path.
 LEFT_UNMAPPED = "left_unmapped"
@@ -746,8 +747,28 @@ class CheckpointWork:
     instance: str = ""
 
 
+def checkpoint_has_berth_record(owner: staff.StaffRow, work: CheckpointWork) -> bool:
+    """Distinguish Berth work records from recorder events alone."""
+    from scripts.berth import work_name
+
+    directory = phase_directory(work.run, work.phase)
+    if _phase_owner_binding(owner, work.run) is not None:
+        return True
+    for name in (work_name.WORK_NAME_FILE, INSTANCE_NAMES_DIR, STATE_FILE, BOARD_RESULT_FILE, RELEASED_FILE):
+        try:
+            _ = (directory / name).stat()
+        except FileNotFoundError:
+            continue
+        return True
+    try:
+        legacy = _object(_read_release_state(work.run / STATE_FILE))
+    except FileNotFoundError:
+        return False
+    return phase_directory_name(_state_phase(legacy)) == directory.name
+
+
 def _instance_name_directory(directory: Path, instance: str) -> Path:
-    return directory / "berth_instances" / sha256(instance.encode("utf-8")).hexdigest()
+    return directory / INSTANCE_NAMES_DIR / sha256(instance.encode("utf-8")).hexdigest()
 
 
 def _save_instance_name(directory: Path, instance: str, key: str) -> None:
@@ -2520,75 +2541,116 @@ def _legacy_mapped_name(root: Path, state: dict[str, object], preferred: str) ->
     return preferred
 
 
-def _migrate_work_names(runs: list[str], *, apply: bool, record: staff.StaffSnapshot) -> int:
+def _migration_refused(directory: Path, reason: object) -> None:
+    print(f"{directory}: migration refused: {reason}", file=sys.stderr)
+
+
+def _migrate_checkout_names(root: Path, directories: list[Path], run: Path, base: str, handoff: PhaseHandoff | None,
+                            instances: dict[str, str], *, apply: bool) -> bool:
     from scripts.berth import work_name
 
-    unresolved = False
-    for path in runs:
-        run = Path(path).resolve(strict=True)
-        owner = _run_unit(run, record)
-        binding = _phase_owner_binding(owner, run)
-        handoff = binding["work"] if binding is not None else None
-        base = handoff["base_key"] if handoff is not None else owner.current_session
-        instances = _open_phase_instances(run)
-        phases = _handoff_phases(run, instances)
-        checkouts: dict[Path, list[Path]] = {}
-        for directory in phases:
-            root = phase_worktree(directory).root.resolve()
-            checkouts.setdefault(root, []).append(directory)
-        bare_keys: dict[Path, tuple[str, str]] = {}
-        for root in checkouts:
-            bare = session_reservation(root, base)
-            if bare is None:
-                continue
-            board = berth_board.read_board(root)
-            if isinstance(board, berth_board.BoardUnavailable):
-                raise StateRefused(f"{root}: {board.reason}")
-            if any(entry.reservation_id == bare[0] and entry.lifecycle == ACTIVE
+    bare = session_reservation(root, base)
+    if bare is not None:
+        board = berth_board.read_board(root)
+        if isinstance(board, berth_board.BoardUnavailable):
+            raise StateRefused(f"{root}: {board.reason}")
+        if not any(entry.reservation_id == bare[0] and entry.lifecycle == ACTIVE
                    and entry.holder_worktree_root == root for entry in board.reservations()):
-                bare_keys[root] = bare
-        changes: list[tuple[Path, str]] = []
-        for root, directories in checkouts.items():
-            unnamed: list[tuple[Path, str, dict[str, object], bool]] = []
-            known_bare = 0
-            for directory in directories:
-                if stored := work_name.read_work_name(directory):
-                    known_bare += int(stored == base)
-                    continue
-                previous = _bound_phase(handoff, directory.name) if handoff is not None else None
-                verified = bool(previous is not None and previous["key"])
-                key = previous["key"] if previous is not None and verified else work_name.legacy_work_name(base, directory.name)
-                _, state = _read_located_phase_state(directory)
-                if not verified:
-                    key = _legacy_mapped_name(root, state, key)
-                known_bare += int(key == base)
-                unnamed.append((directory, key, state, verified))
-            bare = bare_keys.get(root)
-            ambiguous = known_bare > 1 or (bare is not None and not known_bare and len(directories) > 1)
-            if ambiguous:
-                print(f"{root}: unresolved legacy mapping for {base!r}; more than one open phase could own it",
-                      file=sys.stderr)
-                unresolved = True
-            for directory, key, state, verified in unnamed:
-                mapped = session_reservation(root, key)
-                if ambiguous and (key == base or not (verified or mapped is not None)):
-                    continue
-                if bare is not None and not known_bare and mapped is None and state.get("kind") not in HOLDS_RESERVATION:
-                    if not (ambiguous or verified):
-                        key, mapped = base, bare
-                if state or mapped is not None:
-                    changes.append((directory, key))
-        for directory, key in changes:
-            print(f"{directory / work_name.WORK_NAME_FILE} = {key!r}")
+            bare = None
+
+    unnamed: list[tuple[Path, str, dict[str, object], bool]] = []
+    bare_phases: set[Path] = set()
+    refused = False
+    for directory in directories:
+        try:
+            if stored := work_name.read_work_name(directory):
+                if stored == base:
+                    bare_phases.add(directory)
+                continue
+            previous = _bound_phase(handoff, directory.name) if handoff is not None else None
+            key = previous["key"] if previous is not None else ""
+            verified = bool(key)
+            _, state = _read_located_phase_state(directory)
+            if not verified:
+                key = _legacy_mapped_name(root, state, work_name.legacy_work_name(base, directory.name))
+            if key == base:
+                bare_phases.add(directory)
+            unnamed.append((directory, key, state, verified))
+        except (OSError, ValueError) as error:
+            _migration_refused(directory, error)
+            refused = True
+
+    ambiguous = len(bare_phases) > 1 or (bare is not None and not bare_phases and len(directories) > 1)
+    ambiguity = f"{root}: unresolved legacy mapping for {base!r}; more than one open phase could own it"
+    ambiguous_phases: set[Path] = set(bare_phases) if ambiguous else set()
+    for directory, key, state, verified in unnamed:
+        try:
+            mapped = session_reservation(root, key)
+            if ambiguous and (key == base or not (verified or mapped is not None)):
+                ambiguous_phases.add(directory)
+                continue
+            if (bare is not None and not (ambiguous or verified or bare_phases or mapped is not None)
+                    and state.get("kind") not in HOLDS_RESERVATION):
+                key, mapped = base, bare
+            if not state and mapped is None:
+                continue
             if apply:
                 with phase_lock(directory):
-                    if not work_name.read_work_name(directory) and not (directory / RELEASED_FILE).is_file():
-                        if instance := instances.get(directory.name):
-                            if _open_phase_instances(run).get(directory.name) != instance:
-                                raise StateRefused(f"{directory}: the phase instance changed during migration")
-                            _save_instance_name(directory, instance, key)
-                        write_text_atomic(directory / work_name.WORK_NAME_FILE, key + "\n")
-    return 2 if unresolved else 0
+                    if work_name.read_work_name(directory) or (directory / RELEASED_FILE).is_file():
+                        continue
+                    if instance := instances.get(directory.name):
+                        if _open_phase_instances(run).get(directory.name) != instance:
+                            raise StateRefused("the phase instance changed during migration")
+                        _save_instance_name(directory, instance, key)
+                    write_text_atomic(directory / work_name.WORK_NAME_FILE, key + "\n")
+            print(f"{directory / work_name.WORK_NAME_FILE} = {key!r}")
+        except (OSError, ValueError) as error:
+            _migration_refused(directory, error)
+            refused = True
+    if ambiguous:
+        for directory in sorted(ambiguous_phases or set(directories)):
+            _migration_refused(directory, ambiguity)
+    return refused or ambiguous
+
+
+def _migrate_work_names(runs: list[str], *, apply: bool, record: staff.StaffSnapshot) -> int:
+    refused = False
+    for path in runs:
+        try:
+            run = Path(path).resolve(strict=True)
+            owner = _run_unit(run, record)
+            binding = _phase_owner_binding(owner, run)
+            handoff = binding["work"] if binding is not None else None
+            base = handoff["base_key"] if handoff is not None else owner.current_session
+            instances = _open_phase_instances(run)
+            phases = _handoff_phases(run, instances)
+        except (OSError, ValueError) as error:
+            _migration_refused(Path(path), error)
+            refused = True
+            continue
+
+        checkouts: dict[Path, list[Path]] = {}
+        for directory in phases:
+            try:
+                root = phase_worktree(directory).root.resolve()
+                try:
+                    _ = root.stat()
+                except FileNotFoundError:
+                    print(f"{directory}: skipped missing checkout {root}")
+                    continue
+                checkouts.setdefault(root, []).append(directory)
+            except (OSError, ValueError) as error:
+                _migration_refused(directory, error)
+                refused = True
+        for root, directories in checkouts.items():
+            try:
+                if _migrate_checkout_names(root, directories, run, base, handoff, instances, apply=apply):
+                    refused = True
+            except (OSError, ValueError) as error:
+                for directory in directories:
+                    _migration_refused(directory, error)
+                refused = True
+    return 2 if refused else 0
 
 
 def _checkpoint_berth(args: argparse.Namespace, verb: str) -> int:
