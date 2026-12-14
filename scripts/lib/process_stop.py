@@ -468,7 +468,7 @@ class GateController:
         except (OSError, subprocess.SubprocessError) as error:
             raise GateControllerStopFailed(f"{self.unit}: {error}") from error
         raise GateControllerCleanupUnconfirmed(
-            f"{self.unit}: AWS cleanup is not confirmed. No cleanup receipt for {invocation}.")
+            "No cleanup receipt: the cleanup did not finish. Its cause is in the cleanup log: " + f"{self.unit}.")
 
 
 def start_gate_controller() -> bool:
@@ -486,12 +486,19 @@ def start_gate_controller() -> bool:
     return (saved or _saved_invocation(started) == invocation) and not fence.exists() and record.is_file()
 
 
-def record_gate_controller_cleanup() -> None:
+def _gate_controller_invocation() -> tuple[Path, str] | None:
     value = os.environ.get(GATE_CONTROLLER_ENV)
     if value and (record := Path(value)).is_file():
         invocation = os.environ.get("INVOCATION_ID", "")
         if not _INVOCATION_ID.fullmatch(invocation):
             raise OSError("ExecStopPost has no invocation ID")
+        return record, invocation
+    return None
+
+
+def record_gate_controller_cleanup() -> None:
+    if saved := _gate_controller_invocation():
+        record, invocation = saved
         atomic_file.write_text_atomic(record.with_suffix(".clean"), invocation + "\n", new_file_mode=0o600)
 
 

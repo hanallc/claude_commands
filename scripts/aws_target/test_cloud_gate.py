@@ -4056,7 +4056,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                         deadline = self.now + 60
                         progress = worker.request_terminations((box,), deadline)
                         self.assertEqual(progress, cloud_gate.GateTerminationProgress([box], False))
-                        self.assertTrue(worker.confirm_terminations(progress.pending, deadline))
+                        self.assertEqual(worker.confirm_terminations(progress.pending, deadline),
+                                         cloud_gate.GateTerminationProgress([], False))
                     else:
                         _ = worker.terminate(attempt, instance, owner)
                 self.assertEqual(self.fake.terminated_instances, {instance})
@@ -4072,7 +4073,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         deadline = self.now + 60
         progress = worker.request_terminations((box,), deadline)
         self.assertEqual(progress, cloud_gate.GateTerminationProgress([box], False))
-        self.assertTrue(worker.confirm_terminations(progress.pending, deadline))
+        self.assertEqual(worker.confirm_terminations(progress.pending, deadline), cloud_gate.GateTerminationProgress([], False))
         self.assertEqual(self.book.read_snapshot().gate_reservations[0].state,
                          ledger.GateTerminated(int(self.now), 'i-group', ('i-extra',)))
         saved_calls = list(self.fake.commands)
@@ -4112,12 +4113,68 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
 
         started = self.now
         with mock.patch.object(book, 'resolve_gate', wraps=close, side_effect=conflict) as resolve:
-            self.assertTrue(worker.confirm_terminations(progress.pending, deadline))
+            self.assertEqual(worker.confirm_terminations(progress.pending, deadline), cloud_gate.GateTerminationProgress([], False))
         self.assertEqual(resolve.call_count, 2)
         self.assertEqual(sum('describe-instances' in call for call in self.fake.commands), 1)
         booking = book.read_gate_booking('cleanup')
         assert booking is not None
         self.assertEqual(booking.state, ledger.GateTerminated(int(started), 'i-cleanup'))
+
+    def test_cleanup_reports_spending_changes_without_writing_the_receipt(self) -> None:
+        override_fixture_settings(self.root / 'cloud_gate.conf', 'termination_timeout_s=4\nresult_poll_s=2')
+        attempt, region = ledger.text(self.request, 'attempt'), 'fixture-region'
+        self.record_running_gate(attempt, 'm7a.8xlarge', region)
+        cloud_gate.save(self.folder / 'request.json', self.request)
+        sidecar = self.folder / 'sidecar'
+        worker = cloud_gate.GateWorker(AwsCli('fixture', region, 1, execute=self.fake), self.book,
+            self.settings, sidecar, clock=lambda: self.now, pause=self.advance)
+        unit = cloud_gate_run.gate_unit(self.folder)
+        controller = process_stop.GateController.register(unit, 10, self.folder)
+        invocation = 'a' * 32
+        arguments = ['cloud_gate', '--cleanup', str(self.folder), '--directory', str(self.state),
+                     '--sidecar', str(sidecar), '--settings', str(self.settings)]
+        with (mock.patch.dict(os.environ, {process_stop.GATE_CONTROLLER_ENV: str(controller.record),
+                                          'INVOCATION_ID': invocation}),
+              mock.patch.object(sys, 'argv', arguments), mock.patch.object(cloud_gate, 'GateWorker', return_value=worker),
+              mock.patch.object(self.book, 'resolve_gate', side_effect=ledger.SpendingInputsChanged('The bill changed')),
+              redirect_stderr(StringIO()) as errors):
+            self.assertTrue(process_stop.start_gate_controller())
+            self.assertEqual(cloud_gate.main(), 1)
+        cause = 'spending inputs changed through the cleanup deadline'
+        self.assertIn('AWS cleanup is confirmed. The booking close is pending: ' + cause + '.', errors.getvalue())
+        self.assertEqual(self.fake.terminated_instances, {'i-' + attempt})
+        self.assertEqual({path.suffix for path in self.folder.glob(f'{controller.record.stem}.*')},
+                         {'.controller', '.started'})
+        gone = process_stop.UserUnitReading(process_stop.UserUnitState.GONE, '', '')
+        with (mock.patch.object(process_stop, 'read_user_unit', return_value=gone),
+              self.assertRaises(process_stop.GateControllerCleanupUnconfirmed) as stop):
+            controller.stop()
+        self.assertEqual(str(stop.exception),
+                         'No cleanup receipt: the cleanup did not finish. Its cause is in the cleanup log: ' + f'{unit}.')
+        booking, = self.book.read_snapshot().gate_reservations
+        self.assertTrue(ledger.gate_is_open(booking))
+
+    def test_settle_reports_the_lock_wait_and_holder_at_the_deadline(self) -> None:
+        region = 'fixture-region'
+        worker = cloud_gate.GateWorker(AwsCli('fixture', region, 1, execute=self.fake), self.book,
+            self.settings, self.folder / 'sidecar', clock=lambda: self.now, pause=self.advance)
+        path = self.state / 'cost-ledger.lock'
+        with (exclusive(path), mock.patch.object(time, 'monotonic', side_effect=[0.0, 2.0, 120.4]),
+              mock.patch.object(time, 'sleep') as wait,
+              mock.patch.object(ledger, 'lock_holder', return_value=820) as holder):
+            self.assertEqual(worker.settle_gate('fixture', ledger.GateTerminated(int(self.now), 'i-fixture'),
+                ledger.GateOwnerUnknown(), self.now + 120), 'The AWS cost ledger lock remains busy after 118 s (holder PID 820)')
+        wait.assert_called_once()
+        holder.assert_called_once_with(str(path))
+
+    def test_settle_reports_the_deadline_before_it_attempts_to_close(self) -> None:
+        region = 'fixture-region'
+        worker = cloud_gate.GateWorker(AwsCli('fixture', region, 1, execute=self.fake), self.book,
+            self.settings, self.folder / 'sidecar', clock=lambda: self.now, pause=self.advance)
+        with mock.patch.object(self.book, 'resolve_gate') as close:
+            self.assertEqual(worker.settle_gate('fixture', ledger.GateTerminated(int(self.now), 'i-fixture'),
+                ledger.GateOwnerUnknown(), self.now), 'the cleanup deadline expired before the booking could close')
+        close.assert_not_called()
 
     def test_compact_cleanup_writes_receipt_during_another_gate_heartbeat(self) -> None:
         attempt = ledger.text(self.request, 'attempt')
@@ -4225,7 +4282,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         gone = process_stop.UserUnitReading(process_stop.UserUnitState.GONE, '', '')
         with mock.patch.object(process_stop, 'read_user_unit', return_value=gone), redirect_stderr(StringIO()) as errors:
             controller.stop()
-        self.assertNotIn('AWS cleanup is not confirmed', errors.getvalue())
+        self.assertEqual(errors.getvalue(), '')
         self.assertFalse(controller.record.exists())
         self.assertTrue(recorded)
         self.assertEqual(self.fake.commands, [])
@@ -4252,7 +4309,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             self.book, self.settings, self.folder / 'sidecar', clock=lambda: self.now, pause=self.advance)
         timeout = cloud_gate.settings().number('termination_timeout_s')
         with redirect_stderr(StringIO()) as errors:
-            self.assertFalse(worker.confirm_terminations((box,), self.now + timeout))
+            self.assertFalse(worker.confirm_terminations((box,), self.now + timeout).termination_confirmed)
         self.assertGreater(reads, 1)
         self.assertEqual(errors.getvalue(), f'gate cleanup: termination not confirmed in {timeout:g} s in {region}; '
                          + 'last state: shutting-down, stopping\n')
@@ -4271,7 +4328,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             self.book, self.settings, self.folder / 'sidecar', clock=lambda: self.now, pause=self.advance)
         timeout = cloud_gate.settings().number('termination_timeout_s')
         with redirect_stderr(StringIO()) as errors:
-            self.assertFalse(worker.confirm_terminations((box,), self.now + timeout))
+            self.assertFalse(worker.confirm_terminations((box,), self.now + timeout).termination_confirmed)
         self.assertIn('describe-instances: TimeoutExpired', errors.getvalue())
         self.assertIn(f'gate cleanup: termination not confirmed in {timeout:g} s in {region}; last state: unknown\n',
                       errors.getvalue())
@@ -4285,7 +4342,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             self.book, self.settings, self.folder / 'sidecar', clock=lambda: self.now, pause=self.advance)
         poll_seconds = cloud_gate.settings().number('result_poll_s')
         with redirect_stderr(StringIO()):
-            self.assertFalse(worker.confirm_terminations((box,), self.now + poll_seconds - 0.25))
+            self.assertFalse(worker.confirm_terminations((box,), self.now + poll_seconds - 0.25).termination_confirmed)
         self.assertEqual(self.fake.commands, [])
 
     def test_lost_launch_lookup_stops_with_less_than_one_poll_left(self) -> None:
@@ -6586,10 +6643,12 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         _ = self.book.reserve_gate(self.settings, ledger.GateReservation(
             'attempt', int(self.now), int(self.now) + 1200, Decimal('.8'), Decimal('.02')))
         self.book.resolve_gate('attempt', ledger.GateRunning('i-fixture'))
+        self.fake.confirm_termination = False
         worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-1', 1, execute=self.fake),
-            self.book, self.settings, self.folder / 'reservation', clock=lambda: self.now)
-        with mock.patch.object(worker, 'confirm_terminations', return_value=False):
+            self.book, self.settings, self.folder / 'reservation', clock=lambda: self.now, pause=self.advance)
+        with redirect_stderr(StringIO()) as errors:
             self.assertFalse(aws_trial.cleanup_trial(self.folder, worker))
+        self.assertIn('termination not confirmed', errors.getvalue())
         self.assertIsInstance(self.book.read_snapshot().gate_reservations[0].state, ledger.GateRunning)
 
     def test_trial_start_sweeps_only_expired_unresolved_trials(self) -> None:
@@ -7997,8 +8056,7 @@ print('200', end='')
         with redirect_stderr(errors), mock.patch.object(cloud_gate_run, 'time', wraps=time, sleep=sleep):
             self.assertIsInstance(run(begin('after-cleanup'), reconcile), cloud_gate.CloudDeclined)
         sleep.assert_called_once()
-        self.assertIn(f'{cloud_gate_run.gate_unit(folder)}: AWS cleanup is not confirmed. No cleanup receipt for {invocation}.',
-                      errors.getvalue())
+        self.assertIn(f'Its cause is in the cleanup log: {cloud_gate_run.gate_unit(folder)}.', errors.getvalue())
         self.assertNotIn('ExecStopPost', errors.getvalue())
         self.assertEqual(earlier.journal.read().state, 'launch ended')
         self.assertEqual(calls, ['cleanup', 'second cleanup', 'cleanup', 'worker'])
@@ -9295,7 +9353,7 @@ print('200', end='')
                     self.assertEqual(events, [('settle', old)])
                     self.assertEqual(self.fallback_rows()[-1]['attempt'], old.name)
                     if cleanup_result == 'no receipt':
-                        self.assertIn(f'No cleanup receipt for {invocation}.', errors.getvalue())
+                        self.assertIn(f'Its cause is in the cleanup log: {cloud_gate_run.gate_unit(old)}.', errors.getvalue())
                         self.assertNotIn('ExecStopPost', errors.getvalue())
                 events.clear()
             cleanup_result = 'confirmed'
@@ -9869,7 +9927,7 @@ print('200', end='')
               redirect_stderr(errors)):
             if result == 'collected after failure':
                 with self.assertRaisesRegex(process_stop.GateControllerCleanupUnconfirmed,
-                                            f'{unit}: AWS cleanup is not confirmed'):
+                                            f'Its cause is in the cleanup log: {unit}'):
                     _ = cloud_gate_run.run_gate_controller(command, unit, folder, stop_timeout, interrupt)
             elif result in client_status:
                 self.assertEqual(cloud_gate_run.run_gate_controller(command, unit, folder, stop_timeout, interrupt),
@@ -9888,8 +9946,9 @@ print('200', end='')
                       'replacement during stop', 'positive exit with live unit', 'zero exit with live unit') or client_interrupted:
             self.assertEqual(errors.getvalue(), '')
         else:
-            detail = 'the unit did not end' if result == 'still running' else 'AWS cleanup is not confirmed'
-            self.assertIn(f'{unit}: {detail}', errors.getvalue())
+            detail = (f'{unit}: the unit did not end' if result == 'still running'
+                      else f'Its cause is in the cleanup log: {unit}.')
+            self.assertIn(detail, errors.getvalue())
         if cleanup_runs:
             bookings = {row.attempt: row.state for row in book.read_snapshot().gate_reservations}
             for name, instance in saved_attempts.items():
@@ -10260,8 +10319,7 @@ print('200', end='')
                 self.assertEqual(outcome, cloud_gate.CloudDeclined(reason))
                 row = self.fallback_rows()[-1]
                 unit = 'cloud-gate-' + ledger.text(row, 'attempt')
-                self.assertIn(f'{unit}: AWS cleanup is not confirmed. No cleanup receipt for {invocation}.',
-                              errors.getvalue())
+                self.assertIn(f'Its cause is in the cleanup log: {unit}.', errors.getvalue())
 
         self.assert_aws_fallback_report('The scaler service has no final result', 'fixture worker refusal')
 

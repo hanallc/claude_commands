@@ -1931,8 +1931,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         if receipt:
             send.assert_called_once()
         else:
-            self.assertIn(f"{unit}: AWS cleanup is not confirmed. No cleanup receipt for {invocation}.",
-                          errors.getvalue())
+            self.assertIn(f"Its cause is in the cleanup log: {unit}.", errors.getvalue())
             self.assertNotIn("ExecStopPost", errors.getvalue())
             send.assert_not_called()
 
