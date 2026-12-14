@@ -47,7 +47,7 @@ from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
 from scripts.accounts import accounts, role_map
 from scripts.whoami import agent_accounts
-from scripts.herdr import herdr, pane_launch, worker_panes
+from scripts.herdr import foreground_test_support, herdr, pane_launch, worker_panes
 from scripts.direct import progress_history
 from scripts.agents import detached_run_process, detached_runs, worker_lifecycle
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
@@ -531,6 +531,7 @@ class PaneWorld(herdr.Herdr):
                 raise herdr_types.HerdrFailure(self.unknown[pane])
             shell = self.shells.setdefault(pane, FIXTURE_PID_BASE + len(self.shells))
             pid, name, argv = self.foreground.get(pane, (shell, "zsh", ["zsh"]))
+            foreground_test_support.write_argv(self.process_root, pid, argv, parent=shell if pid != shell else 1)
             return {"process_info": {"shell_pid": shell, "foreground_process_group_id": pid,
                                       "foreground_processes": [{"pid": pid, "name": name, "argv": argv,
                                                                 "cwd": (self.locations[pane].get("cwd", str(Path.cwd()))
@@ -4588,6 +4589,7 @@ worker.{row.id}=320000
                 info = herdr.json_object(reply["process_info"], "fixture process info")
                 info["foreground_processes"] = [{"pid": codex_pid, "name": "codex"},
                                                 {"pid": claude_pid, "name": "claude", "argv": arguments}]
+                (self.world.process_root / str(codex_pid) / "cmdline").unlink()
             return reply
 
         record = staff.snapshot()
@@ -4602,7 +4604,7 @@ worker.{row.id}=320000
         self.assertEqual(self.prompts(), [])
         self.assertNotIn(claude.id, scan.found)
         self.assertEqual(scan.unknown, [herdr.UnknownPane(
-            pane, "w1:t1", "agent argv is unavailable: herdr omitted it; /proc read ENOENT. "
+            pane, "w1:t1", "agent argv is unavailable: /proc read ENOENT. "
             + "Foreground programs are codex, claude")])
         self.assertEqual(delivery, send.Result("sent", "fixture holder"))
         holder.assert_called_once()

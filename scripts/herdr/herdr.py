@@ -58,7 +58,7 @@ from scripts.lib import claude_flags, conf, installed_tools, models_registry, op
 from scripts.lib.agent_program import is_agent_process, is_claude_process as is_claude_process, is_codex_process as is_codex_process
 from scripts.lib.agent_scope import agent_scope_command, agent_scope_prefix, agents_slice
 from scripts.lib import legacy_identity
-from scripts.lib import process_start
+from scripts.lib import process_start, process_stat
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.script_envelope import script_prompt
 from scripts.lib.transcripts import claude_transcript_candidates
@@ -4248,10 +4248,11 @@ def foreground_pane_owner(info: dict[str, object], *, for_input: bool = False
     return _foreground_pane_owner(info, for_input=for_input, message_owner=_message_proof.StrictOwnerProof.REQUIRED)
 
 
-def _foreground_pane_owner(info: dict[str, object], *, for_input: bool, message_owner: _message_proof.MessageOwnerProof
+def _foreground_pane_owner(info: dict[str, object], *, for_input: bool, message_owner: _message_proof.MessageOwnerProof,
+                           observed: list[_ForegroundObservation] | None = None,
                            ) -> ForegroundPaneAgent | NoForegroundAgent | UnprovedForegroundOwner:
     try:
-        return _prove_foreground_owner(info, for_input=for_input, message_owner=message_owner)
+        return _prove_foreground_owner(info, for_input=for_input, message_owner=message_owner, observed=observed)
     except _CodexForegroundProcessGone as error:
         if isinstance(info, _PaneProcessInfo):
             try:
@@ -4267,7 +4268,8 @@ def _foreground_pane_owner(info: dict[str, object], *, for_input: bool, message_
         return UnprovedForegroundOwner("codex", str(error))
 
 
-def _prove_foreground_owner(info: dict[str, object], *, for_input: bool, message_owner: _message_proof.MessageOwnerProof
+def _prove_foreground_owner(info: dict[str, object], *, for_input: bool, message_owner: _message_proof.MessageOwnerProof,
+                            observed: list[_ForegroundObservation] | None = None,
                             ) -> ForegroundPaneAgent | NoForegroundAgent | UnprovedForegroundOwner:
     foreground = _foreground_processes(info)
     claude: list[tuple[dict[str, object], list[str]]] = []
@@ -4276,6 +4278,8 @@ def _prove_foreground_owner(info: dict[str, object], *, for_input: bool, message
     codex_without_argv: list[_MissingForegroundArguments] = []
     for process in foreground:
         arguments = _foreground_arguments(process)
+        if observed is not None:
+            observed.append((process, arguments))
         if isinstance(arguments, _MissingForegroundArguments):
             program = _foreground_program(process)
             if program == "claude":
@@ -4382,7 +4386,9 @@ def _prove_foreground_owner(info: dict[str, object], *, for_input: bool, message
 def pane_foreground(place: HerdrPlace, info: dict[str, object]) -> ForegroundPaneAgent | ObservedEmpty | UnknownPaneOwner:
     """Read the foreground evidence before comparing it with a requested owner."""
     try:
-        owner = _foreground_pane_owner(info, for_input=False, message_owner=_message_proof.message_owner.get())
+        observed: list[_ForegroundObservation] = []
+        owner = _foreground_pane_owner(info, for_input=False, message_owner=_message_proof.message_owner.get(),
+                                       observed=observed)
         if isinstance(owner, ClaudeForegroundWithoutArgv):
             return ClaudePaneWithoutArgv(place, owner.reason, owner.pid)
         if isinstance(owner, UnprovedForegroundOwner):
@@ -4390,13 +4396,20 @@ def pane_foreground(place: HerdrPlace, info: dict[str, object]) -> ForegroundPan
         if not isinstance(owner, NoForegroundAgent):
             return owner
         shell, group = _pane_process_ids(info, "empty pane")
-        foreground = _foreground_processes(info)
         shell_programs = {"sh", "bash", "zsh", "dash", "fish", "ksh", "ash", "csh", "tcsh", "nu", "xonsh", "elvish"}
-        processes = tuple(NonAgentForegroundProcess(_foreground_pid(process), _foreground_program(process))
-                          for process in foreground)
+        processes = tuple(NonAgentForegroundProcess(_foreground_pid(process), _foreground_program(process, arguments))
+                          for process, arguments in observed)
         holders = tuple(process for process in processes
                         if process.pid != shell or process.command.lstrip("-") not in shell_programs)
         if group == shell and len(processes) == 1 and not holders:
+            if _platform() == "linux":
+                arguments = observed[0][1]
+                if isinstance(arguments, _MissingForegroundArguments):
+                    return PaneShellNotProvedIdle(place, arguments.reason(), shell)
+                command = Path(arguments[0]).name.lstrip("-")
+                if command not in shell_programs:
+                    return PaneWithNonAgentForeground(place, "no foreground agent", shell,
+                                                      (NonAgentForegroundProcess(shell, command),))
             return ObservedEmpty(place, shell)
         if holders:
             return PaneWithNonAgentForeground(place, "no foreground agent", shell, holders)
@@ -4467,12 +4480,13 @@ def foreground_pane_conversation(
     return pane_launch.ProvedPaneConversation(native.current_identity, owner.kind, owner.pid)
 
 
-def _foreground_program(process: dict[str, object]) -> str:
+def _foreground_program(process: dict[str, object], arguments: _ForegroundArguments | None = None) -> str:
     name = process.get("name")
     if isinstance(name, str) and name:
         return Path(name).name or "unknown"
-    arguments = _reported_foreground_arguments(process)
-    return Path(arguments[0]).name if arguments else "unknown"
+    if arguments is None:
+        arguments = _foreground_arguments(process)
+    return Path(arguments[0]).name if isinstance(arguments, list) else "unknown"
 
 
 @dataclass(frozen=True)
@@ -6178,24 +6192,26 @@ class _MissingForegroundArguments:
     proc_detail: str = ""
 
     def reason(self, message: str = "agent argv is unavailable") -> str:
-        return f"{message}: herdr omitted it; {self.proc_detail}" if self.proc_detail else message
+        return f"{message}: {self.proc_detail}" if self.proc_detail else message
 
 
-def _foreground_arguments(process: dict[str, object]) -> list[str] | _MissingForegroundArguments:
-    """Read omitted Linux arguments only while the process start stays the same."""
-    arguments = _reported_foreground_arguments(process)
-    if arguments:
-        return arguments
+type _ForegroundArguments = list[str] | _MissingForegroundArguments
+type _ForegroundObservation = tuple[dict[str, object], _ForegroundArguments]
+
+
+def _foreground_arguments(process: dict[str, object]) -> _ForegroundArguments:
+    """Read Linux arguments only if the process start stays the same."""
     if _platform() != "linux":
-        return _MissingForegroundArguments(process)
+        return _reported_foreground_arguments(process) or _MissingForegroundArguments(process)
     try:
         pid = _foreground_pid(process)
     except HerdrFailure:
         return _MissingForegroundArguments(process)
     try:
-        start = int(_linux_process_stat(pid)[19])
-        raw = (proc_root() / str(pid) / "cmdline").read_bytes()
-        end = int(_linux_process_stat(pid)[19])
+        root = proc_root()
+        start = int(process_stat.process_fields(pid, root)[19])
+        raw = (root / str(pid) / "cmdline").read_bytes()
+        end = int(process_stat.process_fields(pid, root)[19])
     except OSError as error:
         name = errno.errorcode.get(error.errno or 0, "failed")
         return _MissingForegroundArguments(process, f"/proc read {name}")
