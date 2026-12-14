@@ -334,6 +334,7 @@ class GateProduction(Production):
     showrunner: Production
     start_tip: str
     shared_gate: bool
+    output: Path  # The build folder that the gate checkout's target links to.
     checkout_notice_attempts: set[str] = field(default_factory=set, init=False, repr=False, compare=False)
     pending_checkout_notices: list[str] = field(default_factory=list, init=False, repr=False, compare=False)
 
@@ -621,8 +622,10 @@ def open_gate_checkout(production: Production, record: staff.StaffSnapshot | Non
         _ = good(git(source, "worktree", "unlock", str(checkout)), "gate checkout")
     if reason:
         intent.unlink()
+    output = build_folders.output_path(build_folders.repo_word(source), owner_name, "gate")
     return GateProduction(production.doc, production.name, production.merge_branch, checkout,
                           production.log, production.zone, production.owner, production, start_tip, merge_unit is not None,
+                          output,
                           enrolled_main=production.enrolled_main)
 
 
@@ -639,6 +642,12 @@ def start_gate_checkout(production: GateProduction, published_tip: str) -> None:
     _ = good(git(checkout, "checkout", "--detach", "--force", "--no-recurse-submodules", production.start_tip),
              "gate checkout")
     _ = good(git(checkout, "clean", "-ffdx"), "gate checkout")
+    # The clean removes the target link; Cargo writes to the build disk only through the link.
+    try:
+        worktrees.ensure_target_link(checkout, production.output, save_existing=False)
+    except (OSError, ValueError) as error:
+        raise checkpoint_gate.Stop("gate checkout", "failed", f"target link: {error}",
+                                   "the showrunner will inspect the gate checkout") from error
     if not batch_ancestor(checkout, published_tip, production.start_tip):
         _ = good(git(checkout, "merge", "--ff-only", "--no-autostash", published_tip), "gate checkout")
     checkpoint_gate.report("gate checkout", "ok", f"{checkout} starts at {production.start_tip}")
