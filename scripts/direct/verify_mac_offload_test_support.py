@@ -51,6 +51,7 @@ _REACHABLE_SSH_STUB = b'''#!/bin/sh
 for command do :; done
 case "$command" in
     *'mac_queue_run.py hold-offload-folder '*) exec "${0%/*}/fixed-folder-holder" "$command" ;;
+    *'select_leftovers()'*"printf 'leftovers=%s\\nrc=0\\n'"*) printf 'leftovers=0\\nrc=0\\n'; exit 0 ;;
 esac
 printf "free_gib=1000\\nhost=test-mac\\nrc=0\\n"
 '''
