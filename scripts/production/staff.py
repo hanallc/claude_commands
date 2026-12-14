@@ -49,7 +49,7 @@ from scripts.agents.staff_record import (
     retain_local_staff_read as retain_local_staff_read,
 )
 from scripts.lib import git_files, ssh_text
-from scripts.production.development_roles import is_test_role
+from scripts.production.development_roles import base_kind, is_test_role
 
 # The status line imports this module on each refresh. Defer imports for other paths.
 if TYPE_CHECKING:
@@ -971,7 +971,8 @@ class StaffRow:
     def to_json(self) -> dict[str, object]:
         value: dict[str, object] = {**self.unknown_fields, "id": self.id, "kind": self.kind, "name": self.name, "parent": self.parent.id if isinstance(self.parent, ReportsTo) else None, "current_session": self.current_session}
         _ = value.pop("unit_type", None)
-        if self.kind == "unit":
+        role = base_kind(self.kind)
+        if role == "unit":
             if not isinstance(self.unit_type, UnitDetails) or self.unit_type.value not in UNIT_TYPES:
                 raise StaffRefused("unit requires valid unit_type details")
             value["unit_type"] = self.unit_type.value
@@ -993,7 +994,7 @@ class StaffRow:
             value["doc"] = {**self.doc.unknown_fields, "machine": self.doc.machine, "path": str(self.doc.path),
                             "state": "live" if isinstance(self.doc, LiveDoc) else "wrapped"}
         if isinstance(self.showrunner_log, ShowrunnerLog):
-            if self.kind != "showrunner":
+            if role != "showrunner":
                 raise StaffRefused(f"{self.kind} cannot hold showrunner_log")
             value["showrunner_log"] = self.showrunner_log.path.as_posix()
         if isinstance(self.paused, Paused):
@@ -1013,7 +1014,7 @@ class StaffRow:
         if isinstance(self.design_claim, DesignWorkerClaim):
             value["design_claim"] = str(self.design_claim)
         if isinstance(self.code_mode, CodeMode):
-            if self.kind not in {"unit", "showrunner"}:
+            if role not in {"unit", "showrunner"}:
                 raise StaffRefused(f"{self.kind} cannot hold code_mode")
             value["code_mode"] = True
         if self.duties or self.unknown_duties:
@@ -1045,7 +1046,7 @@ class StaffRow:
             raise StaffUnreadable(str(error)) from error
         fields = cast(dict[str, object], value)
         staff_id, kind, name, parent = checked["id"], checked["kind"], checked["name"], checked["parent"]
-        unit_type = UnitDetails(checked.get("unit_type", "direct")) if kind == "unit" else NotUnit()
+        unit_type = UnitDetails(checked.get("unit_type", "direct")) if base_kind(kind) == "unit" else NotUnit()
         current = checked.get("current_session", staff_id)
         run = checked.get("run")
         role, home = fields.get("role"), fields.get("home")
@@ -2280,7 +2281,17 @@ def operation() -> AbstractContextManager[None]:
 
 
 def _parent_kinds(kind: Kind) -> tuple[Kind, ...]:
-    return () if kind in ("producer", "session") else ("unit", "showrunner") if kind == "worker" else ("showrunner",)
+    match kind:
+        case "producer" | "test_producer" | "session":
+            return ()
+        case "worker":
+            return ("unit", "showrunner")
+        case "test_worker":
+            return ("test_unit", "test_showrunner")
+        case "test_unit" | "test_showrunner":
+            return ("test_showrunner",)
+        case "unit" | "showrunner":
+            return ("showrunner",)
 
 
 def validate_name(kind: Kind, name: str) -> None:
@@ -2289,7 +2300,7 @@ def validate_name(kind: Kind, name: str) -> None:
         ord(character) < 32 or ord(character) == 127 for character in name
     ):
         raise StaffRefused(f"invalid short staff name: {name!r}")
-    if kind == "worker":
+    if base_kind(kind) == "worker":
         _ = WorkerName.parse(name)
     if kind == "session":
         from scripts.message.address import reserved_recipient
@@ -2339,15 +2350,16 @@ def _validate(rows: list[StaffRow], unknown_rows: Sequence[dict[str, object]] = 
         if row.current_session in sessions:
             raise StaffRefused(f"duplicate current session: {row.current_session}")
         sessions.add(row.current_session)
-        if (row.kind == "session") != isinstance(row.launch_folder, SessionLaunchFolder):
+        role = base_kind(row.kind)
+        if (role == "session") != isinstance(row.launch_folder, SessionLaunchFolder):
             raise StaffRefused(f"{row.name}: only a session has a standalone launch folder")
-        if row.kind not in ("unit", "producer") and not isinstance(row.worktree, WorktreeUnfilled):
+        if role not in ("unit", "producer") and not isinstance(row.worktree, WorktreeUnfilled):
             raise StaffRefused(f"{row.kind} cannot hold worktree")
-        if row.kind not in ("showrunner", "producer") and not isinstance(row.doc, DocUnfilled):
+        if role not in ("showrunner", "producer") and not isinstance(row.doc, DocUnfilled):
             raise StaffRefused(f"{row.kind} cannot hold doc")
-        if isinstance(row.clone_of, ProducerClone) and (row.kind != "producer" or not isinstance(row.doc, DocUnfilled)):
+        if isinstance(row.clone_of, ProducerClone) and (role != "producer" or not isinstance(row.doc, DocUnfilled)):
             raise StaffRefused(f"{row.name}: a producer clone cannot own a document")
-        if row.kind != "producer" and isinstance(row.worktree, PresentWorktree):
+        if role != "producer" and isinstance(row.worktree, PresentWorktree):
             # Two producers can start in one folder; a producer's worktree owns no path.
             location = (row.worktree.machine, row.worktree.path)
             if location in worktrees:
@@ -2364,13 +2376,13 @@ def _validate(rows: list[StaffRow], unknown_rows: Sequence[dict[str, object]] = 
         folded_names.add(folded)
         for former_name in row.former_names:
             validate_name("unit", former_name)
-        key = (row.kind, None if row.kind == "showrunner" else row.parent, row.name)
+        key = (row.kind, None if role == "showrunner" else row.parent, row.name)
         if key in names:
             raise StaffRefused(f"{row.kind} name already exists: {row.name}")
         names.add(key)
     for row in rows:
         if isinstance(row.parent, StaffRoot):
-            if row.kind not in ("showrunner", "producer", "session"):
+            if base_kind(row.kind) not in ("showrunner", "producer", "session"):
                 raise StaffRefused(f"{row.kind} {row.name} requires a parent")
         elif row.kind == "session":
             raise StaffRefused(f"{row.name}: a session cannot have a parent")
@@ -2380,6 +2392,8 @@ def _validate(rows: list[StaffRow], unknown_rows: Sequence[dict[str, object]] = 
             if (row.kind == "worker" and is_test_role(row.name) and isinstance(row.job_binding, DocumentJobBinding)
                     and parent is not None and is_test_role(parent.name)):
                 allowed = (*allowed, "producer")
+            if row.kind == "test_worker" and isinstance(row.job_binding, DocumentJobBinding):
+                allowed = (*allowed, "test_producer")
             if parent is None or parent.kind not in allowed:
                 raise StaffRefused(f"{row.kind} {row.name} requires a {' or '.join(allowed)} parent: {row.parent.id}")
     # Once a chain is checked, every later chain reaching it is already known to end.
@@ -2940,14 +2954,14 @@ def _row_by_path(rows: Sequence[StaffRow], names: str) -> StaffRow | None:
     if not all(parts) or len(parts) > len(_KINDS):
         return None
     # A root kind starts its own path.
-    roots = [row for row in rows if row.kind in ("showrunner", "producer", "session") and row.name == parts[0]]
+    roots = [row for row in rows if base_kind(row.kind) in ("showrunner", "producer", "session") and row.name == parts[0]]
     row = roots[0] if len(roots) == 1 else None
     for name in parts[1:]:
         if row is None:
             return None
         parent = row.id
         matches = [member for member in rows
-                   if member.kind != "showrunner" and member.parent == ReportsTo(parent) and member.name == name]
+                   if base_kind(member.kind) != "showrunner" and member.parent == ReportsTo(parent) and member.name == name]
         row = matches[0] if len(matches) == 1 else None
     return row
 
@@ -3629,13 +3643,14 @@ def _ensure_row(rows: list[StaffRow], kind: Kind, name: str, parent: ReportsTo |
                 expected_owner: StaffRow | None = None,
                 owner_start: NativeOwnerStart | UnprovedNativeStart = UNPROVED_NATIVE_START,
                 recover_committed: bool = False) -> StaffRow:
-    if unit_type is not None and (kind != "unit" or unit_type not in UNIT_TYPES):
+    role = base_kind(kind)
+    if unit_type is not None and (role != "unit" or unit_type not in UNIT_TYPES):
         raise StaffRefused(f"{kind}: invalid unit_type")
-    if kind not in ("unit", "producer") and not isinstance(worktree, WorktreeUnfilled):
+    if role not in ("unit", "producer") and not isinstance(worktree, WorktreeUnfilled):
         raise StaffRefused(f"{kind} cannot hold worktree")
-    if kind not in ("showrunner", "producer") and not isinstance(doc, DocUnfilled):
+    if role not in ("showrunner", "producer") and not isinstance(doc, DocUnfilled):
         raise StaffRefused(f"{kind} cannot hold doc")
-    if kind != "showrunner" and isinstance(showrunner_log, ShowrunnerLog):
+    if role != "showrunner" and isinstance(showrunner_log, ShowrunnerLog):
         raise StaffRefused(f"{kind} cannot hold showrunner_log")
     existing = next((row for row in rows
                      if (row.kind, row.name, row.parent) == (kind, name, parent)), None)
@@ -3677,7 +3692,7 @@ def _ensure_row(rows: list[StaffRow], kind: Kind, name: str, parent: ReportsTo |
         return admitted
     if expected_owner is not None:
         raise StaffRefused(f"{expected_owner.id}: owner changed")
-    if kind == "unit":
+    if role == "unit":
         validate_unit_name_for_write(name)
         require_available_name(name, rows)
     if not runtime_id:
@@ -3685,7 +3700,7 @@ def _ensure_row(rows: list[StaffRow], kind: Kind, name: str, parent: ReportsTo |
     staff_id = native_id(runtime_id)
     if _row_by_id(rows, staff_id) is not None or any(row.current_session == staff_id for row in rows):
         raise StaffRefused(f"{staff_id}: runtime identity already belongs to another member")
-    details = UnitDetails(unit_type or "direct") if kind == "unit" else NotUnit()
+    details = UnitDetails(unit_type or "direct") if role == "unit" else NotUnit()
     row = StaffRow(staff_id, kind, name, parent, worktree, doc, current_session=staff_id, unit_type=details,
                    showrunner_log=showrunner_log)
     if kind == "producer" and isinstance(owner_start, NativeOwnerStart):
@@ -7193,7 +7208,7 @@ def apply_seed(seed_input: SeedInput) -> StaffSnapshot:
                 row = _required(rows, entry.match)
                 if row.kind != entry.kind:
                     raise StaffRefused(f"seed member has the wrong kind: {row.id}")
-            elif entry.kind in ("showrunner", "producer"):
+            elif base_kind(entry.kind) in ("showrunner", "producer"):
                 row = next((row for row in rows if row.kind == entry.kind and row.name == entry.name), None)
                 if row is None:
                     row = _ensure_row(rows, entry.kind, entry.name, StaffRoot(), runtime_id=entry.runtime_id)

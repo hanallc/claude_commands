@@ -113,6 +113,31 @@ def concurrent_ensure(
             result.send((False, repr(error)))
 
 
+class StaffKindTests(StaffTestCase):
+    def test_test_kinds_round_trip_in_the_staff_file(self) -> None:
+        producer = fixture_member("test_producer", name="i1716-private-11-producer")
+        showrunner = fixture_member(
+            "test_showrunner", name="i1716-private-11-showrunner",
+            doc=staff.LiveDoc("natedev", self.root / "production.md"),
+            showrunner_log=staff.ShowrunnerLog(Path("log.md")),
+        )
+        unit = staff.ensure(
+            "test_unit", name="i1716-private-11-models", parent=staff.ReportsTo(showrunner.id),
+            worktree=staff.PresentWorktree("natedev", self.root / "unit"),
+            unit_type="merge", runtime_id=fixture_runtime_id("i1716-private-11-models"),
+        )
+        worker = fixture_member("test_worker", name="i1716-private-11-worker", parent=unit.id)
+
+        record = staff.authority_snapshot()
+        for row in (producer, showrunner, unit, worker):
+            with self.subTest(kind=row.kind):
+                self.assertEqual(record.by_id(row.id), row)
+                self.assertEqual(record.find(kind=row.kind), [row])
+        self.assertEqual(unit.unit_type, staff.UnitDetails("merge"))
+        for kind in ("producer", "showrunner", "unit", "worker"):
+            self.assertEqual(record.find(kind=kind), [])
+
+
 class NativeRuntimeIdentityTests(StaffCommandTestCase):
     def test_live_pid_without_registry_does_not_read_process_environment(self) -> None:
         pid = os.getpid()
