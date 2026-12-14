@@ -512,6 +512,7 @@ Until then `removal.mode=remove` removes in `/build` and prints `session sweep: 
 After the tests are on main and testcut passed three report runs in a row, `scripts/lint/sweep.py prove session <list> <list> <list>`
 writes `session-removal-proof.json` in the sweep state folder. It names the three removal lists; each must be in the removal list folder and hold a session row.
 `sweep.py prove old-unit <list> <list> <list>` writes the kind 3 record the same way (`scripts/lib/removal_proof.py`).
+A session record that the earlier `session_sweep.py prove` wrote has the same path and form, so it stays valid with no new prove step.
 With the record, remove mode checks each rule again: rule A under the folder lock, rule B under the Cargo locks.
 It then removes through `removal_guard.check_session`, which accepts only `<folder>` and `<folder>/<clone path>/target`.
 The walk opens each name without links and refuses a mount. A target removal refuses Git metadata.

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import shutil
 import sys
@@ -323,6 +324,19 @@ class SessionGuardTests(unittest.TestCase):
 
 
 class SessionProofRecordTests(unittest.TestCase):
+    def test_a_record_from_the_earlier_session_sweep_prove_counts(self) -> None:
+        """The record that session_sweep.py prove wrote before removal_proof.py existed stays valid, with no new prove step."""
+        home = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="session-proof-"))).resolve()
+        with mock.patch.dict(os.environ, {"HOME": str(home), cargo_output.SWEEP_STATE_ENV: str(home / "state")}):
+            self.assertFalse(session_sweep.SESSION_RULE.proved())
+            # The bytes and the path that session_sweep.record_session_proof wrote at main 7c089b0472.
+            record = home / "state" / "session-removal-proof.json"
+            record.parent.mkdir(mode=0o700)
+            names = sorted(f"sweep-{index:032x}.jsonl" for index in range(3))
+            _ = record.write_bytes((json.dumps({"removal_lists": names}) + "\n").encode())
+            self.assertEqual(session_sweep.SESSION_RULE.path(), record)
+            self.assertTrue(session_sweep.SESSION_RULE.proved())
+
     def test_the_record_needs_three_different_lists_with_session_rows(self) -> None:
         home = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="session-proof-"))).resolve()
         environment = {"HOME": str(home), cargo_output.SWEEP_STATE_ENV: str(home / "state")}
