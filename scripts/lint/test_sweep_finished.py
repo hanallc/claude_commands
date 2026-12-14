@@ -15,7 +15,7 @@ import sys
 import tempfile
 import time
 import unittest
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, nullcontext, redirect_stderr, redirect_stdout
 from functools import partial
@@ -25,6 +25,7 @@ from unittest import mock
 from uuid import uuid4
 
 from scripts.agents.remote import local_machine
+from scripts.alerts import switch
 from scripts.build_hold import cargo_folder
 from scripts.lib import checkout_safety, folder_publication
 from scripts.lib import build_copies, build_folder_lock, build_folders, conf, finished_output, git_files, machines, removal_guard
@@ -186,14 +187,16 @@ class FinishedFolderTests(unittest.TestCase):
         self.assertTrue(folder.is_dir())
 
     @unittest.skipUnless(sys.platform == "linux", "requires Linux process data")
-    def test_an_unreadable_process_of_the_current_user_keeps_the_finished_folder(self) -> None:
+    def test_an_unreadable_process_of_the_current_user_does_not_keep_the_finished_folder(self) -> None:
         folder = self.finished_output_for_removal()
         process = self.process(17, uid=os.geteuid(), cwd=Path("/"))
         with self.unreadable_cwd(process):
-            reason = finished_worktrees.remove_output(folder)
-        self.assertIn("process use scan is incomplete: pid 17", reason)
-        self.assertIn("permission denied", reason)
-        self.assertTrue(folder.is_dir())
+            scan = tmp_sweep.removal_process_paths(str(folder))
+            assert isinstance(scan, tmp_sweep.ProcessUsesKnown)
+            self.assertEqual(scan.unreadable_cwd_pids, (17,))
+            self.assertEqual(scan.unreadable_process_pids, (17,))
+            self.assertEqual(finished_worktrees.remove_output(folder), "")
+        self.assertFalse(folder.exists())
 
     def kernel_hidden_process(self, folder: Path) -> Path:
         (self.proc / "self").mkdir()
@@ -203,37 +206,79 @@ class FinishedFolderTests(unittest.TestCase):
         return process
 
     @unittest.skipUnless(sys.platform == "linux", "requires Linux process data")
-    def test_a_kernel_hidden_process_of_the_current_user_keeps_the_finished_folder(self) -> None:
+    def test_hand_check_and_removal_ignore_a_kernel_hidden_process(self) -> None:
         folder = self.finished_output_for_removal()
         process = self.kernel_hidden_process(folder)
-        with self.unreadable_cwd(process), mock.patch.object(os, "kill", return_value=None):
+        with self.unreadable_cwd(process):
             scan = tmp_sweep.removal_process_paths(str(folder))
             assert isinstance(scan, tmp_sweep.ProcessUsesKnown)
             self.assertEqual(scan.kernel_hidden, (tmp_sweep.KernelHiddenProcess(17, "fixture-capable"),))
-            reason = finished_worktrees.remove_output(folder)
-        self.assertIn("process use scan is incomplete: pid 17 (fixture-capable)", reason)
-        self.assertTrue(folder.is_dir())
-
-    @unittest.skipUnless(sys.platform == "linux", "requires Linux process data")
-    def test_sweep_does_not_list_a_folder_while_a_hidden_process_exists(self) -> None:
-        folder = self.finished_output_for_removal()
-        process = self.kernel_hidden_process(folder)
-        with (self.unreadable_cwd(process), mock.patch.object(os, "kill", return_value=None),
-              redirect_stderr(errors := io.StringIO())):
-            _ = self.sweep()
-        self.assertEqual(self.assessed, [])
-        self.assertIn("process use scan is incomplete: pid 17 (fixture-capable)", errors.getvalue())
-
-    @unittest.skipUnless(sys.platform == "linux", "requires Linux process data")
-    def test_sweep_and_removal_allow_a_folder_after_the_hidden_process_exits(self) -> None:
-        folder = self.finished_output_for_removal()
-        process = self.kernel_hidden_process(folder)
-        with (self.unreadable_cwd(process),
-              mock.patch.object(os, "kill", side_effect=ProcessLookupError("pid exited")) as probe):
-            _ = self.sweep()
-            self.assertEqual(self.assessed, [(folder, finished_output.FINISHED_REASON)])
+            with redirect_stdout(printed := io.StringIO()):
+                self.assertEqual(sweep.main(["hand-check", str(folder)]), 0)
+            self.assertIn(f"may remove {folder}", printed.getvalue())
+            self.assertTrue(folder.is_dir())
             self.assertEqual(finished_worktrees.remove_output(folder), "")
-        probe.assert_any_call(17, 0)
+        self.assertFalse(folder.exists())
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux process data")
+    def test_finished_sweep_and_hand_check_keep_a_folder_used_by_a_readable_process(self) -> None:
+        free = self.finished_output_for_removal()
+        busy = output(self.build, "busy")
+        process = self.kernel_hidden_process(free)
+        _ = self.process(18, uid=os.geteuid(), cwd=busy)
+        with self.unreadable_cwd(process):
+            _ = self.sweep()
+            with redirect_stdout(printed := io.StringIO()):
+                self.assertEqual(sweep.main(["hand-check", str(busy)]), 1)
+            self.assertIn(f"pid 18 {tmp_sweep.WORKS_IN} {busy}", printed.getvalue())
+        self.assertEqual(self.assessed, [(free, finished_output.FINISHED_REASON)])
+        self.assertTrue(busy.is_dir())
+
+    def check_sweep_ignores_unreadable_pid(self, argv: list[str]) -> None:
+        folder = self.finished_output_for_removal()
+        busy = output(self.build, "busy")
+        process = self.process(17, uid=os.geteuid(), cwd=folder)
+        _ = self.process(18, uid=os.geteuid(), cwd=busy)
+        _ = write_config_fixture(conf.path("build_folders"), "removal.mode=remove\n")
+        with (self.unreadable_cwd(process), redirect_stdout(printed := io.StringIO()),
+              mock.patch.object(sweep, "process_uses", partial(finished_output.process_uses, proc=str(self.proc)))):
+            scan = tmp_sweep.removal_process_paths(str(self.build) + os.sep)
+            assert isinstance(scan, tmp_sweep.ProcessUsesKnown)
+            self.assertEqual(scan.unreadable_process_pids, (17,))
+            self.assertEqual(sweep.main(argv), 0, printed.getvalue())
+        self.assertFalse(folder.exists(), printed.getvalue())
+        self.assertIn(f"removed {str(folder)!r}", printed.getvalue())
+        self.assertIn(f"pid 18 {tmp_sweep.WORKS_IN} {busy}", printed.getvalue())
+        self.assertTrue(busy.is_dir())
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux process data")
+    def test_system_sweep_removes_finished_output_with_unreadable_pid(self) -> None:
+        self.check_sweep_ignores_unreadable_pid(["--unused-folders"])
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux process data")
+    def test_nightly_sweep_removes_finished_output_with_unreadable_pid(self) -> None:
+        with (mock.patch.object(sweep, "_mac_switched_off", return_value=True),
+              mock.patch.object(sweep, "sweep_scratch_folders", return_value=0),
+              mock.patch.object(switch, "allowed", return_value=False)):
+            self.check_sweep_ignores_unreadable_pid(["--unused-folders", "--all-machines"])
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux process data")
+    def test_a_zombie_with_root_owned_descriptors_does_not_keep_the_folder(self) -> None:
+        folder = self.finished_output_for_removal()
+        process = self.process(17, uid=os.geteuid(), cwd=folder)
+        status = process / "status"
+        _ = status.write_text(status.read_text().replace("State:\tS", "State:\tZ"))
+        (process / "task/17").mkdir(parents=True)
+        scandir = os.scandir
+
+        def read(path: Path | str | int) -> Iterator[os.DirEntry[str]]:
+            if path in (process / "fd", str(process / "fd")):
+                raise PermissionError("the zombie fd directory is root-owned")
+            return scandir(path)
+
+        with mock.patch.object(os, "scandir", side_effect=read):
+            self.assertEqual(tmp_sweep.removal_process_paths(str(folder)), tmp_sweep.ProcessUsesKnown([]))
+            self.assertEqual(finished_worktrees.remove_output(folder), "")
         self.assertFalse(folder.exists())
 
     @unittest.skipUnless(sys.platform == "linux", "requires Linux process data")
@@ -381,32 +426,27 @@ class FinishedFolderTests(unittest.TestCase):
         self.assertIn(f"kept, not listed: {self.build}", line)
         self.assertIn("cannot read staff record", line)
 
-    def test_unreadable_process_keeps_the_expiry_batch(self) -> None:
-        _ = self.old_output()
-        _ = output(self.build, "gone")
-        scan = tmp_sweep.ProcessUsesKnown([], unreadable_process_pids=(FIRST_FIXTURE_PID,))
-        with mock.patch.object(sweep, "send_sweep_keep") as send:
-            for count, platform in enumerate(("linux", "darwin")):
-                with (self.subTest(platform=platform), mock.patch.object(sys, "platform", platform),
-                      mock.patch.object(tmp_sweep, "removal_process_paths", return_value=scan),
-                      redirect_stderr(errors := io.StringIO())):
-                    self.assertNotIn("expired build folder", self.sweep())
-                    self.assertEqual(self.assessed, [])
-                    line, = errors.getvalue().splitlines()
-                    self.assertIn("process use scan is incomplete", line)
-                    # The second run in a row that keeps the whole root sends the notice.
-                    self.assertEqual(send.call_count, count)
-
-    def test_expiry_lists_output_after_an_unreadable_process_exits(self) -> None:
+    def test_expiry_lists_build_output_but_keeps_the_numbered_copy(self) -> None:
         _, path = self.old_output()
-        (self.proc / "self").mkdir()
-        _ = (self.proc / "self/status").write_text(f"NSpid:\t{os.getpid()}\n")
+        copy = output(self.build, "1")
         scan = tmp_sweep.ProcessUsesKnown([], unreadable_process_pids=(FIRST_FIXTURE_PID,))
         with (mock.patch.object(sys, "platform", "linux"),
-              mock.patch.object(tmp_sweep, "removal_process_paths", return_value=scan),
-              mock.patch.object(os, "kill", side_effect=ProcessLookupError("pid exited")) as probe):
-            self.assertIn(f"{path} (sweep, expired build folder)", self.sweep())
-        probe.assert_called_once_with(FIRST_FIXTURE_PID, 0)
+              mock.patch.object(tmp_sweep, "removal_process_paths", return_value=scan) as read,
+              redirect_stderr(errors := io.StringIO())):
+            self.assertEqual(finished_output.unprotected_output_folders(
+                (path, copy), self.build, ignore_unreadable_for=(path,)), (path,))
+        self.assertIn(f"kept, not listed: {copy} (process use scan is incomplete", errors.getvalue())
+        read.assert_called_once()
+
+    def test_unavailable_process_table_keeps_build_output(self) -> None:
+        _, path = self.old_output()
+        _ = output(self.build, "gone")
+        with (mock.patch.object(sys, "platform", "linux"),
+              mock.patch.object(tmp_sweep, "removal_process_paths", return_value=tmp_sweep.ProcessUsesIncomplete()),
+              redirect_stderr(errors := io.StringIO())):
+            self.assertNotIn(f"{path} (sweep, expired build folder)", self.sweep())
+        self.assertEqual(self.assessed, [])
+        self.assertIn("process use scan is incomplete", errors.getvalue())
 
     def test_partial_lsof_keeps_the_expiry_batch(self) -> None:
         _ = self.old_output()

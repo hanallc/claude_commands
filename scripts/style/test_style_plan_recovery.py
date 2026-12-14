@@ -26,6 +26,26 @@ from scripts.production import staff
 
 @final
 class StylePlanTests(StylePlanFixture):
+    def test_unclassified_catalog_warns_while_classified_rules_refill(self) -> None:
+        _ = self.rule("legacy", "")
+        self.sync()
+        self.assertEqual(self.run_next(), (3, "waiting for sync\n", "unclassified: 1 rules — pull nate_style\n"))
+        read = self.rule("read")
+        self.sync()
+        self.assertEqual(self.run_next(), (0, "phase written: 1\n", "unclassified: 1 rules — pull nate_style\n"))
+        ticket, = self.ledger().ticket_open(ticket_owner_id("names"))
+        self.assertEqual(ticket["rules"], [read])
+
+    def test_board_reread_failure_keeps_the_registered_sync_wait(self) -> None:
+        _ = self.rule("read")
+        self.sync()
+        unavailable = berth_board.BoardUnavailable("second read failed")
+        with mock.patch.object(berth_board, "read_board", side_effect=[self.board(*self.sources), unavailable]):
+            result = style_plan.next_phase("names", self.plan, self.repo)
+        self.assertEqual(result, unavailable)
+        self.assertEqual([row[0] for row in self.sync_wait_rows()], [str(next(row.id for row in staff.initial_snapshot().find(kind="unit") if row.name == "names"))])
+        self.assertEqual(self.ledger().ticket_open(ticket_owner_id("names")), ())
+
     def test_refill_records_sync_wait_reason_in_ledger(self) -> None:
         _ = self.rule("read")
         self.sync()

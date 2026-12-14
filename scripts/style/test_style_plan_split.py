@@ -213,11 +213,11 @@ class StylePlanTests(StylePlanFixture):
         self.assertIn("| 0 | 0 | 2 |", table)
         self.assertEqual(result.ready + result.changed + result.structure + result.other, 2)
 
-    def test_split_uses_rank_waits_and_changed_judgments(self) -> None:
+    def decisions_with_rank_wait_and_changed_judgment(self) -> tuple[Path, style_ledger.Ledger, tuple[style_ledger.HeldFinding, ...]]:
         name_rule = self.rule("shared-name-inputs")
         type_rule = self.rule("shared-type-inputs", "tier: C\nfamily: types\ninput_scope: file\n")
         self.sync()
-        issue, findings = self.judged_findings(name_rule, tuple((path, 1, "pub fn value() {}")
+        issue, _ = self.judged_findings(name_rule, tuple((path, 1, "pub fn value() {}")
                                                               for path in self.sources[:2]))
         ledger = self.ledger()
         # The helper files each finding after hold(); site evidence consumes the current ledger row.
@@ -233,6 +233,19 @@ class StylePlanTests(StylePlanFixture):
         ledger.ticket_drop("2001")
         self.commit_files({self.sources[1]: "pub fn value() { changed(); }\n"})
         self.finish_judging()
+        return issue, ledger, findings
+
+    def test_refill_reports_rank_waits_and_changed_judgments_together(self) -> None:
+        issue, _, _ = self.decisions_with_rank_wait_and_changed_judgment()
+        with mock.patch.object(style_proposals, "proposal_command") as command:
+            _, output, errors = self.run_next()
+        self.assertEqual(errors, "")
+        self.assertIn(f"waiting: {self.sources[0]} has open types work\n", output)
+        self.assertIn(f"waiting {issue}: {self.sources[1]} changed since it was judged (1 finding)\n", output)
+        command.assert_not_called()
+
+    def test_split_uses_rank_waits_and_changed_judgments(self) -> None:
+        _, ledger, findings = self.decisions_with_rank_wait_and_changed_judgment()
         scopes: dict[rules.Family, unit_plans.PilotScope] = {"names": unit_plans.AllCrates(), "types": unit_plans.AllCrates()}
         cache = style_ledger.GitReadCache(self.repo)
         expected = {self.sources[0]: style_proposals.RankWait("names", self.sources[0], "types")}

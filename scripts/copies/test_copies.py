@@ -1998,6 +1998,23 @@ source_check_seconds=1
         self.assertFalse(capture.root.exists())
         self.assertEqual(tracked.read_text(), "new live change\n")
 
+    def test_live_capture_keeps_git_metadata_for_an_unselected_checkout(self) -> None:
+        unselected = self.base / "unselected"
+        _ = self.git(self.source, "worktree", "add", "-q", "--detach", str(unselected))
+        _ = (unselected / "private.txt").write_text("outside the selected checkout\n")
+        checkout = git_files.at(unselected)
+        registration = checkout.git_dir.relative_to(checkout.common_dir)
+        with copies.live_worktree_capture() as capture:
+            checkouts = capture.save_checkouts({self.source}, set(), self.base / "staff.json")
+            mounts = {mount.live: mount.stored for mount in checkouts.mounts}
+            self.assertEqual(set(mounts), {self.source, checkout.common_dir})
+            saved = capture.root / "before" / mounts[checkout.common_dir] / registration
+            expected = {path.relative_to(checkout.git_dir): path.read_bytes()
+                        for path in checkout.git_dir.rglob("*") if path.is_file()}
+            self.assertIn(Path("HEAD"), expected)
+            self.assertEqual({path.relative_to(saved): path.read_bytes()
+                              for path in saved.rglob("*") if path.is_file()}, expected)
+
     def test_live_capture_skips_a_registration_that_vanishes_during_copy(self) -> None:
         for stage in ("after enumeration", "before metadata read"):
             with self.subTest(stage=stage):
