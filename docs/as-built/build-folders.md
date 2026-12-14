@@ -391,6 +391,9 @@ For each output that stays whole, the sweep lists the target folder parts that n
 
 1. Kind 1: `deps/` and `.fingerprint/` of a profile whose newest build wrote `build/<package>/<hash>`. `examples/` stays.
 2. Kind 2: each finished incremental session older than the newest finished session of its crate folder. A `-working` session stays.
+3. Kind 3: each incremental crate folder and each `build/<package>/<hash>` unit whose newest mtime is older than the sweep cutoff (`folders.unused_days`).
+   The newest crate folder of each crate name and the newest unit of each package stay, also when old.
+   The crate name is the crate folder name without its last `-<hash>`. A kind 3 crate folder gets no kind 2 rows.
 
 A held Cargo lock keeps the parts of its profile with no notice.
 Each part row passes `removal_guard.RemovalGuard.check_part`: the output matches a form, and the walk to the part opens no link and crosses no mount.
@@ -399,6 +402,13 @@ In `remove` mode, `sweep.remove_listed_part` takes the output lease and its Carg
 Under the locks it checks the part rule and the fingerprint again, then removes the part.
 The build log records each removal with the cause `leftover part`.
 `LeftoverPartProofTests` in `scripts/lint/test_sweep_finished.py` proves both modes in bubblewrap.
+A kind 3 row removes only when its proof record `old-unit-removal-proof.json` exists (`target_leftovers.OLD_UNIT_RULE`, the session proof idiom below).
+Until then remove mode prints `kept <path>: kind 3 rows wait for the old-unit proof record` for each kind 3 row.
+`sweep.remove_old_unit` uses the part lock form: it takes the Cargo locks of the profile, not the output lease.
+A merge copy holds its lease for most of each day, so a kind 3 part under the lease form would never go.
+Cargo selects units and crate folders only under its locks, and the rule runs again under them.
+Under the locks it checks that no process of this user uses a path in the part (`finished_output.live_use`), then the rule and the fingerprint.
+`OldUnitProofTests` proves report mode, remove mode without the record, and remove mode with the record while the output lease is held. A held Cargo lock keeps its profile.
 A per-repository folder (`<build root>/<repo>/<machine>` for a machine with `forms.build.<machine>=per-repository`) stays whole, and the sweep lists only its parts.
 `finished_output.fixed_build_folders` names these folders. A folder in one of them is no worktree output.
 The guard accepts such a folder only as a part anchor (`Form.FIXED` in `check_part`). `check` refuses it, so no sweep removes the whole folder.
@@ -498,8 +508,9 @@ Report mode prints `kept for a manual removal list: <path> (sweep, ended session
 and `kept <path>: <reason>` for each other folder and target.
 Session rows stay report rows until the session proof record exists, as the Mac rows wait for the macOS sandbox proof.
 Until then `removal.mode=remove` removes in `/build` and prints `session sweep: report only. The session proof record is missing or invalid.`
-After the tests are on main and testcut passed three report runs in a row, `scripts/lint/session_sweep.py prove <list> <list> <list>`
+After the tests are on main and testcut passed three report runs in a row, `scripts/lint/sweep.py prove session <list> <list> <list>`
 writes `session-removal-proof.json` in the sweep state folder. It names the three removal lists; each must be in the removal list folder and hold a session row.
+`sweep.py prove old-unit <list> <list> <list>` writes the kind 3 record the same way (`scripts/lib/removal_proof.py`).
 With the record, remove mode checks each rule again: rule A under the folder lock, rule B under the Cargo locks.
 It then removes through `removal_guard.check_session`, which accepts only `<folder>` and `<folder>/<clone path>/target`.
 The walk opens each name without links and refuses a mount. A target removal refuses Git metadata.

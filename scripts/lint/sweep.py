@@ -71,7 +71,7 @@ from scripts.message import send_budget, send_result, session_send
 from scripts.message.session_send import session_send_argv
 from scripts.lib import file_lock, process_group
 from scripts.lib.file_lock import PROC_LOCKS as PROC_LOCKS
-from scripts.lib import build_folders, conf, finished_output, git_files, removal_guard, target_leftovers
+from scripts.lib import build_folders, conf, finished_output, git_files, removal_guard, removal_proof, target_leftovers
 from scripts.production import duty_alert, staff
 from scripts.worktree import finished_worktrees, worktree_records, worktrees
 from scripts.lib.display_text import display_field
@@ -2016,8 +2016,14 @@ def assess_form_folders(guard: removal_guard.RemovalGuard, plan: removal_guard.R
         finished_output.assess_whole_folder(guard, path, plan, "idle build folder", check_use=form_folder_use)
 
 
-def list_leftover_parts(outputs: Sequence[Path], plan: removal_guard.RemovalList | removal_guard.ListMode) -> int:
-    """List the kind 1 and kind 2 parts of each output that stays whole. Give the count of listed parts.
+def unused_cutoff(now: float) -> float:
+    """Give the sweep cutoff: a folder unused since this time is old (build_folders.conf folders.unused_days)."""
+    return now - conf.read_or_repository("build_folders").whole("folders.unused_days") * 86400
+
+
+def list_leftover_parts(outputs: Sequence[Path], plan: removal_guard.RemovalList | removal_guard.ListMode,
+                        cutoff: float) -> int:
+    """List the target folder parts of each output that stays whole. Give the count of listed parts.
 
     A build that holds a Cargo lock keeps the parts of its output with no notice.
     """
@@ -2030,7 +2036,7 @@ def list_leftover_parts(outputs: Sequence[Path], plan: removal_guard.RemovalList
         return 0
     listed = 0
     for output in outputs:
-        parts = target_leftovers.leftovers(output)
+        parts = target_leftovers.leftovers(output, cutoff)
         if isinstance(parts, str):
             continue
         for part in parts:
@@ -2052,10 +2058,11 @@ PART_REASONS = frozenset(kind.value for kind in target_leftovers.Kind)
 
 def remove_listed_part(row: removal_guard.ListedEntry, guard: removal_guard.RemovalGuard,
                        ) -> removal_guard.Removed | removal_guard.Kept:
-    """Remove one listed target folder part under the lease and Cargo locks of its output."""
-    on_failure = SWEEP_NOTICES.get().record_failure
+    """Remove one listed target folder part under the lease and Cargo locks of its output. Kind 3 has its own locks."""
     if row.reason not in PART_REASONS or not target_leftovers.names_part(row.path):
         return removal_guard.Kept("the row names no target folder part")
+    if row.reason == target_leftovers.Kind.OLD_UNIT.value:
+        return remove_old_unit(row, guard)
     with ExitStack() as locks:
         checked = locks.enter_context(guard.check_part(row.anchor, row.path))
         # A per-repository folder has one lease, the one its builds hold.
@@ -2067,23 +2074,56 @@ def remove_listed_part(row: removal_guard.ListedEntry, guard: removal_guard.Remo
         if reason := finished_output.form_folder_use(row.anchor, guard):
             return removal_guard.Kept(reason)
         # The rule runs again under the locks, so no build changes the newest unit or session meanwhile.
-        part = target_leftovers.locked_leftover(row.path)
+        part = target_leftovers.locked_leftover(row.path, unused_cutoff(time.time()))
         if isinstance(part, str):
             return removal_guard.Kept(part)
         row.verify(checked)
-        account = finished_output.remove_checked_entry(checked, finished_output.LeasedCargoGroup.OUTPUT_PART)
-        extent: Literal["whole", "partial"] = "partial" if account.failures else "whole"
-        if account.removed and not finished_output.record_sweep_removal(
-                str(row.path), "leftover part", account.bytes, extent, time.time()):
-            if not account.failures:
-                return removal_guard.Removed("cannot save the removal in the build log")
-            detail = "cannot save the partial removal in the build log"
-            on_failure(row.path, finished_output.SweepFailure(finished_output.SweepFailureKind.INCOMPLETE_REMOVAL, detail))
-            return removal_guard.Kept(detail)
-        if account.failures or not account.removed:
-            on_failure(row.path, finished_output.SweepFailure(finished_output.SweepFailureKind.INCOMPLETE_REMOVAL))
-            return removal_guard.Kept("removal did not complete")
-        return removal_guard.Removed()
+        return remove_checked_part(row, checked, finished_output.LeasedCargoGroup.OUTPUT_PART)
+
+
+def remove_old_unit(row: removal_guard.ListedEntry, guard: removal_guard.RemovalGuard,
+                    ) -> removal_guard.Removed | removal_guard.Kept:
+    """Remove one listed kind 3 part under the Cargo locks of its profile, not under the output lease.
+
+    A merge copy holds its lease for most of each day. Cargo selects its units and crate folders only under the
+    Cargo locks, and the part is older than folders.unused_days and is not the newest of its name.
+    """
+    if not target_leftovers.OLD_UNIT_RULE.proved():
+        return removal_guard.Kept("kind 3 rows wait for the old-unit proof record")
+    with ExitStack() as locks:
+        checked = locks.enter_context(guard.check_part(row.anchor, row.path))
+        cargo = finished_output.lock_trees([str(target_leftovers.part_profile(row.path))])
+        if isinstance(cargo, finished_output.TargetLockBusy):
+            return removal_guard.Kept(f"the Cargo lock is busy: {cargo.path}")
+        _ = locks.callback(finished_output.release, cargo.held)
+        checked.recheck()
+        if use := finished_output.live_use(row.path):
+            return removal_guard.Kept(use)
+        # The rule runs again under the locks, so no build makes the part the newest of its name meanwhile.
+        part = target_leftovers.locked_leftover(row.path, unused_cutoff(time.time()))
+        if isinstance(part, str):
+            return removal_guard.Kept(part)
+        row.verify(checked)
+        return remove_checked_part(row, checked, finished_output.LeasedCargoGroup.PROFILE_PART)
+
+
+def remove_checked_part(row: removal_guard.ListedEntry, checked: removal_guard.CheckedEntry,
+                        locks: finished_output.LeasedCargoGroup) -> removal_guard.Removed | removal_guard.Kept:
+    """Remove one checked part while the caller holds its locks, and record the removal in the build log."""
+    on_failure = SWEEP_NOTICES.get().record_failure
+    account = finished_output.remove_checked_entry(checked, locks)
+    extent: Literal["whole", "partial"] = "partial" if account.failures else "whole"
+    if account.removed and not finished_output.record_sweep_removal(
+            str(row.path), "leftover part", account.bytes, extent, time.time()):
+        if not account.failures:
+            return removal_guard.Removed("cannot save the removal in the build log")
+        detail = "cannot save the partial removal in the build log"
+        on_failure(row.path, finished_output.SweepFailure(finished_output.SweepFailureKind.INCOMPLETE_REMOVAL, detail))
+        return removal_guard.Kept(detail)
+    if account.failures or not account.removed:
+        on_failure(row.path, finished_output.SweepFailure(finished_output.SweepFailureKind.INCOMPLETE_REMOVAL))
+        return removal_guard.Kept("removal did not complete")
+    return removal_guard.Removed()
 
 
 def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.RemovalGuard,
@@ -5616,6 +5656,17 @@ def _rebuild_causes(steps: Sequence[RebuildStep], events: Sequence[SweepRemoval]
     return cold
 
 
+def prove_main(argv: list[str]) -> int:
+    """Write the proof record of a sweep rule that names the removal lists of three clean report runs."""
+    from scripts.lint import session_sweep
+
+    rules = {proof.rule: proof for proof in (session_sweep.SESSION_RULE, target_leftovers.OLD_UNIT_RULE)}
+    if len(argv) != 1 + removal_proof.PROOF_RUNS or argv[0] not in rules:
+        print(f"usage: sweep.py prove {{{','.join(sorted(rules))}}} <list> <list> <list>", file=sys.stderr)
+        return 2
+    return rules[argv[0]].record_lists([Path(name) for name in argv[1:]])
+
+
 def hand_check_main(argv: list[str]) -> int:
     """Run the sweep's checks on one typed path under the build root. Remove nothing."""
     if len(argv) != 1 or not argv[0].startswith("/"):
@@ -5637,7 +5688,7 @@ def hand_check_main(argv: list[str]) -> int:
 
 def hand_check_part(path: Path) -> int:
     """Check one typed target folder part. A part goes only when no later build reads it."""
-    part = finished_output.output_folder_use(path) or target_leftovers.typed_leftover(path)
+    part = finished_output.output_folder_use(path) or target_leftovers.typed_leftover(path, unused_cutoff(time.time()))
     if isinstance(part, str):
         print(f"keep {path}: {part}")
         return 1
@@ -5647,7 +5698,7 @@ def hand_check_part(path: Path) -> int:
 
 def list_leftovers(target: Path) -> None:
     """Print the parts of a kept target folder that no later build reads, for the owner to confirm."""
-    parts = target_leftovers.leftovers(target)
+    parts = target_leftovers.leftovers(target, unused_cutoff(time.time()))
     if isinstance(parts, str):
         print(f"no parts listed: {parts}")
         return
@@ -5984,7 +6035,7 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
                           notices: SweepNotices) -> int:
     root = build_folders.build_root()
     settings = conf.read_or_repository("build_folders")
-    cutoff = now - settings.whole("folders.unused_days") * 86400
+    cutoff = unused_cutoff(now)
     plan = removal_guard.ListMode.PRINT_ONLY if dry_run else removal_guard.RemovalList(removal_guard.Tool.BUILD)
     remove_copies = not dry_run and settings.text("removal.mode") == "remove"
     has_root = removal_guard.is_real_directory(root)
@@ -6004,7 +6055,7 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
     if isinstance(scope, finished_output.RepositorySweep):
         fixed = tuple(path for path in fixed if path.parent == root / scope.word)
     outputs = (*finished.kept_outputs, *fixed)
-    parts = list_leftover_parts(tuple(dict.fromkeys(outputs)), plan)
+    parts = list_leftover_parts(tuple(dict.fromkeys(outputs)), plan, cutoff)
     if not isinstance(plan, removal_guard.RemovalList):
         return 0
     listing = plan.publish()
@@ -6023,7 +6074,7 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
     for row in worktree_rows:
         status |= remove_finished_worktree(row)
     if session_rows.folders or session_rows.targets:
-        if session_sweep.session_removal_proved():
+        if session_sweep.SESSION_RULE.proved():
             status |= remove_session_rows(session_rows, cutoff)
         else:
             print("session sweep: report only. The session proof record is missing or invalid.")
@@ -6127,6 +6178,8 @@ def main(argv: list[str]) -> int:
         return rebuilds_main(argv[1:])
     if argv[:1] == ["hand-check"]:
         return hand_check_main(argv[1:])
+    if argv[:1] == ["prove"]:
+        return prove_main(argv[1:])
     if argv[:1] == ["--unused-folders"]:
         return unused_folders_main(argv[1:])
     if argv[:1] == [MAC_FLOOR_WORKER_FLAG]:
