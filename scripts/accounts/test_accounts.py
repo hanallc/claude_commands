@@ -2755,6 +2755,32 @@ class AccountsTests(unittest.TestCase):
             flags=["--model", "gpt-6.2-sol", "-c", 'model_reasoning_effort="medium"'],
             changes=((1, "gpt-6.2-sol", "medium"), (2, "gpt-6.2-astra", "xhigh")))
 
+    def test_codex_producer_model_uses_upkeep_evidence_when_the_footer_is_cut(self) -> None:
+        from scripts.lib import transcripts
+
+        home = self.home / ".codex1"
+        identity = "producer-session"
+        process = accounts.CodexRoleProcess(42, "idle", "fixture-start")
+        started = datetime(2026, 12, 4, tzinfo=timezone.utc)
+        path = home / "sessions" / f"rollout-{identity}.jsonl"
+        path.parent.mkdir(parents=True)
+        _ = path.write_text(json.dumps({"timestamp": started.isoformat(), "type": "turn_context",
+                                        "payload": {"model": "gpt-6.2-sol", "effort": "high"}}) + "\n")
+        recorder = accounts.WorkerModelRecorder(read_footers=True)
+        upkeep = accounts.SessionModelReader(recorder)
+        footer = ("  long producer assignment | long folder…",)
+        expected = accounts.ObservedSessionModel("gpt-6.2-sol", "high")
+        with (patch.object(upkeep, "_footer", return_value=footer),
+              patch.object(accounts, "_session_started_at", return_value=started)):
+            self.assertEqual(upkeep.codex(home, identity, process=process), expected)
+        reader = accounts.SessionModelReader()
+        with (patch.object(reader, "_footer", return_value=footer),
+              patch.object(accounts, "_read_worker_models", return_value=recorder.models),
+              patch.object(transcripts, "open_transcript", side_effect=AssertionError("render read a rollout"))):
+            self.assertEqual(reader.codex(home, identity, process=process), expected)
+            changed = replace(process, started="replacement-start")
+            self.assertIsInstance(reader.codex(home, identity, process=changed), accounts.SessionModelUnknown)
+
     def test_worker_models_share_the_transcript_search_during_upkeep(self) -> None:
         home = self.home / ".codex1"
         started = datetime(2026, 12, 4, tzinfo=timezone.utc)

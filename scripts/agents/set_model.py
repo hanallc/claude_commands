@@ -286,6 +286,10 @@ def _update_codex(client: herdr.Herdr, pane: str, terminal: str, identity: str,
             footer_mismatch = not _codex_footer_matches(footer, labels, receipt.effort)
             if not footer_mismatch:
                 return ""
+            if any(line.rstrip().endswith("…") for line in footer):
+                shown = accounts.codex_pane_models(client, pane, terminal, identity, transcript.home, footer)
+                if time.monotonic() < deadline and shown == {session_footer.ScreenModel(target.model, receipt.effort)}:
+                    return ""
             continue
         if result is CodexRolloutResult.SETTINGS_CONFLICT:
             return CodexRolloutResult.UNCONFIRMED.value
@@ -1056,7 +1060,7 @@ def _account_pane_profile(client: herdr.Herdr, pane: str, identity: str, family:
     terminal = client.command_terminal(pane)
     if family == "codex":
         footer = client.command_footer(pane, terminal, target=identity, codex=True)
-        profiles = session_footer.current_codex_models(footer, session_footer.codex_models(home))
+        profiles = accounts.codex_pane_models(client, pane, terminal, identity, home, footer)
         if len(profiles) != 1:
             raise ValueError(f"{pane}: the Codex profile is unproved")
         visible, = profiles

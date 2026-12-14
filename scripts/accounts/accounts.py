@@ -79,6 +79,7 @@ from scripts.accounts.role_map import (  # noqa: E402
 
 if TYPE_CHECKING:
     from scripts.agents.inventory import ListedSession, Session
+    from scripts.herdr import herdr
     from scripts.production import staff
 
 
@@ -10120,18 +10121,28 @@ def _read_worker_models(path: Path) -> dict[WorkerModelKey, ObservedSessionModel
     return models
 
 
-def _worker_transcript_records(source: Path, started: datetime) -> Generator[tuple[datetime, dict[str, object]]]:
+def _worker_transcript_records(source: Path, started: datetime, *, thread: str = ""
+                               ) -> Generator[tuple[datetime, dict[str, object]]]:
     """Read complete records from the end of this launch."""
     from scripts.herdr import herdr
     from scripts.lib.transcripts import open_transcript
 
     timeout = operation_deadline.remaining()
     with open_transcript(source, decode_timeout=timeout if math.isfinite(timeout) else None) as stream:
+        if thread:
+            header = _model_fields(cast(object, json.loads(stream.readline())))
+            if header.get("type") != "session_meta" or _model_fields(header.get("payload")).get("id") != thread:
+                raise ValueError("the Codex rollout belongs to another conversation")
+            end = herdr.complete_transcript_offset(stream)
+            if stream.seek(0, os.SEEK_END) != end:
+                raise ValueError("the Codex rollout has an incomplete record")
         for line in herdr.complete_transcript_lines_from_end(stream):
             operation_deadline.check()
             try:
                 row = _model_fields(cast(object, json.loads(line)))
             except (ValueError, RecursionError):
+                if thread:
+                    raise ValueError("the Codex rollout has a malformed record") from None
                 continue
             timestamp = row.get("timestamp")
             stamp = _stored_time(timestamp) if isinstance(timestamp, str) else None
@@ -10139,6 +10150,8 @@ def _worker_transcript_records(source: Path, started: datetime) -> Generator[tup
                 if stamp < started:
                     break
                 yield stamp, row
+            elif thread:
+                raise ValueError("the Codex rollout has an undated record")
 
 
 class SessionModelReader:
@@ -10182,17 +10195,26 @@ class SessionModelReader:
             return ObservedSessionModel(model, shown.effort)
         return SessionModelUnknown()
 
-    def codex(self, home: Path, identity: str, *, staff_pane: str = "") -> SessionModel:
+    def codex(self, home: Path, identity: str, *, staff_pane: str = "",
+              process: CodexRoleProcess | None = None) -> SessionModel:
         footer = self._footer(identity, codex=True, staff_pane=staff_pane)
-        if not footer:
-            return SessionModelUnknown()
-        if home not in self._codex_catalogs:
-            self._codex_catalogs[home] = session_footer.codex_models(home)
-        shown = session_footer.current_codex_models(footer, self._codex_catalogs[home])
-        if len(shown) == 1:
-            current = next(iter(shown))
-            if _full_session_model(current.model) and current.effort in MODEL_EFFORTS:
-                return ObservedSessionModel(current.model, current.effort)
+        if footer:
+            if home not in self._codex_catalogs:
+                self._codex_catalogs[home] = session_footer.codex_models(home)
+            shown = session_footer.current_codex_models(footer, self._codex_catalogs[home])
+            if len(shown) == 1:
+                current = next(iter(shown))
+                if _full_session_model(current.model) and current.effort in MODEL_EFFORTS:
+                    return ObservedSessionModel(current.model, current.effort)
+            if shown:
+                return SessionModelUnknown()
+        if process is not None and process.started:
+            key = WorkerModelKey(str(home), identity, "codex", process.pid, process.started)
+            if self._recorder is not None:
+                self._recorder.observe(key)
+            saved = self._saved_worker_models if self._recorder is None else self._recorder.models
+            if model := saved.get(key):
+                return model
         return SessionModelUnknown()
 
     def worker(self, home: Path, identity: str, kind: Literal["claude", "codex"], *,
@@ -10260,7 +10282,7 @@ class WorkerModelRecorder:
         started = _session_started_at(key.pid, key.started)
         if isinstance(started, datetime):
             home = Path(key.home)
-            model = (self._codex_transcript_model(home, key.identity, started) if key.family == "codex"
+            model = (self.codex_transcript_model(home, key.identity, started) if key.family == "codex"
                      else self._claude_transcript_model(home, key.identity, started))
             if isinstance(model, ObservedSessionModel):
                 self.models[key] = model
@@ -10314,17 +10336,20 @@ class WorkerModelRecorder:
                         _ = found.setdefault(key, path)
         return [(os.path.basename(key), Path(path)) for key, path in sorted(found.items(), key=lambda item: item[1])]
 
-    def _codex_transcript_model(self, home: Path, identity: str, started: datetime) -> SessionModel:
+    def codex_transcript_model(self, home: Path, identity: str, started: datetime, *, live: bool = False) -> SessionModel:
         """Find a model pair that agrees with later records from this launch."""
         later_model, later_effort = "", ""
         try:
             if home not in self._codex_transcripts:
                 self._codex_transcripts[home] = [entry for folder in ("sessions", "archived_sessions")
                                                  for entry in self._codex_transcript_paths(home / folder)]
-            suffix = f"{identity}.jsonl"
-            sources = (path for name, path in self._codex_transcripts[home] if name.endswith(suffix))
+            suffix = f"-{identity}.jsonl" if live else f"{identity}.jsonl"
+            sources = [path for name, path in self._codex_transcripts[home] if name.endswith(suffix)]
+            if live and len(sources) != 1:
+                return SessionModelUnknown()
             source = max(sources, key=lambda path: path.stat().st_mtime)
-            with closing(_worker_transcript_records(source, started)) as records:
+            before = source.stat() if live else None
+            with closing(_worker_transcript_records(source, started, thread=identity if live else "")) as records:
                 for _, row in records:
                     payload = _model_fields(row.get("payload"))
                     if row.get("type") == "turn_context":
@@ -10343,6 +10368,13 @@ class WorkerModelRecorder:
                             or model and later_model and model != later_model
                             or effort and later_effort and effort != later_effort):
                         break
+                    if before is not None:
+                        after = source.stat()
+                        if (re.fullmatch(r"[a-z0-9][a-z0-9._-]*", model) and effort in ("none", "minimal", *MODEL_EFFORTS)
+                                and (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
+                                == (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)):
+                            return ObservedSessionModel(model, effort)
+                        break
                     if _full_session_model(model) and effort in MODEL_EFFORTS:
                         return ObservedSessionModel(model, effort)
                     later_model = later_model or model
@@ -10352,6 +10384,36 @@ class WorkerModelRecorder:
         except (OSError, ValueError, subprocess.SubprocessError):
             pass
         return SessionModelUnknown()
+
+
+def codex_pane_models(client: herdr.Herdr, pane: str, terminal: str, identity: str, home: Path,
+                      footer: tuple[str, ...]) -> set[session_footer.ScreenModel]:
+    """Read the checked footer or prove the profile from the current Codex rollout."""
+    shown = session_footer.current_codex_models(footer, session_footer.codex_models(home))
+    if shown:
+        return shown
+
+    def owner() -> herdr.ForegroundLaunch:
+        launch = client.foreground_launch(pane, "codex")
+        env = launch.process.environment
+        account_home = Path(env["CODEX_HOME"]) if env.get("CODEX_HOME") else Path(env.get("HOME", "")) / ".codex"
+        if (launch.process.current_identity != identity or not account_home.is_absolute()
+                or account_home.resolve() != home.resolve() or not launch.process.started
+                or client.command_terminal(pane) != terminal):
+            raise herdr_types.HerdrFailure(f"{pane}: the Codex profile owner changed", "wrong_target")
+        return launch
+
+    launch = owner()
+    started = _session_started_at(launch.pid, launch.process.started)
+    if not isinstance(started, datetime):
+        return set()
+    profile = WorkerModelRecorder().codex_transcript_model(home, identity, started, live=True)
+    if not isinstance(profile, ObservedSessionModel):
+        return set()
+    current = owner()
+    if (current.pid, current.process.started) != (launch.pid, launch.process.started):
+        raise herdr_types.HerdrFailure(f"{pane}: the Codex profile owner changed", "wrong_target")
+    return {session_footer.ScreenModel(profile.model, profile.effort)}
 
 
 @dataclass(frozen=True)
@@ -10992,7 +11054,8 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
                 member, activity, detached=detached)
             record_name(directory, member.current_session, member.name)
             if (include_models and (not test_producer or isinstance(activity, session_state.LiveActivity))
-                    and isinstance(model := model_reader.codex(directory, member.current_session), ObservedSessionModel)):
+                    and isinstance(model := model_reader.codex(directory, member.current_session,
+                                                                process=process), ObservedSessionModel)):
                 models[directory, member.current_session] = model
     worker_ids = {identity for (_, role), states in counts.items() if role == "workers" for identity in states}
     document_workers = _observed_document_jobs(membership, worker_ids)

@@ -165,6 +165,32 @@ class ProfileSwitchPaneTests(unittest.TestCase):
         self.assertEqual(terminal.call_args_list, [call("w1:p1"), call("w1:p1")])
         start.assert_called_once()
 
+    def test_codex_switch_checks_the_rollout_when_the_footer_is_cut(self) -> None:
+        client = herdr.Herdr("fixture")
+        identity = fixture_runtime_id("destination")
+        started = session_records.process_start(os.getpid())
+        assert started is not None
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = home / "sessions" / f"rollout-{identity}.jsonl"
+        path.parent.mkdir()
+        now = datetime.now(timezone.utc).isoformat()
+        rows = ({"type": "session_meta", "payload": {"id": identity}},
+                {"type": "turn_context", "payload": {"model": "gpt-6.2-sol", "effort": "high"}})
+        _ = path.write_text("".join(json.dumps({**row, "timestamp": now}) + "\n" for row in rows))
+        process = herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), started, {"CODEX_HOME": str(home)})
+        launch = herdr.ForegroundLaunch(process, 42, str(home), ["codex", "--model", "gpt-6-astra"])
+        with (patch.object(client, "command_terminal", return_value="terminal-1"),
+              patch.object(client, "native_pane_process", return_value=process),
+              patch.object(client, "foreground_launch", return_value=launch) as foreground,
+              patch.object(client, "command_footer", return_value=("  long assignment | long folder…",))):
+            settings = models_registry.LaunchSettings("codex", "gpt-6.2-sol", "high", "")
+            restart.verify_live_pane_profile(client, "w1:p1", identity, settings)
+            with self.assertRaisesRegex(ValueError, "the live profile does not match"):
+                restart.verify_live_pane_profile(client, "w1:p1", identity, settings._replace(model="gpt-6-astra"))
+            foreground.side_effect = (launch, replace(launch, pid=43))
+            with self.assertRaisesRegex(herdr_types.HerdrFailure, "the Codex profile owner changed"):
+                restart.verify_live_pane_profile(client, "w1:p1", identity, settings)
+
     def test_profile_switch_checks_saved_session_and_terminal_before_launch(self) -> None:
         client = herdr.Herdr("fixture")
         for session, terminal, reason in (("other", "terminal-1", "Herdr session"),

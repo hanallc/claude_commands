@@ -10,6 +10,7 @@ from time import monotonic
 from typing import Literal
 from urllib.parse import quote
 
+from scripts.accounts import accounts
 from scripts.agents import member_launch, pane_record, producer_creation, producer_lifecycle, remote, stop_resume
 from scripts.herdr import herdr, herdr_types, pane_launch
 from scripts.lib import build_folders, claude_flags, models_registry, session_footer
@@ -128,7 +129,7 @@ def _live_settings(source: CloneSource, client: herdr.Herdr, home: Path) -> mode
         model = f"claude-{current.model}" if current.model else ""
         effort = current.effort
     else:
-        pairs = session_footer.current_codex_models(footer, session_footer.codex_models(home))
+        pairs = accounts.codex_pane_models(client, source.pane, terminal, source.identity, home, footer)
         if len(pairs) > 1:
             raise ValueError(f"{source.name}: the live pane reports conflicting model and effort")
         shown = next(iter(pairs), session_footer.ScreenModel())
