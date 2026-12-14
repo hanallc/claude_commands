@@ -91,7 +91,7 @@ if TYPE_CHECKING:
     from scripts.aws_target import gate_dispatch
     from scripts.build_targets.build_targets import MacDiskRecoveryRequest, MacDiskRecoveryState
     from scripts.build_targets.mac_linux import EndProofSaved, GuestCleanupAlert, GuestSshIdentity, SavedGuestAttempt
-    from scripts.mac_test import eligibility, offload
+    from scripts.mac_test import claim_state, eligibility, offload
     from scripts.mac_test.claim_state import ClaimScope, HeldClaim, RemoteJobClaim
     from scripts.production.gate_routes import SuiteMode
 
@@ -2120,6 +2120,72 @@ _MAC_HOST_PROBE_CYCLE: ContextVar[_MacHostProbeCycle | _ReadProviderPerKey] = Co
     "mac_host_probe_cycle", default=_ReadProviderPerKey())
 
 
+_FileStamp = tuple[int, int, int] | None
+
+
+def _file_stamp(path: Path) -> _FileStamp:
+    try:
+        status = path.stat()
+    except OSError:
+        return None
+    return status.st_ino, status.st_mtime_ns, status.st_size
+
+
+def _global_git_configs() -> tuple[Path, ...]:
+    home = Path.home()
+    xdg = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
+    return home / ".gitconfig", xdg / "git" / "config", Path("/etc/gitconfig")
+
+
+@dataclass(frozen=True)
+class _SavedIdentity[T]:
+    paths: tuple[Path, ...]
+    stamps: tuple[_FileStamp, ...]
+    identity: T
+
+
+class RepositoryIdentities:
+    """Keep the repository identity of each worktree for the service life.
+
+    Each read starts Git processes. A changed checkout link or Git config file reads it again.
+    """
+
+    def __init__(self) -> None:
+        self.lock: threading.Lock = threading.Lock()
+        self.mac_identities: dict[str, _SavedIdentity[claim_state.ResolvedMacMirror | claim_state.WholeMacScope]] = {}
+        self.identities: dict[str, _SavedIdentity[eligibility.RepositoryIdentity]] = {}
+
+    @staticmethod
+    def _paths(worktree: str) -> tuple[Path, ...]:
+        common = repository.git_common_dir(worktree)
+        shared = () if common is None else (Path(common) / "config", Path(common) / "config.worktree")
+        return (Path(worktree) / ".git", *shared, *_global_git_configs())
+
+    def _read[T](self, saved: dict[str, _SavedIdentity[T]], worktree: str, read: Callable[[], T]) -> T:
+        with self.lock:
+            entry = saved.get(worktree)
+        if entry is not None and tuple(_file_stamp(path) for path in entry.paths) == entry.stamps:
+            return entry.identity
+        paths = self._paths(worktree)
+        stamps = tuple(_file_stamp(path) for path in paths)
+        identity = read()
+        with self.lock:
+            saved[worktree] = _SavedIdentity(paths, stamps, identity)
+        return identity
+
+    def mac_identity(self, worktree: str) -> claim_state.ResolvedMacMirror | claim_state.WholeMacScope:
+        """Read the Mac mirror identity of a worktree."""
+        from scripts.mac_test import claim_state
+
+        return self._read(self.mac_identities, worktree, partial(claim_state.mac_repository_identity, worktree))
+
+    def identity(self, worktree: str) -> eligibility.RepositoryIdentity:
+        """Read the repository identity of a worktree."""
+        from scripts.mac_test import eligibility
+
+        return self._read(self.identities, worktree, partial(eligibility.repository_identity, Path(worktree)))
+
+
 class GuestProbeResult(Enum):
     """The result of the last completed placement probe for a guest."""
 
@@ -3699,6 +3765,7 @@ class AdmissionServer:
         self.reader_requested: bool = False
         self.deferred_requests: list[DeferredOwnerRequest] = []
         self.parked_placements: list[ParkedPlacement] = []
+        self.repository_identities: RepositoryIdentities = RepositoryIdentities()
         self.last_pass_started: float = float("-inf")
         self.receiving_requests: bool = False
         self.connections: dict[int, Connection] = {}
@@ -7368,7 +7435,8 @@ class AdmissionServer:
                     for step in eligibility.remote_step_kinds(kind):
                         result = eligibility.mac_step_eligibility(configuration, Path(key.repository), key.package,
                             build_targets.remote_verb(cast(placement.StepCommandKind, step)), name,
-                            kind=step, backoff=eligibility.NO_BACKOFF, switch_check=key.mac_switch_check)
+                            kind=step, backoff=eligibility.NO_BACKOFF, switch_check=key.mac_switch_check,
+                            mac_repository=self.repository_identities.mac_identity(key.repository))
                         if isinstance(result, eligibility.IneligibleMacStep):
                             policies[key] = target_config.ExcludedTarget(target, result.reason)
                             break
@@ -7815,7 +7883,7 @@ class AdmissionServer:
                 return execution_identity.ExecutionEvidenceUnavailable("the claim has no saved Mac mirror", self.clock.now())
             repository = eligibility.KnownRepository(saved.mirror_name, saved.key)
         else:
-            repository = eligibility.repository_identity(Path(request.constraints.repository))
+            repository = self.repository_identities.identity(request.constraints.repository)
             if not isinstance(repository, eligibility.KnownRepository):
                 return execution_identity.ExecutionEvidenceUnavailable("repository execution scope is unavailable", self.clock.now())
         slot = claim_state.legacy_linux_claim_name(claim_path)[1] if platform == "linux" else 1

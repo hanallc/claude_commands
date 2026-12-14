@@ -8715,6 +8715,30 @@ class NatedevOnlyHoldTests(unittest.TestCase):
                                   placement.CargoFolderWait)
 
 
+class RepositoryIdentityTests(unittest.TestCase):
+    """The service reads the repository identity of a worktree once and again only after a Git config change."""
+
+    def test_two_passes_read_git_once_and_a_changed_config_reads_it_again(self) -> None:
+        with TemporaryDirectory() as folder:
+            worktree = Path(folder) / "repo"
+            _ = subprocess.run(["git", "init", "-q", str(worktree)], check=True)
+            _ = subprocess.run(["git", "-C", str(worktree), "remote", "add", "origin",
+                                "git@github.com:example/repo.git"], check=True)
+            identities = service.RepositoryIdentities()
+            with mock.patch.object(claim_state, "mac_repository_identity",
+                                   wraps=claim_state.mac_repository_identity) as read:
+                first = identities.mac_identity(str(worktree))
+                second = identities.mac_identity(str(worktree))
+                self.assertEqual(read.call_count, 1)
+                self.assertEqual(first, second)
+                _ = subprocess.run(["git", "-C", str(worktree), "remote", "set-url", "origin",
+                                    "git@github.com:example/renamed.git"], check=True)
+                third = identities.mac_identity(str(worktree))
+            self.assertEqual(read.call_count, 2)
+            self.assertIsInstance(third, claim_state.MacMirrorIdentity)
+            self.assertNotEqual(first, third)
+
+
 class PassGapTests(unittest.TestCase):
     """Socket requests in one pass gap share the next pass and get their replies from it."""
 
