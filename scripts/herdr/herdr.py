@@ -3662,7 +3662,7 @@ class Herdr:
                     return result
                 if isinstance(result, TranscriptUnreadable) and not opening.resend_once:
                     return False
-                composer = self.composer(pane, codex=codex)
+                composer = self.composer(pane, codex=True) if codex else self.composer(pane)
                 if opening.resend_once and (isinstance(composer, NoComposer) or composer.text.strip()):
                     raise HerdrFailure("check that the destination pane is idle and its input is empty", "wrong_target")
                 if isinstance(composer, NoComposer):
