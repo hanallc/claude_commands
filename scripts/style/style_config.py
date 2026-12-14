@@ -26,10 +26,11 @@ class ReaderSource(StrEnum):
     RUST = "rust"
 
 
-def _configured_source(key: str, override: str) -> ReaderSource:
+def _configured_source(key: str, override: str, *,
+                       default: ReaderSource | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT) -> ReaderSource:
     if source := os.environ.get(override):
         return ReaderSource(source)
-    return ReaderSource(conf.read_or_repository("style_reader").text(key))
+    return ReaderSource(conf.read_or_repository("style_reader").value(key, str, default=default))
 
 
 def refill_reader() -> ReaderSource:
@@ -45,6 +46,11 @@ def refill_selection() -> ReaderSource:
 def refill_membership() -> ReaderSource:
     """Read the source of the listed sites that the refill stores for each candidate rule."""
     return _configured_source("membership", "STYLE_TEST_MEMBERSHIP_SOURCE")
+
+
+def finding_source() -> ReaderSource:
+    """Read the source of the held and proposal finding proofs."""
+    return _configured_source("finding", "STYLE_TEST_FINDING_SOURCE", default=ReaderSource.PYTHON)
 
 
 def reader_protocol() -> int:
