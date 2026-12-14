@@ -15,6 +15,7 @@ from scripts.direct.recorder_fixture import invoke_recorder
 from scripts.direct.verify_mac_offload_test_support import RUNNER_STUB
 from scripts.direct.verify_step_routes_test_support import VerifyStepRoutesFixture
 from scripts.lib import build_folders
+from scripts.lib.process_start import Started, process_start
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
@@ -132,6 +133,43 @@ class VerifyWaitRecoveryTests(VerifyStepRoutesFixture):
         self.check_next_call(record)
         self.assertFalse(step.exists())
         self.assertFalse(Path(wait["step_state"]).exists())
+
+    def stopped_exit_diagnostics(self) -> tuple[Path, dict[str, str], Path]:
+        self.prepare_repository()
+        record, wait = self.run_at_gap(("check", "sample", "--target", "natedev"), side="resume")
+        diagnostics, = Path(self.fixture.environment["TMPDIR"]).glob("verify-exit.*")
+        self.assertTrue(diagnostics.is_file())
+        self.assertEqual(wait["exit_diagnostics"], str(diagnostics))
+        return record, wait, diagnostics
+
+    def test_a_dead_wait_removes_exit_diagnostics(self) -> None:
+        record, _, diagnostics = self.stopped_exit_diagnostics()
+        self.check_next_call(record)
+        self.assertFalse(diagnostics.exists())
+
+    def test_a_live_owner_keeps_exit_diagnostics(self) -> None:
+        record, wait, diagnostics = self.stopped_exit_diagnostics()
+        start = process_start(os.getpid())
+        assert isinstance(start, Started)
+        _ = record.write_text(json.dumps({**wait, "owner": str(os.getpid()), "start": start.start}))
+        result = self.run_verify("check", "sample", "--target", "natedev")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(record.is_file())
+        self.assertTrue(diagnostics.is_file())
+
+    def test_a_reused_owner_pid_does_not_keep_exit_diagnostics(self) -> None:
+        record, wait, diagnostics = self.stopped_exit_diagnostics()
+        pid = os.getpid()
+        start = process_start(pid)
+        assert isinstance(start, Started)
+        self.assertNotEqual(start.start, wait["start"])
+        # Both saved records have the reused PID and the old start identity.
+        step = Path(wait["step_record"])
+        step_data = cast(dict[str, object], json.loads(step.read_text()))
+        _ = step.write_text(json.dumps({**step_data, "pid": pid}))
+        _ = record.write_text(json.dumps({**wait, "owner": str(pid)}))
+        self.check_next_call(record)
+        self.assertFalse(diagnostics.exists())
 
     def test_a_dead_wait_closes_progress_history(self) -> None:
         self.prepare_repository()
