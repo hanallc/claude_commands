@@ -5061,8 +5061,12 @@ class WorkerCommandTests(unittest.TestCase):
         opened = self.opened()
         self.agent.without_done = True
         path, record = self.detached_record(opened.row, "late-result")
+        started = False
         with ExitStack() as processes:
             def start_run() -> None:
+                nonlocal started
+                self.assertFalse(started, "Only the first assignment starts a supervisor.")
+                started = True
                 supervisor = processes.enter_context(subprocess.Popen(
                     [sys.executable, "-c", "import sys; sys.stdin.read()", "detached_runs.py", "supervise", str(path)],
                     stdin=subprocess.PIPE, text=True))
@@ -5072,9 +5076,9 @@ class WorkerCommandTests(unittest.TestCase):
                 assert supervisor.stdin is not None
                 _ = processes.callback(supervisor.stdin.close)
 
-            self.agent.during_prompt = start_run
-            self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
-            self.assertEqual(self.finish(), turn_end.TurnOutcome.WAITING_ON_RUNS)
+            with patch.object(self.agent, "during_prompt", new=start_run):
+                self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
+                self.assertEqual(self.finish(), turn_end.TurnOutcome.WAITING_ON_RUNS)
         row = opened.row
         instance = str(worker_panes.worker_pass(row, self.run_dir)["instance_id"])
         backend = staff.backend(row)
