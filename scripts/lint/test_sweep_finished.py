@@ -1886,6 +1886,18 @@ def unit_profile(profile: Path) -> dict[str, Path]:
     return parts
 
 
+
+class ProfileUsesTests(unittest.TestCase):
+    def test_a_removal_list_run_scans_each_profile_once(self) -> None:
+        known = tmp_sweep.ProcessUsesKnown([])
+        token = sweep.PROFILE_USES.set({})
+        self.addCleanup(sweep.PROFILE_USES.reset, token)
+        with mock.patch.object(finished_output, "user_process_uses", return_value=known) as scan:
+            for profile in (Path("/build/a/debug"), Path("/build/a/debug"), Path("/build/b/debug")):
+                self.assertIs(sweep.profile_uses(profile), known)
+        self.assertEqual([call.args for call in scan.call_args_list], [("/build/a/debug",), ("/build/b/debug",)])
+
+
 @unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
 class OldUnitProofTests(unittest.TestCase):
     """List 2828: kind 3 removes an unused crate folder or unit under the Cargo locks; the newest of each name stays."""
@@ -1948,6 +1960,7 @@ class OldUnitProofTests(unittest.TestCase):
         sandbox, live, _, printed = self.run_sweep("remove", proved=True)
         for key in ("old_crate", "old_unit"):
             self.assertFalse(live[key].exists(), f"{key}: {printed}")
+        self.assertEqual(len(re.findall(r"^removed '[^']+': Cargo lock held \d+\.\d\d s$", printed, re.M)), 2, printed)
         # The same held lease keeps the kind 2 session.
         session = PRIVATE / "live/debug/incremental/proof-1bbb/s-a-1-svh"
         self.assertIn(f"kept '{session}': the folder or a child holds a lease", printed)

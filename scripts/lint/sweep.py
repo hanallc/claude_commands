@@ -2081,30 +2081,54 @@ def remove_listed_part(row: removal_guard.ListedEntry, guard: removal_guard.Remo
         return remove_checked_part(row, checked, finished_output.LeasedCargoGroup.OUTPUT_PART)
 
 
+type ProfileUses = dict[Path, tmp_sweep.ProcessUsesKnown | str]
+# One process scan for each profile in one removal list run; each scan takes about 0.35 s on natedev.
+PROFILE_USES: ContextVar[ProfileUses | None] = ContextVar("PROFILE_USES", default=None)
+
+
+def profile_uses(profile: Path) -> tmp_sweep.ProcessUsesKnown | str:
+    """Give the process paths of this user under a profile, scanned once in each removal list run."""
+    scans = PROFILE_USES.get()
+    if scans is None:
+        return finished_output.user_process_uses(str(profile))
+    if profile not in scans:
+        scans[profile] = finished_output.user_process_uses(str(profile))
+    return scans[profile]
+
+
 def remove_old_unit(row: removal_guard.ListedEntry, guard: removal_guard.RemovalGuard,
                     ) -> removal_guard.Removed | removal_guard.Kept:
     """Remove one listed kind 3 part under the Cargo locks of its profile, not under the output lease.
 
     A merge copy holds its lease for most of each day. Cargo selects its units and crate folders only under the
     Cargo locks, and the part is older than folders.unused_days and is not the newest of its name.
+    The process scan of the profile runs once, before the first lock, so each lock hold stays short.
     """
     if not target_leftovers.OLD_UNIT_RULE.proved():
         return removal_guard.Kept("kind 3 rows wait for the old-unit proof record")
+    profile = target_leftovers.part_profile(row.path)
+    uses = profile_uses(profile)
+    if isinstance(uses, str):
+        return removal_guard.Kept(uses)
+    if use := finished_output.path_use(uses, row.path):
+        return removal_guard.Kept(use)
     with ExitStack() as locks:
         checked = locks.enter_context(guard.check_part(row.anchor, row.path))
-        cargo = finished_output.lock_trees([str(target_leftovers.part_profile(row.path))])
+        cargo = finished_output.lock_trees([str(profile)])
         if isinstance(cargo, finished_output.TargetLockBusy):
             return removal_guard.Kept(f"the Cargo lock is busy: {cargo.path}")
         _ = locks.callback(finished_output.release, cargo.held)
+        held = time.monotonic()
         checked.recheck()
-        if use := finished_output.live_use(row.path):
-            return removal_guard.Kept(use)
         # The rule runs again under the locks, so no build makes the part the newest of its name meanwhile.
         part = target_leftovers.locked_leftover(row.path, unused_cutoff(time.time()))
         if isinstance(part, str):
             return removal_guard.Kept(part)
         row.verify(checked)
-        return remove_checked_part(row, checked, finished_output.LeasedCargoGroup.PROFILE_PART)
+        result = remove_checked_part(row, checked, finished_output.LeasedCargoGroup.PROFILE_PART)
+    if isinstance(result, removal_guard.Removed) and not result.detail:
+        return removal_guard.Removed(f"Cargo lock held {time.monotonic() - held:.2f} s")
+    return result
 
 
 def remove_checked_part(row: removal_guard.ListedEntry, checked: removal_guard.CheckedEntry,
@@ -6068,8 +6092,12 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
             finished_output.assess_finished_numbered_copy(copy, notices.record_failure)
         return 0
     # The published list is the record of each removal, and it exists before the first removal.
-    status = (removal_guard.remove_list(listing, hashlib.sha256(listing.read_bytes()).hexdigest())
-              if finished.worktree_outputs or parts else 0)
+    scans = PROFILE_USES.set({})
+    try:
+        status = (removal_guard.remove_list(listing, hashlib.sha256(listing.read_bytes()).hexdigest())
+                  if finished.worktree_outputs or parts else 0)
+    finally:
+        PROFILE_USES.reset(scans)
     # A removed worktree makes its build output finished; the next sweep removes that output.
     for row in worktree_rows:
         status |= remove_finished_worktree(row)

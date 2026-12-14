@@ -407,7 +407,8 @@ Until then remove mode prints `kept <path>: kind 3 rows wait for the old-unit pr
 `sweep.remove_old_unit` uses the part lock form: it takes the Cargo locks of the profile, not the output lease.
 A merge copy holds its lease for most of each day, so a kind 3 part under the lease form would never go.
 Cargo selects units and crate folders only under its locks, and the rule runs again under them.
-Under the locks it checks that no process of this user uses a path in the part (`finished_output.live_use`), then the rule and the fingerprint.
+Before the lock it checks that no process of this user uses a path in the part. The process scan runs once for each profile in one removal list run (`sweep.profile_uses`, about 0.35 s on natedev).
+Under the locks it checks the rule and the fingerprint again, then removes the part. Each removal prints `removed <path>: Cargo lock held <seconds> s`.
 `OldUnitProofTests` proves report mode, remove mode without the record, and remove mode with the record while the output lease is held. A held Cargo lock keeps its profile.
 A per-repository folder (`<build root>/<repo>/<machine>` for a machine with `forms.build.<machine>=per-repository`) stays whole, and the sweep lists only its parts.
 `finished_output.fixed_build_folders` names these folders. A folder in one of them is no worktree output.
