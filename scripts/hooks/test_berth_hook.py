@@ -43,7 +43,13 @@ with open(os.environ["FAKE_BERTH_LOG"], "a") as log:
     log.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(),
                           "session": os.environ.get("CARGO_BERTH_SESSION_ID")}) + "\n")
 board = os.environ["FAKE_BERTH_ANSWER"] + ".board"
-print(open(board if sys.argv[1] == "board" and os.path.exists(board) else os.environ["FAKE_BERTH_ANSWER"]).read())
+with open(board if sys.argv[1] == "board" and os.path.exists(board) else os.environ["FAKE_BERTH_ANSWER"]) as source:
+    answer = json.load(source)
+if sys.argv[1] == "claim" and answer["status"] == "clear":
+    data = answer["payload"]["data"]["acquisition"]
+    data["session_mapping_publication"] = {"status": "published"}
+    answer = {"status": "claimed", "payload": {"kind": "claim", "data": data}}
+print(json.dumps(answer))
 '''
 AWAITING: dict[str, object] = {"kind": "enrolled_awaiting_first_touch", "phase": "15"}
 EARLIER = "01a15ec6-0000-7000-8000-000000000001"
@@ -109,7 +115,10 @@ class BerthHookTests(unittest.TestCase):
         with mock.patch.dict(os.environ, self.environment, clear=True):
             self.repo = make_fixture_worktree(self.main, "design-unit", "home")
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", self.environment))
-        owner = fixture_unit_location(showrunner_relationship("demo"), "design-unit", self.repo)
+        production = self.main / "production.md"
+        _ = production.write_text("# Demo fixture\n")
+        parent = staff.set_doc(showrunner_relationship("demo").id, staff.LiveDoc("natedev", production))
+        owner = fixture_unit_location(parent, "design-unit", self.repo)
         owner = staff.update_current_session(owner.id, staff.native_id(DIRECTOR))
         _ = staff.set_run(owner.id, staff.OpenRun(self.session_dir))
         self.owner_id = owner.id
@@ -594,21 +603,37 @@ class BerthHookTests(unittest.TestCase):
             answer = phase_reservation.phase_check(self.repo, ["src/lib.rs"], DIRECTOR, phase)
         self.assertEqual((answer.status, timeouts), ("timed_out", [90]))
 
-    def test_a_recorder_phase_never_enrolled_checks_under_the_bare_session(self) -> None:
+    def assert_named_adhoc_claim(self) -> None:
+        directory, = (self.session_dir / phase_reservation.PHASES_DIR).glob(phase_reservation.EDIT_WORK_PREFIX + "*")
+        name = work_name.read_work_name(directory)
+        self.assertTrue(name.startswith("design-unit."))
+        self.assertTrue(work_name.has_start_time(name))
+        self.assertEqual(phase_reservation.read_state(directory)["kind"], phase_reservation.ACTIVE)
+        head = phase_reservation.commit_id(self.repo, "HEAD")
+        self.assertEqual(self.berth_calls(), [
+            {"argv": ["claim", "--target", "main", "--head", head, "--path", "file:src/lib.rs", "--json"],
+             "cwd": str(self.repo), "session": name},
+            {"argv": ["check", "--path", "file:src/lib.rs", "--json"],
+             "cwd": str(self.repo), "session": name},
+        ])
+
+    def test_a_recorder_phase_never_enrolled_checks_under_named_adhoc_work(self) -> None:
         # FinalGate's `final` phase starts with no reservation: no state file and no berth mapping.
         self.recorder_phases("final")
         directory = phase_reservation.phase_directory(self.session_dir, "final")
         result = self.hook(patch_text("*** Update File: src/lib.rs"))
         self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
-        self.assertEqual([call["session"] for call in self.berth_calls()], [DIRECTOR])
+        self.assert_named_adhoc_claim()
         self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
         # Once berth maps the phase's own session, the missing state file is a lost record.
         self.map_phase_session("final")
         result = self.hook(patch_text("*** Update File: src/lib.rs"))
+        self.assertTrue(result.stdout, "the ad hoc claim cannot mask the lost record")
         output = cast(dict[str, dict[str, str]], json.loads(result.stdout))["hookSpecificOutput"]
         self.assertEqual(output["permissionDecision"], "deny")
         self.assertIn(phase_reservation.repair_command(self.session_dir, "final", self.repo),
                       output["permissionDecisionReason"])
+        self.assert_named_adhoc_claim()
 
     def test_an_unreadable_recorder_state_checks_the_held_phases_without_a_traceback(self) -> None:
         state = self.session_dir / "progress_history_state.json"
@@ -661,7 +686,7 @@ class BerthHookTests(unittest.TestCase):
         self.recorder_phases()
         result = self.hook(patch_text("*** Update File: src/lib.rs"))
         self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
-        self.assertEqual([call["session"] for call in self.berth_calls()], [DIRECTOR])
+        self.assert_named_adhoc_claim()
         self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
 
     def test_a_lone_open_phase_with_a_lost_record_owns_unlisted_paths(self) -> None:
@@ -803,7 +828,7 @@ class BerthHookTests(unittest.TestCase):
         self.assertEqual(self.berth_calls(), [])
         self.assertEqual(self.state(), AWAITING)
 
-    def test_edit_outside_all_claimed_phase_worktrees_checks_the_bare_session(self) -> None:
+    def test_edit_outside_all_claimed_phase_worktrees_checks_under_named_adhoc_work(self) -> None:
         other = self.make_phase_worktree("15")
         self.claim_phase_worktree("15", other)
         directory = phase_reservation.phase_directory(self.session_dir, "15")
@@ -812,9 +837,7 @@ class BerthHookTests(unittest.TestCase):
         result = self.hook(patch_text("*** Update File: src/lib.rs"), cwd=self.repo)
 
         self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
-        self.assertEqual(self.berth_calls(), [
-            {"argv": ["check", "src/lib.rs", "--json"], "cwd": str(self.repo), "session": DIRECTOR},
-        ])
+        self.assert_named_adhoc_claim()
         self.assertEqual({path.name: path.read_bytes() for path in directory.iterdir() if path.is_file()}, before)
 
     def test_record_active_outside_the_phases_worktree_keeps_its_state(self) -> None:

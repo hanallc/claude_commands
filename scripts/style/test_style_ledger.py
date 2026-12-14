@@ -2397,16 +2397,16 @@ print(' {{ "systemMessage": "Native hook message" }} ')
                               cwd=self.unit, env={**os.environ, "STAFF_FILE": str(old_staff)}, check=False,
                               timeout=TEST_HANG_GUARD_SECS)
 
-    def phase_edit(self, owner: staff.StaffRow, ticket: str, reservation: str, path: str) -> Path:
+    def phase_edit(self, owner: staff.StaffRow, ticket: str, reservation: str, path: str, *, phase_id: str = "7") -> Path:
         reservation = BERTH_CLAIMS[reservation]
         (self.repo / ".git" / phase_reservation.LEDGER_DIRECTORY).mkdir(exist_ok=True)
         run = self.root / ("ticket-run-" + ticket)
-        directory = phase_reservation.phase_directory(run, "7")
-        _ = phase_reservation.enroll(directory, "7", "board_ready")
-        name = work_name.legacy_work_name(owner.current_session, "7")
+        directory = phase_reservation.phase_directory(run, phase_id)
+        _ = phase_reservation.enroll(directory, phase_id, "board_ready")
+        name = work_name.legacy_work_name(owner.current_session, phase_id)
         _ = (directory / work_name.WORK_NAME_FILE).write_text(name)
         _ = (run / recorder_state.STATE_FILENAME).write_text(json.dumps({
-            "owner_staff_id": owner.id, "open_phases": [{"id": "7", "title": ticket, "status": "active"}]}))
+            "owner_staff_id": owner.id, "open_phases": [{"id": phase_id, "title": ticket, "status": "active"}]}))
         head = self.git("rev-parse", "HEAD", cwd=self.unit)
         answer = {"status": "clear", "payload": {"data": {"acquisition": {
             "reservation_id": reservation, "coordination_run_id": "run", "phase_start_head": head}}}}
@@ -2418,7 +2418,7 @@ assert os.environ['CARGO_BERTH_SESSION_ID'] == {name!r}
 print({json.dumps(answer)!r})
 """)
         executable.chmod(0o755)
-        phase = phase_reservation.OpenPhase("7", directory, phase_reservation.KnownPhaseWorktree(self.unit))
+        phase = phase_reservation.OpenPhase(phase_id, directory, phase_reservation.KnownPhaseWorktree(self.unit))
         result = phase_reservation.check_phase_edit(self.unit, [path], owner.current_session, phase, [phase])
         self.assertEqual(result.status, phase_reservation.CLEAR)
         self.assertEqual(phase_reservation.read_state(directory)["kind"], phase_reservation.ACTIVE)
@@ -2576,20 +2576,22 @@ else:
         names = [cast(list[str | None], json.loads(line)) for line in calls.with_suffix(".names").read_text().splitlines()]
         self.assertIn([BERTH_CLAIMS["saved-phase"], work_name.read_work_name(directory)], names)
 
-    def test_saved_claim_release_uses_the_checkpoint_work_name(self) -> None:
+    def test_each_saved_claim_releases_under_its_own_work_name(self) -> None:
         self.sync()
         path = self.sources[0]
         rule = self.assign_ticket("1583", path)
-        directory = self.phase_edit(self.style_director(), "1583", "phase-1583", path)
-        name = work_name.read_work_name(directory)
-        self.assertTrue(name)
-        calls = self.fake_berth_release(directors=("phase-1583",))
+        owner = self.style_director()
+        _ = self.phase_edit(owner, "1583", "previous-claim", path, phase_id="6")
+        directory = self.phase_edit(owner, "1583", "phase-1583", path)
+        names = [work_name.legacy_work_name(owner.current_session, phase) for phase in ("7", "6")]
+        calls = self.fake_berth_release(directors=("phase-1583", "previous-claim"))
         self.checkpoint_ticket("1583", path, rule, directory)
         with mock.patch.dict(os.environ, {work_name.SESSION_ENVIRONMENT: "another-work"}):
             self.merge_ticket("1583")
-        self.assertEqual(self.released(calls), ["phase-1583"])
+        self.assertEqual(self.released(calls), ["phase-1583", "previous-claim"])
         self.assertEqual(calls.with_suffix(".names").read_text().splitlines(),
-                         [json.dumps([BERTH_CLAIMS["phase-1583"], name])])
+                         [json.dumps([BERTH_CLAIMS[label], name])
+                          for label, name in zip(("phase-1583", "previous-claim"), names, strict=True)])
         self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
 
     def test_first_merge_preserves_a_director_claim_that_two_tickets_share(self) -> None:

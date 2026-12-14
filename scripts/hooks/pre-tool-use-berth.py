@@ -29,11 +29,8 @@ from scripts.lib import session_folder, unit_runs  # noqa: E402
 from scripts.production import staff  # noqa: E402
 
 
-def _seat_session_dir() -> Path | None:
+def _seat_session_dir(session_id: str) -> Path | None:
     """Read the worker's run from its environment, then the director's staff row."""
-    session_id = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
-    if not session_id and os.environ.get(phase_reservation.BOUND_PHASE_ENVIRONMENT) != "1":
-        return None
     board = unit_runs.environ("RUN_DIR")
     if board and Path(board).is_dir():
         return Path(board)
@@ -91,15 +88,18 @@ def decide(raw: str, *, claude: bool = False) -> int:
     fields = cast(dict[str, object], payload) if isinstance(payload, dict) else {}
     bound = os.environ.get(phase_reservation.BOUND_PHASE_ENVIRONMENT) == "1"
     payload_session = fields.get("session_id")
-    claude_owner = None
-    if claude and isinstance(payload_session, str) and payload_session:
+    session_id = (payload_session if isinstance(payload_session, str) and payload_session
+                  else staff.caller_identity())
+    member = owner = None
+    if session_id:
         try:
             record = staff.local_snapshot()
-            claude_owner = record.owner_of(payload_session)
+            member = record.by_member_reference(session_id)
+            owner = record.owner_of(session_id)
         except (OSError, ValueError):
-            if not bound:
-                return _native_claude_hook(raw)
-    if claude and not bound and (claude_owner is None or claude_owner.kind != "unit"):
+            if bound and not claude:
+                return _refuse("the staff record is unreadable")
+    if claude and not bound and (owner is None or owner.kind != "unit"):
         return _native_claude_hook(raw)
     if os.environ.get("DOCUMENT_JOB"):
         from scripts.astra import astra_work
@@ -126,16 +126,14 @@ def decide(raw: str, *, claude: bool = False) -> int:
         path = inputs.get("notebook_path" if tool == "NotebookEdit" else "file_path")
         if not isinstance(path, str) or not path:
             return _native_claude_hook(raw) if claude else _refuse("the edit has no path")
-        if claude and not Path(path).is_absolute():
-            return _native_claude_hook(raw)
         paths = [path]
     else:
         return _native_claude_hook(raw) if claude else 0
-    session_dir = _seat_session_dir()
-    if claude_owner is not None and claude_owner.kind == "unit":
-        if isinstance(claude_owner.run, staff.OpenRun):
-            session_dir = claude_owner.run.path
-        elif (folder := session_folder.session_folder(claude_owner.current_session, cwd)) is not None:
+    session_dir = _seat_session_dir(session_id)
+    if member is not None and member.kind == "unit" and (claude or session_dir is None):
+        if isinstance(member.run, staff.OpenRun):
+            session_dir = member.run.path
+        elif (folder := session_folder.session_folder(member.current_session, cwd)) is not None:
             session_dir = folder / "berth-work"
     held = os.environ.get("HELD_DESIGN_ID", "")
     if held:
@@ -147,7 +145,7 @@ def decide(raw: str, *, claude: bool = False) -> int:
         except (OSError, ValueError) as error:
             return _refuse(str(error))
     if session_dir is None:
-        return _refuse("the Berth work folder is missing") if bound or claude else 0
+        return _refuse("the Berth work folder is missing") if bound or claude or owner is not None and owner.kind == "unit" else 0
     if not paths:
         return 0
     try:
@@ -165,11 +163,6 @@ def decide(raw: str, *, claude: bool = False) -> int:
         return _native_claude_hook(raw) if claude and not bound else 0
     if not edits:
         return 0
-    session_id = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
-    if claude and isinstance(payload_session, str):
-        session_id = payload_session
-    if bound and not claude:
-        session_id = payload_session if isinstance(payload_session, str) else os.environ.get("CODEX_THREAD_ID", session_id)
     try:
         work_name.require_native_session(session_id)
     except ValueError as error:
@@ -195,11 +188,9 @@ def decide(raw: str, *, claude: bool = False) -> int:
                 if phase is not None:
                     exact = (claude and not bound) or phase.phase.startswith(phase_reservation.EDIT_WORK_PREFIX)
                     answer = phase_reservation.check_phase_edit(root, phase_scopes, session_id, phase, enrolled,
-                                                               exact=exact, owner=claude_owner)
+                                                               exact=exact, owner=owner)
                 else:
                     key = phase_reservation.phase_berth_session(session_dir, session_id)
-                    owner = (staff.local_snapshot().owner_of(session_id) if bound and claude_owner is None
-                             else claude_owner)
                     if owner is not None and owner.kind == "unit":
                         answer = phase_reservation.check_adhoc_edit(session_dir, root, phase_scopes, session_id,
                                                                    owner=owner)

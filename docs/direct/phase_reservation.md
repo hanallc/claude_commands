@@ -6,13 +6,18 @@ The name contains the unit name and the UTC start time, including seconds.
 Example: `organon.2026-12-05.12:13:07`.
 When a name already exists, use the next free second.
 The phase directory stores the name in `berth_work_name` beside the checkout record.
+A phase instance keeps its name when another instance uses the same phase label.
+Checkpoint merge and bound release use the instance in the checkpoint event.
+Each style claim keeps the name of the phase instance that acquired it.
 A session switch keeps the same name.
+If the phase has no name at the switch, its first claim saves the name.
 
 Run `phase_reservation.py migrate-work-names --session-dir <run>` to preview the names of open legacy work.
 Use `--staff-file <file>` to read the owners from a copied staff record.
 Repeat `--session-dir` for more runs.
 Verify the output on a copy, then add `--apply` to save the names.
 Open legacy work keeps its name until release.
+The command reports an ambiguous bare mapping and saves separate verified phase names.
 
 Persist exactly one tagged `PhaseReservationState` for each open
 phase at `${PHASE_DIR}/delegated_phase_reservation_state.json`. A script verb

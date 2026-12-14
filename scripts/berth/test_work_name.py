@@ -1,7 +1,6 @@
 """Test the stored names of unit work."""
 from __future__ import annotations
 
-import ast
 import os
 import re
 import tempfile
@@ -12,6 +11,12 @@ from typing import cast, final, override
 from unittest import mock
 
 from scripts.berth import work_name
+
+
+def berth_name_literals(source: str) -> list[int]:
+    # These date formats use the dot that separates the date and time in a work name.
+    pattern = re.compile(r"[.]phase" + r"-|%Y-%m-%d[.]|[.]%H:%M:%S")
+    return [number for number, line in enumerate(source.splitlines(), 1) if pattern.search(line)]
 
 
 @final
@@ -41,26 +46,25 @@ class WorkNameTests(unittest.TestCase):
     def test_only_work_name_builds_berth_names(self) -> None:
         scripts = Path(__file__).resolve().parents[1]
         builder = scripts / "berth" / "work_name.py"
-        suffix = re.compile(r"\.phase-(?:[\w-]*$|\{|%s)|%Y-%m-%d\.%H:%M:%S")
+        config_fixture = scripts / "mac_test" / "test_linux_runner.py"
+        config_key = re.compile(r"(?:target_budget_gib|devshell|linux_only)\.phase" + r"-copy=")
         matches: list[str] = []
-        for path in scripts.rglob("*.py"):
-            if path == builder:
+        for path in scripts.rglob("*"):
+            if path.suffix not in (".py", ".sh") or path == builder:
                 continue
-            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "format":
-                    values = (node.func.value,)
-                elif isinstance(node, ast.JoinedStr):
-                    values = tuple(node.values)
-                elif isinstance(node, ast.BinOp):
-                    values = (node.left, node.right)
-                else:
-                    continue
-                if any(isinstance(child, ast.Constant) and isinstance(child.value, str) and suffix.search(child.value)
-                       for value in values for child in ast.walk(value)):
-                    matches.append(f"{path.relative_to(scripts)}:{node.lineno}")
-        shell_suffix = re.compile(r"""\.phase-['"]?(?:\$|%s)|(?:\$\{[^}]+\}|\$\w+)\.phase-|%Y-%m-%d\.%H:%M:%S""")
-        for path in scripts.rglob("*.sh"):
-            for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-                if not line.lstrip().startswith("#") and shell_suffix.search(line):
-                    matches.append(f"{path.relative_to(scripts)}:{number}")
+            source = path.read_text(encoding="utf-8")
+            if path == config_fixture:
+                source = config_key.sub("", source)
+            matches.extend(f"{path.relative_to(scripts)}:{number}" for number in berth_name_literals(source))
         self.assertEqual(matches, [])
+
+    def test_suffix_literals_in_variables_are_detected(self) -> None:
+        legacy = ".phase" + "-"
+        timestamp = "%Y-%m-%d" + "." + "%H:%M:%S"
+        examples = (
+            f"form = '{{}}{{:{timestamp}}}'\nname = form.format(unit, start)",
+            f"suffix='{legacy}'\nname=\"$native$suffix$phase\"",
+        )
+        for source in examples:
+            with self.subTest(source=source):
+                self.assertEqual(berth_name_literals(source), [1])

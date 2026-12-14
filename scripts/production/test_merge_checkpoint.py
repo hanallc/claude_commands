@@ -37,7 +37,7 @@ from scripts.copies import copies
 from scripts.build_queue.admission_test_support import caller_admission
 from scripts.production import delivery_store, land_queue, merge_checkpoint
 from scripts.berth import work_name
-from scripts.direct import phase_reservation
+from scripts.direct import phase_reservation, recorder_state
 from scripts.worktree import worktrees
 from scripts.production import showrunners
 from scripts.production import change_review, production_doc
@@ -416,7 +416,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                 head = merge_checkpoint.merge(request, save_delivery=False)
         self.assertIn("Change-Review-Item: L2467", self.git("show", "-s", "--format=%B", head))
 
-    def test_the_merge_uses_the_run_that_recorded_the_checkpoint(self) -> None:
+    def test_the_merge_uses_the_phase_instance_that_recorded_the_checkpoint(self) -> None:
         fixture_list_items(self.env, 2467)
         checkpoint = self.checkpoint(subject="Checkpoint work\n\nChange-Review: none — fixture\nChange-Review-Item: L2467")
         line = shlex.join(("alpha", "2", checkpoint, "--started", STARTED, "--review-trial", TRIAL,
@@ -437,17 +437,88 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                 directory = phase_reservation.phase_directory(run, "2")
                 directory.mkdir(parents=True)
                 _ = (directory / work_name.WORK_NAME_FILE).write_text(key)
+            directory = phase_reservation.phase_directory(earlier, "2")
+            recorder = earlier / recorder_state.STATE_FILENAME
+            _ = recorder.write_text(json.dumps({"phase": {"id": "2", "instance_id": "old-instance", "status": "completed"}}))
+            phase_reservation.reset_for_start(directory, "2")
+            _ = recorder.write_text(json.dumps({"open_phases": [{"id": "2", "instance_id": "new-instance"}]}))
+            _ = (directory / work_name.WORK_NAME_FILE).write_text(work_name.legacy_work_name("reopened-session", "2"))
             runs = Path(self.env["UNIT_HISTORY_DIR"]) / "runs"
             runs.mkdir(parents=True, exist_ok=True)
-            _ = (runs / "checkpoint.jsonl").write_text(json.dumps({
+            history = runs / "checkpoint.jsonl"
+            _ = history.write_text(json.dumps({
                 "schema_version": 1, "event_type": "checkpoint", "phase_id": "2", "session_dir": str(earlier),
-                "checkpoint_commit": checkpoint, "owner_staff_id": owner.id,
+                "checkpoint_commit": checkpoint, "owner_staff_id": owner.id, "phase_instance_id": "old-instance",
             }) + "\n")
+            clean_history = history.read_text()
             with mock.patch.object(merge_checkpoint, "run_merge_command", wraps=merge_checkpoint.run_merge_command) as merge:
+                _ = history.write_text(clean_history + '{"event_type": "checkpoint",\n')
+                with self.assertRaisesRegex(checkpoint_gate.Stop, r"checkpoint\.jsonl: .*unreadable checkpoint records"):
+                    _ = merge_checkpoint.merge(request, save_delivery=False)
+                merge.assert_not_called()
+                _ = history.write_text(clean_history)
                 _ = merge_checkpoint.merge(request, save_delivery=False)
             merge.assert_called_once()
             self.assertEqual(cast(object, merge.call_args.kwargs["berth_session"]), earlier_key)
 
+    def test_bound_release_uses_the_same_earlier_run_as_the_merge(self) -> None:
+        fixture_list_items(self.env, 2467)
+        checkpoint = self.checkpoint(subject="Checkpoint work\n\nChange-Review: none — fixture\nChange-Review-Item: L2467")
+        line = shlex.join(("alpha", "2", checkpoint, "--started", STARTED, "--review-trial", TRIAL,
+                           "--delivers", "Delivers checkpoint work."))
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            _ = self.git("fetch", "-q", "origin", "alpha-branch")
+            request = merge_checkpoint._batch_request(  # pyright: ignore[reportPrivateUsage]
+                line, "test", "example", "")._replace(items=("L2467",))
+            assert request.staff_record is not None
+            owner = request.staff_record.by_id(request.unit.staff_id)
+            assert owner is not None
+            earlier, current = self.root / "earlier", self.root / "current"
+            owner = replace(owner, name="i1716-test-release", run=staff.OpenRun(current),
+                            ownership=staff.RecordedOwnership(2, "claude", "natedev"))
+            request = request._replace(unit=request.unit._replace(name=owner.name),
+                                       staff_record=staff.StaffSnapshot((owner,)))
+            keys = [work_name.legacy_work_name(name, "2") for name in ("earlier-session", "current-session")]
+            directories: list[Path] = []
+            for run, key, reservation, commit in zip((earlier, current), keys, ("r1", "r2"),
+                                                     (checkpoint, self.git("rev-parse", "HEAD")), strict=True):
+                directory = phase_reservation.phase_directory(run, "2")
+                directories.append(directory)
+                directory.mkdir(parents=True)
+                _ = (directory / work_name.WORK_NAME_FILE).write_text(key)
+                _ = (directory / phase_reservation.STATE_FILE).write_text(json.dumps({
+                    "kind": phase_reservation.PENDING, phase_reservation.PENDING_FIELD: {
+                        "phase": "2", "checkpoint_commit": commit, "reservation_id": reservation,
+                        "coordination_run_id": "c1", "phase_start_head": commit}}))
+                _ = (run / recorder_state.STATE_FILENAME).write_text(json.dumps({
+                    "open_phases": [{"id": "2", "instance_id": run.name}]}))
+                bindings = run / phase_reservation.PHASE_BINDINGS
+                bindings.mkdir()
+                _ = (bindings / f"{owner.current_session}.2.json").write_text(json.dumps({
+                    "member": owner.id, "native_session": owner.current_session, "generation": 2,
+                    "work": {"run": str(run), "home": str(self.unit), "base_key": key,
+                             "phases": {run.name: {"directory": "2", "key": key}}},
+                }))
+            runs = Path(self.env["UNIT_HISTORY_DIR"]) / "runs"
+            runs.mkdir(parents=True, exist_ok=True)
+            _ = (runs / "checkpoint.jsonl").write_text(json.dumps({
+                "schema_version": 1, "event_type": "checkpoint", "phase_id": "2", "session_dir": str(earlier),
+                "checkpoint_commit": checkpoint, "owner_staff_id": owner.id, "phase_instance_id": earlier.name,
+            }) + "\n")
+            with (mock.patch.object(merge_checkpoint, "run_merge_command", wraps=merge_checkpoint.run_merge_command) as merge,
+                  mock.patch.object(phase_reservation, "_lifecycle", side_effect=[
+                      {"status": "active"}, {"status": "released_after_checkpoint", "protected_tip": checkpoint}]),
+                  mock.patch.object(phase_reservation, "session_reservation", return_value=("r1", "c1")),
+                  mock.patch.object(phase_reservation, "_berth") as berth,
+                  mock.patch.object(merge_checkpoint, "record"),
+                  mock.patch.object(merge_checkpoint, "record_land"),
+                  mock.patch.object(merge_checkpoint, "end_phase_scratch")):
+                _ = merge_checkpoint.merge(request, save_delivery=False)
+                self.assertEqual(cast(object, merge.call_args.kwargs["berth_session"]), keys[0])
+                merge_checkpoint.finish_checkpoint(request, checkpoint, "green")
+            berth.assert_called_once_with(self.unit, "release", "r1", session_key=keys[0])
+            self.assertTrue((directories[0] / phase_reservation.RELEASED_FILE).is_file())
+            self.assertTrue((directories[1] / phase_reservation.STATE_FILE).is_file())
     def test_an_item_named_phase_gets_a_trailer_for_each_checked_item(self) -> None:
         line = shlex.join(("alpha", "2", "0" * 40, "--started", STARTED, "--review-trial", TRIAL,
                            "--delivers", "Delivers plain work."))

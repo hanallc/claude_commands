@@ -152,6 +152,55 @@ class ClaudeBerthTests(unittest.TestCase):
         self.assertEqual([call[0][0] for call in self.calls], ["claim", "check"])
         self.assertEqual([call[1] for call in self.calls], [name, name])
 
+    def test_relative_claude_edit_checks_the_bound_phase_from_the_payload_cwd(self) -> None:
+        native = staff.native_id("00000000-0000-4000-8000-000000000011")
+        owner = replace(self.record.rows[0], name="i1716-fixture", current_session=native,
+                        ownership=staff.RecordedOwnership(2, "claude", "natedev"))
+        directory = phase_reservation.phase_directory(self.session_dir, "3")
+        _ = phase_reservation.enroll(directory, "3", "board_ready")
+        name = work_name.legacy_work_name("former-session", "3")
+        _ = (directory / work_name.WORK_NAME_FILE).write_text(name)
+        bindings = self.session_dir / phase_reservation.PHASE_BINDINGS
+        bindings.mkdir()
+        _ = (bindings / f"{native}.2.json").write_text(json.dumps({
+            "member": owner.id, "native_session": native, "generation": 2,
+            "work": {"run": str(self.session_dir), "home": str(self.repo), "base_key": "former-session",
+                     "phases": {"instance-3": {"directory": "3", "key": name}}},
+        }))
+        subfolder = self.repo / "subfolder"
+        subfolder.mkdir()
+        with (mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((owner,))),
+              mock.patch.dict(os.environ, {phase_reservation.BOUND_PHASE_ENVIRONMENT: "1"})):
+            self.assertEqual(self.decide(self.payload(native, cwd=subfolder, path=Path("new.txt")), claude=True), 0)
+        self.assertEqual(self.calls, [(["check", "subfolder/new.txt", "--json"], name, None)])
+
+    def test_claude_worker_uses_its_dispatch_run_after_the_director_changes_runs(self) -> None:
+        owner = self.record.rows[0]
+        worker = staff.StaffRow(staff.StaffId("worker"), "worker", "impl", staff.ReportsTo(owner.id),
+                                current_session=staff.StaffId("worker-session"))
+        earlier = self.folder / "dispatch-run"
+        names = [work_name.legacy_work_name(session, "7") for session in ("dispatch-session", "current-session")]
+        for run, name in zip((earlier, self.session_dir), names, strict=True):
+            directory = phase_reservation.phase_directory(run, "7")
+            _ = phase_reservation.enroll(directory, "7", "board_ready")
+            _ = (directory / phase_reservation.WORKTREE_FILE).write_text(str(self.repo) + "\n")
+            _ = (directory / work_name.WORK_NAME_FILE).write_text(name)
+        with (mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((owner, worker))),
+              mock.patch.dict(os.environ, {"UNIT_RUN_DIR": str(earlier), "CLAUDE_CODE_SESSION_ID": "worker-session"})):
+            self.assertEqual(self.decide(self.payload("worker-session"), claude=True), 0)
+        self.assertEqual(self.calls, [(["check", "--path", "file:example.txt", "--json"], names[0], None)])
+
+    def test_unbound_codex_unit_starts_named_adhoc_work(self) -> None:
+        payload = json.dumps({"session_id": "fixture-session", "cwd": str(self.repo), "tool_name": "apply_patch",
+                              "tool_input": {"command": "*** Add File: example.txt\n+example\n"}})
+        with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-session", "UNIT_RUN_DIR": str(self.session_dir),
+                                         phase_reservation.BOUND_PHASE_ENVIRONMENT: "0"}):
+            self.assertEqual(self.decide(payload, claude=False), 0)
+        phase, = phase_reservation.open_phases(self.session_dir)
+        key = work_name.read_work_name(phase.directory)
+        self.assertTrue(work_name.has_start_time(key))
+        self.assertEqual([(call[0][0], call[1]) for call in self.calls], [("claim", key), ("check", key)])
+
     def test_open_legacy_work_uses_its_saved_name(self) -> None:
         directory = phase_reservation.phase_directory(self.session_dir, "3")
         _ = phase_reservation.enroll(directory, "3", "board_ready")
