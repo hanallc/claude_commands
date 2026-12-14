@@ -237,6 +237,16 @@
 # Exit 2 means a usage error, missing tooling or a Mac-only refusal.
 # Exit 3 means a sandbox failure. Other statuses come from the tool.
 
+if [[ -n "${WAIT_RESUME:-}" ]]; then
+    # Record the first stop before Verify restores its state.
+    trap 'resume_signal=${resume_signal:-INT}' INT
+    trap 'resume_signal=${resume_signal:-TERM}' TERM
+    trap 'resume_signal=${resume_signal:-HUP}' HUP
+    resume_end=${WAIT_END:-}
+    if [[ "$resume_end" != stopped\ * && -n "${resume_signal:-}" ]]; then
+        resume_end="stopped $resume_signal"
+    fi
+fi
 set -euo pipefail
 
 verify_wait_owner_start() {
@@ -257,11 +267,6 @@ verify_wait_owner_start() {
 }
 
 if [[ -n "${WAIT_RESUME:-}" ]]; then
-    # Record a stop before Verify restores the state and starts its helper.
-    resume_signal=""
-    trap 'resume_signal=${resume_signal:-INT}' INT
-    trap 'resume_signal=${resume_signal:-TERM}' TERM
-    trap 'resume_signal=${resume_signal:-HUP}' HUP
     resume_file=$WAIT_RESUME
     unset WAIT_RESUME
     if [[ ! -f "$resume_file" || ! -O "$resume_file" || -L "$resume_file" ]] || ! {
@@ -272,7 +277,6 @@ if [[ -n "${WAIT_RESUME:-}" ]]; then
         printf 'verify.sh: cannot read the wait state for process %s\n' "$$" >&2
         exit 2
     fi
-    resume_end=${WAIT_END:-}
     unset WAIT_END
     source "$resume_file"
     continue_verify_wait "$resume_file" "$resume_end"
