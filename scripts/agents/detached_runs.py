@@ -2178,7 +2178,7 @@ def _stop_canceled_before_receipt(record: RunRecord, worker: staff.StaffRow | No
 
 
 def _alerted_result_not_taken(record: RunRecord, worker: staff.StaffRow) -> bool:
-    """An unconfirmed result stops holding the pass once its alert is sent and the idle worker took no input."""
+    """An unconfirmed result stops holding the pass once its alert is sent and the idle or stopped worker took no input."""
     if (record["status"] != "finished" or record.get("push_alert_attempted") is not True
             or not _awaits_pane_receipt(record) or "worker_result_receipt" in record):
         return False
@@ -2202,8 +2202,9 @@ def _alerted_result_not_taken(record: RunRecord, worker: staff.StaffRow) -> bool
         state = worker_panes.observe_worker(holder.id, worker, membership)
     except (OSError, ValueError, subprocess.SubprocessError, staff.StaffUnreadable, herdr_types.HerdrFailure):
         return False
-    # The send never resends, so a late arrival still reaches the worker once.
-    return (isinstance(state, worker_panes.OpenWorker) and state.status.idle
+    # The send never resends, so a late arrival still reaches the worker once. A stopped or closed pane takes no input.
+    return ((isinstance(state, (worker_panes.StoppedWorker, worker_panes.ClosedWorker))
+             or isinstance(state, worker_panes.OpenWorker) and state.status.idle)
             and worker_panes.transcript_quiet_since(Path(source), identity, submitted_at))
 
 

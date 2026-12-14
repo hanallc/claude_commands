@@ -2303,7 +2303,7 @@ def dispatch_turn(parent: StaffId, started: worker_panes.OpenWorker, client: her
 def _blocked_question(client: herdr.Herdr, worker: worker_panes.OpenWorker, *, delivered_to: str = "") -> ExitCode:
     print(f"question: {worker.row.name} pane {worker.pane}", file=sys.stderr)
     try:
-        question = client.read(worker.pane, 40, joined=False, ansi=False)
+        question = client.read(worker.pane, herdr.VISIBLE_SCREEN_LINES, joined=False, ansi=False)
     except (herdr_types.HerdrFailure, OSError, subprocess.SubprocessError) as error:
         reason = f"anomaly: {worker.row.name}: {' '.join(str(error).splitlines())}"
         if delivered_to:

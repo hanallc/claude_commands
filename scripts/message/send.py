@@ -188,7 +188,7 @@ from scripts.message import postmaster  # noqa: E402
 from scripts.message import codex_daemon  # noqa: E402
 if TYPE_CHECKING:
     from scripts.message import roster
-    from scripts.herdr import worker_panes
+    from scripts.herdr import herdr, worker_panes
     from scripts.accounts import accounts
     from scripts.whoami.account import named_account_environment
 from scripts.notify import push_texts  # noqa: E402
@@ -8031,6 +8031,24 @@ class _WorkerResultReadinessFailure(herdr_types.HerdrFailure):
     """The checks could not prove that the worker can receive the result."""
 
 
+def _stalled_result_input(client: herdr.Herdr, pane: str, worker: staff.StaffRow, text: str, reason: str) -> str:
+    """Submit a result left in the input box once, or add the visible screen to the stall reason."""
+    from scripts.herdr import herdr
+    from scripts.lib.script_envelope import script_prompt
+
+    prompt = script_prompt(text)
+    try:
+        composer = client.composer(pane, codex=isinstance(staff.backend(worker), staff.CodexBackend))
+        if isinstance(composer, herdr.ComposerInput) and composer.matches(prompt):
+            client.send_keys(pane, "Enter", target=str(worker.current_session), expected_text=prompt)
+            return f"{reason}; the result stayed in the input box and was submitted once"
+        screen = client.read(pane, herdr.VISIBLE_SCREEN_LINES, joined=False, ansi=False)
+    except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
+        return f"{reason}; the screen is unreadable: {str(error) or type(error).__name__}"
+    lines = [line.strip() for line in screen.splitlines() if line.strip()]
+    return f"{reason}; screen: {' | '.join(lines) or 'empty'}"
+
+
 def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot, text: str, *,
                         sender: str, timeout: float, reason: str = "",
                         receipt: WorkerResultProbe | WorkerResultSubmission | OrdinaryWorkerMessage = OrdinaryWorkerMessage.SEND,
@@ -8081,7 +8099,6 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
                     raise
                 if not (readiness["agent_status"].idle and readiness["interactive_ready"]):
                     raise _WorkerResultReadinessFailure("worker is not ready for input")
-
             def require_idle() -> None:
                 nonlocal checking_target, attempting_input, boundary, transcript
                 checking_target = False
@@ -8138,8 +8155,14 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
                         batch_prompt.record_target(worker)
                         batch_target_saved = True
                         mark_batch_submitting(batch_prompt.key)
-                    prompt_client.prompt(state.pane, prompt_text, target=str(worker.current_session),
-                                         proof=proof, on_submission=on_submission)
+                    try:
+                        prompt_client.prompt(state.pane, prompt_text, target=str(worker.current_session),
+                                             proof=proof, on_submission=on_submission)
+                    except herdr_types.HerdrFailure as error:
+                        if not isinstance(receipt, WorkerResultSubmission) or error.code != "agent_prompt_stalled":
+                            raise
+                        stalled = _stalled_result_input(prompt_client, state.pane, worker, prompt_text, str(error))
+                        raise herdr_types.HerdrFailure(stalled, error.code) from error
                     if isinstance(receipt, OrdinaryWorkerMessage):
                         _save_transport_proof(acceptance, "accepted")
                         if isinstance(batch_prompt, LegacyWorkerBatchPrompt):
