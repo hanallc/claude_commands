@@ -46,7 +46,7 @@ from scripts.production import merge_checkpoint
 from scripts.production import production_doc, staff
 from scripts.agents import pane_record
 from scripts.agents.remote import local_machine
-from scripts.production.staff_test_support import isolated_staff_file, showrunner_relationship, unit_membership
+from scripts.production.staff_test_support import fixture_member, isolated_staff_file, showrunner_relationship, unit_membership
 from scripts.production.fake_showrunner import write_timer
 from scripts.production import waiting
 from scripts.production.cli_fixture import invoke_cli, production_paths
@@ -416,6 +416,17 @@ class WaitingTests(unittest.TestCase):
         production = production_doc.read_production("showrunner-example")
         with self.assertRaisesRegex(waiting.WaitingFailure, f"unknown unit {ALPHA}"):
             _ = waiting.named_unit(production, ALPHA)
+
+    def test_named_unit_uses_the_showrunners_role_family(self) -> None:
+        production = production_doc.read_production("showrunner-example")
+        owner = fixture_member("test_showrunner", name="i1716-waiting-showrunner")
+        unit = fixture_member("test_unit", name="i1716-waiting-unit", parent=owner.id,
+                              worktree=staff.PresentWorktree(local_machine(), self.checkout))
+        test_production = replace(production.for_owner(owner), name=owner.name)
+        self.assertEqual(waiting.named_unit(test_production, unit.name).staff_id, unit.id)
+        self.assertCountEqual([row.name for row in waiting.units_from_doc(production)], (ALPHA, BETA))
+        with self.assertRaisesRegex(waiting.WaitingFailure, f"unknown unit {ALPHA}"):
+            _ = waiting.named_unit(test_production, ALPHA)
 
     def push_scratch_branches(self) -> None:
         _ = self.git("push", "origin", "production")

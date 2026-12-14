@@ -1045,7 +1045,8 @@ class StaffRow:
         except ValueError as error:
             raise StaffUnreadable(str(error)) from error
         fields = cast(dict[str, object], value)
-        staff_id, kind, name, parent = checked["id"], checked["kind"], checked["name"], checked["parent"]
+        staff_id, name, parent = checked["id"], checked["name"], checked["parent"]
+        kind = admission_kind(checked["kind"], name)
         unit_type = UnitDetails(checked.get("unit_type", "direct")) if base_kind(kind) == "unit" else NotUnit()
         current = checked.get("current_session", staff_id)
         run = checked.get("run")
@@ -1585,9 +1586,10 @@ def require_duty_holder(record: StaffSnapshot, duty: Duty) -> StaffRow:
 def showrunner_owner(reference: str, record: StaffSnapshot | None = None) -> StaffRow:
     """Find the showrunner row for a staff ID or production name."""
     record = record if record is not None else snapshot()
-    for row in record.rows:
-        if base_kind(row.kind) == "showrunner" and (row.id == reference or row.name == reference):
-            return row
+    for kind in ("showrunner", "test_showrunner"):
+        for row in record.find(kind=kind):
+            if reference in (row.id, row.name):
+                return row
     raise ValueError(f"{reference}: no showrunner staff row")
 
 
@@ -2334,7 +2336,22 @@ def _require_available_current_name(name: str, other_rows: Iterable[StaffRow]) -
         raise StaffRefused(f"{name}: another staff row has this name")
 
 
-def _validate(rows: list[StaffRow], unknown_rows: Sequence[dict[str, object]] = ()) -> None:
+def _legacy_parent_edge(row: StaffRow, parent: StaffRow, previous: StaffSnapshot | None) -> bool:
+    """Keep a mixed edge that was valid before conversion to test kinds."""
+    if is_test_kind(row.kind) == is_test_kind(parent.kind):
+        return False
+    test_member = row if is_test_kind(row.kind) else parent
+    if not is_test_role(test_member.name) or base_kind(parent.kind) not in _parent_kinds(base_kind(row.kind)):
+        return False
+    if previous is None:
+        return True
+    old_row, old_parent = previous.by_id(row.id), previous.by_id(parent.id)
+    return (old_row is not None and old_row.parent == row.parent and old_row.kind == row.kind
+            and old_parent is not None and old_parent.kind == parent.kind)
+
+
+def _validate(rows: list[StaffRow], unknown_rows: Sequence[dict[str, object]] = (), *,
+              previous: StaffSnapshot | None = None) -> None:
     """Check the complete proposed graph before any bytes are replaced."""
     if any(row.duties for row in rows):
         record = StaffSnapshot(tuple(rows))
@@ -2397,7 +2414,7 @@ def _validate(rows: list[StaffRow], unknown_rows: Sequence[dict[str, object]] = 
             allowed = _parent_kinds(row.kind)
             if row.kind == "test_worker" and isinstance(row.job_binding, DocumentJobBinding):
                 allowed = (*allowed, "test_producer")
-            if parent is None or parent.kind not in allowed:
+            if parent is None or (parent.kind not in allowed and not _legacy_parent_edge(row, parent, previous)):
                 raise StaffRefused(f"{row.kind} {row.name} requires a {' or '.join(allowed)} parent: {row.parent.id}")
     # Once a chain is checked, every later chain reaching it is already known to end.
     checked: set[StaffId] = set()
@@ -3038,7 +3055,7 @@ def _store(rows: list[StaffRow], pending: set[StaffId], previous: StaffSnapshot,
     path = _file()
     retained = cast(dict[str, object], _decode(path.read_text(encoding="utf-8"))) if path.exists() else {}
     unknown = [row for row in cast(list[dict[str, object]], retained.get("rows", [])) if row["kind"] not in _KINDS]
-    _validate(rows, unknown)
+    _validate(rows, unknown, previous=previous)
     # Keep the design link when a staff transaction removes the worker row.
     design_workers = _retain_design_workers(previous.design_workers, rows)
     document: StaffRecord = {"schema": 2, "rows": [row.to_json() for row in rows] + unknown,
@@ -3701,6 +3718,8 @@ def _ensure_row(rows: list[StaffRow], kind: Kind, name: str, parent: ReportsTo |
         return admitted
     if expected_owner is not None:
         raise StaffRefused(f"{expected_owner.id}: owner changed")
+    if is_test_kind(kind):
+        _require_available_current_name(name, (row for row in rows if not is_test_kind(row.kind)))
     if role == "unit":
         validate_unit_name_for_write(name)
         require_available_name(name, rows)
@@ -6494,7 +6513,7 @@ class DutyMove(NamedTuple):
 
 
 def can_take_duty(row: StaffRow) -> bool:
-    return (base_kind(row.kind) in ("unit", "showrunner", "producer") and _current_staff_row(row)
+    return (row.kind in ("unit", "showrunner", "producer") and _current_staff_row(row)
             and not isinstance(row.exited, Exited))
 
 

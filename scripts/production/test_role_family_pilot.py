@@ -233,22 +233,23 @@ status.accounts.age_limit_seconds=45
         page = self.accounts_page(
             (designer, "workers", accounts.ObservedSessionModel(design.settings.model, design.settings.effort)),
             (reviewer, "workers", accounts.ObservedSessionModel("claude-sonnet-fixture", review.settings.effort)),
-            (ordinary, "workers", accounts.ObservedSessionModel("gpt-6.2-sol", "high")),
+            (ordinary, "test_worker", accounts.ObservedSessionModel("gpt-6.2-sol", "high")),
             move_form=True,
         )
         self.assert_model(page, designer, design.settings.model, design.settings.effort, "designer")
         self.assert_model(page, reviewer, "claude-sonnet-fixture", review.settings.effort, "reviewer")
-        self.assert_model(page, ordinary, "gpt-6.2-sol", "high", "workers")
         self.assertNotIn('id="model-count-gpt-6.2-astra-xhigh-workers"', page)
         self.assertNotIn('id="model-count-claude-sonnet-fixture-medium-workers"', page)
         after = self.accounts_page(
             (reviewer, "workers", accounts.ObservedSessionModel("claude-sonnet-fixture", review.settings.effort)),
-            (ordinary, "workers", accounts.ObservedSessionModel("gpt-6.2-sol", "high")),
+            (ordinary, "test_worker", accounts.ObservedSessionModel("gpt-6.2-sol", "high")),
             move_form=True,
         )
         self.assertNotIn('data-model-sort="designer"', after)
         self.assert_model(after, reviewer, "claude-sonnet-fixture", review.settings.effort, "reviewer")
-        self.assert_model(after, ordinary, "gpt-6.2-sol", "high", "workers")
+        for markup in (page, after):
+            self.assertIn('id="role-count-test_worker-busy" tabindex="0" aria-label="1: codex2: 1"', markup)
+            self.assertNotIn('id="model-count-gpt-6.2-sol-high-workers"', markup)
 
     def document_worker(self, name: str, role: staff.WorkerRole, family: staff.NativeFamily, home: Path) -> staff.StaffRow:
         return staff.StaffRow(staff.StaffId(str(uuid4())), "test_worker", f"i1716-pilot-{name}", staff.ReportsTo(self.unit.id),

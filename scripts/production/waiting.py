@@ -133,7 +133,7 @@ def units_from_doc(production: Production) -> tuple[Unit, ...]:
     """The active units in staff row order; a unit with no readable folder or branch is reported and left out."""
     try:
         record = staff.snapshot()
-        rows = record.find(kind="unit", parent=production.owner.id)
+        rows = record.children(production.owner.id, "unit")
         marked = unit_lookup.labeled_sessions(production.name, record=record)
     except (OSError, staff.StaffRefused) as error:
         raise WaitingFailure("production", f"the unit sessions could not be looked up: {error}") from error

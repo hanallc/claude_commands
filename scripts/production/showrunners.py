@@ -456,7 +456,7 @@ def current_address(production_name: str, *, deadline: float = math.inf) -> str:
     Empty while it is not running or has no update timer."""
     record = staff.initial_snapshot()
     owner = next((row for row in record.find(kind="test_showrunner") if row.name == production_name), None)
-    if owner is not None:
+    if owner is not None and not any(row.name == production_name for row in record.find(kind="showrunner")):
         try:
             timer = timer_for(owner, record)
         except (KeyError, ValueError, UnicodeError) as error:
@@ -464,7 +464,7 @@ def current_address(production_name: str, *, deadline: float = math.inf) -> str:
             return ""
         return (_address_in(production_name, [_registered(timer, deadline=deadline, membership=record)])
                 if isinstance(timer, TimerRegistration) else "")
-    return _address_in(production_name, require_complete(registered_showrunners(deadline=deadline)))
+    return _address_in(production_name, require_complete(registered_showrunners(deadline=deadline, membership=record)))
 
 
 def _address_in(production_name: str, runners: list[Showrunner]) -> str:

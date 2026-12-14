@@ -143,6 +143,30 @@ class StaffKindTests(StaffTestCase):
         for kind in ("producer", "showrunner", "unit", "worker"):
             self.assertEqual(record.find(kind=kind), [])
 
+    def test_legacy_test_kinds_keep_their_parent_and_document_job(self) -> None:
+        live = fixture_member("showrunner", name="live")
+        prefix = "i1716-legacy"
+        producer = fixture_member("test_producer", name=f"{prefix}-producer")
+        runner = fixture_member("test_showrunner", name=f"{prefix}-runner")
+        unit = fixture_member("test_unit", name=f"{prefix}-unit", parent=runner.id)
+        native = staff.native_id(fixture_runtime_id(f"{prefix}-worker"))
+        worker = staff.publish_document_job(producer, native, f"{prefix}-worker",
+            staff.SessionHome(self.root), staff.NativeOwnerStart("codex", "natedev", datetime.now(timezone.utc)),
+            f"{prefix}-job", "designer")
+        runner = replace(runner, parent=staff.ReportsTo(live.id))
+        legacy = [{**row.to_json(), "kind": row.kind.removeprefix("test_")} for row in (producer, runner, unit, worker)]
+        _ = self.write_document({"schema": 2, "rows": [live.to_json(), *legacy]})
+
+        record = staff.local_snapshot()
+        self.assertCountEqual(record.rows, (live, producer, runner, unit, worker))
+        self.assertEqual(record.find(kind="showrunner"), [live])
+        self.assertEqual(record.find(kind="worker"), [])
+        job = staff.resolve_document_job(record, worker.current_session)
+        assert isinstance(job, staff.ActiveDocumentJob)
+        self.assertEqual((job.owner.row, job.binding), (worker, worker.job_binding))
+        added = fixture_member("showrunner", name="another-live")
+        self.assertCountEqual(staff.local_snapshot().rows, (*record.rows, added))
+
 
 class NativeRuntimeIdentityTests(StaffCommandTestCase):
     def test_live_pid_without_registry_does_not_read_process_environment(self) -> None:
@@ -999,6 +1023,9 @@ class StaffDutyTests(StaffCommandTestCase):
 
     def test_agents_duty_moves_one_holder_and_rejects_ineligible_recipients(self) -> None:
         runner, unit, worker = self.tree()
+        test_runner = fixture_member("test_showrunner", name="i1716-duty-runner")
+        test_unit = fixture_member("test_unit", name="i1716-duty-unit", parent=test_runner.id)
+        test_producer = fixture_member("test_producer", name="i1716-duty-producer")
         retired = fixture_member("unit", name="old", parent=runner.id,
                                  worktree=staff.RemovedWorktree("natedev", self.root / "old"))
         exited = fixture_member("producer", name="exited")
@@ -1018,11 +1045,16 @@ class StaffDutyTests(StaffCommandTestCase):
         same = self.agents(*command, unit.id)
         self.assertEqual((same.stdout, same.stderr), (f"{duty}: {unit.name} -> {unit.name}\n", ""))
         self.assertEqual(self.staff_file.read_bytes(), before)
-        for rejected in (worker, retired, exited):
+        for rejected in (worker, retired, exited, test_runner, test_unit, test_producer):
             with self.subTest(recipient=rejected.name):
                 result = self.agents(*command, rejected.id, code=2)
                 self.assertIn("choose an active unit, showrunner, or producer", result.stderr)
                 self.assertEqual(self.staff_file.read_bytes(), before)
+        with self.assertRaises(staff.StaffRefused) as handover:
+            _ = staff.hand_over_retirement_duties(record, replace(unit, duties=(duty,)), None)
+        self.assertIn(f"--duty-to {runner.id}", str(handover.exception))
+        for test_member in (test_runner, test_unit, test_producer):
+            self.assertNotIn(test_member.name, str(handover.exception))
 
 
 class StaffTests(StaffCommandTestCase):

@@ -7294,26 +7294,37 @@ window.fetch=async(path,options)=>{
         live = staff.StaffRow(staff.StaffId(str(uuid4())), "worker", "fixture-live-worker", staff.STAFF_ROOT,
                               current_session=staff.StaffId(str(uuid4())))
         test = replace(live, id=staff.StaffId(str(uuid4())), kind="test_worker",
-                       name="fixture-renamed-test-worker", current_session=staff.StaffId(str(uuid4())))
+                       name="fixture-renamed-test-worker", current_session=staff.StaffId(str(uuid4())),
+                       paused=staff.Paused(AT.isoformat(), "fixture", "fixture hold"))
+        record = staff.StaffSnapshot((live, test))
         model = accounts.ObservedSessionModel("gpt-6.2-astra", "xhigh")
-        home = self.review_root.parent / "codex1"
-        states: dict[str, session_state.SessionState] = {live.current_session: "busy", test.current_session: "paused"}
-        row = replace(status_row("codex1"), tool="codex", folder=str(home), roles=("workers",),
-                      selected_roles=("workers",), role_counts=(accounts.RoleSessionCounts(1, 0, 1, 0),),
-                      sessions=tuple(accounts.AccountSessionDocument(session=identity, state=state)
-                                     for identity, state in states.items()))
-        observed = accounts.LocalRoleSessions(
-            {(home, "workers"): states}, {}, (), (), (), False, frozenset(),
-            models={(home, member.current_session): model for member in (live, test)})
-        reading = accounts.StatusReading((row,), (), (), timezone.utc, AT, local_sessions=observed)
+        root = self.review_root.parent
+        home = root / ".claude1"
+        running = [sessions.SessionRecord(pid=pid, sessionId=member.current_session, name=member.name,
+                    messagingSocketPath="", updatedAt=1, tmux="", formerNames=[], status="busy")
+                   for pid, member in enumerate((live, test), start=100)]
+        with (patch.object(staff, "local_snapshot", return_value=record),
+              patch.object(sessions, "sessions_dir", return_value=root / "sessions"),
+              patch.object(sessions, "read_registry", return_value=sessions.RegistryRead((), ())),
+              patch.object(sessions, "running_sessions", return_value=running),
+              patch.object(pane_launch, "record_directory", return_value=root / "launches"),
+              patch.object(accounts, "_session_config_dir", return_value=account.ConfiguredClaudeFolder(home)),
+              patch.object(accounts.SessionModelReader, "worker", return_value=model),
+              patch.object(herdr, "process_environment", return_value={}),
+              patch.object(session_state, "running_detached_work", return_value=session_state.NO_DETACHED_WORK)):
+            observed = accounts._read_local_role_sessions(accounts.GroupAccounts(), include_models=True)  # pyright: ignore[reportPrivateUsage]
+        row = replace(status_row("claude1"), folder=str(home), roles=("workers",))
+        counted, _ = accounts._count_role_sessions((row,), observed, include_test=True)  # pyright: ignore[reportPrivateUsage]
+        reading = accounts.StatusReading(counted, (), (), timezone.utc, AT, local_sessions=observed)
         with (patch.object(accounts, "read_status", return_value=reading),
               patch.object(quota_state, "no_worker_mode", return_value=False)):
-            markup = accounts_page.page(document_jobs=staff.StaffSnapshot((live, test)), serve_move_form=True).decode()
+            markup = accounts_page.page(document_jobs=record, serve_move_form=True).decode()
         roles = re.search(r'<table\b[^>]* aria-label="Roles">.*?</table>', markup, re.S)
         assert roles is not None
         rows = cast(list[str], re.findall(r'<tr\b[^>]*>.*?</tr>', roles[0], re.S))
         live_row, = [line for line in rows if 'aria-label="workers busy sessions' in line]
         test_row, = [line for line in rows if 'aria-label="test_worker busy sessions' in line]
+        self.assertEqual(counted[0].named_sessions_by_role["workers"], (accounts.NamedSession(live.name, "busy"),))
         self.assertNotIn(test.name, live_row)
         self.assertIn(test.name, test_row)
         models = re.search(r'<table\b[^>]* aria-label="Models">.*?</table>', markup, re.S)
@@ -7393,9 +7404,10 @@ window.fetch=async(path,options)=>{
         fixture = replace(status_row("codex1"), tool="codex", folder=str(folder), roles=("workers",),
                           selected_roles=("workers",),
                           role_counts=(accounts.RoleSessionCounts(3, 0, 0, 0),))
-        counted_panes = ((designer, "w1:p1"), (reviewer, "w1:p2"), (finished, "w1:p3"),
-                         (unbound, "w1:p4"), (ordinary, "w1:p7"))
-        panes_by_member = (*counted_panes, (completed_jobs[0], "w1:p5"), (completed_jobs[1], "w1:p6"))
+        panes_by_member = ((designer, "w1:p1"), (reviewer, "w1:p2"),
+                           (completed_jobs[0], "w1:p5"), (completed_jobs[1], "w1:p6"),
+                           (finished, "w1:p3"), (unbound, "w1:p4"), (ordinary, "w1:p7"))
+        completed_states: dict[str, session_state.SessionState] = {member.current_session: "busy" for member in completed_jobs}
         observed = accounts.LocalRoleSessions(
             counts={(folder, "workers"): {member.current_session: "busy" for member in (ordinary, finished, unbound)},
                     (folder, "designer"): {designer.current_session: "busy"},
@@ -7404,8 +7416,8 @@ window.fetch=async(path,options)=>{
             running_claude_sessions=frozenset(),
             models={(folder, designer.current_session): astra, (folder, reviewer.current_session): astra,
                     (folder, ordinary.current_session): sol,
-                    **{(folder, member.current_session): non_job_model for member in (finished, unbound)}},
-            model_session_names={(folder, member.current_session): member.name for member, _ in counted_panes},
+                    **{(folder, member.current_session): non_job_model for member in (finished, unbound, *completed_jobs)}},
+            model_session_names={(folder, member.current_session): member.name for member, _ in panes_by_member},
             document_workers={designer.current_session: accounts.DocumentJobSession("designer", designer.name),
                               reviewer.current_session: accounts.DocumentJobSession("reviewer", reviewer.name)})
         rows = (fixture, replace(status_row("codex2"), tool="codex", roles=("spare",),
@@ -7448,8 +7460,13 @@ window.fetch=async(path,options)=>{
 
         def read_status(**_options: object) -> accounts.StatusReading:
             local = accounts._read_local_role_sessions(accounts.GroupAccounts(), include_models=True)  # pyright: ignore[reportPrivateUsage]
-            self.assertEqual(local.counts, observed.counts)
-            counted, _ = accounts._count_role_sessions((with_peer.rows[0],), local)  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual(local.counts, {
+                (folder, "workers"): observed.counts[folder, "workers"],
+                (folder, "test_worker"): {designer.current_session: "busy", reviewer.current_session: "paused",
+                                           **completed_states},
+            })
+            self.assertEqual(local.document_workers, observed.document_workers)
+            counted, _ = accounts._count_role_sessions((with_peer.rows[0],), local, include_test=True)  # pyright: ignore[reportPrivateUsage]
             return accounts.StatusReading((*counted, peer_row), without_peer.problems, (), timezone.utc, AT,
                                           local_sessions=local)
 
@@ -7487,7 +7504,7 @@ window.fetch=async(path,options)=>{
                         read.assert_called_once()
                         self.assertEqual(model_read.call_args_list, [
                             call(folder, member.current_session, "codex", staff_pane=pane, pid=None)
-                            for member, pane in counted_panes
+                            for member, pane in panes_by_member
                         ])
                         pages.append(page)
             finally:
@@ -7498,7 +7515,8 @@ window.fetch=async(path,options)=>{
         self.assertNotIn('<section class="card role-profiles"', live)
         self.assertIn('<section class="card role-profiles"', move_form)
         expected_move_form = render(without_peer, capacity=True, document_jobs=replace(
-            observed, document_workers={**observed.document_workers,
+            observed, counts={**observed.counts, (folder, "test_worker"): completed_states},
+            document_workers={**observed.document_workers,
                 finished.current_session: accounts.DocumentJobSession("designer", finished.name),
                 unbound.current_session: accounts.DocumentJobSession("reviewer", unbound.name),
             }))
