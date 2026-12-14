@@ -1165,6 +1165,16 @@ class BaseMoveAdmission(Enum):
     BASE = "base"
 
 
+@dataclass(frozen=True)
+class ScheduledStop:
+    settings: conf.ConfigRead
+    signal_or_exit: Event
+
+
+class UnscheduledStop(Enum):
+    NONE = "none"
+
+
 @dataclass
 class MoveStopAttempt:
     target: MoveStopTarget
@@ -1179,8 +1189,7 @@ class MoveStopAttempt:
     claim_renewals: ExitStack = field(default_factory=ExitStack)
     step_times: dict[moves.MoveStep, float] = field(default_factory=dict)
     triggered_at: float | None = None
-    signal_or_exit: Event | None = None
-    signal_deadline: float = math.inf
+    scheduled: ScheduledStop | UnscheduledStop = UnscheduledStop.NONE
 
     def admission(self) -> AbstractContextManager[None]:
         if self.group_intent is None:
@@ -1270,6 +1279,10 @@ class NoMoveProgress:
 class MoveBatchProgress:
     record: moves.TrackedMove
     references: dict[str, str]
+
+    def record_step(self, step: moves.MoveStep, seconds: float) -> None:
+        progress = self.record.progress
+        self.record = replace(self.record, progress=replace(progress, step_times={**progress.step_times, step: seconds}))
 
 
 @final
@@ -2243,12 +2256,16 @@ def stop_grace_seconds() -> float:
     return float(conf.read("shutdown").text("stop_grace_seconds"))
 
 
-def _move_lookup_deadline(deadline: float = math.inf) -> float:
+def _move_lookup_deadline(deadline: float = math.inf, *, settings: conf.ConfigRead | None = None) -> float:
     """Limit a move lookup that has no inherited deadline."""
     effective = worker_lifecycle.effective_deadline(deadline)
     if effective != math.inf:
         return effective
-    return time.monotonic() + conf.read("shutdown").number("start_seconds")
+    attempt = _move_stop_target.get()
+    if settings is None and isinstance(attempt, MoveStopAttempt) and isinstance(attempt.scheduled, ScheduledStop):
+        settings = attempt.scheduled.settings
+    settings = conf.read("shutdown") if settings is None else settings
+    return time.monotonic() + settings.number("start_seconds")
 
 
 def stop_target(session: str, *, strict: bool = False) -> str | SessionNotFound | StopFailed:
@@ -2329,8 +2346,14 @@ def _stop(session: str, kind: str = "", *,
                 attempt.step_times[moves.MoveStep.TRIGGER_TO_EXIT] = exited - attempt.triggered_at
 
     try:
-        settings = conf.read("shutdown")
-        stop_grace, kill_grace = stop_grace_seconds(), float(settings.text("kill_grace_seconds"))
+        scheduled = attempt.scheduled if isinstance(attempt, MoveStopAttempt) else UnscheduledStop.NONE
+        if isinstance(scheduled, ScheduledStop):
+            settings = scheduled.settings
+            stop_grace = float(settings.text("stop_grace_seconds"))
+        else:
+            settings = conf.read("shutdown")
+            stop_grace = stop_grace_seconds()
+        kill_grace = float(settings.text("kill_grace_seconds"))
         pinned = attempt.target if isinstance(attempt, MoveStopAttempt) else attempt
         source = _profile_stop_source.get()
         rollback = _profile_rollback_target.get()
@@ -2405,16 +2428,14 @@ def _stop(session: str, kind: str = "", *,
                         return moves.MoveSuperseded(identity)
                 elif rollback is not None:
                     rollback.verify(observed.kind, live.pid, proved)
-                if isinstance(attempt, MoveStopAttempt) and monotonic() >= attempt.signal_deadline:
-                    return StopFailed(identity, "the move signal deadline passed")
                 _signal_process(live.pid, signal.SIGTERM)
                 first_signal = monotonic() if stop_started is not None else None
             if isinstance(attempt, MoveStopAttempt) and stop_started is not None and first_signal is not None:
                 attempt.step_times[moves.MoveStep.FIRST_SIGNAL] = first_signal - stop_started
                 if attempt.triggered_at is not None:
                     attempt.step_times[moves.MoveStep.TRIGGER_TO_SIGNAL] = first_signal - attempt.triggered_at
-                if attempt.signal_or_exit is not None:
-                    attempt.signal_or_exit.set()
+                if isinstance(scheduled, ScheduledStop):
+                    scheduled.signal_or_exit.set()
             last_signal = "SIGTERM"
             signal_pid = live.pid
         deadline = monotonic() + stop_grace
@@ -4720,13 +4741,16 @@ def _batch_member(reference: str, record: StaffSnapshot,
 def _begin_move_progress(batch: MoveBatch, record: StaffSnapshot, entries: Mapping[str, pane_record.PaneLaunch],
                          cause: moves.MoveCause, why: str, *, request_only: bool = False) -> None:
     if isinstance(batch.origin, DetachedScheduledMove):
+        began = monotonic()
         tracked = moves.read_tracked_move(batch.request_id)
+        elapsed = monotonic() - began
         if (tracked.owner != _own_claim_owner() or not isinstance(tracked.ended, moves.MoveNotEnded)
                 or not tracked.progress.active):
             raise ValueError("the scheduled move no longer owns its batch")
         references = {session: member.reference for session, member in batch.members.items()}
         # The handoff already saved this owner and roster.
         batch.progress = MoveBatchProgress(tracked, references)
+        batch.progress.record_step(moves.MoveStep.SCHEDULED_PROGRESS_READ, elapsed)
         return
     started = datetime.now(timezone.utc)
     initiator: moves.HandMoveSession | moves.MoveInitiator
@@ -5650,7 +5674,10 @@ def _run_scheduled_moves(selected: list[str], target: str, *, why: str, requeste
             finally:
                 _move_pass_panes.reset(token)
             if isinstance(plan, MoveStopTarget):
-                if not _claim_move_request(row, batch, target, new=False):
+                began = monotonic()
+                claimed = _claim_move_request(row, batch, target, new=False)
+                batch.record_member_step(session, moves.MoveStep.CLAIM_RECHECK, began)
+                if not claimed:
                     return batch.results[session]
             else:
                 row.lock.close()
@@ -5806,8 +5833,8 @@ def _stop_move(attempt: MoveStopAttempt, deadline: float) -> StopResult:
         with operation_deadline.within(deadline):
             return _stop(attempt.target.member.reference)
     finally:
-        if attempt.signal_or_exit is not None:
-            attempt.signal_or_exit.set()
+        if isinstance(attempt.scheduled, ScheduledStop):
+            attempt.scheduled.signal_or_exit.set()
         _move_stop_target.reset(token)
 
 
@@ -5919,6 +5946,12 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
     failures: dict[str, StopFailed] = {}
     worker_policies: dict[StaffId, worker_panes.CheckedRolePolicy] = {}
     move_deadline = worker_lifecycle.effective_deadline()
+    settings = None
+    if prepare is not None:
+        began = monotonic()
+        settings = conf.read("shutdown")
+        if isinstance(batch.progress, MoveBatchProgress):
+            batch.progress.record_step(moves.MoveStep.SHUTDOWN_CONFIG_READ, monotonic() - began)
     stops: dict[str, Future[StopResult]] = {}
     recorded: set[str] = set()
 
@@ -5966,7 +5999,8 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
                                       and target.startswith("codex"),
                                       triggered_at=batch.preparation.triggered_at
                                       if prepare is not None and batch.preparation is not None else None,
-                                      signal_or_exit=Event() if prepare is not None else None)
+                                      scheduled=ScheduledStop(settings, Event()) if settings is not None
+                                      else UnscheduledStop.NONE)
             attempts[session] = attempt
             _ = renewals.callback(attempt.claim_renewals.close)
             if session in failures or not isinstance(plan.source, StoppedMoveSource):
@@ -6056,11 +6090,12 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
             if session in failures:
                 continue
             attempt = attempts[session]
-            if attempt.signal_or_exit is not None:
-                attempt.signal_deadline = _move_lookup_deadline(move_deadline)
+            scheduled = attempt.scheduled
+            wait_until = (_move_lookup_deadline(move_deadline, settings=scheduled.settings)
+                          if isinstance(scheduled, ScheduledStop) else math.inf)
             stops[session] = pool.submit(_stop_move, attempt, move_deadline)
-            if attempt.signal_or_exit is not None:
-                _ = attempt.signal_or_exit.wait(max(0.0, attempt.signal_deadline - monotonic()))
+            if isinstance(scheduled, ScheduledStop):
+                _ = scheduled.signal_or_exit.wait(max(0.0, wait_until - monotonic()))
 
     with ThreadPoolExecutor(max_workers=len(selected)) as pool:
         if prepare is None:

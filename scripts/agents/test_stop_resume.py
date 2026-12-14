@@ -11144,7 +11144,7 @@ class MoveNowTests(unittest.TestCase):
         self.assertEqual(signals, [123])
         self.assertEqual(moves.read_latest_request(second), moves.LatestMoveRequest("new-request", "claude2"))
 
-    def test_scheduled_stop_deadline_allows_the_next_member_and_blocks_a_late_signal(self) -> None:
+    def test_scheduled_stop_wait_allows_the_next_member_and_keeps_the_late_stop(self) -> None:
         first, second = str(uuid4()), str(uuid4())
         operation = uuid4().hex
         signals: list[int] = []
@@ -11160,21 +11160,56 @@ class MoveNowTests(unittest.TestCase):
 
             def conversation(identity: str, _kind: str) -> herdr.LiveConversation:
                 if identity == first:
-                    self.assertTrue(second_prepared.wait(1), "the signal deadline held the next member")
+                    _ = second_prepared.wait()
                 return herdr.LiveConversation("claude", (sources[identity].pid,))
+
+            def resume(identity: str, target: str, *_args: object) -> stop_resume.ClaudeUp:
+                self.assertCountEqual(signals, [123, 124])
+                return self.up(identity, target)
 
             _ = stack.enter_context(patch.object(stop_resume, "running_on_account", new=source))
             _ = stack.enter_context(patch.object(herdr, "read_conversation", new=conversation))
-            _ = stack.enter_context(patch.object(stop_resume, "_move_lookup_deadline",
-                side_effect=[time.monotonic() - 1, time.monotonic() + 10]))
-            resume = stack.enter_context(patch.object(stop_resume, "_resume_move", return_value=self.up(second)))
-            failed, restarted = stop_resume.move_sessions([first, second], "claude3", why="weekly limit",
-                cause="auto", intent=moves.SelectedGroupMove("units", operation), operation=operation)
-        self.assertEqual(failed, stop_resume.StopFailed(first, "the move signal deadline passed"))
-        self.assertEqual(restarted, self.up(second))
-        self.assertEqual(signals, [124])
-        resume.assert_called_once()
-        self.assertEqual(resume.call_args.args[:2], (second, "claude3"))
+            _ = stack.enter_context(patch.object(stop_resume, "_move_lookup_deadline", return_value=-1.0))
+            _ = stack.enter_context(patch.object(stop_resume, "_resume_move", new=resume))
+            results = stop_resume.move_sessions([first, second], "claude3", why="weekly limit", cause="auto",
+                intent=moves.SelectedGroupMove("units", operation), operation=operation)
+        self.assertEqual(results, [self.up(first), self.up(second)])
+        progress = moves.read_tracked_move(operation).progress
+        self.assertEqual([type(member.state) for member in progress.members], [moves.MemberMoved, moves.MemberMoved])
+
+    def test_scheduled_member_keeps_its_stop_and_restart_after_an_error_after_submit(self) -> None:
+        first, second = str(uuid4()), str(uuid4())
+        operation = uuid4().hex
+        signals: list[int] = []
+        first_signal_or_exit, second_signal_or_exit = Event(), Event()
+
+        def resume(identity: str, target: str, *_args: object) -> stop_resume.ClaudeUp:
+            progress = moves.read_tracked_move(operation).progress
+            row = next(row for row in progress.members if row.member.reference == identity)
+            if not isinstance(row.state, moves.MemberMoving):
+                self.fail(f"expected a stop record for {identity}, found {row.state}")
+            self.assertTrue(row.state.stopped)
+            self.assertCountEqual(signals, [123, 124])
+            return self.up(identity, target)
+
+        with ExitStack() as stack:
+            sources = self._scheduled_sources(stack, (first, second), signals)
+
+            def source(identity: str, *_args: object, **_options: object) -> stop_resume.LiveMoveSource:
+                return sources[identity]
+
+            _ = stack.enter_context(patch.object(stop_resume, "running_on_account", new=source))
+            _ = stack.enter_context(patch.object(stop_resume, "_resume_move", new=resume))
+            _ = stack.enter_context(patch.object(stop_resume, "Event",
+                side_effect=[first_signal_or_exit, second_signal_or_exit]))
+            wait = stack.enter_context(patch.object(first_signal_or_exit, "wait",
+                side_effect=RuntimeError("fixture failed after submit")))
+            results = stop_resume.move_sessions([first, second], "claude3", why="weekly limit", cause="auto",
+                intent=moves.SelectedGroupMove("units", operation), operation=operation)
+        wait.assert_called_once()
+        self.assertEqual(results, [self.up(first), self.up(second)])
+        progress = moves.read_tracked_move(operation).progress
+        self.assertEqual([type(member.state) for member in progress.members], [moves.MemberMoved, moves.MemberMoved])
 
     def test_failed_stop_keeps_elapsed_steps_without_confirming_exit(self) -> None:
         identity = str(uuid4())
