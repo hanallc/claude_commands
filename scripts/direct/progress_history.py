@@ -1368,6 +1368,7 @@ def _start_phase(args: argparse.Namespace) -> None:
         raise SystemExit("Finish the as-built pass first.")
     now = pass_recorder.now_epoch()
     phase_id = pass_recorder.arg_string(args, "phase_id", "ad hoc")
+    plan_doc = pass_recorder.optional_arg(args, "plan_doc")
     phase_dir = phase_reservation.phase_directory(session_dir, phase_id)
     # An unchanged retry keeps the open phase, regardless of the caller's worktree.
     open_phase = pass_recorder.open_phase_named(state, phase_id)
@@ -1377,6 +1378,7 @@ def _start_phase(args: argparse.Namespace) -> None:
                       or _optional_epoch(args, "started_at", "--started-at", now)
                       == pass_recorder.number(open_phase.get("started_at")))
         if same_title and same_start:
+            _ = _phase_missing_from_plan(state, phase_id, plan_doc, retry=True)
             _finish_phase_start(session_dir, state, open_phase)
             return
         worktree = phase_reservation.phase_worktree(phase_dir)
@@ -1387,7 +1389,7 @@ def _start_phase(args: argparse.Namespace) -> None:
         return
     # The phase count reads the plan's headings, so a phase the plan lacks makes
     # every later report disagree with its own phase number.
-    missing_from = _phase_missing_from_plan(state, phase_id, pass_recorder.optional_arg(args, "plan_doc"))
+    missing_from = _phase_missing_from_plan(state, phase_id, plan_doc)
     if missing_from is not None:
         raise SystemExit(
             f"Phase {phase_id} has no heading in {missing_from}. Add "
@@ -5821,8 +5823,8 @@ def _plan_lists_phase(plan: Path, phase_id: str) -> bool:
     return any(phase_id == phase["id"] for phase in phases)
 
 
-def _phase_missing_from_plan(state: dict[str, object], phase_id: str, plan_doc: str) -> Path | None:
-    """Return the selected plan when it lacks the requested numbered phase."""
+def _phase_missing_from_plan(state: dict[str, object], phase_id: str, plan_doc: str, *, retry: bool = False) -> Path | None:
+    """Report status warnings and check for the heading on a new start."""
     numbered_phase = re.fullmatch(plan_history.PHASE_ID, phase_id) is not None
     if not plan_doc and not numbered_phase:
         return None
@@ -5832,11 +5834,11 @@ def _phase_missing_from_plan(state: dict[str, object], phase_id: str, plan_doc: 
     try:
         phases, _, unknown_statuses = plan_history.plan_phase_details(plan)
     except OSError as error:
-        if plan_doc:
+        if plan_doc and not retry:
             raise SystemExit(f"--plan-doc: cannot read plan file {plan}: {error.strerror}") from error
         return None
     _print_unknown_phase_statuses(unknown_statuses)
-    if numbered_phase and (plan_doc or phases) and not any(phase_id == phase["id"] for phase in phases):
+    if not retry and numbered_phase and (plan_doc or phases) and not any(phase_id == phase["id"] for phase in phases):
         return plan
     return None
 

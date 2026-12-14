@@ -68,14 +68,14 @@ to rediscover after a context compaction lives in the doc.
 
 ## Phases
 
-The reader accepts an optional uppercase letter followed by digits. The digits can
-include a decimal point followed by more digits. An optional suffix has one or two
-lowercase letters, with optional digits after them. Examples include `14.5`, `D0a`,
-and `5p2`.
+The reader accepts an optional uppercase letter followed by an integer or a decimal.
+An optional suffix has one or two lowercase letters. An integer can also have digits
+after that suffix. Examples include `14.5`, `D0a`, and `5p2`.
 
 The reader uses the status in the heading first. Otherwise, it uses the first
-`**Status:**` line outside a closed column-zero fence in that phase. It reads the
-first word without regard to case and also recognizes `in progress`.
+`**Status:**` line outside a closed column-zero fence in that phase. A heading at the
+same or a higher level ends the search. The reader ignores case and recognizes the
+first word, `in progress`, or `not started`.
 `PHASE_STATUS_DONE` in `scripts/direct/plan_history.py` lists the recognized values.
 An unknown status keeps the phase pending and produces a diagnostic.
 With no status, a dash heading is complete and a colon heading is pending.

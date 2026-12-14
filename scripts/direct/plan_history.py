@@ -37,6 +37,7 @@ PHASE_STATUS_DONE = {
     "done": True,
     "complete": True,
     "implemented": True,
+    "built": True,
     "merged": True,
     "closed": True,
     "dropped": True,
@@ -49,6 +50,7 @@ PHASE_STATUS_DONE = {
     "open": False,
     "planned": False,
     "in progress": False,
+    "not started": False,
     "stopped": False,
     "parked": False,
 }
@@ -58,6 +60,7 @@ PHASE_STATUS_PATTERN = re.compile(rf"·[ \t]*status:{_STATUS_VALUE}", re.IGNOREC
 PHASE_BODY_STATUS_PATTERN = re.compile(
     rf"^[ \t]*(?:[-*][ \t]+)?\*\*Status:\*\*{_STATUS_VALUE}", re.IGNORECASE | re.MULTILINE,
 )
+SECTION_HEADING_PATTERN = re.compile(r"^ {0,3}(?P<hashes>#{1,6})(?=[ \t]|$)", re.MULTILINE)
 # `### Phase 12 Review` is a section within a phase.
 # A phase heading needs a status marker or a separator followed by a title.
 PHASE_TITLE_SEPARATOR = re.compile(r"^[ \t]*(?:(?P<dash>[—–-])|:)[ \t]*")
@@ -246,9 +249,15 @@ def plan_phase_details(plan_path: Path) -> PlanPhaseDetails:
     snapshot = _history_snapshot.get()
     if isinstance(snapshot, HistorySnapshot) and plan_path in snapshot.plans:
         return snapshot.plans[plan_path]
-    text = plan_path.read_text(encoding="utf-8")
+    details, _ = _parse_plan_phases(plan_path.read_text(encoding="utf-8"))
+    if isinstance(snapshot, HistorySnapshot):
+        snapshot.plans[plan_path] = details
+    return details
+
+
+def _parse_plan_phases(text: str) -> tuple[PlanPhaseDetails, dict[str, range]]:
     phases: list[PlanPhase] = []
-    seen: set[str] = set()
+    sections: dict[str, range] = {}
     duplicates: list[str] = []
     unknown_statuses: list[UnknownPhaseStatus] = []
     fenced_ranges = _fenced_ranges(text)
@@ -261,10 +270,9 @@ def plan_phase_details(plan_path: Path) -> PlanPhaseDetails:
         rest = match.group("rest")
         status_match = PHASE_STATUS_PATTERN.search(rest)
         identifier = match.group("id")
-        if identifier in seen:
+        if identifier in sections:
             duplicates.append(identifier)
             continue
-        seen.add(identifier)
         title_text = rest if status_match is None else rest[: status_match.start()]
         separator = PHASE_TITLE_SEPARATOR.match(title_text)
         if separator is not None:
@@ -275,9 +283,15 @@ def plan_phase_details(plan_path: Path) -> PlanPhaseDetails:
             title_text,
         ).strip()
         section_end = headings[index + 1].start() if index + 1 < len(headings) else len(text)
+        sections[identifier] = range(match.start(), section_end)
         if status_match is None:
+            level = len(match["hashes"])
+            status_end = next((
+                heading.start() for heading in SECTION_HEADING_PATTERN.finditer(text, match.end(), section_end)
+                if len(heading["hashes"]) <= level and not any(heading.start() in fence for fence in fenced_ranges)
+            ), section_end)
             status_match = next((
-                body_status for body_status in PHASE_BODY_STATUS_PATTERN.finditer(text, match.end(), section_end)
+                body_status for body_status in PHASE_BODY_STATUS_PATTERN.finditer(text, match.end(), status_end)
                 if not any(body_status.start() in fence for fence in fenced_ranges)
             ), None)
         if status_match is None:
@@ -297,10 +311,18 @@ def plan_phase_details(plan_path: Path) -> PlanPhaseDetails:
         if depends:
             phase["depends_on"] = tuple(re.findall(rf"(?<![\w.]){PHASE_ID}\b(?!\.\d)", depends.group(1)))
         phases.append(phase)
-    details = PlanPhaseDetails(phases, duplicates, unknown_statuses)
-    if isinstance(snapshot, HistorySnapshot):
-        snapshot.plans[plan_path] = details
-    return details
+    return PlanPhaseDetails(phases, duplicates, unknown_statuses), sections
+
+
+def pending_phase_sections(text: str) -> dict[str, str]:
+    """Return the original text of each pending phase section."""
+    details, sections = _parse_plan_phases(text)
+    pending: dict[str, str] = {}
+    for phase in details.phases:
+        if not phase["done"]:
+            section = sections[phase["id"]]
+            pending[phase["id"]] = text[section.start:section.stop]
+    return pending
 
 
 def plan_phases(plan_path: Path) -> list[PlanPhase]:

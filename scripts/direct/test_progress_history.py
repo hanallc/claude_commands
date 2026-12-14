@@ -7838,10 +7838,15 @@ with patch.object(fcntl, "flock", admission):
         missing = self.run_failing_command("start-phase", "--session-dir", str(session_dir), "--phase-id", "5p12",
                                            "--phase-title", "Missing phase", at=70_000)
         self.assertIn("Phase 5p12 has no heading in", missing.stderr)
-        _ = self.run_command("start-phase", "--session-dir", str(session_dir), "--phase-id", "5p2",
-                             "--phase-title", "Continue the work", at=70_000)
+        start = ("start-phase", "--session-dir", str(session_dir), "--phase-id", "5p2",
+                 "--phase-title", "Continue the work")
+        _ = self.run_command(*start, at=70_000)
         warning = "plan: phase 5p has an unknown status word 'paused'; read as not finished"
         self.assertEqual(self.last_recorder_stderr.splitlines(), [warning])
+        active = recorder_state.open_phases(self.read_state(session_dir))
+        _ = self.run_command(*start, at=70_010)
+        self.assertEqual(self.last_recorder_stderr.splitlines(), [warning])
+        self.assertEqual(recorder_state.open_phases(self.read_state(session_dir)), active)
         report = self.run_progress(session_dir, 70_100)
         self.assertIn("| 0 of 2 done |", report)
         self.assertEqual(self.last_recorder_stderr.splitlines(), [warning])
@@ -9843,6 +9848,58 @@ class PublicPhaseHelperTests(unittest.TestCase):
                 self.assertEqual(duplicates, ["2"])
                 self.assertEqual(unknown_statuses, [])
 
+        status_cases = (
+            ("done", True), ("complete", True), ("implemented", True), ("built", True),
+            ("merged", True), ("closed", True), ("dropped", True), ("replaced", True),
+            ("superseded", True), ("folded", True), ("absorbed", True), ("moved", True),
+            ("todo", False), ("open", False), ("planned", False), ("in progress", False),
+            ("not started", False), ("stopped", False), ("parked", False),
+        )
+        for word, done in status_cases:
+            separator = ": " if done else " — "
+            for prefix in (" · STATUS: ", "\n**STATUS:** "):
+                with self.subTest(word=word, prefix=prefix):
+                    _ = plan.write_text(
+                        f"### Phase 8{separator}Title{prefix}{word.upper()} 2026-11-02\n", encoding="utf-8",
+                    )
+                    self.assertEqual(plan_history.plan_phase_details(plan), (
+                        [{"id": "8", "title": "Title", "done": done}], [], [],
+                    ))
+
+        status_sources: tuple[tuple[str, str, str, bool, tuple[str, ...]], ...] = (
+            ("heading first", " — ", " · status: parked\n**Status:** done", False, ()),
+            ("first body line", " — ", "\n**Status:** open\n**Status:** done", False, ()),
+            ("body after fence", " — ", "\n~~~md\n## Example\n**Status:** done\n~~~\n**Status:** open", False, ()),
+            ("body only in fence", " — ", "\n```\n**Status:** parked\n```", True, ()),
+            ("unknown heading", " — ", " · status: paused\n**Status:** done", False, ("paused",)),
+            ("unknown body", " — ", "\n**Status:** paused yesterday", False, ("paused",)),
+            ("appendix", ": ", "\n## Appendix\n**Status:** done", False, ()),
+            ("peer heading", ": ", "\n### Appendix\n**Status:** done", False, ()),
+            ("child heading", ": ", "\n#### Delivery\n**Status:** done", True, ()),
+        )
+        for label, separator, status, done, unknown in status_sources:
+            with self.subTest(case=label):
+                _ = plan.write_text(f"### Phase 8{separator}Title{status}\n", encoding="utf-8")
+                self.assertEqual(plan_history.plan_phase_details(plan), (
+                    [{"id": "8", "title": "Title", "done": done}], [],
+                    [plan_history.UnknownPhaseStatus("8", word) for word in unknown],
+                ))
+
+        dependencies = (
+            ("5p2", "5p12", "Phase 5p2"),
+            ("1", "2", "Phase 1 (verified with Python 3.13rc1)"),
+        )
+        for parent, child, reference in dependencies:
+            with self.subTest(dependency=reference):
+                _ = plan.write_text(
+                    f"### Phase {parent}: Prepare the input\n**Status:** implemented\n\n"
+                    + f"### Phase {child}: Use the input\n**Depends on:** {reference}\n", encoding="utf-8",
+                )
+                self.assertEqual(plan_history.plan_phases(plan), [
+                    {"id": parent, "title": "Prepare the input", "done": True},
+                    {"id": child, "title": "Use the input", "done": False, "depends_on": (parent,)},
+                ])
+
     def test_plan_phases_skips_fenced_headings(self) -> None:
         plan = self.root / "plan.md"
         for fence, heading in (("```", "### Phase 3: Example"), ("~~~", "### Phase 3 — Example")):
@@ -9875,56 +9932,6 @@ class PublicPhaseHelperTests(unittest.TestCase):
                     {"id": "2", "title": "Use the fixture", "done": False,
                      "waits_for": "Fixture input", "depends_on": ("1",)},
                 ], [], []))
-
-    def test_plan_phase_status_words(self) -> None:
-        plan = self.root / "plan.md"
-        cases = (
-            ("done", True), ("complete", True), ("implemented", True), ("merged", True),
-            ("closed", True), ("dropped", True), ("replaced", True), ("superseded", True),
-            ("folded", True), ("absorbed", True), ("moved", True), ("todo", False),
-            ("open", False), ("planned", False), ("in progress", False), ("stopped", False),
-            ("parked", False),
-        )
-        for word, done in cases:
-            separator = ": " if done else " — "
-            for prefix in (" · STATUS: ", "\n**STATUS:** "):
-                with self.subTest(word=word, prefix=prefix):
-                    _ = plan.write_text(
-                        f"### Phase 8{separator}Title{prefix}{word.upper()} 2026-11-02\n", encoding="utf-8",
-                    )
-                    self.assertEqual(plan_history.plan_phase_details(plan), (
-                        [{"id": "8", "title": "Title", "done": done}], [], [],
-                    ))
-
-    def test_plan_phase_status_precedence_and_unknown_words(self) -> None:
-        plan = self.root / "plan.md"
-        cases: tuple[tuple[str, str, bool, tuple[str, ...]], ...] = (
-            ("heading first", " · status: parked\n**Status:** done", False, ()),
-            ("first body line", "\n**Status:** open\n**Status:** done", False, ()),
-            ("body after fence", "\n~~~md\n**Status:** done\n~~~\n**Status:** open", False, ()),
-            ("body only in fence", "\n```\n**Status:** parked\n```", True, ()),
-            ("unknown heading", " · status: paused\n**Status:** done", False, ("paused",)),
-            ("unknown body", "\n**Status:** paused yesterday", False, ("paused",)),
-        )
-        for label, status, done, unknown in cases:
-            with self.subTest(case=label):
-                _ = plan.write_text(f"### Phase 8 — Title{status}\n", encoding="utf-8")
-                self.assertEqual(plan_history.plan_phase_details(plan), (
-                    [{"id": "8", "title": "Title", "done": done}], [],
-                    [plan_history.UnknownPhaseStatus("8", word) for word in unknown],
-                ))
-
-    def test_plan_phases_accept_digits_after_the_letter_suffix(self) -> None:
-        plan = self.root / "plan.md"
-        _ = plan.write_text(
-            "### Phase 5p2: Prepare the input\n**Status:** implemented\n\n"
-            + "### Phase 5p12: Use the input\n**Depends on:** Phase 5p2\n",
-            encoding="utf-8",
-        )
-        self.assertEqual(plan_history.plan_phases(plan), [
-            {"id": "5p2", "title": "Prepare the input", "done": True},
-            {"id": "5p12", "title": "Use the input", "done": False, "depends_on": ("5p2",)},
-        ])
 
     def test_plan_phases_reads_the_hana_speed_test_plan(self) -> None:
         plan = Path(__file__).with_name("fixtures") / "tool-based-ui-build-speed-tests.md"

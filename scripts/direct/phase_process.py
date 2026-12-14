@@ -1204,13 +1204,7 @@ def measure_doc_pipeline(plans: Sequence[PlanHistory]) -> tuple[DocMilestone, ..
 
 
 def todo_sections(text: str) -> dict[str, str]:
-    headings = list(plan_history.PHASE_HEADING_PATTERN.finditer(text))
-    sections: dict[str, str] = {}
-    for index, heading in enumerate(headings):
-        if "status: todo" in heading.group("rest"):
-            end = headings[index + 1].start() if index + 1 < len(headings) else len(text)
-            sections[heading.group("id")] = text[heading.start():end]
-    return sections
+    return plan_history.pending_phase_sections(text)
 
 
 def pending_decisions(text: str) -> set[str]:

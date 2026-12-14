@@ -1039,6 +1039,15 @@ class PhaseProcessTests(unittest.TestCase):
         self.assertEqual(row.inserted_phases, ("2a",))
         self.assertIn("Split Phase 2 for checks", row.split)
 
+    def test_churn_uses_shared_pending_statuses(self) -> None:
+        heading_status = "### Phase 1 — Build · status: open\n#### Work Order\nBuild.\n"
+        body_status = "### Phase 2: Ship\n**Status:** in progress\n#### Work Order\nShip.\n"
+        finished = "### Phase 3: Check\n**Status:** built\n"
+        self.assertEqual(process.todo_sections(heading_status + body_status + finished), {
+            "1": heading_status,
+            "2": body_status,
+        })
+
     def test_render_names_window_counts_and_missing_sources(self) -> None:
         output = io.StringIO()
         with patch.dict(os.environ, {"USER_ZONE": "America/New_York"}), contextlib.redirect_stdout(output):
