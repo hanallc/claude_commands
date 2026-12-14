@@ -10504,6 +10504,8 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
                     self.assertEqual(saved["delivery"], detached_runs.DEFERRED_WORKER_RESULT + reason)
                     self.assertEqual(saved.get("input_box_notice_accepted", False), attempt >= limit)
                     self.assertEqual(notify.call_count, int(attempt >= limit))
+                    # The wait count stops at the limit, so a long wait does not write the record each time.
+                    self.assertEqual(saved["input_box_waits"], min(attempt, limit))
         notice = send.body_text(cast(send.Options, notify.call_args.args[0]))
         self.assertIn(f"Detached run {record['run_id']}. The worker takes no input, so the result waits.", notice)
         self.assertIn(f"Reason: {reason}", notice)

@@ -4039,14 +4039,15 @@ INPUT_BOX_WAIT = DEFERRED_WORKER_RESULT + "the Codex input box "
 
 
 def _input_box_notice_due(path: Path) -> bool:
-    """Count one input box wait; the director notice is due at the result retry limit."""
+    """Count input box waits up to the result retry limit; the director notice is due at the limit."""
     limit = conf.read("detached_runs").whole("result_push_retries")
-    with record_lock(path):
-        record = _read_record(path)
-        waits = record.get("input_box_waits", 0)
-        record["input_box_waits"] = waits + 1
-        _ = _write_record_locked(path, record)
-    return waits + 1 >= limit and not record.get("input_box_notice_accepted")
+    record = _read_record(path)
+    if record.get("input_box_waits", 0) < limit:
+        with record_lock(path):
+            record = _read_record(path)
+            record["input_box_waits"] = min(record.get("input_box_waits", 0) + 1, limit)
+            record = _write_record_locked(path, record)
+    return record.get("input_box_waits", 0) >= limit and not record.get("input_box_notice_accepted")
 
 
 def _send_input_box_notice(path: Path) -> None:
@@ -4067,23 +4068,50 @@ def _send_input_box_notice(path: Path) -> None:
             _ = _write_record_locked(path, record)
 
 
+def report_failed_turns(run: Path, worker: staff.StaffRow, instance: str) -> None:
+    """Tell the director about each result of the pass whose turn ended with an error.
+
+    Call it after the worker lock is released: a turn end or worker end reads it in the usual order (List 2840).
+    """
+    if not instance:
+        return
+    runs = run / DETACHED_RUNS_DIR
+    try:
+        for record in _registered_runs(runs, worker.id):
+            if record.get("pane_dispatch_id") == instance:
+                _report_failed_turn(runs / f"{record['run_id']}.json", record, worker)
+    except conf.Unusable:
+        raise
+    except (Exception, SystemExit) as error:
+        detail = " ".join(str(error).splitlines())
+        print(f"anomaly: {worker.name}: failed turn notice: {detail}", file=sys.stderr)
+
+
 def _send_turn_failed_notice(path: Path, record: RunRecord) -> None:
     """Tell the director once that the turn which took the result ended with an error."""
-    if record.get("turn_failed_notice_accepted") or not record.get("delivery", "").startswith("already delivered: "):
-        return
     try:
         worker = staff.local_snapshot().by_id(staff.StaffId(record["staff_id"]))
     except staff.StaffUnreadable:
         return
-    error = _delivered_result_turn_error(record, worker) if worker is not None else ""
+    if worker is not None:
+        _report_failed_turn(path, record, worker)
+
+
+def _report_failed_turn(path: Path, record: RunRecord, worker: staff.StaffRow) -> None:
+    from scripts.message import send
+
+    if record.get("turn_failed_notice_accepted") or not record.get("delivery", "").startswith("already delivered: "):
+        return
+    error = _delivered_result_turn_error(record, worker)
     if not error:
         return
+    # The error text can carry a long body, so the notice keeps one cut line.
     text = (f"Detached run {record['run_id']}. The worker took the result, and its turn ended with an error. "
             "No DONE follows.\n"
             f"Run: {record['label']}\n"
             f"Worker: {record['worker']}\n"
             f"Result: {_exit_words(command_result(record))}\n"
-            f"Error: {' '.join(error.splitlines())}")
+            f"Error: {send.one_line(error)}")
     if _send_director_notice(record, f"detached-turn-failed:{record['run_id']}", text):
         with record_lock(path):
             current = _read_record(path)

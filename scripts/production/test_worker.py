@@ -6178,9 +6178,10 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertIn("The patch is ready. The capture waits for the queue.", saved)
         self.assertIn(worker.END_WITHOUT_DONE, saved)
 
-    def test_end_saves_the_result_of_a_turn_that_ended_with_an_error_in_the_reply_file(self) -> None:
-        # List 2840: the worker took the result, and its turn ended with an error and no DONE.
+    def failed_turn_after_result(self, final: str) -> tuple[staff.StaffRow, str]:
+        """Open a pass whose worker took a result, and whose turn then ended with an error (List 2840)."""
         self.agent.without_done = True
+        self.agent.final = final
         self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
         pane, _ = self.agent.submitted[-1]
         row = self.agent.row(pane)
@@ -6190,6 +6191,7 @@ class WorkerCommandTests(unittest.TestCase):
         instance = str(worker_panes.worker_pass(row, self.run_dir)["instance_id"])
         path, record = self.detached_record(row, "late-result")
         submitted_at = time.time()
+        # The usual order: the result completion settled before the turn failed.
         record.update(pane_dispatch_id=instance, exit_code=0, delivery="already delivered: late-result",
                       delivered_at=submitted_at)
         _ = Path(record["log"]).write_text("private verification passed\n")
@@ -6199,15 +6201,51 @@ class WorkerCommandTests(unittest.TestCase):
         self.agent.append(pane, "user", "Detached run: late-result\nResult: PASS")
         self.agent.append_codex_record(pane, {"timestamp": datetime.now(timezone.utc).isoformat(), "type": "event_msg",
             "payload": {"type": "task_complete", "last_agent_message": None,
-                        "error": {"message": "This content was flagged for possible cybersecurity risk."}}})
+                        "error": {"message": "This content was flagged. " + "x" * 400}}})
         self.fixture.world.locations[pane]["agent_status"] = "idle"
-        code, output, errors = self.command("end", row.name)
+        return row, instance
+
+    @contextmanager
+    def director_notices(self) -> Generator[list[tuple[str, str]]]:
+        notices: list[tuple[str, str]] = []
+
+        def notice(_record: detached_runs.RunRecord, key: str, text: str) -> bool:
+            notices.append((key, text))
+            return True
+
+        with patch.object(detached_runs, "_send_director_notice", side_effect=notice):
+            yield notices
+
+    def end_after_failed_turn(self, final: str) -> tuple[str, list[tuple[str, str]]]:
+        row, instance = self.failed_turn_after_result(final)
+        with self.director_notices() as notices:
+            code, output, errors = self.command("end", row.name)
         self.assertEqual((code, errors), (worker.ExitCode.OK, ""))
         self.assertIn(str(self.reply), output)
         self.assertEqual(progress_history.pass_for_finalization(self.run_dir, instance)["status"], "canceled")
-        saved = self.reply.read_text()
+        return self.reply.read_text(), notices
+
+    def test_the_turn_end_of_a_failed_turn_tells_the_director(self) -> None:
+        row, _ = self.failed_turn_after_result("The work is complete.")
+        with self.director_notices() as notices:
+            _ = self.finish(row.name)
+        self.assertEqual([key for key, _ in notices], ["detached-turn-failed:late-result"])
+
+    def test_end_saves_the_result_of_a_turn_that_ended_with_an_error_and_tells_the_director(self) -> None:
+        saved, notices = self.end_after_failed_turn("The work is complete.")
+        self.assertIn("The work is complete.", saved)
         self.assertIn("Detached run: late-result\n", saved)
         self.assertIn("private verification", saved)
+        self.assertIn(worker.END_WITHOUT_DONE, saved)
+        self.assertEqual([key for key, _ in notices], ["detached-turn-failed:late-result"])
+        text = notices[0][1]
+        self.assertIn("Detached run late-result. The worker took the result, and its turn ended with an error.", text)
+        error = next(line for line in text.splitlines() if line.startswith("Error: "))
+        self.assertEqual(error, "Error: " + send.one_line("This content was flagged. " + "x" * 400))
+
+    def test_end_saves_the_result_of_a_failed_turn_with_a_blank_reply(self) -> None:
+        saved, _ = self.end_after_failed_turn("")
+        self.assertIn("Detached run: late-result\n", saved)
         self.assertIn(worker.END_WITHOUT_DONE, saved)
 
     def test_end_gives_no_answer_step_while_a_detached_run_is_live(self) -> None:

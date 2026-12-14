@@ -17321,15 +17321,18 @@ class PaneWorkerMessageTests(unittest.TestCase):
     def test_a_codex_result_waits_for_an_empty_input_box(self) -> None:
         worker, pane, _ = self.live_codex_worker()
         world = self.fixture.world
-        for screen, reason in (("Update available\n\n  Press enter to continue\n", "the Codex input box is not shown"),
-                               ("› Review the plan\n", "the Codex input box holds other text")):
-            with self.subTest(reason=reason):
+        long_line = "Update available " + "y" * 400
+        # The screen is cut to one line; a draft in the input box is not shown (List 2840).
+        for screen, detail in ((f"{long_line}\n\n  Press enter to continue\n",
+                                "the Codex input box is not shown; screen: "
+                                + send.one_line(f"{long_line} | Press enter to continue")),
+                               ("› private draft\n", "the Codex input box holds other text")):
+            with self.subTest(detail=detail[:40]):
                 world.screens[pane] = screen
                 result = send.deliver_worker_text(worker, staff.snapshot(), "Detached run: codex-run\nResult: PASS",
                                                   sender="detached-runs", timeout=60, receipt=send.WorkerResultSubmission())
                 assert isinstance(result, send.Result)
-                self.assertEqual(result.outcome, "retry")
-                self.assertEqual(result.detail, reason + "; screen: " + " | ".join(line.strip() for line in screen.splitlines() if line.strip()))
+                self.assertEqual((result.outcome, result.detail), ("retry", detail))
                 self.assertEqual([command for command in world.commands if command[:2] == ("agent", "prompt")], [])
 
     def test_transcript_read_failure_after_input_keeps_the_worker_result_unconfirmed(self) -> None:

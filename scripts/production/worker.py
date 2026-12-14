@@ -126,6 +126,8 @@ class DispatchSubmitted:
     reply: str = ""
     compacted_after_prompt: bool = False
     turn: TranscriptTurn | NoTranscriptTurn = field(default=NoTranscriptTurn.UNRECORDED, compare=False)
+    # The delivered results whose turn ended with an error; no DONE follows them (List 2840).
+    failed_turn_runs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -850,7 +852,7 @@ def dispatch_receipt(row: staff.StaffRow, line: str, dispatch_id: str, *,
     if isinstance(reply, DispatchAwaitingReply):
         if reply.runs and failed_turns.issuperset(reply.runs):
             # The turn that took these results ended with an error, so no DONE follows (List 2840).
-            reply = DispatchSubmitted(reply.last_reply)
+            reply = DispatchSubmitted(reply.last_reply, failed_turn_runs=tuple(sorted(failed_turns)))
         else:
             pending.update(reply.runs)
     if unseen and isinstance(reply, DispatchComplete) and isinstance(verified, VerifiedPassDone):
@@ -3241,9 +3243,7 @@ def _stop_pass_with_finished_results(row: staff.StaffRow, director: staff.StaffR
     results, _ = detached_runs.worker_results(directory, row, since=started,
                                                pane_dispatch_id=instance, include_legacy_pass=True)
     # A turn that ended with an error after it took results still hands those results to the director (List 2840).
-    runs = (tuple(sorted(run_id for run_id, result in results.items()
-                         if result.delivered_at is detached_runs.WorkerResultDeliverySuppressed.TURN_FAILED))
-            if isinstance(receipt, DispatchSubmitted) else receipt.runs)
+    runs = receipt.failed_turn_runs if isinstance(receipt, DispatchSubmitted) else receipt.runs
     if (not isinstance(receipt, DispatchSubmitted) and not runs) or any(
             run_id not in results or results[run_id].run["status"] != "finished"
             or Path(results[run_id].run["session_dir"]).resolve() != run.resolve() for run_id in runs):
@@ -3323,6 +3323,9 @@ def end(parent: StaffId, name: WorkerName, *,
         retire: bool = True, expected_worker: StaffId | WorkerIdAtUse = WorkerIdAtUse.BY_NAME) -> ExitCode:
     expected = worker_admission.find_worker(staff.snapshot(), parent, name.value)
     with ExitStack() as operations:
+        # The failed turn notice goes after the worker lock is released (List 2840).
+        failed_turns: list[tuple[Path, staff.StaffRow, str]] = []
+        _ = operations.callback(lambda: [detached_runs.report_failed_turns(*failed) for failed in failed_turns])
         hold = operations.enter_context(worker_panes.worker_lock(parent, name, blocking=True)) if isinstance(lock, worker_panes.WorkerLockAtUse) else lock
         if isinstance(hold, worker_panes.Kept):
             print(hold.blocker, file=sys.stderr)
@@ -3362,10 +3365,12 @@ def end(parent: StaffId, name: WorkerName, *,
                 completion = progress_history.hook_completion(passed)
                 receipt = (dispatch_receipt(row, delivery.line, delivery.completion_id, run=run, require_transcript=True)
                            if passed.get("status") in ("active", "refused") and delivery.line else DispatchNotSubmitted())
+                if isinstance(receipt, DispatchSubmitted) and receipt.failed_turn_runs and isinstance(lock, worker_panes.WorkerLockAtUse):
+                    failed_turns.append((run, row, pass_recorder.string(passed.get("instance_id"))))
                 # A turn that ended with no DONE ends like a pass that waits for a DONE (List 2830).
                 if (isinstance(completion, progress_history.NoHookCompletion)
                         and isinstance(receipt, (DispatchAwaitingReply, DispatchWaitingForRuns, DispatchSubmitted))
-                        and (not isinstance(receipt, DispatchSubmitted) or receipt.reply.strip())):
+                        and (not isinstance(receipt, DispatchSubmitted) or receipt.reply.strip() or receipt.failed_turn_runs)):
                     observed = worker_panes.observe_worker(parent, row, record)
                     # An open pane with a live run keeps the normal path, which names the live run.
                     open_pane = (isinstance(observed, worker_panes.OpenWorker)
