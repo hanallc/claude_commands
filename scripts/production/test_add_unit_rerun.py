@@ -5,6 +5,7 @@ from collections.abc import Callable, Sequence
 from contextlib import ExitStack, nullcontext, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from dataclasses import replace
+import fcntl
 import io
 import json
 import os
@@ -20,7 +21,7 @@ from scripts.production.add_unit_test_support import AddUnitTestCase, configure_
 from scripts.production import add_showrunner, add_unit, showrunners
 from scripts.production import add_showrunner_test_support
 from scripts.accounts import accounts, role_map
-from scripts.agents import member_launch, pane_record
+from scripts.agents import member_launch, pane_record, worker_lifecycle
 from scripts.herdr import foreground_test_support, herdr, herdr_types, pane_launch, turn_end, worker_panes
 from scripts.direct import pass_record
 from scripts.direct.assign_launcher_test_support import AssignLauncherFixture
@@ -62,6 +63,7 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
             return "pilot@example.invalid" if directory == home else None
 
         _ = self.enterContext(patch.object(agent_accounts, "codex_email_on_disk", side_effect=pilot_login))
+        _ = self.enterContext(patch.object(add_showrunner, "local_machine", return_value="natedev"))
         self.env.update(config_environment(self.root / "config"))
         registry = write_registry(self.root / "pilot-models.conf", {
             "roles": {f"showrunner.{prefix}-{case}.model": PILOT_PROFILE for case in cases},
@@ -85,6 +87,7 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
         foreground_identity = identity
         foreground_pid = pid
         foreground_started = "fixture-start"
+        attempts = 0
 
         def launch(host: str, space: str, title: str, cwd: str, _environment: dict[str, str], *,
                    kind: str, agent: str, agent_arguments: list[str], opening: object,
@@ -110,12 +113,26 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
             self.assertEqual((observed_pid, kind), (foreground_pid, "codex"))
             return herdr.NativeAgentProcess(herdr.EnvironmentThread(foreground_identity), foreground_started, environment)
 
+        def foreground_process(_pane: str, _terminal: str) -> herdr.AgentProcessIdentity:
+            return herdr.AgentProcessIdentity(foreground_pid, 123)
+
         def process_arguments(_pid: int) -> list[str]:
             return arguments
 
         def submit(_pane: str, prompt: herdr.OpeningPrompt, at: datetime, _timeout: int) -> herdr.PromptSubmitted:
+            nonlocal attempts
             self.assertEqual(prompt.transcript, herdr.SessionTranscript(home, foreground_identity))
             self.assertIn(str(doc), prompt.text)
+            self.assertEqual(prompt.claimed_recipient, herdr.ClaimedPromptRecipient(
+                saved_terminal, herdr.PromptRecipientProcess(foreground_pid, foreground_started),
+                herdr.AgentProcessIdentity(foreground_pid, 123)))
+            attempts += 1
+            if attempts == 1:
+                self.assertTrue(prompt.may_type)
+                assert prompt.before_type is not None
+                prompt.before_type()
+                raise SystemExit(91)
+            self.assertFalse(prompt.may_type)
             return herdr.PromptSubmitted(at)
 
         with (patch.object(role_map, "is_role_map_host", return_value=True),
@@ -123,6 +140,9 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
               patch.object(herdr.Herdr, "command_terminal", return_value=saved_terminal),
               patch.object(herdr.Herdr, "pane_row", return_value={"terminal_id": "pilot-terminal"}),
               patch.object(herdr.Herdr, "pane_activity", return_value=herdr.PaneRunning(("codex",))),
+              patch.object(herdr.Herdr, "pane_agent_process", side_effect=foreground_process),
+              patch.object(herdr.Herdr, "native_session", return_value=identity),
+              patch.object(add_showrunner, "codex_launch_place", return_value=herdr.HerdrPlace("agents", pane)),
               patch.object(herdr.Herdr, "codex_launch", side_effect=foreground),
               patch.object(herdr, "native_process", side_effect=native_process),
               patch.object(pane_record, "process_arguments", side_effect=process_arguments),
@@ -155,8 +175,16 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
                 self.assertEqual(self.staff.staff_file.read_bytes(), staff_before)
                 self.assertIsNone(staff.by_path(name))
                 return
-            self.assertEqual(retry.returncode, 0, retry.stderr)
+            self.assertEqual(retry.returncode, 91, retry.stderr)
+            foreground_started = "replacement-start"
+            replaced = self.run_command(name)
+            self.assertEqual(replaced.returncode, 2, replaced.stderr)
+            self.assertIn("the saved Codex opening recipient changed", replaced.stderr)
             submitted.assert_called_once()
+            foreground_started = "fixture-start"
+            finished = self.run_command(name)
+            self.assertEqual(finished.returncode, 0, finished.stderr)
+            self.assertEqual(submitted.call_count, 2)
             self.assertFalse(claim.exists())
         owner = staff.by_path(name)
         assert owner is not None
@@ -396,6 +424,20 @@ class AddUnitRerunTests(AddUnitTestCase):
             with self.subTest(launch=case):
                 self.assert_fresh_codex_unit(production, pilot.name + "-" + case, case=case)
 
+    def test_codex_unit_exits_while_staff_waits_for_the_record_lock(self) -> None:
+        pilot = prepare_pilot_launch(self)
+        with patch.dict(os.environ, self.env):
+            production = read_production(pilot.parent.name)
+        self.assert_fresh_codex_unit(production, pilot.name, case="exit-during-staff-lock")
+
+    def test_legacy_and_reused_codex_panes_keep_their_pending_claims(self) -> None:
+        pilot = prepare_pilot_launch(self)
+        with patch.dict(os.environ, self.env):
+            production = read_production(pilot.parent.name)
+        for case in ("other-codex", "other-wrong-home", "unproved-legacy", "reused-editor"):
+            with self.subTest(launch=case):
+                self.assert_fresh_codex_unit(production, pilot.name + "-" + case, case=case)
+
     def assert_fresh_codex_unit(self, production: Production, name: str, *, case: str) -> None:
         options = ("--plan", "docs/plans/given.md") if case == "plan" else ("--standby",)
         pane, terminal, pid = "w1:p1", "pilot-terminal", 199100
@@ -407,28 +449,42 @@ class AddUnitRerunTests(AddUnitTestCase):
         arguments: list[str] = []
         events: list[str] = []
         has_session = False
-        running = case == "prompt-not-delivered"
+        replacement = case in ("other-codex", "other-wrong-home", "reused-editor")
+        running = case == "prompt-not-delivered" or replacement
         retained = case in ("retained-shell", "prompt-not-delivered")
         current_pane = pane
         attempts = 0
+        exited_at_lock = False
+        acquire_flock = worker_lifecycle.acquire_flock
+        record_lock = f"{self.staff.staff_file}.lock"
+
+        def exit_at_record_lock(handle: int | worker_lifecycle.LockFileDescriptor, *,
+                                mode: int = fcntl.LOCK_EX, deadline: float = worker_lifecycle.NO_LOCK_DEADLINE) -> None:
+            nonlocal exited_at_lock
+            acquire_flock(handle, mode=mode, deadline=deadline)
+            if (mode == fcntl.LOCK_EX and getattr(handle, "name", None) == record_lock
+                    and add_unit.read_opening(opening).get("session_id") == identity):
+                exited_at_lock = True
         real_start_command = herdr.Herdr.start_command
         saved_process = process if case == "live-pid" else (
             herdr.AgentProcessIdentity(pid, 124) if case == "reused-pid" else None)
         if retained or case in ("missing-pane", "exited", "reused-pid", "live-pid",
-                                "lost-uncaptured-process", "reused-pane", "missing-terminal"):
+                                "lost-uncaptured-process", "reused-pane", "missing-terminal", "unproved-legacy") or replacement:
             opening.parent.mkdir(parents=True, exist_ok=True)
             fields = {
                 "session_id": "", "unit_type": "direct", "prompt": "Wait on standby.", "resume": "",
                 "launched_at": datetime.now(timezone.utc).isoformat(), "herdr_session": "agents",
-                "pane": pane if retained or case == "missing-terminal" else "w1:p2", "terminal": terminal,
+                "pane": pane if retained or case == "missing-terminal" or replacement else "w1:p2",
+                "terminal": terminal,
             }
             if case in ("exited", "reused-pid", "live-pid", "prompt-not-delivered", "reused-pane", "missing-terminal"):
                 fields.update(first_turn_pid=str(pid), first_turn_start="123")
-            if case == "lost-uncaptured-process":
+            if case in ("lost-uncaptured-process", "missing-pane", "retained-shell", "other-codex", "other-wrong-home"):
                 fields["launch_marker"] = "profiles.unit_launch_lost.model=\"gpt-6-astra\""
-            if case == "missing-terminal":
+            if case in ("missing-terminal", "reused-editor"):
                 del fields["terminal"]
             _ = opening.write_text(json.dumps(fields))
+        before = opening.read_bytes() if opening.exists() else b""
 
         def role_start() -> str:
             path = add_unit.SCRIPTS / "hooks/session-start-direct-resume.py"
@@ -509,6 +565,8 @@ class AddUnitRerunTests(AddUnitTestCase):
 
         def foreground(target: str, _arguments: Sequence[str] = ()) -> pane_launch.CurrentLaunch:
             self.assertEqual(target, current_pane)
+            if case == "other-wrong-home":
+                raise Refusal("the Codex pane has another account home")
             if not has_session:
                 raise herdr.CodexPaneStarting(herdr.StartingCodexPane(pid))
             entry = pane_launch.launch(target, identity, str(worktree), environment, arguments, kind="codex")
@@ -526,7 +584,9 @@ class AddUnitRerunTests(AddUnitTestCase):
             has_session = True
 
         def foreground_process(_target: str, _terminal: str) -> herdr.AgentProcessIdentity:
-            if case == "exit-before-owner" and add_unit.read_opening(opening).get("session_id"):
+            if case == "reused-editor":
+                raise herdr_types.HerdrFailure("expected one foreground agent process")
+            if exited_at_lock or (case == "exit-before-owner" and add_unit.read_opening(opening).get("session_id")):
                 raise herdr_types.HerdrFailure("the Codex process exited")
             return process
 
@@ -614,7 +674,9 @@ class AddUnitRerunTests(AddUnitTestCase):
 
         native_process = herdr.NativeAgentProcess(herdr.EnvironmentThread(identity), "pilot-start", environment)
         launch = nullcontext() if case == "standby" else patch.object(herdr, "launch_prepared_agent", side_effect=start)
-        with (launch, patch.object(herdr, "start_server"),
+        lock = (patch.object(worker_lifecycle, "acquire_flock", side_effect=exit_at_record_lock)
+                if case == "exit-during-staff-lock" else nullcontext())
+        with (launch, lock, patch.object(herdr, "start_server"),
               patch.object(herdr.Herdr, "run_in_pane", side_effect=prepare_shell),
               patch.object(herdr.Herdr, "start_command", autospec=True, side_effect=start_command),
               patch.object(herdr.Herdr, "open_tab", return_value=pane) as opened,
@@ -624,7 +686,6 @@ class AddUnitRerunTests(AddUnitTestCase):
               patch.object(herdr.Herdr, "pane_activity", side_effect=activity),
               patch.object(herdr, "agent_process_identity", side_effect=process_identity),
               patch.object(herdr.Herdr, "pane_agent_process", side_effect=foreground_process),
-              patch.object(herdr.Herdr, "pane_codex_pid", return_value=pid),
               patch.object(herdr, "codex_processes_for_launch",
                            return_value=(process,) if case == "lost-uncaptured-process" else ()),
               patch.object(herdr.Herdr, "codex_launch", side_effect=foreground),
@@ -642,11 +703,20 @@ class AddUnitRerunTests(AddUnitTestCase):
                 result = retry_standby()
             else:
                 with patch.object(herdr.Herdr, "submit_opening_prompt", side_effect=submit):
-                    if case in ("lost-uncaptured-process", "wrong-home", "exit-before-owner", "first-turn-timeout"):
+                    if replacement or case == "unproved-legacy":
+                        result = pilot_cli(self, name, *options, "--account", "codex2")
+                        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                        self.assertIn("to inspect", result.stderr)
+                        self.assertNotIn("SIGTERM", result.stderr)
+                        self.assertEqual(opening.read_bytes(), before)
+                        opened.assert_not_called()
+                        return
+                    if case in ("lost-uncaptured-process", "wrong-home", "exit-before-owner", "first-turn-timeout",
+                                "exit-during-staff-lock"):
                         result = pilot_cli(self, name, *options, "--account", "codex2")
                         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                         self.assertIsNone(staff.authority_snapshot().by_current_session(identity))
-                        if case != "exit-before-owner":
+                        if case not in ("exit-before-owner", "exit-during-staff-lock"):
                             self.assertIn("to stop the saved process", result.stderr)
                         if case == "lost-uncaptured-process":
                             opened.assert_not_called()
@@ -726,8 +796,18 @@ class AddUnitRerunTests(AddUnitTestCase):
                       self.git("--git-dir", str(pilot.remote), "show", f"{commit}:config/models.conf"))
         before_prune = pilot.registry.read_bytes()
         with patch.dict(os.environ, self.env):
-            models_registry.remove_retired_test_models(None, frozenset())
+            models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
         self.assertEqual(pilot.registry.read_bytes(), before_prune)
+        with self.subTest(operation="prune after the launch intent is gone"):
+            saved_intent = intent.read_bytes()
+            intent.unlink()
+            try:
+                with patch.dict(os.environ, {**self.env, "MODELS_CONFIG_PUBLISH": "0"}):
+                    models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+                self.assertNotIn(profile_key, models_registry.parse_registry(pilot.registry.read_text())["roles"])
+            finally:
+                _ = pilot.registry.write_bytes(before_prune)
+                _ = intent.write_bytes(saved_intent)
         self.assertEqual(self.staff.staff_file.read_bytes(), staff_before)
         self.assertFalse(worktree.exists())
         self.assertEqual(self.herdr_calls(), [])

@@ -2427,6 +2427,46 @@ class PromptSubmissionTests(unittest.TestCase):
             restart.verify_live_pane_profile(self.client, pane, identity, settings, terminal=terminal)
         self.assertEqual(reads, 2)
 
+    def test_restart_retries_a_codex_rollout_with_a_partial_record(self) -> None:
+        home = self.root / ".codex"
+        identity = self.transcript.session_id
+        rollout = home / "sessions" / f"rollout-{identity}.jsonl"
+        rollout.parent.mkdir(parents=True)
+        at = self.launched_at.isoformat()
+        header = {"type": "session_meta", "timestamp": at, "payload": {"id": identity}}
+        turn = {"type": "turn_context", "timestamp": at, "payload": {"model": "gpt-6-astra", "effort": "high"}}
+        header_line = json.dumps(header) + "\n"
+        contents = header_line + json.dumps(turn) + "\n"
+        pane, terminal = "destination:p1", "destination-terminal"
+        native = herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), "codex-start", {"CODEX_HOME": str(home)})
+        launch = herdr.ForegroundLaunch(native, 23456, str(self.root), ["codex"])
+        real_open = transcripts.open_transcript
+        for offset in (20, len(header_line) + 20):
+            with self.subTest(offset=offset):
+                _ = rollout.write_text(contents[:offset])
+                reads = 0
+
+                @contextmanager
+                def count_reads(path: Path, *, decode_timeout: float | None = None) -> Generator[BinaryIO]:
+                    nonlocal reads
+                    reads += 1
+                    with real_open(path, decode_timeout=decode_timeout) as stream:
+                        yield stream
+
+                def finish_record(_seconds: float) -> None:
+                    with rollout.open("a", encoding="utf-8") as output:
+                        _ = output.write(contents[offset:])
+
+                settings = models_registry.LaunchSettings("codex", "gpt-6-astra", "high", "")
+                with (patch.object(self.client, "command_footer", return_value=("  gpt-6-as…",)),
+                      patch.object(self.client, "native_pane_process", return_value=native),
+                      patch.object(self.client, "foreground_launch", return_value=launch),
+                      patch.object(accounts, "_session_started_at", return_value=self.launched_at),
+                      patch.object(transcripts, "open_transcript", side_effect=count_reads),
+                      patch.object(time, "sleep", side_effect=finish_record)):
+                    restart.verify_live_pane_profile(self.client, pane, identity, settings, terminal=terminal)
+                self.assertEqual(reads, 2)
+
     def test_opening_prompt_respects_a_codex_childs_terminal_input(self) -> None:
         self.submit_on_type = True
         info = {"process_info": {"shell_pid": 23455, "foreground_process_group_id": 23456,

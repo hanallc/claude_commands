@@ -8044,6 +8044,9 @@ class _CodexInputBoxFailure(_WorkerResultReadinessFailure):
     """The Codex input box is not shown or holds other text."""
 
 
+_CODEX_INPUT_OCCUPIED = "the Codex input box holds other text"
+
+
 def _require_empty_codex_input(client: herdr.Herdr, pane: str) -> None:
     """Refuse a result while Codex shows no input box or shows other text in it."""
     from scripts.herdr import herdr
@@ -8055,7 +8058,7 @@ def _require_empty_codex_input(client: herdr.Herdr, pane: str) -> None:
     if isinstance(composer, herdr.NoComposer):
         raise _CodexInputBoxFailure("the Codex input box is not shown")
     if composer.text.strip():
-        raise _CodexInputBoxFailure("the Codex input box holds other text")
+        raise _CodexInputBoxFailure(_CODEX_INPUT_OCCUPIED)
 
 
 def _stalled_result_input(client: herdr.Herdr, pane: str, worker: staff.StaffRow, text: str, reason: str) -> str:
@@ -8209,6 +8212,8 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
                         return PaneTextDelivered("sent", f"worker {worker.name} at {state.pane}")
                 except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
                     reason = str(error) or type(error).__name__
+                    if isinstance(receipt, WorkerResultSubmission) and isinstance(error, herdr.CodexInputOccupied):
+                        return WorkerInputBoxNotReady("retry", _CODEX_INPUT_OCCUPIED)
                     if isinstance(receipt, WorkerResultSubmission) and isinstance(error, _CodexInputBoxFailure):
                         return WorkerInputBoxNotReady("retry", reason)
                     if isinstance(receipt, WorkerResultSubmission) and (

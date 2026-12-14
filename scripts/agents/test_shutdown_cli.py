@@ -988,19 +988,19 @@ class NamedModelCommandTests(StaffTestCase):
 
 class RetiredTestStateTests(StaffTestCase):
     def test_retiring_a_test_producer_removes_its_override_and_pins(self) -> None:
-        enrolled = fixture_member("producer", name="retiring-producer")
-        member = staff_test_support.legacy_producer_fixture(enrolled.id, "codex:sol:high")
-        test_member = replace(member, kind="test_producer")
-
-        def retire(_reference: str, *, to: str | None, duty_to: str | None) -> int:
-            self.assertIsNone(to)
-            self.assertIsNone(duty_to)
-            _ = staff.retire(member.id)
-            return 0
-
-        with (mock.patch.object(producer_lifecycle, "lookup", return_value=test_member),
-              mock.patch.object(producer_lifecycle, "retire", side_effect=retire)):
-            self.check_cleanup(test_member, ["retire", member.name])
+        _ = fixture_member("producer", name="morty")
+        folder = self.root / "retiring-producer"
+        folder.mkdir()
+        (folder / "handoff.md").touch()
+        member = fixture_member("test_producer", name="retiring-producer",
+                                doc=staff.LiveDoc("natedev", folder))
+        with (mock.patch.object(producer_lifecycle, "_machinery_stop") as stopped,
+              mock.patch.object(staff, "require_stopped"),
+              mock.patch.object(update_registration, "question_records_for_document", return_value=[]),
+              mock.patch.object(the_list, "records", return_value=[]),
+              mock.patch.object(the_list, "require_no_open_producer_items", return_value=nullcontext())):
+            self.check_cleanup(member, ["retire", member.name])
+        stopped.assert_called_once_with(member)
         self.assertIsNone(staff.authority_snapshot().by_id(member.id))
 
     def test_prune_removes_the_override_and_pins_of_an_absent_test_member(self) -> None:

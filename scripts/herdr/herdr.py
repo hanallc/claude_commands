@@ -4830,6 +4830,10 @@ _TARGET_PANE_UNKNOWN = NoPane("")
 _TARGET_RECIPIENT_UNKNOWN = PromptRecipientUnavailable("recipient was not recorded")
 
 
+class CodexInputOccupied(HerdrFailure):
+    """The Codex input box contains a different draft."""
+
+
 def check_target(target: str | AgentProcessIdentity, *, action: Literal["signal", "keys", "close"] | _OpeningComposer,
                  place: HerdrPlace | NotInHerdr = _TARGET_PLACE_UNKNOWN,
                  shell: PaneShell | PaneShellUnknown = _TARGET_SHELL_UNKNOWN,
@@ -4930,7 +4934,10 @@ def check_target(target: str | AgentProcessIdentity, *, action: Literal["signal"
             composer = (client.composer(place.pane, codex=True) if isinstance(observed, CodexPaneSession)
                         else client.composer(place.pane))
             if isinstance(composer, ComposerInput) and composer.text.strip() and not composer.contains(text):
-                raise HerdrFailure(f"would overwrite unsaved input in session {target}", "wrong_target")
+                detail = f"would overwrite unsaved input in session {target}"
+                if isinstance(observed, CodexPaneSession):
+                    raise CodexInputOccupied(detail, "wrong_target")
+                raise HerdrFailure(detail, "wrong_target")
         return True
     except CodexPaneStarting:
         return retain("pane is starting; target retained")

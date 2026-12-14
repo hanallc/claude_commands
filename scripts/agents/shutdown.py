@@ -77,7 +77,7 @@ from scripts.direct import progress_history, recorder_state
 from scripts.herdr import herdr, pane_launch, worker_panes
 from scripts.lib import (
     process_group, process_start, conf, berth_board, git_exclude, git_files, git_merge_tree, unit_runs, build_folders,
-    waiting_rows, models_registry,
+    waiting_rows, models_registry, registry_rows,
 )
 from scripts.lib.file_lock import exclusive
 from scripts.lib.conf import UseConfiguredValue
@@ -1041,7 +1041,9 @@ def cleanup_retired_test_state(members: Sequence[staff.StaffRow] | None = None, 
                 raise OSError(output or "the staff and account authority is unavailable")
             return
         pins = moves.test_pin_members() if members is None else frozenset(row.id for row in members)
-        models_registry.remove_retired_test_models(members, pins)
+        from scripts.production import add_unit
+
+        models_registry.remove_retired_test_models(members, pins, pilot_reserved=add_unit.pilot_profile_reserved)
         moves.remove_retired_test_pins(pins)
     except (OSError, ValueError) as error:
         raise staff.StaffRefused(f"test retirement cleanup is incomplete: {error}. Run agents prune-test-state.") from error
@@ -1049,16 +1051,16 @@ def cleanup_retired_test_state(members: Sequence[staff.StaffRow] | None = None, 
 
 def _retire_member(options: CommandLine) -> int:
     record = staff.initial_snapshot()
-    if producer_lifecycle.pending_admission(options.session):
-        return producer_lifecycle.retire(options.session, to=options.to, duty_to=options.duty_to)
-    producer = producer_lifecycle.lookup(options.session, record)
-    if producer is not None:
-        status = producer_lifecycle.retire(options.session, to=options.to, duty_to=options.duty_to)
-        if not status and is_test_kind(producer.kind) and staff.authority_snapshot().by_id(producer.id) is None:
-            cleanup_retired_test_state((producer,))
-        return status
+    def cleanup_producer(row: staff.StaffRow) -> None:
+        cleanup_retired_test_state((row,))
+
+    if (producer_lifecycle.pending_admission(options.session)
+            or producer_lifecycle.lookup(options.session, record, include_test=True) is not None):
+        return producer_lifecycle.retire(options.session, to=options.to, duty_to=options.duty_to,
+                                         cleanup_test=cleanup_producer)
     if "/" not in options.session and not any(options.session in (row.name, row.id, row.current_session)
-               for row in record.all_rows) and producer_lifecycle.finish_removed(options.session, record):
+               for row in record.all_rows) and producer_lifecycle.finish_removed(
+                   options.session, record, cleanup_test=cleanup_producer):
         return 0
     if options.to:
         raise ValueError("--to is only for producer retirement")
@@ -1183,6 +1185,20 @@ def main(argv: list[str] | None = None) -> int:
         return recover_director_groups(staff.StaffId(arguments[1]))
     if arguments == ["_scan-director-groups"]:
         return scan_director_group_recovery()
+    if len(arguments) == 3 and arguments[0] == "_pilot-intent-active":
+        try:
+            _, key, value = arguments
+            record = staff.initial_snapshot()
+            if record.completeness is not staff.StaffCompleteness.COMPLETE:
+                raise ValueError("the staff record is incomplete")
+            from scripts.production import add_unit
+
+            active = add_unit.pilot_intent_active_here(record, registry_rows.parse_role_key(key), value)
+            print("active" if active else "absent")
+            return 0
+        except (OSError, ValueError, staff.StaffRefused) as error:
+            print(error)
+            return 1
     if arguments == ["_cleanup-retired-test-state"]:
         try:
             value = cast(object, json.loads(sys.stdin.read()))

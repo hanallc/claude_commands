@@ -567,7 +567,8 @@ def member_profile_keys(record: staff.StaffSnapshot, row: staff.StaffRow) -> tup
 
 
 def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
-                               test_pins: frozenset[staff.StaffId]) -> None:
+                               test_pins: frozenset[staff.StaffId], *,
+                               pilot_reserved: Callable[[registry_rows.RoleKey, str, staff.StaffSnapshot], bool]) -> None:
     """Publish the removal of model rows whose test owners are absent."""
     from scripts.production import staff
 
@@ -616,7 +617,7 @@ def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
                             for member in retired):
                         continue
                 if not any(namesakes) and not (members is None and address.role == "unit"
-                                               and _pilot_profile_reserved(path, address, row.value)):
+                                               and pilot_reserved(address, row.value, record)):
                     stale[location] = row.value
         return stale
 
@@ -639,24 +640,6 @@ def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
                           edit_latest=edit_latest, publish_conditionally=True)
     if saved.publication in (RegistryPublication.DEFERRED, RegistryPublication.UNCONFIRMED):
         raise OSError(saved.detail)
-
-
-def _pilot_profile_reserved(path: Path, address: registry_rows.RoleKey, value: str) -> bool:
-    """Keep a pilot profile that can have a saved launch intent on either host."""
-    from scripts.lib import main_publish
-
-    target = _publish_repository(path.resolve())
-    if not isinstance(target, SharedRegistry):
-        return False
-    key = address.encoded()
-    subject = f"{main_publish.REGISTRY_SUBJECT}update role profile {key} for pilot intent "
-    found = _git(target.repository, "log", "-1", "--all", "--format=%H%x09%s",
-                 "--fixed-strings", f"--grep={subject}", "--", REGISTRY_PATH)
-    commit, _, description = found.partition("\t")
-    if not description.startswith(subject):
-        return False
-    published = _git(target.repository, "show", f"{commit}:{REGISTRY_PATH}", strip_output=False)
-    return registry_rows.role_values(published).get(("roles", key)) == value
 
 
 class ProfileChangePending(ValueError):

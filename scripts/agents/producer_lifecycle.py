@@ -22,7 +22,7 @@ from scripts.lib import atomic_file, build_folders, models_registry
 from scripts.maintenance.vault_save import install_producer_media_rules
 from scripts.message import roster
 from scripts.production import staff
-from scripts.production.development_roles import is_test_role
+from scripts.production.development_roles import base_kind, is_test_kind, is_test_role
 
 if TYPE_CHECKING:
     from scripts.production import the_list
@@ -57,12 +57,10 @@ def _text(values: Mapping[str, object], key: str) -> str:
     return value
 
 
-def _producer_rows(record: staff.StaffSnapshot, name: str) -> list[staff.StaffRow]:
-    return [row for row in record.all_rows if row.kind == "producer" and name in (row.name, row.id, row.current_session)]
-
-
-def lookup(name: str, record: staff.StaffSnapshot) -> staff.StaffRow | None:
-    matches = _producer_rows(record, name)
+def lookup(name: str, record: staff.StaffSnapshot, *, include_test: bool = False) -> staff.StaffRow | None:
+    matches = [row for row in record.all_rows
+               if (base_kind(row.kind) if include_test else row.kind) == "producer"
+               and name in (row.name, row.id, row.current_session)]
     if len(matches) > 1:
         raise staff.StaffRefused(f"{name}: several producers match; use a staff id")
     return matches[0] if matches else None
@@ -305,10 +303,13 @@ def _clear_retirement_state(identity: staff.StaffId) -> None:
         _path(operation, identity).unlink(missing_ok=True)
 
 
-def _complete_retirement_cleanup(row: staff.StaffRow, receipt: Path) -> None:
+def _complete_retirement_cleanup(row: staff.StaffRow, receipt: Path, *,
+                                 cleanup_test: Callable[[staff.StaffRow], None]) -> None:
     pane_record.forget_retired_producer(row)
     _forget_producer_creation(row)
     staff.forget_retired_producer_state(row)
+    if is_test_kind(row.kind):
+        cleanup_test(row)
     _clear_retirement_state(row.id)
     receipt.unlink(missing_ok=True)
     print(f"{row.name}: retired")
@@ -319,7 +320,8 @@ def _retirement_completion_path(row: staff.StaffRow) -> Path:
     return pane_record.record_directory() / f".producer-retired-{references}"
 
 
-def finish_removed(reference: str, record: staff.StaffSnapshot) -> bool:
+def finish_removed(reference: str, record: staff.StaffSnapshot, *,
+                   cleanup_test: Callable[[staff.StaffRow], None]) -> bool:
     """Clear receipts for a producer whose staff row is gone."""
     encoded = sha256(reference.encode()).hexdigest()
     paths = [path for path in pane_record.record_directory().glob(".producer-retired-*")
@@ -331,7 +333,7 @@ def finish_removed(reference: str, record: staff.StaffSnapshot) -> bool:
         if raw is None:
             continue
         row = staff.StaffRow.from_json(raw)
-        if (row.kind == "producer" and path in (_path("retire", row.id), _retirement_completion_path(row))
+        if (base_kind(row.kind) == "producer" and path in (_path("retire", row.id), _retirement_completion_path(row))
                 and record.by_id(row.id) is None and reference in (row.id, row.name, row.current_session)):
             matches[row.id] = row, path
     if len(matches) > 1:
@@ -339,7 +341,7 @@ def finish_removed(reference: str, record: staff.StaffSnapshot) -> bool:
     if not matches:
         return False
     row, receipt = next(iter(matches.values()))
-    _complete_retirement_cleanup(row, receipt)
+    _complete_retirement_cleanup(row, receipt, cleanup_test=cleanup_test)
     return True
 
 
@@ -370,11 +372,12 @@ def _machinery_stop(row: staff.StaffRow) -> None:
     shutdown_record.remove_started([row.id])
 
 
-def retire(reference: str, *, to: str | None, duty_to: str | None = None) -> int:
+def retire(reference: str, *, to: str | None, duty_to: str | None = None,
+           cleanup_test: Callable[[staff.StaffRow], None]) -> int:
     """Record each required handoff before removing the producer."""
     with staff.slot_operation("producer-lifecycle", reference):
         record = staff.initial_snapshot()
-        row = lookup(reference, record)
+        row = lookup(reference, record, include_test=True)
         if row is None:
             _require_no_admission(reference)
             raise ValueError(f"{reference}: no producer row")
@@ -384,12 +387,13 @@ def retire(reference: str, *, to: str | None, duty_to: str | None = None) -> int
         name = row.name
         checkouts = (row.worktree.path,) if isinstance(row.worktree, (staff.PresentWorktree, staff.RemovedWorktree)) else ()
         expected_worktree = row.worktree
+        expected_kind = row.kind
         with (build_folders.hold_checkout_publication(*checkouts),
               staff.slot_operation("producer-first-" + name, name), staff.row_operation(row.id)):
             _require_no_admission(name)
             record = staff.initial_snapshot()
             row = record.by_id(row.id)
-            if row is None or row.kind != "producer" or row.name != name or row.worktree != expected_worktree:
+            if row is None or row.kind != expected_kind or row.name != name or row.worktree != expected_worktree:
                 raise ValueError(f"{reference}: the producer changed before retirement")
             _require_local(row)
             if staff.hand_over_retirement_duties(record, row, duty_to, list_to=to):
@@ -400,7 +404,7 @@ def retire(reference: str, *, to: str | None, duty_to: str | None = None) -> int
                 _record_and_remove_producer(row)
             elif _retire(row, record, path, to) is RetirementOutcome.HANDOFF_REQUESTED:
                 return 0
-    _complete_retirement_cleanup(row, _retirement_completion_path(row))
+    _complete_retirement_cleanup(row, _retirement_completion_path(row), cleanup_test=cleanup_test)
     return 0
 
 

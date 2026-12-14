@@ -10135,12 +10135,15 @@ def _worker_transcript_records(source: Path, started: datetime, *, thread: str =
     timeout = operation_deadline.remaining()
     with open_transcript(source, decode_timeout=timeout if math.isfinite(timeout) else None) as stream:
         if thread:
-            header = _model_fields(cast(object, json.loads(stream.readline())))
+            first_line = stream.readline()
+            if not first_line.endswith(b"\n"):
+                raise _CodexRolloutPending("the Codex rollout has an incomplete header")
+            header = _model_fields(cast(object, json.loads(first_line)))
             if header.get("type") != "session_meta" or _model_fields(header.get("payload")).get("id") != thread:
                 raise ValueError("the Codex rollout belongs to another conversation")
             end = herdr.complete_transcript_offset(stream)
             if stream.seek(0, os.SEEK_END) != end:
-                raise ValueError("the Codex rollout has an incomplete record")
+                raise _CodexRolloutPending("the Codex rollout has an incomplete record")
         for line in herdr.complete_transcript_lines_from_end(stream):
             operation_deadline.check()
             try:
@@ -10388,7 +10391,7 @@ class WorkerModelRecorder:
                     later_effort = later_effort or effort
         except TimeoutError:
             raise
-        except _CodexRolloutChanged:
+        except _CodexRolloutPending:
             if report_change:
                 raise
         except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
@@ -10396,8 +10399,8 @@ class WorkerModelRecorder:
         return SessionModelUnknown()
 
 
-class _CodexRolloutChanged(OSError):
-    """Codex wrote to the rollout during the strict read."""
+class _CodexRolloutPending(OSError):
+    """The rollout changed or has a partial record."""
 
 
 @contextmanager
@@ -10413,10 +10416,10 @@ def _stable_codex_rollout(source: Path) -> Generator[None]:
         raise
     except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
         if revision() != before:
-            raise _CodexRolloutChanged() from None
+            raise _CodexRolloutPending() from None
         raise
     if revision() != before:
-        raise _CodexRolloutChanged()
+        raise _CodexRolloutPending()
 
 
 def codex_pane_models(client: herdr.Herdr, pane: str, terminal: str, identity: str, home: Path,
@@ -10449,7 +10452,7 @@ def codex_pane_models(client: herdr.Herdr, pane: str, terminal: str, identity: s
                 profile = WorkerModelRecorder().codex_transcript_model(
                     home, identity, started, live=True, report_change=retry_rollout)
                 break
-            except _CodexRolloutChanged:
+            except _CodexRolloutPending:
                 remaining = deadline - time.monotonic()
                 if remaining <= herdr.PANE_POLL_SECONDS:
                     return set()
