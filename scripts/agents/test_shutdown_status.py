@@ -340,6 +340,37 @@ else:
         assert isinstance(received, status_entry.PeerStatusAuthority)
         self.assertEqual(received.accounts.workers, "codex1")
 
+    def test_status_preserves_live_routes_without_a_test_key(self) -> None:
+        groups = role_map.groups_file()
+        groups.parent.mkdir(parents=True)
+        _ = groups.write_text('{"units":"claude2"}\n')
+        _ = groups.with_name("accounts.json").write_text('{"workers":"codex1"}\n')
+        session = complete_session(host={"kind": "terminal"})
+        session.update(kind="unit", name="live-director")
+        local = inventory.parse_inventory(json.dumps({**empty_inventory(), "sessions": [session]}))
+        peer = empty_inventory("Mac")
+
+        def read_local(login: str) -> Inventory:
+            self.assertEqual(login, LOGIN)
+            self.assertEqual(role_map.read_role_map(), role_map.RoleMap({"units": "claude2"}, "codex1"))
+            return local
+
+        def read_peer(arguments: list[str], *, stdin: str,
+                      cancellation: remote.RemoteCallCancellation | None = None) -> tuple[int, str]:
+            del cancellation
+            self.assertEqual(arguments, ["status", LOGIN, "--json", "--here"])
+            payload = cast(dict[str, str], json.loads(stdin))
+            self.assertEqual(cast(object, json.loads(payload["role_map"])),
+                             {"groups": {"units": "claude2"}, "workers": "codex1"})
+            return 0, json.dumps(peer)
+
+        with (patch.object(staff, "provides_peer_authority", return_value=True),
+              patch.object(status_entry, "inventory", side_effect=read_local),
+              patch.object(remote, "run_remote", side_effect=read_peer),
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(shutdown.main(["status", LOGIN, "--json"]), 0)
+        self.assertEqual(cast(object, json.loads(output.getvalue())), [local, peer])
+
     def test_status_names_the_workers_kept_by_the_director_pause(self) -> None:
         owner = fixture_member("showrunner", name="production")
         director = fixture_member("unit", name="selected", parent=owner.id)
