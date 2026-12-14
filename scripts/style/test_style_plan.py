@@ -5,13 +5,18 @@ from __future__ import annotations
 from scripts.style.ledger_test_support import DEFAULT_STYLE_ASSIGNMENTS, add_saved_reservation_path, ticket_owner_id, write_style_units
 from scripts.style.style_config import StyleUnitAssignment
 
+import fcntl
 import io
 import os
 import socket
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from threading import Event
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from typing import IO
 from typing import cast, final, override
 from unittest import mock
 
@@ -19,6 +24,8 @@ from unittest import mock
 from scripts.build_queue import admission_protocol as wire
 from scripts.style import bulk_rename, fake_fmt, style_plan
 from scripts.style.style_child_test_support import StyleQueueFake, unqueued_style_children
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.style import style_next_adapter
 from scripts.style import unit_plans
 from scripts.style import style_proposals
 
@@ -100,6 +107,58 @@ class StyleQueueIsolationTests(unittest.TestCase):
 
 @final
 class StylePlanTests(StylePlanFixture):
+    def test_concurrent_units_select_disjoint_files_after_the_first_commit(self) -> None:
+        _ = self.rule("read")
+        _ = self.rule("types-read", "tier: C\nfamily: types\ninput_scope: file\n")
+        types_plan = self.types_unit()
+        self.sync()
+        names_id, types_id = ticket_owner_id("names"), ticket_owner_id("types")
+        first_selects = Event()
+        second_contends = Event()
+        run = style_next_adapter.run_cargo_style
+        flock = fcntl.flock
+        saw_committed: list[bool] = []
+        lock = str(self.ledger().database.parent / "refill.lock")
+
+        def observe_lock(file: IO[str] | int, operation: int) -> None:
+            if isinstance(file, int) or file.name != lock:
+                flock(file, operation)
+                return
+            try:
+                flock(file, operation | fcntl.LOCK_NB)
+            except BlockingIOError:
+                second_contends.set()
+                flock(file, operation)
+
+        def select(command: str, repo: Path, database: Path, unit: str,
+                   state: style_next_adapter.SelectionState) -> dict[str, object]:
+            # Give both units the same read candidates before the ledger reserves one ticket.
+            state = replace(state, family_pilot_scopes={family: unit_plans.AllCrates() for family in state.families})
+            if unit == names_id:
+                first_selects.set()
+                self.assertTrue(second_contends.wait(TEST_HANG_GUARD_SECS))
+            else:
+                self.assertEqual(unit, types_id)
+                with style_ledger.Ledger(repo, database) as ledger:
+                    saw_committed.append(bool(ledger.ticket_open(names_id)))
+            return run(command, repo, database, unit, state)
+
+        with (mock.patch.object(fcntl, "flock", side_effect=observe_lock),
+              mock.patch.object(style_next_adapter, "run_cargo_style", side_effect=select),
+              ThreadPoolExecutor(max_workers=2) as pool):
+            first = pool.submit(style_plan.next_phase, "names", self.plan, self.repo)
+            self.assertTrue(first_selects.wait(TEST_HANG_GUARD_SECS))
+            second = pool.submit(style_plan.next_phase, "types", types_plan, self.repo)
+            self.assertIsInstance(first.result(timeout=TEST_HANG_GUARD_SECS), style_plan.PhaseWritten)
+            self.assertIsInstance(second.result(timeout=TEST_HANG_GUARD_SECS), style_plan.PhaseWritten)
+
+        ledger = self.ledger()
+        names_ticket, = ledger.ticket_open(names_id)
+        types_ticket, = ledger.ticket_open(types_id)
+        self.assertEqual(saw_committed, [True])
+        self.assertEqual(names_ticket["files"], list(self.sources[:2]))
+        self.assertEqual(types_ticket["files"], list(self.sources[2:]))
+
     def test_judge_notes_define_after_as_the_whole_before_span_replacement(self) -> None:
         _ = self.rule("read")
         self.sync()
