@@ -1368,7 +1368,7 @@ def submit_codex_director(pane: VerifiedDirectorPane, text: str, at: datetime, t
     from scripts.agents.stop_resume import CodexProducerPromptCursor
 
     cursor = CodexProducerPromptCursor(pane.transcript, at)
-    opening = herdr.OpeningPrompt(text, pane.transcript, cursor=cursor, may_type=may_type)
+    opening = herdr.OpeningPrompt(text, pane.transcript, cursor=cursor, may_type=may_type, codex=True)
     return herdr.Herdr(pane.place.session).submit_opening_prompt(pane.place.pane, opening, at, timeout_ms)
 
 
