@@ -27,7 +27,7 @@ from scripts.direct import pass_record
 from scripts.direct.assign_launcher_test_support import AssignLauncherFixture
 from scripts.production import unit_lookup
 from scripts.message import sessions
-from scripts.lib import atomic_file, build_folders, main_push_lock, models_registry
+from scripts.lib import atomic_file, build_folders, main_push_lock, models_registry, registry_rows
 from scripts.lib.models_registry import LaunchSettings
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lib.test_models_registry import write_registry
@@ -52,6 +52,7 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
         prefix = f"i1716-{uuid4().hex[:12]}-9-showrunner"
         cases = {
             "same-foreground": ("pilot-terminal", False),
+            "stopped-after-opening": ("pilot-terminal", False),
             "replacement-foreground": ("", True),
         }
         parent = staff.by_path("top")
@@ -88,6 +89,7 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
         foreground_pid = pid
         foreground_started = "fixture-start"
         attempts = 0
+        launch_arguments: list[list[str]] = []
 
         def launch(host: str, space: str, title: str, cwd: str, _environment: dict[str, str], *,
                    kind: str, agent: str, agent_arguments: list[str], opening: object,
@@ -96,6 +98,7 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
             self.assertEqual((space, title, Path(cwd), kind), (name, name, doc.parent, "codex"))
             self.assertIsInstance(opening, herdr.NoOpeningPrompt)
             self.assertNotIn("--remote-control", agent_arguments)
+            launch_arguments.append(agent_arguments)
             environment.update(accounts.configured_launch_environment(configured), HERDR_SESSION=host, HERDR_PANE_ID=pane)
             arguments.extend(("codex", *configured.arguments()))
             return herdr.AgentLaunched(pane, herdr.PromptSubmissionNotRequired())
@@ -142,7 +145,7 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
               patch.object(herdr.Herdr, "pane_activity", return_value=herdr.PaneRunning(("codex",))),
               patch.object(herdr.Herdr, "pane_agent_process", side_effect=foreground_process),
               patch.object(herdr.Herdr, "native_session", return_value=identity),
-              patch.object(add_showrunner, "codex_launch_place", return_value=herdr.HerdrPlace("agents", pane)),
+              patch.object(add_showrunner, "codex_launch_place", return_value=herdr.HerdrPlace("agents", pane)) as locate,
               patch.object(herdr.Herdr, "codex_launch", side_effect=foreground),
               patch.object(herdr, "native_process", side_effect=native_process),
               patch.object(pane_record, "process_arguments", side_effect=process_arguments),
@@ -176,6 +179,31 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
                 self.assertIsNone(staff.by_path(name))
                 return
             self.assertEqual(retry.returncode, 91, retry.stderr)
+            if name.endswith("-stopped-after-opening"):
+                locate.return_value = herdr.NotInHerdr()
+                unproved = self.run_command(name)
+                self.assertEqual(unproved.returncode, 2, unproved.stderr)
+                self.assertIn("the saved opening is unconfirmed", unproved.stderr)
+                started.assert_called_once()
+                owner = staff.by_path(name)
+                assert owner is not None
+                receipt = Path(self.env["SHOWRUNNER_STATE_DIR"]) / owner.id / "add_showrunner.json"
+                at = datetime.fromisoformat(add_unit.read_opening(receipt)["started_at"])
+                rollout = home.with_name(".codex") / "sessions" / f"rollout-{identity}.jsonl"
+                rollout.parent.mkdir(exist_ok=True)
+                (home / "sessions").symlink_to(rollout.parent, target_is_directory=True)
+                _ = rollout.write_text(json.dumps({
+                    "type": "event_msg", "timestamp": (at + timedelta(seconds=1)).isoformat(),
+                    "payload": {"type": "user_message", "message": f"/showrunner:produce {doc}"},
+                }) + "\n")
+                foreground_pid += 1
+                foreground_started = "resumed-start"
+                finished = self.run_command(name)
+                self.assertEqual(finished.returncode, 0, finished.stderr)
+                self.assertEqual(launch_arguments[-1][-2:], ["resume", identity])
+                submitted.assert_called_once()
+                self.assertFalse(claim.exists())
+                return
             foreground_started = "replacement-start"
             replaced = self.run_command(name)
             self.assertEqual(replaced.returncode, 2, replaced.stderr)
@@ -434,7 +462,7 @@ class AddUnitRerunTests(AddUnitTestCase):
         pilot = prepare_pilot_launch(self)
         with patch.dict(os.environ, self.env):
             production = read_production(pilot.parent.name)
-        for case in ("other-codex", "other-wrong-home", "unproved-legacy", "reused-editor"):
+        for case in ("other-codex", "other-wrong-home", "unproved-legacy", "reused-editor", "resumed-replacement"):
             with self.subTest(launch=case):
                 self.assert_fresh_codex_unit(production, pilot.name + "-" + case, case=case)
 
@@ -449,7 +477,7 @@ class AddUnitRerunTests(AddUnitTestCase):
         arguments: list[str] = []
         events: list[str] = []
         has_session = False
-        replacement = case in ("other-codex", "other-wrong-home", "reused-editor")
+        replacement = case in ("other-codex", "other-wrong-home", "reused-editor", "resumed-replacement")
         running = case == "prompt-not-delivered" or replacement
         retained = case in ("retained-shell", "prompt-not-delivered")
         current_pane = pane
@@ -483,6 +511,9 @@ class AddUnitRerunTests(AddUnitTestCase):
                 fields["launch_marker"] = "profiles.unit_launch_lost.model=\"gpt-6-astra\""
             if case in ("missing-terminal", "reused-editor"):
                 del fields["terminal"]
+            if case == "resumed-replacement":
+                fields.update(session_id=identity, pane="w1:p2", terminal="missing-terminal",
+                              launch_marker="profiles.unit_launch_lost.model=\"gpt-6-astra\"")
             _ = opening.write_text(json.dumps(fields))
         before = opening.read_bytes() if opening.exists() else b""
 
@@ -528,7 +559,7 @@ class AddUnitRerunTests(AddUnitTestCase):
                   agent: str, client: herdr.Herdr, configured: member_launch.ConfiguredLaunch) -> herdr.AgentLaunched:
             nonlocal running, current_pane, attempts
             del agent, client
-            self.assertEqual((kind, destination), ("codex", herdr.ExistingPane(pane, terminal)))
+            self.assertEqual((kind, destination), ("codex", herdr.ExistingPane(current_pane, terminal)))
             self.assertNotIn("resume", argv)
             self.assertNotIn("--remote-control", argv)
             claim = add_unit.read_opening(opening)
@@ -545,7 +576,7 @@ class AddUnitRerunTests(AddUnitTestCase):
             if case in ("moved-pane", "lost-move-reply"):
                 current_pane = "w2:p3"
             environment.update(accounts.configured_launch_environment(configured),
-                               HERDR_SESSION=host, HERDR_PANE_ID=pane)
+                               HERDR_SESSION=host, HERDR_PANE_ID=destination.pane)
             if case == "wrong-home":
                 environment["CODEX_HOME"] = str(self.root / "other-codex")
                 has_native_identity()
@@ -579,14 +610,18 @@ class AddUnitRerunTests(AddUnitTestCase):
         def process_identity(_pid: int) -> herdr.AgentProcessIdentity | None:
             return saved_process
 
+        def process_generation_matches(_process: herdr.AgentProcessIdentity) -> bool:
+            return not exited_at_lock
+
         def has_native_identity() -> None:
             nonlocal has_session
             has_session = True
 
         def foreground_process(_target: str, _terminal: str) -> herdr.AgentProcessIdentity:
-            if case == "reused-editor":
+            if case == "reused-editor" and not attempts:
                 raise herdr_types.HerdrFailure("expected one foreground agent process")
-            if exited_at_lock or (case == "exit-before-owner" and add_unit.read_opening(opening).get("session_id")):
+            self.assertFalse(exited_at_lock, "Staff publication read Herdr under the record lock.")
+            if case == "exit-before-owner" and add_unit.read_opening(opening).get("session_id"):
                 raise herdr_types.HerdrFailure("the Codex process exited")
             return process
 
@@ -604,6 +639,7 @@ class AddUnitRerunTests(AddUnitTestCase):
             return herdr.ObservedAgentState(herdr.AgentStatus.DONE)
 
         def submit(target: str, prompt: herdr.OpeningPrompt, at: datetime, _timeout: int) -> herdr.PromptSubmitOutcome:
+            self.assertNotEqual(case, "resumed-replacement", "Retry submitted to a process without the launch marker.")
             self.assertEqual(target, current_pane)
             owner = staff.authority_snapshot().by_current_session(identity)
             assert owner is not None
@@ -676,10 +712,14 @@ class AddUnitRerunTests(AddUnitTestCase):
         launch = nullcontext() if case == "standby" else patch.object(herdr, "launch_prepared_agent", side_effect=start)
         lock = (patch.object(worker_lifecycle, "acquire_flock", side_effect=exit_at_record_lock)
                 if case == "exit-during-staff-lock" else nullcontext())
-        with (launch, lock, patch.object(herdr, "start_server"),
-              patch.object(herdr.Herdr, "run_in_pane", side_effect=prepare_shell),
+        replacement_pane = herdr.HerdrPlace("agents", pane)
+        replacement_launch = add_unit.VerifiedCodexLaunch(replacement_pane,
+            herdr.SessionTranscript(self.root / "codex2", identity),
+            {**pane_launch.launch(pane, identity, str(worktree), {}, arguments, kind="codex"),
+             "pid": pid, "proc_start": "pilot-start"}, arguments)
+        with (ExitStack() as patches, patch.object(herdr.Herdr, "run_in_pane", side_effect=prepare_shell),
               patch.object(herdr.Herdr, "start_command", autospec=True, side_effect=start_command),
-              patch.object(herdr.Herdr, "open_tab", return_value=pane) as opened,
+              patch.object(herdr.Herdr, "open_tab", return_value="w2:p2" if case == "reused-editor" else pane) as opened,
               patch.object(herdr.Herdr, "command_terminal", return_value=terminal),
               patch.object(herdr.Herdr, "panes", side_effect=lambda: [pane_row(current_pane)] if running else []),
               patch.object(herdr.Herdr, "pane_row", side_effect=pane_row),
@@ -695,6 +735,15 @@ class AddUnitRerunTests(AddUnitTestCase):
               patch.object(herdr, "native_process", return_value=native_process),
               patch.object(herdr.Herdr, "native_pane_process", return_value=native_process),
               patch.object(pane_record, "process_arguments", return_value=arguments)):
+            _ = patches.enter_context(launch)
+            _ = patches.enter_context(lock)
+            if case == "resumed-replacement":
+                _ = patches.enter_context(patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("codex", (pid,))))
+                _ = patches.enter_context(patch.object(herdr, "process_placement", return_value=replacement_pane))
+                _ = patches.enter_context(patch.object(add_unit, "verify_codex_director", return_value=replacement_launch))
+            _ = patches.enter_context(patch.object(herdr, "start_server"))
+            _ = patches.enter_context(patch.object(herdr, "local_process_generation_matches",
+                                                   side_effect=process_generation_matches))
             if case == "standby":
                 with patch.object(herdr.Herdr, "submit_opening_prompt", side_effect=submit):
                     pending = pilot_cli(self, name, *options, "--account", "codex2")
@@ -710,7 +759,12 @@ class AddUnitRerunTests(AddUnitTestCase):
                         self.assertNotIn("SIGTERM", result.stderr)
                         self.assertEqual(opening.read_bytes(), before)
                         opened.assert_not_called()
-                        return
+                        if case != "reused-editor":
+                            self.assertIsNone(staff.authority_snapshot().by_current_session(identity))
+                            return
+                        self.assertIn(shlex.join(["rm", "--", str(opening)]), result.stderr)
+                        opening.unlink()
+                        current_pane = "w2:p2"
                     if case in ("lost-uncaptured-process", "wrong-home", "exit-before-owner", "first-turn-timeout",
                                 "exit-during-staff-lock"):
                         result = pilot_cli(self, name, *options, "--account", "codex2")
@@ -742,6 +796,24 @@ class AddUnitRerunTests(AddUnitTestCase):
         self.assertEqual(events, ["start", "session report", "first turn ended", "opening"])
         self.assertFalse(opening.exists())
         self.assertFalse(add_unit.unit_intent_path(production, name).exists())
+
+    def test_prune_checks_peer_reservations_before_locking_the_registry(self) -> None:
+        pilot = prepare_pilot_launch(self)
+        key = f"unit.{pilot.name}.model"
+        registry = write_registry(self.root / "prune-models.conf", {"roles": {key: PILOT_PROFILE}})
+        lock = registry.with_name(registry.name + ".lock")
+
+        def peer_reservation(_address: registry_rows.RoleKey, _value: str, _record: staff.StaffSnapshot) -> bool:
+            with lock.open("a") as handle:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    self.fail("Prune checked a peer reservation under the registry lock.")
+            return False
+
+        with patch.dict(os.environ, {**self.env, "MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"}):
+            models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=peer_reservation)
+        self.assertNotIn(key, models_registry.parse_registry(registry.read_text()).get("roles", {}))
 
     def test_pilot_retry_keeps_its_publication_and_pending_native_pane(self) -> None:
         pilot = prepare_pilot_launch(self)
@@ -908,6 +980,7 @@ class AddUnitRerunTests(AddUnitTestCase):
               patch.object(herdr.Herdr, "pane_row", return_value={"terminal_id": "pilot-terminal"}),
               patch.object(herdr.Herdr, "pane_activity", return_value=herdr.PaneRunning(("codex",))),
               patch.object(herdr.Herdr, "pane_agent_process", return_value=herdr.AgentProcessIdentity(pid, 123)),
+              patch.object(herdr, "local_process_generation_matches", return_value=True),
               patch.object(herdr.Herdr, "wait_turn_end", return_value=herdr.ObservedAgentState(herdr.AgentStatus.DONE)),
               patch.object(herdr.Herdr, "codex_launch", side_effect=foreground),
               patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(

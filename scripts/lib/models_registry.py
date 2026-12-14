@@ -578,8 +578,8 @@ def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
     except FileNotFoundError:
         return
 
-    def candidates(text: str) -> dict[tuple[str, str], str]:
-        record = staff.authority_snapshot()
+    def candidates(text: str, record: staff.StaffSnapshot, *,
+                   check_pilot: bool) -> dict[tuple[str, str], str]:
         if record.completeness is not staff.StaffCompleteness.COMPLETE:
             raise ValueError("the staff record is incomplete")
         enrolled = record.all_rows
@@ -616,12 +616,14 @@ def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
                             and parent_name in parent.current_and_former_names
                             for member in retired):
                         continue
-                if not any(namesakes) and not (members is None and address.role == "unit"
+                if not any(namesakes) and not (check_pilot and members is None and address.role == "unit"
                                                and pilot_reserved(address, row.value, record)):
                     stale[location] = row.value
         return stale
 
-    selected = candidates(before)
+    authority = staff.authority_snapshot()
+    local_authority = staff.is_owner()
+    selected = candidates(before, authority, check_pilot=True)
     if not selected:
         return
 
@@ -630,7 +632,8 @@ def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
         return registry_rows.replay(text, changes, False)
 
     def edit_latest(latest: str) -> str:
-        confirmed = candidates(latest)
+        record = staff.local_snapshot() if local_authority else authority
+        confirmed = candidates(latest, record, check_pilot=False)
         targets = selected.keys() & confirmed.keys()
         if any(confirmed[location] != selected[location] for location in targets):
             raise ValueError("a retired test model row changed before cleanup")

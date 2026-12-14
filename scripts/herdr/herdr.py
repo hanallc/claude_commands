@@ -6506,6 +6506,18 @@ def agent_process_identity(pid: int) -> AgentProcessIdentity | None:
         return None
 
 
+def local_process_generation_matches(process: AgentProcessIdentity) -> bool:
+    """Check one PID without reading Herdr or scanning process placement."""
+    if not isinstance(process.start_ticks, int):
+        return False
+    if _platform() == "darwin":
+        return _darwin_process_generation(process.pid) == process.start_ticks
+    try:
+        return _LinuxStartupProcesses().identity(process.pid) == process
+    except (OSError, ValueError, IndexError, _StartupProcessGone):
+        return False
+
+
 def _track_startup_identity(tracked: set[AgentProcessIdentity], identity: AgentProcessIdentity) -> None:
     """Keep strong generation evidence when a later read is weak."""
     if (isinstance(identity.start_ticks, ProcessGenerationUnavailable)

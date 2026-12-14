@@ -260,7 +260,8 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
            profile: models_registry.ResolvedProfile | None = None,
            retained_owner: staff.StaffRow | None = None,
            bind_recipient: Callable[[herdr.ClaimedPromptRecipient], None] | None = None,
-           before_type: Callable[[], None] | None = None) -> herdr.PromptSubmitOutcome:
+           before_type: Callable[[], None] | None = None,
+           opening_receipt: herdr.PromptSubmitted | None = None) -> herdr.PromptSubmitOutcome:
     """Start once and prove the opening prompt reached this showrunner's transcript."""
     from scripts.accounts import accounts
     from scripts.message import sessions
@@ -299,9 +300,10 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
 
         return add_unit.launch_codex_director(child.name, child.name, child.name, cwd,
             f"/showrunner:produce {child.doc}" + (" resume" if resume else ""), selected.home, settings,
-            configuration.environment(retained_environment), configured, 90_000, publish, resume=resume or "",
+            configuration.environment(retained_environment), configured, 90_000, publish,
+            resume=session_id if opening_receipt is not None else resume or "",
             remember_pending=remember_pending if development_roles.is_test_role(child.name) else None,
-            bind_recipient=bind_recipient, before_type=before_type)
+            bind_recipient=bind_recipient, before_type=before_type, opening_receipt=opening_receipt)
     transcript = herdr.SessionTranscript(selected.dir, session_id)
     resuming = bool(resume) or (isinstance(identity, ShowrunnerLaunch)
         and sessions.latest_transcript(transcript.session_id, transcript.config_dir / "projects") is not None)
@@ -446,6 +448,7 @@ def _main(argv: list[str]) -> int:
         identity = ShowrunnerLaunch(resume or "", home, datetime.now(UTC))
         place: herdr.HerdrPlace | herdr.NotInHerdr = herdr.NotInHerdr()
         prompt_attempted = False
+        opening_receipt: herdr.PromptSubmitted | None = None
         terminal = ""
         saved_recipient: object = None
         saved: completion_receipt.OwnedReceipt | completion_receipt.UnpublishedReceipt | completion_receipt.NoReceipt = completion_receipt.NoReceipt()
@@ -478,8 +481,15 @@ def _main(argv: list[str]) -> int:
                 if identity.config_dir != home:
                     raise Refusal(f"{child.name}: unfinished launch belongs to {identity.config_dir}")
                 place = codex_launch_place(identity) if family == "codex" else launch_place(identity)
+                prompt_attempted = fields.get("prompt_attempted") is True
+                if family == "codex" and prompt_attempted and isinstance(place, herdr.NotInHerdr):
+                    transcript = herdr.SessionTranscript(identity.config_dir, identity.session_id)
+                    prompt = f"/showrunner:produce {child.doc}" + (" resume" if resume else "")
+                    receipt = add_unit.codex_opening_receipt(transcript, prompt, identity.started_at)
+                    if isinstance(receipt, herdr.PromptNotSubmitted):
+                        raise Refusal(f"{child.name}: the saved opening is unconfirmed. {receipt.reason}")
+                    opening_receipt = receipt
                 if isinstance(place, herdr.HerdrPlace):
-                    prompt_attempted = fields.get("prompt_attempted") is True
                     saved_recipient = fields.get("codex_opening_recipient")
                     observed = herdr.Herdr(place.session).native_session(place.pane, family, 90)
                     if observed != identity.session_id:
@@ -594,7 +604,7 @@ def _main(argv: list[str]) -> int:
                 recipient = add_unit.codex_opening_recipient(pane, terminal)
                 bind_recipient(recipient)
                 published(transcript)
-                outcome = add_unit.submit_codex_director(pane, prompt, identity.started_at, 90_000,
+                outcome = opening_receipt or add_unit.submit_codex_director(pane, prompt, identity.started_at, 90_000,
                     may_type=not prompt_attempted, claimed_recipient=recipient, before_type=remember_attempt)
             else:
                 outcome = herdr.submitted_prompt(transcript, prompt, identity.started_at)
@@ -609,7 +619,8 @@ def _main(argv: list[str]) -> int:
                 resume_options["retained_owner"] = owner
             outcome = launch(child, model, effort, resume, where, selected,
                              identity=identity, before_prompt=published, configuration=configuration, profile=profile,
-                             bind_recipient=bind_recipient, before_type=remember_attempt, **resume_options)
+                             bind_recipient=bind_recipient, before_type=remember_attempt, opening_receipt=opening_receipt,
+                             **resume_options)
         if recorded_attempt and outcome.state == "not_sent":
             write_attempt(False)
     except herdr.AgentNotReady as error:
