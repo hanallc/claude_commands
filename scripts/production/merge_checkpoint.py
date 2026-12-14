@@ -1623,7 +1623,7 @@ def merge(request: MergeRequest, *, batch_checkout: BatchGateRun | NoBatchGateRu
         message_path = Path(directory) / f"merge_{short}.msg"
         _ = message_path.write_text(message + "\n", encoding="utf-8")
         owner = (request.staff_record.by_id(request.unit.staff_id)
-                 if is_test_role(request.unit.name) and request.staff_record is not None else None)
+                 if request.staff_record is not None else None)
         key = phase_reservation.retained_phase_key(owner, request.phase) if owner is not None else ""
         options = ("--no-ff", "-q", "-F", str(message_path))
         result = (run_merge_command(checkout, batch_checkout, "merge", request.commit, *options, berth_session=key)

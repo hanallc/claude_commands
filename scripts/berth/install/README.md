@@ -8,25 +8,24 @@ picks the change up on its next hook invocation.
 - `hooks/berth_post_bash.sh` — `PostToolUse` drift observation.
 - `hooks/berth_session_start.sh` — `SessionStart` board read.
 
-A unit's Codex workers edit through `apply_patch`, which none of these see.
-`scripts/hooks/pre-tool-use-berth.py` is their `PreToolUse` check: for a worker
-of a running unit it gives each path to its open phase (the only one, else the
-one whose `phases/<id>/files` list covers it), runs `cargo-berth check <paths>
---json` as that phase's berth session `<director session id>.phase-<id>`, so
-two open phases hold separate reservations, refuses the edit on any answer
-but `clear` or `unconfigured`, and turns that phase's
-`enrolled_awaiting_first_touch` state `Active` from the acquired reservation.
-A `left_unmapped` answer names a sibling phase's reservation and records nothing. `scripts/hooks/codex_hooks.py install`
-registers and trusts it in `~/.codex/hooks.json` with the other Codex hooks.
+The pre-edit wrapper invokes `scripts/hooks/pre-tool-use-berth.py` for Claude edits.
+The same Python hook checks a unit's Codex `apply_patch` edits.
+The hook uses the stored work name for the edited checkout.
+When several pieces of work share a checkout, exactly one files list must cover the edited path.
+The first edit in a checkout without open work claims ad hoc work there.
+The hook records the acquired reservation as `Active`.
+A `left_unmapped` answer can name a sibling phase's reservation.
+The hook allows that edit and records no reservation for it.
 
-Each one checks that `cargo-berth` is on `PATH` and then `exec`s
-`cargo-berth hook <event>`. The pre-edit wrapper first honors
-`CARGO_BERTH_BYPASS=1`: it allows the edit without reaching the engine and
-leaves a pending-bypass marker in the repository, because after the `exec`
-there is no shell left to time out a hung engine. The engine decides every outcome and writes every
-byte of the harness protocol response. The one thing a wrapper states on its own
-is what it states when there is no engine to ask: the pre-edit wrapper fails
-closed, and the other two publish a static repair notice.
+For a non-unit Claude session, the Python hook passes the original request to `cargo-berth hook pre-tool-use`.
+The native hook uses the session ID from that request.
+`scripts/hooks/codex_hooks.py install` registers and trusts the Codex hook.
+
+Each wrapper checks for `cargo-berth` on PATH.
+The pre-edit wrapper honors `CARGO_BERTH_BYPASS=1` before it checks for the binary.
+The bypass allows the edit and records a pending bypass in the repository.
+Without the binary, the pre-edit wrapper refuses the edit.
+The other wrappers report how to install the binary.
 
 ## Engine
 

@@ -68,7 +68,7 @@ Loop/verbose only:
    `/unit:direct` <BerthDecisions/>:
 
    ```sh
-   cargo-berth drift --full --reservation <recorded-reservation-id> --json
+   phase_reservation.py drift --session-dir "${SESSION_DIR}" --phase <phase id> --reservation <recorded-reservation-id>
    ```
 
    Name the reservation: each open phase holds its own, so a drift that picks
@@ -227,7 +227,7 @@ Loop/verbose only:
    For a session without the binding, use the release below.
 
    ```sh
-   cargo-berth release <recorded-reservation-id> --json
+   phase_reservation.py release --session-dir "${SESSION_DIR}" --phase <phase id> --reservation <recorded-reservation-id>
    ```
 
    Do not pass a commit: `release` snapshots the invoking worktree's current

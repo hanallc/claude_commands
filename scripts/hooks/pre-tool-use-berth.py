@@ -1,36 +1,14 @@
 #!/usr/bin/env python3
-"""Check a unit's Codex worker edits against cargo-berth before `apply_patch` writes them.
+"""Check each unit edit under the name in its work record.
 
-Claude Code edits reach `cargo-berth hook pre-tool-use` through `berth_pre_edit.sh`; a Codex
-worker's `apply_patch` had no berth check at all, so its first touch never turned the phase's
-`enrolled_awaiting_first_touch` state `Active`, and an `Active` record never followed a new
-reservation of its phase. This hook runs for Codex `PreToolUse` on
-`apply_patch`. It acts only for a worker of a running unit: the app-server a unit director starts
-carries the director's `CLAUDE_CODE_SESSION_ID`. A native worker receives its run
-as `UNIT_RUN_DIR`. The run named there is the session directory; when it is unset or
-names a folder that is gone, the director's run marker names it. Any other Codex session is left
-alone.
+The hook assigns each path to the open work in its checkout.
+If several pieces of work use the checkout, exactly one files list must cover the path.
+The first edit in a checkout without open work claims ad hoc work there.
+An acquired reservation updates the phase state.
+A path a sibling holds does not update that state.
 
-Workers continue across phases. Each edited path goes to the open
-phase that owns it (`phase_reservation.attribute`): the only open phase, else the one whose
-`files` list covers it. A path no single open phase owns refuses the edit. A recorder-open phase
-with no state file and no berth mapping of its own was never enrolled (FinalGate's `final`) and owns
-nothing; an unreadable recorder state leaves the phases whose directories hold a state file.
-
-For a worker it runs `cargo-berth check <paths> --json` from the repository root once per owning
-phase, as that phase's berth session `<director session id>.phase-<phase>`, so two open phases
-hold separate reservations. A phase whose session berth's map already names, as a reservation
-the board shows active, skips that check (`phase_reservation.phase_check`): its claim covered the
-whole files list, and a check over many paths can outlast Codex's 30 s limit on this hook.
-A path a sibling phase already holds is allowed and records nothing:
-the engine leaves the session unmapped and names the sibling's reservation. A clear answer allows the edit and, when it carries the acquired reservation,
-writes `Active` into that phase's state file. An unenrolled repository is allowed, and so is a
-ledger the engine cannot read (`ledger_unreadable`, as in a scratch clone with no ledger): the
-engine's own edit hook lets those edits through, because ledger loss fails open. Every other
-answer, a missing engine or a timeout refuses the edit with the engine's reason: an unchecked
-edit can collide with a foreign reservation, where a refused one only costs the worker a retry.
-
-Codex accepts only a refusal from a PreToolUse hook: an allow is an exit 0 with no output.
+Non-unit Claude sessions keep their own session ID through cargo-berth's native hook.
+Codex sessions outside a unit keep their existing behavior.
 """
 from __future__ import annotations
 try:
@@ -40,12 +18,15 @@ except FileNotFoundError:
 
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import cast
 
+from scripts.berth import work_name  # noqa: E402
 from scripts.direct import phase_reservation  # noqa: E402
-from scripts.lib import unit_runs  # noqa: E402
+from scripts.lib import session_folder, unit_runs  # noqa: E402
+from scripts.production import staff  # noqa: E402
 
 
 def _seat_session_dir() -> Path | None:
@@ -75,12 +56,51 @@ def _refuse(reason: str) -> int:
     return 0
 
 
-def decide(raw: str) -> int:
+def _native_claude_hook(raw: str) -> int:
+    return subprocess.run(["cargo-berth", "hook", "pre-tool-use"], input=raw, text=True, check=False).returncode
+
+
+def _claude_scopes(root: Path, cwd: Path, path: Path) -> list[str]:
+    # Keep an in-repository name when its symlink points outside the repository.
+    try:
+        scope = path.resolve().relative_to(root.resolve())
+    except ValueError:
+        try:
+            relative = path.relative_to(cwd)
+        except ValueError:
+            return []
+        if ".." in relative.parts:
+            return []
+        scope = cwd.resolve().relative_to(root.resolve()) / relative
+    return [scope.as_posix()] if scope != Path(".") else []
+
+
+def _edited_checkout(path: Path) -> Path | None:
+    """Find the checkout from the nearest existing parent of the edited file."""
+    parent = path.parent
+    while not parent.exists() and parent != parent.parent:
+        parent = parent.parent
+    return phase_reservation.repository_root(parent)
+
+
+def decide(raw: str, *, claude: bool = False) -> int:
     try:
         payload = cast(object, json.loads(raw))
     except ValueError:
-        return 0
+        return _native_claude_hook(raw) if claude else 0
     fields = cast(dict[str, object], payload) if isinstance(payload, dict) else {}
+    bound = os.environ.get(phase_reservation.BOUND_PHASE_ENVIRONMENT) == "1"
+    payload_session = fields.get("session_id")
+    claude_owner = None
+    if claude and isinstance(payload_session, str) and payload_session:
+        try:
+            record = staff.local_snapshot()
+            claude_owner = record.owner_of(payload_session)
+        except (OSError, ValueError):
+            if not bound:
+                return _native_claude_hook(raw)
+    if claude and not bound and (claude_owner is None or claude_owner.kind != "unit"):
+        return _native_claude_hook(raw)
     if os.environ.get("DOCUMENT_JOB"):
         from scripts.astra import astra_work
 
@@ -95,20 +115,28 @@ def decide(raw: str) -> int:
     tool_input = fields.get("tool_input")
     inputs = cast(dict[str, object], tool_input) if isinstance(tool_input, dict) else {}
     cwd = fields.get("cwd")
-    bound = os.environ.get(phase_reservation.BOUND_PHASE_ENVIRONMENT) == "1"
     tool = fields.get("tool_name")
+    if claude and (cwd is None or cwd == ""):
+        cwd = os.getcwd()
     if not isinstance(cwd, str):
-        return 0
+        return _native_claude_hook(raw) if claude else 0
     if tool == "apply_patch" and isinstance(patch := inputs.get("command"), str):
         paths = phase_reservation.patch_paths(patch)
-    elif bound and tool in ("Edit", "Write", "NotebookEdit"):
+    elif (claude or bound) and tool in ("Edit", "Write", "NotebookEdit"):
         path = inputs.get("notebook_path" if tool == "NotebookEdit" else "file_path")
         if not isinstance(path, str) or not path:
-            return _refuse("the edit has no path")
+            return _native_claude_hook(raw) if claude else _refuse("the edit has no path")
+        if claude and not Path(path).is_absolute():
+            return _native_claude_hook(raw)
         paths = [path]
     else:
-        return 0
+        return _native_claude_hook(raw) if claude else 0
     session_dir = _seat_session_dir()
+    if claude_owner is not None and claude_owner.kind == "unit":
+        if isinstance(claude_owner.run, staff.OpenRun):
+            session_dir = claude_owner.run.path
+        elif (folder := session_folder.session_folder(claude_owner.current_session, cwd)) is not None:
+            session_dir = folder / "berth-work"
     held = os.environ.get("HELD_DESIGN_ID", "")
     if held:
         # Only a held design needs this import, and it is the largest one of the hook.
@@ -119,17 +147,34 @@ def decide(raw: str) -> int:
         except (OSError, ValueError) as error:
             return _refuse(str(error))
     if session_dir is None:
-        return _refuse("the Berth run is missing") if bound else 0
+        return _refuse("the Berth work folder is missing") if bound or claude else 0
     if not paths:
         return 0
     root = phase_reservation.repository_root(Path(cwd))
-    scopes = phase_reservation.repository_paths(root, Path(cwd), paths) if root is not None else []
-    if root is None or not scopes:
+    try:
+        if claude and not bound:
+            path = Path(paths[0])
+            scopes = _claude_scopes(root, Path(cwd), path) if root is not None else []
+            if not scopes and (edited_root := _edited_checkout(path)) is not None and edited_root != root:
+                root = edited_root
+                scopes = _claude_scopes(root, root, path)
+        else:
+            scopes = phase_reservation.repository_paths(root, Path(cwd), paths) if root is not None else []
+    except (OSError, ValueError) as error:
+        return _refuse(str(error))
+    if root is None:
+        return _native_claude_hook(raw) if claude and not bound else 0
+    if not scopes:
         return 0
     session_id = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
-    if bound:
-        payload_session = fields.get("session_id")
+    if claude and isinstance(payload_session, str):
+        session_id = payload_session
+    if bound and not claude:
         session_id = payload_session if isinstance(payload_session, str) else os.environ.get("CODEX_THREAD_ID", session_id)
+    try:
+        work_name.require_native_session(session_id)
+    except ValueError as error:
+        return _refuse(str(error))
     try:
         phases = phase_reservation.open_phases(session_dir)
     except ValueError:
@@ -148,17 +193,19 @@ def decide(raw: str) -> int:
         return _refuse(phase_reservation.refusal_reason(phases, attribution.refused))
     groups = list(attribution.by_phase.items()) if isinstance(attribution, phase_reservation.Attribution) else [(None, scopes)]
     for phase, phase_scopes in groups:
-        if phase is None and not bound:
-            answer = phase_reservation.check(root, phase_scopes, session_id)
-        else:
-            try:
-                if phase is None:
-                    key = phase_reservation.phase_berth_session(session_dir, session_id)
-                    answer = phase_reservation.check(root, phase_scopes, key)
-                else:
-                    answer = phase_reservation.check_phase_edit(root, phase_scopes, session_id, phase, phases)
-            except (OSError, phase_reservation.StateRefused) as error:
-                return _refuse(str(error))
+        try:
+            if phase is not None:
+                exact = (claude and not bound) or phase.phase.startswith(phase_reservation.EDIT_WORK_PREFIX)
+                answer = phase_reservation.check_phase_edit(root, phase_scopes, session_id, phase, phases,
+                                                           exact=exact, owner=claude_owner)
+            elif bound:
+                key = phase_reservation.phase_berth_session(session_dir, session_id)
+                answer = phase_reservation.check(root, phase_scopes, key)
+            else:
+                answer = phase_reservation.check_adhoc_edit(session_dir, root, phase_scopes, session_id,
+                                                           owner=claude_owner)
+        except (OSError, ValueError) as error:
+            return _refuse(str(error))
         if bound and not held and answer.status == phase_reservation.UNCONFIGURED:
             continue
         if answer.status in phase_reservation.FAILS_OPEN:
@@ -169,7 +216,7 @@ def decide(raw: str) -> int:
 
 
 def main() -> int:
-    return decide(sys.stdin.read())
+    return decide(sys.stdin.read(), claude=sys.argv[1:] == ["--claude"])
 
 
 if __name__ == "__main__":

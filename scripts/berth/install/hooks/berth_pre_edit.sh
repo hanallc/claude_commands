@@ -2,11 +2,8 @@
 # Authorize Claude Code file-writing tools against cargo-berth's exact-file check.
 # Bash writes are deliberately outside this hook and are observed after the fact.
 #
-# This wrapper decides one thing: whether the engine can be reached. Everything a
-# user reads is the engine's own text, delivered by `exec` so stdout, stderr, and
-# the exit status pass through byte for byte. A front end that rebuilt any of that
-# from typed facts is what let a newer engine and an older front end disagree
-# about what happened.
+# The wrapper audits bypasses and checks that the engine is available.
+# The Python hook then selects the work for the edit.
 
 set -u
 
@@ -50,9 +47,5 @@ if ! command -v cargo-berth >/dev/null 2>&1; then
     exit 2
 fi
 
-if [ "${UNIT_BERTH_BOUND:-}" = "1" ]; then
-    script_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
-    exec "$script_root/lib/py" "$script_root/hooks/pre-tool-use-berth.py"
-fi
-
-exec cargo-berth hook pre-tool-use
+script_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
+exec "$script_root/lib/py" "$script_root/hooks/pre-tool-use-berth.py" --claude

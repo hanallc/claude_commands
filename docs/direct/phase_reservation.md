@@ -1,7 +1,17 @@
 # Phase reservations
 
 <PhaseReservationContract>
-Coordination applies to phased Work Orders in every mode. Ad hoc work skips it.
+Coordination applies to all unit work. Each piece of work has one name.
+The name contains the unit name and the UTC start time, including seconds.
+Example: `organon.2026-12-05.12:13:07`.
+When a name already exists, use the next free second.
+The phase directory stores the name in `berth_work_name` beside the checkout record.
+A session switch keeps the same name.
+
+Run `phase_reservation.py migrate-work-names --session-dir <run>` to preview the names of open legacy work.
+Repeat `--session-dir` for more runs.
+Verify the output on a copy, then add `--apply` to save the names.
+Open legacy work keeps its name until release.
 
 Persist exactly one tagged `PhaseReservationState` for each open
 phase at `${PHASE_DIR}/delegated_phase_reservation_state.json`. A script verb
@@ -50,7 +60,8 @@ marker, rendered prose, or conversation. Only a recorder-open phase can have a l
 Finished phases and phases with their own release marker cannot use repair.
 Reopening a finished phase removes its release marker with the restored enrolled state.
 Use `repair` to restore a lost record.
-It reads berth's phase-session mapping, or the director's bare session when no other phase is open.
+It reads the berth mapping under the stored work name.
+It can recover a legacy reservation that the director held under the session ID.
 It confirms `active` on the board, then restores `Active` and logs and posts the repair.
 Without a live mapping, repair resets an `Active` record whose reservation has board status `outstanding` or `released_after_checkpoint`.
 The new state is `enrolled_awaiting_first_touch`.
@@ -141,30 +152,18 @@ Do not dispatch until this contract reaches one of its four persisted states.
    | `board_ready` | Persist `EnrolledAwaitingFirstTouch` with `phase_reservation.py enroll --board board_ready` and proceed without claiming predicted paths. |
    | `ledger_unreadable` | Stop the run; it is never opt-out. |
    | `busy` | Stop with “the ledger is busy, try again” and the exact board command to rerun; do not retry. |
-2. The registered PreToolUse edit hooks own the next transition. A clear check
-   atomically acquires exact `file:` scopes before the edit. A Codex worker's
-   `apply_patch` runs `scripts/hooks/pre-tool-use-berth.py`, which gives each
-   path to its open phase (the only one, else the one whose `files` list covers
-   it, refusing a path no single list owns), checks as that phase's own berth
-   session, `<this session's id>.phase-<phase>` (each command adds the
-   suffix, so a session id that already holds `.phase-` is refused: never
-   export one), and replaces that phase's
-   `EnrolledAwaitingFirstTouch` with `Active` from the returned facts. A path a
-   sibling phase already holds is allowed and records nothing: the engine
-   answers `left_unmapped` with the sibling's reservation. A Claude edit's hook
-   protects the paths but writes no state, so a first touch of your own leaves
-   the state for the checkpoint backstop (<CheckpointCommit/> step 5). That
-   edit checks under your bare session id, and cargo-berth maps its reservation
-   there, so the phase's own check later answers `left_unmapped` with it.
-   The hook and the backstop record it as `Active` when the bare session maps that reservation and run.
-   No other open phase may hold it.
-   A sibling holds it through an `Active` state, a pending release, or its berth session map.
-   With two
-   phases holding reservations, your own edit is refused as ambiguous until you
-   name its phase: `cargo-berth check <path> --reservation <that phase's
-   reservation id> --json` acquires the path for it, and the edit then clears. A blocked check refuses the edit and
-   leaves the pending state intact; a worker reports the refusal to you, and you
-   answer the overlap under <BerthDecisions/>. An unreadable ledger stops
-   without facts. Beyond those answers, do not call `cargo-berth claim` on
-   behalf of a Work Order.
+2. Run `phase_reservation.py claim --session-dir "${SESSION_DIR}" --phase <id> --repo <folder>`.
+   This command saves the name and checkout before the claim.
+   The claim uses the production's merge branch as its target.
+   When the files list supplies no exact files, the first edit claims its paths.
+3. The Claude and Codex edit hooks use the stored name of the work in the edited checkout.
+   When several pieces of work use the checkout, exactly one files list must cover each path.
+   When the checkout has no open work, the first edit opens ad hoc work.
+   The edit hook records its reservation as `Active`.
+   A path a sibling phase holds can produce `left_unmapped`.
+   The hook allows that edit without recording the sibling's reservation.
+   A blocked check refuses the edit and keeps the state.
+   The worker reports a refusal to the director for <BerthDecisions/>.
+4. Use the checkpoint commands for full drift and release.
+   These commands select the stored work name and the recorded reservation.
 </CoordinatePhaseReservation>
