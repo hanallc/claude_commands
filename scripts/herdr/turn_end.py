@@ -113,8 +113,13 @@ def _friend_pending(client: herdr.Herdr, state: worker_panes.WorkerPane | worker
                 replace(row, current_session=staff.native_id(native.current_identity)), backend)
             prompts = [entry for entry in worker_admission.transcript_entries(source, set())
                        if isinstance(entry, str) and entry.startswith("user:\n")]
-        except (herdr_types.HerdrFailure, KeyError, OSError, ValueError):
-            # A pane read failure makes the turn a "no DONE" turn, not a hook failure.
+        except (herdr_types.HerdrFailure, herdr.CodexPaneStarting):
+            # A pane with no agent, such as a shell, or a pane that starts is not a friend.
+            continue
+        except (KeyError, OSError, ValueError) as error:
+            # A failed read makes the turn a "no DONE" turn, not a hook failure. Keep a record of the defect.
+            _log_hook_event(WorkerEvent(str(row.current_session)),
+                            f"friend pane {pane['pane_id']} read failed: {type(error).__name__}: {error}", row.name)
             continue
         if prompts and f"--to {address} --text " in prompts[-1]:
             return True
@@ -877,8 +882,10 @@ def _report_hook_failure(event: WorkerEvent, error: Exception) -> None:
         director = record.parent_of(row) if row is not None else None
         if row is None or director is None:
             return
-        # A Claude Stop input and a run-finished event have no source event id.
-        source = event.source_event_id or hashlib.sha256(json.dumps((event.kind, event.reply, text)).encode()).hexdigest()
+        # A Claude Stop input has no source event id. One --handle-hook child handles one Stop,
+        # so a new id gives each failed Stop one notice. Other event kinds key on their content.
+        source = (event.source_event_id or (f"stop:{uuid.uuid4()}" if event.kind == EventKind.TURN_END
+                  else hashlib.sha256(json.dumps((event.kind, event.reply, text)).encode()).hexdigest()))
         options = send.parse(session_send.send_arguments(
             "--to", str(director.id), "--from", "worker-turn-end", "--text", f"{row.name}: {text}",
             "--key", f"worker-turn-hook-failed:{event.thread_id}:{source}",

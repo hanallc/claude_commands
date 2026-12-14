@@ -155,13 +155,15 @@ class NativeHookEntryTests(unittest.TestCase):
             keys.append(str(cast(send.Options, sent.call_args.args[0]).key))
         return keys
 
-    def test_a_hook_failure_without_a_source_event_id_keys_on_its_content(self) -> None:
-        # A Claude Stop input has no turn_id, so each later failure needs its own key.
-        first = turn_end.WorkerEvent("native-thread", reply="Turn one.")
-        later = turn_end.WorkerEvent("native-thread", reply="Turn nine.")
-        keys = self.failure_keys([(first, "disk full"), (first, "disk full"), (later, "disk full"), (first, "lock lost")])
+    def test_a_hook_failure_without_a_source_event_id_gets_its_own_key(self) -> None:
+        # A Claude Stop input has no turn_id: each failed Stop gets a new key, also with the same reply and error.
+        stop = turn_end.WorkerEvent("native-thread")
+        keys = self.failure_keys([(stop, "disk full"), (stop, "disk full")])
+        self.assertNotEqual(keys[0], keys[1])
+        finished = turn_end.WorkerEvent("native-thread", turn_end.EventKind.RUN_FINISHED)
+        keys = self.failure_keys([(finished, "disk full"), (finished, "disk full"), (finished, "lock lost")])
         self.assertEqual(keys[0], keys[1])
-        self.assertEqual(len(set(keys)), 3)
+        self.assertEqual(len(set(keys)), 2)
         coded = turn_end.WorkerEvent("native-thread", reply="Turn one.", source_event_id="native-thread:turn-1")
         self.assertEqual(self.failure_keys([(coded, "disk full")]), ["worker-turn-hook-failed:native-thread:native-thread:turn-1"])
 
@@ -2086,6 +2088,25 @@ class TurnEndTests(unittest.TestCase):
         self.assertIn("no DONE", self.case.agent.notices[-1])
         turn = self.case.reply.with_name(self.case.reply.stem + "_turn" + self.case.reply.suffix)
         self.assertTrue(turn.read_text().strip())
+
+    def test_a_failed_friend_transcript_read_is_logged_and_gives_no_done(self) -> None:
+        self.case.agent.without_done = True
+        self.assertIs(self.case.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        pane = self.case.agent.submitted[-1][0]
+        row = self.case.agent.row(pane)
+        with patch.dict(os.environ, {"HERDR_PANE_ID": pane, "CODEX_THREAD_ID": str(row.current_session)}):
+            friend = side_pane.open("friend-private", worker_panes.launch_policy("impl"), cwd=self.case.fixture.root)
+        assert isinstance(friend, side_pane.OpenSidePane)
+        pid = self.case.fixture.world.foreground[friend.pane][0]
+        process = self.case.fixture.world.processes[pid]
+        self.case.fixture.world.processes[pid] = replace(process, identity=herdr.PaneSessionReport(process.identity.id))
+        self.case.fixture.world.locations[friend.pane]["agent_status"] = "working"
+        with (patch.object(worker_admission, "transcript_entries", side_effect=OSError("transcript unreadable")),
+              patch.object(turn_end, "_log_hook_event", wraps=turn_end._log_hook_event) as log):  # pyright: ignore[reportPrivateUsage]
+            self.assertIs(self.case.finish(), turn_end.TurnOutcome.NO_DONE)
+        reasons = [cast(str, call.args[1]) for call in log.call_args_list]
+        self.assertIn(f"friend pane {friend.pane} read failed: OSError: transcript unreadable", reasons)
+        self.assertIn("no DONE", self.case.agent.notices[-1])
 
     def test_the_reply_stays_saved_when_a_later_call_fails(self) -> None:
         self.case.agent.without_done = True
