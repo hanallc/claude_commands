@@ -34,7 +34,7 @@ from scripts.message import send as message_send
 from scripts.production import showrunners
 from scripts.production import unit_lookup
 from scripts.production import session_staff, unit_config
-from scripts.production import stranded_checkpoints
+from scripts.production import checkpoint_store, stranded_checkpoints
 from scripts.production import waits_on
 from scripts.astra import astra_work
 from scripts.herdr import herdr, worker_panes
@@ -1313,19 +1313,19 @@ class UnitPhasesTests(unittest.TestCase):
             self.phase_event("checkpoint", "acctload", checkpoint_commit="a" * 40, timestamp_epoch=now - 600),
             self.phase_event("checkpoint", "release", checkpoint_commit="b" * 40, timestamp_epoch=now - 300)])
         state = self.root / "stall-watch"
-        checkpoint = stranded_checkpoints.OpenCheckpoint(
+        checkpoint = checkpoint_store.OpenCheckpoint(
             member.name, member.id, member.parent.id, "acctload", commit, now - 600, self.root)
         view = land_queue.LandView({}, {}, {}, frozenset(), {})
         summary = f"Checkpoint {commit[:9]} at 17:50; on neither main nor the merge line"
 
         _ = stranded_checkpoints.save_checkpoint(state, checkpoint)
-        path = stranded_checkpoints.checkpoint_path(state, member.id, checkpoint.phase)
+        path = checkpoint_store.checkpoint_path(state, member.id, checkpoint.phase)
         with patch.object(land_queue, "land_view", return_value=view):
             for suffix in ("", "; reported 17:58"):
                 with self.subTest(suffix=suffix):
                     if suffix:
-                        self.assertTrue(stranded_checkpoints.replace_checkpoint(
-                            path, checkpoint, checkpoint._replace(report=stranded_checkpoints.ReportedCheckpoint(now - 120))))
+                        self.assertTrue(checkpoint_store.replace_checkpoint(
+                            path, checkpoint, checkpoint._replace(report=checkpoint_store.ReportedCheckpoint(now - 120))))
                     before = {path: (path.read_bytes(), path.stat().st_mtime_ns)
                               for path in state.rglob("*") if path.is_file()}
                     rows = detail_rows(self.blocks([member], {}), member.name)
@@ -1346,7 +1346,7 @@ class UnitPhasesTests(unittest.TestCase):
         now = datetime(2026, 11, 15, 18, tzinfo=UTC).timestamp()
         _ = self.write_run(member, "checkpoint", [("acctload", "Load the account")], [
             self.phase_event("checkpoint", "acctload", checkpoint_commit=commit, timestamp_epoch=now - 600)])
-        _ = stranded_checkpoints.save_checkpoint(self.root / "stall-watch", stranded_checkpoints.OpenCheckpoint(
+        _ = stranded_checkpoints.save_checkpoint(self.root / "stall-watch", checkpoint_store.OpenCheckpoint(
             member.name, member.id, member.parent.id, "acctload", commit, now - 600, self.root))
         place = land_queue.Place(2, "sdlc carrier", "carrier delivery")
         cases = (
@@ -1375,7 +1375,7 @@ class UnitPhasesTests(unittest.TestCase):
         now = datetime(2026, 11, 15, 18, tzinfo=UTC).timestamp()
         _ = self.write_run(member, "checkpoint", [("acctload", "Load the account")], [
             self.phase_event("checkpoint", "acctload", checkpoint_commit=commit, timestamp_epoch=now - 600)])
-        _ = stranded_checkpoints.save_checkpoint(self.root / "stall-watch", stranded_checkpoints.OpenCheckpoint(
+        _ = stranded_checkpoints.save_checkpoint(self.root / "stall-watch", checkpoint_store.OpenCheckpoint(
             member.name, member.id, member.parent.id, "acctload", commit, now - 600, tree.path,
             repository_host=tree.machine))
         place = land_queue.Place(2, "sdlc carrier", "carrier delivery")

@@ -45,7 +45,7 @@ from scripts.style import style_config
 from scripts.direct import phase_table, phase_waits
 from scripts.direct import plan_history, recorder_state
 
-from scripts.production import display_cells, land_queue, land_runs, stranded_checkpoints
+from scripts.production import checkpoint_store, display_cells, land_queue, land_runs
 from scripts.production import unit_queue, waits_on
 from scripts.lib import unit_runs
 from scripts.whoami import quota_state
@@ -529,7 +529,7 @@ def unit_lands(unit: str, land: land_queue.LandView, *, open_sent: dict[str, Pha
                repository_available: bool = True,
                destination_lands: Mapping[str, RecordedDestinationLand] = NO_RECORDED_DESTINATION_LANDS,
                checkpoint_merged: Callable[[str, str], bool] | None = None,
-               stored: Sequence[stranded_checkpoints.OpenCheckpoint] = ()) -> UnitMergeNotes:
+               stored: Sequence[checkpoint_store.OpenCheckpoint] = ()) -> UnitMergeNotes:
     """Describe each merge group once and retain failed results without open rows."""
     prefix = f"{unit} "
     stored = tuple(checkpoint for checkpoint in stored if checkpoint.phase not in merged_ids
@@ -682,7 +682,7 @@ def unit_lands(unit: str, land: land_queue.LandView, *, open_sent: dict[str, Pha
             continue
         when = event_time({"timestamp_epoch": checkpoint.checkpoint_time}, now=now, zone=zone)
         text = f"Checkpoint {checkpoint.commit[:9]} at {when}; on neither main nor the merge line"
-        if isinstance(checkpoint.report, stranded_checkpoints.ReportedCheckpoint):
+        if isinstance(checkpoint.report, checkpoint_store.ReportedCheckpoint):
             text += "; reported " + event_time({"timestamp_epoch": checkpoint.report.time}, now=now, zone=zone)
         parts.append(WorkItem(named(checkpoint.phase), text))
         pending = True
@@ -1636,8 +1636,8 @@ def table(units: list[live_units.LiveUnit], records: dict[str, object], *,
             wait_states[key] = found, land
         return wait_states[key]
 
-    checkpoints = stranded_checkpoints.board_checkpoints()
-    stored_checkpoints: dict[staff.StaffId, list[stranded_checkpoints.OpenCheckpoint]] = {}
+    checkpoints = checkpoint_store.board_checkpoints()
+    stored_checkpoints: dict[staff.StaffId, list[checkpoint_store.OpenCheckpoint]] = {}
     for problem in checkpoints.problems:
         print(f"unit_phases: checkpoint store: {problem}", file=sys.stderr)
     for checkpoint in checkpoints.records:

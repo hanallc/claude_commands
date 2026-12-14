@@ -50,7 +50,7 @@ from scripts.production.fake_unit_host import HostedUnit
 from scripts.herdr import fake_herdr
 from scripts.herdr import herdr, worker_panes
 from scripts.message import review_hold
-from scripts.production import land_runs, stall_watch, stranded_checkpoints
+from scripts.production import checkpoint_store, land_runs, stall_watch, stranded_checkpoints
 from scripts.production.session_pane import HerdrFailure, read_place, agent_status
 from scripts.hooks import context_usage
 from scripts.message import rca, sessions
@@ -858,7 +858,7 @@ runpy.run_path(str(script), run_name='__main__')
             return []
         return [ast.literal_eval(line) for line in self.send_log.read_text().splitlines()]
 
-    def open_checkpoint(self, at: float = START - 900) -> stranded_checkpoints.OpenCheckpoint:
+    def open_checkpoint(self, at: float = START - 900) -> checkpoint_store.OpenCheckpoint:
         checkout = self.root / "worktrees" / "unit-one"
         checkout.mkdir(parents=True, exist_ok=True)
         git_environment = fixture_git_environment(self.root)
@@ -873,7 +873,7 @@ runpy.run_path(str(script), run_name='__main__')
         self.environment["GATE_STATE_DIR"] = str(gate)
         owner = unit_membership("showrunner", "unit-one")
         assert isinstance(owner.parent, staff.ReportsTo)
-        record = stranded_checkpoints.OpenCheckpoint(owner.name, owner.id, owner.parent.id,
+        record = checkpoint_store.OpenCheckpoint(owner.name, owner.id, owner.parent.id,
                                                       "delivery", commit, at, checkout)
         _ = stranded_checkpoints.save_checkpoint(self.state, record)
         return record
@@ -883,8 +883,8 @@ runpy.run_path(str(script), run_name='__main__')
                            env=fixture_git_environment(self.root), capture_output=True, check=True,
                            timeout=TEST_HANG_GUARD_SECS)
 
-    def checkpoint_records(self) -> tuple[stranded_checkpoints.OpenCheckpoint, ...]:
-        opened = stranded_checkpoints.open_checkpoints(self.state)
+    def checkpoint_records(self) -> tuple[checkpoint_store.OpenCheckpoint, ...]:
+        opened = checkpoint_store.open_checkpoints(self.state)
         self.assertEqual(opened.problems, ())
         return opened.records
 
@@ -906,7 +906,7 @@ runpy.run_path(str(script), run_name='__main__')
         result = self.tick(START + 240)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.checkpoint_records(), (
-            record._replace(report=stranded_checkpoints.ReportedCheckpoint(START + 240)),))
+            record._replace(report=checkpoint_store.ReportedCheckpoint(START + 240)),))
         self.assertEqual(self.sent(), [held, held])
         self.assertEqual(held["to"], f"uds:{self.root / '54c9fdb8-6dfc-55dd-8242-a523c2e9f81f.sock'}")
         self.assertRegex(held["text"], rf"^unit-one phase delivery: checkpoint {record.commit[:9]} from [^\n]+"
@@ -927,7 +927,7 @@ runpy.run_path(str(script), run_name='__main__')
         queued = self.tick(START + 60)
         self.assertEqual(queued.returncode, 0, queued.stderr)
         self.assertEqual(self.checkpoint_records(), (
-            record._replace(report=stranded_checkpoints.ReportedCheckpoint(START + 60)),))
+            record._replace(report=checkpoint_store.ReportedCheckpoint(START + 60)),))
 
         newer = record._replace(
             commit=commit_repository(record.repository, "New checkpoint", allow_empty=True,
@@ -964,7 +964,7 @@ runpy.run_path(str(script), run_name='__main__')
         recovered = self.tick(START + 300, subprocess_cli=True)
         self.assertEqual(recovered.returncode, 0, recovered.stderr)
         self.assertEqual(self.checkpoint_records(), (
-            newer._replace(report=stranded_checkpoints.ReportedCheckpoint(START + 300)),))
+            newer._replace(report=checkpoint_store.ReportedCheckpoint(START + 300)),))
         self.assertEqual(self.sent()[1:], [attempted] * 3)
         self.assertEqual(self.tick(START + 360).returncode, 0)
         self.assertEqual(len(self.sent()), 4)
@@ -1013,7 +1013,7 @@ runpy.run_path(str(script), run_name='__main__')
 import signal
 import sys
 from pathlib import Path
-from scripts.production import stall_watch, stranded_checkpoints
+from scripts.production import checkpoint_store, stall_watch
 
 marker = Path(sys.argv[1])
 
@@ -1022,7 +1022,7 @@ def blocked_read(_state_dir):
     signal.pause()
     raise AssertionError("The store read returned.")
 
-stranded_checkpoints.open_checkpoints = blocked_read
+checkpoint_store.open_checkpoints = blocked_read
 sys.argv = [stall_watch.__file__, *sys.argv[2:]]
 raise SystemExit(stall_watch.main())
 """
@@ -1042,10 +1042,10 @@ raise SystemExit(stall_watch.main())
         began = time.monotonic()
         deadline = began + 5
         with (mock.patch.dict(os.environ, self.environment), redirect_stderr(errors),
-              mock.patch.object(stranded_checkpoints, "open_checkpoints",
+              mock.patch.object(checkpoint_store, "open_checkpoints",
                                 side_effect=AssertionError("The parent read the checkpoint store.")),
               mock.patch.object(subprocess, "Popen", side_effect=start)):
-            stall_watch.run_checkpoint_pass({}, START, 5, inspection_deadline=began + 3,
+            stall_watch.run_checkpoint_pass({}, START, inspection_deadline=began + 3,
                                             deadline=deadline, cleanup_seconds=1)
         child, = processes
         self.assertTrue(marker.exists(), errors.getvalue())
@@ -1062,13 +1062,13 @@ raise SystemExit(stall_watch.main())
         clock = [100.0]
         checked: list[tuple[str, float, float]] = []
 
-        def observe(record: stranded_checkpoints.OpenCheckpoint, evidence: stranded_checkpoints.MergeEvidence, *,
-                    deadline: float) -> stranded_checkpoints.EvidenceUnavailable | stranded_checkpoints.CheckpointOutsideMerge:
+        def observe(record: checkpoint_store.OpenCheckpoint, evidence: stranded_checkpoints.MergeEvidence, *,
+                    deadline: float) -> checkpoint_store.EvidenceUnavailable | stranded_checkpoints.CheckpointOutsideMerge:
             self.assertEqual(evidence, stranded_checkpoints.MergeEvidence((), (), ()))
             checked.append((record.phase, clock[0], deadline))
             if record.phase == first.phase:
                 clock[0] = deadline
-                return stranded_checkpoints.EvidenceUnavailable("fixture read timed out")
+                return checkpoint_store.EvidenceUnavailable("fixture read timed out")
             return stranded_checkpoints.CheckpointOutsideMerge()
 
         errors = io.StringIO()

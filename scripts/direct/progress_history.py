@@ -7108,7 +7108,7 @@ def _finished_phase(events: list[dict[str, object]], phase_id: str) -> _Finished
 def _store_checkpoint_event(state: dict[str, object], event: dict[str, object], *,
                             voided: dict[str, object] | None = None) -> bool:
     """Update the checkpoint store after the history event is durable."""
-    from scripts.production import stranded_checkpoints
+    from scripts.production import checkpoint_store
 
     if not state.get(unit_runs.OWNER_FIELD):
         return False
@@ -7120,7 +7120,7 @@ def _store_checkpoint_event(state: dict[str, object], event: dict[str, object], 
             return False
         if not isinstance(member.parent, staff.ReportsTo):
             raise ValueError(f"{member.name}: the parent showrunner is unavailable")
-        stamp = stranded_checkpoints.history_stamp(event)
+        stamp = checkpoint_store.history_stamp(event)
         change: dict[str, object] = {"event_id": stamp.id, "event_time": stamp.time}
         if voided is not None:
             change.update(action="void", unit_id=member.id, phase=phase, commit=voided["checkpoint_commit"],
@@ -7128,9 +7128,9 @@ def _store_checkpoint_event(state: dict[str, object], event: dict[str, object], 
         elif event.get("event_type") == "phase_dropped":
             change.update(action="drop", unit_id=member.id, phase=phase)
         else:
-            record = stranded_checkpoints.from_event(member, member.parent.id, event)
-            change.update(action="save", record=stranded_checkpoints.encode_record(record))
-        return stranded_checkpoints.record_change(change)
+            record = checkpoint_store.from_event(member, member.parent.id, event)
+            change.update(action="save", record=checkpoint_store.encode_record(record))
+        return checkpoint_store.record_change(change)
     except (OSError, ValueError, KeyError, OverflowError, RuntimeError) as error:
         print("checkpoint store: " + " ".join(str(error).split()) + ". Run the same command again.", file=sys.stderr)
         return False

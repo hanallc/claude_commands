@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import ClassVar, Literal, TextIO, cast, override
 from unittest.mock import ANY, patch
 
-from scripts.production import change_review, session_staff, staff, stranded_checkpoints, unit_config, unit_phases
+from scripts.production import change_review, checkpoint_store, session_staff, staff, unit_config, unit_phases
 from scripts.production.staff_test_support import (
     StaffTestCase, isolated_staff_file, isolated_source_readers, source_environment,
     fixture_member, fixture_worker, fixture_runtime_id, fixture_session, recorded_showrunner, recorded_unit,
@@ -2925,13 +2925,13 @@ print('two homes isolated; recorder lock retained; caller restored')
         older, previous, latest, final = [self.fixture_commit(label) for label in
                                           ("Older", "Previous", "Latest", "Final")]
 
-        def record(commit: str, at: int, event: str) -> stranded_checkpoints.OpenCheckpoint:
-            return stranded_checkpoints.OpenCheckpoint(
+        def record(commit: str, at: int, event: str) -> checkpoint_store.OpenCheckpoint:
+            return checkpoint_store.OpenCheckpoint(
                 owner.name, owner.id, parent.id, "6", commit, at, self.working_dir.resolve() / ".git", event_id=event)
 
         def checkpoint(run: Path, commit: str, at: int) -> str:
             event = self.run_command("checkpoint", "--session-dir", str(run), "--phase", "6", "--commit", commit, at=at)
-            self.assertEqual(stranded_checkpoints.open_checkpoints(state).records, (record(commit, at, event),))
+            self.assertEqual(checkpoint_store.open_checkpoints(state).records, (record(commit, at, event),))
             return event
 
         def void(run: Path, event: str, at: int) -> None:
@@ -2946,19 +2946,19 @@ print('two homes isolated; recorder lock retained; caller restored')
         latest_event = checkpoint(second_run, latest, 1070)
 
         void(first_run, old_event, 1080)
-        self.assertEqual(stranded_checkpoints.open_checkpoints(state).records, (record(latest, 1070, latest_event),))
+        self.assertEqual(checkpoint_store.open_checkpoints(state).records, (record(latest, 1070, latest_event),))
         void(second_run, latest_event, 1090)
-        self.assertEqual(stranded_checkpoints.open_checkpoints(state).records, ())
-        slot = stranded_checkpoints.checkpoint_path(state, owner.id, "6")
+        self.assertEqual(checkpoint_store.open_checkpoints(state).records, ())
+        slot = checkpoint_store.checkpoint_path(state, owner.id, "6")
         closed = slot.read_bytes()
         void(first_run, previous_event, 1100)
-        self.assertEqual(stranded_checkpoints.open_checkpoints(state).records, ())
+        self.assertEqual(checkpoint_store.open_checkpoints(state).records, ())
         self.assertEqual(slot.read_bytes(), closed)
 
         _ = checkpoint(second_run, final, 1110)
         _ = self.run_command("drop-phase", "--session-dir", str(second_run), "--phase-id", "6",
                              "--reason", "Remove this phase", at=1120)
-        self.assertEqual(stranded_checkpoints.open_checkpoints(state).records, ())
+        self.assertEqual(checkpoint_store.open_checkpoints(state).records, ())
 
     def test_checkpoint_commands_retry_the_saved_event_after_a_store_failure(self) -> None:
         run = self.covered_wait_phase("checkpoint-store-unavailable", unit_owned=True)
@@ -2966,7 +2966,7 @@ print('two homes isolated; recorder lock retained; caller restored')
         commit = self.fixture_commit("Checkpoint with unavailable store")
 
         def retry(arguments: tuple[str, ...], event_type: str, at: int) -> str:
-            with patch.object(stranded_checkpoints, "record_change", side_effect=OSError("Fixture store unavailable")):
+            with patch.object(checkpoint_store, "record_change", side_effect=OSError("Fixture store unavailable")):
                 output = self.run_command(*arguments, at=at)
             events = self.phase_events(run.name, event_type)
             self.assertEqual(len(events), 1)
@@ -2974,26 +2974,26 @@ print('two homes isolated; recorder lock retained; caller restored')
             self.assertEqual(len(errors), 1, self.last_recorder_stderr)
             self.assertIn("Fixture store unavailable", errors[0])
             self.assertIn("same command", errors[0])
-            before = stranded_checkpoints.open_checkpoints(state).records
+            before = checkpoint_store.open_checkpoints(state).records
             self.assertEqual(self.run_command(*arguments, at=at + 1), output)
             self.assertEqual(self.last_recorder_stderr, "")
             self.assertEqual(self.phase_events(run.name, event_type), events)
-            self.assertNotEqual(stranded_checkpoints.open_checkpoints(state).records, before)
+            self.assertNotEqual(checkpoint_store.open_checkpoints(state).records, before)
             return str(events[0]["event_id"])
 
         checkpoint = retry(("checkpoint", "--session-dir", str(run), "--phase", "6", "--commit", commit),
                            "checkpoint", 1020)
-        first, = stranded_checkpoints.open_checkpoints(state).records
+        first, = checkpoint_store.open_checkpoints(state).records
         self.assertEqual((first.commit, first.checkpoint_time), (commit, 1020))
         _ = retry(("void-checkpoint", "--session-dir", str(run), "--event-id", checkpoint,
                    "--reason", "Correct the checkpoint"), pass_recorder.CHECKPOINT_VOIDED, 1030)
-        self.assertEqual(stranded_checkpoints.open_checkpoints(state).records, ())
+        self.assertEqual(checkpoint_store.open_checkpoints(state).records, ())
 
         replacement = self.fixture_commit("Replacement checkpoint")
         _ = self.run_command("checkpoint", "--session-dir", str(run), "--phase", "6", "--commit", replacement, at=1040)
         _ = retry(("drop-phase", "--session-dir", str(run), "--phase-id", "6", "--reason", "Remove the phase"),
                   "phase_dropped", 1050)
-        self.assertEqual(stranded_checkpoints.open_checkpoints(state).records, ())
+        self.assertEqual(checkpoint_store.open_checkpoints(state).records, ())
 
     def test_checkpoint_checks_a_moved_working_dir_in_its_current_folder(self) -> None:
         session = self.start_run("moved-checkpoint", 1000, unit_owned=True)

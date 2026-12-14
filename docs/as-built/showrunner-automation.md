@@ -1595,6 +1595,8 @@ A closed slot retains its last event ID and time to prevent a delayed recorder w
 When the store write fails, run the same command again to apply the saved event.
 
 A child process reads the store, merge line, running merges and merge results once per tick.
+The child reads `stall_minutes` from `config/showrunners.conf`.
+A failure in the checkpoint pass prints a diagnostic. The other watcher work continues.
 The child also checks the slot before sending and saves the report time.
 Stall-watch stops the child and its process group at the pass deadline.
 A successful merge result closes the slot without a Git check.
@@ -1602,7 +1604,7 @@ The watcher checks `origin/main` and the ancestry of queued or running commits i
 For a checkpoint from another machine, the watcher runs Git over SSH.
 Each record gets a share of the tick budget. The first record changes on each tick.
 A checkpoint on main closes the slot.
-The checkpoint age must exceed `stall_minutes` from `config/showrunners.conf` on two consecutive ticks.
+The checkpoint age must exceed `stall_minutes` on two consecutive ticks.
 The age starts at the recorded checkpoint time.
 A checkpoint in a queued or running merge clears its sighting.
 A failed evidence read prints one diagnostic and breaks the sequence for the affected checkpoint.
