@@ -438,9 +438,83 @@ Phase 5 connects the endpoint and its recovery. This phase changes the live page
 
 **Acceptance gate:** Run `./scripts/lib/py -m unittest scripts.review_links.test_serve scripts.review_links.test_accounts_page` and the affected gate. Recheck the full control table at 1400 × 900 against the approved mockup.
 
-### Phase 9 — Write the pilot launch code  · status: todo
+### Phase 11 — Add the test role kinds  · status: todo
 
-The code of wednesday Phase 7, specs 2, 3, 4, 5, 8, 9 and 11 (part F, showrunner ruling Dec 7 10:09). The Work Order is in `docs/plans/item1716-plan-wednesday.md` Phase 7. It runs on branch `morticia-pf` from wednesday's Phase 5 join `c6b6802660`. wednesday keeps the live pilot.
+**Ruling:** brain, Dec 14 20:06 HKT, after nate stopped the pilot ("i wanted test roles - i told ou taht"). A test role is its own kind. No group, move, automatic move, broadcast, board or page treats it as a real role.
+
+#### Work Order
+
+**Goal:** Add four staff kinds for test roles and the helpers that name them.
+
+**Spec:**
+
+1. Add `test_producer`, `test_showrunner`, `test_unit` and `test_worker` to `Kind` and `STAFF_KINDS` (`scripts/agents/staff_record.py:20-21`). The staff record reads and writes them.
+2. In `scripts/production/development_roles.py`, add `TEST_KINDS`, `is_test_kind(kind)` and `base_kind(kind)`. `base_kind` maps each test kind to the real kind whose role code it runs, and returns a real kind unchanged.
+3. Change no caller in this phase. Phase 12 moves the callers.
+
+**Files:** `scripts/agents/staff_record.py`, `scripts/production/staff.py`, `scripts/production/development_roles.py`, their tests.
+
+**Acceptance gate:** Run the staff and development role tests and the affected gate.
+
+### Phase 12 — Run test kinds on their own role code  · status: todo
+
+**Depends on:** Phase 11
+
+#### Work Order
+
+**Goal:** Test roles are created with a test kind and run their role code through `base_kind`.
+
+**Spec:**
+
+1. `add-producer`, `add_showrunner`, `add_unit` and `worker.py add` give an `i1716-` name its test kind.
+2. Each place that runs a role's own code reads `base_kind`: launch, resume, prompts, hooks, permissions, parent links, the production document, worker passes and catch-up.
+3. Replace each `is_test_role(row.name)` site (307 sites in 55 files) with a kind check. Keep `is_test_role` only for a name with no row.
+4. A place that selects a real group (`kind == "unit"`, `"showrunner"`, `"producer"`, `"worker"`) keeps the real kind. It never reads `base_kind`.
+
+**Acceptance gate:** Run the affected gate.
+
+### Phase 13 — Give test kinds their own accounts  · status: todo
+
+#### Work Order
+
+**Goal:** A test role uses only the test account route. The live routes do not change.
+
+**Spec:**
+
+1. Add a test route to `RoleMap` (`scripts/accounts/role_map.py:173`): one Claude label and one Codex label, saved in `groups.json` under `test`. brain asks nate for the two accounts. The test Claude account holds no real role.
+2. `profile_preview_account` (`scripts/accounts/accounts.py:2196`), the member pin and the member launch account give a test role only the test route.
+3. With no test account set for the family, the launch, pin and preview refuse with the reason.
+4. `routes.workers`, the group labels and the workers pool keep today's code.
+
+**Acceptance gate:** Run the accounts, moves and member account tests and the affected gate.
+
+### Phase 14 — Keep test kinds out of real groups  · status: todo
+
+**Depends on:** Phase 12, Phase 13
+**Merge rule:** This phase is part of the first merge that can start a test session.
+
+#### Work Order
+
+**Goal:** Prove that the page, the board, the groups, the moves and the broadcast are blind to test kinds.
+
+**Spec:**
+
+1. The Accounts page and board draw no real role line for a test kind (`accounts.py:10786-10805`, `:11012`; `accounts_page.py:1701-1703`).
+2. `agents status` and the Roles table show a test kind under its own kind name, never under a real kind.
+3. Group move (`accounts.py:3863`), group set-model (`set_model.py:85`, `:626`), automatic moves (`refusal_watch.py:1470`, `:1523`) and broadcast (`broadcast.py:241`) select no test kind.
+4. The unit watchdog treats a test unit by its own kind.
+
+**Acceptance gate:** One test for each path in specs 1–4, and the affected gate.
+
+### Phase 15 — Update the tests to test kinds  · status: todo
+
+**Depends on:** Phase 12
+
+#### Work Order
+
+**Goal:** The 63 test files that use `i1716-` names make their rows with the test kinds.
+
+**Acceptance gate:** Run the affected gate.
 
 ## Sequencing
 
