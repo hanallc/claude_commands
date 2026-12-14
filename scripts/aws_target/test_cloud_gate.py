@@ -885,7 +885,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             self.assertEqual(gate_availability.availability(pin=gate_pin('', 'us-west-2')),
                              gate_availability.Unavailable('No deployed gate subnet matches --region us-west-2'))
 
-    def test_availability_releases_large_unindexed_journal_tails(self) -> None:
+    def test_availability_reuses_a_large_unindexed_journal_tail(self) -> None:
         directory = self.state
         region = 'us-east-2'
         regional = {**ledger.rows(self.deployment, 'regions')[0], 'region': region, 'image': 'fixture-image'}
@@ -895,23 +895,28 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         index = self.book.launch_history_path.with_suffix('.index.sqlite')
         seen: list[ReferenceType[ledger.GateLaunchHistory]] = []
         read_timing = run_cost.read_gate_timing
+        with self.book.launch_history_path.open('a') as stream:
+            for number in range(8000):
+                row = {'time': self.now - 365 * 86400, 'result': 'finished', 'attempt': f'{number}-' + 'x' * 256}
+                _ = stream.write(json.dumps(row) + '\n')
 
         def remember(journal: ledger.GateLaunchHistory, now: float, policy: conf.ConfigRead) -> run_cost.GateTiming:
-            self.assertGreater(journal.records.store.memory_bytes(), 0)
             seen.append(ref(journal))
             return read_timing(journal, now, policy)
 
         with (mock.patch.object(target_config, 'ssh_target_state_directory', return_value=directory),
               mock.patch.object(cloud_gate, 'account_settings_path', return_value=self.settings),
               mock.patch.object(time, 'time', return_value=self.now),
-              mock.patch.object(run_cost, 'read_gate_timing', remember),
-              mock.patch.object(ledger, '_AVAILABILITY_JOURNAL_CACHE_BYTES', 0)):
-            for number in range(2):
-                cloud_gate.append_launch(directory, {'time': self.now, 'attempt': f'fixture-{number}',
-                                         'result': 'finished'}, gate_job=GATE_JOB_NOT_RECORDED)
-                self.assertIsInstance(gate_availability.availability(), gate_availability.Available)
-                self.assertEqual(len(seen), number + 1)
-                self.assertIsNone(seen[-1]())
+              mock.patch.object(run_cost, 'read_gate_timing', remember)):
+            self.assertIsInstance(gate_availability.availability(), gate_availability.Available)
+            first = seen[0]()
+            assert first is not None
+            with closing(first.records.store.copied_memory()) as tail:
+                pages = cast(int, tail.execute('PRAGMA page_count').fetchone()[0])
+                page_size = cast(int, tail.execute('PRAGMA page_size').fetchone()[0])
+                self.assertGreater(page_size * pages, 4 * 1024**2)
+            self.assertIsInstance(gate_availability.availability(), gate_availability.Available)
+            self.assertIs(seen[1](), first)
         self.assertFalse(index.exists())
 
     def test_availability_gives_no_answer_while_a_cost_file_changes_during_the_check(self) -> None:

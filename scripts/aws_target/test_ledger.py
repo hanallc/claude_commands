@@ -3405,6 +3405,52 @@ class LedgerTests(CostFixture):
                 self.assertEqual(reads.call_count, 3)
                 self.assertEqual(reader.availability_booking_refusal(self.settings, request), 'daily_limit')
 
+    def test_compact_availability_rejects_a_checkpoint_between_version_reads(self) -> None:
+        book, request, ended, _ = self.compact_availability_fixture()
+        history = (book.directory / ledger.GATE_BOOKING_HISTORY_NAME).resolve()
+        wal = history.with_name(history.name + '-wal')
+        version = ledger._spending_file_version  # pyright: ignore[reportPrivateUsage]
+        reader = ledger.GateSpendingReader(book.directory)
+
+        with closing(sqlite3.connect(history)) as writer:
+            self.assertEqual(writer.execute('PRAGMA journal_mode=WAL').fetchone(), ('wal',))
+
+            def checkpoint_price(rate: str) -> None:
+                writer.execute("UPDATE bookings SET reservation = json_set(reservation, '$.usd_per_hour', ?) "
+                               + 'WHERE attempt = ?', (rate, ended.attempt)).close()
+                writer.commit()
+                self.assertEqual(writer.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()[0], 0)
+                self.assertEqual(wal.stat().st_size, 0)
+
+            for checkpoint_read in (1, 2):
+                with self.subTest(checkpoint_read=checkpoint_read):
+                    checkpoint_price('1')
+                    wal_reads = 0
+
+                    def sampled(path: Path) -> ledger._SpendingFileVersion | ledger._SpendingFileMissing:  # pyright: ignore[reportPrivateUsage]
+                        nonlocal wal_reads
+                        if path == wal:
+                            wal_reads += 1
+                            if wal_reads == checkpoint_read:
+                                checkpoint_price('8')
+                        return version(path)
+
+                    with mock.patch.object(reader, 'read_snapshot', wraps=reader.read_snapshot) as reads:
+                        self.assertEqual(reader.availability_booking_refusal(self.settings, request), '')
+                        self.assertEqual(reader.availability_booking_refusal(self.settings, request), '')
+                        self.assertEqual(reads.call_count, 1)
+
+                        with mock.patch.object(ledger, '_spending_file_version', side_effect=sampled):
+                            if checkpoint_read == 1:
+                                self.assertEqual(reader.availability_booking_refusal(self.settings, request), 'daily_limit')
+                                self.assertEqual(reads.call_count, 2)
+                            else:
+                                with self.assertRaisesRegex(ledger.SpendingInputsChanged, 'Cost files changed'):
+                                    _ = reader.availability_booking_refusal(self.settings, request)
+                                self.assertEqual(reads.call_count, 1)
+                        self.assertEqual(reader.availability_booking_refusal(self.settings, request), 'daily_limit')
+                        self.assertEqual(reads.call_count, 2)
+
     def test_compact_availability_reprices_when_recovered_regions_change(self) -> None:
         book, request, _, _ = self.compact_availability_fixture(region='')
         cloud = self.root / 'cloud_gate.conf'

@@ -93,7 +93,6 @@ def availability(mode: gate_routes.SuiteMode = gate_routes.SuiteMode.GATE, daily
 
     A cost file that changes during the spending check gives no answer, so the next reading reads the files again.
     """
-    reader: ledger.GateSpendingReader | None = None
     try:
         values = settings()
         switch = cloud_gate_launch_switch()
@@ -153,9 +152,6 @@ def availability(mode: gate_routes.SuiteMode = gate_routes.SuiteMode.GATE, daily
         return placement.EvidenceNeeded(str(error))
     except (OSError, ValueError, KeyError, TypeError, ArithmeticError, RecursionError):
         return Unavailable('The local AWS gate evidence is unavailable')
-    finally:
-        if reader is not None:
-            reader.trim_availability_launch_cache()
 
 
 def read(path: Path) -> dict[str, object]:

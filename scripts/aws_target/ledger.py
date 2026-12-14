@@ -7343,10 +7343,13 @@ class _GateHistoryVersion:
     wal: _SpendingFileVersion | _SpendingFileMissing
 
     @classmethod
-    def read(cls, path: Path) -> _GateHistoryVersion:
+    def read(cls, path: Path) -> _GateHistoryVersion | None:
         resolved = path.resolve()
         database = _spending_file_version(resolved)
         wal = _spending_file_version(resolved.with_name(resolved.name + '-wal'))
+        # A checkpoint can move committed rows from the WAL to the database between reads.
+        if database != _spending_file_version(resolved):
+            return None
         # SQLite can create an empty WAL during a read.
         if isinstance(wal, _SpendingFileVersion) and wal.size == 0:
             wal = _SpendingFileMissing()
@@ -7701,15 +7704,6 @@ class _LaunchStore:
 
     def has_outcomes(self) -> bool:
         return self.base is None or self.base.outcomes
-
-    def memory_bytes(self) -> int:
-        with self._lock:
-            memory = self._memory
-            if memory is None:
-                return 0
-            pages = cast(int, memory.execute('PRAGMA page_count').fetchone()[0])
-            size = cast(int, memory.execute('PRAGMA page_size').fetchone()[0])
-            return pages * size
 
     def copied_memory(self) -> sqlite3.Connection:
         """Return a new memory database with the rows of this store that are not in the index."""
@@ -8464,7 +8458,6 @@ class _GateLaunchCache(local):
 
 
 _gate_launch_cache = _GateLaunchCache()
-_AVAILABILITY_JOURNAL_CACHE_BYTES = 4 * 1024**2
 
 
 @dataclass(frozen=True)
@@ -8609,13 +8602,6 @@ class GateSpendingReader:
         """Read the journal without publishing its index."""
         saved = self._read_launch_history()
         return saved.value if isinstance(saved, _SpendingFileRead) else _EMPTY_GATE_HISTORY
-
-    def trim_availability_launch_cache(self) -> None:
-        """Release a large tail when the disk index has not kept pace with appends."""
-        path = self._book.launch_history_path.absolute()
-        saved = _gate_launch_cache.versions.get(path)
-        if saved is not None and saved.history.value.records.store.memory_bytes() > _AVAILABILITY_JOURNAL_CACHE_BYTES:
-            del _gate_launch_cache.versions[path]
 
     def read_recent_launch_history(self) -> GateLaunchHistory:
         """Read the journal when only the rows from the newest launch on decide the result.
@@ -8821,6 +8807,11 @@ class GateSpendingReader:
         inputs = self._book.gate_start_inputs(settings_path)
         history = self._book.directory / GATE_BOOKING_HISTORY_NAME
         history_version = _GateHistoryVersion.read(history)
+        if history_version is None:
+            self._availability_totals = None
+            history_version = _GateHistoryVersion.read(history)
+            if history_version is None:
+                raise SpendingInputsChanged('Cost files changed during the spending check')
         saved = self._availability_totals
         snapshot = None
         if (saved is not None and saved[:2] == (inputs, history_version) and saved[2].matches(request)
