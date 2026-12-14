@@ -3071,6 +3071,7 @@ class PaneRosterTests(StaffTestCase):
                                        worktree=staff.PresentWorktree("mac", self.root / "remote-tree"))
         remote_worker = fixture_worker("remote-worker", remote_parent.id)
         world = PaneWorld()
+        world.bind_process_root(self)
         world.add(fixture.unit, "w1:p0")
         world.add(rows[0], "w1:p1", family="codex")
         world.add(rows[1], "w1:p2", live=False)

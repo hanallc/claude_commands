@@ -89,7 +89,6 @@ class RenameDisplays:
     def result(self, *arguments: str, **_keywords: object) -> dict[str, object]:
         if arguments[:2] != ("pane", "process-info"):
             raise AssertionError(arguments)
-        foreground_test_support.write_argv(herdr.proc_root(), 998041, [self.backend], parent=998040)
         return {"process_info": {"shell_pid": 998040, "foreground_process_group_id": 998041,
                 "foreground_processes": [{"pid": 998041, "name": self.backend, "argv": [self.backend]}]}}
 
@@ -114,6 +113,7 @@ class RenameDisplays:
               mock.patch.object(herdr, "_LayoutLock"),
               mock.patch.object(herdr.Herdr, "order_tabs", return_value=False),
               mock.patch.object(herdr.Herdr, "save_layout")):
+            foreground_test_support.write_argv(Path(proc), 998041, [self.backend], parent=998040)
             yield
 
 
@@ -551,6 +551,7 @@ class ProductionRenameFixture(StaffTestCase):
         write_staff_launch_accounts(self.home)
         _ = copy_helpers(self.home)
         (self.root / "state/sessions").mkdir(parents=True)
+        foreground_test_support.write_argv(self.root / "proc", 998041, ["claude"], parent=998040)
         self.write(self.root / "herdr-responses.json",
                    json.dumps({"default": {"stdout": '{"sessions": []}', "code": 0},
                                "--session agents pane list": {"stdout": '{"result": {"panes": []}}', "code": 0}}))

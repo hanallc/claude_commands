@@ -1310,9 +1310,7 @@ print(finished_output.staff_home_output_use(path, root))
         from scripts.agents import stop_resume
 
         client = herdr.Herdr("agents")
-        proc = self.root / "unsafe-resume-proc"
-        foreground_test_support.write_argv(proc, 998099, ["claude"], parent=998040)
-        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"HERDR_PROC": str(proc)})))
+        proc = Path(os.environ["HERDR_PROC"])
         panes: list[herdr.PaneIdentity] = [{"pane_id": "w1:p1", "session_id": self.owner.current_session,
                                           "terminal_id": "kept-terminal", "workspace_id": "w1", "label": self.owner.name}]
         with (mock.patch.object(accounts, "role_account", return_value=accounts.NamedAccount("claude1", self.home / ".claude")),
@@ -1333,6 +1331,7 @@ print(finished_output.staff_home_output_use(path, root))
               mock.patch.object(herdr, "open_tab") as second):
             for live in (native_sessions.SessionNotLive(), native_sessions.LiveSessionProcess(998099)):
                 self.publish_session_process("claude", live=isinstance(live, native_sessions.LiveSessionProcess), pid=998099)
+                foreground_test_support.write_argv(proc, 998099, ["claude"], parent=998040, only_missing=True)
                 with self.subTest(live=live), mock.patch.object(native_sessions, "session_liveness", return_value=live):
                     with (mock.patch.object(restart, "session_launch", return_value=("claude", {}, ["--resume", self.owner.current_session])),
                           mock.patch.object(herdr, "launch_prepared_agent", wraps=herdr.launch_prepared_agent) as launch,
