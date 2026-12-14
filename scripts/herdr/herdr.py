@@ -406,6 +406,13 @@ class PromptRecipientUnavailable:
 
 
 @dataclass(frozen=True)
+class ClaimedPromptRecipient:
+    terminal: str
+    process: PromptRecipientProcess
+    generation: AgentProcessIdentity
+
+
+@dataclass(frozen=True)
 class PromptSubmitted:
     at: datetime
     process: PromptRecipientProcess | PromptRecipientUnavailable = PromptRecipientUnavailable("prompt recipient was not identified")
@@ -462,6 +469,8 @@ class OpeningPrompt:
     other_transcripts: tuple[TranscriptCursor, ...] = ()
     resend_once: bool = False
     codex: bool = False
+    claimed_recipient: ClaimedPromptRecipient | None = None
+    before_type: Callable[[], None] | None = None
 
     def prepare_for_launch(self, since: datetime) -> OpeningPrompt:
         """Keep a supplied cursor or position a new cursor before the agent starts."""
@@ -810,9 +819,13 @@ def _composer_region(screen: str, *, codex: bool = False) -> ComposerRegion | No
         prompt = re.compile(r"^ {0,2}[›»](?:[ \xa0]|$)")
         for index in range(len(lines) - 1, -1, -1):
             if marker := prompt.match(lines[index]):
-                end = index + 1
-                while end < len(lines) and lines[end].strip() and lines[end].startswith("   "):
-                    end += 1
+                end = cursor = index + 1
+                while cursor < len(lines):
+                    if lines[cursor].strip():
+                        if not lines[cursor].startswith("   "):
+                            break
+                        end = cursor + 1
+                    cursor += 1
                 if (index >= len(typed) or not prompt.match(typed[index])
                         or any(line.rstrip().endswith(("↑", "↓")) for line in lines[index:end])
                         or any(line.strip() and not line.startswith("  ") for line in lines[end:])):
@@ -3472,7 +3485,7 @@ class Herdr:
             observation["codex"] = True
         return observation
 
-    def prompt_input_state(self, pane: str) -> PromptInputReady | PromptInputNotReady:
+    def prompt_input_state(self, pane: str, *, codex: bool = False) -> PromptInputReady | PromptInputNotReady:
         try:
             observation = self.readiness(pane)
         except (OSError, subprocess.SubprocessError, HerdrFailure):
@@ -3480,7 +3493,7 @@ class Herdr:
         status = observation["agent_status"]
         if not observation["interactive_ready"] or not (status == AgentStatus.WORKING or status.idle):
             return PromptInputNotReady("destination session is still loading")
-        codex = observation.get("codex", False)
+        codex = codex or observation.get("codex", False)
         raw = self._visible_screen(pane)
         screen = _prompt_screen(raw)
         composer = _composer_input(raw, codex=codex)
@@ -3490,12 +3503,13 @@ class Herdr:
             return PromptInputReady(screen, status.idle, codex)
         return PromptInputNotReady("destination has no empty composer", screen)
 
-    def wait_for_prompt_input(self, pane: str, timeout_ms: int) -> PromptInputReady | PromptInputTimedOut:
+    def wait_for_prompt_input(self, pane: str, timeout_ms: int, *, codex: bool = False
+                              ) -> PromptInputReady | PromptInputTimedOut:
         deadline = time.monotonic() + operation_deadline.remaining(timeout_ms / 1000)
         screen: str | PromptScreenNotRead = PromptScreenNotRead()
         while time.monotonic() < deadline:
             with operation_deadline.within(deadline):
-                state = self.prompt_input_state(pane)
+                state = self.prompt_input_state(pane, codex=True) if codex else self.prompt_input_state(pane)
             if isinstance(state.screen, str):
                 screen = state.screen
             if isinstance(state, PromptInputReady):
@@ -3623,8 +3637,10 @@ class Herdr:
         screen: str | PromptScreenNotRead = PromptScreenNotRead()
         typed = False
         draft_pending = not opening.may_type
-        recipient: PromptRecipientProcess | PromptRecipientUnavailable = _TARGET_RECIPIENT_UNKNOWN
-        terminal = ""
+        claimed = opening.claimed_recipient
+        recipient: PromptRecipientProcess | PromptRecipientUnavailable = (
+            claimed.process if claimed is not None else _TARGET_RECIPIENT_UNKNOWN)
+        terminal = claimed.terminal if claimed is not None else ""
         place = HerdrPlace(self.session, pane)
         session = cursor.transcript.session_id if cursor is not None else ""
         codex = opening.codex
@@ -3645,6 +3661,8 @@ class Herdr:
                 return result
             if isinstance(result, TranscriptUnreadable) and (check_readability or reason == elapsed):
                 reason = elapsed + ": transcript unreadable"
+            if codex and isinstance(recipient, PromptRecipientUnavailable) and recipient is not _TARGET_RECIPIENT_UNKNOWN:
+                reason += f". Recipient check failed: {recipient.reason}"
             if typed and reason.startswith(elapsed):
                 reason += ": sent once, not confirmed"
             if not opening.may_type:
@@ -3654,6 +3672,11 @@ class Herdr:
             visible = "\n".join(screen.splitlines()[-VISIBLE_SCREEN_LINES:]) if isinstance(screen, str) else screen
             outcome = PromptNotSubmitted(reason, visible, opening.unconfirmed_state(typed))
             return outcome if opening.may_type else _resume_prompt_failure(outcome, pane)
+
+        def require_claim() -> None:
+            if claimed is not None and self.pane_agent_process(pane, terminal) != claimed.generation:
+                raise HerdrFailure(f"recipient changed; would send input to another process in session {session}",
+                                   "wrong_target")
 
         def attempt(action: _OpeningComposer) -> PromptSubmitted | bool:
             nonlocal terminal, recipient, typed, draft_pending
@@ -3693,8 +3716,12 @@ class Herdr:
                     if cursor is None or not cursor.allows_resend():
                         raise HerdrFailure("the transcript does not permit a resend", "wrong_target")
                 if action is _OpeningComposer.DRAFT:
+                    require_claim()
                     self._send_keys(pane, "Enter")
                     return True
+                if opening.before_type is not None:
+                    opening.before_type()
+                require_claim()
                 if record is not None:
                     record.publish()
                 typed = draft_pending = True
@@ -3721,7 +3748,8 @@ class Herdr:
             return failure()
         try:
             if opening.may_type:
-                ready = self.wait_for_prompt_input(pane, timeout_ms)
+                ready = (self.wait_for_prompt_input(pane, timeout_ms, codex=True) if codex
+                         else self.wait_for_prompt_input(pane, timeout_ms))
                 screen = ready.screen
                 if isinstance(ready, PromptInputTimedOut):
                     return failure("destination never became ready for input", check_readability=True)
@@ -3730,11 +3758,12 @@ class Herdr:
                     return failure("check that the destination pane is idle and its input is empty")
             if cursor is None:
                 return failure("caller did not identify the transcript; submit is unproven")
-            with operation_deadline.within(deadline):
-                row = self.pane_row(pane)
-                if not isinstance(row, NoPane):
-                    terminal = row.get("terminal_id", "")
-                recipient = observe_recipient(session)
+            if claimed is None:
+                with operation_deadline.within(deadline):
+                    row = self.pane_row(pane)
+                    if not isinstance(row, NoPane):
+                        terminal = row.get("terminal_id", "")
+                    recipient = observe_recipient(session)
             pause = PANE_POLL_SECONDS
             while opening.may_type and not typed:
                 if time.monotonic() >= deadline:
@@ -4881,6 +4910,8 @@ def check_target(target: str | AgentProcessIdentity, *, action: Literal["signal"
             if isinstance(recipient, PromptRecipientUnavailable):
                 return retain("recipient is unknown; input retained")
             if recipient.pid != observed.pid:
+                if isinstance(observed, CodexPaneSession):
+                    raise HerdrFailure(f"recipient changed; would {verb} another process in session {target}", "wrong_target")
                 return retain("recorded recipient does not match the foreground agent; input retained")
         if keys:
             if isinstance(recipient, PromptRecipientProcess):
@@ -4896,7 +4927,8 @@ def check_target(target: str | AgentProcessIdentity, *, action: Literal["signal"
             if opening:
                 readiness = client.readiness(place.pane)
                 return readiness["interactive_ready"] and readiness["agent_status"].idle
-            composer = client.composer(place.pane)
+            composer = (client.composer(place.pane, codex=True) if isinstance(observed, CodexPaneSession)
+                        else client.composer(place.pane))
             if isinstance(composer, ComposerInput) and composer.text.strip() and not composer.contains(text):
                 raise HerdrFailure(f"would overwrite unsaved input in session {target}", "wrong_target")
         return True
@@ -5890,6 +5922,54 @@ def codex_managed_daemon(arguments: list[str]) -> bool:
         return False
     server = commands.index("app-server")
     return "--managed-daemon" in commands or commands[server + 1:server + 2] == ["daemon"]
+
+
+def codex_has_launch_marker(arguments: list[str], marker: str) -> bool:
+    if not is_codex_process(arguments):
+        return False
+    options = iter(arguments[2:] if Path(arguments[0]).name in {"node", "nodejs"} else arguments[1:])
+    for argument in options:
+        if argument == "--":
+            break
+        option, value = codex_option(argument, options)
+        if option in ("-c", "--config") and value.partition("=")[0] == marker.partition("=")[0]:
+            return True
+    return False
+
+
+def codex_processes_for_launch(marker: str) -> tuple[AgentProcessIdentity, ...]:
+    """Find a Codex start by its saved argument, even after its terminal closes."""
+    def candidates() -> Iterator[tuple[int, list[str]]]:
+        if _platform() == "darwin":
+            for process in _darwin_processes(complete=True):
+                if isinstance(process.arguments, ReadProcessArguments):
+                    yield process.pid, list(process.arguments.argv)
+                elif Path(process.executable).name in {"codex", "node", "nodejs"}:
+                    raise HerdrFailure(process.arguments.reason)
+            return
+        for path in proc_root().iterdir():
+            if not path.name.isdecimal():
+                continue
+            try:
+                if path.stat().st_uid == os.getuid():
+                    yield int(path.name), _process_arguments(path)
+            except FileNotFoundError:
+                continue
+
+    found: list[AgentProcessIdentity] = []
+    for pid, arguments in candidates():
+        if not codex_has_launch_marker(arguments, marker):
+            continue
+        before = agent_process_identity(pid)
+        if before is None:
+            continue
+        try:
+            matches = codex_has_launch_marker(_startup_process_reader().arguments(pid), marker)
+        except (FileNotFoundError, _StartupProcessGone):
+            continue
+        if matches and agent_process_identity(pid) == before:
+            found.append(before)
+    return tuple(found)
 
 
 @dataclass(frozen=True)

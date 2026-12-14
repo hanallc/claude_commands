@@ -10345,7 +10345,8 @@ class WorkerModelRecorder:
                         _ = found.setdefault(key, path)
         return [(os.path.basename(key), Path(path)) for key, path in sorted(found.items(), key=lambda item: item[1])]
 
-    def codex_transcript_model(self, home: Path, identity: str, started: datetime, *, live: bool = False) -> SessionModel:
+    def codex_transcript_model(self, home: Path, identity: str, started: datetime, *, live: bool = False,
+                               report_change: bool = False) -> SessionModel:
         """Find a model pair that agrees with later records from this launch."""
         later_model, later_effort = "", ""
         try:
@@ -10357,8 +10358,8 @@ class WorkerModelRecorder:
             if live and len(sources) != 1:
                 return SessionModelUnknown()
             source = max(sources, key=lambda path: path.stat().st_mtime)
-            before = source.stat() if live else None
-            with closing(_worker_transcript_records(source, started, thread=identity if live else "")) as records:
+            with (_stable_codex_rollout(source) if live else nullcontext(),
+                  closing(_worker_transcript_records(source, started, thread=identity if live else "")) as records):
                 for _, row in records:
                     payload = _model_fields(row.get("payload"))
                     if row.get("type") == "turn_context":
@@ -10377,11 +10378,8 @@ class WorkerModelRecorder:
                             or model and later_model and model != later_model
                             or effort and later_effort and effort != later_effort):
                         break
-                    if before is not None:
-                        after = source.stat()
-                        if (re.fullmatch(r"[a-z0-9][a-z0-9._-]*", model) and effort in ("none", "minimal", *MODEL_EFFORTS)
-                                and (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
-                                == (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)):
+                    if live:
+                        if re.fullmatch(r"[a-z0-9][a-z0-9._-]*", model) and effort in ("none", "minimal", *MODEL_EFFORTS):
                             return ObservedSessionModel(model, effort)
                         break
                     if _full_session_model(model) and effort in MODEL_EFFORTS:
@@ -10390,14 +10388,42 @@ class WorkerModelRecorder:
                     later_effort = later_effort or effort
         except TimeoutError:
             raise
+        except _CodexRolloutChanged:
+            if report_change:
+                raise
         except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
             pass
         return SessionModelUnknown()
 
 
+class _CodexRolloutChanged(OSError):
+    """Codex wrote to the rollout during the strict read."""
+
+
+@contextmanager
+def _stable_codex_rollout(source: Path) -> Generator[None]:
+    def revision() -> tuple[int, int, int, int]:
+        observed = source.stat()
+        return observed.st_dev, observed.st_ino, observed.st_size, observed.st_mtime_ns
+
+    before = revision()
+    try:
+        yield
+    except TimeoutError:
+        raise
+    except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
+        if revision() != before:
+            raise _CodexRolloutChanged() from None
+        raise
+    if revision() != before:
+        raise _CodexRolloutChanged()
+
+
 def codex_pane_models(client: herdr.Herdr, pane: str, terminal: str, identity: str, home: Path,
-                      footer: tuple[str, ...]) -> set[session_footer.ScreenModel]:
+                      footer: tuple[str, ...], *, retry_rollout: bool = False) -> set[session_footer.ScreenModel]:
     """Read the checked footer. Use the Codex rollout if a cut hides the profile."""
+    from scripts.herdr import herdr
+
     shown = session_footer.current_codex_models(footer, session_footer.codex_models(home))
     if shown or not _codex_footer_is_cut(footer):
         return shown
@@ -10416,12 +10442,23 @@ def codex_pane_models(client: herdr.Herdr, pane: str, terminal: str, identity: s
     started = _session_started_at(launch.pid, launch.process.started)
     if not isinstance(started, datetime):
         return set()
-    profile = WorkerModelRecorder().codex_transcript_model(home, identity, started, live=True)
-    if not isinstance(profile, ObservedSessionModel):
-        return set()
-    current = owner()
-    if (current.pid, current.process.started) != (launch.pid, launch.process.started):
-        raise herdr_types.HerdrFailure(f"{pane}: the Codex profile owner changed", "wrong_target")
+    deadline = time.monotonic() + operation_deadline.remaining(herdr.PROGRAM_TIMEOUT_SECONDS) if retry_rollout else 0.0
+    with operation_deadline.within(deadline) if retry_rollout else nullcontext():
+        while True:
+            try:
+                profile = WorkerModelRecorder().codex_transcript_model(
+                    home, identity, started, live=True, report_change=retry_rollout)
+                break
+            except _CodexRolloutChanged:
+                remaining = deadline - time.monotonic()
+                if remaining <= herdr.PANE_POLL_SECONDS:
+                    return set()
+                time.sleep(herdr.PANE_POLL_SECONDS)
+        if not isinstance(profile, ObservedSessionModel):
+            return set()
+        current = owner()
+        if (current.pid, current.process.started) != (launch.pid, launch.process.started):
+            raise herdr_types.HerdrFailure(f"{pane}: the Codex profile owner changed", "wrong_target")
     return {session_footer.ScreenModel(profile.model, profile.effort)}
 
 

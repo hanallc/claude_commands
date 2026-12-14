@@ -129,7 +129,8 @@ def _live_settings(source: CloneSource, client: herdr.Herdr, home: Path) -> mode
         model = f"claude-{current.model}" if current.model else ""
         effort = current.effort
     else:
-        pairs = accounts.codex_pane_models(client, source.pane, terminal, source.identity, home, footer)
+        pairs = accounts.codex_pane_models(
+            client, source.pane, terminal, source.identity, home, footer, retry_rollout=True)
         if len(pairs) > 1:
             raise ValueError(f"{source.name}: the live pane reports conflicting model and effort")
         shown = next(iter(pairs), session_footer.ScreenModel())

@@ -36,7 +36,8 @@ from uuid import UUID
 from unittest.mock import Mock, call, patch
 
 
-from scripts.agents import member_launch
+from scripts.accounts import accounts
+from scripts.agents import member_launch, restart
 from scripts.herdr import foreground_test_support, herdr, message_proof
 from scripts.herdr import pane_launch
 from scripts.herdr import fake_herdr
@@ -44,7 +45,7 @@ from scripts.message import codex_daemon
 from scripts.herdr.fake_herdr import CommandResponse
 from scripts.lib.agent_scope import agent_memory_properties, agents_slice
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib import installed_tools, operation_deadline, session_folder
+from scripts.lib import installed_tools, models_registry, operation_deadline, session_folder, transcripts
 from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.shell_test_support import fixture_zsh_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -2292,7 +2293,7 @@ class PromptSubmissionTests(unittest.TestCase):
 
         def result(*arguments: str) -> dict[str, object]:
             if arguments == ("agent", "get", pane):
-                return {"agent": {"agent": "codex", "agent_status": "done", "interactive_ready": True}}
+                return {"agent": {"agent_status": "done", "interactive_ready": True}}
             self.assertEqual(arguments, ("pane", "process-info", "--pane", pane))
             return {"process_info": info}
 
@@ -2305,11 +2306,126 @@ class PromptSubmissionTests(unittest.TestCase):
               patch.object(herdr, "native_process", return_value=native),
               patch.object(herdr, "prompt_recipient_process",
                            return_value=herdr.PromptRecipientUnavailable("no Claude registry entry")) as registry):
-            outcome = self.submit(timeout_ms=1000, text=text)
+            outcome = self.client.submit_opening_prompt(
+                pane, herdr.OpeningPrompt(text, self.transcript, codex=True), self.launched_at, 1000)
         self.assertIsInstance(outcome, herdr.PromptSubmitted)
         self.assertEqual(self.typed, [(pane, script_prompt(text), 0)])
         self.assertEqual(self.enters, [])
         registry.assert_not_called()
+
+    def test_codex_opening_retains_an_indented_draft_after_a_blank_row(self) -> None:
+        pane = "destination:p1"
+        self.screen = "› \n   \n   unsent Codex text\n\n  model"
+        state = self.client.prompt_input_state(pane)
+        self.assertIsInstance(state, herdr.PromptInputNotReady)
+        with patch.object(self.client, "readiness", return_value={
+                "codex": True, "agent_status": herdr.AgentStatus.IDLE, "interactive_ready": True}):
+            state = self.client.prompt_input_state(pane)
+        assert isinstance(state, herdr.PromptInputNotReady)
+        self.assertEqual(state.reason, "destination composer holds a draft")
+
+    def test_codex_key_guard_retains_an_unsent_draft(self) -> None:
+        pane = "destination:p1"
+        self.screen = "› unsent Codex text\n\n  model"
+        info = {"shell_pid": 23455, "foreground_process_group_id": 23456,
+                "foreground_processes": [{"pid": 23456, "argv": ["codex"]}]}
+        native = herdr.NativeAgentProcess(herdr.PaneSessionReport(self.transcript.session_id), "codex-start", {})
+        foreground_test_support.write_reply_argv(self.root / "proc", {"process_info": info})
+        with (patch.object(self.client, "result", return_value={"process_info": info}),
+              patch.object(herdr, "native_process", return_value=native),
+              self.assertRaisesRegex(herdr_types.HerdrFailure, "would overwrite unsaved input")):
+            _ = herdr.check_target(self.transcript.session_id, action="keys",
+                                   place=herdr.HerdrPlace(self.client.session, pane), client=self.client)
+
+    def test_codex_opening_does_not_follow_a_replacement_recipient(self) -> None:
+        pane = "destination:p1"
+        self.screen = "› "
+        self.ready_at = 1
+        info = {"shell_pid": 23455, "foreground_process_group_id": 23456,
+                "foreground_processes": [{"pid": 23456, "argv": ["codex"]}]}
+        foreground_test_support.write_reply_argv(self.root / "proc", {"process_info": info})
+        recipient = herdr.ClaimedPromptRecipient("destination-terminal",
+            herdr.PromptRecipientProcess(23456, "old-start"), herdr.AgentProcessIdentity(23456, 123))
+        replacement = herdr.NativeAgentProcess(herdr.PaneSessionReport(self.transcript.session_id), "new-start", {})
+        opening = herdr.OpeningPrompt("resume the saved work", self.transcript, codex=True, claimed_recipient=recipient)
+        with (patch.object(self.client, "result", return_value={"process_info": info}),
+              patch.object(herdr, "native_process", return_value=replacement)):
+            result = self.client.submit_opening_prompt(pane, opening, self.launched_at, 2000)
+        assert isinstance(result, herdr.PromptNotSubmitted)
+        self.assertIn("recipient changed", result.reason)
+        self.assertEqual(self.typed, [])
+        self.assertEqual(self.enters, [])
+
+    def test_codex_opening_reports_the_recipient_read_failure(self) -> None:
+        self.screen = "› "
+        opening = herdr.OpeningPrompt("resume the saved work", self.transcript, codex=True)
+        with patch.object(self.client, "result", side_effect=herdr_types.HerdrFailure("fixture process table is unavailable")):
+            result = self.client.submit_opening_prompt("destination:p1", opening, self.launched_at, 1000)
+        assert isinstance(result, herdr.PromptNotSubmitted)
+        self.assertIn("fixture process table is unavailable", result.reason)
+        self.assertEqual(self.typed, [])
+
+    def test_codex_opening_retries_enter_and_waits_for_the_receipt(self) -> None:
+        pane = "destination:p1"
+        self.screen = "› "
+        info = {"shell_pid": 23455, "foreground_process_group_id": 23456,
+                "foreground_processes": [{"pid": 23456, "argv": ["codex"]}]}
+        native = herdr.NativeAgentProcess(herdr.PaneSessionReport(self.transcript.session_id), "codex-start", {})
+        foreground_test_support.write_reply_argv(self.root / "proc", {"process_info": info})
+
+        def leave_draft(target: str, text: str) -> None:
+            self.typed.append((target, text, self.elapsed))
+            self.screen = f"› {text}"
+
+        def enter(target: str, *keys: str) -> None:
+            self.enters.append((target, keys))
+            self.screen = "› "
+            self.events.append((self.elapsed + 1, lambda: self.write_turn(self.typed[0][1])))
+
+        opening = herdr.OpeningPrompt("resume the saved work", self.transcript, codex=True)
+        with (patch.object(self.client, "result", return_value={"process_info": info}),
+              patch.object(herdr, "native_process", return_value=native),
+              patch.object(self.client, "_prompt", side_effect=leave_draft),
+              patch.object(self.client, "_send_keys", side_effect=enter)):
+            result = self.client.submit_opening_prompt(pane, opening, self.launched_at, 8000)
+        self.assertIsInstance(result, herdr.PromptSubmitted)
+        self.assertEqual(len(self.typed), 1)
+        self.assertEqual(self.enters, [(pane, ("Enter",))])
+        self.assertGreaterEqual(self.elapsed, 6)
+
+    def test_restart_retries_a_codex_rollout_that_changed_during_the_strict_read(self) -> None:
+        home = self.root / ".codex"
+        identity = self.transcript.session_id
+        rollout = home / "sessions" / f"rollout-{identity}.jsonl"
+        rollout.parent.mkdir(parents=True)
+        at = self.launched_at.isoformat()
+        header = {"type": "session_meta", "timestamp": at, "payload": {"id": identity}}
+        turn = {"type": "turn_context", "timestamp": at, "payload": {"model": "gpt-6-astra", "effort": "high"}}
+        _ = rollout.write_text(json.dumps(header) + "\n" + json.dumps(turn) + "\n")
+        pane, terminal = "destination:p1", "destination-terminal"
+        native = herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), "codex-start", {"CODEX_HOME": str(home)})
+        launch = herdr.ForegroundLaunch(native, 23456, str(self.root), ["codex"])
+        real_open = transcripts.open_transcript
+        reads = 0
+
+        @contextmanager
+        def append_on_first_read(path: Path, *, decode_timeout: float | None = None) -> Generator[BinaryIO]:
+            nonlocal reads
+            reads += 1
+            if reads == 1:
+                with path.open("a", encoding="utf-8") as output:
+                    _ = output.write(json.dumps(turn) + "\n")
+            with real_open(path, decode_timeout=decode_timeout) as stream:
+                yield stream
+
+        settings = models_registry.LaunchSettings("codex", "gpt-6-astra", "high", "")
+        with (patch.object(self.client, "command_footer", return_value=("  gpt-6-as…",)),
+              patch.object(self.client, "native_pane_process", return_value=native),
+              patch.object(self.client, "foreground_launch", return_value=launch),
+              patch.object(accounts, "_session_started_at", return_value=self.launched_at),
+              patch.object(transcripts, "open_transcript", side_effect=append_on_first_read)):
+            restart.verify_live_pane_profile(self.client, pane, identity, settings, terminal=terminal)
+        self.assertEqual(reads, 2)
 
     def test_opening_prompt_respects_a_codex_childs_terminal_input(self) -> None:
         self.submit_on_type = True
