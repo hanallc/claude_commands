@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import io
-import json
 import os
 import re
 import shutil
@@ -23,7 +22,6 @@ from unittest import mock
 from scripts.copies.copies_test_support import copies_environment
 from scripts.style.ledger_test_support import DEFAULT_STYLE_ASSIGNMENTS, ticket_owner_id, write_style_units
 from scripts.style.style_config import StyleUnitAssignment
-from scripts.style.style_selection_compare_support import normalize_reply
 
 from scripts.style import approved_renames, style_next_adapter, style_reader
 from scripts.style import style_footprint
@@ -56,22 +54,6 @@ CLASS_RULES = (
     "test-module-allow-boilerplate",
     "prefer-type-named-fields-and-bindings",
 )
-
-
-def install_unconfigured_board(folder: Path, repo: Path) -> Path:
-    """Install a board executable that also serves child processes."""
-    folder.mkdir(parents=True, exist_ok=True)
-    envelope: dict[str, object] = {
-        "output_contract_version": 6, "verb": "board", "status": "unconfigured", "exit_code": 4,
-        "reservations": [], "blocked_by": [],
-        "message": f"this repository has no cargo-berth configuration at {repo}/.claude/config/berth.toml; run `cargo-berth init` to create it",
-        "presentation": {"kind": "rendered_blocks", "blocks": []},
-        "payload": {"kind": "no_facts", "alerts": []},
-    }
-    executable = folder / "cargo-berth"
-    _ = executable.write_text(f"#!{sys.executable}\nimport sys\nprint({json.dumps(envelope)!r})\nsys.exit(4)\n")
-    executable.chmod(0o755)
-    return executable
 
 
 @contextmanager
@@ -412,7 +394,9 @@ class StylePlanFixture(unittest.TestCase):
         output, errors = io.StringIO(), io.StringIO()
         with redirect_stdout(output), redirect_stderr(errors):
             code = style_plan.main(["next-phase", "--unit", "names", "--plan", str(self.plan), "--repo", str(self.repo)])
-        return code, normalize_reply(output.getvalue()), errors.getvalue()
+        reply = "".join(line for line in output.getvalue().splitlines(keepends=True)
+                        if not line.startswith("no available work: "))
+        return code, reply, errors.getvalue()
 
 
     def record(self, rule: str, path: str, commit: str, ticket: str = "outside") -> None:

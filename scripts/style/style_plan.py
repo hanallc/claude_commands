@@ -34,7 +34,7 @@ from io import BytesIO
 from pathlib import Path, PurePosixPath
 
 from types import MappingProxyType
-from typing import IO, Literal, Never, TextIO, TypedDict, cast, override
+from typing import IO, Literal, TextIO, TypedDict, cast, override
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 
@@ -3083,11 +3083,6 @@ def structure_blocked_files(ledger: style_ledger.Ledger, cells: tuple[style_ledg
     for (ticket_id,) in rows:
         paths.update(ledger.pipeline_footprint(ledger.ticket_get(ticket_id), frozenset()))
     return frozenset(paths)
-
-
-def select_family_work() -> Never:
-    """Refuse the Python selector entry point used by the comparison tool."""
-    raise style_config.StyleConfigError("The Python selector requires a checkout before item 1687.")
 
 
 @dataclass(frozen=True)
