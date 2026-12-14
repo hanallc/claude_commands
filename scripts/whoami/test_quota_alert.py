@@ -112,12 +112,15 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
         self.assertNotIn("sent SIGKILL", output.getvalue())
 
     def test_raw_stop_recovers_an_unselected_account_with_a_move_queued_for_the_selected_account(self) -> None:
+        from scripts.agents.test_set_model import set_fixture_test_route
+
         _ = self.note(2, "off")
         queued = next_moves.WorkersMove("fixture-next", 0, next_moves.CodexWorkersTarget("codex3"), self.now)
         next_moves.write_next_moves((queued,))
         source = self.root / ".codex"
         destination = self.root / ".codex3"
         (source / "sessions").mkdir(exist_ok=True)
+        set_fixture_test_route(claude="claude9", codex="codex3")
         prefix = f"i1716-{uuid4().hex[:8]}-1"
         parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
         director = fixture_member("unit", name=f"{prefix}-director", parent=parent.id)
@@ -136,6 +139,8 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
               mock.patch.object(remote, "local_machine", return_value="natedev"),
               mock.patch.object(codex_hard_stop, "pin_process", return_value=nullcontext(7)),
               mock.patch.object(signal, "pidfd_send_signal", create=True) as kill,
+              mock.patch.object(accounts, "check_profile_switch_account",
+                                return_value=accounts.CodexWorkersAccount("codex3", destination)),
               mock.patch.object(accounts, "account_quota_available", return_value=True),
               mock.patch.object(accounts, "pick", return_value=chosen) as pick,
               mock.patch.object(accounts, "move_profile_account", side_effect=move) as recover):

@@ -83,6 +83,7 @@ class DemoteShowrunnerTests(StaffTestCase):
 
     @override
     def setUp(self) -> None:
+        from scripts.agents.test_set_model import set_fixture_test_route
         from scripts.production.staff_test_support import private_publication_peer
 
         super().setUp()
@@ -94,6 +95,7 @@ class DemoteShowrunnerTests(StaffTestCase):
             "AGENT_NOTES_DIR": str(Path.home() / "launch-notes"),
         }, clear=True)))
         create_staff_launch_claude_account("claude2", "showrunner-fixture@example.invalid")
+        set_fixture_test_route(claude="claude2", codex="codex1")
         self.checkout = self.root / "parent"
         self.checkout.mkdir()
         self.child_tree = self.root / self.child_branch

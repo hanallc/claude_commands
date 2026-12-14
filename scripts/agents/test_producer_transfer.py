@@ -100,6 +100,7 @@ def transfer_fixture(kind: Literal["claude", "codex"], settings: str) -> Generat
     with producer_first_fixture(kind) as world, ExitStack() as scope:
         case = world.case
         fixture = TransferFixture(world)
+        case.set_test_accounts()
         _ = write_registry(fixture.registry, {"producer_defaults": {"model": settings}}, update=True)
         world.active = True
         world.environment = {"HERDR_SESSION": "agents", "HERDR_PANE_ID": world.pane,

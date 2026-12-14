@@ -1752,6 +1752,8 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
         self.assertFalse(self.send_log.exists())
 
     def test_worker_only_switch_group_restores_each_worker_without_a_director_claim(self) -> None:
+        from scripts.agents.test_set_model import set_fixture_test_route
+
         self.use_private_recovery_config()
         producer, showrunner, unit, first = self.staff_for_recovery("claude", phase="3c")
         second_id, unrelated_id = staff.StaffId(str(uuid4())), staff.StaffId(str(uuid4()))
@@ -1806,6 +1808,7 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
         with (patch.dict(os.environ, self.env, clear=True), patch("socket.gethostname", return_value="natedev"),
               patch("scripts.production.worker_admission.catch_up_context", return_value=b"worker fixture context"),
               patch.object(state_backup_peer, "_foreground_account", return_value=str(home))):
+            set_fixture_test_route(claude="claude2")
             self.export_switch_fixture(source, operation, (first, second))
             self.assertIs(moves.read_member_move_claims(unit.id).admitted, moves.NoAdmittedMemberMove.NONE)
             revision = state_backup_peer.read_revision(self.peer_archive(1))
@@ -1844,8 +1847,11 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
         self.assertFalse(self.send_log.exists())
 
     def test_managed_export_and_import_allow_a_move_of_the_same_staff_row(self) -> None:
+        from scripts.agents.test_set_model import set_fixture_test_route
+        from scripts.agents.test_stop_resume import profile_switch_configuration
+
         self.use_private_recovery_config()
-        _ = shutil.copyfile(ROOT / "config/shutdown.conf", self.root / "config/shutdown.conf")
+        _ = (self.root / "config/shutdown.conf").write_bytes(dict(profile_switch_configuration().files)["shutdown.conf"])
         producer, showrunner, unit, reviewer = self.staff_for_recovery("claude", phase="3d")
         source, target = self.root / "source", self.root / "target"
         unit = replace(unit, run=staff.OpenRun(target), ownership=reviewer.ownership)
@@ -1905,6 +1911,7 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
               patch.object(stop_resume, "_alert_pending_moves"),
               patch.object(stop_resume, "_await_row_operation", side_effect=AssertionError("the move waited for a row")),
               patch.object(state_backup_peer, "_foreground_account", return_value=str(home))):
+            set_fixture_test_route(claude="claude2")
             with (patch("scripts.production.worker_admission.catch_up_context", side_effect=read_context),
                   patch.object(state_backup_peer, "stage_revision", side_effect=stage)):
                 self.export_switch_fixture(source, operation, (unit, reviewer))

@@ -1555,7 +1555,7 @@ class AssignLauncherTests(HookAssignmentFixture):
 
     def test_legacy_worker_start_reads_the_registry_as_on_main(self) -> None:
         with patch.object(models_registry, "registry_text", wraps=models_registry.registry_text) as read:
-            _ = self.successful("implement", "--new-worker", "i1716-00e4a339-6-read-count")
+            _ = self.successful("implement", "--new-worker", "fixture-live-read-count")
         # The base reads the launch policy, the member account settings, and the pass digest.
         self.assertEqual([call.args for call in read.call_args_list], [(self.registry,), (self.registry,), ()])
 

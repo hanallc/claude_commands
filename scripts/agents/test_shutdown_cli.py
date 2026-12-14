@@ -365,6 +365,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         _ = write_registry(registry, {"roles": {f"producer.{name}.model": "claude:opus:high"}},
                            base_text=registry.read_text() + APPROVED_MODEL_PROFILES)
         fixture.select_launch_account("workers", "codex1")
+        fixture.set_test_accounts()
         account = accounts.CodexWorkersAccount("codex1", fixture.root / ".codex1")
         peer = test_stop_resume.ProfileSwitchRevision(self)
         with (peer.connected((member,)), mock.patch.object(accounts, "check_profile_switch_account", return_value=account)):
@@ -395,6 +396,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         _ = write_registry(registry, {"roles": {f"producer.{name}.model": "claude:opus:high"}},
                            base_text=registry.read_text() + APPROVED_MODEL_PROFILES)
         fixture.select_launch_account("workers", "codex1")
+        fixture.set_test_accounts()
         destination = staff.native_id(fixture_runtime_id(name + "-destination"))
         account = accounts.CodexWorkersAccount("codex1", fixture.root / ".codex1")
         pane = "w1:p6"
@@ -443,10 +445,17 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual((owner.native_session, owner.family, owner.generation), (destination, "codex", 2))
 
     def test_account_only_cli_binds_source_and_replays_the_same_move(self) -> None:
-        from scripts.agents.test_set_model import FakeHerdr, FakePane, SetModelTests
+        from scripts.accounts import role_map
+        from scripts.agents.test_set_model import FakeHerdr, FakePane, SetModelTests, set_fixture_test_route
+        from scripts.agents.test_stop_resume import profile_switch_configuration
         from scripts.lib.fixture_test_support import set_up_fixture
 
         fixture = set_up_fixture(self.addCleanup, SetModelTests())
+        configuration = profile_switch_configuration()
+        _ = (fixture.registry.parent / "accounts.conf").write_bytes(dict(configuration.files)["accounts.conf"])
+        _ = self.enterContext(mock.patch.object(role_map, "groups_file", return_value=fixture.root / "groups.json"))
+        _ = self.enterContext(mock.patch.object(role_map, "is_role_map_host", return_value=True))
+        set_fixture_test_route(claude="claude2")
         name = "i1716-gomez-2-cli-account"
         row = replace(fixture.member(name), id=staff.native_id(fixture_runtime_id(name + "-staff")),
                       current_session=staff.native_id(fixture_runtime_id(name + "-source")),
@@ -515,7 +524,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
     def check_combined_director_submission(self, kind: staff.Kind) -> None:
         from scripts.accounts import moves, role_map
-        from scripts.agents.test_set_model import FakeHerdr, SetModelTests
+        from scripts.agents.test_set_model import FakeHerdr, SetModelTests, set_fixture_test_route
         from scripts.lib import conf_fixture
         from scripts.lib.fixture_test_support import set_up_fixture
 
@@ -602,6 +611,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
               mock.patch.object(models_registry, "apply_profile_edit", wraps=models_registry.apply_profile_edit) as published):
             at = datetime.now(timezone.utc).isoformat()
             role_map.write_role_map(role_map.RoleMapChange("workers", "codex2", "Fixture workers.", at))
+            set_fixture_test_route(claude="claude2")
             members = staff.authority_snapshot().rows
             before = source.read_bytes(), fixture.registry.read_bytes()
             preview = fixture.profile_preview(*request, "--dry-run", members=members)
@@ -613,7 +623,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             ineligible = fixture.profile_preview(*wrong, "--dry-run", members=members)
             status, _output, errors = fixture.invoke(*wrong, "--preview-id", ineligible["preview_id"], absent=members)
             self.assertEqual(status, 2, errors)
-            self.assertIn("the selected codex account is codex2", errors)
+            self.assertIn("the codex test account is codex2", errors)
             self.assertEqual((source.read_bytes(), fixture.registry.read_bytes()), before)
             stale = registry_before + "\n# Change the preview revision.\n"
             _ = fixture.registry.write_text(stale)

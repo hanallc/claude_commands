@@ -647,11 +647,11 @@ class AddUnitRerunTests(AddUnitTestCase):
             for problem in ("changed selection", "offline"):
                 with self.subTest(problem=problem, published=saved_intent is not None), \
                         patch.object(role_map, "is_role_map_host", return_value=False):
-                    changed = role_map.encode_role_map(replace(authority, workers="codex3"))
+                    changed = role_map.encode_role_map(replace(authority, test=role_map.TestAccounts(codex="codex3")))
                     with patch.object(role_map, "ssh_role_map", return_value=changed,
                                       side_effect=OSError("fixture authority is offline") if problem == "offline" else None):
                         refused = pilot_cli(self, pilot.name, *options)
-                    expected = ("selected codex account is codex3" if problem == "changed selection"
+                    expected = ("the codex test account is codex3" if problem == "changed selection"
                                 else "fixture authority is offline")
                     self.assertIn(expected, refused.stderr)
                     self.assertEqual(intent.read_bytes() if intent.is_file() else None, saved_intent)

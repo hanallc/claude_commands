@@ -1818,16 +1818,19 @@ def _configured_worker_profile(row: staff.StaffRow | None,
 def _worker_profile_for_preview(row: staff.StaffRow | None,
                                settings: models_registry.LaunchSettings) -> member_launch.ConfiguredLaunch:
     """Resolve a worker profile from local account data."""
+    if row is not None and is_test_role(row.name):
+        row = None
     with role_map.stored_role_map():
         return _configured_worker_profile(row, settings, local_only=True)
 
 
 def _claude_member_pin_for_preview(row: staff.StaffRow) -> str:
     """Read the Claude member pin from local data."""
+    if is_test_role(row.name):
+        return ""
     if not role_map.is_role_map_host():
         raise ValueError(f"{row.id}: member account pins are unavailable locally")
-    pin = moves.member_pin(
-        row.id, moves.member_group(row), test_pin=development_roles.is_test_role(row.name))
+    pin = moves.member_pin(row.id, moves.member_group(row), test_pin=False)
     return pin.label if isinstance(pin, note_file.NumberedAccountLabel) else ""
 
 

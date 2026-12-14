@@ -20575,7 +20575,8 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         reading = accounts.StatusReading((replace(status_row("claude1"), selected_roles=("units",), read_at=now),
                                          replace(status_row("codex2"), tool="codex", resets_at=reset, read_at=now)),
                                          (), (), timezone.utc, now)
-        routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1"), "codex2")
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1"), "codex2",
+                                  test=role_map.TestAccounts(claude="claude1", codex="codex2"))
         queue = self.root / "next_moves.json"
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(role_map, "is_role_map_host", return_value=True),
@@ -20719,7 +20720,8 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
         parent = fixture_member("showrunner", name="i1716-fixture-production")
         director = fixture_member("unit", name="i1716-fixture-director", parent=parent.id)
-        routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1"), "codex2")
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1"), "codex2",
+                                  test=role_map.TestAccounts(claude="claude1", codex="codex2"))
         entered, release = threading.Event(), threading.Event()
         hold = 0.0
 
@@ -20868,7 +20870,8 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         switched: list[str] = []
         source_account = publication.home / ".claude1"
         reading = accounts.StatusReading((status_row("claude1"),), (), (), timezone.utc, datetime.now(timezone.utc))
-        routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1"), "codex2")
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1"), "codex2",
+                                  test=role_map.TestAccounts(claude="claude1", codex="codex2"))
 
         def member(data: dict[str, object]) -> dict[str, object]:
             return next(row for row in cast(list[dict[str, object]], data["members"]) if row["id"] == director.id)
@@ -21088,7 +21091,8 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                            base_text=MODEL_CONFIG_FIXTURE)
         browser = shared_chrome(self)
         reading = accounts.StatusReading((status_row("claude1"),), (), (), timezone.utc, datetime.now(timezone.utc))
-        routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1"), "codex2")
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1"), "codex2",
+                                  test=role_map.TestAccounts(claude="claude1", codex="codex2"))
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(accounts, "read_status", return_value=reading),
               patch.object(accounts, "read_authoritative_role_map", return_value=routes),
@@ -21236,7 +21240,8 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         key = f"unit.{director.name}"
         _ = write_registry(registry, {"roles": {key: "claude:opus:high"}},
                            base_text=MODEL_CONFIG_FIXTURE)
-        routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1"), "codex2")
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1"), "codex2",
+                                  test=role_map.TestAccounts(claude="claude1", codex="codex3"))
         choice = accounts.PickReason("codex3", accounts.NoWindow(), accounts.NoWindow(), "picked", has_room=True)
         attempts: list[tuple[str, str]] = []
 
@@ -21274,12 +21279,14 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
     def test_accounts_http_profile_actions_use_current_registry_after_reload(self) -> None:
         from scripts.accounts import accounts, next_moves, role_map
         from scripts.agents import member_launch, shutdown
+        from scripts.agents.test_set_model import set_fixture_test_route
         from scripts.lib.test_models_registry import write_registry
         from scripts.review_links.test_accounts_page import status_row
 
         self.accounts_form_config(Path(os.environ["CONF_DIR"]))
         self.enterContext(patch.dict(os.environ, {"HOME": str(self.root),
             "CLAUDE_CONFIG_DIR": str(self.root / ".claude")}))
+        set_fixture_test_route(claude="claude1")
         prefix = f"i1716-{uuid4().hex[:12]}-5"
         parent = fixture_member("showrunner", name=prefix + "-parent")
         director = fixture_member("unit", name=prefix + "-director", parent=parent.id)
@@ -21300,7 +21307,8 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         reading = accounts.StatusReading((status_row("claude1"), status_row("claude2"),
             replace(status_row("codex2"), tool="codex")), (), (), timezone.utc, datetime.now(timezone.utc))
         schedule = next_moves.ClaudeGroupMove(prefix, "units", 10, 0, "claude2", reading.checked_at)
-        routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1", showrunners="claude1"), "codex2")
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1", showrunners="claude1"), "codex2",
+                                  test=role_map.TestAccounts(claude="claude1", codex="codex2"))
         member_scope = {"group": "units", "member": director.id}
 
         def member(data: dict[str, object], identity: str) -> dict[str, object]:
@@ -21469,10 +21477,14 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         fixture.world.processes[source_pid].environment["CLAUDE_CONFIG_DIR"] = str(source)
         now = datetime.now(timezone.utc)
         role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude1", "Fixture group.", now.isoformat()))
+        from scripts.agents.test_set_model import set_fixture_test_route
+
+        set_fixture_test_route(claude="claude2")
         peer = WorkerGroupAdmissionTests().use_pane_peer(fixture)
         finishes: list[tuple[str, ...]] = []
 
-        def send(arguments: tuple[str, ...]) -> str:
+        def send(arguments: tuple[str, ...], *, record_timeout: bool = True) -> str:
+            del record_timeout
             if arguments[:2] == ("member-move-claim", "finish"):
                 finishes.append(arguments)
                 if len(finishes) == 1:
@@ -21556,6 +21568,8 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         from scripts.review_links.test_accounts_page import status_row
 
         configuration_fixture = FixtureConfiguration.capture(Path(os.environ["CONF_DIR"]))
+        from scripts.agents.test_set_model import set_fixture_test_route
+
         fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests(configuration=configuration_fixture))
         world = cast(object, fixture.world)
         assert isinstance(world, PaneWorld)
@@ -21573,7 +21587,8 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         pid = fixture.world.foreground[pane][0]
         fixture.world.processes[pid].environment["CLAUDE_CONFIG_DIR"] = str(source)
         now = datetime.now(timezone.utc)
-        routes = role_map.RoleMap(role_map.StoredGroupSelections(showrunners="claude2"), "codex2")
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(showrunners="claude2"), "codex2",
+                                  test=role_map.TestAccounts(claude="claude1", codex="codex2"))
         role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude2", "Fixture group.", now.isoformat()))
         reading = accounts.StatusReading((status_row("claude1"), status_row("claude2")), (), (), timezone.utc, now)
         effort = "high"
@@ -21581,7 +21596,8 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         finishes: list[tuple[str, ...]] = []
         browser = shared_chrome(self)
 
-        def send(arguments: tuple[str, ...]) -> str:
+        def send(arguments: tuple[str, ...], *, record_timeout: bool = True) -> str:
+            del record_timeout
             if arguments[:2] == ("member-move-claim", "finish"):
                 finishes.append(arguments)
                 if len(finishes) <= 2:
@@ -21617,7 +21633,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(review_link, "review_root", return_value=self.root),
               patch.object(accounts, "read_status", return_value=reading),
-              patch.object(accounts, "read_authoritative_role_map", return_value=routes),
+              patch.object(accounts, "read_authoritative_role_map", return_value=routes) as read_routes,
               patch.object(role_map, "is_role_map_host", return_value=False),
               patch.object(role_map, "ssh_role_map", side_effect=send),
               patch.object(unit_lookup, "observed_session_labels", side_effect=observe),
@@ -21632,6 +21648,8 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             for target, account in (({"profile": "claude:opus:medium"}, "claude1"),
                                     ({"profile": "claude:opus:high", "account": "claude2"}, "claude2")):
                 with self.subTest(target=target):
+                    set_fixture_test_route(claude=account)
+                    read_routes.return_value = replace(routes, test=role_map.TestAccounts(claude=account))
                     submission = self.accounts_move_preview({"group": "workers", "member": worker.id}, target)
                     if account == "claude2":
                         url = f"http://127.0.0.1:{self.port}{accounts_page.PAGE_PATH}?view=move-form"
@@ -21670,7 +21688,8 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
  await until(()=>current('proved'),'The retry did not prove the worker move.');
 })();
 """.replace("MEMBER", json.dumps(worker.id))}, browser.session)
-                            self.assertNotIn("exceptionDetails", result, result)
+                            if "exceptionDetails" in result:
+                                self.fail(str((result, self.accounts_move_data(self.port)["receipts"], finishes)))
                             apply.assert_called_once_with(submission["preview_id"], submission["request_id"],
                                                           scope=moves.ProfileMoveScope("worker", worker.id),
                                                           target=moves.ProfileMoveTarget("opus", "high", "claude2"), digest=True,

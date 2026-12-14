@@ -36,7 +36,8 @@ from scripts.herdr import herdr_types
 from scripts.agents import member_launch, pane_record, remote, restart, stop_resume
 from scripts.agents.stop_results import SourceReleased
 from scripts.production.staff_test_support import (
-    StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_runtime_id, fixture_session, fixture_worker,
+    FixtureMachine, StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_runtime_id,
+    fixture_session, fixture_worker,
 )
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib import models_registry, process_start, unit_runs
@@ -619,16 +620,28 @@ class WorkerPaneTests(StaffTestCase):
                                         worktree=staff.PresentWorktree("natedev", self.root)).id
         self.world = PaneWorld()
         self.world.setup(self)
-        groups = role_map.groups_file()
-        selections = cast(dict[str, object], json.loads(groups.read_text()))
-        selections["test"] = {"claude": "claude2", "codex": "codex1"}
-        _ = groups.write_text(json.dumps(selections))
+        self.write_test_route()
         _ = self.enterContext(patch.object(staff, "local_snapshot", side_effect=staff.snapshot))
         self.world.add(self.parent, "w1:p0")
         _ = self.enterContext(patch.object(unit_runs, "RUN_ROOT", self.root / "unit-runs"))
         _ = self.enterContext(patch.object(unit_runs, "FORMER_RUN_ROOT", self.root / "former-runs"))
         _ = self.enterContext(patch.object(herdr, "launch_prepared_agent", side_effect=self.world.launch))
         _ = self.enterContext(patch.object(restart, "stop_row", side_effect=self.world.stop))
+
+    @staticmethod
+    def write_test_route() -> None:
+        groups = role_map.groups_file()
+        selections = cast(dict[str, object], json.loads(groups.read_text()))
+        selections["test"] = {"claude": "claude2", "codex": "codex1"}
+        _ = groups.write_text(json.dumps(selections))
+
+    @override
+    @contextmanager
+    def machine(self, machine: FixtureMachine) -> Generator[None]:
+        with super().machine(machine):
+            if machine == "mac":
+                self.write_test_route()
+            yield
 
     def worker(self, name: str = "impl2", *, family: Literal["claude", "codex"] = "claude") -> staff.StaffRow:
         backend = staff.ClaudeBackend() if family == "claude" else staff.CodexBackend(Path(os.environ["CODEX_HOME"]))

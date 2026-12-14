@@ -75,6 +75,10 @@ class AddUnitStaffRowTests(AddUnitTestCase):
                 self.check_namesake_launch(suffix, already_qualified, rerun)
 
     def check_namesake_launch(self, suffix: str, already_qualified: bool, rerun: bool) -> None:
+        from scripts.agents.test_set_model import set_fixture_test_route
+
+        with patch.dict(os.environ, self.env):
+            set_fixture_test_route(claude="claude2")
         name = f"i1716-00e4a339-5-duplicate-{suffix}"
         parent = f"i1716-00e4a339-5-east-{suffix}"
         first_checkout = self.root / f"{suffix}-trunk"

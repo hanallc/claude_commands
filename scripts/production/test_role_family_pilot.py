@@ -72,10 +72,10 @@ class RoleFamilyPilotTests(unittest.TestCase):
         self.staff_file = self.root / "staff.json"
         self.registry = config / "models.conf"
         routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1", showrunners="claude1", producers="claude1"),
-                                  "codex2")
+                                  "codex2", test=role_map.TestAccounts(claude="claude1", codex="codex2"))
         account_state = self.root / ".local/state/accounts"
         account_state.mkdir(parents=True)
-        _ = (account_state / "groups.json").write_text(json.dumps(routes.groups), encoding="utf-8")
+        _ = (account_state / "groups.json").write_text(json.dumps({**routes.groups, "test": {"claude": "claude1", "codex": "codex2"}}), encoding="utf-8")
         _ = (account_state / "accounts.json").write_text(json.dumps({"workers": routes.workers}), encoding="utf-8")
         _ = write_registry(self.registry, {"roles": {
             "design_reviewer": "claude:sonnet:medium", "worker.review": "codex:sol:high",
