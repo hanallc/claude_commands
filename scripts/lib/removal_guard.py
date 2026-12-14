@@ -44,6 +44,8 @@ LEGACY_TOP = frozenset(("cargo", "paths", "hana-ci", "session"))
 PROTECTED_TOP = LEGACY_TOP | USER_REMOVAL_ROOTS
 RESERVED_UNIT_NAMES = frozenset(("main", "ci", "scratch"))
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+# A part name can start with a dot (.fingerprint); "." and ".." never match.
+PART_NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*|\.[A-Za-z0-9_-][A-Za-z0-9_.-]*")
 
 
 class UnknownMaker(Enum):
@@ -88,6 +90,8 @@ class Form(Enum):
     EMPTY_UNIT = ("<repo>", "<unit>")
     EMPTY_REPO = ("<repo>",)
     MAIN = ("<repo>", "main")
+    # A per-repository build folder (forms.build.<machine>=per-repository). It stays whole; only its parts go.
+    FIXED = ("<repo>", "<fixed>")
 
     @property
     def empty(self) -> bool:
@@ -141,10 +145,12 @@ class KnownNames:
     repositories: frozenset[str]
     units: frozenset[str]
     mac_mirror_repositories: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+    fixed_machines: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         names = frozenset(name.casefold() for name in self.units) - RESERVED_UNIT_NAMES
         object.__setattr__(self, "units", names)
+        object.__setattr__(self, "fixed_machines", frozenset(name.casefold() for name in self.fixed_machines))
 
 
 class _MainCheckoutReader(Protocol):
@@ -173,7 +179,20 @@ def known_names() -> KnownNames:
             mac_mirror_repositories[mirror] = name
     return KnownNames(frozenset(repositories), frozenset(
         name for row in rows if row.kind == "unit" for name in row.current_and_former_names),
-        MappingProxyType(mac_mirror_repositories))
+        MappingProxyType(mac_mirror_repositories), _fixed_machines())
+
+
+def _fixed_machines() -> frozenset[str]:
+    """Name each machine whose build folder form is per-repository."""
+    prefix = "forms.build."
+    try:
+        settings = conf.read("build_folders")
+        if not isinstance(settings.settings, dict):
+            raise Refused(RefusalReason.UNAVAILABLE_ROOTS, f"{settings.source}: cannot read the build folder forms")
+        return frozenset(key.removeprefix(prefix) for key in settings.settings
+                         if key.startswith(prefix) and settings.text(key) == "per-repository")
+    except conf.Unusable as error:
+        raise Refused(RefusalReason.UNAVAILABLE_ROOTS, str(error)) from error
 
 
 @dataclass(frozen=True)
@@ -430,13 +449,21 @@ class RemovalGuard:
             raise Refused(RefusalReason.UNVERIFIED_PATH, str(error)) from error
         return form
 
-    def checked_location(self, path: Path) -> tuple[Path, Form]:
+    def fixed_form(self, parts: Sequence[str]) -> Form:
+        """Match <repo>/<machine> for a machine with per-repository build folders. Only check_part accepts it."""
+        if len(parts) != 2 or parts[1].casefold() not in self.names.fixed_machines:
+            raise Refused(RefusalReason.UNMATCHED_FORM)
+        _ = self._matching_form(parts[:1], (Form.EMPTY_REPO,))
+        return Form.FIXED
+
+    def checked_location(self, path: Path, *, fixed: bool = False) -> tuple[Path, Form]:
         if not path.is_absolute() or ".." in path.parts:
             raise Refused(RefusalReason.OUTSIDE_ROOT, str(path))
         inside = path.is_relative_to(self.root)
         if inside and path != self.root and path.relative_to(self.root).parts[0].casefold() in USER_REMOVAL_ROOTS:
             raise Refused(RefusalReason.OUTSIDE_ROOT, str(path))
-        form = self.matching_form(path.relative_to(self.root).parts) if inside and path != self.root else None
+        match_form = self.fixed_form if fixed else self.matching_form
+        form = match_form(path.relative_to(self.root).parts) if inside and path != self.root else None
         try:
             resolved = path.resolve(strict=True)
             if not resolved.is_relative_to(self.root):
@@ -471,8 +498,28 @@ class RemovalGuard:
         """Hold the checked parent until the caller finishes with the entry."""
         if isinstance(self.build_root, MissingBuildRoot):
             raise Refused(RefusalReason.UNVERIFIED_PATH, str(self.root))
-        root_identity = self.build_root.expected
         resolved, form = self.checked_location(path)
+        with self._checked_walk(resolved, form, self.build_root.expected) as checked:
+            yield checked
+
+    @contextmanager
+    def check_part(self, anchor: Path, path: Path) -> Generator[CheckedEntry]:
+        """Hold the checked parent of one part inside a build folder that matches a form."""
+        if isinstance(self.build_root, MissingBuildRoot):
+            raise Refused(RefusalReason.UNVERIFIED_PATH, str(self.root))
+        relative = anchor.relative_to(self.root).parts if anchor.is_relative_to(self.root) else ()
+        fixed = len(relative) == 2 and relative[1].casefold() in self.names.fixed_machines
+        folder, form = self.checked_location(anchor, fixed=fixed)
+        if form.empty or not path.is_relative_to(folder) or path == folder:
+            raise Refused(RefusalReason.UNMATCHED_FORM, str(path))
+        if any(not PART_NAME.fullmatch(name) for name in path.relative_to(folder).parts):
+            raise Refused(RefusalReason.UNMATCHED_FORM, str(path))
+        # Each step opens without links, so a link in the part refuses the walk.
+        with self._checked_walk(path, form, self.build_root.expected) as checked:
+            yield checked
+
+    @contextmanager
+    def _checked_walk(self, resolved: Path, form: Form, root_identity: Identity) -> Generator[CheckedEntry]:
         with ExitStack() as opened:
             root_fd = os.open(self.root, DIRECTORY_FLAGS)
             _ = opened.callback(os.close, root_fd)
@@ -1106,6 +1153,10 @@ class RemovalList:
     def add_checked(self, checked: CheckedEntry, size: int, reason: str, stamp: str) -> bool:
         """Record a folder that passed the removal guard."""
         return self._add(Tool.BUILD, checked.path, checked.path, size, UnknownMaker.NO_EVIDENCE, reason, stamp)
+
+    def add_checked_part(self, checked: CheckedEntry, anchor: Path, size: int, reason: str, stamp: str) -> bool:
+        """Record a part of the anchor build folder that passed the removal guard."""
+        return self._add(Tool.BUILD, checked.path, anchor, size, UnknownMaker.NO_EVIDENCE, reason, stamp)
 
     def add_manual(self, tool: Tool, path: Path, anchor: Path, size: int, reason: str,
                    evidence: ManualReviewEvidence = UnknownMaker.NO_EVIDENCE) -> bool:

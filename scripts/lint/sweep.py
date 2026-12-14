@@ -2015,10 +2015,82 @@ def assess_form_folders(guard: removal_guard.RemovalGuard, plan: removal_guard.R
         finished_output.assess_whole_folder(guard, path, plan, "idle build folder", check_use=form_folder_use)
 
 
+def list_leftover_parts(outputs: Sequence[Path], plan: removal_guard.RemovalList | removal_guard.ListMode) -> int:
+    """List the kind 1 and kind 2 parts of each output that stays whole. Give the count of listed parts.
+
+    A build that holds a Cargo lock keeps the parts of its output with no notice.
+    """
+    if not outputs:
+        return 0
+    try:
+        guard = removal_guard.read()
+    except removal_guard.Refused as error:
+        print(f"no target folder parts listed: {removal_guard.single_line(error)}")
+        return 0
+    listed = 0
+    for output in outputs:
+        parts = target_leftovers.leftovers(output)
+        if isinstance(parts, str):
+            continue
+        for part in parts:
+            try:
+                with guard.check_part(output, part.path) as checked:
+                    stamp = removal_guard.fingerprint(part.path, checked)
+                    if isinstance(plan, removal_guard.RemovalList):
+                        _ = plan.add_checked_part(checked, output, part.size, part.kind.value, stamp)
+            except (OSError, removal_guard.Refused) as error:
+                print(f"kept {str(part.path)!r}: {removal_guard.single_line(error)}")
+                continue
+            print(f"listed for removal: {part.path} (sweep, {part.kind.value}, {gib(part.size)})")
+            listed += 1
+    return listed
+
+
+PART_REASONS = frozenset(kind.value for kind in target_leftovers.Kind)
+
+
+def remove_listed_part(row: removal_guard.ListedEntry, guard: removal_guard.RemovalGuard,
+                       ) -> removal_guard.Removed | removal_guard.Kept:
+    """Remove one listed target folder part under the lease and Cargo locks of its output."""
+    on_failure = SWEEP_NOTICES.get().record_failure
+    if row.reason not in PART_REASONS or not target_leftovers.names_part(row.path):
+        return removal_guard.Kept("the row names no target folder part")
+    with ExitStack() as locks:
+        checked = locks.enter_context(guard.check_part(row.anchor, row.path))
+        # A per-repository folder has one lease, the one its builds hold.
+        fixed = checked.form is removal_guard.Form.FIXED
+        lease = locks.enter_context(finished_output.form_folder_locks(row.anchor, children=not fixed))
+        checked.recheck()
+        if isinstance(lease, str):
+            return removal_guard.Kept(lease)
+        if reason := finished_output.form_folder_use(row.anchor, guard):
+            return removal_guard.Kept(reason)
+        # The rule runs again under the locks, so no build changes the newest unit or session meanwhile.
+        part = target_leftovers.locked_leftover(row.path)
+        if isinstance(part, str):
+            return removal_guard.Kept(part)
+        row.verify(checked)
+        account = finished_output.remove_checked_entry(checked, finished_output.LeasedCargoGroup.OUTPUT_PART)
+        extent: Literal["whole", "partial"] = "partial" if account.failures else "whole"
+        if account.removed and not finished_output.record_sweep_removal(
+                str(row.path), "leftover part", account.bytes, extent, time.time()):
+            if not account.failures:
+                return removal_guard.Removed("cannot save the removal in the build log")
+            detail = "cannot save the partial removal in the build log"
+            on_failure(row.path, finished_output.SweepFailure(finished_output.SweepFailureKind.INCOMPLETE_REMOVAL, detail))
+            return removal_guard.Kept(detail)
+        if account.failures or not account.removed:
+            on_failure(row.path, finished_output.SweepFailure(finished_output.SweepFailureKind.INCOMPLETE_REMOVAL))
+            return removal_guard.Kept("removal did not complete")
+        return removal_guard.Removed()
+
+
 def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.RemovalGuard,
                          ) -> removal_guard.Removed | removal_guard.Kept:
     on_failure = SWEEP_NOTICES.get().record_failure
     try:
+        if row.path != row.anchor:
+            return remove_listed_part(row, guard)
         # The guard checks the path template before the removal opens any folder.
         _ = guard.checked_location(row.path)
         with build_folders.authorized_removal_parent(row.path, root=guard.root) as parent:
@@ -5863,11 +5935,13 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
                 else finished_output.FinishedBuildFolders())
     worktree_rows = (finished_worktree_rows(plan) if isinstance(scope, finished_output.AllSweepFolders)
                      else finished_worktree_rows(plan, scope=scope))
+    outputs = (*finished.kept_outputs, *finished_output.fixed_build_folders(root)) if removal_guard.is_real_directory(root) else ()
+    parts = list_leftover_parts(tuple(dict.fromkeys(outputs)), plan)
     if not isinstance(plan, removal_guard.RemovalList):
         return 0
     listing = plan.publish()
     print(f"removal list: {listing}")
-    if not (finished.worktree_outputs or finished.numbered_copies or worktree_rows):
+    if not (finished.worktree_outputs or parts or finished.numbered_copies or worktree_rows):
         return 0
     if settings.text("removal.mode") != "remove":
         for copy in finished.numbered_copies:
@@ -5875,7 +5949,7 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
         return 0
     # The published list is the record of each removal, and it exists before the first removal.
     status = (removal_guard.remove_list(listing, hashlib.sha256(listing.read_bytes()).hexdigest())
-              if finished.worktree_outputs else 0)
+              if finished.worktree_outputs or parts else 0)
     # A removed worktree makes its build output finished; the next sweep removes that output.
     for row in worktree_rows:
         status |= remove_finished_worktree(row)

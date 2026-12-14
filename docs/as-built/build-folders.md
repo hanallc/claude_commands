@@ -361,6 +361,7 @@ The nightly sweep uses both hosts and all managed repositories. When the Mac is 
 With `removal.mode=report`, the sweep publishes the list and keeps every folder.
 The sweep sends the `build-folder-sweep-alerts` duty holder one keyed notice per folder that needs a person. It sends notices in report mode too.
 The duty holder also receives nightly sweep failures.
+A run that keeps the whole build root (`kept, not listed: <root>`) records a failure for the root. The second such run in a row sends one notice. A run whose checks list the root clears the count.
 A finished worktree with uncommitted work needs a person.
 An expired numbered copy needs a person when it has uncommitted work, commits outside `origin/main`, or ignored files that no tool makes again.
 The duty holder gets one notice for each such copy; the sweep prints its "kept" line on each run.
@@ -372,6 +373,24 @@ Unit homes, unstarted worktrees, active use, and work that awaits publication st
 Dry-run prints the assessment without publishing a list or sending a notice.
 The sweep lists worktree output `<build root>/<repo>/<unit>/<short name>` at once, with no cutoff, when `~/worktrees/<repo>` exists and `~/worktrees/<repo>/<unit>/<short name>` does not.
 A worktree that exists keeps its output, because the next phase of the unit builds there.
+For each output that stays whole, the sweep lists the target folder parts that no later build reads (`target_leftovers`, L2828):
+
+1. Kind 1: `deps/` and `.fingerprint/` of a profile whose newest build wrote `build/<package>/<hash>`. `examples/` stays.
+2. Kind 2: each finished incremental session older than the newest finished session of its crate folder. A `-working` session stays.
+
+A held Cargo lock keeps the parts of its profile with no notice.
+Each part row passes `removal_guard.RemovalGuard.check_part`: the output matches a form, and the walk to the part opens no link and crosses no mount.
+The row has the part as its path, the output as its anchor, the kind as its reason, and a fingerprint.
+In `remove` mode, `sweep.remove_listed_part` takes the output lease and its Cargo locks, and checks the use of the whole output.
+Under the locks it checks the part rule and the fingerprint again, then removes the part.
+The build log records each removal with the cause `leftover part`.
+`LeftoverPartProofTests` in `scripts/lint/test_sweep_finished.py` proves both modes in bubblewrap.
+A per-repository folder (`<build root>/<repo>/<machine>` for a machine with `forms.build.<machine>=per-repository`) stays whole, and the sweep lists only its parts.
+`finished_output.fixed_build_folders` names these folders. A folder in one of them is no worktree output.
+The guard accepts such a folder only as a part anchor (`Form.FIXED` in `check_part`). `check` refuses it, so no sweep removes the whole folder.
+A part of a fixed folder holds only the folder's own lease (`form_folder_locks(children=False)`). A build of the folder holds the same lease, so its parts stay.
+`FixedFolderPartProofTests` proves report mode, remove mode and a held build in bubblewrap.
+On the Mac, the use check reads only the Mac's own claims (`floor_claims.read_claims(local_only=True)`). The Mac sweep runs while natedev is offline.
 The sweep uses `finished_output.assess_whole_folder` to check finished folders and folders selected with `--target-dir`.
 `sweep.py hand-check <path>` runs the same checks on one path before a removal by hand, and removes nothing.
 For a kept target folder, it also lists the parts that no later build reads, from `target_leftovers` (`docs/as-built/removal-by-hand.md`, check 5).

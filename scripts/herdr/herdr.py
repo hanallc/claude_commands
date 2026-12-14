@@ -3444,11 +3444,9 @@ class Herdr:
             raise HerdrFailure(f"{pane}: {owner.reason}")
         if isinstance(owner, NoForegroundAgent):
             raise HerdrFailure(f"{pane}: expected one foreground agent process")
-        reader = _startup_process_reader(PROGRAM_TIMEOUT_SECONDS)
-        try:
-            process = reader.identity(owner.pid)
-        except _StartupProcessGone as error:
-            raise HerdrFailure(f"{pane}: {error}") from error
+        process = agent_process_identity(owner.pid)
+        if process is None:
+            raise HerdrFailure(f"{pane}: process {owner.pid}: exited")
         row = self.pane_row(pane)
         if isinstance(row, NoPane) or row.get("terminal_id") != terminal:
             raise HerdrFailure(f"{pane}: terminal changed before process selection", "wrong_target")
@@ -6377,6 +6375,14 @@ class _DarwinStartupProcesses:
 
 def _startup_process_reader(timeout: float | _ProcessReadDeadline = PROGRAM_TIMEOUT_SECONDS) -> _LinuxStartupProcesses | _DarwinStartupProcesses:
     return _DarwinStartupProcesses(timeout) if _platform() == "darwin" else _LinuxStartupProcesses()
+
+
+def agent_process_identity(pid: int) -> AgentProcessIdentity | None:
+    """Read the saved process identity format on Linux and macOS."""
+    try:
+        return _startup_process_reader(operation_deadline.remaining(PROGRAM_TIMEOUT_SECONDS)).identity(pid)
+    except (FileNotFoundError, ProcessLookupError, _StartupProcessGone):
+        return None
 
 
 def _track_startup_identity(tracked: set[AgentProcessIdentity], identity: AgentProcessIdentity) -> None:

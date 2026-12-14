@@ -255,8 +255,11 @@ class ClaimSnapshot:
             return UnknownClaimHolder()
 
 
-def read_claims(timeout: float, *, mirror_host: str = "") -> ClaimSnapshot:
-    """Read each required claim source before the deadline."""
+def read_claims(timeout: float, *, mirror_host: str = "", local_only: bool = False) -> ClaimSnapshot:
+    """Read each required claim source before the deadline.
+
+    With local_only, read only this machine's claims: a Mac sweep runs while natedev is offline (L2828 part 6).
+    """
     from scripts.agents import worker_lifecycle
     from scripts.buildlog.store import host_name
 
@@ -267,7 +270,7 @@ def read_claims(timeout: float, *, mirror_host: str = "") -> ClaimSnapshot:
     script = Path(__file__).resolve()
     commands = [[str(script.parents[1] / "lib/py"), str(script), "--serve"]]
     claim_host = "natedev"
-    if host_name() != claim_host or mirror_host not in ("localhost", claim_host):
+    if not local_only and (host_name() != claim_host or mirror_host not in ("localhost", claim_host)):
         remote_source = script.read_text().replace(
             "from __future__ import annotations",
             "from __future__ import annotations\n"

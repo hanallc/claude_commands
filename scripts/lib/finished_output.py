@@ -68,6 +68,7 @@ DAY_SECONDS = 86_400
 class SweepFailureKind(Enum):
     GUARD_REFUSAL = "the removal guard refused the folder"
     INCOMPLETE_REMOVAL = "removal did not complete"
+    ROOT_KEPT = "the sweep kept the whole build root"
 
 
 @dataclass(frozen=True)
@@ -78,6 +79,10 @@ class SweepFailure:
 
 def ignore_sweep_failure(_path: Path, _failure: SweepFailure) -> None:
     """Discard failure data when the caller makes no sweep notices."""
+
+
+def ignore_sweep_path(_path: Path) -> None:
+    """Discard path data when the caller makes no sweep notices."""
 
 
 @dataclass(frozen=True)
@@ -627,6 +632,7 @@ def removed_entry_account(entry: PendingUnlink, confirmed: bool) -> ConfirmedDel
 
 class LeasedCargoGroup(Enum):
     MAC_OUTPUT = "the caller holds the output locks for this group"
+    OUTPUT_PART = "the caller holds the output lease and Cargo locks for this part"
 
 
 def remove_checked_entry(checked: removal_guard.CheckedEntry,
@@ -668,6 +674,7 @@ def remove_checked_entry(checked: removal_guard.CheckedEntry,
 def record_sweep_removal(target: str,
                          cause: Literal[
                              "budget take", "floor take", "abandoned session", "finished worktree", "copy release",
+                             "leftover part",
                          ],
                          bytes_freed: int, extent: Literal["whole", "partial"], at: float) -> bool:
     """One build-log row per target take, including when stdout is discarded."""
@@ -688,11 +695,16 @@ def whole_folder_build_held(target: str) -> bool:
 @contextmanager
 def form_folder_locks(path: Path, *, reserve_name: bool = False,
                       parent: build_folders.AuthorizedRemovalParent | None = None,
+                      children: bool = True,
                       ) -> Generator[str | build_folders.FreeFolderRemovalLease]:
-    """Check leases, busy marks, and Cargo locks."""
+    """Check leases, busy marks, and Cargo locks.
+
+    Without children, hold only the folder's own lease: a per-repository folder never gives a removal lease to its
+    children, and a build of it holds that one lease.
+    """
     from scripts.lib import scratch
 
-    with build_folders.folder_removal_lease(path, children=True, wait=False,
+    with build_folders.folder_removal_lease(path, children=children, wait=False,
                                           parent=parent, transient_lock=reserve_name) as lease:
         if isinstance(lease, build_folders.RefusedRemovalLease):
             yield "the folder or a child holds a lease"
@@ -795,7 +807,8 @@ def form_folder_use(path: Path, guard: removal_guard.RemovalGuard,
     target = str(path)
     if platform == "darwin":
         settings = conf.read("mac_test")
-        claims = floor_claims.read_claims(settings.number("probe_timeout_s"))
+        # The Mac uses its own facts, so a sweep runs while natedev is offline.
+        claims = floor_claims.read_claims(settings.number("probe_timeout_s"), local_only=True)
         if path.relative_to(guard.root).parts[0] in claims.repositories or claims.holds(
                 target, floor_claims.mirror_local_path(MacMirrorRoot.read(settings).relative)):
             return "a Mac claim protects this folder"
@@ -1054,6 +1067,8 @@ class FinishedBuildFolders:
 
     worktree_outputs: tuple[Path, ...] = ()
     numbered_copies: tuple[FinishedNumberedCopy, ...] = ()
+    kept_outputs: tuple[Path, ...] = ()
+    """Outputs that stay whole. The sweep lists their target folder parts that no later build reads."""
 
 
 STAFF_HOME_OUTPUT = "an active staff home uses this output"
@@ -1350,10 +1365,15 @@ def unprotected_output_folders(paths: tuple[Path, ...], root: Path, *,
                                report_use: Collection[Path] = (),
                                report_checkouts: Mapping[Path, Path] | None = None,
                                ignore_unreadable: bool = False,
-                               read_runner_uses: Callable[[str, int], None] | None = None) -> tuple[Path, ...]:
+                               read_runner_uses: Callable[[str, int], None] | None = None,
+                               on_failure: Callable[[Path, SweepFailure], None] = ignore_sweep_failure,
+                               on_listed: Callable[[Path], None] = ignore_sweep_path,
+                               ) -> tuple[Path, ...]:
     """Keep staff home outputs and folders that a process uses.
 
     A folder in report_use, or a checkout location in report_checkouts, gets a "kept" line that names the process.
+    A check that keeps the whole root goes to on_failure, so a second run in a row sends one notice.
+    A run whose checks list the root calls on_listed, which clears that count.
     """
     from scripts.lint import tmp_sweep
 
@@ -1370,19 +1390,23 @@ def unprotected_output_folders(paths: tuple[Path, ...], root: Path, *,
     if not paths:
         return ()
     root = root.resolve()
+
+    def keep_root(reason: str) -> tuple[Path, ...]:
+        print(f"kept, not listed: {root} ({reason})", file=sys.stderr)
+        on_failure(root, SweepFailure(SweepFailureKind.ROOT_KEPT, reason))
+        return ()
+
     try:
         protected = {folder for home in staff_home_outputs(root) for folder in (home, *home.parents)}
     except (OSError, RuntimeError, ValueError) as error:
-        print(f"kept, not listed: {root} ({removal_guard.single_line(error)})", file=sys.stderr)
-        return ()
+        return keep_root(removal_guard.single_line(error))
     candidates = {resolved: path for path in paths if (resolved := path.resolve()) not in protected}
     if not candidates:
         return ()
 
     uses = tmp_sweep.removal_process_paths(str(root) + os.sep, read_runner_uses=read_runner_uses)
     if failure := _build_process_scan_failure(uses, ignore_unreadable=ignore_unreadable):
-        print(f"kept, not listed: {root} ({removal_guard.single_line(failure)})", file=sys.stderr)
-        return ()
+        return keep_root(removal_guard.single_line(failure))
     assert isinstance(uses, tmp_sweep.ProcessUsesKnown)
     for name, pid, how in uses.paths:
         location = Path(name)
@@ -1395,15 +1419,11 @@ def unprotected_output_folders(paths: tuple[Path, ...], root: Path, *,
         for location in tuple(candidates):
             use = mac_process_table_use(processes, location)
             if isinstance(use, BuildProcessScanUnavailable):
-                print(f"kept, not listed: {root} ({use.reason})", file=sys.stderr)
-                return ()
+                return keep_root(use.reason)
             if isinstance(use, TargetUse):
                 report(candidates.pop(location), f"pid {use.pid} {use.how}")
+    on_listed(root)
     return tuple(candidates.values())
-
-
-def ignore_sweep_path(_path: Path) -> None:
-    """Discard path data when the caller makes no sweep notices."""
 
 
 def ignore_kept_checkout(_path: Path, _reason: checkout_safety.WorktreeKeepReason) -> None:
@@ -1439,6 +1459,33 @@ def _numbered_copy_directories() -> checkout_safety.ProcessDirectoriesRead | che
     return checkout_safety.process_directories()
 
 
+def fixed_build_folders(root: Path) -> tuple[Path, ...]:
+    """Give each per-repository build folder under root, as <repo>/<machine> for a machine with that form.
+
+    Such a folder stays whole: the next build of its repository uses it. Only its unused parts can go.
+    """
+    try:
+        machines = build_folders.FixedFolderRemovalRules.read_for_root(root).fixed_machines
+    except (OSError, build_folders.RemovalTreeChanged, build_folders.InvalidFolderForm) as error:
+        print(f"no per-repository build folders read: {removal_guard.single_line(error)}", file=sys.stderr)
+        return ()
+    found: list[Path] = []
+    for repo in sorted(_folder_children(root)):
+        if (repo.name in build_folders.BUILD_ROOT_EXCEPTIONS or repo.name in removal_guard.PROTECTED_TOP
+                or repo.name.startswith("old-")):
+            continue
+        found.extend(repo / machine for machine in sorted(machines) if removal_guard.is_real_directory(repo / machine))
+    return tuple(found)
+
+
+def _folder_children(folder: Path) -> list[Path]:
+    try:
+        with os.scandir(folder) as entries:
+            return [Path(entry.path) for entry in entries if entry.is_dir(follow_symlinks=False)]
+    except OSError:
+        return []
+
+
 def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal_guard.ListMode,
                            cutoff: float, *, scope: SweepScope = ALL_SWEEP_FOLDERS,
                            on_assess: Callable[[Path], None] = ignore_sweep_path,
@@ -1465,11 +1512,14 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
 
     if isinstance(scope, AllSweepFolders):
         records = build_folders.numbered_copy_records()
-        forms = build_folders.form_folders(root, removal_guard.PROTECTED_TOP)
+        forms = tuple(build_folders.form_folders(root, removal_guard.PROTECTED_TOP))
     else:
         units = tuple(scoped_build_units(root, scope))
         records = saved_copy_removals(units)
-        forms = build_folders.repository_folder_forms(root / scope.word) if units else ()
+        forms = tuple(build_folders.repository_folder_forms(root / scope.word)) if units else ()
+    # A per-repository folder stays whole, so a folder in it is no worktree output. Only its parts can go.
+    fixed = frozenset(fixed_build_folders(root))
+    forms = tuple((path, form) for path, form in forms if path.parent not in fixed)
     saved: dict[Path, tuple[Path, ...]] = {}
     for record in records:
         if isinstance(record, build_folders.NumberedCopyRemovalPending):
@@ -1507,6 +1557,7 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
         (*old, *finished, *sorted(saved_locations)), root, report_use=frozenset(finished),
         report_checkouts=copy_locations, ignore_unreadable=True,
         read_runner_uses=partial(_record_runner_use, owners, runner_uses) if finished else None,
+        on_failure=on_failure, on_listed=on_assess,
     ))
     copy_paths: set[Path] = set()
     for path, locations in saved.items():
@@ -1544,7 +1595,9 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
                 assess_whole_folder(
                     guard, path, plan, FINISHED_REASON, runner_uses, check_use=check_use, on_failure=on_failure,
                 )
-    return FinishedBuildFolders(tuple(finished), tuple(FinishedNumberedCopy(path) for path in sorted(copy_paths)))
+    whole = {*finished, *copy_paths, *saved, *saved_locations}
+    kept = tuple(path for path, _ in forms if path not in whole)
+    return FinishedBuildFolders(tuple(finished), tuple(FinishedNumberedCopy(path) for path in sorted(copy_paths)), kept)
 
 
 def list_copy(plan: removal_guard.RemovalList | removal_guard.ListMode, path: Path, root: Path, reason: str, *,

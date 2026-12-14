@@ -92,6 +92,17 @@ class TargetLeftoverTests(unittest.TestCase):
         self.assertEqual(target_leftovers.typed_leftover(self.profile / "deps"),
                          f"a build holds {self.profile / '.cargo-lock'}")
 
+    def test_the_lock_holder_reads_the_part_again(self) -> None:
+        self.old_layout(1000)
+        self.new_layout(2000)
+        fd = os.open(self.profile / ".cargo-lock", os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        part = target_leftovers.locked_leftover(self.profile / "deps")
+        assert not isinstance(part, str)
+        self.assertEqual((part.path, part.kind), (self.profile / "deps", Kind.OLD_LAYOUT))
+        self.assertIsInstance(target_leftovers.locked_leftover(self.profile / "examples"), str)
+
 
 if __name__ == "__main__":
     _ = unittest.main()
