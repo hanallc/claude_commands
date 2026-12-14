@@ -5,7 +5,8 @@ build-dir set writes build/<package>/<hash>/ instead. The parts are listed only 
 newest old-layout entry is older than the newest new-layout unit, so no build with an
 older toolchain still writes them. examples/ stays: Cargo still copies example binaries there.
 Kind 2 is each finished incremental session older than the newest finished session of its crate folder.
-The list removes nothing. The owner confirms each part, and the removal is by hand.
+The unused-folder sweep lists each part through the removal guard. With removal.mode=remove it removes
+each listed part under the Cargo locks of its output.
 """
 
 from __future__ import annotations
@@ -61,16 +62,26 @@ def names_part(path: Path) -> bool:
 
 def typed_leftover(path: Path) -> Leftover | str:
     """Give the leftover that a typed path names, or the reason that the path is not one."""
+    if not names_part(path):
+        return "the path is no target folder part"
+    if busy := busy_lock(part_profile(path)):
+        return busy
+    return locked_leftover(path)
+
+
+def part_profile(path: Path) -> Path:
+    """Give the profile folder of a path that names_part accepts."""
+    return path.parent if path.name in OLD_LAYOUT_DIRS else path.parent.parent.parent
+
+
+def locked_leftover(path: Path) -> Leftover | str:
+    """Give the leftover that a typed path names while the caller holds the Cargo locks of its profile."""
     if path.name in OLD_LAYOUT_DIRS:
-        profile = path.parent
-        parts = old_layout(profile)
+        parts = old_layout(path.parent)
     elif path.parent.parent.name == finished_output.INCREMENTAL_DIR:
-        profile = path.parent.parent.parent
         parts = older_sessions(path.parent)
     else:
         return "the path is no target folder part"
-    if busy := busy_lock(profile):
-        return busy
     return next((part for part in parts if part.path == path), "the newest build still reads this part")
 
 
