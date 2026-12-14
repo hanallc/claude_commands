@@ -4402,14 +4402,6 @@ def pane_foreground(place: HerdrPlace, info: dict[str, object]) -> ForegroundPan
         holders = tuple(process for process in processes
                         if process.pid != shell or process.command.lstrip("-") not in shell_programs)
         if group == shell and len(processes) == 1 and not holders:
-            if _platform() == "linux":
-                arguments = observed[0][1]
-                if isinstance(arguments, _MissingForegroundArguments):
-                    return PaneShellNotProvedIdle(place, arguments.reason(), shell)
-                command = Path(arguments[0]).name.lstrip("-")
-                if command not in shell_programs:
-                    return PaneWithNonAgentForeground(place, "no foreground agent", shell,
-                                                      (NonAgentForegroundProcess(shell, command),))
             return ObservedEmpty(place, shell)
         if holders:
             return PaneWithNonAgentForeground(place, "no foreground agent", shell, holders)

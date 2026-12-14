@@ -755,14 +755,19 @@ class NativePaneSessionTests(StaffTestCase):
         shell = 998070
         info = {"shell_pid": shell, "foreground_process_group_id": shell}
         process = {"pid": shell, "argv": ["zsh"]}
+        named_shell: dict[str, object] = {**info, "foreground_processes": [{**process, "name": "zsh"}]}
+        proc = self.root / "proc"
         with patch.dict(os.environ, {"HERDR_PLATFORM": "linux"}):
-            foreground_test_support.write_argv(self.root / "proc", shell, ["zsh"])
+            foreground_test_support.write_argv(proc, shell, ["zsh"])
             self.assertEqual(herdr.pane_foreground(place, {**info, "foreground_processes": [process]}),
                              herdr.ObservedEmpty(place, shell))
-            foreground_test_support.write_argv(self.root / "proc", shell, ["vim"])
+            foreground_test_support.write_argv(proc, shell, ["vim"])
             for processes in ([], [process], [{**process, "pid": shell + 1}]):
                 evidence = herdr.pane_foreground(place, {**info, "foreground_processes": processes})
                 self.assertIsInstance(evidence, herdr.UnknownPaneOwner)
+            self.assertEqual(herdr.pane_foreground(place, named_shell), herdr.ObservedEmpty(place, shell))
+            (proc / str(shell) / "cmdline").unlink()
+            self.assertEqual(herdr.pane_foreground(place, named_shell), herdr.ObservedEmpty(place, shell))
 
     def test_foreground_process_without_argv_does_not_hide_the_agent(self) -> None:
         identity = fixture_runtime_id("foreground-agent")
