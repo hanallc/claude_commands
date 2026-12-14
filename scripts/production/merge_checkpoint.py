@@ -202,7 +202,8 @@ from scripts.production.gate_modules import GateRefused
 from scripts.production.investigation import ListDestination
 from scripts.production.land_queue import BlockingCause as BlockingCause, FiledBlockingItem
 from scripts.worktree import worktree_records, worktrees
-from scripts.lib import land_main, main_publish, main_push_lock, origin_deletion, process_group, process_stop, scratch, waiting_rows
+from scripts.lib import land_main, main_publish, main_push_lock, origin_deletion, process_group, process_stop, scratch, ssh_connect
+from scripts.lib import waiting_rows
 from scripts.lib.main_push_lock import merge_lock
 from scripts.lib.main_sync import IN_PROGRESS
 from scripts.production.showrunners import owner_for
@@ -429,6 +430,8 @@ def local_git(checkout: Path, *args: str, input_text: str | None = None) -> subp
 
 def good(result: subprocess.CompletedProcess[str], step: str) -> str:
     if result.returncode:
+        if ssh_connect.connect_failed(result.stderr):
+            raise checkpoint_gate.OriginUnreachable(step, failure_detail(result))
         raise checkpoint_gate.Stop(step, "failed", failure_detail(result),
                    "the showrunner will inspect the failed command")
     return result.stdout.strip()
@@ -5743,6 +5746,7 @@ def run_batch(requests: tuple[MergeRequest, ...], *, group_id: str | None = None
     _refuse_started_group_change(batch, group)
     refused = False
     try:
+        land_queue.clear_rerun(group.group_id)
         rows = group.intent_inputs().rows
         land_runs.update_landing([row.commit for row in rows], [f"{row.unit} {row.phase}" for row in rows],
                                  group_id=group.group_id)
@@ -5756,6 +5760,8 @@ def run_batch(requests: tuple[MergeRequest, ...], *, group_id: str | None = None
     except (BatchStopped, OSError, ValueError, Refusal, staff.StaffRefused, checkpoint_gate.Stop) as error:
         if isinstance(error, BatchStopped):
             return finish_stopped_batch(tuple(batch.requests.values()), group_id=group.group_id)
+        if isinstance(error, checkpoint_gate.OriginUnreachable):
+            return report_unreachable_group(group.group_id, error)
         refused = isinstance(error, (Refusal, ValueError, staff.StaffRefused, staff.StaffUnreadable, _GroupItemBlocked))
         latest = merge_group_record.load(group.group_id)
         stop = error if isinstance(error, checkpoint_gate.Stop) else checkpoint_gate.Stop(
@@ -5764,6 +5770,26 @@ def run_batch(requests: tuple[MergeRequest, ...], *, group_id: str | None = None
     finally:
         if group_id is None or refused:
             land_queue.release_group(group.group_id, refused=refused)
+
+
+def report_unreachable_group(group_id: str, error: checkpoint_gate.OriginUnreachable) -> int:
+    """Keep the group open, and make the next claim-group return it (List 2831).
+
+    A DNS fault failed a group push (Dec 14). The stop told the units that the showrunner would inspect it, and
+    the relay of the run result timed out, so nothing ran the group again. Now the units get no notice and no
+    failed result, and the next line pass runs the group with no hand step.
+    """
+    detail = error.detail.replace("\n", "; ")
+    try:
+        land_queue.request_rerun(group_id)
+    except OSError as rerun_error:
+        checkpoint_gate.report(error.step, error.state, f"{detail}; no connection opened, so nothing was sent. "
+                               + f"The rerun request failed ({rerun_error}): run land_queue.py run-group {group_id} again")
+        return 1
+    checkpoint_gate.report(error.step, error.state,
+                           f"{detail}; no connection opened, so nothing was sent. Group {group_id} stays open: "
+                           + "the next claim-group returns it")
+    return 1
 
 
 def hold_for_drop_result(record: BatchResumeRecord, owner: MergeRequest, error: str) -> int:

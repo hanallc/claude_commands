@@ -49,7 +49,7 @@ from scripts.build_targets.gate_targets import (
     SSH_CONNECT_TIMEOUT_SECONDS as SSH_CONNECT_TIMEOUT_SECONDS, SSH_OPTIONS as SSH_OPTIONS,
 )
 from scripts.buildlog import machine_facts, sample as machine_sample, store
-from scripts.lib import atomic_file, build_copies, build_folders, conf, git_exclude, process_group, process_start
+from scripts.lib import atomic_file, build_copies, build_folders, conf, git_exclude, process_group, process_start, ssh_connect
 from scripts.lib.process_stat import PROC_ROOT
 from scripts.mac_test import claim_state, eligibility
 from scripts.mac_test.claim_state import (
@@ -84,13 +84,6 @@ INNER_CONNECT_STATUS = 254
 GUEST_ACCEPTED = 'mac-linux command accepted'
 INNER_CONNECT_ERROR = re.compile(
     r'ssh: connect to host [^\s]+ port [0-9]+: Connection (?:reset by peer|refused)\r?\n?')
-SSH_CONNECT_ERROR = re.compile(
-    r'^ssh: (?:connect to host \S+ port [0-9]+: |Could not resolve hostname )'
-    + r'|^(?:Connection timed out during banner exchange'
-    + r'|(?:banner exchange: Connection to \S+ port [0-9]+: |kex_exchange_identification: (?:(?:read|write): )?)'
-    + r'(?:Broken pipe|Operation timed out|Connection (?:closed by remote host|reset by peer|timed out)))\r?$',
-    re.MULTILINE,
-)
 # Allow time for setup, cleanup, and result transfer.
 TRANSFER_ALLOWANCE_SECONDS = 120
 GUEST_REF_TIMEOUT_SECONDS = 30
@@ -797,7 +790,7 @@ def run_guest_ssh(command: tuple[str, ...], timeout: float, *,
 
 def ssh_could_not_connect(reply: subprocess.CompletedProcess[str]) -> bool:
     return (reply.returncode == 255 and not reply.stdout
-            and SSH_CONNECT_ERROR.search(reply.stderr) is not None)
+            and ssh_connect.connect_failed(reply.stderr))
 
 
 def record_guest_probe_failure(error: BaseException, *, wait_for_result_lock: bool = True) -> None:

@@ -174,6 +174,8 @@ def push_integration(source: Path, tip: str, branch: str, *, run_push: PushComma
         raise stop("push", error) from error
     try:
         _push_exact(source, tip, destination, run_push)
+    except checkpoint_gate.OriginUnreachable:
+        raise
     except checkpoint_gate.Stop as error:
         raise checkpoint_gate.Stop("push", error.state, error.detail, "repair the integration push and retry") from error
 
