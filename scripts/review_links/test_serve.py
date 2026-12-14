@@ -21382,6 +21382,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
 
             reviewer = fixture_member("test_worker", name=job_name, parent=director.id)
             reviewer = staff.set_worker_role(reviewer.id, staff.KnownWorkerRole("astra-reviewer"))
+            self.assertEqual(reviewer.kind, "test_worker")
             running_model = accounts.ObservedSessionModel("claude-fable-fixture", "high")
             home = self.root / ".claude1"
             identity = reviewer.current_session
@@ -21402,9 +21403,10 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                   patch.dict(os.environ, {"AGENT_NOTES_DIR": str(self.root / "agents")})):
                 running = self.request(f"{accounts_page.PAGE_PATH}?view=move-form")
             self.assertEqual(running.status, 200)
-            running_cell = (f'id="model-count-{running_model.model}-{running_model.effort}-reviewer" tabindex="0"'
-                            + f' aria-label="1: {reviewer.name}"')
-            self.assertIn(running_cell.encode(), running.body)
+            self.assertIn(b'id="role-count-test_worker-busy" tabindex="0" aria-label="1: claude1: 1"', running.body)
+            for role in ("reviewer", "workers"):
+                self.assertNotIn(f'id="model-count-{running_model.model}-{running_model.effort}-{role}"'.encode(),
+                                 running.body)
 
             remove = self.accounts_move_preview(member_scope, {"remove_override": True})
             status, saved_remove = self.accounts_move_post(remove)

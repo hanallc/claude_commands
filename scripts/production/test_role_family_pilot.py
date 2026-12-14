@@ -236,20 +236,21 @@ status.accounts.age_limit_seconds=45
             (ordinary, "test_worker", accounts.ObservedSessionModel("gpt-6.2-sol", "high")),
             move_form=True,
         )
-        self.assert_model(page, designer, design.settings.model, design.settings.effort, "designer")
-        self.assert_model(page, reviewer, "claude-sonnet-fixture", review.settings.effort, "reviewer")
-        self.assertNotIn('id="model-count-gpt-6.2-astra-xhigh-workers"', page)
-        self.assertNotIn('id="model-count-claude-sonnet-fixture-medium-workers"', page)
         after = self.accounts_page(
             (reviewer, "workers", accounts.ObservedSessionModel("claude-sonnet-fixture", review.settings.effort)),
             (ordinary, "test_worker", accounts.ObservedSessionModel("gpt-6.2-sol", "high")),
             move_form=True,
         )
-        self.assertNotIn('data-model-sort="designer"', after)
-        self.assert_model(after, reviewer, "claude-sonnet-fixture", review.settings.effort, "reviewer")
-        for markup in (page, after):
-            self.assertIn('id="role-count-test_worker-busy" tabindex="0" aria-label="1: codex2: 1"', markup)
-            self.assertNotIn('id="model-count-gpt-6.2-sol-high-workers"', markup)
+        for markup, codex_busy in ((page, 2), (after, 1)):
+            _, label, rest = markup.partition('aria-label="test_worker busy sessions, last 24 hours"')
+            self.assertTrue(label)
+            details = "</tr>".join(rest.split("</tr>", 3)[1:3])
+            for account, busy in (("codex2", codex_busy), ("claude1", 1)):
+                self.assertRegex(details, rf'>{account}</span></td><td[^>]*>[^\n]*?</td><td class="right">{busy}</td>')
+            self.assertNotIn('data-model-sort="designer"', markup)
+            self.assertNotIn('data-model-sort="reviewer"', markup)
+            for model in ("gpt-6.2-astra-xhigh", "claude-sonnet-fixture-medium", "gpt-6.2-sol-high"):
+                self.assertNotIn(f'id="model-count-{model}-workers"', markup)
 
     def document_worker(self, name: str, role: staff.WorkerRole, family: staff.NativeFamily, home: Path) -> staff.StaffRow:
         return staff.StaffRow(staff.StaffId(str(uuid4())), "test_worker", f"i1716-pilot-{name}", staff.ReportsTo(self.unit.id),
