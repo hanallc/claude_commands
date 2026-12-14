@@ -6183,8 +6183,8 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertIn("The patch is ready. The capture waits for the queue.", saved)
         self.assertIn(worker.END_WITHOUT_DONE, saved)
 
-    def failed_turn_after_result(self, final: str) -> tuple[staff.StaffRow, str]:
-        """Open a pass whose worker took a result, and whose turn then ended with an error (List 2840)."""
+    def failed_turn_after_result(self, final: str, run_ids: tuple[str, ...] = ("late-result",)) -> tuple[staff.StaffRow, str]:
+        """Open a pass whose worker took results, and whose turn then ended with an error (List 2840)."""
         self.agent.without_done = True
         self.agent.final = final
         self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
@@ -6194,16 +6194,17 @@ class WorkerCommandTests(unittest.TestCase):
         assert isinstance(backend, staff.CodexBackend)
         source = worker_admission.transcript_source(row, backend)
         instance = str(worker_panes.worker_pass(row, self.run_dir)["instance_id"])
-        path, record = self.detached_record(row, "late-result")
-        submitted_at = time.time()
-        # The usual order: the result completion settled before the turn failed.
-        record.update(pane_dispatch_id=instance, exit_code=0, delivery="already delivered: late-result",
-                      delivered_at=submitted_at)
-        _ = Path(record["log"]).write_text("private verification passed\n")
-        atomic_file.write_text_atomic(path, json.dumps({**record, "worker_result_attempt": {
-            "session": str(row.current_session), "submitted_at": submitted_at,
-            "transcript_path": str(source), "transcript_identity": file_lock.device_key(source)}}))
-        self.agent.append(pane, "user", "Detached run: late-result\nResult: PASS")
+        for run_id in run_ids:
+            path, record = self.detached_record(row, run_id)
+            submitted_at = time.time()
+            # The usual order: the result completion settled before the turn failed.
+            record.update(pane_dispatch_id=instance, exit_code=0, delivery=f"already delivered: {run_id}",
+                          delivered_at=submitted_at)
+            _ = Path(record["log"]).write_text("private verification passed\n")
+            atomic_file.write_text_atomic(path, json.dumps({**record, "worker_result_attempt": {
+                "session": str(row.current_session), "submitted_at": submitted_at,
+                "transcript_path": str(source), "transcript_identity": file_lock.device_key(source)}}))
+            self.agent.append(pane, "user", f"Detached run: {run_id}\nResult: PASS")
         self.agent.append_codex_record(pane, {"timestamp": datetime.now(timezone.utc).isoformat(), "type": "event_msg",
             "payload": {"type": "task_complete", "last_agent_message": None,
                         "error": {"message": "This content was flagged. " + "x" * 400}}})
@@ -6229,6 +6230,19 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertIn(str(self.reply), output)
         self.assertEqual(progress_history.pass_for_finalization(self.run_dir, instance)["status"], "canceled")
         return self.reply.read_text(), notices
+
+    def test_one_transcript_read_serves_all_failed_turn_results(self) -> None:
+        row, _ = self.failed_turn_after_result("The work is complete.", ("first-result", "second-result"))
+        instance = str(worker_panes.worker_pass(row, self.run_dir)["instance_id"])
+        with (self.director_notices() as notices,
+              patch.object(worker_panes, "transcript_turn_events", wraps=worker_panes.transcript_turn_events) as reads):
+            detached_runs.report_failed_turns(self.run_dir, row, instance)
+        self.assertEqual(sorted(key for key, _ in notices),
+                         ["detached-turn-failed:first-result", "detached-turn-failed:second-result"])
+        self.assertEqual(reads.call_count, 1)
+        with patch.object(worker_panes, "transcript_turn_events", wraps=worker_panes.transcript_turn_events) as reads:
+            self.assertIsInstance(self.receipt(row.name), worker.DispatchSubmitted)
+        self.assertEqual(reads.call_count, 1)
 
     def test_the_turn_end_of_a_failed_turn_tells_the_director(self) -> None:
         row, _ = self.failed_turn_after_result("The work is complete.")
