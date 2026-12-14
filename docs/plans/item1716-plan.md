@@ -476,6 +476,8 @@ Phase 5 connects the endpoint and its recovery. This phase changes the live page
 
 ### Phase 13 — Give test kinds their own accounts  · status: todo
 
+**Merge rule:** Merges together with Phases 12 and 14. Until Phase 12, `i1716-` rows sit in the live groups, so a test refusal can fail a live group move or director restart.
+
 #### Work Order
 
 **Goal:** A test role uses only the test account route. The live routes do not change.
