@@ -4320,7 +4320,8 @@ class WorkerCommandTests(unittest.TestCase):
                 atomic_file.write_text_atomic(path, json.dumps(record))
                 supervisors.append(supervisor)
 
-            self.agent.during_prompt = start_run
+            # Only prompts inside this stack start a supervisor; the stack waits for each one.
+            _ = processes.enter_context(patch.object(self.agent, "during_prompt", new=start_run))
             self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
             active = progress_history.active_dispatch(opened.row.id, self.run_dir)
             self.assertIsInstance(self.receipt(), worker.DispatchWaitingForRuns)
@@ -5072,7 +5073,8 @@ class WorkerCommandTests(unittest.TestCase):
                 assert supervisor.stdin is not None
                 _ = processes.callback(supervisor.stdin.close)
 
-            self.agent.during_prompt = start_run
+            # Only prompts inside this stack start a supervisor; the stack waits for each one.
+            _ = processes.enter_context(patch.object(self.agent, "during_prompt", new=start_run))
             self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
             self.assertEqual(self.finish(), turn_end.TurnOutcome.WAITING_ON_RUNS)
         row = opened.row
