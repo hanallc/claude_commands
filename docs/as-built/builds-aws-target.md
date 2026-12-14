@@ -524,7 +524,8 @@ A capacity refusal uses `excluded_notice_seconds`.
 
 The queue checks slot availability and daily spending room before it grants AWS.
 The availability and spending checks use `GateSpendingReader`.
-The availability spending preview holds the ledger and journal locks while it reads and checks its spending snapshot.
+The availability spending preview reads and prices its snapshot before it takes the ledger and journal locks.
+Under those locks, it checks the input versions and saves any limit notice for the older ledger format.
 
 Each check runs in a child process of the admission service (`scripts/build_queue/scaler_reading.py`).
 A child without an answer within `api_timeout_s` ends, and the check shows "the AWS child process gave no answer in N s".
@@ -868,7 +869,7 @@ The publisher reads a version 1 or 2 ledger as one JSON document because it hold
 `CostLedger.migrate_gate_start_copy` reads a legacy ledger and its pricing inputs from a source folder.
 It publishes both files together in a new scratch folder after it checks that the source revision still matches.
 It keeps the original booking facts and uses the saved pricing inputs to calculate the spending totals.
-For a migrated ledger, admission reads ended bookings under both spending locks.
+For a migrated ledger, the queue spending check reads ended bookings under both spending locks.
 It adds their charges in the version 2 order to preserve the same Decimal rounding.
 The backup stages the ledger before it takes an SQLite snapshot of the history.
 Backup and restore check that the snapshot contains the ledger's ended bookings.
@@ -883,7 +884,7 @@ Launch counts affect pricing when a closed booking uses a share of billed S3 cos
 The worker takes `cloud-gate-launches.lock` before it takes `cost-ledger.lock`.
 If the ledger lock is busy, the worker releases the launch journal lock before it waits.
 Refresh, cleanup, reserve, both booking rechecks, and account pricing hold both locks through the spending decision and publication.
-Availability and queue admission hold both locks from the spending snapshot through the spending decision.
+The queue spending check holds both locks from the spending snapshot through the spending decision.
 Staging holds the source and target locks while it reads and publishes the staged record.
 The worker releases both locks before it delivers notices or sends the AWS launch request.
 The launch journal lock protects launch appends and Spot snapshot replacements.
