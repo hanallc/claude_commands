@@ -472,6 +472,10 @@ Phase 5 connects the endpoint and its recovery. This phase changes the live page
 4. A place that selects a real group (`kind == "unit"`, `"showrunner"`, `"producer"`, `"worker"`) keeps the real kind. It never reads `base_kind`.
 5. gomez's `agents prune-test-state` and the L2451 retire cleanup select test roles by the test kinds, not by the `i1716-` name start (brain, Dec 14 20:54 HKT).
 
+6. Update the tests that make `i1716-` rows to use the test kinds (was Phase 15: the kind change breaks them at once, so they ship in this phase).
+
+**Workers:** 2 writers. `impl` owns `scripts/accounts`, `scripts/agents`, `scripts/herdr`, `scripts/lib`. `impl3` owns every other folder.
+
 **Acceptance gate:** Run the affected gate.
 
 ### Phase 13 — Give test kinds their own accounts  · status: todo
@@ -509,15 +513,7 @@ Phase 5 connects the endpoint and its recovery. This phase changes the live page
 
 **Acceptance gate:** One test for each path in specs 1–4, and the affected gate.
 
-### Phase 15 — Update the tests to test kinds  · status: todo
-
-**Depends on:** Phase 12
-
-#### Work Order
-
-**Goal:** The 63 test files that use `i1716-` names make their rows with the test kinds.
-
-**Acceptance gate:** Run the affected gate.
+### Phase 15 — Update the tests to test kinds  · status: merged into Phase 12
 
 ## Sequencing
 
