@@ -216,8 +216,6 @@ class PaneWorld(herdr.Herdr):
         fixture_session(row.current_session, staff.ClaudeBackend() if family == "claude" else
                         staff.CodexBackend(Path(os.environ["CODEX_HOME"])))
         self.used_panes.add(pane)
-        if family == "codex":
-            _ = self.screens.setdefault(pane, CODEX_EMPTY_INPUT_SCREEN)
         previous = [identity for identity, value in self.locations.items() if value["tab_id"] == tab]
         self.locations[pane] = {"pane_id": pane, "terminal_id": terminal or "terminal-" + pane,
                                 "workspace_id": workspace, "tab_id": tab, "label": label or row.name,
@@ -571,7 +569,10 @@ class PaneWorld(herdr.Herdr):
         if arguments[:2] == ("pane", "close"):
             self.remove_pane(arguments[2])
         elif arguments[:2] == ("pane", "read"):
-            return self.screens.get(arguments[2], "")
+            pane = arguments[2]
+            if pane in self.screens:
+                return self.screens[pane]
+            return CODEX_EMPTY_INPUT_SCREEN if pane in self.foreground and self.foreground[pane][1] == "codex" else ""
         elif arguments[:2] == ("agent", "prompt") and arguments[2] in self.foreground:
             pane = arguments[2]
             if arguments[3] == "/quit":

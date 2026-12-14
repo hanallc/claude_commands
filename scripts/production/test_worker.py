@@ -269,8 +269,8 @@ class DispatchAgent:
             self.error = ""
             self.fixture.world.locations[pane]["agent_status"] = "working"
 
-        def question_input(pane: str) -> herdr.ComposerInput | herdr.NoComposer:
-            return herdr.ComposerInput(self.answer_inputs.get(pane, "")) if pane in self.questions else composer(pane)
+        def question_input(pane: str, *, codex: bool = False) -> herdr.ComposerInput | herdr.NoComposer:
+            return herdr.ComposerInput(self.answer_inputs.get(pane, "")) if pane in self.questions else composer(pane, codex=codex)
 
         def command(*arguments: str, deadline: float = math.inf) -> str:
             if arguments[:2] == ("agent", "prompt"):
