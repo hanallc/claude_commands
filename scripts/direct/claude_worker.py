@@ -23,7 +23,7 @@ from scripts.lib import agent_program, conf, models_registry, nix_env, session_f
 from scripts.lib.transcripts import open_transcript
 from scripts.message import send_result, session_send, sessions
 from scripts.production import staff, worker_admission
-from scripts.production.development_roles import is_test_kind, is_test_role
+from scripts.production.development_roles import is_test_role
 from scripts.usage import agents_log
 
 
@@ -167,14 +167,11 @@ def _prepare_launch(turn: ClaudeTurn, environment: dict[str, str], *,
     try:
         if isinstance(member, str):
             try:
-                found = staff.local_snapshot().by_id(member)
+                member = staff.local_snapshot().by_id(member) or member
             except staff.StaffAbsent:
-                found = None
-            if found is not None and is_test_kind(found.kind):
-                member = found
-            test_role = is_test_kind(found.kind) if found is not None else is_test_role(turn.name)
-        else:
-            test_role = is_test_kind(member.kind) if isinstance(member, staff.StaffRow) else is_test_role(turn.name)
+                pass
+        test_role = (member.kind == "test_worker" if isinstance(member, staff.StaffRow)
+                     else isinstance(member, member_launch.LaunchWithoutStaff) and is_test_role(turn.name))
         if isinstance(role, staff.KnownWorkerRole):
             configuration = models_registry.launch_snapshot(environment)
             configured = member_launch.worker_launch(role.value, "claude", member=member, name=turn.name,
@@ -222,12 +219,13 @@ def _prepare_launch(turn: ClaudeTurn, environment: dict[str, str], *,
     return PreparedClaudeLaunch(model, environment, loaded, tuple(window), role, test_role)
 
 
-def prepare_launch(turn: ClaudeTurn) -> PreparedClaudeLaunch | NotDelivered:
+def prepare_launch(turn: ClaudeTurn, *, member: staff.StaffRow | None = None) -> PreparedClaudeLaunch | NotDelivered:
     """Read the launch configuration before assign writes its records."""
     with _environment(turn) as environment:
         try:
-            member = staff.StaffId(turn.staff_id) if turn.staff_id else member_launch.LAUNCH_WITHOUT_STAFF
-            return _prepare_launch(turn, environment, member=member)
+            owner = member if member is not None else (
+                staff.StaffId(turn.staff_id) if turn.staff_id else member_launch.LAUNCH_WITHOUT_STAFF)
+            return _prepare_launch(turn, environment, member=owner)
         except _LaunchFailed as error:
             return NotDelivered(error.code)
 

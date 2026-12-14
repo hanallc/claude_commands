@@ -36,6 +36,7 @@ from scripts.message import process_table
 from scripts.message import roster
 from scripts.message import session_send, sessions
 from scripts.production import session_staff, staff
+from scripts.production.development_roles import TEST_KINDS
 from scripts.production.staff_test_support import fixture_member, fixture_worker, isolated_staff_file, recorded_showrunner
 
 NO_SHOWRUNNER = roster.NoShowrunner()
@@ -450,16 +451,20 @@ class BroadcastTests(unittest.TestCase):
                 self.assertEqual({row.name for row in rows if broadcast.selects(group, row)}, expected)
 
     def test_staff_test_kind_excludes_a_stale_roster_role_from_broadcast(self) -> None:
-        identity = staff.StaffId(str(uuid4()))
-        member = staff.StaffRow(identity, "test_showrunner", "fixture-runner", staff.STAFF_ROOT,
-                                current_session=identity)
-        record = staff.StaffSnapshot((member,))
-        shown = replace(entry(member.name, f"session:{identity}", role="showrunner"), staff_address=f"staff:{identity}")
-        self.assertFalse(broadcast.selects(broadcast.Showrunners(), shown, membership=record))
-        self.assertFalse(broadcast.selects(broadcast.AllRoles(), shown, membership=record))
-        serialized = roster.RosterSnapshot(roster.Roster([replace(shown, test_role=True)], [])).encode()
-        received, = roster.RosterSnapshot.decode(serialized).result.entries
-        self.assertFalse(broadcast.selects(broadcast.AllRoles(), received))
+        stale_roles: tuple[roster.Role, ...] = ("freestanding", "showrunner", "unit director", "worker")
+        for kind, stale in zip(TEST_KINDS, stale_roles, strict=True):
+            with self.subTest(kind=kind):
+                identity = staff.StaffId(str(uuid4()))
+                member = staff.StaffRow(identity, kind, "fixture-renamed-member", staff.STAFF_ROOT,
+                                        current_session=identity)
+                record = staff.StaffSnapshot((member,))
+                shown = replace(entry(member.name, f"session:{identity}", role=stale), staff_address=f"staff:{identity}")
+                serialized = roster.RosterSnapshot(roster.Roster([replace(shown, role=kind)], [])).encode()
+                received, = roster.RosterSnapshot.decode(serialized).result.entries
+                for group in (broadcast.AllRoles(), broadcast.Producers(), broadcast.Showrunners(),
+                              broadcast.UnitDirectors(), broadcast.Workers(), broadcast.TopLevel(), broadcast.Agents()):
+                    self.assertFalse(broadcast.selects(group, shown, (identity,), membership=record))
+                    self.assertFalse(broadcast.selects(group, received, (identity,)))
 
     def test_delivery_prints_shown_name_beside_unchanged_address(self) -> None:
         worker = replace(self.rows[4], assignment=roster.WorkerAssignment("test", "/fixture/run", "test", "test"))
@@ -798,8 +803,9 @@ class BroadcastTests(unittest.TestCase):
                 by_name = {item.name: item for item in observed.entries}
                 self.assertIn(unit.name, list(by_name), observed.diagnostics)
                 for child in (local, legacy, other):
-                    self.assertTrue(by_name[child.name].test_role)
-                shown = replace(by_name[unit.name], role="unit director")
+                    self.assertEqual(by_name[child.name].role, "test_worker")
+                shown = by_name[unit.name]
+                self.assertEqual(shown.role, "test_unit")
                 self.rows = [shown, by_name[local.name]]
                 self.peer_rows = [replace(by_name[child.name], machine="mac") for child in (legacy, other)]
             finally:

@@ -807,6 +807,7 @@ class AccountsPageTests(unittest.TestCase):
             self.test_shared_move_form_previews_and_submits_accounts_and_profiles.__name__,
             self.test_live_astra_designer_appears_in_the_move_form_designer_column.__name__,
             self.test_move_form_classifies_live_workers_with_an_unreadable_claude_registry.__name__,
+            self.test_accounts_move_form_keeps_a_test_worker_out_of_the_live_workers_line.__name__,
             self.test_document_jobs_show_local_counts_and_names_independently_of_the_peer.__name__,
             self.test_served_profile_dialog_uses_the_shared_account_frame.__name__,
             self.test_pilot_model_search_fits_the_next_dialog.__name__,
@@ -7288,6 +7289,37 @@ window.fetch=async(path,options)=>{
             with self.subTest(source=source):
                 _ = models.write_text(profiles.format(effort="xhigh"), encoding="utf-8")
                 self.assert_document_job_counts_and_names(source)
+
+    def test_accounts_move_form_keeps_a_test_worker_out_of_the_live_workers_line(self) -> None:
+        live = staff.StaffRow(staff.StaffId(str(uuid4())), "worker", "fixture-live-worker", staff.STAFF_ROOT,
+                              current_session=staff.StaffId(str(uuid4())))
+        test = replace(live, id=staff.StaffId(str(uuid4())), kind="test_worker",
+                       name="fixture-renamed-test-worker", current_session=staff.StaffId(str(uuid4())))
+        model = accounts.ObservedSessionModel("gpt-6.2-astra", "xhigh")
+        home = self.review_root.parent / "codex1"
+        states: dict[str, session_state.SessionState] = {live.current_session: "busy", test.current_session: "paused"}
+        row = replace(status_row("codex1"), tool="codex", folder=str(home), roles=("workers",),
+                      selected_roles=("workers",), role_counts=(accounts.RoleSessionCounts(1, 0, 1, 0),),
+                      sessions=tuple(accounts.AccountSessionDocument(session=identity, state=state)
+                                     for identity, state in states.items()))
+        observed = accounts.LocalRoleSessions(
+            {(home, "workers"): states}, {}, (), (), (), False, frozenset(),
+            models={(home, member.current_session): model for member in (live, test)})
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, AT, local_sessions=observed)
+        with (patch.object(accounts, "read_status", return_value=reading),
+              patch.object(quota_state, "no_worker_mode", return_value=False)):
+            markup = accounts_page.page(document_jobs=staff.StaffSnapshot((live, test)), serve_move_form=True).decode()
+        roles = re.search(r'<table\b[^>]* aria-label="Roles">.*?</table>', markup, re.S)
+        assert roles is not None
+        rows = cast(list[str], re.findall(r'<tr\b[^>]*>.*?</tr>', roles[0], re.S))
+        live_row, = [line for line in rows if 'aria-label="workers busy sessions' in line]
+        test_row, = [line for line in rows if 'aria-label="test_worker busy sessions' in line]
+        self.assertNotIn(test.name, live_row)
+        self.assertIn(test.name, test_row)
+        models = re.search(r'<table\b[^>]* aria-label="Models">.*?</table>', markup, re.S)
+        assert models is not None
+        self.assertIn(f'aria-label="1: {live.name}"', models[0])
+        self.assertNotIn(test.name, models[0])
 
     def assert_document_job_counts_and_names(self, source: str) -> None:
         prefix = f"i1716-{uuid4().hex}-4"

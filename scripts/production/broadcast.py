@@ -40,7 +40,7 @@ from scripts.lib import atomic_file, names as display_names, peer_reach  # noqa:
 from scripts.message import send_result, session_send, sessions, unit_labels
 from scripts.message.review_hold import SessionMessageKind
 from scripts.production import staff
-from scripts.production.development_roles import is_test_kind, is_test_role
+from scripts.production.development_roles import TEST_KINDS, is_test_kind, is_test_role
 
 SEND = Path(os.environ.get("BROADCAST_SEND") or session_send.SEND_SCRIPT)
 RETRY_LINE = "Retry with: "
@@ -240,7 +240,7 @@ def _native_id(entry: roster.RosterEntry) -> str:
 
 def selects(group: BroadcastGroup, entry: roster.RosterEntry, producer_sessions: Collection[str] = (), *,
             membership: staff.StaffSnapshot | None = None) -> bool:
-    if entry.test_role:
+    if entry.role in TEST_KINDS or entry.test_role:
         return False
     if membership is not None:
         row = (membership.by_id(staff.StaffId(entry.staff_address.removeprefix("staff:")))

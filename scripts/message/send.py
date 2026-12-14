@@ -4591,7 +4591,7 @@ def _roster_worker_recipient(entry: roster.RosterEntry) -> SessionRecipient | Re
     from scripts.message import roster
 
     status, _, pane_id = entry.status.partition("; pane ")
-    if (entry.role != "worker" or roster.is_closed_worker(entry)
+    if (entry.role not in ("worker", "test_worker") or roster.is_closed_worker(entry)
             or status not in ("running", "working", "idle", "done", "unknown")):
         return RecipientLookupFailed(f"{entry.name}: the roster does not verify a running worker")
     if address := roster.native_session_address(entry):

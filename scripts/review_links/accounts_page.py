@@ -1582,22 +1582,21 @@ def _move_form_document_jobs(reading: accounts.StatusReading, record: staff.Staf
     jobs = observed.document_workers.copy()
     for row in reading.rows:
         folder = Path(row.folder).expanduser()
+        observed_workers = observed.counts.get((folder, "workers"), {})
         worker_states: dict[str, session_state.SessionState] = {
-            identity: state for identity, state in observed.counts.get((folder, "workers"), {}).items()
-            if identity in jobs or ((member := record.by_current_session(identity)) is not None
-                                    and member.kind == "test_worker")
+            identity: state for identity, state in observed_workers.items() if identity in jobs
         }
+        test_states = observed.counts.get((folder, "test_worker"), {}).copy()
         live_states: dict[str, session_state.SessionState] = {
             session["session"]: session["state"] for session in row.sessions
         }
-        for identity, state in (observed.counts.get((folder, "workers"), {}) | live_states).items():
+        for identity, state in (observed_workers | test_states | live_states).items():
             member = record.by_current_session(identity)
             if member is None or development_roles.base_kind(member.kind) != "worker":
                 continue
             test_worker = development_roles.is_test_kind(member.kind)
             if not test_worker and identity not in live_states:
                 continue
-            worker_states[identity] = state
             names[folder, identity] = member.name
             if not test_worker:
                 _ = models.pop((folder, identity), None)
@@ -1609,7 +1608,14 @@ def _move_form_document_jobs(reading: accounts.StatusReading, record: staff.Staf
                 role = member.role.value.removeprefix("astra-")
                 if role == "designer" or role == "reviewer":
                     jobs[identity] = accounts.DocumentJobSession(role, member.name)
+            if test_worker and identity not in jobs:
+                test_states[identity] = state
+            else:
+                worker_states[identity] = state
+                _ = test_states.pop(identity, None)
         counts[folder, "workers"] = worker_states
+        if test_states or (folder, "test_worker") in counts:
+            counts[folder, "test_worker"] = test_states
     return replace(observed, counts=counts, models=models, model_session_names=names, document_workers=jobs)
 
 
@@ -1626,12 +1632,14 @@ def _document_role_row(row: accounts.StatusRow, observed: accounts.LocalRoleSess
               for index in range(len(roles))]
     folder = Path(row.folder).expanduser()
     ordinary = observed.counts.get((folder, "workers"), {}).copy()
-    separated = {role: observed.counts[folder, role].copy() for role in DOCUMENT_ROLES
+    separate_roles = (*DOCUMENT_ROLES, *development_roles.TEST_KINDS)
+    separated = {role: observed.counts[folder, role].copy() for role in separate_roles
                  if (folder, role) in observed.counts}
     for identity, job in observed.document_workers.items():
         if identity in ordinary:
             separated.setdefault(job.role, {})[identity] = ordinary.pop(identity)
-    if separated and "workers" in roles:
+    if "workers" in roles and (any(role in separated for role in DOCUMENT_ROLES)
+                               or (folder, "workers") in observed.counts and "test_worker" in separated):
         separated["workers"] = ordinary
     for role in DOCUMENT_ROLES:
         legacy = f"astra-{role}"
@@ -1643,7 +1651,7 @@ def _document_role_row(row: accounts.StatusRow, observed: accounts.LocalRoleSess
         if role in separated:
             separated[role] = (observed.counts.get((folder, legacy), {})
                                | observed.counts.get((folder, role), {}) | separated[role])
-    for role in (*DOCUMENT_ROLES, "workers"):
+    for role in (*separate_roles, "workers"):
         if role not in separated:
             continue
         members = separated[role]

@@ -31,7 +31,7 @@ from scripts.lib.test_models_registry import write_registry
 from scripts.message import sessions
 from scripts.production import staff, worker_admission
 from scripts.usage import agents_log
-from scripts.production.staff_test_support import CHECKOUT, StaffTestCase, fixture_runtime_id, fixture_worker, transcript_fixture, stopped_worker_module
+from scripts.production.staff_test_support import CHECKOUT, StaffTestCase, fixture_member, fixture_runtime_id, fixture_worker, transcript_fixture, stopped_worker_module
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.socket_test_support import ShortUnixSocket
 from scripts.lib.transcript_test_support import compressed_copy
@@ -544,6 +544,30 @@ class NativeClaudeWorkerTests(StaffTestCase):
         self.assertEqual(started["account"], str(test_account))
         self.assertEqual(started["STAFF_ID"], "")
         self.assertTrue(self.fixture.sent.exists())
+
+    def test_existing_claude_worker_uses_its_staff_kind_for_the_account(self) -> None:
+        home = Path.home()
+        test_account = home / ".claude9"
+        test_account.mkdir()
+        self.write_json(test_account / ".claude.json", {"oauthAccount": {"emailAddress": "test@example.invalid"}})
+        self.write_json(home / ".local/state/accounts/groups.json",
+                        {"showrunners": "claude2", "test": {"claude": "claude9"}})
+        runner = fixture_member("test_showrunner", name="i1716-launch-runner")
+        director = fixture_member("test_unit", name="i1716-launch-director", parent=runner.id)
+        test = fixture_worker("i1716-launch-worker", director.id)
+        renamed = staff.rename(test.id, "fixture-renamed-worker")
+        live = fixture_worker("fixture-live-worker", self.fixture.unit.id)
+        for member, turn_name, expected in (
+                (renamed, renamed.name, test_account),
+                (live, "i1716-launch-worker", home / ".claude2")):
+            with self.subTest(member=member.name):
+                turn = claude_worker.ClaudeTurn(turn_name, self.fixture.run_dir, self.fixture.work,
+                    self.fixture.prompt, self.root / "summary", self.root / "log", "", "", "impl",
+                    member.id, True, self.fixture.environment)
+                prepared = claude_worker.prepare_launch(turn)
+                self.assertIsInstance(prepared, claude_worker.PreparedClaudeLaunch)
+                assert isinstance(prepared, claude_worker.PreparedClaudeLaunch)
+                self.assertEqual(prepared.environment["CLAUDE_CONFIG_DIR"], str(expected))
 
     def test_worker_waits_for_its_registry_record_after_the_banner_then_publishes(self) -> None:
         fake_modules = self.root / "fake-modules"
