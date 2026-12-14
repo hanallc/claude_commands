@@ -387,7 +387,10 @@ The stop skips the unit when it reads a different invocation.
 The submission, cleanup submission, and stop use one lock in the attempt folder.
 Successful cleanup saves the invocation ID in its receipt.
 An invocation that started needs a matching receipt even after systemd collects its unit.
-An ended invocation without a receipt reports unconfirmed AWS cleanup and preserves the record.
+An ended invocation without a receipt preserves the record.
+If AWS confirmed termination but the booking is open, the stop reports the cause of the pending close.
+The `.booking-pending` record ties this evidence to the invocation. The receipt still requires a closed booking.
+If the stop has no termination confirmation, it reports unconfirmed AWS cleanup.
 The stop saves the invocation ID in the `.ended` record when it confirms the end without a receipt.
 The detached run can then finish.
 Queue Kill shows `Stop unconfirmed` and logs the unit name.
@@ -628,8 +631,8 @@ Use the worker's `--directory`, `--sidecar`, `--settings`, and placement journal
 | --- | --- | --- |
 | `cloud_gate.py --launch FOLDER` | Reserve spend, upload the inputs, launch the box, and save `poll-state.json`. | `0` to poll, `1` for a launch decline, or `11` if observation setup fails after launch. |
 | `cloud_gate.py --step FOLDER` | Read the saved state, observe the box and artifacts once, and save the updated state. | `0` to continue, `10` for a result, `11` for a lost box, or `12` at a deadline. |
-| `cloud_gate.py --finish FOLDER` | Publish `outcome.json` for the caller to import, terminate the box, and close its booking. | `0` when cleanup is confirmed, or `1` while cleanup is pending. |
-| `cloud_gate.py --cleanup FOLDER` | Clean up after a stop and write the receipt when cleanup is confirmed. | `0` when cleanup is confirmed, or `1` while cleanup is pending. |
+| `cloud_gate.py --finish FOLDER` | Publish `outcome.json` for the caller to import, terminate the box, and close its booking. | `0` when cleanup and the booking close succeed, or `1` while either is pending. |
+| `cloud_gate.py --cleanup FOLDER` | Clean up after a stop and write the receipt after the booking closes. | `0` when cleanup and the booking close succeed, or `1` while either is pending. |
 
 The launch records the parent process as the booking owner so the booking stays live between commands.
 The state file holds the deadlines, observation times, ETags, outage times, retry evidence, and outcome.
@@ -887,7 +890,8 @@ A history row can change only if the booking ID matches, the open booking change
 A crash can leave a provisional absence in history while the booking stays open.
 The worker tries to close an unsent booking even if the request deadline has passed.
 It retries a conflicted close within the request or cleanup deadline.
-After the deadline, the worker leaves settlement pending for reconciliation.
+After the deadline, the worker leaves settlement pending for reconciliation and logs the cause.
+If a lock remains busy, the worker reports its holder PID when the kernel supplies it.
 The worker keeps the launch decline if settlement remains pending.
 Confirmed termination retries use the same termination evidence.
 `aws_target.py migrate-ledger` compares versions 2 and 3 in a temporary folder outside the live ledger folder.

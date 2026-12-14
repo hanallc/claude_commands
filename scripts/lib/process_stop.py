@@ -77,6 +77,10 @@ class GateControllerCleanupUnconfirmed(GateControllerStopFailed):
     """The invocation ended without a matching cleanup receipt."""
 
 
+def gate_booking_close_pending_message(cause: str) -> str:
+    return f"AWS cleanup is confirmed. The booking close is pending: {cause}."
+
+
 class SliceRelease(Enum):
     COMPLETE = auto()
     POPULATED = auto()
@@ -332,7 +336,7 @@ class GateController:
     def _forget(self) -> None:
         self._forget_index()
         self.record.unlink(missing_ok=True)
-        for suffix in (".stop", ".started", ".clean", ".ended"):
+        for suffix in (".stop", ".started", ".clean", ".ended", ".booking-pending"):
             self.record.with_suffix(suffix).unlink(missing_ok=True)
 
     def _has_receipt(self, invocation: str) -> bool:
@@ -340,6 +344,13 @@ class GateController:
             return bool(_INVOCATION_ID.fullmatch(invocation) and
                         _saved_invocation(self.record.with_suffix(".clean")) == invocation)
         return False
+
+    def _pending_booking_close(self, invocation: str) -> str:
+        with suppress(OSError, UnicodeError):
+            lines = self.record.with_suffix(".booking-pending").read_text(encoding="utf-8").splitlines()
+            if len(lines) == 2 and lines[0] == invocation:
+                return lines[1]
+        return ""
 
     def _has_end(self, invocation: str) -> bool:
         if invocation and not _INVOCATION_ID.fullmatch(invocation):
@@ -467,6 +478,8 @@ class GateController:
                 return
         except (OSError, subprocess.SubprocessError) as error:
             raise GateControllerStopFailed(f"{self.unit}: {error}") from error
+        if cause := self._pending_booking_close(invocation):
+            raise GateControllerCleanupUnconfirmed(f"{self.unit}: {gate_booking_close_pending_message(cause)}")
         raise GateControllerCleanupUnconfirmed(
             f"{self.unit}: AWS cleanup is not confirmed. No cleanup receipt for {invocation}.")
 
@@ -486,13 +499,32 @@ def start_gate_controller() -> bool:
     return (saved or _saved_invocation(started) == invocation) and not fence.exists() and record.is_file()
 
 
-def record_gate_controller_cleanup() -> None:
+def _gate_controller_invocation() -> tuple[Path, str] | None:
     value = os.environ.get(GATE_CONTROLLER_ENV)
     if value and (record := Path(value)).is_file():
         invocation = os.environ.get("INVOCATION_ID", "")
         if not _INVOCATION_ID.fullmatch(invocation):
             raise OSError("ExecStopPost has no invocation ID")
+        return record, invocation
+    return None
+
+
+def record_gate_controller_cleanup() -> None:
+    if saved := _gate_controller_invocation():
+        record, invocation = saved
         atomic_file.write_text_atomic(record.with_suffix(".clean"), invocation + "\n", new_file_mode=0o600)
+
+
+def record_gate_controller_booking_pending(cause: str) -> None:
+    """Save termination evidence for the stop log while the booking stays open."""
+    try:
+        if saved := _gate_controller_invocation():
+            record, invocation = saved
+            cause = " ".join(cause.split())
+            atomic_file.write_text_atomic(record.with_suffix(".booking-pending"), f"{invocation}\n{cause}\n",
+                                          new_file_mode=0o600)
+    except OSError as error:
+        print(f"Cannot record the pending gate booking close. {error}", file=sys.stderr, flush=True)
 
 
 def stop_gate_controllers(run_slice: RunSliceIdentity) -> None:
