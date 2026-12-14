@@ -261,14 +261,15 @@ class WorktreeAttributionTests(unittest.TestCase):
         self.assertEqual(phase_reservation.read_state(directory)["kind"], phase_reservation.ACTIVE)
 
     def claim_after_default_answer(self, holders: list[str], response: dict[str, object], *,
-                                   exit_code: int) -> tuple[int, str, str]:
+                                   exit_code: int, held: str = "") -> tuple[int, str, str]:
         directory = phase_reservation.phase_directory(self.session, "1")
         _ = phase_reservation.enroll(directory, "1", "board_ready")
         _ = (directory / phase_reservation.FILES_FILE).write_text("first file.txt\n")
         baseline = phase_reservation.commit_id(self.first, "HEAD")
         claim = ["cargo-berth", "claim", "--head", baseline, "--path", "file:first file.txt"]
+        why = f"reservation phase 1 integrates after {', '.join(holders)}."
         retry = [*claim, *(word for holder in holders for word in ("--after", holder)),
-                 "--overlap-why", "Integrate this work after the overlapping holders.", "--json"]
+                 "--overlap-why", why, "--json"]
         original = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
         requests: list[list[str]] = []
 
@@ -280,8 +281,11 @@ class WorktreeAttributionTests(unittest.TestCase):
             self.assertEqual(options["cwd"], self.first)
             self.assertEqual(environment[work_name.SESSION_ENVIRONMENT], work_name.read_work_name(directory))
             if len(requests) == 1:
+                data: dict[str, object] = {"blockers": holders}
+                if held:
+                    data["reservation_id"] = held
                 answer: dict[str, object] = {"status": "answered", "message": "No reservation was acquired.",
-                    "payload": {"kind": "claim", "data": {"blockers": holders}}}
+                    "payload": {"kind": "claim", "data": data}}
                 return subprocess.CompletedProcess(command, 0, json.dumps(answer), "")
             return subprocess.CompletedProcess(command, exit_code, json.dumps(response), "")
 
@@ -303,19 +307,77 @@ class WorktreeAttributionTests(unittest.TestCase):
             "phase": "1", "reservation_id": "r1", "coordination_run_id": "c1",
             "phase_start_head": phase_reservation.commit_id(self.first, "HEAD")}})
 
-    def test_refused_ordered_claim_reports_each_holder_and_the_command(self) -> None:
+    def test_claim_conflicting_live_order_names_the_edge_and_replace_command(self) -> None:
+        holder = "01a25692-9bbe-7182-b112-729e2bd6d7a8"
+        owned = "01a27284-a231-7fd2-a3b5-d05367b9e9d7"
+        edge = "01a256ab-18a4-7332-ae50-43890d151964"
+        response: dict[str, object] = {"status": "contradicts_live_ordering",
+            "message": "The request contradicts a live order.", "payload": {"kind": "claim",
+                "data": {"status": "contradicts_live_ordering", "contradicted": [
+                    {"holder": holder, "edge_id": edge, "reservation_id": owned}]}}}
+        code, error, retry = self.claim_after_default_answer([holder], response, exit_code=1)
+        self.assertEqual(code, 1)
+        self.assertIn(f"Edge {edge} joins holder {holder} and reservation {owned}.", error)
+        self.assertIn(f"`{retry.removesuffix(' --json')} --replace --json`", error)
+        self.assertNotIn(f"`{retry}`", error)
+
+    def test_claim_cycle_preserves_the_engine_path_and_names_the_ledger_repair(self) -> None:
+        holder = "01a25692-9bbe-7182-b112-729e2bd6d7a8"
+        requester = "01a27284-a231-7fd2-a3b5-d05367b9e9d7"
+        path = f"{holder} -> {requester} -> {holder}"
+        message = f"The requested ordering would create cycle {path}. No ordering was recorded."
+        response: dict[str, object] = {"status": "ordering_cycle", "message": message, "payload": {"kind": "no_facts"}}
+        code, error, retry = self.claim_after_default_answer([holder], response, exit_code=3)
+        self.assertEqual(code, 1)
+        self.assertIn(message, error)
+        self.assertIn(f"Overlapping holders are {holder}.", error)
+        self.assertIn("If the ledger already contains this cycle", error)
+        self.assertIn("cargo-berth init --repair-ordering-cycle --json", error)
+        self.assertNotIn(retry, error)
+
+    def test_claim_reservation_limit_names_own_live_reservations_and_release_command(self) -> None:
+        from scripts.lib import berth_board
+
+        holder = "01a25692-9bbe-7182-b112-729e2bd6d7a8"
+        owned = "01a27284-a231-7fd2-a3b5-d05367b9e9d7"
+        outstanding = "01a2747b-cf7e-7001-8c91-6677ecf84871"
+        sibling = "01a2747b-cf7e-7002-8c91-6677ecf84871"
+        rows = tuple(berth_board.Reservation(reservation, "main", root, "branch", ("first file.txt",),
+                                           lifecycle, "blocking") for reservation, lifecycle, root in (
+            (owned, "active", self.first), (outstanding, "outstanding", self.first),
+            (sibling, "active", self.first), (holder, "active", self.second),
+        ))
+        ledger = self.main / ".git" / phase_reservation.LEDGER_DIRECTORY
+        ledger.mkdir()
+        _ = (ledger / phase_reservation.JOURNAL_FILE).write_text("".join(
+            json.dumps({"op": "claim", "reservation_id": reservation, "actor": {"run": run}}) + "\n"
+            for reservation, run in ((owned, "own-run"), (outstanding, "own-run"), (sibling, "other-run"),
+                                     (holder, "own-run"))))
+        message = "The configured maximum of 4 live reservations has been reached."
+        response: dict[str, object] = {"status": "reservation_limit_reached", "message": message,
+            "reservations": [], "payload": {"kind": "claim", "data": {"status": "reservation_limit_reached", "maximum": 4}}}
+        with mock.patch.object(berth_board, "read_board", return_value=berth_board.Board(rows)):
+            code, error, retry = self.claim_after_default_answer([holder], response, exit_code=1, held=owned)
+        self.assertEqual(code, 1)
+        self.assertIn(message, error)
+        self.assertIn(f"This work holds {owned}, {outstanding}.", error)
+        key = work_name.read_work_name(phase_reservation.phase_directory(self.session, "1"))
+        self.assertIn(f"`cd {shlex.quote(str(self.first))} && CARGO_BERTH_SESSION_ID={shlex.quote(key)} "
+                      + f"cargo-berth release {owned} --json`", error)
+        self.assertNotIn(sibling, error)
+        self.assertNotIn(retry, error)
+
+    def test_other_claim_refusal_reports_the_message_and_holders(self) -> None:
         holders = ["01a25692-9bbe-7182-b112-729e2bd6d7a8", "01a27284-a231-7fd2-a3b5-d05367b9e9d7"]
-        for status, message in (("contradicts_live_ordering", "The request contradicts a live order."),
-                                ("ledger_unreadable", "The ledger could not be read.")):
-            with self.subTest(status=status):
-                code, error, retry = self.claim_after_default_answer(holders, {"status": status, "message": message},
-                                                                    exit_code=1)
-                self.assertEqual(code, 1)
-                self.assertIn(f"cargo-berth returned {status}. {message}", error)
-                self.assertIn(f"Overlapping holders are {', '.join(holders)}.", error)
-                self.assertIn(f"Run `{retry}`.", error)
-                state = phase_reservation.read_state(phase_reservation.phase_directory(self.session, "1"))
-                self.assertEqual(state["kind"], phase_reservation.AWAITING_FIRST_TOUCH)
+        message = "The ledger could not be read."
+        code, error, retry = self.claim_after_default_answer(holders, {"status": "ledger_unreadable", "message": message},
+                                                            exit_code=1)
+        self.assertEqual(code, 1)
+        self.assertIn(f"cargo-berth returned ledger_unreadable. {message}", error)
+        self.assertIn(f"Overlapping holders are {', '.join(holders)}.", error)
+        self.assertNotIn(retry, error)
+        state = phase_reservation.read_state(phase_reservation.phase_directory(self.session, "1"))
+        self.assertEqual(state["kind"], phase_reservation.AWAITING_FIRST_TOUCH)
 
     def test_starts_of_one_unit_in_separate_runs_use_distinct_seconds(self) -> None:
         first_run = self.session
