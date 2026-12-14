@@ -68,8 +68,20 @@ to rediscover after a context compaction lives in the doc.
 
 ## Phases
 
+The reader accepts an optional uppercase letter followed by an integer or a decimal.
+An optional suffix has one or two lowercase letters. An integer can also have digits
+after that suffix. Examples include `14.5`, `D0a`, and `5p2`.
+
+The reader uses the status in the heading first. Otherwise, it uses the first
+`**Status:**` line outside a closed column-zero fence in that phase. A heading at the
+same or a higher level ends the search. This includes headings underlined with `---`
+or `===`. The reader ignores case and recognizes the first word, `in progress`, or
+`not started`.
+`PHASE_STATUS_DONE` in `scripts/direct/plan_history.py` lists the recognized values.
+An unknown status keeps the phase pending and produces a diagnostic.
+With no status, a dash heading is complete and a colon heading is pending.
+
 <!-- PHASE NUMBERING — binds every command that edits this doc.
-     Readers accept an optional uppercase letter, digits, an optional dot and digits, and up to two lowercase letters.
      N is a bare integer, numbered from 1, contiguous, in execution order.
      Never a letter suffix (`4a`, `2b1a`) — those stop sorting and make ranges
      unreadable. Any spine edit (insert, split, merge, reorder, delete)
@@ -82,10 +94,9 @@ to rediscover after a context compaction lives in the doc.
      Full procedure: /plan:to_phased_plan → <PhaseNumbering/>. -->
 
 ### Phase N — <title>  · status: todo
-<!-- status ∈ {todo, done}. The checkpoint flips it in loop/verbose, and
-     /unit:direct shrinks the phase to As-built after the code commit
-     (~/.claude/docs/direct/phase_end.md → <PhaseEnd/>). Review prose never
-     enters this document. -->
+<!-- Write todo for a new phase. The checkpoint changes it to done in loop and verbose modes.
+     /unit:direct shrinks the phase to As-built after the code commit.
+     See <PhaseEnd/> in ~/.claude/docs/direct/phase_end.md. Keep review prose out of this document. -->
 
 #### Work Order
 <!-- The dispatch prompt. Self-contained against Delegation Context + named files.

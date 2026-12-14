@@ -295,10 +295,12 @@ class RefusalWatchTests(unittest.TestCase):
         _ = self.enterContext(patch.object(accounts, "datetime", WatchTime))
         _ = self.enterContext(patch.object(sessions, "live_sessions",
             side_effect=lambda: self.running_registry_records(self.read_session_registry())))
+        _ = self.enterContext(patch.object(sessions, "live_session", side_effect=self.prove_live_session))
         _ = self.enterContext(patch.object(status_sessions, "read_registry", side_effect=self.read_session_registry))
         _ = self.enterContext(patch.object(status_sessions, "running_sessions", side_effect=self.running_registry_sessions))
         _ = self.enterContext(patch.object(status_sessions, "running_records", side_effect=self.running_registry_records))
         _ = self.enterContext(patch.object(staff, "local_snapshot", side_effect=self.membership))
+        _ = self.enterContext(patch.object(staff, "snapshot", side_effect=self.authority_membership))
         _ = self.enterContext(patch.object(account, "process_config_dir", side_effect=self.process_dir))
         _ = self.enterContext(patch.object(account, "account_of", side_effect=self.process_account))
         _ = self.enterContext(patch.object(inventory, "inventory", side_effect=self.inventory_for))
@@ -320,12 +322,17 @@ class RefusalWatchTests(unittest.TestCase):
         self.reading(SOURCE_LOGIN, 0)
         self.reading(TARGET_LOGIN, 1, reset=NOW + timedelta(days=1))
 
-    def read_session_registry(self, *, dependencies: Callable[[Path], None] | None = None,
-                              observe: Callable[[], list[status_sessions.SessionRecord]] | None = None,
+    def read_session_registry(self, *,
+                              directory: Path | session_records.ConfiguredRegistryDirectory =
+                                  session_records.CONFIGURED_REGISTRY_DIRECTORY,
+                              dependencies: Callable[[Path], None] | None = None,
                               for_session: str | None = None, deadline: float = math.inf,
+                              single_scan: bool = False, process_deadline: float = math.inf,
+                              observe: Callable[[], list[status_sessions.SessionRecord]] | None = None,
                               ) -> status_sessions.RegistryRead:
-        del for_session, deadline
-        directory = status_sessions.sessions_dir()
+        del for_session, deadline, single_scan, process_deadline
+        if isinstance(directory, session_records.ConfiguredRegistryDirectory):
+            directory = status_sessions.sessions_dir()
         try:
             _ = tuple(directory.iterdir())
         except OSError:
@@ -372,9 +379,22 @@ class RefusalWatchTests(unittest.TestCase):
             unit_type=staff.UnitDetails("direct") if owner["kind"] == "unit" else staff.NotUnit())
             for owner in self.owners if owner["kind"] in ("unit", "showrunner")))
 
+    def authority_membership(self) -> staff.StaffSnapshot:
+        record = self.membership()
+        installed = {identity for row in record.rows for identity in (row.id, row.current_session)}
+        sessions = tuple(staff.StaffRow(staff.StaffId(owner["session_id"]), "session", owner["name"],
+                                        staff.STAFF_ROOT, current_session=staff.StaffId(owner["session_id"]))
+                         for owner in self.owners if owner["kind"] == "top-level"
+                         and owner["session_id"] not in installed)
+        return replace(record, rows=(*record.rows, *sessions))
+
     def process_dir(self, pid: int) -> account.ConfiguredClaudeFolder | account.ProcessEnvironmentUnread:
         found = next((owner for owner in self.owners if owner["pid"] == pid), None)
         return account.ConfiguredClaudeFolder(Path(found["config_dir"])) if found is not None and "config_dir" in found else account.ProcessEnvironmentUnread("fixture")
+
+    def prove_live_session(self, row: sessions.SessionRecord) -> bool:
+        return any((owner["session_id"], owner["pid"], owner["proc_start"])
+                   == (row["sessionId"], row["pid"], row.get("procStart")) for owner in self.owners)
 
     def process_account(self, pid: int, *, home_state: account.LegacyHomeLogin | account.ConfigOnlyHome) -> account.Account | None:
         directory = self.process_dir(pid)
@@ -430,7 +450,7 @@ class RefusalWatchTests(unittest.TestCase):
             owner = inventory.TopLevelSession(**fields, kind="top-level", host=where)
         self.owners.append(owner)
         self.live.append(sessions.SessionRecord(pid=owner["pid"], sessionId=identity, name=owner["name"],
-            messagingSocketPath="/fixture.sock", updatedAt=1, tmux="", formerNames=[]))
+            messagingSocketPath="/fixture.sock", updatedAt=1, tmux="", formerNames=[], procStart=owner["proc_start"]))
         return owner
 
     def transcript(self, identity: str, text: str = "weekly limit", *, at: datetime = REFUSAL_AT,
@@ -5067,6 +5087,66 @@ class RefusalWatchTests(unittest.TestCase):
         self.assertEqual(self.notifications, [])
         self.assertEqual(moves.read_moves(), [])
         self.assertEqual(refusals.load(), {})
+
+    def test_refusal_owners_use_the_current_staff_and_registry_without_inventory(self) -> None:
+        _ = self.owner("unit", host="unit")
+        _ = self.owner("reused", host="unit")
+        self.live[-1]["procStart"] = "another-start"
+        with patch.object(inventory, "inventory", side_effect=AssertionError("inventory was read")):
+            owners = refusal_watch.live_owners(only=frozenset({"unit", "reused"}))
+        self.assertEqual(owners, [{"session_id": "unit", "name": "owner unit",
+                                  "config_dir": str(accounts.account_dir("claude1"))}])
+
+    def test_refusal_owners_skip_authority_when_no_refusing_session_has_an_account(self) -> None:
+        refusing = self.owner("refusing")
+        refusing["config_dir"] = str(self.home / "unconfigured-account")
+        _ = self.owner("healthy")
+        with patch.object(staff, "snapshot", side_effect=OSError("fixture SSH failure")) as authority:
+            owners = refusal_watch.live_owners(only=frozenset({"refusing"}))
+        self.assertEqual(owners, [])
+        authority.assert_not_called()
+
+    def test_refusal_owners_use_authority_and_exclude_ineligible_processes(self) -> None:
+        for identity in ("fixture-worker", "fixture-retired", "fixture-legacy", "fixture-unstaffed"):
+            _ = self.owner(identity)
+        _ = self.live[2].pop("procStart")
+        retired = staff.StaffRow(staff.StaffId("retired"), "unit", "retired", staff.STAFF_ROOT,
+            current_session=staff.StaffId("fixture-retired"), unit_type=staff.UnitDetails("direct"),
+            worktree=staff.RemovedWorktree("mac", self.home / "retired"))
+        worker = staff.StaffRow(staff.StaffId("worker"), "worker", "worker", staff.ReportsTo(retired.id),
+                               current_session=staff.StaffId("fixture-worker"))
+        with (patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((retired, worker))) as authority,
+              patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
+              patch.object(sessions, "live_session", return_value=True),
+              patch.object(inventory, "inventory", side_effect=AssertionError("inventory was read"))):
+            owners = refusal_watch.live_owners()
+        authority.assert_called_once_with()
+        self.assertEqual(owners, [{"session_id": "fixture-unstaffed", "name": "",
+                                  "config_dir": str(accounts.account_dir("claude1"))}])
+        with (patch.object(staff, "snapshot", side_effect=OSError("fixture SSH failure")),
+              self.assertRaisesRegex(OSError, "fixture SSH failure")):
+            _ = refusal_watch.live_owners()
+
+    def test_refusal_batch_records_owner_lookup_and_discovery(self) -> None:
+        _ = self.groups()
+        _ = self.owner("unit", host="unit")
+        _ = self.transcript("unit")
+
+        def move_now(selected: list[str], target: str, **_options: object) -> list[stop_resume.MoveResult]:
+            return [stop_resume.ClaudeUp(identity, "w1:p1", target) for identity in selected]
+
+        with (patch.object(stop_resume, "move_sessions", new=REAL_SESSION_MOVES),
+              patch.object(staff, "initial_snapshot", side_effect=self.membership),
+              patch.object(pane_launch, "current_kind", return_value="claude"),
+              patch.object(stop_resume, "_tab_of", side_effect=stop_resume.SessionNotFound),
+              patch.object(stop_resume, "running_on_account", return_value=sessions.SessionNotLive()),
+              patch.object(stop_resume, "_move_now", new=move_now)):
+            _ = self.cli()
+        batch, = moves.read_move_progress()
+        self.assertEqual(batch.group, "units")
+        self.assertEqual(set(batch.step_times), {
+            moves.MoveStep.OWNER_LOOKUP, moves.MoveStep.MEMBER_DISCOVERY, moves.MoveStep.TRIGGER_TO_ADMISSION,
+        })
 
     def test_large_last_entries_and_trailing_blanks_preserve_refusal_detection(self) -> None:
         _ = self.owner("large-refusal")

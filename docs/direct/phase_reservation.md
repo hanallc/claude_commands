@@ -172,6 +172,11 @@ Do not dispatch until this contract reaches one of its four persisted states.
    The hook allows that edit without recording the sibling's reservation.
    A blocked check refuses the edit and keeps the state.
    The worker reports a refusal to the director for <BerthDecisions/>.
-4. Use the checkpoint commands for full drift and release.
+4. The Codex shell hook checks changed paths after each Bash command.
+   It skips paths the same Codex session already checked clear.
+   It uses the same work names and refusals as the edit hook.
+   A refusal stops the turn and leaves the path unchecked.
+   The shell hook needs separate registration.
+5. Use the checkpoint commands for full drift and release.
    These commands select the stored work name and the recorded reservation.
 </CoordinatePhaseReservation>

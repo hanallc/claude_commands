@@ -19,7 +19,15 @@ The hook allows that edit and records no reservation for it.
 
 For a non-unit Claude session, the Python hook passes the original request to `cargo-berth hook pre-tool-use`.
 The native hook uses the session ID from that request.
-`scripts/hooks/codex_hooks.py install` registers and trusts the Codex hook.
+`scripts/hooks/codex_hooks.py install` registers and trusts the Codex pre-edit hook.
+
+`scripts/hooks/post-tool-use-berth.py` checks a unit worker's Bash commands after they run.
+It uses `git status` to find changed paths.
+It skips paths the same Codex session already checked clear.
+It calls the same check as the pre-edit hook.
+A refusal stops the turn and leaves the path unchecked for the next command.
+If the ledger is unreadable, the next command checks the path again.
+The shell hook needs separate registration.
 
 Each wrapper checks for `cargo-berth` on PATH.
 The pre-edit wrapper honors `CARGO_BERTH_BYPASS=1` before it checks for the binary.

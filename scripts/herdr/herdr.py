@@ -1337,6 +1337,7 @@ class HerdrLaunchRefused(HerdrCommandNotStarted):
 
 
 PROGRAM_TIMEOUT_SECONDS = 10.0
+MOVE_SOCKET_TIMEOUT_SECONDS = 0.5
 
 
 def run_program(argv: list[str], timeout: float = PROGRAM_TIMEOUT_SECONDS, *,
@@ -1808,6 +1809,20 @@ _pane_observations: ContextVar[PaneObservations | None] = ContextVar("pane_obser
 _placement_pids: ContextVar[frozenset[int] | None] = ContextVar("placement_pids", default=None)
 
 
+class MovePaneReads(PaneObservations):
+    """Pane replies shared within one move preparation pass."""
+
+
+@contextmanager
+def observed_move_panes(reads: MovePaneReads) -> Generator[None]:
+    token = _pane_observations.set(reads)
+    try:
+        with observed_process_candidates(frozenset()):
+            yield
+    finally:
+        _pane_observations.reset(token)
+
+
 @contextmanager
 def observed_process_candidates(pids: frozenset[int]) -> Generator[None]:
     """Limit the shared placement scan to the processes this reader needs."""
@@ -1959,7 +1974,10 @@ class Herdr:
         shared = observed is not None and arguments[:2] in (
             ("pane", "list"), ("tab", "list"), ("workspace", "list"),
             ("agent", "list"), ("pane", "process-info"))
-        if (observed is not None and arguments[:2] == ("pane", "process-info")
+        if isinstance(observed, MovePaneReads):
+            if key not in observed.replies and not os.environ.get("HERDR_BIN"):
+                self._read_move_pane_reply(observed, arguments, deadline)
+        elif (observed is not None and arguments[:2] == ("pane", "process-info")
                 and worker_lifecycle.effective_deadline(deadline) == math.inf):
             if _placement_pids.get() is None:
                 self._process_info_batch(observed)
@@ -1969,7 +1987,8 @@ class Herdr:
                     observed.replies[key] = self.socket_request("pane.process_info", pane_id=arguments[3])
                 except (OSError, HerdrFailure, ValueError):
                     pass
-        if (observed is not None and key not in observed.replies and deadline == math.inf
+        if (observed is not None and not isinstance(observed, MovePaneReads)
+                and key not in observed.replies and deadline == math.inf
                 and len(arguments) == 2 and arguments in (("pane", "list"), ("agent", "list"))
                 and not os.environ.get("HERDR_BIN")):
             kind = arguments[0]
@@ -1993,6 +2012,22 @@ class Herdr:
                 return {**reply, "process_info": self._pane_process_info(cast(dict[str, object], info),
                                                                         arguments[3], deadline)}
         return reply
+
+    def _read_move_pane_reply(self, observed: MovePaneReads, arguments: tuple[str, ...], deadline: float) -> None:
+        try:
+            socket_deadline = time.monotonic() + MOVE_SOCKET_TIMEOUT_SECONDS
+            with operation_deadline.within(min(deadline, socket_deadline)):
+                if arguments == ("pane", "list"):
+                    reply = self.socket_request("pane.list")
+                    _ = json_items(reply.get("panes"), "herdr pane list")
+                elif len(arguments) == 4 and arguments[:3] == ("pane", "process-info", "--pane"):
+                    reply = self.socket_request("pane.process_info", pane_id=arguments[3])
+                    _ = json_object(reply.get("process_info"), "move pane process info")
+                else:
+                    return
+        except (OSError, ValueError, HerdrFailure, subprocess.SubprocessError):
+            return
+        observed.replies[self.session, arguments] = reply
 
     def _pane_process_info(self, info: dict[str, object], pane: str, deadline: float) -> _PaneProcessInfo:
         def read_again() -> dict[str, object]:
@@ -2659,11 +2694,11 @@ class Herdr:
 
     @pane_evidence_run()
     def scan_row_panes(self, record: staff.StaffSnapshot,
-                       panes: list[dict[str, object]]) -> RowPaneScan:
+                       panes: list[dict[str, object]], *,
+                       launches: Mapping[str, pane_launch.PaneLaunch] | None = None) -> RowPaneScan:
         """Match native sessions and report each incomplete observation once."""
         found: dict[staff.StaffId, list[dict[str, object]]] = {}
         unknown: list[UnknownPane] = []
-        launches: dict[str, pane_launch.PaneLaunch] | None = None
         run = cast(PaneEvidenceRun, _pane_evidence_run.get())
         observations = [(pane, self._row_pane_sessions(pane, run)) for pane in panes]
         closed = self._closed_pane_ids({str(pane.get("pane_id", "")) for pane, sessions in observations
@@ -5681,6 +5716,34 @@ def codex_pane_process(pid: int, place: HerdrPlace) -> NativeAgentProcess:
     return native_process(pid, "codex", "")
 
 
+type RuntimeIdentities = dict[tuple[int, str], str]
+_runtime_identities: ContextVar[RuntimeIdentities | None] = ContextVar("runtime_identities", default=None)
+
+
+@contextmanager
+def observe_runtime_identities(identities: RuntimeIdentities) -> Generator[None]:
+    """Share Claude registry proofs during move preparation."""
+    token = _runtime_identities.set(identities)
+    try:
+        yield
+    finally:
+        _runtime_identities.reset(token)
+
+
+def _runtime_id(pid: int, started: str) -> str:
+    identities = _runtime_identities.get()
+    if identities is None:
+        return staff.runtime_id(pid)
+    key = (pid, started)
+    if key in identities:
+        return identities[key]
+    identity = staff.runtime_id(pid)
+    if not identity or runtime_sessions.process_start(pid) != started:
+        return ""
+    identities[key] = identity
+    return identity
+
+
 def _observed_process_placement(pid: int) -> ProcessPlacement:
     observed = _pane_observations.get()
     if observed is None:
@@ -5713,7 +5776,7 @@ def native_process(pid: int, kind: str, reported: str | PaneNotRead = PANE_NOT_R
         identity = codex_launch_identity(pid, reported if isinstance(reported, str) else "")
     elif kind == "claude":
         try:
-            current = staff.runtime_id(pid)
+            current = _runtime_id(pid, started)
         except staff.StaffRefused as error:
             raise ValueError(f"pid {pid}: native registry identity is invalid") from error
         if not current:
