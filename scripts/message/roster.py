@@ -410,6 +410,10 @@ class UnreadableSessionRecordProblem(str):
     """The diagnostic for a session record that the registry could not read."""
 
 
+class PeerNotReachedProblem(str):
+    """The diagnostic for a peer machine that did not answer the roster read."""
+
+
 @dataclass(frozen=True)
 class Roster:
     entries: list[RosterEntry]
@@ -1742,7 +1746,7 @@ def peer_roster(environment: Mapping[str, str],
                 authority: PeerAuthority | ReadPeerAuthority = READ_PEER_AUTHORITY) -> Roster:
     result = peer_snapshot(environment, authority)
     if isinstance(result, PeerNotReached):
-        return Roster([], [f"{result.host}: not reached: {result.reason}"])
+        return Roster([], [PeerNotReachedProblem(f"{result.host}: not reached: {result.reason}")])
     return result
 
 

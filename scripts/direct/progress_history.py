@@ -557,17 +557,18 @@ def _iso_epoch(value: str, context: str) -> float:
     return parsed.timestamp()
 
 
-def _count_plan_phases(plan_path: Path) -> dict[str, object]:
-    """Count a plan's phases by heading, classifying every form.
+def _print_unknown_phase_statuses(statuses: list[plan_history.UnknownPhaseStatus]) -> None:
+    for phase_id, word in statuses:
+        print(f"plan: phase {phase_id} has an unknown status word {word!r}; read as not finished", file=sys.stderr)
 
-    Returns done/todo/total plus any heading this could not classify. An
-    unclassifiable heading is reported, never counted by default: a miscount here
-    silently corrupts every project percentage the run reports.
-    """
+
+def _count_plan_phases(plan_path: Path) -> dict[str, object]:
+    """Count the phases in a plan and report unknown status words."""
     try:
-        phases, duplicates = plan_history.plan_phase_details(plan_path)
+        phases, duplicates, unknown_statuses = plan_history.plan_phase_details(plan_path)
     except OSError:
         return {"available": False, "reason": f"unable to read {plan_path}"}
+    _print_unknown_phase_statuses(unknown_statuses)
     done = sum(phase["done"] for phase in phases)
     todo = len(phases) - done
     total = done + todo
@@ -1367,6 +1368,7 @@ def _start_phase(args: argparse.Namespace) -> None:
         raise SystemExit("Finish the as-built pass first.")
     now = pass_recorder.now_epoch()
     phase_id = pass_recorder.arg_string(args, "phase_id", "ad hoc")
+    plan_doc = pass_recorder.optional_arg(args, "plan_doc")
     phase_dir = phase_reservation.phase_directory(session_dir, phase_id)
     # An unchanged retry keeps the open phase, regardless of the caller's worktree.
     open_phase = pass_recorder.open_phase_named(state, phase_id)
@@ -1376,6 +1378,7 @@ def _start_phase(args: argparse.Namespace) -> None:
                       or _optional_epoch(args, "started_at", "--started-at", now)
                       == pass_recorder.number(open_phase.get("started_at")))
         if same_title and same_start:
+            _ = _phase_missing_from_plan(state, phase_id, plan_doc, retry=True)
             _finish_phase_start(session_dir, state, open_phase)
             return
         worktree = phase_reservation.phase_worktree(phase_dir)
@@ -1386,7 +1389,7 @@ def _start_phase(args: argparse.Namespace) -> None:
         return
     # The phase count reads the plan's headings, so a phase the plan lacks makes
     # every later report disagree with its own phase number.
-    missing_from = _phase_missing_from_plan(state, phase_id, pass_recorder.optional_arg(args, "plan_doc"))
+    missing_from = _phase_missing_from_plan(state, phase_id, plan_doc)
     if missing_from is not None:
         raise SystemExit(
             f"Phase {phase_id} has no heading in {missing_from}. Add "
@@ -5814,27 +5817,34 @@ def _with_unlisted_phase(counts: dict[str, object], state: dict[str, object], co
 def _plan_lists_phase(plan: Path, phase_id: str) -> bool:
     """Return whether a numbered heading names `phase_id`."""
     try:
-        phases, _ = plan_history.plan_phase_details(plan)
+        phases = plan_history.plan_phases(plan)
     except OSError:
         return False
     return any(phase_id == phase["id"] for phase in phases)
 
 
-def _phase_missing_from_plan(state: dict[str, object], phase_id: str, plan_doc: str) -> Path | None:
-    """Return the selected plan when it lacks the requested numbered phase."""
+def _phase_missing_from_plan(state: dict[str, object], phase_id: str, plan_doc: str, *, retry: bool = False) -> Path | None:
+    """Report status warnings and check for the heading on a new start."""
     numbered_phase = re.fullmatch(plan_history.PHASE_ID, phase_id) is not None
     if not plan_doc and not numbered_phase:
         return None
-    plan = Path(plan_doc).expanduser().resolve() if plan_doc else _run_plan_path(state)
-    if plan is None:
-        return None
+    plan: Path | None = None
     try:
-        phases, _ = plan_history.plan_phase_details(plan)
-    except OSError as error:
-        if plan_doc:
+        plan = Path(plan_doc).expanduser().resolve() if plan_doc else _run_plan_path(state)
+        if plan is None:
+            return None
+        phases, _, unknown_statuses = plan_history.plan_phase_details(plan)
+    except (OSError, UnicodeDecodeError) as error:
+        if retry:
+            label = str(plan or plan_doc or pass_recorder.string(state.get("plan_doc")))
+            print(f"plan: cannot read {label!r}: {error}", file=sys.stderr)
+        elif plan is None or isinstance(error, UnicodeDecodeError):
+            raise
+        elif plan_doc:
             raise SystemExit(f"--plan-doc: cannot read plan file {plan}: {error.strerror}") from error
         return None
-    if numbered_phase and (plan_doc or phases) and not any(phase_id == phase["id"] for phase in phases):
+    _print_unknown_phase_statuses(unknown_statuses)
+    if not retry and numbered_phase and (plan_doc or phases) and not any(phase_id == phase["id"] for phase in phases):
         return plan
     return None
 

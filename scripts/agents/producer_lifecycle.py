@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -87,6 +88,11 @@ def pending_test_rename_reference(old: str, new: str, record: staff.StaffSnapsho
 
 def require_free_name(name: str, record: staff.StaffSnapshot, *,
                        own: staff.StaffRow | None = None, pane: str = "") -> None:
+    """Refuse a name that a staff row or a live session of a machine that answers holds.
+
+    A machine that is not reached (the Mac is off, for example) does not stop the launch: its named
+    sessions have staff rows, and the staff record is read first.
+    """
     key = name.casefold()
     if any(row.name.casefold() == key and (own is None or row.id != own.id) for row in record.all_rows):
         raise ValueError(f"{name}: another staff row has this name")
@@ -103,8 +109,13 @@ def require_free_name(name: str, record: staff.StaffSnapshot, *,
         if pane and row.machine == remote.local_machine() and isinstance(row.pane, HerdrPlace) and row.pane.pane == pane:
             continue
         raise ValueError(f"{name}: a live session has this name")
-    if report.problems:
-        raise ValueError(f"{name}: cannot check live session names: {report.problems[0]}")
+    problems = [problem for problem in report.problems if not isinstance(problem, roster.PeerNotReachedProblem)]
+    if problems:
+        raise ValueError(f"{name}: cannot check live session names: {problems[0]}")
+    for problem in report.problems:
+        if isinstance(problem, roster.PeerNotReachedProblem):
+            print(f"{name}: live session names not checked on {problem}; the staff record was checked",
+                  file=sys.stderr)
 
 
 def _print_started(row: staff.StaffRow, account: str, tab: str) -> None:
