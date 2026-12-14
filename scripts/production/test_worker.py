@@ -5072,9 +5072,9 @@ class WorkerCommandTests(unittest.TestCase):
                 assert supervisor.stdin is not None
                 _ = processes.callback(supervisor.stdin.close)
 
-            self.agent.during_prompt = start_run
-            self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
-            self.assertEqual(self.finish(), turn_end.TurnOutcome.WAITING_ON_RUNS)
+            with patch.object(self.agent, "during_prompt", new=start_run):
+                self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
+                self.assertEqual(self.finish(), turn_end.TurnOutcome.WAITING_ON_RUNS)
         row = opened.row
         instance = str(worker_panes.worker_pass(row, self.run_dir)["instance_id"])
         backend = staff.backend(row)

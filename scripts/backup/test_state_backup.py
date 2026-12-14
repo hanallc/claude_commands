@@ -1293,11 +1293,11 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
         with (patch.dict(os.environ, self.env, clear=True), patch("socket.gethostname", return_value="natedev"),
               patch.object(state_backup_peer, "stage_revision", side_effect=AssertionError("staged a revision"))):
             before = record.read_bytes()
+            # The staff reader refuses the mixed parent link before the switch can stage a revision.
             with self.assertRaisesRegex(state_backup.BackupRefused, "requires a test_unit or test_showrunner parent"):
                 state_backup_peer.preflight_for_switch(members=(reviewer.id,))
             self.assertEqual(record.read_bytes(), before)
             self.assertFalse(moves.member_move_claim_folder().exists())
-            before = record.read_bytes()
             with self.assertRaisesRegex(state_backup.BackupRefused, "requires a test_unit or test_showrunner parent"):
                 state_backup_peer.export_for_switch(operation=operation, members=(reviewer.id,))
             self.assertEqual(record.read_bytes(), before)

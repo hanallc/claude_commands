@@ -143,7 +143,7 @@ class StaffKindTests(StaffTestCase):
         for kind in ("producer", "showrunner", "unit", "worker"):
             self.assertEqual(record.find(kind=kind), [])
 
-    def test_legacy_test_kinds_keep_their_parent_and_document_job(self) -> None:
+    def test_prefixed_live_kinds_keep_their_parent_and_document_job(self) -> None:
         live = fixture_member("showrunner", name="live")
         prefix = "i1716-legacy"
         producer = fixture_member("test_producer", name=f"{prefix}-producer")
@@ -153,22 +153,23 @@ class StaffKindTests(StaffTestCase):
         worker = staff.publish_document_job(producer, native, f"{prefix}-worker",
             staff.SessionHome(self.root), staff.NativeOwnerStart("codex", "natedev", datetime.now(timezone.utc)),
             f"{prefix}-job", "designer")
-        runner = replace(runner, parent=staff.ReportsTo(live.id))
-        legacy = [{**row.to_json(), "kind": row.kind.removeprefix("test_")} for row in (producer, runner, unit, worker)]
-        _ = self.write_document({"schema": 2, "rows": [live.to_json(), *legacy]})
+        producer = replace(producer, kind="producer")
+        runner = replace(runner, kind="showrunner", parent=staff.ReportsTo(live.id))
+        unit = replace(unit, kind="unit")
+        worker = replace(worker, kind="worker")
+        saved = (live, producer, runner, unit, worker)
+        _ = self.write_document({"schema": 2, "rows": [row.to_json() for row in saved]})
 
         record = staff.local_snapshot()
-        self.assertCountEqual(record.rows, (live, producer, runner, unit, worker))
-        self.assertEqual(record.find(kind="showrunner"), [live])
-        self.assertEqual(record.find(kind="worker"), [])
+        self.assertCountEqual(record.rows, saved)
+        self.assertCountEqual(record.find(kind="showrunner"), (live, runner))
+        self.assertEqual(record.find(kind="worker"), [worker])
         job = staff.resolve_document_job(record, worker.current_session)
         assert isinstance(job, staff.ActiveDocumentJob)
         self.assertEqual((job.owner.row, job.binding), (worker, worker.job_binding))
         added = fixture_member("showrunner", name="another-live")
         written = cast(dict[str, list[dict[str, object]]], json.loads(self.staff_file.read_text(encoding="utf-8")))
-        self.assertCountEqual([(row["id"], row["kind"], row["parent"]) for row in written["rows"]],
-                              [(row["id"], row["kind"], row["parent"])
-                               for row in (live.to_json(), *legacy, added.to_json())])
+        self.assertCountEqual(written["rows"], [row.to_json() for row in (*saved, added)])
         self.assertCountEqual(staff.local_snapshot().rows, (*record.rows, added))
 
 

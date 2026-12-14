@@ -1025,7 +1025,7 @@ class StaffRow:
             value.update(self.ownership.to_json())
         if self.owner_receipts:
             value["owner_receipts"] = [receipt.to_json() for receipt in self.owner_receipts]
-        if is_test_kind(self.kind) and isinstance(self.job_binding, DocumentJobBinding):
+        if (is_test_kind(self.kind) or is_test_role(self.name)) and isinstance(self.job_binding, DocumentJobBinding):
             value["job_binding"] = self.job_binding.to_json()
         if self.delivery_receipts:
             value["delivery_ids"] = [
@@ -1045,8 +1045,7 @@ class StaffRow:
         except ValueError as error:
             raise StaffUnreadable(str(error)) from error
         fields = cast(dict[str, object], value)
-        staff_id, name, parent = checked["id"], checked["name"], checked["parent"]
-        kind = admission_kind(checked["kind"], name)
+        staff_id, kind, name, parent = checked["id"], checked["kind"], checked["name"], checked["parent"]
         unit_type = UnitDetails(checked.get("unit_type", "direct")) if base_kind(kind) == "unit" else NotUnit()
         current = checked.get("current_session", staff_id)
         run = checked.get("run")
@@ -1114,7 +1113,7 @@ class StaffRow:
         deliveries: dict[str, datetime | UndatedDeliveryReceipt] = {}
         settlements: dict[str, datetime] = {}
         pending_deliveries: dict[str, PendingDelivery] = {}
-        if is_test_kind(kind):
+        if is_test_kind(kind) or is_test_role(name):
             ownership = _read_ownership(fields)
             if isinstance(ownership, RecordedOwnership):
                 known_fields.update(OWNERSHIP_FIELDS)
@@ -1201,7 +1200,7 @@ type OwnerResolution = StaffOwner | LegacyOwner | OwnerFenced | OwnerStopped | O
 def _resolve_owner(row: StaffRow | None, reference: str) -> OwnerResolution:
     if row is None or row.awaits_legacy_removal:
         return OwnerUnproved(f"{reference}: no current staff owner")
-    if not is_test_kind(row.kind):
+    if not (is_test_kind(row.kind) or is_test_role(row.name)):
         return LegacyOwner(row)
     proof = row.ownership
     if isinstance(proof, LegacyOwnership):
@@ -1235,7 +1234,8 @@ class ActiveDocumentJob:
 def resolve_document_job(record: StaffSnapshot, native_session: str) -> ActiveDocumentJob | NoDocumentJob | OwnerUnproved:
     """Resolve the job only for the native owner that received it."""
     row = record.by_current_session(native_session)
-    if row is None or not is_test_kind(row.kind) or isinstance(row.job_binding, NoDocumentJob):
+    if (row is None or isinstance(row.job_binding, NoDocumentJob)
+            or not (is_test_kind(row.kind) or is_test_role(row.name))):
         return NoDocumentJob()
     owner = _resolve_owner(row, native_session)
     if not isinstance(owner, StaffOwner) or owner.generation != row.job_binding.generation:
@@ -2336,22 +2336,7 @@ def _require_available_current_name(name: str, other_rows: Iterable[StaffRow]) -
         raise StaffRefused(f"{name}: another staff row has this name")
 
 
-def _legacy_parent_edge(row: StaffRow, parent: StaffRow, previous: StaffSnapshot | None) -> bool:
-    """Keep a mixed edge that was valid before conversion to test kinds."""
-    if is_test_kind(row.kind) == is_test_kind(parent.kind):
-        return False
-    test_member = row if is_test_kind(row.kind) else parent
-    if not is_test_role(test_member.name) or base_kind(parent.kind) not in _parent_kinds(base_kind(row.kind)):
-        return False
-    if previous is None:
-        return True
-    old_row, old_parent = previous.by_id(row.id), previous.by_id(parent.id)
-    return (old_row is not None and old_row.parent == row.parent and old_row.kind == row.kind
-            and old_parent is not None and old_parent.kind == parent.kind)
-
-
-def _validate(rows: list[StaffRow], unknown_rows: Sequence[dict[str, object]] = (), *,
-              previous: StaffSnapshot | None = None) -> None:
+def _validate(rows: list[StaffRow], unknown_rows: Sequence[dict[str, object]] = ()) -> None:
     """Check the complete proposed graph before any bytes are replaced."""
     if any(row.duties for row in rows):
         record = StaffSnapshot(tuple(rows))
@@ -2412,9 +2397,12 @@ def _validate(rows: list[StaffRow], unknown_rows: Sequence[dict[str, object]] = 
         elif row.parent.id not in unknown:
             parent = indexed.get(row.parent.id)
             allowed = _parent_kinds(row.kind)
+            if (row.kind == "worker" and is_test_role(row.name) and isinstance(row.job_binding, DocumentJobBinding)
+                    and parent is not None and is_test_role(parent.name)):
+                allowed = (*allowed, "producer")
             if row.kind == "test_worker" and isinstance(row.job_binding, DocumentJobBinding):
                 allowed = (*allowed, "test_producer")
-            if parent is None or (parent.kind not in allowed and not _legacy_parent_edge(row, parent, previous)):
+            if parent is None or parent.kind not in allowed:
                 raise StaffRefused(f"{row.kind} {row.name} requires a {' or '.join(allowed)} parent: {row.parent.id}")
     # Once a chain is checked, every later chain reaching it is already known to end.
     checked: set[StaffId] = set()
@@ -3054,20 +3042,11 @@ def _store(rows: list[StaffRow], pending: set[StaffId], previous: StaffSnapshot,
 
     path = _file()
     retained = cast(dict[str, object], _decode(path.read_text(encoding="utf-8"))) if path.exists() else {}
-    stored_rows = cast(list[dict[str, object]], retained.get("rows", []))
-    unknown = [row for row in stored_rows if row["kind"] not in _KINDS]
-    _validate(rows, unknown, previous=previous)
-    stored_kinds = {row["id"]: row["kind"] for row in stored_rows}
-    saved_rows: list[dict[str, object]] = []
-    for row in rows:
-        saved = row.to_json()
-        # Keep the old reader's kind for a row that still decodes to its test kind.
-        if is_test_kind(row.kind) and is_test_role(row.name) and stored_kinds.get(row.id) == base_kind(row.kind):
-            saved["kind"] = base_kind(row.kind)
-        saved_rows.append(saved)
+    unknown = [row for row in cast(list[dict[str, object]], retained.get("rows", [])) if row["kind"] not in _KINDS]
+    _validate(rows, unknown)
     # Keep the design link when a staff transaction removes the worker row.
     design_workers = _retain_design_workers(previous.design_workers, rows)
-    document: StaffRecord = {"schema": 2, "rows": saved_rows + unknown,
+    document: StaffRecord = {"schema": 2, "rows": [row.to_json() for row in rows] + unknown,
                                    **_design_worker_fields(design_workers, previous.sealed_design_starts)}
     if retained.get("completeness", StaffCompleteness.COMPLETE) != StaffCompleteness.COMPLETE:
         document["completeness"] = StaffCompleteness.INCOMPLETE
