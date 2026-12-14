@@ -2528,6 +2528,30 @@ print('two homes isolated; recorder lock retained; caller restored')
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0]["phase_id"], "13")
 
+    def test_start_phase_retry_repairs_history_when_the_plan_is_unreadable(self) -> None:
+        for kind, error_text in (("decode", "invalid start byte"), ("missing", "No such file or directory")):
+            with self.subTest(error=kind):
+                name = f"stopped-phase-{kind}"
+                session = self.start_run(name, 1000)
+                plan = self.working_dir / "docs" / f"{name}.md"
+                arguments = ("start-phase", "--session-dir", str(session), "--phase-id", "13", "--phase-title", "Rerun")
+                with stop_once(progress_history, "_append_event", when="before", argument=1,
+                               matches=lambda value: isinstance(value, dict)
+                               and cast(dict[str, object], value).get("event_type") == "phase_started"):
+                    with self.assertRaises(InjectedStop):
+                        _ = self.run_command(*arguments, at=1020)
+                if kind == "decode":
+                    _ = plan.write_bytes(b"\xff")
+                else:
+                    plan.unlink()
+                _ = self.run_command(*arguments, at=1030)
+                warnings = self.last_recorder_stderr.splitlines()
+                self.assertEqual(len(warnings), 1)
+                self.assertIn(str(plan), warnings[0])
+                self.assertIn(error_text, warnings[0])
+                events = [event for event in self.read_events(name) if event["event_type"] == "phase_started"]
+                self.assertEqual([event["phase_id"] for event in events], ["13"])
+
     def test_turn_wait_rerun_with_stale_marker_recovers_the_replacement(self) -> None:
         name = "replacement-wait-stop"
         session = self.covered_wait_phase(name)
@@ -9875,6 +9899,9 @@ class PublicPhaseHelperTests(unittest.TestCase):
             ("unknown body", " — ", "\n**Status:** paused yesterday", False, ("paused",)),
             ("appendix", ": ", "\n## Appendix\n**Status:** done", False, ()),
             ("peer heading", ": ", "\n### Appendix\n**Status:** done", False, ()),
+            ("dash underline", ": ", "\n\nAppendix\n--------\n**Status:** done", False, ()),
+            ("equals underline", ": ", "\n\nAppendix\n========\n**Status:** done", False, ()),
+            ("underline in fence", ": ", "\n```md\nAppendix\n--------\n```\n**Status:** done", True, ()),
             ("child heading", ": ", "\n#### Delivery\n**Status:** done", True, ()),
         )
         for label, separator, status, done, unknown in status_sources:

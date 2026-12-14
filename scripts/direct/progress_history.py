@@ -5828,13 +5828,19 @@ def _phase_missing_from_plan(state: dict[str, object], phase_id: str, plan_doc: 
     numbered_phase = re.fullmatch(plan_history.PHASE_ID, phase_id) is not None
     if not plan_doc and not numbered_phase:
         return None
-    plan = Path(plan_doc).expanduser().resolve() if plan_doc else _run_plan_path(state)
-    if plan is None:
-        return None
+    plan: Path | None = None
     try:
+        plan = Path(plan_doc).expanduser().resolve() if plan_doc else _run_plan_path(state)
+        if plan is None:
+            return None
         phases, _, unknown_statuses = plan_history.plan_phase_details(plan)
-    except OSError as error:
-        if plan_doc and not retry:
+    except (OSError, UnicodeDecodeError) as error:
+        if retry:
+            label = str(plan or plan_doc or pass_recorder.string(state.get("plan_doc")))
+            print(f"plan: cannot read {label!r}: {error}", file=sys.stderr)
+        elif plan is None or isinstance(error, UnicodeDecodeError):
+            raise
+        elif plan_doc:
             raise SystemExit(f"--plan-doc: cannot read plan file {plan}: {error.strerror}") from error
         return None
     _print_unknown_phase_statuses(unknown_statuses)

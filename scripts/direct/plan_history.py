@@ -60,7 +60,16 @@ PHASE_STATUS_PATTERN = re.compile(rf"·[ \t]*status:{_STATUS_VALUE}", re.IGNOREC
 PHASE_BODY_STATUS_PATTERN = re.compile(
     rf"^[ \t]*(?:[-*][ \t]+)?\*\*Status:\*\*{_STATUS_VALUE}", re.IGNORECASE | re.MULTILINE,
 )
-SECTION_HEADING_PATTERN = re.compile(r"^ {0,3}(?P<hashes>#{1,6})(?=[ \t]|$)", re.MULTILINE)
+SECTION_HEADING_PATTERN = re.compile(
+    r"""
+    ^[ ]{0,3}(?:
+        (?P<hashes>\#{1,6})(?=[ \t]|$)
+      | (?!>|[-+*](?:[ \t]|$)|\d{1,9}[.)](?:[ \t]|$)|`{3,}|~{3,})
+        (?!(?:[-*_][ \t]*){3,}$)\S[^\n]*\n[ ]{0,3}(?:=+|-+)[ \t]*$
+    )
+    """,
+    re.MULTILINE | re.VERBOSE,
+)
 # `### Phase 12 Review` is a section within a phase.
 # A phase heading needs a status marker or a separator followed by a title.
 PHASE_TITLE_SEPARATOR = re.compile(r"^[ \t]*(?:(?P<dash>[—–-])|:)[ \t]*")
@@ -233,6 +242,16 @@ def _fenced_ranges(text: str) -> list[range]:
     return [range(match.start(), match.end()) for match in MARKDOWN_FENCE_PATTERN.finditer(text)]
 
 
+def _phase_section_end(text: str, start: int, end: int, level: int, fences: list[range]) -> int:
+    """Find the next heading that closes a phase section."""
+    for heading in SECTION_HEADING_PATTERN.finditer(text, start, end):
+        hashes = heading["hashes"]
+        # Underlined headings have level one or two.
+        if (hashes is None or len(hashes) <= level) and not any(heading.start() in fence for fence in fences):
+            return heading.start()
+    return end
+
+
 def _status_word(status: re.Match[str]) -> str:
     """Return the first status word or a known two-word status."""
     first = status["first"].casefold()
@@ -282,16 +301,12 @@ def _parse_plan_phases(text: str) -> tuple[PlanPhaseDetails, dict[str, range]]:
             "",
             title_text,
         ).strip()
-        section_end = headings[index + 1].start() if index + 1 < len(headings) else len(text)
+        next_phase = headings[index + 1].start() if index + 1 < len(headings) else len(text)
+        section_end = _phase_section_end(text, match.end(), next_phase, len(match["hashes"]), fenced_ranges)
         sections[identifier] = range(match.start(), section_end)
         if status_match is None:
-            level = len(match["hashes"])
-            status_end = next((
-                heading.start() for heading in SECTION_HEADING_PATTERN.finditer(text, match.end(), section_end)
-                if len(heading["hashes"]) <= level and not any(heading.start() in fence for fence in fenced_ranges)
-            ), section_end)
             status_match = next((
-                body_status for body_status in PHASE_BODY_STATUS_PATTERN.finditer(text, match.end(), status_end)
+                body_status for body_status in PHASE_BODY_STATUS_PATTERN.finditer(text, match.end(), section_end)
                 if not any(body_status.start() in fence for fence in fenced_ranges)
             ), None)
         if status_match is None:
@@ -303,7 +318,7 @@ def _parse_plan_phases(text: str) -> tuple[PlanPhaseDetails, dict[str, range]]:
             if word not in PHASE_STATUS_DONE:
                 unknown_statuses.append(UnknownPhaseStatus(identifier, word))
         phase = PlanPhase(id=identifier, title=title, done=done)
-        section = text[match.end():section_end]
+        section = text[match.end():next_phase]
         waits = re.search(r"(?im)^[ \t]*(?:[-*][ \t]+)?\*\*Waits for:\*\*[ \t]*(.+)$", section)
         depends = re.search(r"(?im)^[ \t]*(?:[-*][ \t]+)?\*\*Depends on:\*\*[ \t]*(.+)$", section)
         if waits:
