@@ -385,14 +385,17 @@ class FinishedFolderTests(unittest.TestCase):
         _ = self.old_output()
         _ = output(self.build, "gone")
         scan = tmp_sweep.ProcessUsesKnown([], unreadable_process_pids=(FIRST_FIXTURE_PID,))
-        for platform in ("linux", "darwin"):
-            with (self.subTest(platform=platform), mock.patch.object(sys, "platform", platform),
-                  mock.patch.object(tmp_sweep, "removal_process_paths", return_value=scan),
-                  redirect_stderr(errors := io.StringIO())):
-                self.assertNotIn("expired build folder", self.sweep())
-                self.assertEqual(self.assessed, [])
-                line, = errors.getvalue().splitlines()
-                self.assertIn("process use scan is incomplete", line)
+        with mock.patch.object(sweep, "send_sweep_keep") as send:
+            for count, platform in enumerate(("linux", "darwin")):
+                with (self.subTest(platform=platform), mock.patch.object(sys, "platform", platform),
+                      mock.patch.object(tmp_sweep, "removal_process_paths", return_value=scan),
+                      redirect_stderr(errors := io.StringIO())):
+                    self.assertNotIn("expired build folder", self.sweep())
+                    self.assertEqual(self.assessed, [])
+                    line, = errors.getvalue().splitlines()
+                    self.assertIn("process use scan is incomplete", line)
+                    # The second run in a row that keeps the whole root sends the notice.
+                    self.assertEqual(send.call_count, count)
 
     def test_expiry_lists_output_after_an_unreadable_process_exits(self) -> None:
         _, path = self.old_output()
