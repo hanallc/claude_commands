@@ -2643,7 +2643,7 @@ source_check_seconds=1
                     self.assertEqual(self.lease(tree)["unit"], self.gates.name)
                 removed = self.cli("remove")
                 self.assertEqual(removed.returncode, 0, removed.stderr)
-                self.assertEqual(removed.stdout, f"removed {tree}\n")
+                self.assertEqual(removed.stdout.splitlines(), [f"selected {tree}", f"removed {tree}"])
                 self.assertFalse(tree.exists())
 
         # The user, 11-16: a test or lint run showed as a gate of the base commit's subject.
@@ -3285,14 +3285,16 @@ source_check_seconds=1
                     result = self.cli("remove", *options)
                 if case in remove_cases:
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(result.stdout.splitlines(), [f"removed {tree}"])
+                    self.assertEqual(result.stdout.splitlines(), [f"selected {tree}", f"removed {tree}"])
                     self.assertFalse(tree.exists())
                     self.assertFalse(lease.exists())
                     self.assertFalse(tree.with_name(tree.name + ".lock").exists())
                     self.assertEqual(copies.owned_remote_mirrors(self.owner_id), [])
                 elif case == "registered outside scope":
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(result.stdout, "")
+                    self.assertEqual(result.stdout.splitlines(), [
+                        "No copies selected. Use copies.py remove --copy PATH to request a specific copy.",
+                    ])
                     self.assertTrue(tree.is_dir())
                     self.assertTrue(lease.is_file())
                     mirror, = copies.owned_remote_mirrors(self.owner_id)
@@ -5534,18 +5536,59 @@ with patch.object(subprocess, 'run', pause_clone):
                 result = self.cli('remove', '--repo', str(self.source))
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual([line.split(': ', 1)[0] for line in result.stdout.splitlines()],
-                                 [f'kept {first}', f'kept {second}'])
+                                 [f'selected {first}', f'kept {first}', f'selected {second}', f'kept {second}'])
                 self.assertTrue(first.is_dir())
                 self.assertTrue(second.is_dir())
                 self.assertEqual(build_folders.build_folder_state(first), 'held')
                 self.assertEqual(build_folders.build_folder_state(second), 'held')
         result = self.cli('remove', '--repo', str(self.source))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, f'removed {first}\nremoved {second}\n')
+        self.assertEqual(result.stdout.splitlines(),
+                         [f'selected {first}', f'removed {first}', f'selected {second}', f'removed {second}'])
         self.assertFalse(first.exists())
         self.assertFalse(second.exists())
         repeated = self.cli('remove', '--repo', str(self.source))
-        self.assertEqual((repeated.returncode, repeated.stdout), (0, ''))
+        self.assertEqual(repeated.returncode, 0, repeated.stderr)
+        self.assertEqual(repeated.stdout.splitlines(), [
+            "No copies selected. Use copies.py remove --copy PATH to request a specific copy.",
+        ])
+
+    def test_remove_reports_selected_and_removed_copies(self) -> None:
+        with copies.standing(self.owner_id, self.source, copies.CommittedSource(self.head)) as numbered:
+            pass
+        with registered_workspace(self.owner_id, self.source, self.head, name="worker", branch="worker") as workspace:
+            pass
+        mirror = copies.RemoteMirror(self.owner_id, copies.SelectedRepository(self.source.name),
+                                     "remote-host", "mirror/worker", "fixture")
+        copies.register_remote(mirror)
+
+        with mock.patch.object(copies, "request_mirror_removal") as request:
+            result = self.cli("remove")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [
+            f"selected {numbered}",
+            f"removed {numbered}",
+            f"selected {mirror.host}:{mirror.path}",
+            f"removed {mirror.host}:{mirror.path}",
+            f"selected {workspace}",
+            f"removed {workspace}",
+        ])
+        request.assert_called_once_with(mirror, mode=copies.MirrorRemovalMode.REMOVE,
+                                        retirement=copies.ORDINARY_COPY_REMOVAL)
+        self.assertFalse(numbered.exists())
+        self.assertFalse(workspace.exists())
+        self.assertFalse(copies.remote_record_path(mirror).exists())
+
+    def test_remove_reports_an_empty_selection(self) -> None:
+        with copies.standing("other-unit", self.source, copies.CommittedSource(self.head)) as other:
+            pass
+        result = self.cli("remove")
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(result.stdout.splitlines(), [
+            "No copies selected. Use copies.py remove --copy PATH to request a specific copy.",
+        ])
+        self.assertTrue(other.is_dir())
 
     def test_remove_writes_one_build_log_row_for_each_released_copy(self) -> None:
         from scripts.buildlog import record
@@ -5577,7 +5620,7 @@ with patch.object(subprocess, 'run', pause_clone):
             removed = self.cli("remove", "--repo", str(self.source))
         probe.assert_not_called()
         self.assertEqual(removed.returncode, 0, removed.stderr)
-        self.assertEqual(removed.stdout, f"removed {tree}\n")
+        self.assertEqual(removed.stdout.splitlines(), [f"selected {tree}", f"removed {tree}"])
         self.assertFalse(tree.exists())
 
     def test_owner_removal_deletes_a_gate_while_its_workspace_is_live(self) -> None:
@@ -5677,7 +5720,7 @@ with patch.object(subprocess, 'run', pause_clone):
             result = self.cli("remove")
             self.assertEqual(result.returncode, 2, result.stderr)
             self.assertIn(str(tree), result.stderr)
-            self.assertEqual(result.stdout, f"removed {gate}\n")
+            self.assertEqual(result.stdout.splitlines(), [f"selected {gate}", f"removed {gate}", f"selected {tree}"])
             self.assertFalse(gate.exists())
             self.assertFalse(build_folders.lease_path(gate).exists())
             self.assertEqual(self.git(tree, "rev-parse", "HEAD"), self.head)
