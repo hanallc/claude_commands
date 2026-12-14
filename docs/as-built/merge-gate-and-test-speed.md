@@ -1326,6 +1326,8 @@ A group ID holds the claim second and the first row's commit. When that ID exist
 Run `take-bump` again to recover the arguments if dispatch stops.
 One worker holds the bump execution lock from input validation through completion.
 A refusal releases that worker's claim and returns the same request ID without approval.
+A held stop for the row's own input, such as an item mismatch at the merge, is a refusal while the commit is not on origin.
+A machine fault, or a stop after the push, keeps the claim for a retry.
 A failed run whose merge is on its destination branch completes the claim, so `take-bump` takes the next bump.
 The next promotion carries that merge to main.
 The queue refuses approval or migration for a checkpoint with a live bump claim.
