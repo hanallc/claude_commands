@@ -17328,7 +17328,8 @@ class PaneWorkerMessageTests(unittest.TestCase):
                 result = send.deliver_worker_text(worker, staff.snapshot(), "Detached run: codex-run\nResult: PASS",
                                                   sender="detached-runs", timeout=60, receipt=send.WorkerResultSubmission())
                 assert isinstance(result, send.Result)
-                self.assertEqual((result.outcome, result.detail), ("retry", reason))
+                self.assertEqual(result.outcome, "retry")
+                self.assertEqual(result.detail, reason + "; screen: " + " | ".join(line.strip() for line in screen.splitlines() if line.strip()))
                 self.assertEqual([command for command in world.commands if command[:2] == ("agent", "prompt")], [])
 
     def test_transcript_read_failure_after_input_keeps_the_worker_result_unconfirmed(self) -> None:

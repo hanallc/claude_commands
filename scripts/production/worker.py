@@ -3240,7 +3240,10 @@ def _stop_pass_with_finished_results(row: staff.StaffRow, director: staff.StaffR
         raise ValueError("the open pass or its reply path is unavailable")
     results, _ = detached_runs.worker_results(directory, row, since=started,
                                                pane_dispatch_id=instance, include_legacy_pass=True)
-    runs = () if isinstance(receipt, DispatchSubmitted) else receipt.runs
+    # A turn that ended with an error after it took results still hands those results to the director (List 2840).
+    runs = (tuple(sorted(run_id for run_id, result in results.items()
+                         if result.delivered_at is detached_runs.WorkerResultDeliverySuppressed.TURN_FAILED))
+            if isinstance(receipt, DispatchSubmitted) else receipt.runs)
     if (not isinstance(receipt, DispatchSubmitted) and not runs) or any(
             run_id not in results or results[run_id].run["status"] != "finished"
             or Path(results[run_id].run["session_dir"]).resolve() != run.resolve() for run_id in runs):

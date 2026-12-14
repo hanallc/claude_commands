@@ -5113,14 +5113,29 @@ class WorkerCommandTests(unittest.TestCase):
             "session": str(row.current_session), "submitted_at": delivered_at,
             "transcript_path": str(source), "transcript_identity": file_lock.device_key(source)})
         atomic_file.write_text_atomic(path, json.dumps(record))
-        self.agent.append(pane, "user", "Detached run: late-result\nResult: PASS")
-        code, _, errors = self.command("end", row.name)
-        self.assertEqual(code, worker.ExitCode.KEPT)
-        self.assertIn(worker.CompletionRecovery.WAITING_ON_REPLY.value, errors)
 
-        self.agent.append_codex_record(pane, {"timestamp": datetime.now(timezone.utc).isoformat(), "type": "event_msg",
-            "payload": {"type": "task_complete", "last_agent_message": None,
-                        "error": {"message": "This content was flagged for possible cybersecurity risk."}}})
+        def event(payload: dict[str, object], at: datetime | None = None) -> None:
+            self.agent.append_codex_record(pane, {"timestamp": (at or datetime.now(timezone.utc)).isoformat(),
+                                                  "type": "event_msg", "payload": payload})
+
+        def failed_turn() -> dict[str, object]:
+            return {"type": "task_complete", "last_agent_message": None,
+                    "error": {"message": "This content was flagged for possible cybersecurity risk."}}
+
+        def assert_kept() -> None:
+            code, _, errors = self.command("end", row.name)
+            self.assertEqual(code, worker.ExitCode.KEPT)
+            self.assertIn(worker.CompletionRecovery.WAITING_ON_REPLY.value, errors)
+
+        # An error before the result was submitted belongs to an earlier turn.
+        event(failed_turn(), datetime.fromtimestamp(delivered_at - 0.5, timezone.utc))
+        self.agent.append(pane, "user", "Detached run: late-result\nResult: PASS")
+        assert_kept()
+        event(failed_turn())
+        # A new turn after the error is live, so the worker holds.
+        event({"type": "task_started"})
+        assert_kept()
+        event(failed_turn())
         self.assertEqual(self.command("end", row.name), (0, "done\n", ""))
 
     def test_an_alerted_result_still_holds_assign_after_the_transcript_moved(self) -> None:
@@ -6161,6 +6176,38 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual(progress_history.pass_for_finalization(self.run_dir, instance)["status"], "canceled")
         saved = self.reply.read_text()
         self.assertIn("The patch is ready. The capture waits for the queue.", saved)
+        self.assertIn(worker.END_WITHOUT_DONE, saved)
+
+    def test_end_saves_the_result_of_a_turn_that_ended_with_an_error_in_the_reply_file(self) -> None:
+        # List 2840: the worker took the result, and its turn ended with an error and no DONE.
+        self.agent.without_done = True
+        self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        pane, _ = self.agent.submitted[-1]
+        row = self.agent.row(pane)
+        backend = staff.backend(row)
+        assert isinstance(backend, staff.CodexBackend)
+        source = worker_admission.transcript_source(row, backend)
+        instance = str(worker_panes.worker_pass(row, self.run_dir)["instance_id"])
+        path, record = self.detached_record(row, "late-result")
+        submitted_at = time.time()
+        record.update(pane_dispatch_id=instance, exit_code=0, delivery="already delivered: late-result",
+                      delivered_at=submitted_at)
+        _ = Path(record["log"]).write_text("private verification passed\n")
+        atomic_file.write_text_atomic(path, json.dumps({**record, "worker_result_attempt": {
+            "session": str(row.current_session), "submitted_at": submitted_at,
+            "transcript_path": str(source), "transcript_identity": file_lock.device_key(source)}}))
+        self.agent.append(pane, "user", "Detached run: late-result\nResult: PASS")
+        self.agent.append_codex_record(pane, {"timestamp": datetime.now(timezone.utc).isoformat(), "type": "event_msg",
+            "payload": {"type": "task_complete", "last_agent_message": None,
+                        "error": {"message": "This content was flagged for possible cybersecurity risk."}}})
+        self.fixture.world.locations[pane]["agent_status"] = "idle"
+        code, output, errors = self.command("end", row.name)
+        self.assertEqual((code, errors), (worker.ExitCode.OK, ""))
+        self.assertIn(str(self.reply), output)
+        self.assertEqual(progress_history.pass_for_finalization(self.run_dir, instance)["status"], "canceled")
+        saved = self.reply.read_text()
+        self.assertIn("Detached run: late-result\n", saved)
+        self.assertIn("private verification", saved)
         self.assertIn(worker.END_WITHOUT_DONE, saved)
 
     def test_end_gives_no_answer_step_while_a_detached_run_is_live(self) -> None:
