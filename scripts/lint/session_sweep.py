@@ -7,7 +7,8 @@ claude-<uid> (tmp_sweep) or run (unit_runs). An unreadable folder is skipped.
 Rule A: an ended session folder goes whole. The session ended when all of these hold:
 1. No process holds the folder lock.
 2. The folder record in .holds is readable and older than build_folders.conf folders.unused_days.
-3. No staff row has the record owner's id. An open pass belongs to a worker, which has a staff row.
+3. No staff row has the record owner's id or the record session as its id or current session. An open pass
+   belongs to a worker, which has a staff row.
 4. The recorded session does not run. Unknown counts as running.
 5. No process of this user uses a path in the folder. Session folders belong to this user. As on /build, the scan
    reads only this user's processes, and a process that it cannot read does not count (nate, Dec 14).
@@ -102,7 +103,10 @@ class SessionOwners:
     @staticmethod
     def read() -> SessionOwners:
         try:
-            members: frozenset[str] | SessionKeepReason = frozenset(str(row.id) for row in staff.snapshot().all_rows)
+            # A worker folder can keep its launch id as owner when its staff publication failed (List 2828),
+            # so a row's current session also owns a folder.
+            members: frozenset[str] | SessionKeepReason = frozenset(
+                str(value) for row in staff.snapshot().all_rows for value in (row.id, row.current_session))
         except staff.StaffAbsent:
             members = frozenset()
         except (OSError, ValueError, staff.StaffRefused, staff.StaffUnreadable):
@@ -123,7 +127,7 @@ class SessionOwners:
             return SessionKeepReason.RECENT_RECORD
         if isinstance(self.members, SessionKeepReason):
             return self.members
-        if record["owner"] in self.members:
+        if record["owner"] in self.members or record["session_id"] in self.members:
             return SessionKeepReason.STAFF_OWNER
         if self.registry is None:
             return SessionKeepReason.SESSION_RUNS
