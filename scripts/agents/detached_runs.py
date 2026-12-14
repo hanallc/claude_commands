@@ -30,7 +30,6 @@ import re
 import secrets
 import select
 import shlex
-import shutil
 import signal
 import stat
 import subprocess
@@ -4804,9 +4803,7 @@ def _command_scope_unit(kind: str, run_id: str) -> process_stop.ScopeUnit:
 def scope_prefix(log: Path, environment: dict[str, str], *,
                  kind: DetachedRunKind = DetachedRunKind.DETECT) -> list[str]:
     """Start the command in its own slice when a scope is available."""
-    runtime = environment.get("XDG_RUNTIME_DIR", "")
-    if (not process_stop.supported() or environment.get("BUILDLOG_SCOPE", "1") == "0" or not runtime
-            or not Path(runtime, "systemd", "private").is_socket() or shutil.which("systemd-run") is None):
+    if not process_stop.user_scope_available(environment):
         return []
     scope = _command_scope_unit(kind, log.stem)
     return ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--expand-environment=no",
