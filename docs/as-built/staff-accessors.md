@@ -369,6 +369,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/hooks/herdr_tab_title.py` | read | snapshot |
 | `scripts/hooks/hook_dispatch.py` | read | local_by_current_session, StaffSnapshot, Paused, OpenRun. Reads the director's pause and run state. |
 | `scripts/hooks/post-tool-use-sendmessage-miss.py` | read | snapshot |
+| `scripts/hooks/berth_edit_check.py` | read | caller_identity, local_snapshot, by_member_reference, owner_of, OpenRun |
 | `scripts/hooks/review_hold_delivery.py` | read | StaffSnapshot (type), RetiredProducer; key_in gives a producer row its message group key |
 | `scripts/hooks/session-start-review-hold.py` | read | local_snapshot, StaffSnapshot; finds the current staff ID for review delivery |
 | `scripts/hooks/session-start-pane-record.py` | write | runtime_id, native_id, session_staff.record_membership. On Claude startup, staff_start.record_hook_start records the staff start. |

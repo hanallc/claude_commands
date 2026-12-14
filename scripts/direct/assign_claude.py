@@ -258,6 +258,11 @@ def _run(launch: ClaudeLaunch) -> int:
         return 1
     if launch.phase:
         launch = replace(launch, cwd=phase_reservation.claimed_launch_directory(directory, launch.cwd))
+        key = phase_reservation.phase_berth_session(launch.run, staff.caller_identity(), launch.phase)
+        if key:
+            env[phase_reservation.SESSION_ENVIRONMENT] = key
+        else:
+            _ = env.pop(phase_reservation.SESSION_ENVIRONMENT, None)
     env["UNIT_RUN_DIR"] = str(launch.run)
     env["UNIT_PASS_OWNER"] = "launcher"
     build_folders = str(SCRIPTS / "../lib/build_folders.py")

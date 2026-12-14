@@ -1,6 +1,7 @@
 """Worker commands preserve native identity and use transcripts as dispatch receipts."""
 from __future__ import annotations
 
+from scripts.berth import work_name
 from scripts.direct import pass_record as pass_recorder
 
 import io
@@ -2627,13 +2628,17 @@ class WorkerCommandTests(unittest.TestCase):
         parent = self.fixture.parent
         world = self.fixture.world
         run = self.run_dir
+        for label in ("7", "8"):
+            phase = run / "phases" / label
+            phase.mkdir(parents=True, exist_ok=True)
+            _ = (phase / work_name.WORK_NAME_FILE).write_text(work_name.legacy_work_name(parent.current_session, label))
         name = staff.WorkerName.parse("impl")
         policy = worker_panes.launch_policy("impl", family="codex")
         with patch.object(worker_admission, "publish", side_effect=KeyboardInterrupt):
             with self.assertRaises(KeyboardInterrupt):
                 _ = worker_panes.start_or_resume(parent.id, name, "impl", policy=policy,
                     dispatch_run=worker_panes.DispatchRun(run), phase="7")
-        self.assertEqual(world.requests[-1][2]["CARGO_BERTH_SESSION_ID"], f"{parent.current_session}.phase-7")
+        self.assertEqual(world.requests[-1][2]["CARGO_BERTH_SESSION_ID"], work_name.legacy_work_name(parent.current_session, "7"))
         self.assertEqual(staff.snapshot().find(kind="worker", parent=parent.id), [])
         native_session = cast(Callable[..., str], world.native_session)
 

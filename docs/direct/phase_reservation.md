@@ -1,7 +1,28 @@
 # Phase reservations
 
 <PhaseReservationContract>
-Coordination applies to phased Work Orders in every mode. Ad hoc work skips it.
+Coordination applies to all unit work. Each piece of work has one name.
+New work usually uses the unit name and the UTC start time, including seconds.
+For example, `organon.2026-12-05.12:13:07` is a work name.
+When a name already exists, use the next free second.
+Open work with an old name keeps its session ID for the checkout.
+New phase and ad hoc work in that checkout use the same session ID and the new work ID.
+New work in another checkout uses the start time unless that checkout has open work with an old name.
+The phase directory stores the name in `berth_work_name` beside the checkout record.
+A phase instance keeps its name when another instance uses the same phase label.
+Checkpoint merge and bound release use the instance in the checkpoint event.
+Each style claim keeps the name of the phase instance that acquired it.
+A session switch keeps the same name.
+If the phase has no name at the switch, its first claim saves the name.
+
+Run `phase_reservation.py migrate-work-names --session-dir <run>` to preview the names of open legacy work.
+Use `--staff-file <file>` to read the owners from a copied staff record.
+Repeat `--session-dir` for more runs.
+Verify the output on a copy, then add `--apply` to save the names.
+Open legacy work keeps its name until release.
+The command skips phases with missing checkouts and prints their paths.
+It reports each refusal and continues with the other phases.
+It exits with status 2 if any phase was refused.
 
 Persist exactly one tagged `PhaseReservationState` for each open
 phase at `${PHASE_DIR}/delegated_phase_reservation_state.json`. A script verb
@@ -50,7 +71,8 @@ marker, rendered prose, or conversation. Only a recorder-open phase can have a l
 Finished phases and phases with their own release marker cannot use repair.
 Reopening a finished phase removes its release marker with the restored enrolled state.
 Use `repair` to restore a lost record.
-It reads berth's phase-session mapping, or the director's bare session when no other phase is open.
+It reads the berth mapping under the stored work name.
+It can recover a legacy reservation that the director held under the session ID.
 It confirms `active` on the board, then restores `Active` and logs and posts the repair.
 Without a live mapping, repair resets an `Active` record whose reservation has board status `outstanding` or `released_after_checkpoint`.
 The new state is `enrolled_awaiting_first_touch`.
@@ -141,33 +163,27 @@ Do not dispatch until this contract reaches one of its four persisted states.
    | `board_ready` | Persist `EnrolledAwaitingFirstTouch` with `phase_reservation.py enroll --board board_ready` and proceed without claiming predicted paths. |
    | `ledger_unreadable` | Stop the run; it is never opt-out. |
    | `busy` | Stop with “the ledger is busy, try again” and the exact board command to rerun; do not retry. |
-2. The registered PreToolUse edit hooks own the next transition. A clear check
-   atomically acquires exact `file:` scopes before the edit. A Codex worker's
-   `apply_patch` runs `scripts/hooks/pre-tool-use-berth.py`, which gives each
-   path to its open phase (the only one, else the one whose `files` list covers
-   it, refusing a path no single list owns), checks as that phase's own berth
-   session, `<this session's id>.phase-<phase>` (each command adds the
-   suffix, so a session id that already holds `.phase-` is refused: never
-   export one), and replaces that phase's
-   `EnrolledAwaitingFirstTouch` with `Active` from the returned facts. A path a
-   sibling phase already holds is allowed and records nothing: the engine
-   answers `left_unmapped` with the sibling's reservation. A file that a
-   worker's shell command writes gets the same check after the command, from
-   `scripts/hooks/post-tool-use-berth.py` (not registered yet; see
-   `scripts/berth/install/README.md`). A Claude edit's hook
-   protects the paths but writes no state, so a first touch of your own leaves
-   the state for the checkpoint backstop (<CheckpointCommit/> step 5). That
-   edit checks under your bare session id, and cargo-berth maps its reservation
-   there, so the phase's own check later answers `left_unmapped` with it.
-   The hook and the backstop record it as `Active` when the bare session maps that reservation and run.
-   No other open phase may hold it.
-   A sibling holds it through an `Active` state, a pending release, or its berth session map.
-   With two
-   phases holding reservations, your own edit is refused as ambiguous until you
-   name its phase: `cargo-berth check <path> --reservation <that phase's
-   reservation id> --json` acquires the path for it, and the edit then clears. A blocked check refuses the edit and
-   leaves the pending state intact; a worker reports the refusal to you, and you
-   answer the overlap under <BerthDecisions/>. An unreadable ledger stops
-   without facts. Beyond those answers, do not call `cargo-berth claim` on
-   behalf of a Work Order.
+2. Run `phase_reservation.py claim --session-dir "${SESSION_DIR}" --phase <id> --repo <folder>`.
+   This command saves the name and checkout before the claim.
+   In the production's repository, the claim uses the production's merge branch as its target.
+   In other repositories, Berth selects the target.
+   When the files list supplies no exact files, the first edit claims its paths.
+3. The Claude and Codex edit hooks use the stored name of the work in the edited checkout.
+   When several pieces of work use the checkout, exactly one files list must cover each path.
+   When the checkout has no open work, the first edit opens ad hoc work.
+   The unit's next checkpoint in that checkout ends the ad hoc work.
+   The edit hook records its reservation as `Active`.
+   A path a sibling phase holds can produce `left_unmapped`.
+   The hook allows that edit without recording the sibling's reservation.
+   A blocked check refuses the edit and keeps the state.
+   The worker reports a refusal to the director for <BerthDecisions/>.
+4. The Codex shell hook checks changed paths after each Bash command.
+   It skips paths the same Codex session already checked clear.
+   It uses the same work names and refusals as the edit hook.
+   A refusal stops the turn and leaves the path unchecked.
+   The shell hook needs separate registration.
+5. Use the checkpoint commands for full drift and release.
+   These commands select the work name and the recorded reservation.
+   Legacy work uses its original Berth key until release.
+   Release removes the name from the unit's allocation list.
 </CoordinatePhaseReservation>

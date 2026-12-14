@@ -23,6 +23,7 @@ from typing import BinaryIO, Literal, TextIO, TypedDict, cast, final, override
 from unittest.mock import patch
 from uuid import UUID, uuid4
 
+from scripts.berth import work_name
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.agents import codex_test_support as codex_fixture
 from scripts.direct import assign, pass_record, phase_reservation, progress_history, recorder_state, remove_run_scratch
@@ -1335,6 +1336,16 @@ class HerdrClaimFixture(AssignClaudeLauncherFixture):
 
 @final
 class AssignLauncherTests(HookAssignmentFixture):
+    berth_start = datetime(2026, 12, 5, 12, 13, 7, tzinfo=timezone.utc)
+
+    @override
+    def record(self, *arguments: str) -> None:
+        if arguments == ("start-phase", "--phase-id", "7", "--phase-title", "Assignment core"):
+            arguments = (*arguments, "--started-at", self.berth_start.isoformat())
+        super().record(*arguments)
+
+    def expected_berth_name(self, used: tuple[str, ...] = ()) -> str:
+        return work_name.make_work_name(self.native.fixture.parent.name, self.berth_start, used)
 
     def test_selected_worker_family_controls_the_launcher_hold(self) -> None:
         self.commit_project()
@@ -1611,6 +1622,8 @@ class AssignLauncherTests(HookAssignmentFixture):
         write_text_atomic(self.prompt, "Phase 3 — Claim before assignment\nImplement the assigned change.\n")
         write_text_atomic(self.session_dir / "dispatch_events.txt", "")
         environment, calls = HerdrClaimFixture().claim_fixture(self.session_dir, claim_status)
+        key = work_name.legacy_work_name(self.native.fixture.parent.current_session, "3")
+        write_text_atomic(self.session_dir / "phases/3" / work_name.WORK_NAME_FILE, key)
         environment["HERDR_BIN"] = MISSING_HERDR_BIN
         self.native.fixture.world.unreadable = True
         with patch.dict(os.environ, environment):
@@ -1631,8 +1644,7 @@ class AssignLauncherTests(HookAssignmentFixture):
             )))
             result = self.launch(role, "--phase", "3")
         if role != "review":
-            director = self.native.fixture.parent.current_session
-            self.assertEqual(calls.read_text().splitlines(), [f"{director}.phase-3 check reviewed.txt --json"])
+            self.assertEqual(calls.read_text().splitlines(), [f"{key} check reviewed.txt --json"])
         return result
 
     def test_herdr_assignment_claims_the_phase_before_the_worker_assignment(self) -> None:
@@ -1701,13 +1713,18 @@ class AssignLauncherTests(HookAssignmentFixture):
     def test_herdr_assignments_in_open_phases_use_distinct_berth_sessions(self) -> None:
         key = phase_reservation.SESSION_ENVIRONMENT
         director = self.native.fixture.parent.current_session
-        self.record("start-phase", "--phase-id", "8", "--phase-title", "Second phase")
+        self.record("start-phase", "--phase-id", "8", "--phase-title", "Second phase",
+                    "--started-at", self.berth_start.isoformat())
         with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": director}):
             _ = self.successful("implement", "--new-worker", "impl", "--phase", "7")
             self.write_phase_prompt("8", "Second phase")
             _ = self.successful("implement", "--new-worker", "impl2", "--phase", "8")
-        self.assertEqual([env.get(key) for _, _, env in self.native.fixture.world.requests],
-                         [f"{director}.phase-7", f"{director}.phase-8"])
+        first = self.expected_berth_name()
+        names = [first, self.expected_berth_name((first,))]
+        self.assertEqual([work_name.read_work_name(self.session_dir / "phases" / phase) for phase in ("7", "8")], names)
+        self.assertTrue(all(work_name.has_start_time(name) for name in names))
+        self.assertNotEqual(*names)
+        self.assertEqual([env.get(key) for _, _, env in self.native.fixture.world.requests], names)
 
     def test_herdr_assignment_relaunches_an_idle_worker_without_the_phase_key(self) -> None:
         parent = self.native.fixture.parent
@@ -1727,7 +1744,9 @@ class AssignLauncherTests(HookAssignmentFixture):
 
         self.native.agent.during_prompt = read_key
         _ = self.successful("implement", "--to", name.value)
-        self.assertEqual(keys, [f"{parent.current_session}.phase-7"])
+        expected = self.expected_berth_name()
+        self.assertEqual(work_name.read_work_name(self.session_dir / "phases/7"), expected)
+        self.assertEqual(keys, [expected])
         self.assertEqual(world.launches[-1], herdr.ExistingPane(opened.pane, opened.terminal))
         self.assertEqual(self.assignment_records()[name.value]["thread_id"], opened.row.current_session)
 
@@ -1737,15 +1756,19 @@ class AssignLauncherTests(HookAssignmentFixture):
             _ = os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
             _ = self.successful("implement")
         _, _, environment = self.native.fixture.world.requests[-1]
-        self.assertEqual(environment.get(phase_reservation.SESSION_ENVIRONMENT), f"{director}.phase-7")
+        key = self.expected_berth_name()
+        self.assertEqual(work_name.read_work_name(self.session_dir / "phases/7"), key)
+        self.assertEqual(environment.get(phase_reservation.SESSION_ENVIRONMENT), key)
 
     def test_herdr_assignment_replaces_an_inherited_berth_session_for_another_phase(self) -> None:
         director = self.native.fixture.parent.current_session
         key = phase_reservation.SESSION_ENVIRONMENT
-        with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": director, key: f"{director}.phase-8"}):
+        with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": director, key: work_name.legacy_work_name(director, "8")}):
             _ = self.successful("implement")
         _, _, environment = self.native.fixture.world.requests[-1]
-        self.assertEqual(environment.get(key), f"{director}.phase-7")
+        name = self.expected_berth_name()
+        self.assertEqual(work_name.read_work_name(self.session_dir / "phases/7"), name)
+        self.assertEqual(environment.get(key), name)
 
     def test_herdr_assignment_refuses_a_failed_phase_claim_before_the_worker_assignment(self) -> None:
         status = self.session_dir / "phases/3/impl_status"

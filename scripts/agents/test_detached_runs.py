@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from scripts.berth import work_name
 from scripts.direct import pass_record as pass_recorder
 from scripts.lib.fixture_test_support import set_up_fixture
 
@@ -6171,8 +6172,11 @@ class PaneRunDeliveryTests(unittest.TestCase):
                             self.fixture.world.foreground[pane] = (pid, family, [
                                 family, *worker_panes.launch_arguments(policy, row.current_session, self.fixture.root)])
                             self.fixture.world.processes[pid].environment["CODEX_HOME"] = os.environ["CODEX_HOME"]
-                            self.fixture.world.processes[pid].environment[pane_launch.BERTH_SESSION_ENV] = (
-                                f"{self.fixture.parent.current_session}.phase-40")
+                            key = work_name.legacy_work_name(self.fixture.parent.current_session, "40")
+                            directory = self.run_dir / "phases/40"
+                            directory.mkdir(parents=True, exist_ok=True)
+                            write_text_atomic(directory / work_name.WORK_NAME_FILE, key)
+                            self.fixture.world.processes[pid].environment[pane_launch.BERTH_SESSION_ENV] = key
                             config = self.fixture.root / "conf/direct.conf"
                             write_text_atomic(config, config.read_text() + "# range: 1..600\nworker_settle_seconds=1\n")
                             launches = len(self.fixture.world.launches)

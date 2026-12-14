@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from scripts.berth import work_name
 from scripts.production.staff_test_support import (
     ClaudeBackendFixture, StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_runtime_id, unit_membership,
 )
@@ -552,6 +553,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
             _ = (run / recorder_state.STATE_FILENAME).write_text(json.dumps({
                 "owner_staff_id": row.id, "open_phases": [{"id": "1", "status": "active"}]}))
             _ = phase_reservation.enroll(phase, "1", "board_ready")
+            _ = (phase / work_name.WORK_NAME_FILE).write_text(work_name.legacy_work_name(row.current_session, "1"))
             _ = (phase / phase_reservation.FILES_FILE).write_text("docs/plans/given.md\n")
             with (patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": row.current_session, "CODEX_THREAD_ID": ""}),
                   redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
@@ -560,7 +562,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
 
         self.assertEqual(code, 0, errors.getvalue())
         self.assertIn("Active, reservation r1", output.getvalue())
-        self.assertEqual(calls.read_text().splitlines(), [str(worktree), row.current_session + ".phase-1",
+        self.assertEqual(calls.read_text().splitlines(), [str(worktree), work_name.legacy_work_name(row.current_session, "1"),
                                                        "check", "docs/plans/given.md", "--json"])
         self.assertEqual(phase_reservation.read_state(phase), {
             "kind": phase_reservation.ACTIVE, "active_phase_reservation": {**facts, "phase": "1"}})

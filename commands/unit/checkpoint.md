@@ -68,7 +68,7 @@ Loop/verbose only:
    `/unit:direct` <BerthDecisions/>:
 
    ```sh
-   cargo-berth drift --full --reservation <recorded-reservation-id> --json
+   phase_reservation.py drift --session-dir "${SESSION_DIR}" --phase <phase id> --reservation <recorded-reservation-id>
    ```
 
    Name the reservation: each open phase holds its own, so a drift that picks
@@ -227,7 +227,7 @@ Loop/verbose only:
    For a session without the binding, use the release below.
 
    ```sh
-   cargo-berth release <recorded-reservation-id> --json
+   phase_reservation.py release --session-dir "${SESSION_DIR}" --phase <phase id> --reservation <recorded-reservation-id>
    ```
 
    Do not pass a commit: `release` snapshots the invoking worktree's current
@@ -296,10 +296,19 @@ Loop/verbose only:
    <RetainPhaseReservation/>. The checkpoint commit exists, but the
    phase does not complete until a later invocation confirms either the normal
    first-attempt reply or the matching already-journalled checkpoint above.
-8. Run <PushCheckpoint/>. Outside a production, report
+8. Release the unit's ad hoc edits in the checkout where step 6 made the commit.
+
+   ```sh
+   phase_reservation.py release-adhoc-edit --session-dir "${SESSION_DIR}" --repo "<checkpoint checkout>" --commit <full checkpoint hash>
+   ```
+
+   If ad hoc files have uncommitted changes, the command keeps the record and lists the files.
+   Continue with step 9 when the command lists these files.
+   If release fails, retain the record and retry this step on recovery.
+9. Run <PushCheckpoint/>. Outside a production, report
    `Checkpoint <short hash> — phase N: <title>.` with its push note, if any.
    This report follows successful release when the phase was active.
-9. In a production unit, run
+10. In a production unit, run
    `~/.claude/scripts/lib/py ~/.claude/scripts/direct/progress_history.py review-trial --session-dir "${SESSION_DIR}" --phase-id <phase id>`.
    Keep the line for <ProductionUnit/> item 3's checkpoint notice.
 </CheckpointCommit>
