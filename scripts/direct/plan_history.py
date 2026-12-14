@@ -43,7 +43,15 @@ PHASE_STATUS_PATTERN = re.compile(r"·[ \t]*status:[ \t]*(?P<status>todo|done)\b
 # A phase heading needs a status marker or a separator followed by a title.
 PHASE_TITLE_SEPARATOR = re.compile(r"^[ \t]*(?:(?P<dash>[—–-])|:)[ \t]*")
 PHASE_TITLE_PATTERN = re.compile(rf"{PHASE_TITLE_SEPARATOR.pattern}\S")
-MARKDOWN_FENCE_PATTERN = re.compile(r"^ {0,3}(?P<marker>`{3,}|~{3,})(?P<info>[^\n]*)$", re.MULTILINE)
+MARKDOWN_FENCE_PATTERN = re.compile(
+    r"""
+    ^ (?P<fence>(?P<marker>[`~])(?P=marker){2,})(?!(?P=marker))
+      (?:(?<=~)[^\n]*|[^`\n]*)\n
+    .*?
+    ^ [ ]{0,3}(?P=fence)(?P=marker)*[ \t]*$
+    """,
+    re.MULTILINE | re.DOTALL | re.VERBOSE,
+)
 
 
 class PlanPhase(TypedDict):
@@ -187,23 +195,9 @@ def plan_member(plan_path: Path, *, resolver: session_staff.RowResolver | None =
     return resolver.member_by_folder(remote.local_machine(), plan_path.expanduser().resolve().parent)
 
 
-def _without_fenced_blocks(text: str) -> str:
-    """Remove fenced examples before reading phase headings and their fields."""
-    prose: list[str] = []
-    fence = ""
-    start = 0
-    for match in MARKDOWN_FENCE_PATTERN.finditer(text):
-        marker, info = match.group("marker", "info")
-        if fence:
-            if marker.startswith(fence) and not info.strip(" \t"):
-                fence = ""
-                start = match.end()
-        elif marker.startswith("~") or "`" not in info:
-            prose.append(text[start:match.start()])
-            fence = marker
-    if not fence:
-        prose.append(text[start:])
-    return "".join(prose)
+def _fenced_ranges(text: str) -> list[range]:
+    """Return the offsets of closed fences that start at column zero."""
+    return [range(match.start(), match.end()) for match in MARKDOWN_FENCE_PATTERN.finditer(text)]
 
 
 def plan_phase_details(plan_path: Path) -> tuple[list[PlanPhase], list[str]]:
@@ -211,12 +205,16 @@ def plan_phase_details(plan_path: Path) -> tuple[list[PlanPhase], list[str]]:
     snapshot = _history_snapshot.get()
     if isinstance(snapshot, HistorySnapshot) and plan_path in snapshot.plans:
         return snapshot.plans[plan_path]
-    text = _without_fenced_blocks(plan_path.read_text(encoding="utf-8"))
+    text = plan_path.read_text(encoding="utf-8")
     phases: list[PlanPhase] = []
     seen: set[str] = set()
     duplicates: list[str] = []
-    headings = [match for match in PHASE_HEADING_PATTERN.finditer(text)
-                if PHASE_STATUS_PATTERN.search(match.group("rest")) or PHASE_TITLE_PATTERN.match(match.group("rest"))]
+    fenced_ranges = _fenced_ranges(text)
+    headings = [
+        match for match in PHASE_HEADING_PATTERN.finditer(text)
+        if not any(match.start() in fence for fence in fenced_ranges)
+        and (PHASE_STATUS_PATTERN.search(match["rest"]) or PHASE_TITLE_PATTERN.match(match["rest"]))
+    ]
     for index, match in enumerate(headings):
         rest = match.group("rest")
         status_match = PHASE_STATUS_PATTERN.search(rest)

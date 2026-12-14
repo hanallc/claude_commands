@@ -9834,6 +9834,27 @@ class PublicPhaseHelperTests(unittest.TestCase):
                     [{"id": "3", "title": "Actual work", "done": False}], [],
                 ))
 
+    def test_plan_phases_preserves_headings_and_fields_around_fences(self) -> None:
+        plan = self.root / "plan.md"
+        fields = "**Waits for:** Fixture input\n**Depends on:** Phase 1\n"
+        cases = (
+            ("list item", "- ~~~sh\n  echo example\n  ~~~\n\n", fields),
+            ("unclosed", "```markdown\n\n", fields),
+            ("fields in fence", "", f"~~~~markdown\n{fields}   ~~~~~\n"),
+        )
+        for name, before_heading, body in cases:
+            with self.subTest(case=name):
+                _ = plan.write_text(
+                    "### Phase 1 — Prepare the fixture\n\n"
+                    + f"{before_heading}### Phase 2: Use the fixture\n\n{body}",
+                    encoding="utf-8",
+                )
+                self.assertEqual(plan_history.plan_phase_details(plan), ([
+                    {"id": "1", "title": "Prepare the fixture", "done": True},
+                    {"id": "2", "title": "Use the fixture", "done": False,
+                     "waits_for": "Fixture input", "depends_on": ("1",)},
+                ], []))
+
     def test_plan_phases_preserves_descriptive_parentheticals(self) -> None:
         plan = self.root / "plan.md"
         _ = plan.write_text(
