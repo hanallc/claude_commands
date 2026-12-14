@@ -2222,9 +2222,7 @@ class RosterTests(unittest.TestCase):
 
     def _herdr_process(self, pid: int, parent: int, argv: list[str], **environment: str) -> None:
         path = Path(os.environ["HERDR_PROC"]) / str(pid)
-        path.mkdir(parents=True)
-        _ = (path / "stat").write_text(f"{pid} (fixture) S {parent} 0 0")
-        _ = (path / "cmdline").write_bytes("\0".join(argv).encode())
+        fake_herdr.write_argv(path.parent, pid, argv, parent=parent)
         _ = (path / "environ").write_bytes("\0".join(f"{key}={value}" for key, value in environment.items()).encode())
         (path / "cwd").symlink_to(self.home)
         if argv[:2] == ["herdr", "--session"] and argv[3:] == ["server"]:
@@ -3221,16 +3219,14 @@ class CodexHolderLabelsTests(unittest.TestCase):
             cast(object, self.enterContext(mock.patch.object(herdr, "_startup_processes", side_effect=self.pane_world.descendants))),
         ]
         self.addCleanup(pane_patches.clear)
-        self.addCleanup(self.pane_world.process_directory.cleanup)
+        self.pane_world.bind_process_root(self)
         row = staff.local_snapshot().by_current_session(self.director_id)
         assert row is not None
         _ = staff.set_run(row.id, staff.OpenRun(run))
 
     def process(self, pid: int, parent: int, argv: list[str], environment: str = "") -> None:
         directory = self.root / "proc" / str(pid)
-        directory.mkdir(parents=True)
-        _ = (directory / "stat").write_text(f"{pid} (fixture) S {parent} 0 0")
-        _ = (directory / "cmdline").write_bytes("\0".join(argv).encode())
+        fake_herdr.write_argv(directory.parent, pid, argv, parent=parent)
         _ = (directory / "environ").write_bytes(environment.encode())
         (directory / "cwd").symlink_to(self.root)
 

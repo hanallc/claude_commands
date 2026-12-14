@@ -18,6 +18,7 @@ from typing import cast, final, override
 from unittest import mock
 from uuid import uuid4
 
+from scripts.herdr import foreground_test_support
 from scripts.accounts import accounts
 from scripts.herdr import herdr
 from scripts.lib import build_folders, conf, conf_fixture, models_registry, registry_rows
@@ -926,6 +927,9 @@ class DemoteShowrunnerTests(StaffTestCase):
         self.start.return_value = 0
         self.observed.side_effect = None
         place = herdr.HerdrPlace("agents", "w1:p2")
+        proc = self.root / "demotion-proc"
+        foreground_test_support.write_argv(proc, 991001, ["zsh"])
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"HERDR_PROC": str(proc)})))
         for marks in ({}, {"CLAUDE_CODE_SESSION_ID": str(self.child.current_session)}):
             with self.subTest(marks=marks):
                 write_text_atomic(self.journal(), saved)

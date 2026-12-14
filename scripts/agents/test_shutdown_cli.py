@@ -2933,7 +2933,7 @@ class RetireUnitTests(ShutdownRepositoryFixture):
         atomic_file.write_text_atomic(self.run_folder / "progress_history_state.json",
                                      json.dumps({"owner_staff_id": str(self.unit_staff_id)}))
         self.pane_world.add(member, "w1:p2")
-        self.addCleanup(self.pane_world.process_directory.cleanup)
+        self.pane_world.bind_process_root(self)
         production = read_production("alpha")
 
         def production_of(_production_name: str, *, record: staff.StaffSnapshot) -> Production:

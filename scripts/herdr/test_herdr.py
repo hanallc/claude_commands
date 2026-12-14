@@ -129,6 +129,15 @@ class ClaudeForegroundSocket(NamedTuple):
     pane: str
     pid: int
 
+    @contextmanager
+    def installed(self, root: Path) -> Generator[None]:
+        """Install the socket and its Linux process files."""
+        arguments = {"pane_id": self.pane}
+        reply = self.request(self.session, "pane.process_info", **arguments)
+        with (foreground_test_support.process_table(root, reply),
+              patch.object(herdr, "session_socket_request", side_effect=self.request)):
+            yield
+
     def request(self, session: str, method: str, *, pane_id: str) -> dict[str, object]:
         if (session, method, pane_id) != (self.session, "pane.process_info", self.pane):
             raise AssertionError(f"unexpected session socket request: {(session, method, pane_id)}")

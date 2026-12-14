@@ -18,6 +18,7 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager
 from types import SimpleNamespace
 
 
+from scripts.herdr import foreground_test_support
 from scripts.lib.helper_tree_test_support import copy_helpers
 
 from scripts.production import staff, fake_unit_host
@@ -88,6 +89,7 @@ class RenameDisplays:
     def result(self, *arguments: str, **_keywords: object) -> dict[str, object]:
         if arguments[:2] != ("pane", "process-info"):
             raise AssertionError(arguments)
+        foreground_test_support.write_argv(herdr.proc_root(), 998041, [self.backend], parent=998040)
         return {"process_info": {"shell_pid": 998040, "foreground_process_group_id": 998041,
                 "foreground_processes": [{"pid": 998041, "name": self.backend, "argv": [self.backend]}]}}
 
@@ -99,7 +101,8 @@ class RenameDisplays:
         """Replace backend reads and writes, and retain the real retitle behavior."""
         from scripts.herdr import herdr
 
-        with (mock.patch.dict(os.environ, {"HERDR_BIN": MISSING_HERDR_BIN}),
+        with (tempfile.TemporaryDirectory(prefix="rename-proc-") as proc,
+              mock.patch.dict(os.environ, {"HERDR_BIN": MISSING_HERDR_BIN, "HERDR_PROC": proc}),
               mock.patch.object(herdr.Herdr, "panes", READ_HERDR_PANES),
               mock.patch.object(herdr.Herdr, "listed", side_effect=self.listed),
               mock.patch.object(herdr.Herdr, "run", side_effect=self.run),

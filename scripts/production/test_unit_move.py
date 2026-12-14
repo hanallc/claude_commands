@@ -1,6 +1,7 @@
 """Move a private unit worktree with native session evidence and row lifecycle calls."""
 from __future__ import annotations
 
+from scripts.herdr import foreground_test_support
 from scripts.agents import member_launch, remote
 from scripts.herdr import pane_launch, herdr_types
 
@@ -1309,6 +1310,9 @@ print(finished_output.staff_home_output_use(path, root))
         from scripts.agents import stop_resume
 
         client = herdr.Herdr("agents")
+        proc = self.root / "unsafe-resume-proc"
+        foreground_test_support.write_argv(proc, 998099, ["claude"], parent=998040)
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"HERDR_PROC": str(proc)})))
         panes: list[herdr.PaneIdentity] = [{"pane_id": "w1:p1", "session_id": self.owner.current_session,
                                           "terminal_id": "kept-terminal", "workspace_id": "w1", "label": self.owner.name}]
         with (mock.patch.object(accounts, "role_account", return_value=accounts.NamedAccount("claude1", self.home / ".claude")),

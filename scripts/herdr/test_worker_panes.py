@@ -14,6 +14,7 @@ import shutil
 import sys
 import time
 import subprocess
+import unittest
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from dataclasses import replace
@@ -286,6 +287,11 @@ class PaneWorld(herdr.Herdr):
         """Use the configured process directory or this fixture's private directory."""
         return Path(os.environ.get("HERDR_PROC", self.process_directory.name))
 
+    def bind_process_root(self, test: unittest.TestCase) -> None:
+        """Use the fixture process directory for the test."""
+        test.addCleanup(self.process_directory.cleanup)
+        _ = cast(object, test.enterContext(patch.dict(os.environ, {"HERDR_PROC": str(self.process_root)})))
+
     def process_start(self, pid: int) -> str | None:
         """Read the process generation from the private stat file."""
         if pid in self.processes:
@@ -302,7 +308,8 @@ class PaneWorld(herdr.Herdr):
             if pid in self.processes:
                 return process_start.proc_table_start(pid, self.process_root)
             return observed_start(pid)
-        with patch.object(process_start, "process_start", side_effect=read):
+        with (patch.dict(os.environ, {"HERDR_PROC": str(self.process_root)}),
+              patch.object(process_start, "process_start", side_effect=read)):
             yield
 
     def signal(self, pid: int, number: int) -> None:
