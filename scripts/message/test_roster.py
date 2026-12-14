@@ -2797,6 +2797,14 @@ class RosterTests(unittest.TestCase):
         self.assertTrue(peer.host)
         self.assertIn("timed out", peer.reason)
 
+    def test_peer_roster_marks_a_machine_that_is_not_reached(self) -> None:
+        with mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("ssh", 20)):
+            peer = roster.peer_roster(os.environ)
+        self.assertEqual(peer.entries, [])
+        self.assertEqual(len(peer.problems), 1)
+        self.assertIsInstance(peer.problems[0], roster.PeerNotReachedProblem)
+        self.assertIn("not reached: timed out", peer.problems[0])
+
     def test_here_reads_only_this_machine_without_ssh(self) -> None:
         result, lines, errors = self._run_main("--json")
         self.assertEqual((result, errors), (0, []))

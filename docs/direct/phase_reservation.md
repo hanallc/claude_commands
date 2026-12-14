@@ -151,7 +151,10 @@ Do not dispatch until this contract reaches one of its four persisted states.
    export one), and replaces that phase's
    `EnrolledAwaitingFirstTouch` with `Active` from the returned facts. A path a
    sibling phase already holds is allowed and records nothing: the engine
-   answers `left_unmapped` with the sibling's reservation. A Claude edit's hook
+   answers `left_unmapped` with the sibling's reservation. A file that a
+   worker's shell command writes gets the same check after the command, from
+   `scripts/hooks/post-tool-use-berth.py` (not registered yet; see
+   `scripts/berth/install/README.md`). A Claude edit's hook
    protects the paths but writes no state, so a first touch of your own leaves
    the state for the checkpoint backstop (<CheckpointCommit/> step 5). That
    edit checks under your bare session id, and cargo-berth maps its reservation
