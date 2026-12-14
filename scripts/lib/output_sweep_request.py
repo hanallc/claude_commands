@@ -110,6 +110,13 @@ def _submit_detached(command: list[str], *, cwd: Path | None = None) -> None:
                                  stderr=subprocess.STDOUT, start_new_session=True, cwd=cwd)
 
 
+def submit_low_disk_sweep(build_root: Path) -> None:
+    """Start the unused-folder sweep of all managed repositories, because the build disk is low."""
+    refuse_live_submit_in_test(build_root)
+    scripts = Path(__file__).resolve().parents[1]
+    _submit_detached([sys.executable, "-u", str(scripts / "lint/sweep.py"), "--unused-folders"])
+
+
 def submit_unused_folder_sweep(source: Path) -> None:
     """Submit a sweep for each managed repository that an origin push URL names."""
     try:

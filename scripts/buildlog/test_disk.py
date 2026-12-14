@@ -615,9 +615,10 @@ class DiskTests(unittest.TestCase):
             mock.patch.object(disk, "snapshot"),
             mock.patch.object(disk, "write_snapshot", side_effect=write),
             mock.patch.object(sweep, "check_floor", side_effect=lambda: calls.append("check")),
+            mock.patch.object(sweep, "start_low_disk_sweep", side_effect=lambda: calls.append("low disk") or False),
         ):
             self.assertEqual(cli.main(["disk"]), 0)
-        self.assertEqual(calls, ["write", "check"])
+        self.assertEqual(calls, ["write", "check", "low disk"])
 
     def test_snapshot_round_trip_in_suite_log(self) -> None:
         root = self.base()

@@ -5004,6 +5004,38 @@ def check_floor(*, lint_settings: conf.ConfigRead | UseConfiguredValue = UseConf
                                       floor_pass=FloorPass.CHECK), lint_settings=lint_settings)
 
 
+def start_low_disk_sweep(*, lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
+                         ) -> bool:
+    """Start the unused-folder sweep when the build disk is under its floor. Give True when it starts one.
+
+    The floor is sweep_build_floor_gib.<host>. The sweep is the one of every other trigger, with its own lock,
+    so a second start while a sweep runs prints one line and stops. buildlog disk calls this after each measurement.
+    """
+    from scripts.lib import output_sweep_request
+
+    if isinstance(lint_settings, UseConfiguredValue):
+        lint_settings = conf.read("lint")
+    values = lint_settings.values()
+    key = filesystem.floor_setting_key({name for name, value in values.items() if value}, filesystem.BUILD_FLOOR_KEY,
+                                       socket.gethostname())
+    root = build_folders.build_root()
+    if key not in values or not removal_guard.is_real_directory(root):
+        return False
+    floor = size_bytes(values[key], GIB)
+    if floor is None:
+        raise conf.Unusable(f"lint.conf: {key} must be a non-negative number of GiB")
+    free = free_bytes(str(root))
+    if free >= floor:
+        return False
+    print(f"lint sweep: {root}: {gib(free)} free, under the {gib(floor)} floor ({key}); starting the unused-folder sweep")
+    try:
+        output_sweep_request.submit_low_disk_sweep(root)
+    except (OSError, subprocess.SubprocessError, output_sweep_request.LiveSubmitInTest) as error:
+        print(f"lint sweep: submission failed: {removal_guard.single_line(error)}", file=sys.stderr)
+        return False
+    return True
+
+
 def _hold_floor_pass(floor: int, dry_run: bool, *,
     lint_settings: conf.ConfigRead, policy: MacFloor | NatedevFloor,
     roots: Sequence[str] = (), lock: str = "",

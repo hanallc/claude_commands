@@ -468,6 +468,12 @@ def main(argv: list[str]) -> int:
         except (conf.Unusable, OSError) as error:
             print(f"buildlog disk: floor check: {error}", file=sys.stderr)
             return 1
+        # Low build disk is one more trigger of the one unused-folder sweep (L2828 item c).
+        try:
+            _ = sweep.start_low_disk_sweep()
+        except (conf.Unusable, OSError, ValueError) as error:
+            print(f"buildlog disk: low-disk sweep: {error}", file=sys.stderr)
+            return 1
         return 0
     if command == "sample":
         if rest:
