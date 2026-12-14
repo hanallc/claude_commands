@@ -527,7 +527,7 @@ def start_pass_end_list(unit: str, run: Path) -> None:
     if testing_marker.active_test_run_folder() is not None:
         return
     try:
-        _ = subprocess.Popen([sys.executable, str(Path(scratch.__file__).resolve()), "pass-end", "--unit", unit,
+        _ = subprocess.Popen([sys.executable, str(Path(scratch.__file__).resolve().with_name("pass_end.py")), "--unit", unit,
                               "--session-dir", str(run)], start_new_session=True, stdin=subprocess.DEVNULL,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except OSError as error:
