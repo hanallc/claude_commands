@@ -23,8 +23,8 @@ from scripts.production.staff_test_support import CHECKOUT, StaffTestCase, fixtu
 
 class StaffOperationTests(StaffTestCase):
     def test_switch_owner_retries_lost_peer_replies_without_changing_the_generation_twice(self) -> None:
-        parent = fixture_member("showrunner", name="i1716-gomez-2-parent")
-        source = fixture_member("unit", name="i1716-gomez-2-owner", parent=parent.id)
+        parent = fixture_member("test_showrunner", name="i1716-gomez-2-parent")
+        source = fixture_member("test_unit", name="i1716-gomez-2-owner", parent=parent.id)
         at = datetime.now(timezone.utc)
         source = staff.publish_owner(source, source.current_session, "claude", "natedev", started_at=at)
         original = staff.resolve_owner(staff.snapshot(), source.id)
@@ -78,8 +78,8 @@ class StaffOperationTests(StaffTestCase):
         self.assertIsInstance(staff.reserve_delivery(successor, "fixture-pending-work"), staff.DeliveryPending)
 
     def test_switch_rollback_publishes_the_original_native_id_with_a_new_generation(self) -> None:
-        parent = fixture_member("showrunner", name="i1716-gomez-2-rollback-parent")
-        source = fixture_member("unit", name="i1716-gomez-2-rollback-unit", parent=parent.id)
+        parent = fixture_member("test_showrunner", name="i1716-gomez-2-rollback-parent")
+        source = fixture_member("test_unit", name="i1716-gomez-2-rollback-unit", parent=parent.id)
         at = datetime.now(timezone.utc)
         source = staff.publish_owner(source, source.current_session, "claude", "natedev", started_at=at)
         home = staff.SessionHome(self.root / ".claude3")

@@ -18,7 +18,7 @@ from enum import Enum
 from functools import cached_property
 from importlib import import_module
 from pathlib import Path
-from typing import NamedTuple, TypedDict, cast, override
+from typing import Literal, NamedTuple, TypedDict, cast, override
 
 
 from scripts.lib.atomic_file import write_bytes_atomic
@@ -149,9 +149,8 @@ def timer_name(reference: str, record: staff.StaffSnapshot | None = None) -> str
 def owner_for_timer(instance: Path, record: staff.StaffSnapshot | None = None) -> staff.StaffRow:
     """Read the owner identified by the timer folder's staff id."""
     record = record if record is not None else staff.snapshot()
-    owner = next((row for row in showrunner_rows(record)
-                  if row.id == instance.name.removeprefix("showrunner-")), None)
-    if owner is None:
+    owner = record.by_id(staff.StaffId(instance.name.removeprefix("showrunner-")))
+    if owner is None or owner.kind not in ("showrunner", "test_showrunner"):
         raise ValueError(f"{instance}: no showrunner staff row")
     return owner
 
@@ -317,13 +316,14 @@ def registered_showrunners(
     known_sessions: Mapping[str, SessionRecord] | DiscoverSessions = DISCOVER_SESSIONS,
     deadline: float = math.inf,
     membership: staff.StaffSnapshot | DiscoverMembership = DISCOVER_MEMBERSHIP,
+    kind: Literal["showrunner", "test_showrunner"] = "showrunner",
 ) -> ShowrunnerDiscovery:
     """Read staff showrunners' timers and resolve their current sessions."""
     found: list[Showrunner] = []
     failures: list[ShowrunnerLookupFailure] = []
     membership = staff.initial_snapshot() if isinstance(membership, DiscoverMembership) else membership
     timers: list[TimerRegistration] = []
-    for owner in sorted(showrunner_rows(membership), key=lambda row: row.id):
+    for owner in sorted(membership.find(kind=kind), key=lambda row: row.id):
         instance = (state_dir or NOTIFIER_STATE_DIR) / f"showrunner-{owner.id}"
         if not instance.is_dir():
             continue
@@ -350,7 +350,7 @@ def production_of(session_id: str, state_dir: Path | None = None, *,
     """Read the current session's production document from staff."""
     del state_dir
     owner = (staff.snapshot() if record is None else record).by_current_session(session_id)
-    if (owner is not None and owner.kind == "showrunner"
+    if (owner is not None and owner.kind in ("showrunner", "test_showrunner")
             and isinstance(owner.doc, (staff.LiveDoc, staff.WrappedDoc))
             and owner.doc.machine == remote.local_machine()):
         return owner.doc.path
@@ -454,6 +454,16 @@ def _name_in(production_name: str, runners: list[Showrunner]) -> str:
 def current_address(production_name: str, *, deadline: float = math.inf) -> str:
     """Where `SendMessage` reaches the production's showrunner now: its session on this machine.
     Empty while it is not running or has no update timer."""
+    record = staff.initial_snapshot()
+    owner = next((row for row in record.find(kind="test_showrunner") if row.name == production_name), None)
+    if owner is not None:
+        try:
+            timer = timer_for(owner, record)
+        except (KeyError, ValueError, UnicodeError) as error:
+            _report_source_failure(ShowrunnerLookupFailure(owner.name, str(error)))
+            return ""
+        return (_address_in(production_name, [_registered(timer, deadline=deadline, membership=record)])
+                if isinstance(timer, TimerRegistration) else "")
     return _address_in(production_name, require_complete(registered_showrunners(deadline=deadline)))
 
 
@@ -498,7 +508,7 @@ def timer_names(state_dir: Path | None = None) -> set[str]:
 def own_name() -> str:
     """The production this session runs as showrunner. Empty when it runs none."""
     row = staff.snapshot().by_current_session(staff.runtime_id())
-    return row.name if row is not None and row.kind == "showrunner" else ""
+    return row.name if row is not None and row.kind in ("showrunner", "test_showrunner") else ""
 
 
 def name_refusal(production_name: str, name: str) -> str:

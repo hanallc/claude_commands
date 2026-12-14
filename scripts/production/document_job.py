@@ -18,7 +18,7 @@ from scripts.herdr import herdr, herdr_types, pane_launch, worker_panes
 from scripts.lib import atomic_file, conf, file_lock, models_registry, process_start, transcripts
 from scripts.message import session_send
 from scripts.production import staff, worker_admission
-from scripts.production.development_roles import is_test_role
+from scripts.production.development_roles import is_test_kind
 from scripts.whoami import quota_state
 
 if TYPE_CHECKING:
@@ -609,7 +609,7 @@ def _deliver_document_job_notice(folder: Path, job: astra_work.DocumentJob,
     if staff.delivery_recorded(caller, outcome.notice_id):
         return True
     target = staff.resolve_owner(staff.snapshot(), caller)
-    if not isinstance(target, (staff.StaffOwner, staff.LegacyOwner)) or not is_test_role(target.row.name):
+    if not isinstance(target, (staff.StaffOwner, staff.LegacyOwner)) or not is_test_kind(target.row.kind):
         return False
     script = Path(__file__).resolve().parents[1]
     host = job.launch.host if isinstance(job.launch, astra_work.DocumentJobClient) else remote.local_machine()

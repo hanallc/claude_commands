@@ -47,7 +47,7 @@ from scripts.production import investigation, proposal_issue, session_staff, uni
 from scripts.production.issues import Issue
 from scripts.production import new_item_answer, update_registration
 from scripts.production import unrouted_alert, change_routing, delivery_state, duty_alert, next_item, showrunners, staff
-from scripts.production.development_roles import is_test_role
+from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.production.delivery_state import (
     NoSavedListKeeper, NoQuestionSendOwner, NoQuestionSendReceipt, QuestionAttempt, QuestionAttemptMissing,
     QuestionSendOwner, QuestionSendReceipt, QuestionSendState, QuestionSource,
@@ -2272,7 +2272,7 @@ def source_name(members: staff.StaffSnapshot, owner: staff.StaffId) -> str:
     member = members.by_id(owner)
     if member is None:
         return str(owner)
-    parent = members.parent_of(member) if member.kind == "unit" else None
+    parent = members.parent_of(member) if base_kind(member.kind) == "unit" else None
     return f"{parent.name} · {member.name}" if parent is not None else member.name
 
 
@@ -2647,7 +2647,7 @@ def route_owner(page: ReviewPage, row: dict[str, str]) -> change_routing.ChangeO
 
 
 def test_delivery_recipient(members: staff.StaffSnapshot, recipients: tuple[staff.StaffId, ...]) -> bool:
-    return any((row := members.by_id(identity)) is not None and is_test_role(row.name) for identity in recipients)
+    return any((row := members.by_id(identity)) is not None and is_test_kind(row.kind) for identity in recipients)
 
 
 def send_to_staff(identity: staff.StaffId, sender: str, message: str, *, key: str = "", review_ask: str = "",
@@ -2658,7 +2658,7 @@ def send_to_staff(identity: staff.StaffId, sender: str, message: str, *, key: st
     row = members.by_id(identity)
     if row is None:
         raise RuntimeError(f"no staff record for {identity}")
-    if is_test_role(row.name):
+    if is_test_kind(row.kind):
         members = staff.authority_snapshot()
     owner = page_frame.console_owner(members, identity)
     if isinstance(owner, staff.LegacyOwner):

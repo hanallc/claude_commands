@@ -197,7 +197,7 @@ from scripts.lib.atomic_file import is_staging_file_name, prepared_replacement, 
 from scripts.lib.build_steps import GATE_PRELAUNCH_REFUSED_STATUS
 from scripts.production import behavior_check, change_review, checkpoint_gate, land_queue, land_runs, merge_bisect
 from scripts.production import merge_group_record, production_log, promotion, the_list
-from scripts.production.development_roles import is_test_role
+from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.production.gate_modules import GateRefused
 from scripts.production.investigation import ListDestination
 from scripts.production.land_queue import BlockingCause as BlockingCause, FiledBlockingItem
@@ -747,7 +747,7 @@ def require_merge_test_programs(commands: tuple[tuple[str, ...], ...], checkout:
 def _checkpoint_staff(production: Production, name: str, record: staff.StaffSnapshot
                       ) -> tuple[staff.StaffRow, staff.StaffRow | None, list[staff.StaffRow], Path]:
     name = unit_names.name(name)
-    rows = record.find(kind="unit", parent=production.owner.id)
+    rows = record.children(production.owner.id, "unit")
     selected = next((row for row in rows if row.name == name), None)
     selected = selected if selected is not None else unit_lookup.unit_row(name, record)
     try:
@@ -757,9 +757,9 @@ def _checkpoint_staff(production: Production, name: str, record: staff.StaffSnap
     parent = None
     if selected.parent != staff.ReportsTo(production.owner.id):
         parent = record.parent_of(selected)
-        if parent is None or parent.kind != "showrunner" or not worktree_in_repo(selected, main_checkout):
+        if parent is None or base_kind(parent.kind) != "showrunner" or not worktree_in_repo(selected, main_checkout):
             raise Refusal(f"unit {name}: staff parent is {parent.name if parent else 'unavailable'}; use that production")
-        rows.extend(record.find(kind="unit", parent=parent.id))
+        rows.extend(record.children(parent.id, "unit"))
     if isinstance(selected.worktree, staff.RemovedWorktree):
         raise Refusal(f"unit {name} is not a staff unit of this production")
     return selected, parent, rows, main_checkout
@@ -882,7 +882,7 @@ class MergedCheckpoint(NamedTuple):
 def merged_checkpoints(production: Production, *, record: staff.StaffSnapshot | None = None) -> tuple[MergedCheckpoint, ...]:
     """Git proves which recorded unit checkpoints reached the merge branch."""
     record = record if record is not None else staff.snapshot()
-    units = {row.worktree.path.resolve(): row.name for row in record.find(kind="unit", parent=production.owner.id)
+    units = {row.worktree.path.resolve(): row.name for row in record.children(production.owner.id, "unit")
              if not isinstance(row.worktree, staff.WorktreeUnfilled)}
     branches = (f"refs/heads/{production.merge_branch}", f"refs/remotes/origin/{production.merge_branch}")
     refs = good(git(production.checkout, "show-ref", "--", *branches), "ancestry")
@@ -1017,7 +1017,7 @@ def checkpoint_work_branch(request: MergeRequest, *, already_merged: bool) -> st
         if row is not None and isinstance(row.run, staff.OpenRun):
             directory = phase_reservation.phase_directory(row.run.path, request.phase)
             override = phase_reservation.phase_worktree_override(directory)
-            if override is None and is_test_role(request.unit.name):
+            if override is None and is_test_kind(row.kind):
                 override = phase_reservation.retained_phase_checkout(row, request.phase)
         if override is not None:
             trees = (override,)
@@ -1626,8 +1626,9 @@ def merge(request: MergeRequest, *, batch_checkout: BatchGateRun | NoBatchGateRu
         message_path = Path(directory) / f"merge_{short}.msg"
         _ = message_path.write_text(message + "\n", encoding="utf-8")
         owner = (request.staff_record.by_id(request.unit.staff_id)
-                 if is_test_role(request.unit.name) and request.staff_record is not None else None)
-        key = phase_reservation.retained_phase_key(owner, request.phase) if owner is not None else ""
+                 if request.staff_record is not None else None)
+        key = (phase_reservation.retained_phase_key(owner, request.phase)
+               if owner is not None and is_test_kind(owner.kind) else "")
         options = ("--no-ff", "-q", "-F", str(message_path))
         result = (run_merge_command(checkout, batch_checkout, "merge", request.commit, *options, berth_session=key)
                   if key else run_merge_command(checkout, batch_checkout, "merge", request.commit, *options))
@@ -2798,8 +2799,8 @@ def finish_checkpoint(request: MergeRequest, merge_head: str, tests_green: str, 
     promotion_done = production_checkpoint_step_record(request.production, merge_head, "promotion")
     record(request, merge_head, tests_green)
     owner = (request.staff_record.by_id(request.unit.staff_id)
-             if is_test_role(request.unit.name) and request.staff_record is not None else None)
-    if owner is not None:
+             if request.staff_record is not None else None)
+    if owner is not None and is_test_kind(owner.kind):
         try:
             _ = phase_reservation.release_bound_checkpoint(owner, request.phase, request.commit, merge_head)
         except (OSError, phase_reservation.StateRefused) as error:

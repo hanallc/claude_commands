@@ -1584,16 +1584,17 @@ def _move_form_document_jobs(reading: accounts.StatusReading, record: staff.Staf
         folder = Path(row.folder).expanduser()
         worker_states: dict[str, session_state.SessionState] = {
             identity: state for identity, state in observed.counts.get((folder, "workers"), {}).items()
-            if identity in jobs or development_roles.is_test_role(names.get((folder, identity), ""))
+            if identity in jobs or ((member := record.by_current_session(identity)) is not None
+                                    and member.kind == "test_worker")
         }
         live_states: dict[str, session_state.SessionState] = {
             session["session"]: session["state"] for session in row.sessions
         }
         for identity, state in (observed.counts.get((folder, "workers"), {}) | live_states).items():
             member = record.by_current_session(identity)
-            if member is None or member.kind != "worker":
+            if member is None or development_roles.base_kind(member.kind) != "worker":
                 continue
-            test_worker = development_roles.is_test_role(member.name)
+            test_worker = development_roles.is_test_kind(member.kind)
             if not test_worker and identity not in live_states:
                 continue
             worker_states[identity] = state
@@ -2388,9 +2389,10 @@ def _pilot_next_groups(record: staff.StaffSnapshot, snapshot: models_registry.Re
     profile_snapshot = models_registry.ReadOnlyProfileSnapshot(
         snapshot.path, snapshot.text, registry_rows.configuration_rows(snapshot.text), frozen_catalog=True)
 
-    def pilot_group(kind: staff.Kind) -> bool:
-        members = staff.active(record, kind)
-        return bool(members) and all(moves.is_test_profile_member(row, kind) for row in members)
+    def pilot_group(kind: development_roles.BaseKind) -> bool:
+        members = staff.active(record, development_roles.staff_kind(kind, test=True))
+        return (bool(members) and not staff.active(record, kind)
+                and all(moves.is_test_profile_member(row, kind) for row in members))
 
     ready: list[str] = []
     for role, group, _, _ in moves.PROFILE_ROLES:

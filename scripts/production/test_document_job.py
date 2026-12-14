@@ -31,7 +31,7 @@ from scripts.whoami.note_file import NumberedAccountLabel
 
 class DocumentJobCleanupTests(StaffTestCase):
     def test_one_nudge_and_timeout_save_the_reply_before_the_pane_closes(self) -> None:
-        parent = fixture_member("showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
+        parent = fixture_member("test_showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
         brief = astra_work.DocumentBrief(parent.id, "nudge", "reviewer", "",
                                         str(self.root), "Review the plan.", (), ())
         folder = astra_work.job_folder(astra_work.document_job_id(brief.caller, brief.request_id))
@@ -100,7 +100,7 @@ class DocumentJobCleanupTests(StaffTestCase):
         self.assertEqual(document_job.outcome_exit_code(result.outcome.status), 1)
 
     def test_ordinary_worker_launch_does_not_resume_a_test_document_job(self) -> None:
-        parent = fixture_member("showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
+        parent = fixture_member("test_showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
         name = f"i1716-{uuid4().hex[:8]}-reviewer"
         native = staff.native_id(fixture_runtime_id(name))
         _ = staff.publish_document_job(parent, native, name, staff.SessionHome(self.root),
@@ -111,7 +111,7 @@ class DocumentJobCleanupTests(StaffTestCase):
             "An ordinary launch does not apply the saved document access rules."))
 
     def test_native_start_then_exit_interrupts_without_a_second_start(self) -> None:
-        parent = fixture_member("showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
+        parent = fixture_member("test_showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
         config = Path(os.environ["CONF_DIR"])
         _ = write_config_fixture(config / "direct.conf", "worker_split_ratio=0.5\npane_agent_start_seconds=1\n")
         checkout = self.root.resolve()
@@ -177,7 +177,7 @@ class DocumentJobCleanupTests(StaffTestCase):
         self.assertFalse((folder / "native").exists())
 
     def test_unproved_launch_on_a_live_account_cannot_submit_the_brief(self) -> None:
-        parent = fixture_member("showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
+        parent = fixture_member("test_showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
         brief = astra_work.DocumentBrief(parent.id, "unproved-live", "designer", "",
                                         str(self.root.resolve()), "Design.", (), ())
         folder = astra_work.job_folder(astra_work.document_job_id(parent.id, brief.request_id))
@@ -209,7 +209,7 @@ class DocumentJobCleanupTests(StaffTestCase):
         self.assertEqual(astra_work.read_document_job(folder).launch, attempt)
 
     def test_unproved_closed_launch_records_an_interruption_and_keeps_the_account(self) -> None:
-        parent = fixture_member("showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
+        parent = fixture_member("test_showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
         brief = astra_work.DocumentBrief(parent.id, "unproved-closed", "designer", "",
                                         str(self.root.resolve()), "Design.", (), ())
         identity = astra_work.document_job_id(parent.id, brief.request_id)
@@ -248,7 +248,7 @@ class DocumentJobCleanupTests(StaffTestCase):
         self.assertEqual(staff.document_job_reply(parent.id, job.id), staff.DocumentJobReply("interrupted", saved.reply))
 
     def test_closed_document_job_pane_without_a_transcript_interrupts_and_cleans(self) -> None:
-        parent = fixture_member("showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
+        parent = fixture_member("test_showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
         brief = astra_work.DocumentBrief(parent.id, "closed-pane", "reviewer", "",
                                         str(self.root.resolve()), "Review.", (), ())
         job_id = astra_work.document_job_id(brief.caller, brief.request_id)
@@ -283,7 +283,7 @@ class DocumentJobCleanupTests(StaffTestCase):
         self.assertTrue(home.exists())
 
     def test_native_job_dispatch_retries_and_completes_on_both_families(self) -> None:
-        parent = fixture_member("showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
+        parent = fixture_member("test_showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
         config = Path(os.environ["CONF_DIR"])
         _ = write_config_fixture(config / "direct.conf", "worker_split_ratio=0.5\npane_agent_start_seconds=1\n")
         _ = write_registry(config / "models.conf", {"roles": {
@@ -449,9 +449,9 @@ class DocumentJobCleanupTests(StaffTestCase):
 
     def test_assign_dispatches_both_document_roles_from_each_test_parent(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}"
-        producer = fixture_member("producer", name=f"{prefix}-producer")
-        showrunner = fixture_member("showrunner", name=f"{prefix}-showrunner")
-        director = fixture_member("unit", name=f"{prefix}-unit", parent=showrunner.id)
+        producer = fixture_member("test_producer", name=f"{prefix}-producer")
+        showrunner = fixture_member("test_showrunner", name=f"{prefix}-showrunner")
+        director = fixture_member("test_unit", name=f"{prefix}-unit", parent=showrunner.id)
         checkout = self.root.resolve() / "checkout"
         checkout.mkdir()
         plan = checkout / "plan.md"
@@ -626,7 +626,7 @@ class DocumentJobCleanupTests(StaffTestCase):
         _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "staff.conf",
                                  "# range: 1..\ndelivery_receipt_days=7\n")
         prefix = f"i1716-{uuid4().hex[:8]}"
-        parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
+        parent = fixture_member("test_showrunner", name=f"{prefix}-showrunner")
         begun = datetime.fromisoformat("2026-10-10T21:34:57+00:00")
         parent = staff.publish_owner(parent, parent.current_session, "claude", "natedev", started_at=begun)
         checkout = self.root.resolve() / "checkout"
@@ -744,7 +744,7 @@ class DocumentJobCleanupTests(StaffTestCase):
         self.assertEqual(unrelated.read_text(), "Ordinary worker session.\n")
 
     def test_completed_job_with_no_log_or_a_missing_turn_records_unmeasured_usage(self) -> None:
-        parent = fixture_member("showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
+        parent = fixture_member("test_showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
         for partial_log in (False, True):
             with self.subTest(partial_log=partial_log):
                 brief = astra_work.DocumentBrief(parent.id, f"usage-{partial_log}", "reviewer", "",

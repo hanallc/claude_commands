@@ -259,7 +259,7 @@ def _write_receipt(path: Path, before: bytes, receipt: AdmissionReceipt) -> None
 
 def _document_row(identity: staff.StaffId) -> staff.StaffRow:
     row = staff.authority_snapshot().by_id(identity)
-    if row is None or row.kind != "showrunner":
+    if row is None or row.kind not in ("showrunner", "test_showrunner"):
         raise staff.StaffRefused(f"{identity}: the showrunner row is unavailable")
     return row
 

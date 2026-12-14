@@ -4592,7 +4592,7 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
         director_id, worker_id = staff.StaffId(str(uuid4())), staff.StaffId(str(uuid4()))
         director = staff.StaffRow(director_id, "unit", "fixture-unit", staff.StaffRoot(),
                                   current_session=director_id, worktree=staff.PresentWorktree("natedev", home))
-        worker = staff.StaffRow(worker_id, "worker", "i1716-fixture-worker", staff.ReportsTo(director_id),
+        worker = staff.StaffRow(worker_id, "worker", "fixture-worker", staff.ReportsTo(director_id),
                                 current_session=worker_id, home=staff.SessionHome(codex),
                                 ownership=staff.RecordedOwnership(1, "codex", "natedev"))
         source = codex / "sessions" / f"rollout-{worker.current_session}.jsonl"
@@ -4636,8 +4636,8 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
             accounts.record_accounts_page_observation()
             restarted = accounts_page.page()
 
-        self.assertIn(b'id="model-count-gpt-6.2-astra-xhigh-workers" tabindex="0" aria-label="1: i1716-fixture-worker"', page)
-        self.assertIn(b'id="model-count-unknown---workers" tabindex="0" aria-label="1: i1716-fixture-worker"', restarted)
+        self.assertIn(b'id="model-count-gpt-6.2-astra-xhigh-workers" tabindex="0" aria-label="1: fixture-worker"', page)
+        self.assertIn(b'id="model-count-unknown---workers" tabindex="0" aria-label="1: fixture-worker"', restarted)
         self.assertNotIn(b'id="model-count-gpt-6.2-astra-xhigh-workers"', restarted)
 
     def test_models_table_total_tooltips_use_each_session_name_once(self) -> None:
@@ -6075,17 +6075,17 @@ fetch('/results',{method:'POST',body:JSON.stringify(errors)});
         if empty_units:
             rows = tuple(replace(row, role_counts=()) if "units" in row.roles else row for row in rows)
         reading = accounts.StatusReading(rows, (), (), timezone.utc, AT, first_next_moves=first_moves(*entries))
-        unit = staff.StaffRow(staff.StaffId("test-unit-0"), "unit", "i1716-fixture-unit", staff.StaffRoot(),
+        unit = staff.StaffRow(staff.StaffId("test-unit-0"), "test_unit", "i1716-fixture-unit", staff.StaffRoot(),
                               current_session=staff.StaffId("fixture-unit-session"))
         roster = () if empty_units else (unit,)
         if mixed_showrunners:
-            roster += (staff.StaffRow(staff.StaffId("test-showrunner"), "showrunner", "i1716-fixture-showrunner",
+            roster += (staff.StaffRow(staff.StaffId("test-showrunner"), "test_showrunner", "i1716-fixture-showrunner",
                                      staff.StaffRoot(), current_session=staff.StaffId("test-showrunner-session")),)
         if mixed_showrunners or live_showrunner:
             roster += (staff.StaffRow(staff.StaffId("live-showrunner"), "showrunner", "live-showrunner",
                                      staff.StaffRoot(), current_session=staff.StaffId("live-showrunner-session")),)
         if pilot_workers:
-            worker = staff.StaffRow(staff.StaffId("test-worker"), "worker", "i1716-fixture-worker", staff.ReportsTo(unit.id),
+            worker = staff.StaffRow(staff.StaffId("test-worker"), "test_worker", "i1716-fixture-worker", staff.ReportsTo(unit.id),
                                     current_session=staff.StaffId("fixture-worker-session"),
                                     role=staff.KnownWorkerRole("impl"))
             roster = (unit, worker)
@@ -7260,7 +7260,7 @@ window.fetch=async(path,options)=>{
         workers = tuple(staff.StaffRow(staff.StaffId(str(uuid4())), "worker", f"fixture-{role}",
             staff.ReportsTo(director.id), current_session=staff.StaffId(str(uuid4())), role=staff.KnownWorkerRole(role))
             for role in ("astra-designer", "astra-reviewer"))
-        test_worker = replace(workers[0], id=staff.StaffId(str(uuid4())),
+        test_worker = replace(workers[0], id=staff.StaffId(str(uuid4())), kind="test_worker",
                               name=f"i1716-{uuid4().hex}-4-observed-designer",
                               current_session=staff.StaffId(str(uuid4())))
         home = self.review_root.parent / ".claude1"
@@ -7291,9 +7291,9 @@ window.fetch=async(path,options)=>{
 
     def assert_document_job_counts_and_names(self, source: str) -> None:
         prefix = f"i1716-{uuid4().hex}-4"
-        showrunner = staff.StaffRow(staff.StaffId(str(uuid4())), "showrunner", f"{prefix}-showrunner", staff.StaffRoot(),
+        showrunner = staff.StaffRow(staff.StaffId(str(uuid4())), "test_showrunner", f"{prefix}-showrunner", staff.StaffRoot(),
                                     current_session=staff.StaffId(str(uuid4())))
-        director = staff.StaffRow(staff.StaffId(str(uuid4())), "unit", f"{prefix}-director", staff.ReportsTo(showrunner.id),
+        director = staff.StaffRow(staff.StaffId(str(uuid4())), "test_unit", f"{prefix}-director", staff.ReportsTo(showrunner.id),
                                   current_session=staff.StaffId(str(uuid4())), unit_type=staff.UnitDetails("direct"),
                                   worktree=staff.PresentWorktree("natedev", self.review_root.parent / "unit"))
 

@@ -48,9 +48,9 @@ class RoleFamilyPilotTests(unittest.TestCase):
 
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
-        self.parent: staff.StaffRow = staff.StaffRow(staff.StaffId(str(uuid4())), "showrunner", "i1716-pilot-parent",
+        self.parent: staff.StaffRow = staff.StaffRow(staff.StaffId(str(uuid4())), "test_showrunner", "i1716-pilot-parent",
             staff.StaffRoot(), current_session=staff.StaffId(str(uuid4())))
-        self.unit: staff.StaffRow = staff.StaffRow(staff.StaffId(str(uuid4())), "unit", "i1716-pilot-unit",
+        self.unit: staff.StaffRow = staff.StaffRow(staff.StaffId(str(uuid4())), "test_unit", "i1716-pilot-unit",
             staff.ReportsTo(self.parent.id), current_session=staff.StaffId(str(uuid4())), unit_type=staff.UnitDetails("direct"))
 
     @override
@@ -251,7 +251,7 @@ status.accounts.age_limit_seconds=45
         self.assert_model(after, ordinary, "gpt-6.2-sol", "high", "workers")
 
     def document_worker(self, name: str, role: staff.WorkerRole, family: staff.NativeFamily, home: Path) -> staff.StaffRow:
-        return staff.StaffRow(staff.StaffId(str(uuid4())), "worker", f"i1716-pilot-{name}", staff.ReportsTo(self.unit.id),
+        return staff.StaffRow(staff.StaffId(str(uuid4())), "test_worker", f"i1716-pilot-{name}", staff.ReportsTo(self.unit.id),
                               current_session=staff.StaffId(str(uuid4())), role=staff.KnownWorkerRole(role),
                               home=staff.SessionHome(home), ownership=staff.RecordedOwnership(1, family, remote.local_machine()))
 
@@ -595,7 +595,7 @@ status.accounts.age_limit_seconds=45
             + "import json, os, sys\nprint(json.dumps([sys.argv[1:], dict(os.environ)]))\n", encoding="utf-8")
         claude_binary.chmod(0o700)
         os.environ["CLAUDE_BIN"] = str(claude_binary)
-        producer = replace(self.parent, id=staff.StaffId(str(uuid4())), kind="producer",
+        producer = replace(self.parent, id=staff.StaffId(str(uuid4())), kind="test_producer",
                            name="i1716-pilot-producer", current_session=staff.StaffId(str(uuid4())))
         showrunner = replace(self.parent, doc=staff.LiveDoc(remote.local_machine(), self.root / "production.md"))
         worker = self.document_worker("worker", "review", "claude", self.root / ".claude1")

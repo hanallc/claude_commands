@@ -57,6 +57,7 @@ from scripts.production import update_registration
 from scripts.review_links import list_draft, new_item_dialog, page_frame, picture_links, question_path, question_record
 from scripts.review_links import question_answers, review_keys as change_keys
 from scripts.review_links.validation_log import LegacyValidationLog, ValidationLogStart
+from scripts.production.development_roles import base_kind
 
 
 if TYPE_CHECKING:
@@ -3297,7 +3298,7 @@ def _read_item(store: record_store.NumberedRecords, identity: str, fields: dict[
 def _require_active_producers(producers: Iterable[staff.StaffId], record: staff.StaffSnapshot) -> None:
     for identity in dict.fromkeys(producers):
         producer = record.by_id(identity)
-        if producer is None or producer.kind != "producer":
+        if producer is None or base_kind(producer.kind) != "producer":
             raise UnavailableListProducer(f"{identity}: {_NO_CURRENT_PRODUCER_ROW}")
         if producer.awaits_legacy_removal:
             raise RetiredListProducer(f"{producer.name}: retired producer. Choose an active producer.")
@@ -4935,7 +4936,7 @@ class ReviewListUnit:
 
 def _review_unit_name(unit: ReviewListUnit, members: staff.StaffSnapshot) -> str:
     row = members.by_id(unit.id)
-    return row.name if row is not None and row.kind == "unit" else ""
+    return row.name if row is not None and base_kind(row.kind) == "unit" else ""
 
 
 def _resolve_unit_change(changes: ItemChanges, members: staff.StaffSnapshot | None) -> ItemChanges:
@@ -6051,7 +6052,7 @@ def report_route(owner: staff.StaffId, members: staff.StaffSnapshot, *,
     else:
         raise ListError("The List has no active producer.")
     member = members.by_id(owner)
-    unit = member.name if member is not None and member.kind == "unit" else ""
+    unit = member.name if member is not None and base_kind(member.kind) == "unit" else ""
     mapped = producer_map.producer_for(owner, members)
     producer = mapped.producer.id if isinstance(mapped, producer_map.MappedProducer) else keeper_id
     return ReportRoute(keeper_id, producer, unit)
@@ -8831,7 +8832,7 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
         scope = assigned_to
     elif assigned_to is not AllItems.INCLUDED:
         _check_producer_update_fields(changes)
-        if assigned_to.kind != "producer":
+        if base_kind(assigned_to.kind) != "producer":
             raise ListError("the assigned producer has no producer staff row")
         if assigned_to.awaits_legacy_removal:
             raise ListError(f"{assigned_to.name}: retired producer. Choose an active producer.")
@@ -9829,13 +9830,13 @@ def _require_question_closer(item: ListItem, prompt: list_exchange.Exchange, cal
         return
     roles = ["the asker"]
     if producer_may_close:
-        if member.kind == "producer" and item.producer == member.id:
+        if base_kind(member.kind) == "producer" and item.producer == member.id:
             return
         roles.append("the item's producer")
     asker = None if isinstance(prompt.asker, list_exchange.Nate) else members.by_id(prompt.asker)
-    if asker is not None and asker.kind == "unit" and isinstance(asker.parent, staff.ReportsTo):
+    if asker is not None and base_kind(asker.kind) == "unit" and isinstance(asker.parent, staff.ReportsTo):
         parent = members.by_id(asker.parent.id)
-        if parent is not None and parent.kind == "showrunner":
+        if parent is not None and base_kind(parent.kind) == "showrunner":
             if parent.id == member.id:
                 return
             roles.append("the asker's parent showrunner")
@@ -10069,7 +10070,7 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
                 _ = _closed_item(item, moment, words, source, schedule)
                 list_state = (update_registration.WithdrawalListState.NEW if item.state is ItemState.NEW
                               else update_registration.WithdrawalListState.OTHER)
-                closer_name = (update_registration.NoCloserName.ABSENT if caller.member.kind == "producer"
+                closer_name = (update_registration.NoCloserName.ABSENT if base_kind(caller.member.kind) == "producer"
                                else caller.member.name)
                 filing_close = update_registration.ListQuestionWithdrawal(destination, caller.member.id, source,
                     words, moment, list_state, closer_name=closer_name,
@@ -10163,8 +10164,8 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
                     raise ListError("The source question has Nate's answer. The saved close conflicts with that answer.")
             elif isinstance(assigned_to, ListCloseCaller) and not assigned_to.all_items:
                 caller = assigned_to.member
-                if caller.kind != "producer" or item.producer != caller.id:
-                    if caller.kind != "producer":
+                if base_kind(caller.kind) != "producer" or item.producer != caller.id:
+                    if base_kind(caller.kind) != "producer":
                         raise ListError("the current session must be a producer")
                     raise ListError(f"{identity} is assigned to another producer. A producer can change only its own items.")
             schedule = _remove_schedule(item.schedule, schedule_scope, expected_schedule, words=words)
@@ -10176,7 +10177,7 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
             if changed.state is not ItemState.CLOSED:
                 return FieldChange("Updated", {})
             fields: LogFields = {"closing_words": words}
-            if isinstance(assigned_to, ListCloseCaller) and assigned_to.member.kind != "producer":
+            if isinstance(assigned_to, ListCloseCaller) and base_kind(assigned_to.member.kind) != "producer":
                 fields["closer_name"] = assigned_to.member.name
             return FieldChange("Closed", fields)
 
@@ -12457,7 +12458,7 @@ def notify_producer_assignment(item: ListItem, previous_producer: staff.StaffId,
                  None)
     producer_owner = any(row.id == item.owner for row in staff.active(members, "producer"))
     showrunner = ("The item has no assigned showrunner." if owner is None
-                  else f"Its showrunner is {owner.name}." if owner.kind == "showrunner" else f"Its owner is {owner.name}.")
+                  else f"Its showrunner is {owner.name}." if base_kind(owner.kind) == "showrunner" else f"Its owner is {owner.name}.")
     item_text = f"item {item.number}: {item.title}"
     options = PRODUCER_SCHEDULE_UPDATE_OPTIONS if item.state is ItemState.SCHEDULED else _PRODUCER_UPDATE_OPTIONS
     update_options = ", ".join(f"`{option}`" for option in options)
@@ -12885,7 +12886,7 @@ def _cli_add(args: argparse.Namespace, record: staff.StaffSnapshot, session: str
     if changes.get("state") is ItemState.DELIVERED:
         raise ListError(DELIVER_COMMAND)
     number = cast(int | None, args.number)
-    if isinstance(filer, staff.StaffRow) and filer.kind == "producer" and filer.id != morty:
+    if isinstance(filer, staff.StaffRow) and base_kind(filer.kind) == "producer" and filer.id != morty:
         if changes.get("producer", filer.id) != filer.id:
             raise ListError(f"To add an item, use --producer {filer.name} or your staff ID.")
         assigned_to = filer.id
@@ -12974,11 +12975,11 @@ def main(argv: list[str] | None = None) -> int:
         if name in ("queue", "move", "start"):
             return _cli_queue(args, record, caller)
         if name == "update":
-            if caller.kind in ("showrunner", "unit"):
+            if base_kind(caller.kind) in ("showrunner", "unit"):
                 _cli_owner_update(args, record, ListOwnerUpdateCaller(caller))
                 return 0
             _check_cli_source_and_evidence(source, add_evidence)
-        if caller.kind != "producer" and name not in ("answer", "ask", "close", "go-result", "go-close-in-tab"):
+        if base_kind(caller.kind) != "producer" and name not in ("answer", "ask", "close", "go-result", "go-close-in-tab"):
             raise ListError("the current session must be a producer")
         if name == "top-priority" and top_priority_id is None:
             _show_saved_top_priority(caller, record)
@@ -13001,7 +13002,7 @@ def main(argv: list[str] | None = None) -> int:
         if name == "ask":
             kind = AskKind(cast(str, args.kind))
             details = _cli_go_details(args, kind, record)
-            if caller.kind != "producer" and not isinstance(details, GoRequestDetails):
+            if base_kind(caller.kind) != "producer" and not isinstance(details, GoRequestDetails):
                 raise ListError("the current session must be a producer")
             _cli_open_ask(args, record, keeper, caller, kind, details)
             return 0

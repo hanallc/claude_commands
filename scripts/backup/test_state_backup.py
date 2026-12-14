@@ -82,7 +82,7 @@ class SwitchDestinationProofTests(unittest.TestCase):
         directory = Path(self.enterContext(TemporaryDirectory()))
         operation = uuid4().hex
         member, native, destination = (staff.StaffId(str(uuid4())) for _ in range(3))
-        row = staff.StaffRow(member, "producer", "i1716-gomez-8-peer-proof", staff.STAFF_ROOT,
+        row = staff.StaffRow(member, "test_producer", "i1716-gomez-8-peer-proof", staff.STAFF_ROOT,
                              current_session=native, ownership=staff.RecordedOwnership(1, "claude", "natedev", fenced=True))
         proof = staff.NativeOwnerStart("codex", "natedev", datetime.now(UTC))
         owner = state_backup_peer.ProvedRestoreOwner(row, destination, proof, staff.SessionHome(directory))
@@ -680,13 +680,19 @@ os.execvp("mv", sys.argv)
         ids = [staff.StaffId(str(uuid4())) for _ in range(4)]
         names = [f"i1716-{ids[0][:8]}-{phase}-{role}" for role in ("producer", "showrunner", "unit", "review")]
         return (
-            staff.StaffRow(ids[0], "producer", names[0], staff.StaffRoot(), current_session=ids[0]),
-            staff.StaffRow(ids[1], "showrunner", names[1], staff.StaffRoot(), current_session=ids[1]),
-            staff.StaffRow(ids[2], "unit", names[2], staff.ReportsTo(ids[1]), current_session=ids[2],
+            staff.StaffRow(ids[0], "test_producer", names[0], staff.StaffRoot(), current_session=ids[0]),
+            staff.StaffRow(ids[1], "test_showrunner", names[1], staff.StaffRoot(), current_session=ids[1]),
+            staff.StaffRow(ids[2], "test_unit", names[2], staff.ReportsTo(ids[1]), current_session=ids[2],
                            unit_type=staff.UnitDetails("direct")),
-            staff.StaffRow(ids[3], "worker", names[3], staff.ReportsTo(ids[2]), current_session=ids[3],
+            staff.StaffRow(ids[3], "test_worker", names[3], staff.ReportsTo(ids[2]), current_session=ids[3],
                            role=staff.KnownWorkerRole("review"), ownership=staff.RecordedOwnership(1, family, "natedev")),
         )
+
+    def live_director(self, unit: staff.StaffRow) -> tuple[staff.StaffRow, staff.StaffRow]:
+        parent_id = staff.StaffId(str(uuid4()))
+        parent = staff.StaffRow(parent_id, "showrunner", "fixture-live-parent", staff.STAFF_ROOT,
+                                current_session=parent_id)
+        return parent, replace(unit, kind="unit", name="fixture-live-director", parent=staff.ReportsTo(parent_id))
 
     def save_recovery_staff(self, rows: tuple[staff.StaffRow, ...]) -> Path:
         record = self.root / "staff" / "staff.json"
@@ -1227,9 +1233,10 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
         self.assertFalse(self.send_log.exists())
 
     def test_switch_restore_returns_for_a_live_role_with_a_new_destination(self) -> None:
-        producer, showrunner, unit, reviewer = self.staff_for_recovery("claude", phase="3b")
-        live = replace(unit, name="fixture-production-unit", ownership=reviewer.ownership)
-        record = self.save_recovery_staff((producer, showrunner, live))
+        _, _, unit, reviewer = self.staff_for_recovery("claude", phase="3b")
+        parent, live = self.live_director(unit)
+        live = replace(live, ownership=reviewer.ownership)
+        record = self.save_recovery_staff((parent, live))
         before = record.read_bytes()
         destination = staff.StaffId(str(uuid4()))
 
@@ -1275,32 +1282,33 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
 
     def test_switch_export_refuses_a_test_worker_with_a_live_director(self) -> None:
         self.use_private_recovery_config()
-        producer, showrunner, unit, reviewer = self.staff_for_recovery("claude", phase="3g")
+        producer, _, unit, reviewer = self.staff_for_recovery("claude", phase="3g")
         run = self.root / "live-director-run"
         run.mkdir()
-        live = replace(unit, name="fixture-live-director", run=staff.OpenRun(run))
-        record = self.save_recovery_staff((producer, showrunner, live, reviewer))
+        parent, live = self.live_director(unit)
+        live = replace(live, run=staff.OpenRun(run))
+        record = self.save_recovery_staff((producer, parent, live, reviewer))
         operation = str(uuid4())
 
         with (patch.dict(os.environ, self.env, clear=True), patch("socket.gethostname", return_value="natedev"),
               patch.object(state_backup_peer, "stage_revision", side_effect=AssertionError("staged a revision"))):
             before = record.read_bytes()
-            with self.assertRaisesRegex(state_backup.BackupRefused, "worker with a live unit director"):
+            with self.assertRaisesRegex(state_backup.BackupRefused, "requires a test_unit or test_showrunner parent"):
                 state_backup_peer.preflight_for_switch(members=(reviewer.id,))
             self.assertEqual(record.read_bytes(), before)
             self.assertFalse(moves.member_move_claim_folder().exists())
-            self.stop_switch_fixture(operation, datetime.now(UTC), (reviewer,))
             before = record.read_bytes()
-            with self.assertRaisesRegex(state_backup.BackupRefused, "worker with a live unit director"):
+            with self.assertRaisesRegex(state_backup.BackupRefused, "requires a test_unit or test_showrunner parent"):
                 state_backup_peer.export_for_switch(operation=operation, members=(reviewer.id,))
             self.assertEqual(record.read_bytes(), before)
-            self.assertIsInstance(staff.resolve_owner(staff.authority_snapshot(), reviewer.id), staff.OwnerFenced)
         self.assertFalse(self.ssh_log.exists())
 
     def test_switch_export_skips_all_live_or_unknown_members_and_refuses_mixed_groups(self) -> None:
         producer, showrunner, unit, reviewer = self.staff_for_recovery("claude", phase="3g")
-        live = replace(unit, name="fixture-live-director", ownership=reviewer.ownership)
-        record = self.save_recovery_staff((producer, showrunner, live, reviewer))
+        parent, live = self.live_director(replace(unit, id=staff.StaffId(str(uuid4())),
+                                                  current_session=staff.StaffId(str(uuid4()))))
+        live = replace(live, ownership=reviewer.ownership)
+        record = self.save_recovery_staff((producer, showrunner, unit, reviewer, parent, live))
         before = record.read_bytes()
         unknown = staff.StaffId(str(uuid4()))
 
@@ -2454,8 +2462,11 @@ if path := os.environ.get("FIXTURE_CODEX_TRANSCRIPT"):
                     self.assertEqual(launched.returncode == 0, status == 0, launched.stderr + launched.stdout)
                 sent = sends.read_text() if sends.exists() else ""
                 self.assertEqual(sent.count(f"DONE {completion}"), int(name in ("prepared", "rejected")))
-                live = replace(reviewer, name=f"live-{reviewer.id[:8]}-review")
-                _ = self.save_recovery_staff((*rows[:-1], live))
+                live_parent, live_unit = self.live_director(replace(unit, id=staff.StaffId(str(uuid4())),
+                                                                     current_session=staff.StaffId(str(uuid4()))))
+                live = replace(reviewer, kind="worker", name=f"live-{reviewer.id[:8]}-review",
+                               parent=staff.ReportsTo(live_unit.id))
+                _ = self.save_recovery_staff((*rows[:-1], live_parent, live_unit, live))
                 before = record.read_bytes()
                 previous = pass_record.state_path(target).read_bytes()
                 refused = self.command_line("peer-restore", str(self.peer_archive(number)), "--into", str(target),

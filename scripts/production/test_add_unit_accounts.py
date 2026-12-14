@@ -568,11 +568,13 @@ class AddUnitAccountsTests(AddUnitTestCase):
                 self.assertFalse(self.unit_tree(pilot.name).exists())
                 self.assertFalse(production.log.exists())
 
+        self.production_name = "build-followups"
         _ = self.successful("fixture-claude-control", "--standby")
         self.assert_director_flags("opus", "high")
         self.assertEqual(Path(self.pane_environment()["CLAUDE_CONFIG_DIR"]), pilot.account_home.with_name(".claude2"))
 
     def test_named_codex_unit_reuses_its_pending_account_after_authority_returns(self) -> None:
+        self.use_test_production()
         name = "i1716-00e4a339-5-codex-director"
         identity = fixture_runtime_id(name)
         _ = write_registry(self.agent_config, {

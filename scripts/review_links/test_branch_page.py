@@ -233,7 +233,7 @@ class BranchPageTests(unittest.TestCase):
 
     def test_branch_result_write_failure_keeps_the_selection_for_delivery_retry(self) -> None:
         with (scratch_branches() as fixture, patch.object(serve, "tailscale_ip", return_value="127.0.0.1")):
-            publisher = fixture_member("producer", name=f"i1716-{uuid4().hex[:8]}-4-branches")
+            publisher = fixture_member("test_producer", name=f"i1716-{uuid4().hex[:8]}-4-branches")
             page = branch_page.publish_for(fixture.repository, publisher.id).page
             path = f"/{page.folder.name}/{branch_page.PAGE_NAME}"
             branch = "TEST-merged"
@@ -289,7 +289,7 @@ class BranchPageTests(unittest.TestCase):
 
     def test_branch_replay_finishes_the_manifest_and_successor_after_result_is_saved(self) -> None:
         with (scratch_branches() as fixture, patch.object(serve, "tailscale_ip", return_value="127.0.0.1")):
-            publisher = fixture_member("producer", name=f"i1716-{uuid4().hex[:8]}-4-branches")
+            publisher = fixture_member("test_producer", name=f"i1716-{uuid4().hex[:8]}-4-branches")
             page = branch_page.publish_for(fixture.repository, publisher.id).page
             root = page.folder.parent
             path = f"/{page.folder.name}/{branch_page.PAGE_NAME}"

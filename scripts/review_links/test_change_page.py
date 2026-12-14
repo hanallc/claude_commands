@@ -2557,7 +2557,7 @@ class ChangePageTests(unittest.TestCase):
         _ = write_config_fixture(conf.path("staff"))
         _ = write_config_fixture(conf.path("send"))
         _ = write_config_fixture(conf.path("machines"))
-        member = fixture_member("producer", name=f"i1716-{uuid4().hex[:8]}-4-producer")
+        member = fixture_member("test_producer", name=f"i1716-{uuid4().hex[:8]}-4-producer")
         first = staff.publish_owner(member, member.current_session, "claude", "natedev", started_at=datetime.now().astimezone())
         original = change_page.review_delivery_key(self.review_list, "C1", "fixture-action")
         delivered: list[tuple[str, str]] = []
@@ -2598,7 +2598,7 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual(delivered, [(f"session:{first.current_session}", original), (f"codex:{second.current_session}", next_key)])
 
     def test_change_send_reports_unavailable_test_owners_and_keeps_live_routing(self) -> None:
-        member = fixture_member("producer", name=f"i1716-{uuid4().hex[:8]}-4-producer")
+        member = fixture_member("test_producer", name=f"i1716-{uuid4().hex[:8]}-4-producer")
         ownership = staff.RecordedOwnership(42, "codex", "mac")
         member = replace(member, ownership=ownership)
         for row, reason in (
@@ -2615,7 +2615,7 @@ class ChangePageTests(unittest.TestCase):
                     _ = change_page.send_to_staff(row.id, "fixture", "Saved words.", key="saved-action")
                 self.assertNotIn("generation", str(failure.exception))
                 wire.assert_not_called()
-        live = replace(member, name="live-producer", ownership=replace(ownership, fenced=True))
+        live = replace(member, kind="producer", name="live-producer", ownership=replace(ownership, fenced=True))
         with (staff.supplied_snapshot(staff.StaffSnapshot((live,))),
               patch.object(staff, "authority_snapshot", side_effect=OSError("Staff is unavailable.")) as authority,
               patch.object(change_page, "send_message") as wire):
@@ -2626,7 +2626,7 @@ class ChangePageTests(unittest.TestCase):
             authority.assert_not_called()
 
     def test_change_send_uses_authority_when_the_cached_owner_is_fenced(self) -> None:
-        member = fixture_member("producer", name=f"i1716-{uuid4().hex[:8]}-4-owner")
+        member = fixture_member("test_producer", name=f"i1716-{uuid4().hex[:8]}-4-owner")
         first = replace(member, ownership=staff.RecordedOwnership(1, "claude", "natedev", fenced=True))
         current = replace(member, current_session=staff.StaffId(str(uuid4())),
                           ownership=staff.RecordedOwnership(2, "codex", "mac"))

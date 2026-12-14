@@ -163,7 +163,7 @@ from scripts.herdr import herdr_types, message_proof as _message_proof
 from scripts.lib import process_group, transcripts
 from scripts.message.address import CODEX_PREFIX, SESSION_PREFIX, SOCKET_PREFIX, STAFF_PREFIX, USER as USER, WORKER_PREFIX
 from scripts.production import session_staff, staff, unit_lookup, unit_names
-from scripts.production.development_roles import is_test_role
+from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.lib import agent_program, conf, file_lock, machines, operation_deadline, peer_reach, process_start, session_folder
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, AtomicPublicationFailed, sync_folder, write_bytes_atomic
 from scripts.lib.atomic_file import write_text_atomic as write_atomic
@@ -683,7 +683,7 @@ class FixedStaffLookup:
 
     @classmethod
     def for_member(cls, row: staff.StaffRow, membership: staff.StaffSnapshot) -> FixedStaffLookup:
-        if is_test_role(row.name):
+        if is_test_kind(row.kind):
             owner = staff.resolve_owner(membership, row.id)
             if isinstance(owner, (staff.OwnerFenced, staff.OwnerStopped)):
                 owner = owner.owner
@@ -2327,7 +2327,7 @@ def recover_once(key: str) -> bool:
 
 
 def director_recipient(row: staff.StaffRow | None) -> staff.StaffRow | NoStaffRecipient:
-    if row is not None and row.kind in staff.PAUSE_MESSAGE_KINDS:
+    if row is not None and base_kind(row.kind) in staff.PAUSE_MESSAGE_KINDS:
         return row
     return NoStaffRecipient()
 
@@ -4410,12 +4410,12 @@ def _staff_recipient_match(
             if len(path.split("/")) == 2:
                 sender = _sender_staff_row(membership)
                 ancestor = sender if isinstance(sender, staff.StaffRow) else None
-                while ancestor is not None and ancestor.kind != "showrunner":
+                while ancestor is not None and base_kind(ancestor.kind) != "showrunner":
                     ancestor = membership.parent_of(ancestor)
                 if ancestor is not None and path.split("/", 1)[0] != ancestor.name:
                     path = f"{ancestor.name}/{path}"
             member = membership.by_path(path)
-            if member is not None and member.kind == "worker":
+            if member is not None and base_kind(member.kind) == "worker":
                 return member
     if target.startswith(SOCKET_PREFIX):
         record = next((record for record in records
@@ -4426,11 +4426,11 @@ def _staff_recipient_match(
     elif target.startswith(CODEX_PREFIX):
         reference = target.removeprefix(CODEX_PREFIX)
         native = membership.by_current_session(reference)
-        if (native is not None and is_test_role(native.name)
+        if (native is not None and is_test_kind(native.kind)
                 and not isinstance(staff.resolve_owner(membership, native.id), staff.LegacyOwner)):
             return _checked_staff_recipient(target, native)
         fixed = membership.by_id(staff.StaffId(reference))
-        if (fixed is not None and is_test_role(fixed.name)
+        if (fixed is not None and is_test_kind(fixed.kind)
                 and not isinstance(staff.resolve_owner(membership, fixed.id), staff.LegacyOwner)):
             return NoStaffRecipient()
     identity = staff.StaffId(reference)
@@ -4450,7 +4450,7 @@ def _staff_recipient_match(
         chain = [candidate.name]
         parent = candidate
         visited = {candidate.id}
-        while parent.kind != "showrunner" and isinstance(parent.parent, staff.ReportsTo):
+        while base_kind(parent.kind) != "showrunner" and isinstance(parent.parent, staff.ReportsTo):
             ancestor = membership.by_id(parent.parent.id)
             if ancestor is None or ancestor.id in visited:
                 break
@@ -4496,12 +4496,12 @@ def _staff_recipient_match(
         if include_retired_names:
             match_names(membership.retired_producers)
     foreign_workers_only = False
-    if "/" not in normalized and matches and all(row.kind == "worker" for row in matches.values()):
+    if "/" not in normalized and matches and all(base_kind(row.kind) == "worker" for row in matches.values()):
         sender = _sender_staff_row(membership)
         unit = sender if isinstance(sender, staff.StaffRow) else None
-        if unit is not None and unit.kind == "worker":
+        if unit is not None and base_kind(unit.kind) == "worker":
             unit = membership.parent_of(unit)
-        if unit is not None and unit.kind == "unit":
+        if unit is not None and base_kind(unit.kind) == "unit":
             own_workers = {key: row for key, row in matches.items() if row.parent == staff.ReportsTo(unit.id)}
             if own_workers:
                 matches = own_workers
@@ -4720,7 +4720,7 @@ def _on_this_machine(member: staff.StaffRow, membership: staff.StaffSnapshot) ->
 
 
 def _local_worker(member: staff.StaffRow, membership: staff.StaffSnapshot) -> bool:
-    if member.kind != "worker":
+    if base_kind(member.kind) != "worker":
         return False
     holder = membership.parent_of(member)
     return holder is not None and (isinstance(holder.worktree, staff.WorktreeUnfilled)
@@ -4814,7 +4814,7 @@ def resolve_recipient(
                     if isinstance(result.destination, NamedMachine):
                         return RemoteDelivery(result.destination.host, to)
                     if (entry.reach.address.startswith("worker:") and isinstance(member, staff.StaffRow)
-                            and member.kind == "worker"):
+                            and base_kind(member.kind) == "worker"):
                         return PaneWorkerRecipient(member)
             if (isinstance(director, staff.StaffRow) and isinstance(director_hold, review_hold.DirectorPauseHold)
                     and len(result.entries) == 1 and isinstance(result.entries[0].reach, roster.CannotReceiveMessages)):
@@ -5896,19 +5896,23 @@ def _relay_account(message: Message) -> accounts.ClaudeLaunchAccount | accounts.
     reading = accounts.read_role_map(fresh=True)
     if not isinstance(reading.provenance, role_map.CurrentRoleMap):
         raise accounts.AccountsError("accounts: the current role map is unavailable")
+    if is_test_kind(member.kind):
+        label = accounts.profile_preview_account(reading, "claude", "showrunners", test_role=True).label
+        _ = accounts.prepare_claude_launch(label, resume=False)
+        return accounts.NamedAccount(label, accounts.claude_account_dir(label))
+    role = base_kind(member.kind)
     with role_map.supplied_role_map(reading):
-        if member.kind == "worker":
+        if role == "worker":
             route = reading.workers_claude
             if not isinstance(route, role_map.NamedWorkersClaudeAccount) or datetime.now(timezone.utc) >= route.until:
                 return _staff_relay_fallback()
             selected = accounts.claude_workers_account(route.label)
         else:
-            group: role_map.ClaudeGroup = ("units" if member.kind == "unit"
-                                         else "producers" if member.kind == "producer" else "showrunners")
+            group: role_map.ClaudeGroup = ("units" if role == "unit" else "producers" if role == "producer" else "showrunners")
             if role_map.effective_claude_group(reading.groups, group) not in reading.groups:
                 return _staff_relay_fallback()
-            if member.kind in ("unit", "showrunner"):
-                return accounts.account_for_group_launch(member.kind, resume=False)
+            if role in ("unit", "showrunner"):
+                return accounts.account_for_group_launch(role, resume=False)
             selected = accounts.role_account("producer")
         _ = accounts.prepare_claude_launch(selected.label, resume=False)
         return selected
@@ -7393,7 +7397,7 @@ def release_stopped_director_claims(key: str, state: KeyState, pending: dict[str
         membership = staff.authority_snapshot()
         row = membership.by_id(owner)
         original = membership.by_current_session(session)
-        if (row is None or row.kind not in ("unit", "showrunner") or row.kind != director_kind
+        if (row is None or base_kind(row.kind) != director_kind
                 or row.awaits_legacy_removal or (original is not None and original.id != owner)):
             return False
         current = str(row.current_session)
@@ -7687,7 +7691,7 @@ def _once_uses_staff_receipt(options: Options) -> bool:
     if options.director_release or options.to == USER:
         return False
     if isinstance(options.selection, FixedStaffLookup) and isinstance(options.selection.owner, staff.StaffOwner):
-        return is_test_role(options.selection.owner.row.name)
+        return is_test_kind(options.selection.owner.row.kind)
     if not (options.owner_generation or options.delivery_id):
         return False
     try:
@@ -8289,7 +8293,7 @@ def _send(options: Options, *, membership: staff.StaffSnapshot) -> Result:
             return RecipientNotReached("failed", ownership.reason)
         if not isinstance(ownership, staff.StaffOwner):
             if options.owner_generation or (isinstance(ownership, staff.LegacyOwner)
-                    and is_test_role(ownership.row.name) and options.to.startswith(STAFF_PREFIX)
+                    and is_test_kind(ownership.row.kind) and options.to.startswith(STAFF_PREFIX)
                     and delivery_id.startswith("broadcast:")):
                 return RecipientNotReached("failed", "the recipient has no owner generation")
             return _send_with_review(options, membership, delivery_access, notices)
@@ -8412,10 +8416,10 @@ def _staff_delivery_owner(options: Options, membership: staff.StaffSnapshot
     elif options.to.startswith(STAFF_PREFIX):
         row = membership.by_id(staff.StaffId(options.to.removeprefix(STAFF_PREFIX)))
     else:
-        if not any(is_test_role(member.name) for member in membership.rows):
+        if not any(is_test_kind(member.kind) for member in membership.rows):
             return NoStaffRecipient()
         row = resolve_staff_recipient(options.to, membership)
-    if isinstance(row, staff.StaffRow) and is_test_role(row.name):
+    if isinstance(row, staff.StaffRow) and is_test_kind(row.kind):
         return staff.resolve_owner(membership, row.id)
     return NoStaffRecipient()
 
@@ -8434,7 +8438,7 @@ def _resolve_owner_route(owner: staff.StaffOwner, scope: RecipientResolutionScop
         if isinstance(peer, machine_routes.MachineNameRefused):
             return RecipientLookupFailed(peer.reason)
         return RemoteDelivery(peer.alias, staff_queue_key(owner.staff_id))
-    if owner.row.kind == "worker":
+    if base_kind(owner.row.kind) == "worker":
         return PaneWorkerRecipient(owner.row)
     if owner.family == "claude":
         return ClaudeRecipient(owner.native_address)
@@ -8848,7 +8852,7 @@ def deliver_to_retirement_supervisor(row: staff.StaffRow, receipt: str, text: st
     parent = membership.parent_of(row)
     while parent is not None and parent.id not in seen:
         seen.add(parent.id)
-        if parent.kind in ("showrunner", "unit") and not parent.awaits_legacy_removal:
+        if base_kind(parent.kind) in ("showrunner", "unit") and not parent.awaits_legacy_removal:
             conversation = str(parent.current_session)
             live = sessions.session_liveness(conversation)
             if isinstance(live, sessions.SessionLivenessUnknown):
@@ -9108,7 +9112,7 @@ def director_group_sessions(session: str, *, timer: bool = False) -> tuple[str, 
     owner = scan.groups.get(session) if timer else None
     row = (membership.by_current_session(session) if owner is None or isinstance(owner, review_hold.NoDirectorBatchOwner)
            else membership.by_id(owner))
-    if row is None or row.kind not in ("unit", "showrunner") or row.awaits_legacy_removal:
+    if row is None or base_kind(row.kind) not in ("unit", "showrunner") or row.awaits_legacy_removal:
         return (session,) if timer else ()
     conversations = scan.conversations_for(row.id, session)
     return conversations if session in conversations else (*conversations, session)
@@ -9138,7 +9142,7 @@ def release_director_conversations(conversations: tuple[str, ...], *, schedule: 
 
 
 def recover_director_groups(row: staff.StaffRow) -> Result:
-    if row.kind not in ("unit", "showrunner") or row.awaits_legacy_removal:
+    if base_kind(row.kind) not in ("unit", "showrunner") or row.awaits_legacy_removal:
         return Result("retry", "the director who owns the group is uncertain")
     current = str(row.current_session)
     scan = review_hold.scan_director_batches()
@@ -9473,7 +9477,7 @@ def director_batch_message(message: Message, options: Options, membership: staff
         return review_hold.NoBatchWait.DIRECT
     identity = stamp.session_id if isinstance(stamp, ClaudeSender) else stamp.thread_id
     source = membership.by_current_session(identity)
-    if (source is None or source.kind not in ("showrunner", "unit", "producer")
+    if (source is None or base_kind(source.kind) not in ("showrunner", "unit", "producer")
             or options.sender is not None and options.sender.casefold() != source.name.casefold()):
         return review_hold.NoBatchWait.DIRECT
     saved = review_hold.DirectorReviewMessage(message.shown_sender, started.timestamp(),
@@ -9647,7 +9651,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                 local_recipient = str(local_member.current_session)
         elif not target.startswith(("session:", "worker:", "codex:")):
             local_member = resolve_staff_recipient(target, membership, records=records)
-            if (isinstance(local_member, staff.StaffRow) and local_member.kind != "worker"
+            if (isinstance(local_member, staff.StaffRow) and base_kind(local_member.kind) != "worker"
                     and sessions.addressed(f"session:{local_member.current_session}", records) is not None):
                 local_recipient = str(local_member.current_session)
     participants: roster.AllRosterSessions | roster.MessageParticipants = roster.AllRosterSessions()
@@ -9987,7 +9991,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
     remote_member = (membership.by_current_session(mailbox.conversation)
                      if isinstance(mailbox, ConversationRecipient) else member)
     remote_producer = (isinstance(route, RemoteDelivery)
-                       and isinstance(remote_member, staff.StaffRow) and remote_member.kind == "producer")
+                       and isinstance(remote_member, staff.StaffRow) and base_kind(remote_member.kind) == "producer")
     legacy_aliases = () if typed_recipient else (destination, stable.value)
     if isinstance(director, staff.StaffRow) and isinstance(wait, review_hold.BatchWait):
         legacy_aliases = (*legacy_aliases, staff_queue_key(director.id))
@@ -10308,13 +10312,13 @@ def repeat_notice_owner(sender: str) -> str:
     """Use the sender's showrunner or the owner notice duty."""
     membership = staff.snapshot()
     member = resolve_staff_recipient(sender, membership)
-    if isinstance(member, NoStaffRecipient) or isinstance(member, staff.StaffRow) and member.kind in ("producer", "session"):
+    if isinstance(member, NoStaffRecipient) or isinstance(member, staff.StaffRow) and base_kind(member.kind) in ("producer", "session"):
         holder = staff.require_duty_holder(membership, staff.Duty.MESSAGE_OWNER_NOTICES)
         return f"{STAFF_PREFIX}{holder.id}"
     if isinstance(member, RecipientLookupFailed):
         usage_error(member.reason)
     visited: set[staff.StaffId] = set()
-    while member.kind != "showrunner":
+    while base_kind(member.kind) != "showrunner":
         if isinstance(member.parent, staff.StaffRoot) or member.id in visited:
             usage_error(f"missing showrunner staff row for {sender!r}")
         visited.add(member.id)
@@ -10376,7 +10380,7 @@ def main(argv: list[str]) -> int:
         try:
             membership = staff.initial_snapshot()
             row = membership.by_member_reference(reference)
-            if row is not None and is_test_role(row.name) and isinstance(row.ownership, staff.RecordedOwnership):
+            if row is not None and is_test_kind(row.kind) and isinstance(row.ownership, staff.RecordedOwnership):
                 print(f"{staff_queue_key(row.id)} {row.ownership.generation}")
         except (OSError, ValueError, staff.StaffRefused) as error:
             print(error, file=sys.stderr)

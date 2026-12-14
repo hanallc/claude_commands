@@ -327,6 +327,9 @@ class AddShowrunnerTests(AddShowrunnerFixture):
                                     recorded_owner: bool = False) -> None:
         name = f"i1716-{uuid4().hex[:8]}-1-showrunner" if recorded_owner else "kid"
         if recorded_owner:
+            from scripts.production.staff_test_support import use_test_tree
+
+            _ = use_test_tree(staff.showrunner_owner("top"))
             path = self.configure_groups()
             groups = cast(dict[str, object], json.loads(path.read_text()))
             groups["test"] = {"claude": "claude2"}

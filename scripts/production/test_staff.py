@@ -115,14 +115,15 @@ def concurrent_ensure(
 
 class StaffKindTests(StaffTestCase):
     def test_test_kinds_round_trip_in_the_staff_file(self) -> None:
-        producer = fixture_member("test_producer", name="i1716-private-11-producer")
+        producer = staff.ensure("producer", name="i1716-private-11-producer",
+                                runtime_id=fixture_runtime_id("i1716-private-11-producer"))
         showrunner = fixture_member(
             "test_showrunner", name="i1716-private-11-showrunner",
             doc=staff.LiveDoc("natedev", self.root / "production.md"),
             showrunner_log=staff.ShowrunnerLog(Path("log.md")),
         )
         unit = staff.ensure(
-            "test_unit", name="i1716-private-11-models", parent=staff.ReportsTo(showrunner.id),
+            "unit", name="i1716-private-11-models", parent=staff.ReportsTo(showrunner.id),
             worktree=staff.PresentWorktree("natedev", self.root / "unit"),
             unit_type="merge", runtime_id=fixture_runtime_id("i1716-private-11-models"),
         )
@@ -133,6 +134,11 @@ class StaffKindTests(StaffTestCase):
             with self.subTest(kind=row.kind):
                 self.assertEqual(record.by_id(row.id), row)
                 self.assertEqual(record.find(kind=row.kind), [row])
+        self.assertEqual((producer.kind, showrunner.kind, unit.kind, worker.kind),
+                         ("test_producer", "test_showrunner", "test_unit", "test_worker"))
+        self.assertEqual(record.children(showrunner.id, "unit"), [unit])
+        self.assertEqual(record.children(unit.id, "worker"), [worker])
+        self.assertEqual(record.owner_of(worker.id), unit)
         self.assertEqual(unit.unit_type, staff.UnitDetails("merge"))
         for kind in ("producer", "showrunner", "unit", "worker"):
             self.assertEqual(record.find(kind=kind), [])
@@ -1644,7 +1650,7 @@ class StaffTests(StaffCommandTestCase):
         old.mkdir(parents=True)
         new.mkdir()
         machine = remote.local_machine()
-        producer = fixture_member("producer", name=f"{prefix}-producer", worktree=staff.PresentWorktree(machine, old))
+        producer = fixture_member("test_producer", name=f"{prefix}-producer", worktree=staff.PresentWorktree(machine, old))
         started = datetime(2026, 12, 6, tzinfo=timezone.utc)
         source = staff.publish_owner(producer, producer.current_session, "claude", machine, started_at=started)
         prior_receipts = staff.authority_snapshot().publication_receipts
@@ -2246,9 +2252,9 @@ class StaffTests(StaffCommandTestCase):
         name = f"{prefix}-producer"
         runtime = fixture_runtime_id(f"{prefix}-native")
         with self.machine("mac"):
-            row = staff.ensure("producer", name=name, runtime_id=runtime,
+            row = staff.ensure("test_producer", name=name, runtime_id=runtime,
                                producer_start=staff.UNPROVED_NATIVE_START, recover_committed=True)
-            admitted = staff.ensure("producer", name=name, runtime_id=runtime,
+            admitted = staff.ensure("test_producer", name=name, runtime_id=runtime,
                                     producer_start=staff.UNPROVED_NATIVE_START,
                                     expected_owner=row, recover_committed=True)
         self.assertEqual(admitted, row)
@@ -2883,7 +2889,7 @@ class StaffTests(StaffCommandTestCase):
         self.assertEqual(back, replace(morty, home=staff.SessionHome(self.root / ".codex2"), worktree=folder))
 
         prefix = f"i1716-{uuid4().hex[:8]}-1"
-        producer = fixture_member("producer", name=f"{prefix}-producer")
+        producer = fixture_member("test_producer", name=f"{prefix}-producer")
         started = datetime(2026, 12, 6, tzinfo=timezone.utc)
         original = staff.publish_owner(producer, producer.current_session, "claude", "natedev", started_at=started)
         owner = staff.resolve_owner(staff.snapshot(), producer.id)
@@ -2912,7 +2918,7 @@ class StaffTests(StaffCommandTestCase):
         mac_resume = staff.NativeOwnerStart("claude", "mac", started + timedelta(minutes=2))
         for write in (
                 lambda: staff.update_current_session(successor, newer, owner_start=mac_resume),
-                lambda: staff.ensure("producer", name=producer.name, runtime_id=newer, producer_start=mac_resume)):
+                lambda: staff.ensure("test_producer", name=producer.name, runtime_id=newer, producer_start=mac_resume)):
             with self.assertRaisesRegex(staff.StaffRefused, "owner observation"):
                 _ = write()
             self.assertEqual(staff.by_id(producer.id), transferred)
@@ -2931,9 +2937,9 @@ class StaffTests(StaffCommandTestCase):
         with self.machine("mac"):
             fenced = fence_fixture(resumed)
             with self.assertRaisesRegex(staff.StaffRefused, "owner changed"):
-                _ = staff.ensure("producer", name=producer.name, runtime_id=retried, producer_start=codex_retry,
+                _ = staff.ensure("test_producer", name=producer.name, runtime_id=retried, producer_start=codex_retry,
                                  expected_owner=resumed)
-            admitted = staff.ensure("producer", name=producer.name, runtime_id=retried, producer_start=codex_retry,
+            admitted = staff.ensure("test_producer", name=producer.name, runtime_id=retried, producer_start=codex_retry,
                                     expected_owner=fenced)
         self.assertEqual(admitted, replace(resumed, current_session=retried,
             ownership=staff.RecordedOwnership(owner.generation + 3, "codex", "mac"),
@@ -2944,7 +2950,7 @@ class StaffTests(StaffCommandTestCase):
         before = self.staff_file.read_bytes()
         for write in (
                 lambda: staff.update_current_session(retried, newer, owner_start=mac_resume),
-                lambda: staff.ensure("producer", name=producer.name, runtime_id=newer, producer_start=mac_resume)):
+                lambda: staff.ensure("test_producer", name=producer.name, runtime_id=newer, producer_start=mac_resume)):
             with self.assertRaisesRegex(staff.StaffRefused, "incomplete owner proof"):
                 _ = write()
             self.assertEqual(self.staff_file.read_bytes(), before)
@@ -2955,7 +2961,7 @@ class StaffTests(StaffCommandTestCase):
             for retry in (False, True):
                 with self.subTest(host=host, retry=retry):
                     prefix = f"i1716-{uuid4().hex[:8]}-1"
-                    producer = fixture_member("producer", name=f"{prefix}-producer")
+                    producer = fixture_member("test_producer", name=f"{prefix}-producer")
                     started = datetime(2026, 12, 6, tzinfo=timezone.utc)
                     folder = staff.PresentWorktree(host, self.root / prefix)
                     home = staff.SessionHome(self.root / ".codex4")
@@ -2978,8 +2984,8 @@ class StaffTests(StaffCommandTestCase):
 
     def test_document_job_plan_claim_spans_hosts_until_reply(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}"
-        source = fixture_member("producer", name=f"{prefix}-first")
-        peer = fixture_member("producer", name=f"{prefix}-second")
+        source = fixture_member("test_producer", name=f"{prefix}-first")
+        peer = fixture_member("test_producer", name=f"{prefix}-second")
         source_job, peer_job, reviewer_job, other_job = (uuid4().hex * 2 for _ in range(4))
         digest = "a" * 64
         plan = str(self.root / "plan.md")
@@ -2999,9 +3005,9 @@ class StaffTests(StaffCommandTestCase):
     def test_document_job_binding_requires_the_current_test_worker(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}"
         started = datetime.now(timezone.utc)
-        producer = fixture_member("producer", name=f"{prefix}-producer")
-        showrunner = fixture_member("showrunner", name=f"{prefix}-showrunner")
-        director = fixture_member("unit", name=f"{prefix}-director", parent=showrunner.id)
+        producer = fixture_member("test_producer", name=f"{prefix}-producer")
+        showrunner = fixture_member("test_showrunner", name=f"{prefix}-showrunner")
+        director = fixture_member("test_unit", name=f"{prefix}-director", parent=showrunner.id)
         placements: tuple[tuple[staff.NativeFamily, str], ...] = (("claude", "natedev"), ("codex", "mac"))
         for caller in (producer, showrunner, director):
             for family, host in placements:
@@ -3033,7 +3039,8 @@ class StaffTests(StaffCommandTestCase):
                             self.assertTrue(staff.retire_document_job(native, job_id))
                             self.assertEqual(staff.resolve_document_job(staff.snapshot(), native), staff.NoDocumentJob())
 
-        live = fixture_member("worker", name=f"live-{prefix}", parent=director.id)
+        live_parent = fixture_member("showrunner", name="fixture-live-showrunner")
+        live = fixture_member("worker", name=f"live-{prefix}", parent=live_parent.id)
         historical = replace(live, ownership=staff.RecordedOwnership(1, "codex", "natedev"),
                              job_binding=staff.DocumentJobBinding("old-job", "reviewer", 1))
         snapshot = staff.snapshot()
@@ -3045,7 +3052,7 @@ class StaffTests(StaffCommandTestCase):
         _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "staff.conf",
                                  "# range: 1..\ndelivery_receipt_days=3\n")
         prefix = f"i1716-{uuid4().hex[:8]}-1"
-        producer = fixture_member("producer", name=f"{prefix}-producer")
+        producer = fixture_member("test_producer", name=f"{prefix}-producer")
         now = datetime(2026, 12, 6, tzinfo=timezone.utc)
         expired_at = now - timedelta(days=4)
         recent_at = now - timedelta(days=2)
@@ -3097,7 +3104,7 @@ class StaffTests(StaffCommandTestCase):
             self.assertEqual(saved.delivery_settlements[expired_delayed], now)
             self.assertFalse(staff.delivery_recorded(producer.id, expired))
             self.assertTrue(staff.delivery_recorded(producer.id, recent))
-            peer = fixture_member("showrunner", name=f"i1716-{uuid4().hex[:8]}-peer")
+            peer = fixture_member("test_showrunner", name=f"i1716-{uuid4().hex[:8]}-peer")
             _ = staff.publish_owner(peer, peer.current_session, "codex", "mac", started_at=recent_at)
             peer_owner = staff.resolve_owner(staff.snapshot(), peer.id)
             assert isinstance(peer_owner, staff.StaffOwner)
@@ -3110,9 +3117,9 @@ class StaffTests(StaffCommandTestCase):
 
     def test_assignment_delivery_import_preserves_newer_proof_and_skips_live_rows(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-3"
-        showrunner = fixture_member("showrunner", name=f"{prefix}-showrunner")
-        unit = fixture_member("unit", name=f"{prefix}-director", parent=showrunner.id)
-        member = fixture_member("worker", name=f"{prefix}-review", parent=unit.id)
+        showrunner = fixture_member("test_showrunner", name=f"{prefix}-showrunner")
+        unit = fixture_member("test_unit", name=f"{prefix}-director", parent=showrunner.id)
+        member = fixture_member("test_worker", name=f"{prefix}-review", parent=unit.id)
         now = datetime.now(timezone.utc)
         prepared = staff.PendingDelivery("prepared", 1, staff.DeliveryPhase.PREPARED)
         started = staff.PendingDelivery("started", 1, staff.DeliveryPhase.STARTED, started_at=now)
@@ -3125,7 +3132,10 @@ class StaffTests(StaffCommandTestCase):
                 self.assertEqual(staff.assignment_delivery_evidence(member.id, key), evidence)
         self.assertEqual(staff.import_assignment_delivery(member.id, "rejected", started), rejected)
         self.assertEqual(staff.import_assignment_delivery(member.id, "accepted", started), accepted)
-        live = staff.rename(member.id, f"live-{prefix}")
+        renamed = staff.rename(member.id, f"renamed-{prefix}")
+        self.assertEqual(staff.import_assignment_delivery(renamed.id, "accepted", accepted), accepted)
+        live_parent = fixture_member("showrunner", name="fixture-live-parent")
+        live = fixture_worker(f"live-{prefix}", live_parent.id)
         self.assertEqual(staff.import_assignment_delivery(live.id, "accepted", accepted), staff.DeliveryEvidenceUnavailable.ROLE_CHANGED)
         self.assertEqual(staff.authority_snapshot().by_id(live.id), live)
 
@@ -3135,7 +3145,7 @@ class StaffTests(StaffCommandTestCase):
         for proved in (False, True):
             with self.subTest(proved=proved):
                 prefix = f"i1716-{uuid4().hex[:8]}-1"
-                source = fixture_member("producer", name=f"{prefix}-producer")
+                source = fixture_member("test_producer", name=f"{prefix}-producer")
                 name = f"{prefix}-clone"
                 identity = staff.native_id(fixture_runtime_id(name))
                 home = staff.SessionHome(self.root / name / ".codex4")
@@ -3149,7 +3159,7 @@ class StaffTests(StaffCommandTestCase):
                     before = len(self.ssh_commands())
                     clone = producer_creation.admit_clone(name, identity, clone_of, folder, home)
                 self.assertEqual([command[0] for command in self.ssh_commands()[before:]], ["create-producer-clone"])
-                expected = staff.StaffRow(identity, "producer", name, staff.StaffRoot(), worktree=folder,
+                expected = staff.StaffRow(identity, "test_producer", name, staff.StaffRoot(), worktree=folder,
                     current_session=identity, home=home, clone_of=clone_of,
                     owner_receipts=(staff.OwnerReceipt(identity, identity, "codex", "mac", started),) if proved else ())
                 self.assertEqual(clone, expected)
@@ -3495,7 +3505,7 @@ class StaffTests(StaffCommandTestCase):
 
     def test_profile_rename_requires_the_registry_before_changing_staff(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}"
-        owner = fixture_member("showrunner", name=f"{prefix}-original")
+        owner = fixture_member("test_showrunner", name=f"{prefix}-original")
         destination = f"{prefix}-renamed"
         registry = self.root / "rename" / "models.conf"
         before = self.staff_state()
@@ -3818,7 +3828,7 @@ class StaffTests(StaffCommandTestCase):
         test_name = f"i1716-{uuid4().hex[:8]}-1-showrunner"
         for field, value in (("family", "other"), ("host", 8), ("started_at", "yesterday")):
             malformed.append({"schema": 2, "rows": [
-                {**valid, "name": test_name, "owner_receipts": [{**receipt, field: value}]},
+                {**valid, "kind": "test_showrunner", "name": test_name, "owner_receipts": [{**receipt, field: value}]},
             ]})
         operations: tuple[Callable[[], object], ...] = (
             lambda: staff.by_id(showrunner.id), lambda: staff.by_path("sdlc"), staff.find,

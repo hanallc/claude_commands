@@ -30,6 +30,7 @@ from scripts.message import codex_daemon  # noqa: E402
 from scripts.message import process_table  # noqa: E402
 from scripts.message import sessions  # noqa: E402
 from scripts.production import staff, session_staff
+from scripts.production.development_roles import is_test_kind
 from scripts.production.production_doc import EnrolledPaths, ProductionPathsError, Refusal as ProductionDocumentRefused
 from scripts.accounts import role_map
 if TYPE_CHECKING:
@@ -296,6 +297,7 @@ class RosterEntry:
     registry_name: RegistryName | NoRegistryName = NoRegistryName()
     worker_closure: WorkerClosure = WorkerClosure.UNCONFIRMED
     staff_address: str = ""
+    test_role: bool = False
 
 
 @dataclass(frozen=True)
@@ -468,6 +470,7 @@ class SnapshotEntry(TypedDict):
     pane: NotRequired[dict[str, str]]
     registry_name: NotRequired[dict[str, str]]
     staff_address: NotRequired[str]
+    test_role: NotRequired[bool]
 
 
 def _tagged_state(state: TaggedSnapshotState) -> dict[str, str]:
@@ -503,6 +506,8 @@ def _snapshot_entry(entry: RosterEntry) -> SnapshotEntry:
     )
     if entry.staff_address:
         snapshot["staff_address"] = entry.staff_address
+    if entry.test_role:
+        snapshot["test_role"] = True
     return snapshot
 
 
@@ -567,7 +572,7 @@ def _decode_state(value: object) -> SnapshotState:
 
 def _decode_entry(value: object) -> RosterEntry:
     values = _snapshot_object(value)
-    optional = {"account", "daemon", "pane", "registry_name", "staff_address"}
+    optional = {"account", "daemon", "pane", "registry_name", "staff_address", "test_role"}
     required = set(SnapshotEntry.__annotations__) - optional
     if not required <= set(values) or set(values) - required - optional:
         raise ValueError("invalid snapshot entry fields")
@@ -607,6 +612,9 @@ def _decode_entry(value: object) -> RosterEntry:
     role = _snapshot_string(values, "role")
     if role not in ("showrunner", "unit director", "worker", "freestanding", "astra-designer", "astra-reviewer"):
         raise ValueError(f"unknown snapshot organizational role {role}")
+    test_role = values.get("test_role", False)
+    if not isinstance(test_role, bool):
+        raise ValueError("invalid snapshot test role")
     return RosterEntry(
         machine=_snapshot_string(values, "machine"), kind=_snapshot_string(values, "kind"),
         role=role, name=_snapshot_string(values, "name"),
@@ -614,6 +622,7 @@ def _decode_entry(value: object) -> RosterEntry:
         reach=reach, showrunner=showrunner, director=director, assignment=assignment,
         staff_address=_snapshot_string(values, "staff_address") if "staff_address" in values else "",
         thread=thread, session=session, account=attributed, daemon=daemon, pane=pane, registry_name=registry_name,
+        test_role=test_role,
     )
 
 
@@ -1627,6 +1636,8 @@ def _current_owner_entries(entries: list[RosterEntry], membership: staff.StaffSn
         if row is None:
             current.append(entry)
             continue
+        if is_test_kind(row.kind):
+            entry = replace(entry, test_role=True)
         match staff.resolve_owner(membership, row.id):
             case staff.LegacyOwner():
                 parent = membership.parent_of(row)

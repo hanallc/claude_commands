@@ -518,6 +518,9 @@ class NativeClaudeWorkerTests(StaffTestCase):
         self.assertEqual(started["STAFF_ID"], "")
 
     def test_background_test_worker_uses_only_the_test_account_before_enrollment(self) -> None:
+        from scripts.production.staff_test_support import use_test_tree
+
+        _ = use_test_tree(self.fixture.unit)
         command = worker_command("i1716-fixture-worker", self.fixture.run_dir, self.fixture.work,
                                  self.fixture.prompt, self.root / "summary", self.root / "log", role="impl")
         environment = self.fixture.environment

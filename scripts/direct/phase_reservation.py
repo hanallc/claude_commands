@@ -76,7 +76,7 @@ from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, create_text_ato
 from scripts.lib import berth_board, build_folders, copy_record, unit_runs
 from scripts.lib.berth_bound import BOUND_PHASE_ENVIRONMENT
 from scripts.production import staff
-from scripts.production.development_roles import is_test_role
+from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.agents import worker_lifecycle
 from scripts.worktree import worktree_records
 
@@ -313,7 +313,7 @@ def record_own_acquisition(answer: CheckAnswer, root: Path, phases: list[OpenPha
 def _style_director(session_id: str) -> staff.StaffRow | None:
     """Find the current director of a style unit."""
     row = staff.local_by_current_session(session_id) if session_id else None
-    return row if row is not None and row.kind == "unit" and row.unit_type == staff.UnitDetails("style") else None
+    return row if row is not None and base_kind(row.kind) == "unit" and row.unit_type == staff.UnitDetails("style") else None
 
 
 def log_style_claim_error(root: Path, detail: str) -> None:
@@ -512,7 +512,7 @@ def _binding_path(run: Path, native: staff.StaffId, generation: int) -> Path:
 
 
 def _phase_owner_binding(row: staff.StaffRow, run: Path) -> PhaseOwnerBinding | None:
-    if not is_test_role(row.name) or not isinstance(row.ownership, staff.RecordedOwnership):
+    if not is_test_kind(row.kind) or not isinstance(row.ownership, staff.RecordedOwnership):
         return None
     if not (run / PHASE_BINDINGS).is_dir():
         return None
@@ -664,7 +664,7 @@ def _phase_handoff(row: staff.StaffRow, run: Path, home: Path, base_key: str,
 
 def capture_phase_handoff(row: staff.StaffRow) -> PhaseHandoff | None:
     """Save the original Berth keys and verify the open and held phase records."""
-    if not is_test_role(row.name) or row.kind not in ("unit", "showrunner") or not isinstance(row.run, staff.OpenRun):
+    if not is_test_kind(row.kind) or base_kind(row.kind) not in ("unit", "showrunner") or not isinstance(row.run, staff.OpenRun):
         return None
     run = row.run.path
     if not run.is_dir():
@@ -672,7 +672,7 @@ def capture_phase_handoff(row: staff.StaffRow) -> PhaseHandoff | None:
     if binding := _phase_owner_binding(row, run):
         work = binding["work"]
         return _phase_handoff(row, run, Path(work["home"]), work["base_key"], work["phases"])
-    if row.kind != "unit":
+    if base_kind(row.kind) != "unit":
         return None
     if not isinstance(row.worktree, staff.PresentWorktree):
         if not _handoff_phases(run, _open_phase_instances(run)):
@@ -691,7 +691,7 @@ def verify_phase_handoff(source: staff.StaffRow, handoff: PhaseHandoff) -> None:
 
 def bind_phase_handoff(fenced: staff.StaffRow, destination: staff.StaffId, operation: str, handoff: PhaseHandoff) -> None:
     """Bind all verified phases to the next native generation before staff publication."""
-    if not (is_test_role(fenced.name) and isinstance(fenced.ownership, staff.RecordedOwnership)
+    if not (is_test_kind(fenced.kind) and isinstance(fenced.ownership, staff.RecordedOwnership)
             and fenced.ownership.fenced):
         raise StateRefused(f"{fenced.name}: the Berth source is not fenced")
     verify_phase_handoff(fenced, handoff)
@@ -755,9 +755,9 @@ def phase_berth_session(run: Path, session_id: str, phase: str = "") -> str:
     if os.environ.get(BOUND_PHASE_ENVIRONMENT) == "1":
         snapshot = staff.local_snapshot()
         owner = snapshot.by_current_session(session_id)
-        if owner is not None and owner.kind == "worker" and is_test_role(owner.name):
+        if owner is not None and owner.kind == "test_worker":
             owner = snapshot.parent_of(owner)
-        if (owner is not None and is_test_role(owner.name) and isinstance(owner.ownership, staff.RecordedOwnership)
+        if (owner is not None and is_test_kind(owner.kind) and isinstance(owner.ownership, staff.RecordedOwnership)
                 and not owner.ownership.fenced and isinstance(owner.run, staff.OpenRun) and owner.run.path == run
                 and (binding := _phase_owner_binding(owner, run)) is not None):
             return _bound_phase_key(binding["work"], phase)
@@ -818,7 +818,7 @@ def _phase_run_home(directory: Path) -> _PhaseRunHome:
         (member for member in record.rows if isinstance(member.run, staff.OpenRun) and member.run.path == run), None)
     if row is not None and (retained := retained_phase_home(row)) is not None:
         return _PhaseRunHome(row.name, retained)
-    if row is None or row.kind != "unit":
+    if row is None or base_kind(row.kind) != "unit":
         raise StateRefused(f"run owner {owner!r}: unit staff row is unavailable")
     if isinstance(row.worktree, staff.WorktreeUnfilled):
         raise StateRefused(f"run owner {owner!r}: unit staff row has no home folder")
@@ -1521,7 +1521,7 @@ def _phase_record_worktree(directory: Path, run: Path, record: Path, saved: Path
             _report_skip(reported, run,
                          f"skipped holder run {str(run)!r} with no staff owner {reference} from record {str(record)!r}")
             return None
-        if recorded is None or recorded.kind not in ("unit", "showrunner"):
+        if recorded is None or base_kind(recorded.kind) not in ("unit", "showrunner"):
             raise StateRefused(f"{run}: staff has no run owner {reference}")
         if owner is not None and owner.id != recorded.id:
             raise StateRefused(f"{run}: the run record and staff disagree about the owner")

@@ -44,9 +44,9 @@ def record_destination_stop(identities: list[str], identity: str) -> worker_admi
 class RecordedDirectorAdmissionTests(StaffTestCase):
     def test_document_job_caller_admission_tracks_the_current_test_parent(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-5a"
-        producer = fixture_member("producer", name=f"{prefix}-producer")
-        showrunner = fixture_member("showrunner", name=f"{prefix}-showrunner")
-        director = fixture_member("unit", name=f"{prefix}-unit", parent=showrunner.id)
+        producer = fixture_member("test_producer", name=f"{prefix}-producer")
+        showrunner = fixture_member("test_showrunner", name=f"{prefix}-showrunner")
+        director = fixture_member("test_unit", name=f"{prefix}-unit", parent=showrunner.id)
         worker = fixture_worker(f"{prefix}-worker", director.id)
         live = fixture_member("showrunner", name="live-review-parent")
         started = datetime.now(timezone.utc)
@@ -125,7 +125,7 @@ class RecordedDirectorAdmissionTests(StaffTestCase):
 
 class WorkerAdmissionTests(StaffTestCase):
     def test_switch_admission_and_publication_keep_the_worker_slot_in_both_directions(self) -> None:
-        parent = fixture_member("showrunner", name="i1716-gomez-2-worker-parent")
+        parent = fixture_member("test_showrunner", name="i1716-gomez-2-worker-parent")
         run = self.root / "switch-run"
         write_text_atomic(run / unit_runs.STATE_FILE, json.dumps({unit_runs.OWNER_FIELD: parent.id}))
         families: tuple[tuple[staff.NativeFamily, staff.NativeFamily], ...] = (("claude", "codex"), ("codex", "claude"))
@@ -151,7 +151,7 @@ class WorkerAdmissionTests(StaffTestCase):
                 self.assertIsNone(staff.by_current_session(row.current_session))
 
     def test_switch_admission_refuses_stale_owners_and_document_jobs_without_a_write(self) -> None:
-        parent = fixture_member("showrunner", name="i1716-gomez-2-document-parent")
+        parent = fixture_member("test_showrunner", name="i1716-gomez-2-document-parent")
         worker = fixture_worker("i1716-gomez-2-worker-stale", parent.id)
         worker = staff.set_worker_role(worker.id, staff.KnownWorkerRole("test"))
         stale = worker
@@ -292,8 +292,8 @@ class WorkerAdmissionTests(StaffTestCase):
         for background_start in (False, True):
             with self.subTest(recorded_owner=True, background_start=background_start):
                 prefix = f"i1716-{uuid4().hex[:8]}-1"
-                runner = fixture_member("showrunner", name=f"{prefix}-showrunner")
-                parent = fixture_member("unit", name=f"{prefix}-unit-director", parent=runner.id)
+                runner = fixture_member("test_showrunner", name=f"{prefix}-showrunner")
+                parent = fixture_member("test_unit", name=f"{prefix}-unit-director", parent=runner.id)
                 worker = fixture_worker(f"{prefix}-worker", parent.id)
                 host = remote.local_machine()
                 family = "claude" if background_start else "codex"
@@ -378,7 +378,11 @@ class FamilyHandoffTests(StaffTestCase):
     def source(self, family: Literal["claude", "codex"], *, turns: int = 1,
                malformed: bool = False, worker_name: str = "switch") -> tuple[worker_admission.WorkerStartAllowed, Path,
                                                 tuple[list[str], list[str], list[str]]]:
-        _, unit, _ = self.tree()
+        if worker_name.startswith("i1716-"):
+            runner = fixture_member("test_showrunner", name="i1716-handoff-runner")
+            unit = fixture_member("test_unit", name="i1716-handoff-director", parent=runner.id)
+        else:
+            _, unit, _ = self.tree()
         tree = self.root / "worktree"
         tree.mkdir(exist_ok=True)
         _ = staff.set_worktree(unit.id, staff.PresentWorktree("natedev", tree), expected=unit.worktree)

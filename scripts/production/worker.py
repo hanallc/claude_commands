@@ -51,7 +51,7 @@ from scripts.lib.resume_message import BusyPass, IdleWorker, NoOwnPass, NO_OWN_P
 from scripts.lib.resume_message import UnsubmittedAssignment as UnsubmittedAssignment
 from scripts.lib.script_envelope import SCRIPT_ENVELOPE_END, SCRIPT_ENVELOPE_START, script_prompt
 from scripts.production import development_roles, display_cells, hold_registry, session_staff, staff, worker_admission
-from scripts.production.development_roles import is_test_role
+from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.production.production_doc import EnrolledPaths, ProductionPathsError
 from scripts.whoami import quota_state
 
@@ -1218,9 +1218,9 @@ class CompletionArtifacts:
 
     @cached_property
     def policy(self) -> EnrolledPaths | worker_panes.OrdinaryWorkerOwner:
-        if self.owner.kind not in ("unit", "showrunner"):
+        if base_kind(self.owner.kind) not in ("unit", "showrunner"):
             raise OSError("completion artifacts require a unit or showrunner owner")
-        if self.owner.kind == "showrunner" and isinstance(self.owner.doc, staff.DocUnfilled):
+        if base_kind(self.owner.kind) == "showrunner" and isinstance(self.owner.doc, staff.DocUnfilled):
             raise OSError("showrunner completion requires its staff document")
         return worker_panes.enrolled_worker_owner(self.owner)
 
@@ -1902,7 +1902,7 @@ def dispatch(parent: StaffId, name: WorkerName, role: WorkerRole, prompt: Path, 
             return selection
         matched = selection.action
         restore_instance, restore_stage = "", ""
-        if row is not None and is_test_role(row.name):
+        if row is not None and is_test_kind(row.kind):
             if dispatch_id and new_pass_instance_id is not None:
                 restore_instance, restore_stage = str(new_pass_instance_id), dispatch_id
             elif isinstance(matched, pass_recorder.MatchedDispatch):
@@ -1926,12 +1926,12 @@ def dispatch(parent: StaffId, name: WorkerName, role: WorkerRole, prompt: Path, 
                 return ExitCode.REFUSED
             if restored.delivery_state is pass_recorder.AssignmentDeliveryState.ACCEPTED:
                 return DispatchSubmission.SUBMITTED
-        if dispatch_id and new_pass_instance_id is not None and is_test_role(owner.name) and (
-                row is None or not is_test_role(row.name)):
+        if dispatch_id and new_pass_instance_id is not None and is_test_kind(owner.kind) and (
+                row is None or not is_test_kind(row.kind)):
             print("The restored assignment has no current test worker", file=sys.stderr)
             return ExitCode.REFUSED
         if dispatch_id and isinstance(matched, pass_recorder.NewDispatchWithId) and (
-                is_test_role(owner.name) or row is not None and is_test_role(row.name)):
+                is_test_kind(owner.kind) or row is not None and is_test_kind(row.kind)):
             print("The test worker requires a verified dispatch restore", file=sys.stderr)
             return ExitCode.REFUSED
         fields = worker_panes.dispatch_run_fields(parent, session_dir, record=record)
@@ -2070,7 +2070,7 @@ def dispatch(parent: StaffId, name: WorkerName, role: WorkerRole, prompt: Path, 
             destination = reply if isinstance(reply, Path) else prompt.with_name(prompt.stem + "_reply.txt")
             saved = pass_recorder.DispatchDelivery(line, dispatch_id, str(destination),
                 str(early_ready) if isinstance(early_ready, Path) else "", completion_actions)
-            if is_test_role(current.name):
+            if is_test_kind(current.kind):
                 progress_history.prepare_assignment_delivery(session_dir, current.id, instance, saved)
             else:
                 progress_history.save_dispatch_delivery(session_dir, instance, saved)
@@ -2188,10 +2188,10 @@ def dispatch_turn(parent: StaffId, started: worker_panes.OpenWorker, client: her
     if dispatch_id in pass_recorder.string_list(passed.get("confirmed_delivery_ids")):
         return DispatchSubmission.SUBMITTED
     recovery = pass_recorder.object_dict(passed.get("assignment_recovery")) or {}
-    test_role = is_test_role(started.row.name)
+    test_role = is_test_kind(started.row.kind)
     if test_role and recovery.get("completion_id") == dispatch_id:
         row = staff.authority_snapshot().by_id(started.row.id)
-        if row is None or not is_test_role(row.name):
+        if row is None or not is_test_kind(row.kind):
             print("The restored assignment has no current test worker", file=sys.stderr)
             return ExitCode.REFUSED
     evidence = (staff.assignment_delivery_evidence(started.row.id, dispatch_id) if test_role
@@ -2432,7 +2432,7 @@ def _finish_dispatch(parent: StaffId, identity: StaffId, run: Path, instance: st
             if progress_history.dispatch_submission_confirmed(run, instance, completion_id):
                 return ExitCode.OK
         expected = staff.snapshot().by_id(identity)
-        if expected is None or expected.kind != "worker" or not expected.reports_to(parent):
+        if expected is None or base_kind(expected.kind) != "worker" or not expected.reports_to(parent):
             return busy(current_pass(), f"{identity}: the worker is unavailable for this unit")
         name = WorkerName.parse(expected.name)
         with worker_panes.worker_lock(parent, name, blocking=True) as hold:
@@ -2515,7 +2515,7 @@ def _finish_dispatch(parent: StaffId, identity: StaffId, run: Path, instance: st
             if not passed:
                 return ExitCode.OK
             row = staff.snapshot().by_id(identity)
-            if (row is None or row.kind != "worker" or not row.reports_to(parent)
+            if (row is None or base_kind(row.kind) != "worker" or not row.reports_to(parent)
                     or worker_panes.worker_pass(row, run).get("instance_id") != instance):
                 return busy(passed, f"{identity}: the worker is unavailable for this unit")
             print(detail, file=sys.stderr)
@@ -2550,7 +2550,7 @@ def _role_number(name: str, role: WorkerRole) -> int:
 
 def _assignment_role_number(row: staff.StaffRow, role: WorkerRole, configured_roles: bool) -> int:
     number = _role_number(row.name, role)
-    if configured_roles and row.role == staff.KnownWorkerRole(role):
+    if (configured_roles or is_test_kind(row.kind)) and row.role == staff.KnownWorkerRole(role):
         return number or 1
     return number
 
@@ -2590,7 +2590,7 @@ def _waiting_on_done(row: staff.StaffRow, detached: session_state.RunningDetache
 
 def _assignment_runs(record: staff.StaffSnapshot, parent: StaffId, target: WorkerRole | WorkerName | staff.StaffRow, *,
                      additional: tuple[Path, ...] = (), configured_roles: bool = False) -> unit_runs.LauncherRunDirectories:
-    rows = tuple(row for row in record.rows if row.kind != "worker" or (row.reports_to(parent)
+    rows = tuple(row for row in record.rows if base_kind(row.kind) != "worker" or (row.reports_to(parent)
                  and (row.id == target.id if isinstance(target, staff.StaffRow)
                       else row.name == target.value if isinstance(target, WorkerName)
                       else _assignment_role_number(row, target, configured_roles))))
@@ -2708,7 +2708,7 @@ def select_worker(parent: StaffId, role: WorkerRole, record: staff.StaffSnapshot
     if configured_roles is None:
         configured_roles = (not role.startswith("astra-")
                             and models_registry.roles_configured(models_registry.launch_snapshot()))
-    names = [WorkerName.parse(row.name) for row in record.find(kind="worker", parent=parent)
+    names = [WorkerName.parse(row.name) for row in record.children(parent, "worker")
              if _assignment_role_number(row, role, configured_roles)]
     candidates = worker_panes.observe_selected(parent, record, names)
     candidates.sort(key=lambda item: _assignment_role_number(item.row, role, configured_roles))
@@ -2729,18 +2729,15 @@ def select_worker(parent: StaffId, role: WorkerRole, record: staff.StaffSnapshot
     if len(candidates) > len(reusable):
         unavailable = ", ".join(item.row.name for item in candidates)
         return worker_panes.StartRefused(worker_panes.StartRefusal.BUSY_ROLE_CHANGE, f"workers unavailable: {unavailable}")
-    return _free_name(parent, role, record, configured_roles=configured_roles)
+    return _free_name(parent, role, record)
 
 
-def _free_name(parent: StaffId, role: WorkerRole, record: staff.StaffSnapshot, *,
-               configured_roles: bool | None = None) -> WorkerName:
-    names = {row.name for row in record.find(kind="worker", parent=parent)}
+def _free_name(parent: StaffId, role: WorkerRole, record: staff.StaffSnapshot) -> WorkerName:
+    names = {row.name for row in record.children(parent, "worker")}
     owner = record.by_id(parent)
     default: str = role
-    if (owner is not None and development_roles.is_test_role(owner.name) and not role.startswith("astra-")
-            and (models_registry.roles_configured(models_registry.launch_snapshot())
-                 if configured_roles is None else configured_roles)):
-        default = f"{owner.name}-{role}"
+    if owner is not None and development_roles.is_test_kind(owner.kind):
+        default = f"i1716-{owner.name.removeprefix('i1716-')}-{role}"
     number = 1
     while (name := default + (str(number) if number > 1 else "")) in names:
         number += 1
@@ -2767,15 +2764,14 @@ def add(parent: StaffId, role: WorkerRole, *, name: str = "",
         if not name:
             record = staff.snapshot()
             owner = record.by_id(parent)
-            if (configuration is None and owner is not None and development_roles.is_test_role(owner.name)
+            if (configuration is None and owner is not None and development_roles.is_test_kind(owner.kind)
                     and not role.startswith("astra-")):
                 try:
                     configuration = models_registry.launch_snapshot()
                 except (OSError, ValueError, subprocess.SubprocessError):
                     # Worker startup reports an unreadable role policy.
                     pass
-            configured_roles = configuration is not None and models_registry.roles_configured(configuration)
-            name = _free_name(parent, role, record, configured_roles=configured_roles).value
+            name = _free_name(parent, role, record).value
         return worker_panes.start_or_resume(parent, WorkerName.parse(name), role, configuration=configuration)
 
 
@@ -2795,7 +2791,7 @@ def assign(parent: StaffId, role: WorkerRole, prompt: Path, *, session_dir: Path
             identity = progress_history.assignment_launch_worker_id(session_dir, new_pass_instance_id)
             if not isinstance(identity, progress_history.AssignmentLaunchNotRecorded):
                 assigned = record.by_id(identity)
-                if assigned is not None and assigned.kind == "worker" and assigned.reports_to(parent):
+                if assigned is not None and base_kind(assigned.kind) == "worker" and assigned.reports_to(parent):
                     name = assigned.name
         if not name:
             source = prompt.resolve()
@@ -2807,7 +2803,7 @@ def assign(parent: StaffId, role: WorkerRole, prompt: Path, *, session_dir: Path
                 return selection
             if isinstance(selection.action, pass_recorder.MatchedDispatch):
                 name = selection.action.worker_name
-        rows = record.find(kind="worker", parent=parent)
+        rows = record.children(parent, "worker")
         owner = record.by_id(parent)
         enrolled = False
         if owner is not None:
@@ -2825,7 +2821,7 @@ def assign(parent: StaffId, role: WorkerRole, prompt: Path, *, session_dir: Path
             configuration = configuration or models_registry.launch_snapshot()
         configured_roles = configuration is not None and models_registry.roles_configured(configuration)
         legacy_configuration = None if configured_roles else configuration
-        test_parent = configured_roles and owner is not None and development_roles.is_test_role(owner.name)
+        test_parent = owner is not None and development_roles.is_test_kind(owner.kind)
         if not enrolled and not name and role in default_roles and not test_parent:
             needs_team = not any(isinstance(worker_panes.dispatch_role(row), str) for row in rows)
             if needs_team:
@@ -2877,7 +2873,7 @@ def assign(parent: StaffId, role: WorkerRole, prompt: Path, *, session_dir: Path
                 print(f"anomaly: {default_role}: {detail}", file=sys.stderr)
             record = staff.snapshot()
         if not name:
-            for candidate in record.find(kind="worker", parent=parent):
+            for candidate in record.children(parent, "worker"):
                 if _assignment_role_number(candidate, role, configured_roles):
                     _recover_stop_before_assignment(candidate, record)
             record = staff.snapshot()
@@ -3579,7 +3575,7 @@ def resume_workers(parent: StaffId, record: staff.StaffSnapshot) -> ResumeWorker
     legacy_launches = [] if enrolled else worker_resumes(holder, record)
     results = {staff.StaffId(result.staff_id if isinstance(result, Unavailable) else result.seat["staff_id"]): result
                for result in legacy_launches}
-    members = record.find(kind="worker", parent=parent)
+    members = record.children(parent, "worker")
     unavailable = [row for row in members if isinstance(results.get(row.id), Unavailable)]
     recorded = session_staff.worker_run_entries(record, unavailable) if unavailable else {}
     results = {identity: result for identity, result in results.items()
@@ -3639,7 +3635,7 @@ def _read_workers(parent: staff.StaffRow, record: staff.StaffSnapshot, *,
     elif isinstance(only, worker_panes.SelectedWorkerRows):
         states = worker_panes.observe_parents([parent], record, selection=only)[parent.id]
     else:
-        names = [WorkerName.parse(row.name) for row in record.find(kind="worker", parent=parent.id) if row.id in only]
+        names = [WorkerName.parse(row.name) for row in record.children(parent.id, "worker") if row.id in only]
         states = worker_panes.observe_selected(parent.id, record, names)
     return PaneWorkerStates(states, [Path(run) for run in runs])
 
@@ -4174,7 +4170,7 @@ def _finished_worker_results(holder: staff.StaffRow, record: staff.StaffSnapshot
 
     A restore of selected workers lists only their passes (List 2730).
     """
-    wanted = {str(row.id).encode(): row for row in record.find(kind="worker", parent=holder.id)
+    wanted = {str(row.id).encode(): row for row in record.children(holder.id, "worker")
               if only == "all" or row.id in only}
     results: dict[tuple[Path, str], FinishedWorkerResult] = {}
     for run in runs:
@@ -4284,7 +4280,7 @@ class RecordedWorkerDispatches:
 def _recorded_worker_dispatches(record: staff.StaffSnapshot, *,
                                  runs: Iterable[Path] | Literal["discover"] = "discover",
                                  read: Callable[[Path], dict[str, object]] = worker_panes.run_state) -> RecordedWorkerDispatches:
-    workers = record.find(kind="worker")
+    workers = session_staff.staff_workers(record)
     parents = {parent.id: parent for row in workers if (parent := record.parent_of(row)) is not None}
     if runs == "discover":
         runs = [run for root in (os.environ.get("ROSTER_RUN_ROOT"), *worker_panes.parent_run_roots())
@@ -4340,7 +4336,7 @@ def _recorded_worker_dispatches(record: staff.StaffSnapshot, *,
         for entry in entries:
             identity = entry.get("worker_id")
             row = record.by_id(StaffId(identity)) if isinstance(identity, str) and identity else None
-            if row is None or row.kind != "worker" or row.parent != staff.ReportsTo(parent_id):
+            if row is None or base_kind(row.kind) != "worker" or row.parent != staff.ReportsTo(parent_id):
                 continue
             keep(row, entry, str(run))
     for path, sources in histories.items():
@@ -4478,7 +4474,7 @@ def _worker_pane_state(state: worker_panes.WorkerPane,
 def list_workers(parent: StaffId, record: staff.StaffSnapshot, *, as_json: bool = True,
                  selection: WorkerFilter = WorkerFilter.ALL) -> list[dict[str, object]]:
     listing: list[dict[str, object]] = []
-    rows = tuple(row for row in record.rows if row.kind != "worker" or row.reports_to(parent))
+    rows = tuple(row for row in record.rows if base_kind(row.kind) != "worker" or row.reports_to(parent))
     directories = worker_panes.worker_run_directories(replace(record, rows=rows))
     detached = _worker_detached_work(record, directories, directories.by_worker)
     observed = _read_workers(next(row for row in record.rows if row.id == parent), record,
@@ -4679,13 +4675,13 @@ def main(arguments: list[str] | None = None) -> int:
                 return ExitCode.OK
             if row is not None:
                 owner = record.parent_of(row)
-                if owner is not None and owner.kind in ("unit", "showrunner") and args.command == "end":
+                if owner is not None and base_kind(owner.kind) in ("unit", "showrunner") and args.command == "end":
                     return end(owner.id, WorkerName.parse(row.name), expected_worker=row.id)
             else:
                 owner = record.by_id(instance.parent) if isinstance(instance.parent, str) else None
         else:
             owner = record.by_id(StaffId(args.parent)) if args.parent else record.by_current_session(staff.runtime_id())
-        if owner is None or owner.kind not in ("unit", "showrunner"):
+        if owner is None or base_kind(owner.kind) not in ("unit", "showrunner"):
             print("staff: caller: not opened: caller is not a unit or showrunner", file=sys.stderr)
             return ExitCode.REFUSED
         named = worker_admission.find_worker(record, owner.id, args.name) if args.name else None

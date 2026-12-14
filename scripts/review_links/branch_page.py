@@ -25,7 +25,7 @@ from scripts.direct import plan_history
 from scripts.agents import remote
 from scripts.lib import atomic_file, file_lock, origin_deletion, unit_runs
 from scripts.production import session_staff, staff
-from scripts.production.development_roles import is_test_role
+from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.production.production_doc import Refusal
 from scripts.review_links import change_page, console_theme, page_frame, review_link
 from scripts.review_links import staff_names
@@ -248,7 +248,7 @@ def recorded_branches(roots: tuple[Path, ...], resolver: session_staff.RowResolv
             started = float(stamp) if isinstance(stamp, (int, float)) else 0.0
             if owner.id not in latest or started > latest[owner.id].started_at:
                 latest[owner.id] = LatestUnitBranch(started, branch)
-            if owner.kind != "unit" or staff.worktree_machine(owner) != "natedev":
+            if base_kind(owner.kind) != "unit" or staff.worktree_machine(owner) != "natedev":
                 continue
             directory = event.get("working_dir", event.get("worktree", ""))
             if isinstance(directory, str) and Path(directory).is_absolute():
@@ -360,7 +360,7 @@ def list_branches(repository: Path, record: staff.StaffSnapshot,
     active_branches: dict[str, ActiveUnitBranch] = {}
     for row in record.rows:
         # A producer's worktree is its launch folder; it holds no branch of this repository.
-        if row.kind != "producer" and isinstance(row.worktree, staff.PresentWorktree):
+        if base_kind(row.kind) != "producer" and isinstance(row.worktree, staff.PresentWorktree):
             tree = row.worktree
             if tree.machine == "natedev" and tree.path in scope.registered:
                 active_branch = scope.registered[tree.path]
@@ -586,7 +586,7 @@ def submit(page: BranchPage, body: str) -> BranchDeletion:
         with file_lock.exclusive(root / (KEPT + ".lock")):
             kept = kept_branches() | unchecked
             atomic_file.write_bytes_atomic(root / KEPT, json.dumps(sorted(kept)).encode("utf-8"), mode=0o600)
-    return BranchDeletion(page, selected, save_delivery=is_test_role(publisher.name))
+    return BranchDeletion(page, selected, save_delivery=is_test_kind(publisher.kind))
 
 
 def delete_selected(deletion: BranchDeletion) -> tuple[DeleteResult, ...]:

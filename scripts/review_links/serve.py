@@ -50,7 +50,7 @@ from scripts.lib.file_lock import exclusive
 from scripts.lib.process_group import run_process_group
 from scripts.lib.user_zone import user_zone
 from scripts.production import change_routing, change_review, investigation, record_store, staff, the_list, tidy_wrapped
-from scripts.production.development_roles import is_test_role
+from scripts.production.development_roles import is_test_kind
 from scripts.review_links import accounts_page, alerts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, investigations_page, list_page, review_items, review_page
 from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, pasted_image, placement_disk, question_record, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
@@ -261,7 +261,7 @@ def owned_document(content: bytes, page: str, actions: tuple[str, ...] = ()) -> 
         members = staff.local_snapshot()
         settings = conf.read_or_repository("console")
         owner = console.page_owner_control(page, settings, members)
-        if isinstance(owner.shown, staff.StaffRow) and is_test_role(owner.shown.name):
+        if isinstance(owner.shown, staff.StaffRow) and is_test_kind(owner.shown.kind):
             members = staff.authority_snapshot()
             owner = console.page_owner_control(page, settings, members)
         if (isinstance(owner.shown, page_frame.NoShownOwner) and owner.recipient is page_frame.OwnerNewItem.UNAVAILABLE
@@ -3040,7 +3040,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 settings = conf.read_or_repository("console") if selected or self.headers.get("X-New-Item-Route") == "producer" else None
                 if selected and settings is not None:
                     owner = review_submissions.page_owner(selected[0], settings, members)
-                    if isinstance(owner, staff.StaffRow) and is_test_role(owner.name):
+                    if isinstance(owner, staff.StaffRow) and is_test_kind(owner.kind):
                         members = staff.authority_snapshot()
                 if self.headers.get("X-New-Item-Route") == "producer":
                     assert settings is not None

@@ -7992,7 +7992,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                     native = staff.native_id(fixture_runtime_id(name))
                     self.session(native, name)
                     identity = staff.StaffId(fixture_runtime_id(f"{name}-staff"))
-                    producer = staff.StaffRow(identity, "producer", name, staff.StaffRoot(), current_session=native)
+                    producer = staff.StaffRow(identity, "test_producer", name, staff.StaffRoot(), current_session=native)
                     write_text_atomic(staff_path, json.dumps({"schema": 2, "rows": [producer.to_json()]}))
                     _ = staff.publish_owner(producer, native, "claude", send.machine(), started_at=at)
                     report = f"Report for {name}."
@@ -11861,7 +11861,7 @@ with open(sys.argv[1], "a") as lock:
         native = staff.native_id(fixture_runtime_id(name))
         identity = staff.StaffId(fixture_runtime_id(f"{name}-staff"))
         self.session(native, name)
-        row = staff.StaffRow(identity, "producer", name, staff.StaffRoot(), current_session=native)
+        row = staff.StaffRow(identity, "test_producer", name, staff.StaffRoot(), current_session=native)
         write_text_atomic(staff_path, json.dumps({"schema": 2, "rows": [row.to_json()]}))
         key = "review:peer-picture"
         args = ["--to", f"staff:{identity}", "--from", "images", "--text", "Keep the border.",
@@ -13804,7 +13804,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                     name = f"{prefix}-showrunner" if test_role else f"legacy-{prefix}"
                     thread = staff.native_id(fixture_runtime_id(f"{prefix}-thread"))
                     identity = staff.StaffId(fixture_runtime_id(f"{prefix}-staff"))
-                    row = staff.StaffRow(identity, "showrunner", name, staff.StaffRoot(), current_session=thread)
+                    row = staff.StaffRow(identity, "test_showrunner", name, staff.StaffRoot(), current_session=thread)
                     write_text_atomic(staff_path, json.dumps({"schema": 2, "rows": [row.to_json()]}))
                     if test_role:
                         _ = staff.publish_owner(row, thread, "codex", send.machine(), started_at=at)
@@ -13865,7 +13865,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         identity = staff.native_id(fixture_runtime_id(f"{prefix}-staff"))
         first = staff.native_id(fixture_runtime_id(f"{prefix}-first"))
         second = staff.native_id(fixture_runtime_id(f"{prefix}-second"))
-        row = staff.StaffRow(identity, "showrunner", f"{prefix}-showrunner", staff.StaffRoot(), current_session=first)
+        row = staff.StaffRow(identity, "test_showrunner", f"{prefix}-showrunner", staff.StaffRoot(), current_session=first)
         key = f"{prefix}-notice"
         options = local_options(["--to", f"staff:{identity}", "--from", "fixture", "--text", "A job stopped.",
                                  "--key", key, "--once-per-key", "--delivery-id", key])

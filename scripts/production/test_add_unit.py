@@ -339,6 +339,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
                 self.assertFalse(self.unit_tree(name).exists())
         self.assertEqual(staff.by_id(member.id), member)
         self.assertEqual(self.herdr_calls(), [])
+        self.production_name = "build-followups"
         for name in ("fixture-control", "pilot-assignment"):
             with self.subTest(name=name):
                 self.prepare_herdr_launch(name, "--standby")
@@ -1199,6 +1200,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
         for name, named in (("alpha", False), ("i1716-00e4a339-5-ordinary", True)):
             with self.subTest(named_sibling=named):
                 if named:
+                    self.use_test_production()
                     self.set_test_accounts()
                     _ = write_registry(self.agent_config, {
                         "production.claude": {"director": "opus:xhigh"},
@@ -1210,7 +1212,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
                 self.assertNotIn("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE", self.pane_environment())
                 self.assertNotIn(member_launch.UNIT_LAUNCH_INTENT_ENV, self.pane_environment())
                 with patch.dict(os.environ, self.env):
-                    row = next(row for row in staff.find(kind="unit") if row.name == name)
+                    row = next(row for row in staff.find(kind="test_unit" if named else "unit") if row.name == name)
                 self.assertEqual(row.code_mode, staff.NoCodeMode())
                 self.assertIsInstance(row.ownership, staff.LegacyOwnership)
 
@@ -1347,6 +1349,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
 
     def test_a_bound_claude_unit_requires_the_bridge_before_staff_admission(self) -> None:
         name = "i1716-00e4a339-5-bridge"
+        self.use_test_production()
         self.set_test_accounts()
         _ = write_registry(self.agent_config, {"roles": {f"unit.{name}.model": "claude:opus:high"}})
         (self.state / "ready").unlink()

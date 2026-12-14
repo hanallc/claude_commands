@@ -2251,7 +2251,7 @@ class HeldForTicketTests(unittest.TestCase):
 
         source = staff.native_id(fixture_runtime_id("phase-handoff-source"))
         destination = staff.native_id(fixture_runtime_id("phase-handoff-destination"))
-        owner = staff.StaffRow(staff.native_id(fixture_runtime_id("phase-handoff-owner")), "unit",
+        owner = staff.StaffRow(staff.native_id(fixture_runtime_id("phase-handoff-owner")), "test_unit",
                               "i1716-gomez-3-berth", staff.StaffRoot(), current_session=source,
                               ownership=staff.RecordedOwnership(1, "claude", "natedev", fenced=True),
                               run=staff.OpenRun(self.session), worktree=staff.PresentWorktree("natedev", self.repo))
@@ -2312,9 +2312,9 @@ class HeldForTicketTests(unittest.TestCase):
         self.assertNotIn("CODEX_THREAD_ID", environment)
         self.assertNotIn("CLAUDE_CODE_SESSION_ID", environment)
         worker_id = staff.native_id(fixture_runtime_id("phase-handoff-worker"))
-        worker = staff.StaffRow(worker_id, "worker", "i1716-gomez-3-worker", staff.ReportsTo(successor.id),
+        worker = staff.StaffRow(worker_id, "test_worker", "i1716-gomez-3-worker", staff.ReportsTo(successor.id),
                                 current_session=worker_id)
-        live_worker = replace(worker, name="live-worker")
+        live_worker = replace(worker, kind="worker", name="live-worker")
         record = staff.StaffSnapshot((successor, worker))
         with (mock.patch.object(staff, "local_snapshot", return_value=record),
               mock.patch.object(staff, "snapshot", return_value=record),
@@ -2388,7 +2388,7 @@ class HeldForTicketTests(unittest.TestCase):
     def test_profile_switch_retries_a_saved_berth_binding_before_releasing_work(self) -> None:
         from scripts.accounts import accounts, moves
         from scripts.agents import restart, stop_resume
-        from scripts.agents.test_set_model import set_fixture_test_route
+        from scripts.accounts.test_role_map import set_fixture_test_route
         from scripts.agents.test_stop_resume import ProfileSwitchPeer, profile_switch_configuration
         from scripts.herdr import herdr, pane_launch
         from scripts.lib import models_registry
@@ -2402,7 +2402,7 @@ class HeldForTicketTests(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(staff, "is_owner", return_value=True))
         _ = staff_file.write_text(json.dumps({"schema": 2, "rows": []}))
         set_fixture_test_route(claude="claude2")
-        parent = fixture_member("showrunner", name="i1716-gomez-3-berth-parent")
+        parent = fixture_member("test_showrunner", name="i1716-gomez-3-berth-parent")
         unit = fixture_unit_location(parent, "i1716-gomez-3-berth-director", self.repo)
         unit = staff.set_home(unit.id, staff.SessionHome(self.root / ".claude2"))
         unit = staff.publish_owner(unit, unit.current_session, "claude", "natedev",

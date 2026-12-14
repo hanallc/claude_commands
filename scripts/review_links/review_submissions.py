@@ -56,6 +56,7 @@ from scripts.review_links.list_draft import (
     ListAssignmentNotice as ListAssignmentNotice, ListDraftClaim as ListDraftClaim,
     ListDraftOrigin as ListDraftOrigin, NewItemDraft as NewItemDraft, NoNewItemDraft as NoNewItemDraft,
 )
+from scripts.production.development_roles import base_kind, is_test_kind, staff_kind
 
 DRAFT_ID = re.compile(r"r2-[0-9a-f]{32}")
 BROWSER_DRAFT_ID = re.compile(r"r6-[0-9a-f]{32}")
@@ -1468,12 +1469,13 @@ def _list_filing_producer(member: staff.StaffRow, members: staff.StaffSnapshot
         return ListFilingUnavailable(f"Cannot read the producer map at {config.source}: {config.settings.reason}")
 
     keys = {key.lower(): key for key in config.settings}
-    producers = {row.id: row for row in staff.active(members, "producer")}
+    producer_kind = staff_kind("producer", test=is_test_kind(member.kind))
+    producers = {row.id: row for row in staff.active(members, producer_kind)}
     for candidate in investigation.owner_chain(member.id, members):
         holder = members.by_id(candidate)
         if holder is None:
             continue
-        if holder.kind == "producer":
+        if base_kind(holder.kind) == "producer":
             if candidate in producers:
                 return producers[candidate]
             break
@@ -1516,7 +1518,7 @@ def _plan_list_filing(filing: PendingSelectedFiling, recipient: staff.StaffRow,
     route = ListFilingRoute(keeper=keeper.id, owner=recipient.id, producer=producer.id, unit="", source=source)
     if isinstance(author, str):
         route["author"] = author
-    if member.kind == "unit":
+    if base_kind(member.kind) == "unit":
         route["unit_id"] = member.id
     return route
 
@@ -1529,7 +1531,7 @@ def assigned_member(assignment: new_item_dialog.Assignment, recipient: staff.Sta
     if isinstance(assignment, new_item_dialog.ProducerAssigns) or assignment.id == recipient.id:
         return recipient
     row = members.rows_by_id.get(assignment.id)
-    if row is None or row.kind not in producer_map.ASSIGNEE_KINDS or not _page_owner_is_active(row, members):
+    if row is None or base_kind(row.kind) not in producer_map.ASSIGNEE_KINDS or not _page_owner_is_active(row, members):
         raise SubmissionConflict("The assignee is unavailable. Choose another assignee.")
     return row
 
@@ -1679,7 +1681,7 @@ def pending_submission_moves(root: Path) -> Iterator[Path]:
 
 def _recipient(identity: staff.StaffId, members: staff.StaffSnapshot) -> staff.StaffRow:
     row = members.by_id(identity)
-    if row is None or row.kind not in ("showrunner", "producer"):
+    if row is None or base_kind(row.kind) not in ("showrunner", "producer"):
         raise SubmissionError("Select a showrunner or producer.")
     return row
 
@@ -1707,14 +1709,14 @@ def _document_is_active(row: staff.StaffRow) -> bool:
     if isinstance(row.doc, staff.WrappedDoc) or isinstance(row.worktree, staff.RemovedWorktree):
         return False
     if isinstance(row.doc, staff.LiveDoc):
-        if row.kind == "producer" and row.doc.path.is_dir():
+        if base_kind(row.kind) == "producer" and row.doc.path.is_dir():
             return True
         lines = row.doc.path.read_text(encoding="utf-8").splitlines()
         status = next((line for line in lines if line.startswith("> **Status:")), "")
-        if row.kind == "showrunner":
+        if base_kind(row.kind) == "showrunner":
             return status.startswith("> **Status: PRODUCTION — running.**")
         return not status.startswith(WRAPPED)
-    return row.kind == "producer"
+    return base_kind(row.kind) == "producer"
 
 
 def _has_remote_document(row: staff.StaffRow) -> bool:
@@ -1730,7 +1732,7 @@ def sent_question_scope(owner: staff.StaffId, members: staff.StaffSnapshot) -> u
 
 
 def _submission_owner_is_active(row: staff.StaffRow, members: staff.StaffSnapshot) -> bool:
-    if row.kind == "producer" and (row.id in members.pending_retire or isinstance(row.exited, staff.Exited)):
+    if base_kind(row.kind) == "producer" and (row.id in members.pending_retire or isinstance(row.exited, staff.Exited)):
         return False
     if _has_remote_document(row):
         return (isinstance(row.doc, staff.LiveDoc) and not isinstance(row.worktree, staff.RemovedWorktree)
@@ -1766,7 +1768,7 @@ def _page_owner_is_active(row: staff.StaffRow, members: staff.StaffSnapshot) -> 
     return (not row.awaits_legacy_removal and row.id not in members.pending_retire
             and not isinstance(row.exited, staff.Exited)
             and not isinstance(row.doc, staff.WrappedDoc) and not isinstance(row.worktree, staff.RemovedWorktree)
-            and (row.kind != "showrunner" or isinstance(row.doc, staff.LiveDoc)))
+            and (base_kind(row.kind) != "showrunner" or isinstance(row.doc, staff.LiveDoc)))
 
 
 def page_owners(page: str, settings: conf.ConfigRead, members: staff.StaffSnapshot) -> PageOwners:
@@ -1781,7 +1783,8 @@ def page_owners(page: str, settings: conf.ConfigRead, members: staff.StaffSnapsh
     label = values.get(label_key) or label_page.replace("_", " ").title()
     route = _page_owner_route(label, designated, default, members)
     shown = page_frame.owner_row(members, designated) if designated in members.rows_by_id else None
-    if shown is not None and shown.kind in ("unit", "showrunner", "producer") and _page_owner_is_active(shown, members):
+    if (shown is not None and base_kind(shown.kind) in ("unit", "showrunner", "producer")
+            and _page_owner_is_active(shown, members)):
         return PageOwners(shown, route)
     return PageOwners(route.row if isinstance(route, PageOwnerRoute) else route, route)
 
@@ -1808,7 +1811,7 @@ def _page_owner_route(label: str, designated: staff.StaffId, default: staff.Staf
                 return PageOwnerRoute(row, f"(why {row.name}? because {cause}!)")
             skipped = members.by_id(candidate)
             if (identity == designated and skipped is not None
-                    and (skipped.kind == "showrunner" or skipped.kind == "producer" and allow_producer)):
+                    and (base_kind(skipped.kind) == "showrunner" or base_kind(skipped.kind) == "producer" and allow_producer)):
                 missed.append(skipped)
     return PageOwnerUnavailable()
 
@@ -1844,7 +1847,7 @@ def _available_page_owner(identity: staff.StaffId, members: staff.StaffSnapshot,
                           allow_producer: bool) -> staff.StaffRow | PageOwnerUnavailable:
     row = page_frame.owner_row(members, identity) if identity in members.rows_by_id else None
     if row is not None and _page_owner_is_active(row, members) and (
-            row.kind == "showrunner" or row.kind == "producer" and allow_producer):
+            base_kind(row.kind) == "showrunner" or base_kind(row.kind) == "producer" and allow_producer):
         return row
     return PageOwnerUnavailable()
 
@@ -1863,7 +1866,7 @@ def _send_recipient(address: SubmissionAddress, page: str, members: staff.StaffS
             raise SubmissionConflict("The List owner is unavailable. Open New item again.")
     elif choice in (new_item_dialog.PageRecipient.SELECTED, new_item_dialog.PageRecipient.PRODUCER):
         row = selected_recipient(identity, members)
-        if choice == new_item_dialog.PageRecipient.PRODUCER and row.kind != "producer":
+        if choice == new_item_dialog.PageRecipient.PRODUCER and base_kind(row.kind) != "producer":
             raise SubmissionError("Pick a producer.")
         return row
     elif page and not new_item_dialog.is_list_submission_page(page):
@@ -1884,7 +1887,7 @@ def selected_recipient(identity: staff.StaffId, members: staff.StaffSnapshot) ->
 def require_available_recipient(row: staff.StaffRow, members: staff.StaffSnapshot) -> None:
     """Check availability for a selected recipient or a CLI unit owner."""
     if (row.id not in members.rows_by_id or not _page_owner_is_active(row, members)
-            or (not (row.kind == "unit" and isinstance(row.doc, staff.DocUnfilled))
+            or (not (base_kind(row.kind) == "unit" and isinstance(row.doc, staff.DocUnfilled))
                 and not _submission_owner_is_active(row, members))):
         raise SubmissionConflict(f"{row.name} is unavailable. Choose another recipient.")
 
@@ -1893,7 +1896,7 @@ def _active_recipient(identity: staff.StaffId, members: staff.StaffSnapshot) -> 
     row = _recipient(identity, members)
     for candidate in investigation.owner_chain(identity, members):
         member = members.rows_by_id.get(candidate)
-        if member is None or member.kind not in ("showrunner", "producer"):
+        if member is None or base_kind(member.kind) not in ("showrunner", "producer"):
             continue
         if _submission_owner_is_active(member, members):
             return member
@@ -1937,7 +1940,7 @@ def proposal_folder(recipient: staff.StaffRow, members: staff.StaffSnapshot) -> 
             raise _UnreadableOwnerDocument(recipient, recipient.doc.path, error, members) from error
         if folder is not None:
             return folder
-    if recipient.kind == "producer":
+    if base_kind(recipient.kind) == "producer":
         return record_store.state_root() / recipient.id / "proposals"
     return NoNativeFolder(SubmissionKind.PROPOSAL)
 
@@ -1956,7 +1959,8 @@ def _recipient_choices(members: staff.StaffSnapshot, *,
                        owner: staff.StaffRow | PageOwnerUnavailable = _NO_PAGE_OWNER
                        ) -> Iterable[staff.StaffRow]:
     producer = list_producer(conf.read_or_repository("console"), members)
-    for row in (*staff.active(members, "showrunner"), *staff.active(members, "producer")):
+    explicit = (owner,) if isinstance(owner, staff.StaffRow) and is_test_kind(owner.kind) else ()
+    for row in (*staff.active(members, "showrunner"), *staff.active(members, "producer"), *explicit):
         try:
             if _is_recipient_choice(row, members, owner=owner, producer=producer):
                 yield row
@@ -1995,6 +1999,12 @@ def new_item_routing(page: str, settings: conf.ConfigRead, members: staff.StaffS
     label_key = f"page.{page}.label"
     values = settings.values(key, label_key) if page and page != "list" else {}
     designated = staff.StaffId(values.get(key, ""))
+    member = members.by_id(designated)
+    if member is not None and is_test_kind(member.kind) and _page_owner_is_active(member, members):
+        if member.kind == "test_producer":
+            producers[member.id] = member
+        elif member.kind in ("test_showrunner", "test_unit"):
+            assignees[member.id] = member
     producer = producers.get(designated)
     owner = assignees.get(designated) or producer
     if producer is not None:
@@ -2003,6 +2013,8 @@ def new_item_routing(page: str, settings: conf.ConfigRead, members: staff.StaffS
         mapped = _list_filing_producer(owner, members)
         if isinstance(mapped, staff.StaffRow):
             producer = producers.get(mapped.id)
+            if producer is None and is_test_kind(owner.kind) and mapped.kind == "test_producer":
+                producers[mapped.id] = producer = mapped
     reason = ""
     row_reason = ""
     if owner is not None and producer is not None:
@@ -2050,7 +2062,7 @@ def _file(kind: SubmissionKind, recipient: staff.StaffRow, title: str, words: st
     match kind:
         case SubmissionKind.QUESTION:
             outgoing = update_registration.QuestionFromReview(words, why, details, before_write)
-            if recipient.kind == "showrunner" and _has_remote_document(recipient):
+            if base_kind(recipient.kind) == "showrunner" and _has_remote_document(recipient):
                 return _file_question_for_remote_owner(recipient, title, members, outgoing)
             identities = update_registration.QuestionStaff.for_record(members)
             scope = update_registration.question_scope(recipient, members)
@@ -2914,7 +2926,7 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
             assert current is not None
             recipient = lookup.recipient
             assert recipient is not None
-            if isinstance(initial_delivery, InitialDelivery) and recipient.kind != "producer":
+            if isinstance(initial_delivery, InitialDelivery) and base_kind(recipient.kind) != "producer":
                 # A pending record can resume with its original recipient and payload.
                 if (not isinstance(hint, (PendingFiling, NativeSubmissionDestination))
                         or not (folder / "pending.json").is_file()
@@ -2930,7 +2942,7 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
                 if isinstance(initial_delivery, InitialDelivery):
                     source = (initial_delivery.command_source(notice) if isinstance(notice, new_item_dialog.SubmissionNotice)
                               and notice.from_command else "nate via New item")
-                    unit = member.name if member.kind == "unit" else ""
+                    unit = member.name if base_kind(member.kind) == "unit" else ""
                     author = initial_delivery.author
                     route = _plan_producer_filing(PendingProducerFiling(
                         member.id, recipient.id, unit, source, author.id if isinstance(author, staff.StaffRow) else author), current)

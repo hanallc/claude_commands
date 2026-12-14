@@ -51,9 +51,11 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
             "same-foreground": ("pilot-terminal", False),
             "replacement-foreground": ("", True),
         }
+        from scripts.production.staff_test_support import use_test_tree
+
         parent = staff.by_path("top")
         assert parent is not None
-        _ = staff.rename(parent.id, prefix + "-parent")
+        _ = staff.rename(use_test_tree(parent).id, prefix + "-parent")
         home, _, _ = write_pilot_account(self.env)
 
         def pilot_login(directory: Path | None = None) -> str | None:
@@ -803,7 +805,7 @@ class AddUnitRerunTests(AddUnitTestCase):
         assert owner is not None
         self.assertEqual((owner.current_session, owner.home, owner.ownership),
                          (identity, staff.SessionHome(pilot.account_home), staff.RecordedOwnership(1, "codex", "natedev")))
-        self.assertEqual([row for row in staff.find(kind="unit") if row.name == pilot.name], [owner])
+        self.assertEqual([row for row in staff.find(kind="test_unit") if row.name == pilot.name], [owner])
         self.assertEqual(self.git("--git-dir", str(pilot.remote), "rev-parse", "main"), commit)
         self.assertFalse(opening.exists())
         self.assertFalse(intent.exists())
@@ -846,7 +848,9 @@ class AddUnitRerunTests(AddUnitTestCase):
     def assert_pilot_acknowledgment(self, pilot_name: str) -> None:
         with ExitStack() as scope:
             fixture = set_up_fixture(scope.callback, AssignLauncherFixture())
-            unit = fixture.native.fixture.parent
+            from scripts.production.staff_test_support import use_test_tree
+
+            unit = use_test_tree(fixture.native.fixture.parent)
             prior_parent = staff.local_snapshot().parent_of(unit)
             assert prior_parent is not None
             parent = staff.rename(prior_parent.id, pilot_name + "-parent")

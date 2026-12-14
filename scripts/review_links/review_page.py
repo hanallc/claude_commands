@@ -875,15 +875,15 @@ def list_destination(item: ReviewItem) -> investigation.ListDestination | invest
 
 def refresh_card_owner(root: Path, snapshot: ReviewSnapshot, key: str) -> ReviewSnapshot:
     """Reload a test card and its owner when the user opens it."""
-    from scripts.production.development_roles import is_test_role
+    from scripts.production.development_roles import is_test_kind
 
     item = snapshot.records.get(key)
-    if item is None or not any(is_test_role(row.name) for row in snapshot.members.rows):
+    if item is None or not any(is_test_kind(row.kind) for row in snapshot.members.rows):
         return snapshot
     recipients = review_action_recipients(item, snapshot.members)
     identities = {item.owner, *(identity for route in recipients.values() for identity in route)}
     test_ids = {identity for identity in identities
-                if (row := snapshot.members.by_id(identity)) is not None and is_test_role(row.name)}
+                if (row := snapshot.members.by_id(identity)) is not None and is_test_kind(row.kind)}
     if not test_ids:
         return snapshot
     members = staff.authority_snapshot()

@@ -70,7 +70,8 @@ class DemoteShowrunnerTests(StaffTestCase):
 
     @cached_property
     def worker(self) -> staff.StaffRow:
-        return fixture_member("worker", name=f"i1716-{uuid4().hex}-3-impl", parent=self.child.id)
+        name = f"{self.child_name}-impl" if self.child.kind == "test_showrunner" else "impl"
+        return fixture_member(staff.admission_kind("worker", name), name=name, parent=self.child.id)
 
     @cached_property
     def claude(self) -> unit_lookup.LiveClaude:
@@ -83,7 +84,7 @@ class DemoteShowrunnerTests(StaffTestCase):
 
     @override
     def setUp(self) -> None:
-        from scripts.agents.test_set_model import set_fixture_test_route
+        from scripts.accounts.test_role_map import set_fixture_test_route
         from scripts.production.staff_test_support import private_publication_peer
 
         super().setUp()
@@ -148,7 +149,7 @@ class DemoteShowrunnerTests(StaffTestCase):
 
     def session_labels(self, *, record: staff.StaffSnapshot) -> session_staff.SessionLabelObservations:
         row = record.by_id(self.child.id)
-        return session_staff.SessionLabelObservations((self.marked,) if row is not None and row.kind == "showrunner" else ())
+        return session_staff.SessionLabelObservations((self.marked,) if row is not None and row.kind in ("showrunner", "test_showrunner") else ())
 
     def retired_unit(self, name: str, branch: str) -> staff.StaffRow:
         tree = self.root / name
@@ -188,7 +189,8 @@ class DemoteShowrunnerTests(StaffTestCase):
                                "--resume", self.child.current_session, "--cwd", str(self.child_tree),
                                "--config-dir", str(self.root / "units-account"),
                                *(["--port", str(self.port.number)] if isinstance(self.port, unit_config.AppPort) else [])])
-        self.assertEqual(staff.by_id(self.child.id), replace(self.child, kind="unit", parent=staff.ReportsTo(self.parent.id),
+        self.assertEqual(staff.by_id(self.child.id), replace(self.child, kind="test_unit" if self.child.kind == "test_showrunner" else "unit",
+                         parent=staff.ReportsTo(self.parent.id),
                          unit_type=staff.UnitDetails(self.unit_type),
                          showrunner_log=staff.SHOWRUNNER_LOG_UNFILLED,
                          doc=staff.DOC_UNFILLED, worktree=staff.PresentWorktree(remote.local_machine(), self.child_tree)))
@@ -1042,7 +1044,8 @@ class ProfileDemotionTests(unittest.TestCase):
                 children = tuple(case.retired_unit(name, "missing-" + name) for name in names)
                 neighbor = fixture_member("showrunner", name=case.child_name + "-neighbor")
                 namesake = fixture_member("unit", name=names[0], parent=neighbor.id)
-                control = fixture_member("unit", name="retained-control", parent=neighbor.id)
+                live_neighbor = fixture_member("showrunner", name="fixture-live-neighbor")
+                control = fixture_member("unit", name="retained-control", parent=live_neighbor.id)
                 old_keys = tuple(f"unit.{case.child_name}/{name}.model" for name in names)
                 new_keys = tuple(f"unit.{case.parent_name}/{name}.model" for name in names)
                 neighbor_key = f"unit.{neighbor.name}/{names[0]}.model"
@@ -1054,7 +1057,7 @@ class ProfileDemotionTests(unittest.TestCase):
                     for key, value in zip(old_keys, triples, strict=True):
                         baseline += f"{key}={value}\n"
                 baseline += f"{neighbor_key}=claude:opus:low\n{worker_key}=codex:sol:medium\n"
-                baseline += f"unit.{neighbor.name}/{control.name}.model=claude:sonnet:high\n"
+                baseline += f"unit.{live_neighbor.name}/{control.name}.model=claude:sonnet:high\n"
                 if stop_at == "collision":
                     baseline += f"{new_keys[1]}=claude:opus:high\n"
                 write_text_atomic(models, baseline)
@@ -1218,7 +1221,7 @@ class ProfileDemotionTests(unittest.TestCase):
             with self.subTest(named=named), self.fixture(named=named) as case:
                 name = f"{case.parent_name}-promoted"
                 candidate = fixture_member("unit", name=name, parent=case.parent.id)
-                worker = fixture_member("worker", name="review", parent=candidate.id)
+                worker = fixture_member("test_worker" if named else "worker", name=f"{name}-review", parent=candidate.id)
                 path = models_registry.registry_path()
                 old, new = f"unit.{case.parent_name}/{name}.model", f"showrunner.{name}.model"
                 value = "claude:sonnet:medium"
@@ -1227,7 +1230,7 @@ class ProfileDemotionTests(unittest.TestCase):
                 doc = staff.LiveDoc("natedev", case.root / "promoted.md")
                 with case.machine("mac"):
                     promoted = staff.promote_unit(candidate.id, name=name, parent=case.parent.id, doc=doc)
-                self.assertEqual(promoted, replace(candidate, kind="showrunner", doc=doc, unit_type=staff.NotUnit()))
+                self.assertEqual(promoted, replace(candidate, kind="test_showrunner" if named else "showrunner", doc=doc, unit_type=staff.NotUnit()))
                 self.assertEqual(staff.by_id(candidate.id), promoted)
                 self.assertEqual(staff.by_id(worker.id), worker)
                 if named:

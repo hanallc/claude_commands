@@ -23,7 +23,7 @@ from scripts.lib import agent_program, conf, models_registry, nix_env, session_f
 from scripts.lib.transcripts import open_transcript
 from scripts.message import send_result, session_send, sessions
 from scripts.production import staff, worker_admission
-from scripts.production.development_roles import is_test_role
+from scripts.production.development_roles import is_test_kind, is_test_role
 from scripts.usage import agents_log
 
 
@@ -51,6 +51,7 @@ class PreparedClaudeLaunch:
     loaded: nix_env.Loaded | nix_env.NoEnvrc
     compact_window: tuple[str, ...]
     role: staff.KnownWorkerRole | staff.WorkerRoleUnknown = field(default_factory=staff.WorkerRoleUnknown)
+    test_role: bool = False
 
 
 class ClaudeLaunchPreparation(Enum):
@@ -163,14 +164,19 @@ def _prepare_launch(turn: ClaudeTurn, environment: dict[str, str], *,
     model = ""
     configuration: models_registry.LaunchModelConfiguration | models_registry.FreshLaunchConfiguration = (
         models_registry.FRESH_LAUNCH_CONFIGURATION)
-    test_role = is_test_role(turn.name)
     try:
+        if isinstance(member, str):
+            try:
+                found = staff.local_snapshot().by_id(member)
+            except staff.StaffAbsent:
+                found = None
+            if found is not None and is_test_kind(found.kind):
+                member = found
+            test_role = is_test_kind(found.kind) if found is not None else is_test_role(turn.name)
+        else:
+            test_role = is_test_kind(member.kind) if isinstance(member, staff.StaffRow) else is_test_role(turn.name)
         if isinstance(role, staff.KnownWorkerRole):
             configuration = models_registry.launch_snapshot(environment)
-            if isinstance(member, str) and test_role:
-                row = staff.local_snapshot().by_id(member)
-                if row is not None and is_test_role(row.name):
-                    member = row
             configured = member_launch.worker_launch(role.value, "claude", member=member, name=turn.name,
                                                      configuration=configuration)
             label = configured.account.label
@@ -213,7 +219,7 @@ def _prepare_launch(turn: ClaudeTurn, environment: dict[str, str], *,
     window = models_registry.compact_window_arguments(
         "worker", configuration=configuration, instance=turn.staff_id,
         worker_kind=role.value if isinstance(role, staff.KnownWorkerRole) else "")
-    return PreparedClaudeLaunch(model, environment, loaded, tuple(window), role)
+    return PreparedClaudeLaunch(model, environment, loaded, tuple(window), role, test_role)
 
 
 def prepare_launch(turn: ClaudeTurn) -> PreparedClaudeLaunch | NotDelivered:
@@ -239,7 +245,7 @@ def _start(turn: ClaudeTurn, binary: str, environment: dict[str, str],
     settings.update({name: "" for name in environment if name not in loaded.env and name != "CONF_DIR"})
     settings.update({name: environment.get(name, "") for name in
                      ("UNIT_RUN_DIR", "UNIT_TEAM_ROLE", "MODELS_CONFIG_FILE")})
-    if isinstance(prepared.role, staff.KnownWorkerRole) or is_test_role(turn.name):
+    if isinstance(prepared.role, staff.KnownWorkerRole) or prepared.test_role:
         for name in accounts.ACCOUNT_LAUNCH_VARIABLES:
             _ = settings.pop(name, None)
     else:

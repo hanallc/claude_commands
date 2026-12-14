@@ -15,6 +15,7 @@ from scripts.lib import unit_runs
 from scripts.message.owner_role import OWNER_NOT_RECORDED as OWNER_NOT_RECORDED, OwnerRole as OwnerRole
 from scripts.message.sessions import SessionRecord, running_sessions
 from scripts.lib.user_zone import user_zone_name
+from scripts.production.development_roles import base_kind
 
 
 @dataclass(frozen=True)
@@ -327,7 +328,7 @@ def production_places(
         if identity in ledger_workers or not isinstance(row.parent, staff.ReportsTo):
             continue
         parent = record.by_id(row.parent.id)
-        if parent is None or parent.kind != "showrunner":
+        if parent is None or base_kind(parent.kind) != "showrunner":
             problem(diagnostics.problems, row.name, "the staff parent is unavailable")
             continue
         if isinstance(parent.doc, staff.WrappedDoc):
@@ -415,14 +416,14 @@ def recorded_member_labels(record: staff.StaffSnapshot, member: staff.StaffRow) 
     """Use the staff record to label a member, including a member with no current session."""
     showrunner: ShowrunnerRelationship = NoShowrunner()
     director: DirectorRelationship = NoDirector()
-    if member.kind == "showrunner":
+    if base_kind(member.kind) == "showrunner":
         showrunner = RunsProduction(member.name)
-    elif member.kind == "unit":
+    elif base_kind(member.kind) == "unit":
         director = DirectsUnit(member.name)
         parent = record.parent_of(member)
-        if parent is not None and parent.kind == "showrunner":
+        if parent is not None and base_kind(parent.kind) == "showrunner":
             showrunner = ProductionWithoutRunningShowrunner(parent.name)
-    elif member.kind == "worker":
+    elif base_kind(member.kind) == "worker":
         director, showrunner = staff_relationships(record, member, {}, {})
     return make_labels(member.name, showrunner, director)
 
@@ -481,7 +482,7 @@ def staff_relationships(membership: staff.StaffSnapshot, member: staff.StaffRow,
     parent = membership.parent_of(member)
     if parent is None:
         return NoDirector(), NoShowrunner()
-    if parent.kind == "showrunner":
+    if base_kind(parent.kind) == "showrunner":
         return NoDirector(), UnderShowrunner(parent.name, names.get(parent.current_session, parent.name),
                                              f"session:{parent.current_session}")
     director: DirectorRelationship = (UnderDirector(parent.name, names[parent.current_session],
