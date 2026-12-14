@@ -54,6 +54,7 @@ from scripts.lint.memory_test_support import write_config_fixture as write_confi
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_pressure_reading
 from scripts.lint import memory_admit as gate
 from scripts.production import gate as production_gate
+from scripts.production import staff
 from scripts.production.gate_routes import ALL_MODULES, GateJobResult, GuestGateBlocked, ModuleCoverage, RecordSelection, SuiteMode
 from scripts.message.unit_labels import UnitLabels
 from scripts.lib import atomic_file, conf, free_space, process_start
@@ -3525,6 +3526,20 @@ class PlacementTests(unittest.TestCase):
                         recipient, message = cast(tuple[str, str], sent.call_args.args)
                         self.assertEqual(recipient, f"session:{head.identity.session_id}")
                         self.assertIn("has not asked the queue since", message)
+
+    def test_the_no_client_notice_reaches_a_staff_member_by_its_staff_address(self) -> None:
+        # A Codex worker's thread id is no Claude conversation, so a session address failed for it.
+        session = "01a243b8-ac30-7563-a149-efae870a0e1a"
+        def members(member: mock.NonCallableMock | None) -> mock.NonCallableMock:
+            return mock.NonCallableMock(spec=staff.StaffSnapshot, **{"by_member_reference.return_value": member})
+
+        cases: tuple[tuple[str, object, str], ...] = (
+            ("staff member", members(mock.NonCallableMock(id="worker-port")), "staff:worker-port"),
+            ("no staff row", members(None), f"session:{session}"),
+            ("staff unreadable", staff.StaffUnreadable("fixture"), f"session:{session}"))
+        for name, snapshot, address in cases:
+            with self.subTest(name), mock.patch.object(records, "queue_staff", return_value=snapshot):
+                self.assertEqual(service.run_owner_address(session), address)
 
     def test_a_service_reload_does_not_restart_the_silent_time_of_a_stopped_client(self) -> None:
         # The head's client asks at 0 and then stops. Times are in estimate refresh times (List 1188).
