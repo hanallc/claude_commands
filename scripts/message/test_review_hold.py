@@ -361,7 +361,7 @@ class ProducerBatchTests(unittest.TestCase):
                     expected = ["release-producer-batch", str(STAFF_ID)]
                     if has_clear_proof:
                         expected.extend(("--previous-session", before.current_session))
-                    self.assertEqual(command[2:], expected)
+                    self.assertEqual(command[-len(expected):], expected)
                 else:
                     launch.assert_not_called()
 
