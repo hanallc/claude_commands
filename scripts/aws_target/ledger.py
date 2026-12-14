@@ -5569,7 +5569,8 @@ class CostLedger:
                     *, launch_index: _LaunchIndex | None = None, memory: _GatePricing | None = None,
                     publish_index: bool = False, keep_closed_spot: bool = False,
                     settled_spend_days: frozenset[int] = _NO_SETTLED_UTC_DAYS,
-                    known_launches: Mapping[str, _GateLaunch] | None = None) -> None:
+                    known_launches: Mapping[str, _GateLaunch] | None = None,
+                    price_settings: _GatePriceSettings | None = None) -> None:
         if launch_index is None:
             reader = GateSpendingReader(self.directory)
             history = reader.read_pricing_launch_history() if publish_index else reader.read_launch_history()
@@ -5577,13 +5578,9 @@ class CostLedger:
         launches = (launch_index.rows.select(row.attempt for row in state.gate_reservations)
                     if known_launches is None else known_launches)
         gate_counts = launch_index.counts
-        needs_root = (any(isinstance(row.state, GateTerminated) for row in state.gate_reservations)
-                      and any(row.usage_type.endswith('EBS:VolumeUsage.gp3') and row.quantity > 0
-                              for reading in readings for row in reading.usage_types))
-        configuration = aws_machines.read_configuration() if needs_root or any(
-            not row.region for row in state.gate_reservations) else None
-        configured_regions = configuration.words('regions') if configuration is not None else ()
-        root_gib = configuration.whole('root_gib') if configuration is not None and needs_root else 0
+        price_settings = price_settings or _gate_price_settings(state.gate_reservations, readings)
+        configured_regions = price_settings.regions or ()
+        root_gib = price_settings.root_gib or 0
         keep_closed_spot = keep_closed_spot or state.gate_start_record is not None
         if memory is not None:
             memory.select_pricing_inputs(readings, now, gate_counts, configured_regions, root_gib,
@@ -7340,6 +7337,23 @@ def _spending_versions_match(versions: Iterable[tuple[Path, _SpendingFileVersion
 
 
 @dataclass(frozen=True)
+class _GateHistoryVersion:
+    path: Path
+    database: _SpendingFileVersion | _SpendingFileMissing
+    wal: _SpendingFileVersion | _SpendingFileMissing
+
+    @classmethod
+    def read(cls, path: Path) -> _GateHistoryVersion:
+        resolved = path.resolve()
+        database = _spending_file_version(resolved)
+        wal = _spending_file_version(resolved.with_name(resolved.name + '-wal'))
+        # SQLite can create an empty WAL during a read.
+        if isinstance(wal, _SpendingFileVersion) and wal.size == 0:
+            wal = _SpendingFileMissing()
+        return cls(resolved, database, wal)
+
+
+@dataclass(frozen=True)
 class _SpendingFileRead[Value]:
     """The value read at one file version."""
     version: _SpendingFileVersion
@@ -7356,6 +7370,29 @@ def _read_spending_bytes(path: Path, version: _SpendingFileVersion) -> bytes:
         if _SpendingFileVersion.from_stat(os.fstat(stream.fileno())) == version:
             return content
     raise SpendingInputsChanged(f'{path.name} changed during the spending check')
+
+
+@dataclass(frozen=True)
+class _GatePriceSettings:
+    regions: tuple[str, ...] | None = None
+    root_gib: int | None = None
+
+    @classmethod
+    def read(cls, needs_root: bool) -> _GatePriceSettings:
+        configuration = aws_machines.read_configuration()
+        return cls(configuration.words('regions'), configuration.whole('root_gib') if needs_root else None)
+
+    def current(self) -> _GatePriceSettings:
+        return self if self.regions is None else self.read(self.root_gib is not None)
+
+
+def _gate_price_settings(bookings: Sequence[GateReservation], readings: Sequence[ChargeRead]) -> _GatePriceSettings:
+    needs_root = (any(isinstance(row.state, GateTerminated) for row in bookings)
+                  and any(row.usage_type.endswith('EBS:VolumeUsage.gp3') and row.quantity > 0
+                          for reading in readings for row in reading.usage_types))
+    if needs_root or any(not row.region for row in bookings):
+        return _GatePriceSettings.read(needs_root)
+    return _GatePriceSettings()
 
 
 @dataclass(frozen=True)
@@ -7665,6 +7702,15 @@ class _LaunchStore:
     def has_outcomes(self) -> bool:
         return self.base is None or self.base.outcomes
 
+    def memory_bytes(self) -> int:
+        with self._lock:
+            memory = self._memory
+            if memory is None:
+                return 0
+            pages = cast(int, memory.execute('PRAGMA page_count').fetchone()[0])
+            size = cast(int, memory.execute('PRAGMA page_size').fetchone()[0])
+            return pages * size
+
     def copied_memory(self) -> sqlite3.Connection:
         """Return a new memory database with the rows of this store that are not in the index."""
         memory = sqlite3.connect(':memory:', uri=True, check_same_thread=False)
@@ -7965,7 +8011,7 @@ class _JournalAppend:
         return self.length > 0 and self.tail is None
 
 
-@dataclass(frozen=True, slots=True, eq=False)
+@dataclass(frozen=True, slots=True, weakref_slot=True, eq=False)
 class GateLaunchHistory:
     """One journal version for spending and outcome-time reports. Rows stay in the journal and the index."""
 
@@ -8418,6 +8464,7 @@ class _GateLaunchCache(local):
 
 
 _gate_launch_cache = _GateLaunchCache()
+_AVAILABILITY_JOURNAL_CACHE_BYTES = 4 * 1024**2
 
 
 @dataclass(frozen=True)
@@ -8442,6 +8489,7 @@ class _AvailabilityTotals:
     until: int
     periods: tuple[_ReservationPeriod, ...]
     settings: SpendingSettings
+    price_settings: _GatePriceSettings
 
     def matches(self, request: GateReservation) -> bool:
         shift = request.at - self.request.at
@@ -8503,8 +8551,7 @@ class GateSpendingReader:
         self._ledger_rows: _LedgerRows = _LedgerRows()
         self._charge_files: dict[Path, _SpendingFileRead[_ChargeFileRead]] = {}
         self._pricing: _GatePricing = _GatePricing()
-        self._availability_totals: tuple[_GateStartInputs, _SpendingFileVersion | _SpendingFileMissing,
-                                         _AvailabilityTotals] | None = None
+        self._availability_totals: tuple[_GateStartInputs, _GateHistoryVersion, _AvailabilityTotals] | None = None
 
     @contextmanager
     def locked_snapshot(self) -> Generator[GateSpendingSnapshot]:
@@ -8529,6 +8576,8 @@ class GateSpendingReader:
                     record = _GateStartRecord.decode(document)
                     state = LedgerEvidence(gate_reservations=[row.reservation for row in record.bookings],
                                            gate_quota_refusals=list(record.quota_refusals))
+                    if self._start_record is None:
+                        self._ledger_rows = _LedgerRows()
                     if self._start_record is None or self._start_record.epoch != record.epoch:
                         self._pricing.closed.clear()
                     self._start_record = record
@@ -8560,6 +8609,13 @@ class GateSpendingReader:
         """Read the journal without publishing its index."""
         saved = self._read_launch_history()
         return saved.value if isinstance(saved, _SpendingFileRead) else _EMPTY_GATE_HISTORY
+
+    def trim_availability_launch_cache(self) -> None:
+        """Release a large tail when the disk index has not kept pace with appends."""
+        path = self._book.launch_history_path.absolute()
+        saved = _gate_launch_cache.versions.get(path)
+        if saved is not None and saved.history.value.records.store.memory_bytes() > _AVAILABILITY_JOURNAL_CACHE_BYTES:
+            del _gate_launch_cache.versions[path]
 
     def read_recent_launch_history(self) -> GateLaunchHistory:
         """Read the journal when only the rows from the newest launch on decide the result.
@@ -8764,13 +8820,11 @@ class GateSpendingReader:
         """Price the preview before taking the spending locks to validate it."""
         inputs = self._book.gate_start_inputs(settings_path)
         history = self._book.directory / GATE_BOOKING_HISTORY_NAME
-        history_version = _spending_file_version(history)
-        # The database file alone cannot identify history with an active WAL.
-        wal = history.with_name(history.name + '-wal')
+        history_version = _GateHistoryVersion.read(history)
         saved = self._availability_totals
         snapshot = None
         if (saved is not None and saved[:2] == (inputs, history_version) and saved[2].matches(request)
-                and isinstance(_spending_file_version(wal), _SpendingFileMissing)):
+                and saved[2].price_settings == saved[2].price_settings.current()):
             projection = _GateBookingProjection(saved[2].reason(), availability_totals=saved[2])
         else:
             self._availability_totals = None
@@ -8779,13 +8833,19 @@ class GateSpendingReader:
         notice_settings = read_settings(settings_path) if projection.breach is not None else None
         with self._spending_locks():
             if (inputs != self._book.gate_start_inputs(settings_path)
-                    or history_version != _spending_file_version(history)):
+                    or history_version != _GateHistoryVersion.read(history)):
+                self._availability_totals = None
                 raise SpendingInputsChanged('Cost files changed during the spending check')
             if projection.breach is not None and notice_settings is not None and snapshot is not None:
                 _ = self._book.save_limit_breach(snapshot.evidence, notice_settings, request.at, projection.breach,
                                                  ledger_locked=True)
-            totals = projection.availability_totals
-            if totals is not None and isinstance(_spending_file_version(wal), _SpendingFileMissing):
+        totals = projection.availability_totals
+        if totals is not None:
+            # Git can supply the pricing settings. Resolve them again outside the locks.
+            if totals.price_settings != totals.price_settings.current():
+                self._availability_totals = None
+                raise SpendingInputsChanged('Cost files changed during the spending check')
+            if isinstance(history_version.wal, _SpendingFileMissing):
                 self._availability_totals = inputs, history_version, totals
         return projection.reason
 
@@ -8882,9 +8942,10 @@ class GateSpendingReader:
             proposed_index = next(index for index, row in enumerate(state.gate_reservations) if row.attempt == request.attempt)
 
         launches = index.rows.select(row.attempt for row in state.gate_reservations) if cache_totals else None
+        price_settings = _gate_price_settings(state.gate_reservations, readings) if cache_totals else None
         self._book.price_gates(state, readings, now, launch_index=index, memory=None if compact_preview else pricing,
-                               keep_closed_spot=record is not None, known_launches=launches)
-        if cache_totals:
+                               keep_closed_spot=record is not None, known_launches=launches, price_settings=price_settings)
+        if price_settings is not None:
             until = (_availability_totals_until(state, settings, now, request, bills, readings)
                      if launches is not None and request.attempt not in launches else request.at + 1)
             periods: list[_ReservationPeriod] = []
@@ -8892,7 +8953,8 @@ class GateSpendingReader:
                                                   daily_limit=request.daily_limit)
             breach = _reservation_limit_breach(amounts, settings, examined=periods)
             return _GateBookingProjection(breach_reason(breach),
-                                          availability_totals=_AvailabilityTotals(request, until, tuple(periods), settings))
+                                          availability_totals=_AvailabilityTotals(request, until, tuple(periods), settings,
+                                                                                  price_settings))
         breach = self._book.priced_reservation_breach(state, settings, now, fixed, readings, complete,
             pricing if record is None else None, daily_limit=request.daily_limit)
         reason = breach_reason(breach)

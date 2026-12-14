@@ -14,6 +14,7 @@ from statistics import median
 import sys
 from threading import local
 from typing import Final, cast
+from weakref import ReferenceType, ref
 
 from scripts.aws_target import config, ledger
 from scripts.aws_target.ledger import gate_vcpus as gate_vcpus
@@ -474,7 +475,7 @@ class GateTiming:
 
 @dataclass(frozen=True)
 class _GateTimingRead:
-    journal: ledger.GateLaunchHistory
+    journal: ReferenceType[ledger.GateLaunchHistory]
     span: tuple[int, int]
     home: str
     timing: GateTiming
@@ -494,10 +495,10 @@ def read_gate_timing(journal: ledger.GateLaunchHistory, now: float, policy: conf
     span = journal.span(start, now)
     home = policy.text('region')
     cached = _gate_timing_cache.latest
-    if cached is not None and cached.journal is journal and cached.span == span and cached.home == home:
+    if cached is not None and cached.journal() is journal and cached.span == span and cached.home == home:
         return cached.timing
     timing = _gate_timing(recorded_gate_outcomes(journal, start, now, home))
-    _gate_timing_cache.latest = _GateTimingRead(journal, span, home, timing)
+    _gate_timing_cache.latest = _GateTimingRead(ref(journal), span, home, timing)
     return timing
 
 
@@ -653,7 +654,7 @@ class PlacementRunHistory:
 @dataclass(frozen=True)
 class _RunHistoryRead:
     """One run history and the journal version and outcome rows that it read."""
-    journal: ledger.GateLaunchHistory
+    journal: ReferenceType[ledger.GateLaunchHistory]
     span: tuple[int, int]
     home: str
     history: GateRunHistory
@@ -701,7 +702,7 @@ def _read_run_history(journal: ledger.GateLaunchHistory, start: datetime, end: d
     since, before = start.timestamp(), end.timestamp()
     span = journal.span(since, before)
     saved = _run_history_cache.last
-    if (saved is not None and saved.journal is journal and saved.span == span and saved.home == home
+    if (saved is not None and saved.journal() is journal and saved.span == span and saved.home == home
             and (saved.outcomes is not None) == page):
         return saved
     outcomes = None
@@ -714,7 +715,7 @@ def _read_run_history(journal: ledger.GateLaunchHistory, start: datetime, end: d
                                             for _, row in ordered), home))
     else:
         history = _window_history(journal, start, end, home)
-    read = _RunHistoryRead(journal, span, home, history, outcomes)
+    read = _RunHistoryRead(ref(journal), span, home, history, outcomes)
     _run_history_cache.last = read
     return read
 
