@@ -1,7 +1,7 @@
 """Cost evidence must survive retries and refuse unsafe spending."""
 from __future__ import annotations
 
-from collections.abc import Callable, Generator, MutableMapping, Sequence
+from collections.abc import Callable, Generator, Iterable, MutableMapping, Sequence
 from contextlib import closing, contextmanager, redirect_stderr
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -3233,6 +3233,65 @@ class LedgerTests(CostFixture):
         with self.assertRaises(ledger.SpendingInputsChanged):
             self.publish_test_reservation(book, reader, snapshot, proposal)
         self.assertIsNone(book.read_gate_booking(proposal.attempt))
+
+    def test_compact_availability_prices_before_it_locks_the_input_versions(self) -> None:
+        now = self.start + 3600
+        self.inventory(self.start)
+        self.observe(self.start, 'terminated')
+        self.costs({'daily_limit_usd': '100', 'monthly_limit_usd': '1000'})
+        request = ledger.GateReservation('preview', now, now + 600, Decimal(1), Decimal(0),
+                                         instance_type='m7a.4xlarge', region='us-east-2')
+        ended = [replace(request, attempt=f'ended-{number}', at=self.start + number, expires=now,
+                         state=ledger.GateTerminated(now - 1, f'i-{number}')) for number in range(8)]
+        with self.book.transaction() as state:
+            state.gate_reservations.extend(ended)
+        bill = ledger.ChargeRead('2026-01-14', now, self.start - 86400, self.start, Decimal(1), Decimal(0), Decimal(0),
+                                 (ledger.UsageTypeCost('Requests-Tier1', Decimal(1)),))
+        self.write_complete_bill_fixture(bill)
+        staging = self.root / 'staging'
+        self.book.stage_gate_start(staging, self.settings, now)
+        bill_path, = self.book.bill_paths()
+        (staging / 'charges').mkdir()
+        write_text_atomic(staging / 'charges' / bill_path.name, bill_path.read_text())
+        book = ledger.CostLedger(staging)
+        for row in ended:
+            store.append_line(book.launch_history_path, {'result': 'launched', 'time': row.at,
+                              'attempt': row.attempt, 'instance_type': row.instance_type})
+        reader = ledger.GateSpendingReader(staging)
+        _ = reader.read_pricing_launch_history()
+        input_versions = ledger.CostLedger.gate_start_inputs
+        read_snapshot = reader.read_snapshot
+        first_launches = ledger._FirstLaunches  # pyright: ignore[reportPrivateUsage]
+        select = first_launches.select
+        phases: list[tuple[str, LockAvailability]] = []
+
+        def record_phase(name: str) -> None:
+            access = probe_existing_exclusive(staging / ledger.LAUNCH_JOURNAL_LOCK)
+            self.assertIs(probe_existing_exclusive(staging / 'cost-ledger.lock'), access)
+            phases.append((name, access))
+
+        def check_versions(target: ledger.CostLedger, path: Path) -> ledger._GateStartInputs:  # pyright: ignore[reportPrivateUsage]
+            record_phase('versions')
+            return input_versions(target, path)
+
+        def snapshot() -> ledger.GateSpendingSnapshot:
+            record_phase('snapshot')
+            return read_snapshot()
+
+        def select_launches(launches: ledger._FirstLaunches, attempts: Iterable[str],  # pyright: ignore[reportPrivateUsage]
+                            ) -> dict[str, ledger._GateLaunch]:  # pyright: ignore[reportPrivateUsage]
+            record_phase('launches')
+            requested = set(attempts)
+            self.assertEqual(requested, {request.attempt, *(row.attempt for row in ended)})
+            return select(launches, requested)
+
+        with (mock.patch.object(ledger.CostLedger, 'gate_start_inputs', check_versions),
+              mock.patch.object(reader, 'read_snapshot', snapshot),
+              mock.patch.object(first_launches, 'select', select_launches),
+              mock.patch.object(first_launches, '__getitem__', side_effect=AssertionError('Individual launch read'))):
+            self.assertEqual(reader.availability_booking_refusal(self.settings, request), '')
+        self.assertEqual(phases, [('versions', LockAvailability.AVAILABLE), ('snapshot', LockAvailability.AVAILABLE),
+                                 ('launches', LockAvailability.AVAILABLE), ('versions', LockAvailability.HELD)])
 
     def test_compact_publish_holds_the_launch_writer_lock_during_replace(self) -> None:
         self.inventory(self.start)

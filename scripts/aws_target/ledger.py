@@ -8438,9 +8438,14 @@ class GateSpendingReader:
     @contextmanager
     def locked_snapshot(self) -> Generator[GateSpendingSnapshot]:
         """Keep the spending inputs stable while the caller checks the snapshot."""
+        with self._spending_locks():
+            yield self.read_snapshot()
+
+    @contextmanager
+    def _spending_locks(self) -> Generator[None]:
         with (ledger_writer(self._book.directory),
               self._book._gate_start_publication_locks('until available')):  # pyright: ignore[reportPrivateUsage]
-            yield self.read_snapshot()
+            yield
 
     def read_snapshot(self) -> GateSpendingSnapshot:
         try:
@@ -8684,6 +8689,23 @@ class GateSpendingReader:
         return self._project_booking(snapshot, settings_path, request, save=False, checked_at=now,
                                      ledger_locked=ledger_locked).reason
 
+    def availability_booking_refusal(self, settings_path: Path, request: GateReservation) -> str:
+        """Price the preview before taking the spending locks to validate it."""
+        inputs = self._book.gate_start_inputs(settings_path)
+        history = self._book.directory / GATE_BOOKING_HISTORY_NAME
+        history_version = _spending_file_version(history)
+        snapshot = self.read_snapshot()
+        projection = self._project_booking(snapshot, settings_path, request, save=False, availability_inputs=inputs)
+        notice_settings = read_settings(settings_path) if projection.breach is not None else None
+        with self._spending_locks():
+            if (inputs != self._book.gate_start_inputs(settings_path)
+                    or history_version != _spending_file_version(history)):
+                raise SpendingInputsChanged('Cost files changed during the spending check')
+            if projection.breach is not None and notice_settings is not None:
+                _ = self._book.save_limit_breach(snapshot.evidence, notice_settings, request.at, projection.breach,
+                                                 ledger_locked=True)
+        return projection.reason
+
     def recheck_start_record(self, snapshot: GateSpendingSnapshot, settings_path: Path,
                              booking: GateReservation, now: int) -> _GateBookingProjection:
         """Price the current booking with the supplied snapshot."""
@@ -8695,14 +8717,15 @@ class GateSpendingReader:
         return self._project_booking(snapshot, settings_path, request, save=True)
 
     def _project_booking(self, snapshot: GateSpendingSnapshot, settings_path: Path, request: GateReservation, *,
-                         save: bool, checked_at: int | None = None, ledger_locked: bool = False
+                         save: bool, checked_at: int | None = None, ledger_locked: bool = False,
+                         availability_inputs: _GateStartInputs | None = None,
                          ) -> _GateBookingProjection:
         state = snapshot.evidence
         now = request.at if checked_at is None else checked_at
         record = snapshot.start_record
         if record is not None:
             now = max(now, record.as_of)
-        inputs = self._book.gate_start_inputs(settings_path) if record is not None else None
+        inputs = (availability_inputs or self._book.gate_start_inputs(settings_path)) if record is not None else None
         settings = read_settings(settings_path)
         readings, histories = self._read_bills()
         if record is not None and inputs is not None:
@@ -8734,11 +8757,13 @@ class GateSpendingReader:
         if record is None and checked_at is None:
             breach = _book_gate(self._book, state, settings, request, readings=readings, complete_days=complete,
                                 launch_index=index, memory=pricing)
+            if availability_inputs is not None:
+                return _GateBookingProjection(breach_reason(breach), breach=breach if isinstance(breach, LimitBreach) else None)
             self._require_current_inputs(snapshot)
             if isinstance(breach, LimitBreach):
                 _ = self._book.save_limit_breach(state, settings, now, breach, ledger_locked=ledger_locked)
             return _GateBookingProjection(breach_reason(breach))
-        if inputs is not None:
+        if inputs is not None and availability_inputs is None:
             bookings = (*state.gate_reservations, request) if checked_at is None else state.gate_reservations
             inputs = inputs.with_launch_pricing(snapshot.launches, bookings, readings, now)
         if inputs is not None and checked_at is None and isinstance(request.trial, GateTrialBudget):
@@ -8749,8 +8774,9 @@ class GateSpendingReader:
             self._book.price_gates(state, readings, now, launch_index=index, keep_closed_spot=True)
             limit, total = _gpu_trial_budget(state, trial, settings.box_minimum_seconds)
             if total + trial_gate_cost(request, settings.box_minimum_seconds) > limit:
-                self._require_current_inputs(snapshot)
-                inputs.require_same_pricing(self._book.gate_start_inputs(settings_path))
+                if availability_inputs is None:
+                    self._require_current_inputs(snapshot)
+                    inputs.require_same_pricing(self._book.gate_start_inputs(settings_path))
                 return _GateBookingProjection('gpu_size_trial_limit_usd')
             request = replace(request, trial=GateTrialBudget(trial.trial_id, limit))
 
@@ -8772,9 +8798,10 @@ class GateSpendingReader:
         breach = self._book.priced_reservation_breach(state, settings, now, fixed, readings, complete,
             pricing if record is None else None, daily_limit=request.daily_limit)
         reason = breach_reason(breach)
-        self._require_current_inputs(snapshot, checked_booking=request if checked_at is not None else None)
-        if inputs is not None:
-            inputs.require_same_pricing(self._book.gate_start_inputs(settings_path))
+        if availability_inputs is None:
+            self._require_current_inputs(snapshot, checked_booking=request if checked_at is not None else None)
+            if inputs is not None:
+                inputs.require_same_pricing(self._book.gate_start_inputs(settings_path))
         if record is None and reason:
             _ = state.gate_reservations.pop(proposed_index)
             if isinstance(breach, LimitBreach):
