@@ -566,6 +566,77 @@ def member_profile_keys(record: staff.StaffSnapshot, row: staff.StaffRow) -> tup
     return _profile_keys(row.kind, row.name, "", row.id, "", True)[:-1]
 
 
+def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
+                               test_pins: frozenset[staff.StaffId]) -> None:
+    """Publish the removal of model rows whose test owners are absent."""
+    from scripts.production import staff
+
+    path = registry_path()
+    try:
+        before = conf_reads.read_text(path)
+    except FileNotFoundError:
+        return
+
+    def candidates(text: str) -> dict[tuple[str, str], str]:
+        record = staff.authority_snapshot()
+        if record.completeness is not staff.StaffCompleteness.COMPLETE:
+            raise ValueError("the staff record is incomplete")
+        enrolled = record.all_rows
+        enrolled_ids = {row.id for row in enrolled} | {row.current_session for row in enrolled}
+        retired = () if members is None else tuple(row for row in members if row.id not in enrolled_ids)
+        retired_names = {(row.kind, name) for row in retired for name in row.current_and_former_names}
+        worker_ids = (test_pins if members is None else {row.id for row in retired if row.kind == "worker"}) - enrolled_ids
+        approved = registry_rows.approved_role_form(text)
+        stale: dict[tuple[str, str], str] = {}
+        for location, row in registry_rows.rows(text).items():
+            if row.section != "roles":
+                continue
+            address = registry_rows.role_row_key(row, approved=approved)
+            if address is None or address.setting != "model" or not address.components:
+                continue
+            name = address.components[-1]
+            if address.role == "worker":
+                if staff.StaffId(name) in worker_ids:
+                    stale[location] = row.value
+            elif (address.role in ("producer", "showrunner", "unit") and is_test_role(name)
+                  and (members is None or (address.role, name) in retired_names)):
+                namesakes = (owner for owner in enrolled
+                             if owner.kind == address.role and name in owner.current_and_former_names)
+                if len(address.components) == 2:
+                    parent_name = address.components[0]
+                    namesakes = (owner for owner in namesakes if (parent := record.parent_of(owner)) is None
+                                 or parent_name in parent.current_and_former_names)
+                    if members is not None and not any(
+                            member.kind == "unit" and name in member.current_and_former_names
+                            and (parent := record.parent_of(member)) is not None
+                            and parent_name in parent.current_and_former_names
+                            for member in retired):
+                        continue
+                if not any(namesakes):
+                    stale[location] = row.value
+        return stale
+
+    selected = candidates(before)
+    if not selected:
+        return
+
+    def remove(text: str, rows: Mapping[tuple[str, str], str]) -> str:
+        changes = [registry_rows.RowChange(section, key, "") for section, key in rows]
+        return registry_rows.replay(text, changes, False)
+
+    def edit_latest(latest: str) -> str:
+        confirmed = candidates(latest)
+        targets = selected.keys() & confirmed.keys()
+        if any(confirmed[location] != selected[location] for location in targets):
+            raise ValueError("a retired test model row changed before cleanup")
+        return remove(latest, {location: selected[location] for location in targets})
+
+    saved = save_registry(path, before, remove(before, selected), "remove retired test model rows",
+                          edit_latest=edit_latest, publish_conditionally=True)
+    if saved.publication in (RegistryPublication.DEFERRED, RegistryPublication.UNCONFIRMED):
+        raise OSError(saved.detail)
+
+
 class ProfileChangePending(ValueError):
     """An owner operation still holds the profile."""
 
