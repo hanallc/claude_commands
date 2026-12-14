@@ -1329,9 +1329,13 @@ def _schedule_pending(key: BatchRecipientKey, state: RecipientBatchState, at: fl
 
 
 def _start_release(command: list[str]) -> None:
+    # The release runs in its own scope. In the caller's scope, a caller over its memory limit
+    # stalls the release while it holds a conversation lock (rca 261215-1).
+    from scripts.lib import process_stop
+
     try:
-        _ = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, start_new_session=True)
+        _ = subprocess.Popen([*process_stop.own_scope_prefix(), *command], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     except OSError as error:
         print(f"producer batch release: {error}", file=sys.stderr)
 

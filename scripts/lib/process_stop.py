@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import select
+import shutil
 import signal
 import subprocess
 import sys
@@ -92,6 +93,20 @@ class _SliceIdentityChanged(SliceStopFailed):
 
 def supported() -> bool:
     return sys.platform == "linux" and hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")
+
+
+def user_scope_available(environment: Mapping[str, str] = os.environ) -> bool:
+    """The user manager can start a scope: Linux, systemd-run and the manager's private socket."""
+    runtime = environment.get("XDG_RUNTIME_DIR", "")
+    return (supported() and environment.get("BUILDLOG_SCOPE", "1") != "0" and bool(runtime)
+            and Path(runtime, "systemd", "private").is_socket() and shutil.which("systemd-run") is not None)
+
+
+def own_scope_prefix() -> list[str]:
+    """Start a command in a new user scope, outside the caller's cgroup and its memory limit; [] with no scope."""
+    if not user_scope_available():
+        return []
+    return ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--expand-environment=no", "--"]
 
 
 def _require_live(process: ProcessLifetime) -> None:
