@@ -5240,6 +5240,13 @@ class PlacementTests(unittest.TestCase):
                 wire.DispatchStatus)
             enabled = publish_candidate(fixture, request)
             self.assertNotEqual(disabled.configuration_generation, enabled.key.configuration_generation)
+            with mock.patch.object(offload, "refresh_cargo_berth", return_value=""):
+                with mock.patch.object(threading.Thread, "start", autospec=True):
+                    fixture.server._start_mac_berth_install(  # pyright: ignore[reportPrivateUsage]
+                        eligibility.probe_settings(conf.read(settings)))
+                    installing = fixture.server.mac_berth_install
+                    assert installing is not None
+                installing.thread.run()
             _ = fixture.run_pass()
             key = fixture.server.current_assignments.get(assigned.episode)
             self.assertIsNotNone(key, "the first pass with the enabled settings must assign the target")
@@ -7088,8 +7095,20 @@ class LostMacPlacementTests(unittest.TestCase):
                 key = fixture.server.host_evidence_key(request, destination)
                 worker = fixture.server.host_readers[key].worker
                 assert isinstance(worker, ManualEvidenceWorker)
+                start_thread = threading.Thread.start
+
+                def start_probe_thread(thread: threading.Thread) -> None:
+                    if thread.name != "mac-berth-install":
+                        start_thread(thread)
+
+                with mock.patch.object(offload, "refresh_cargo_berth", return_value=""):
+                    with mock.patch.object(threading.Thread, "start", start_probe_thread):
+                        worker.probe_mac(key)
+                        installing = fixture.server.mac_berth_install
+                        assert installing is not None
+                    probe.assert_called_once()
+                    installing.thread.run()
                 worker.probe_mac(key)
-                probe.assert_called_once()
                 _ = fixture.run_pass()
                 replacement = assignment_for(fixture, request)
                 self.assertEqual(replacement.destination, destination)

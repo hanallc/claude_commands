@@ -3974,44 +3974,6 @@ def run_scratch_folders(run: Path, protected: Collection[Path]) -> list[Path]:
     return found
 
 
-def list_pass_end_folders(unit: str, run: Path) -> Path | None:
-    """List the unit's idle numbered copies and the run's scratch folders for removal by hand; return the list.
-
-    The list removes nothing: automatic removal waits for the bubblewrap proof. A copy that a live process
-    or a waiting run holds stays off the list. When the process scan fails, no run scratch folder is listed.
-    """
-    from scripts.copies import copies
-    from scripts.direct import workers
-    from scripts.lib import build_copies, checkout_safety
-
-    plan = removal_guard.RemovalList(removal_guard.Tool.PASS_END)
-    for folder in copies.unit_copy_folders(unit, None):
-        try:
-            numbers = build_folders.copy_numbers(folder)
-        except FileNotFoundError:
-            continue
-        for number, present in sorted(numbers.items()):
-            path = folder / str(number)
-            if not present:
-                continue
-            try:
-                # The claim proves that no lease owner, busy mark or borrower uses the copy. Nothing is removed.
-                with build_copies.claim_unused_build_folder(path):
-                    pass
-            except (build_copies.BuildFolderInUse, build_copies.CopyGitFailure, OSError, ValueError):
-                continue
-            _ = plan.add_manual(removal_guard.Tool.PASS_END, path, folder, 0, "idle numbered copy at pass end")
-    directories = checkout_safety.process_directories()
-    if isinstance(directories, checkout_safety.ProcessDirectoriesRead):
-        for path in run_scratch_folders(run, workers.protected_working_directories(run)):
-            if not checkout_safety.occupied(path.resolve(), directories):
-                _ = plan.add_manual(removal_guard.Tool.PASS_END, path, run, 0, "scratch folder of a finished pass")
-    if not plan.rows:
-        return None
-    plan.report()
-    return cast(Path, plan.published)
-
-
 def chosen_task(arguments: argparse.Namespace) -> str:
     """The --task given, the until: task of --until, or "" for the default."""
     until = cast(str, arguments.until)
@@ -4041,9 +4003,6 @@ def main(argv: list[str]) -> int:
     _ = commands.add_parser("renew").add_argument("path")
     _ = commands.add_parser("end").add_argument("--task", required=True)
     _ = commands.add_parser("list")
-    pass_end = commands.add_parser("pass-end")
-    _ = pass_end.add_argument("--session-dir", required=True)
-    _ = pass_end.add_argument("--unit", default="", help="the unit; the caller's staff row when omitted")
     handover = commands.add_parser("hand-over")
     _ = handover.add_argument("path")
     _ = handover.add_argument("--to", required=True)
@@ -4089,12 +4048,6 @@ def main(argv: list[str]) -> int:
             print(path)
         elif command == "end":
             _ = end(cast(str, arguments.task), scratch_settings=scratch_settings)
-        elif command == "pass-end":
-            from scripts.copies import copies
-
-            unit = cast(str, arguments.unit) or copies.caller_owner_row().name
-            if list_pass_end_folders(unit, Path(cast(str, arguments.session_dir))) is None:
-                print("removal list: nothing to list")
         else:
             now = time.time()
             for folder in folders(scratch_settings=scratch_settings):

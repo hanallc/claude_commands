@@ -572,7 +572,7 @@ class Sample(unittest.TestCase):
         self.assertEqual(list(process_stop.GateController.pending_in(live)), [controllers[live]])
         self.assertFalse(controllers[abandoned].record.exists())
         self.assertEqual(list(process_stop.GateController.pending_in(rebooted)), [])
-        self.assertIn('AWS cleanup is not confirmed', errors.getvalue())
+        self.assertIn(f'Its cause is in the cleanup log: {trial.paired_unit(rebooted)}.', errors.getvalue())
         aws.assert_not_called()
 
     def request(self, modules: tuple[str, ...] = ('fixture/test_sample.py',), rounds: int = 3) -> trial.PairedTrialRequest:
@@ -866,7 +866,7 @@ class Sample(unittest.TestCase):
                 self.assertEqual(self.remote_branches(), branches)
                 if not confirmed:
                     unit, = units
-                    self.assertIn(f'{unit}: AWS cleanup is not confirmed', errors.getvalue())
+                    self.assertIn(f'Its cause is in the cleanup log: {unit}.', errors.getvalue())
                     self.assertEqual(json.loads(output.getvalue()), {
                         'total_cost_usd': expected_costs[0], 'cost_basis': 'estimate', 'cleanup_complete': False})
 

@@ -2454,6 +2454,33 @@ def ssh_prefix(config: OffloadConfig | eligibility.SshProbeSettings) -> list[str
     return ["ssh", *ssh_options(config), config.host]
 
 
+_CARGO_BERTH_REFRESH = r'''
+set -e -o pipefail
+export GIT_TERMINAL_PROMPT=0
+repository="$HOME/rust/cargo-liner"
+git -C "$repository" fetch origin +refs/heads/main:refs/remotes/origin/main
+source=$(mktemp -d "${TMPDIR:-/tmp}/mac-cargo-berth.XXXXXX")
+trap 'rm -rf -- "$source"' EXIT
+git -C "$repository" archive refs/remotes/origin/main | tar -xf - -C "$source"
+cd "$source"
+export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+"$HOME/.claude/scripts/berth/install/install.sh" "$source"
+'''
+
+
+def refresh_cargo_berth(controller: ProcessController, config: eligibility.SshProbeSettings) -> str:
+    """Install cargo-berth from the Mac's freshly fetched cargo-liner main."""
+    command = shlex.join(["/bin/bash", "-c", _CARGO_BERTH_REFRESH])
+    answer = mac_transport.run_mac_command(ssh_prefix(config), command,
+        lambda argv: controller.capture(argv, stdin=subprocess.DEVNULL))
+    if isinstance(answer, mac_transport.MacCommandExited) and answer.status == 0:
+        return ""
+    if isinstance(answer, (mac_transport.MacCommandExited, mac_transport.MacCommandUnconfirmed)):
+        return next((line.strip() for line in reversed(answer.stderr.splitlines()) if line.strip()),
+                    "the Mac did not confirm a successful install")
+    return "the install command could not run on the Mac"
+
+
 def linux_mirror_root() -> Path:
     return Path('.local/state/build-target/mirror')
 
