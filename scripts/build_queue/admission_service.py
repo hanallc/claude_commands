@@ -9692,7 +9692,9 @@ done
             if self._placement_waiting(request):
                 self._save_place(request, self._placement_row(request))
             self._watch_owner(request.owner)
-            if isinstance(connection, Connection) and not self._pass_gap_open():
+            # A request read in the loop drain waits for the one pass after the drain, so the loop
+            # answers every ready query first and one pass serves all waiting placement requests.
+            if isinstance(connection, Connection) and (self.receiving_requests or not self._pass_gap_open()):
                 self.persist()
                 self.parked_placements.append(ParkedPlacement(request, connection))
                 return []
