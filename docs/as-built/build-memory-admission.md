@@ -1902,9 +1902,47 @@ New shells generate neither the second request nor a token gap.
 A hold releases the token until the hold ends.
 A call that waits again keeps its original FIFO position through its `.again` waiter file.
 The hold wait and token wait retain separate history records.
+Verify enters `wait.sh` once for a blocked token wait.
+A small Bash worker checks the queue, owner, and hold before each retry.
+The board records the Verify PID as the token owner.
+The worker reports one result and updates the phase record when the holder changes.
+Resumed Verify handles a stop before it uses the result.
+If the worker took the token at the handoff, the stop returns it to the board.
 `TOKEN_WAIT_FILE` carries a step's token wait to the call record.
 `TOKEN_WAIT_FILE.given_back` records a subshell release for its parent.
- An INT, TERM or HUP during the token wait stops the waiting acquire and gives back a token it took in the last instant, and with `--pid N` `board.sh acquire` itself exits 4 (`gone <res>: pid N ended while it waited`) once N is gone. A step whose call is gone stops its token wait (`token_wait_orphaned`): each pass checks that the call's pid (`$$`) still runs, an acquire that exits 4 ends the wait too, and the step prints `verify.sh: the call that started this step is gone, so the step stops waiting for the cargo token.` and exits 1. On 2026-10-20 a test killed a call's group and left its step, which runs in a group of its own (`run()`'s `set -m`), trying again for 45 h with 15 GiB of deleted output still open; the test's cleanup now also ends every process in the call's session. A release moves the lock's `reclaimed_holders` lines whose holder still runs to `locks/<res>.reclaimed`, and the next acquire moves them back into its lock, so a reclaimed holder's late release still exits 3 after the token changed hands again. `board.sh acquire --pid N` (a positive integer, else exit 2) records N in `locks/<res>.d/holder_pid`. A waiter treats the token as stale when that process is gone, checked first, or when its hold has expired. Gone means `ps -p N -o stat=` exits 1 with empty output or reports a zombie; anything else, a failure of `ps` included, counts as alive, and a lock with no or a malformed `holder_pid` waits for expiry. So a `verify.sh` killed before its EXIT trap frees the token within one 3 s poll, posting `token cargo reclaimed from <holder>: holder pid <N> is gone`, while a manual holder is never reclaimed early. A newer call from the same worker, with the same verb and arguments in the same worktree (a lint key leaves out its package), ends an older one that still waits for its first token: each waiting call keeps `token_waiters/<slot>.<key>.<start>.<pid>` on the board, and a newer call sends SIGUSR1 to each older one whose pid still runs `verify.sh`. The older call gives back a token its acquire took in the last instant, prints `verify.sh: superseded by a newer <verb> call`, records outcome `superseded` and exits 76 (`VERIFY_SUPERSEDED_STATUS`); `detached_runs.py` delivers that as `Result: SUPERSEDED (exit 76)`, not a failure, also when the run has a done message. A call whose acquire already won runs to the end, and a SIGUSR1 after the first wait does nothing. On 2026-10-21 one worker queued 27 calls this way, most on trees it had already left, and its peers waited up to 20 h for the token. Reclaiming a dead holder first SIGKILLs the step process group it recorded in `locks/<res>.d/owned` and fails closed (acquire exits 1, token left in place) when that group cannot be inspected or stopped; an expired hold whose holder is alive is reclaimed without touching its build. Reclaim and release use an exclusive flock on `locks/<res>.guard`. One perl call locks descriptor 9 because the Mac has no `flock(1)`. The shell retains the lock after perl exits. The kernel releases the lock when the holder dies. A reclaimer reads the lock again while it holds the guard. Thus, two waiters cannot both reclaim the lock. A release cannot remove a lock that a reclaimer just made. Reclaim never waits for the guard; release retries for up to 10 s, then exits 1 (`board.sh: cannot guard <res> release`).
+INT, TERM, or HUP during the token wait stops the acquire and returns any token it took.
+The worker checks the Verify PID and its start time before each retry.
+`board.sh acquire --pid N` also returns status 4 if PID N ends during the wait.
+An orphaned wait removes its queue entry, prints the reason, and exits 1.
+
+The board accepts a positive integer for `--pid N` and records it in `locks/<res>.d/holder_pid`.
+A missing or malformed PID waits for the hold to expire.
+The board checks for a dead holder before it checks for an expired hold.
+The holder is dead if `ps -p N -o stat=` reports a zombie or returns status 1 with no output.
+Other results, including errors from `ps`, leave the holder alive for this check.
+A manual holder stays until its hold expires.
+If Verify dies before cleanup, the board can reclaim its token at the next poll.
+
+Each waiter records its slot, key, start stamp, and PID in `token_waiters/<slot>.<key>.<start>.<pid>`.
+A newer call in the same worktree marks older first-time waiters from the same worker that have the same verb and arguments.
+The lint key omits its package.
+A superseded waiter returns any token it took, prints the reason, and records `superseded` with status 76.
+`detached_runs.py` reports `SUPERSEDED` even when the call has a done message.
+A call that already took the token keeps its queue position on later waits.
+
+The board uses an exclusive flock on `locks/<res>.guard` for reclaim and release.
+A Perl call locks descriptor 9, and the shell retains the lock.
+The kernel releases the lock when the shell dies.
+Reclaim reads the lock again under the guard to check that the holder still matches.
+Reclaim skips a busy guard.
+Release retries the guard for up to 10 seconds, then reports an error with status 1.
+
+Reclaim of a dead holder sends SIGKILL to the recorded step group in `locks/<res>.d/owned`.
+If the board cannot inspect or stop the group, reclaim returns status 1 and leaves the token in place.
+Reclaim of an expired hold from a live holder in the same slot leaves its step running.
+Release copies live entries from `reclaimed_holders` to `locks/<res>.reclaimed`, and acquire moves them to the next lock.
+A reclaimed holder that releases late gets status 3, even after another holder took the token.
+
 
 ### Build log: records and schema
 
