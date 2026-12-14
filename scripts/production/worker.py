@@ -3213,10 +3213,12 @@ END_WITHOUT_DONE = "The director ended the pass after the worker pane became una
 
 def _stop_pass_with_finished_results(row: staff.StaffRow, director: staff.StaffRow, run: Path,
                                      passed: dict[str, object], delivery: pass_recorder.DispatchDelivery,
-                                     receipt: DispatchWaitingForRuns | DispatchAwaitingReply, *, pane_open: bool) -> None:
-    """Save the finished run results in the reply file, then cancel the pass.
+                                     receipt: DispatchWaitingForRuns | DispatchAwaitingReply | DispatchSubmitted, *,
+                                     pane_open: bool) -> None:
+    """Save the finished run results or the ended turn reply in the reply file, then cancel the pass.
 
     An open pane must be idle; the caller closes it after the pass ends (List 354).
+    A submitted receipt is a turn that ended with no DONE (List 2830).
     """
     directory = run / detached_runs.DETACHED_RUNS_DIR
     if detached_runs.live_runs(directory, row.name, identity=row.id):
@@ -3232,9 +3234,10 @@ def _stop_pass_with_finished_results(row: staff.StaffRow, director: staff.StaffR
         raise ValueError("the open pass or its reply path is unavailable")
     results, _ = detached_runs.worker_results(directory, row, since=started,
                                                pane_dispatch_id=instance, include_legacy_pass=True)
-    if not receipt.runs or any(run_id not in results or results[run_id].run["status"] != "finished"
-                               or Path(results[run_id].run["session_dir"]).resolve() != run.resolve()
-                               for run_id in receipt.runs):
+    runs = () if isinstance(receipt, DispatchSubmitted) else receipt.runs
+    if (not isinstance(receipt, DispatchSubmitted) and not runs) or any(
+            run_id not in results or results[run_id].run["status"] != "finished"
+            or Path(results[run_id].run["session_dir"]).resolve() != run.resolve() for run_id in runs):
         raise ValueError("a detached run result is unavailable")
     if not pane_open:
         staff.require_stopped(row.id)
@@ -3246,7 +3249,9 @@ def _stop_pass_with_finished_results(row: staff.StaffRow, director: staff.StaffR
     sections = [saved.rstrip()] if saved else []
     saved_lines = saved.splitlines()
     results_saved = END_WITHOUT_DONE in saved_lines
-    for run_id in receipt.runs:
+    if isinstance(receipt, DispatchSubmitted) and not results_saved and receipt.reply.strip():
+        sections.append(receipt.reply.rstrip())
+    for run_id in runs:
         marker = f"Detached run: {run_id}"
         if not results_saved or marker not in saved_lines:
             result = results[run_id].run
@@ -3348,8 +3353,10 @@ def end(parent: StaffId, name: WorkerName, *,
                 completion = progress_history.hook_completion(passed)
                 receipt = (dispatch_receipt(row, delivery.line, delivery.completion_id, run=run, require_transcript=True)
                            if passed.get("status") in ("active", "refused") and delivery.line else DispatchNotSubmitted())
+                # A turn that ended with no DONE ends like a pass that waits for a DONE (List 2830).
                 if (isinstance(completion, progress_history.NoHookCompletion)
-                        and isinstance(receipt, (DispatchAwaitingReply, DispatchWaitingForRuns))):
+                        and isinstance(receipt, (DispatchAwaitingReply, DispatchWaitingForRuns, DispatchSubmitted))
+                        and (not isinstance(receipt, DispatchSubmitted) or receipt.reply.strip())):
                     observed = worker_panes.observe_worker(parent, row, record)
                     # An open pane with a live run keeps the normal path, which names the live run.
                     open_pane = (isinstance(observed, worker_panes.OpenWorker)
