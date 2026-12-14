@@ -6350,7 +6350,8 @@ class Ledger:
                 + "WHERE t.state='merged' AND c.released=0 AND (?='' OR c.ticket=?) ORDER BY c.ticket,c.reservation",
                 (id, id)).fetchall())
             for ticket, reservation, worktree, session, phase in rows:
-                release = self._release_berth_claim(f"ticket {ticket}", reservation, Path(worktree))
+                directory = phase_reservation.phase_directory(Path(session), phase) if session else None
+                release = self._release_berth_claim(f"ticket {ticket}", reservation, Path(worktree), directory)
                 if not release.still_held:
                     try:
                         cleared = self._clear_released_berth_claim(ticket, reservation, Path(worktree), session, phase)
@@ -6432,7 +6433,9 @@ class Ledger:
         directory = phase_reservation.phase_directory(Path(session), phase)
         return phase_reservation.clear(directory, repo=worktree, ticket_claim=(id, reservation))
 
-    def _release_berth_claim(self, holder: str, value: object, worktree: Path) -> HeldReservationRelease:
+    def _release_berth_claim(self, holder: str, value: object, worktree: Path,
+                             directory: Path | None = None) -> HeldReservationRelease:
+        from scripts.berth import work_name
         from scripts.direct import phase_reservation
 
         try:
@@ -6443,8 +6446,14 @@ class Ledger:
         try:
             if not worktree.is_absolute() or self.git_common_directory(worktree) != self.git_common_directory(self.repo):
                 return HeldReservationRelease(f"{prefix} stays held: invalid holder worktree {worktree}", True)
+            environment = None
+            if directory is not None:
+                name = work_name.read_work_name(directory)
+                if not name:
+                    raise phase_reservation.StateRefused(f"{directory}: the work has no cargo-berth name")
+                environment = {**os.environ, work_name.SESSION_ENVIRONMENT: name}
             result = subprocess.run(["cargo-berth", "release", "--json", "--", reservation], cwd=worktree,
-                                    capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL,
+                                    env=environment, capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL,
                                     timeout=phase_reservation.CHECK_TIMEOUT_SECONDS)
             value = cast(object, json.loads(result.stdout)) if result.stdout else None
             reply = cast(dict[str, object], value) if isinstance(value, dict) else {}

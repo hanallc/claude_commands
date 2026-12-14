@@ -24,6 +24,7 @@ import time
 import unittest
 from collections.abc import Callable
 from contextlib import nullcontext
+from dataclasses import replace
 from unittest import mock
 from pathlib import Path
 from typing import cast, final, override
@@ -35,6 +36,7 @@ from scripts.build_queue import admission_client, admission_records, ci_cargo_fr
 from scripts.copies import copies
 from scripts.build_queue.admission_test_support import caller_admission
 from scripts.production import delivery_store, land_queue, merge_checkpoint
+from scripts.berth import work_name
 from scripts.direct import phase_reservation
 from scripts.worktree import worktrees
 from scripts.production import showrunners
@@ -413,6 +415,38 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                               merge_checkpoint.item_trailers(merge_checkpoint.merge_message(request), request.items))
                 head = merge_checkpoint.merge(request, save_delivery=False)
         self.assertIn("Change-Review-Item: L2467", self.git("show", "-s", "--format=%B", head))
+
+    def test_the_merge_uses_the_run_that_recorded_the_checkpoint(self) -> None:
+        fixture_list_items(self.env, 2467)
+        checkpoint = self.checkpoint(subject="Checkpoint work\n\nChange-Review: none — fixture\nChange-Review-Item: L2467")
+        line = shlex.join(("alpha", "2", checkpoint, "--started", STARTED, "--review-trial", TRIAL,
+                           "--delivers", "Delivers checkpoint work."))
+        with mock.patch.dict(os.environ, {**self.env, "HOME": str(self.root)}, clear=True):
+            _ = self.git("fetch", "-q", "origin", "alpha-branch")
+            request = merge_checkpoint._batch_request(  # pyright: ignore[reportPrivateUsage]
+                line, "test", "example", "")._replace(items=("L2467",))
+            record = request.staff_record
+            assert record is not None
+            owner = record.by_id(request.unit.staff_id)
+            assert owner is not None
+            earlier, current = self.root / "checkpoint-run", self.root / "current-run"
+            owner = replace(owner, run=staff.OpenRun(current))
+            request = request._replace(staff_record=staff.StaffSnapshot(rows=(owner,)))
+            earlier_key = work_name.legacy_work_name("previous-session", "2")
+            for run, key in ((earlier, earlier_key), (current, work_name.legacy_work_name("current-session", "2"))):
+                directory = phase_reservation.phase_directory(run, "2")
+                directory.mkdir(parents=True)
+                _ = (directory / work_name.WORK_NAME_FILE).write_text(key)
+            runs = Path(self.env["UNIT_HISTORY_DIR"]) / "runs"
+            runs.mkdir(parents=True, exist_ok=True)
+            _ = (runs / "checkpoint.jsonl").write_text(json.dumps({
+                "schema_version": 1, "event_type": "checkpoint", "phase_id": "2", "session_dir": str(earlier),
+                "checkpoint_commit": checkpoint, "owner_staff_id": owner.id,
+            }) + "\n")
+            with mock.patch.object(merge_checkpoint, "run_merge_command", wraps=merge_checkpoint.run_merge_command) as merge:
+                _ = merge_checkpoint.merge(request, save_delivery=False)
+            merge.assert_called_once()
+            self.assertEqual(cast(object, merge.call_args.kwargs["berth_session"]), earlier_key)
 
     def test_an_item_named_phase_gets_a_trailer_for_each_checked_item(self) -> None:
         line = shlex.join(("alpha", "2", "0" * 40, "--started", STARTED, "--review-trial", TRIAL,

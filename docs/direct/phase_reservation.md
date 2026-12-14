@@ -9,6 +9,7 @@ The phase directory stores the name in `berth_work_name` beside the checkout rec
 A session switch keeps the same name.
 
 Run `phase_reservation.py migrate-work-names --session-dir <run>` to preview the names of open legacy work.
+Use `--staff-file <file>` to read the owners from a copied staff record.
 Repeat `--session-dir` for more runs.
 Verify the output on a copy, then add `--apply` to save the names.
 Open legacy work keeps its name until release.

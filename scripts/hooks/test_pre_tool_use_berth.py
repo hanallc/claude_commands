@@ -8,6 +8,8 @@ import subprocess
 import tempfile
 import unittest
 from collections.abc import Callable
+from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Protocol, cast, final, override
 from unittest import mock
@@ -29,11 +31,13 @@ class ClaudeBerthTests(unittest.TestCase):
     session_dir: Path = Path()
     calls: list[tuple[list[str], str, object]] = []
     head = ""
+    record = staff.StaffSnapshot(())
 
     @override
     def setUp(self) -> None:
         self.folder = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         isolate_fixture_git(self, self.folder)
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"HOME": str(self.folder)})))
         self.repo = self.folder / "repo"
         self.session_dir = self.folder / "run"
         self.session_dir.mkdir()
@@ -45,9 +49,9 @@ class ClaudeBerthTests(unittest.TestCase):
         owner = staff.StaffRow(staff.StaffId("owner"), "unit", "fixture.unit with space", staff.StaffRoot(),
                                current_session=staff.StaffId("fixture-session"), run=staff.OpenRun(self.session_dir),
                                worktree=staff.PresentWorktree("natedev", self.repo))
-        snapshot = staff.StaffSnapshot(rows=(owner,))
-        _ = self.enterContext(mock.patch.object(staff, "local_snapshot", return_value=snapshot))
-        _ = self.enterContext(mock.patch.object(staff, "snapshot", return_value=snapshot))
+        self.record = staff.StaffSnapshot(rows=(owner,))
+        _ = self.enterContext(mock.patch.object(staff, "local_snapshot", return_value=self.record))
+        _ = self.enterContext(mock.patch.object(staff, "snapshot", return_value=self.record))
         _ = self.enterContext(mock.patch.object(staff, "record_path", return_value=self.folder / "staff.json"))
         self.calls = []
         original = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
@@ -73,9 +77,9 @@ class ClaudeBerthTests(unittest.TestCase):
         decide = cast(_Decide, runpy.run_path(str(hook))["decide"])
         return decide(raw, claude=claude)
 
-    def payload(self, session: str = "fixture-session", *, cwd: Path | None = None) -> str:
+    def payload(self, session: str = "fixture-session", *, cwd: Path | None = None, path: Path | None = None) -> str:
         return json.dumps({"session_id": session, "cwd": str(cwd or self.repo), "tool_name": "Edit",
-                           "tool_input": {"file_path": str(self.repo / "example.txt")}})
+                           "tool_input": {"file_path": str(path or self.repo / "example.txt")}})
 
     def test_the_edit_uses_the_open_work_in_its_folder(self) -> None:
         other = self.folder / "other"
@@ -85,7 +89,8 @@ class ClaudeBerthTests(unittest.TestCase):
             _ = phase_reservation.enroll(directory, phase, "board_ready")
             _ = (directory / phase_reservation.WORKTREE_FILE).write_text(str(root) + "\n")
             _ = (directory / phase_reservation.BASELINE_FILE).write_text(self.head + "\n")
-            _ = (directory / work_name.WORK_NAME_FILE).write_text(f"fixture.unit with space.2026-12-05.12:13:0{phase}\n")
+            start = datetime(2026, 12, 5, 12, 13, int(phase), tzinfo=timezone.utc)
+            _ = (directory / work_name.WORK_NAME_FILE).write_text(work_name.make_work_name(self.record.rows[0].name, start, ()))
         self.assertEqual(self.decide(self.payload(cwd=other), claude=True), 0)
         self.assertEqual(self.calls,
                          [
@@ -114,10 +119,44 @@ class ClaudeBerthTests(unittest.TestCase):
         self.assertEqual(self.decide(payload, claude=True), 0)
         self.assertEqual(self.calls, [(["hook", "pre-tool-use"], "", payload)])
 
+    def test_an_edit_in_a_nested_checkout_uses_that_checkouts_phase(self) -> None:
+        nested = self.repo / "nested"
+        _ = subprocess.run(["git", "init", "-qb", "nested", str(nested)], check=True, capture_output=True)
+        names = [work_name.legacy_work_name("fixture-session", phase) for phase in ("1", "2")]
+        for phase, root, name in zip(("1", "2"), (self.repo, nested), names, strict=True):
+            directory = phase_reservation.phase_directory(self.session_dir, phase)
+            _ = phase_reservation.enroll(directory, phase, "board_ready")
+            _ = (directory / phase_reservation.WORKTREE_FILE).write_text(str(root) + "\n")
+            _ = (directory / work_name.WORK_NAME_FILE).write_text(name)
+        self.assertEqual(self.decide(self.payload(path=nested / "new.txt"), claude=True), 0)
+        self.assertEqual(self.calls, [(["check", "--path", "file:new.txt", "--json"], names[1], None)])
+
+    def test_a_bound_director_starts_named_adhoc_work(self) -> None:
+        native = staff.native_id("00000000-0000-4000-8000-000000000010")
+        owner = replace(self.record.rows[0], name="i1716-fixture", current_session=native,
+                        ownership=staff.RecordedOwnership(2, "claude", "natedev"))
+        record = staff.StaffSnapshot(rows=(owner,))
+        paths = self.session_dir / phase_reservation.PHASE_BINDINGS
+        paths.mkdir()
+        _ = (paths / f"{native}.2.json").write_text(json.dumps({
+            "member": owner.id, "native_session": owner.current_session, "generation": 2,
+            "work": {"run": str(self.session_dir), "home": str(self.repo), "base_key": "old-session", "phases": {}},
+        }))
+        with (mock.patch.object(staff, "local_snapshot", return_value=record),
+              mock.patch.dict(os.environ, {phase_reservation.BOUND_PHASE_ENVIRONMENT: "1"})):
+            self.assertEqual(self.decide(self.payload(native), claude=True), 0)
+        phase, = phase_reservation.open_phases(self.session_dir)
+        name = work_name.read_work_name(phase.directory)
+        self.assertTrue(work_name.has_start_time(name))
+        self.assertEqual(phase_reservation.read_state(phase.directory)["kind"], phase_reservation.ACTIVE)
+        self.assertEqual([call[0][0] for call in self.calls], ["claim", "check"])
+        self.assertEqual([call[1] for call in self.calls], [name, name])
+
     def test_open_legacy_work_uses_its_saved_name(self) -> None:
         directory = phase_reservation.phase_directory(self.session_dir, "3")
         _ = phase_reservation.enroll(directory, "3", "board_ready")
         _ = (directory / phase_reservation.WORKTREE_FILE).write_text(str(self.repo) + "\n")
-        _ = (directory / work_name.WORK_NAME_FILE).write_text("former-session.phase-3\n")
+        name = work_name.legacy_work_name("former-session", "3")
+        _ = (directory / work_name.WORK_NAME_FILE).write_text(name)
         self.assertEqual(self.decide(self.payload(), claude=True), 0)
-        self.assertEqual(self.calls, [(["check", "--path", "file:example.txt", "--json"], "former-session.phase-3", None)])
+        self.assertEqual(self.calls, [(["check", "--path", "file:example.txt", "--json"], name, None)])

@@ -18,7 +18,7 @@ import unittest
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event, current_thread
 from types import CodeType, ModuleType
@@ -273,6 +273,45 @@ class WorktreeAttributionTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(phase_reservation.main(args), 0)
         self.assertEqual(work_name.read_work_name(directory), old)
+
+    def test_migrate_matches_a_bare_mapping_only_to_one_open_phase(self) -> None:
+        from scripts.lib import berth_board
+
+        recorder = self.session / plan_history.STATE_FILENAME
+        state = cast(dict[str, object], json.loads(recorder.read_text()))
+        owner = staff.snapshot().by_id(staff.StaffId(str(state["owner_staff_id"])))
+        assert owner is not None
+        key = owner.current_session
+        ledger = self.main / ".git" / phase_reservation.LEDGER_DIRECTORY
+        ledger.mkdir()
+        _ = (ledger / phase_reservation.SESSION_MAP_FILE).write_text(json.dumps({
+            "identities": {key: {"reservation_id": "r1", "coordination_run_id": "c1"}}}))
+        board = berth_board.Board((berth_board.Reservation("r1", "main", self.first, "fixture", (),
+                                                         "active", "blocking"),))
+        first = phase_reservation.phase_directory(self.session, "1")
+        second = phase_reservation.phase_directory(self.session, "2")
+        staff_file = self.session / "staff.json"
+        args = ["migrate-work-names", "--session-dir", str(self.session), "--staff-file", str(staff_file), "--apply"]
+        for phases in (("1", "2"), ("1",)):
+            with self.subTest(phases=phases):
+                state["open_phases"] = [{"id": phase, "status": "active"} for phase in phases]
+                _ = recorder.write_text(json.dumps(state))
+                default_staff = self.session / "absent-staff.json"
+                with (mock.patch.dict(os.environ, {"HOME": str(self.session), "STAFF_FILE": str(default_staff)}),
+                      mock.patch.object(berth_board, "read_board", return_value=board),
+                      contextlib.redirect_stdout(io.StringIO()) as output,
+                      contextlib.redirect_stderr(io.StringIO()) as errors):
+                    result = phase_reservation.main(args)
+                if len(phases) > 1:
+                    self.assertEqual(result, 2, errors.getvalue())
+                    self.assertIn("unresolved legacy mapping", errors.getvalue())
+                    self.assertEqual(output.getvalue(), "")
+                    self.assertEqual(work_name.read_work_name(first), "")
+                    self.assertEqual(work_name.read_work_name(second), "")
+                else:
+                    self.assertEqual(result, 0, errors.getvalue())
+                    self.assertIn(str(first / work_name.WORK_NAME_FILE), output.getvalue())
+                    self.assertEqual(work_name.read_work_name(first), key)
 
     def test_checkpoint_commands_use_each_name_in_a_shared_checkout(self) -> None:
         first, second = self.phases({"1": self.first, "2": self.first})
@@ -809,7 +848,8 @@ class WorktreeAttributionTests(unittest.TestCase):
             self.assertEqual(output.getvalue(),
                              "phase reservation: a sibling phase's reservation holds every changed path; "
                              + "still awaiting first touch\n")
-        self.assertEqual(check.call_args_list, [mock.call(self.first, [changed], "director.phase-1")] * 2)
+        key = work_name.legacy_work_name("director", "1")
+        self.assertEqual(check.call_args_list, [mock.call(self.first, [changed], key)] * 2)
         self.assertEqual(phase_reservation.read_state(phase.directory)["kind"],
                          phase_reservation.AWAITING_FIRST_TOUCH)
 
@@ -1647,7 +1687,7 @@ class PhaseRepairTests(unittest.TestCase):
         _ = phase_reservation.record_active(self.directory, phase_reservation.Acquisition("r1", "c1", "a" * 40))
         phase_reservation.committed(self.directory, "b" * 40, repo=self.repo)
         self.assertTrue(phase_reservation.clear(self.directory, "b" * 40))
-        self.map_sessions({DIRECTOR_SESSION + ".phase-34h": "r1"})
+        self.map_sessions({work_name.legacy_work_name(DIRECTOR_SESSION, "34h"): "r1"})
         before = self.record_bytes()
         result = self.repair()
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
@@ -1658,7 +1698,7 @@ class PhaseRepairTests(unittest.TestCase):
 
     def test_a_finished_phase_cannot_restore_a_live_mapped_reservation(self) -> None:
         self.recorder_phases()
-        self.map_sessions({DIRECTOR_SESSION + ".phase-34h": "r1"})
+        self.map_sessions({work_name.legacy_work_name(DIRECTOR_SESSION, "34h"): "r1"})
         result = self.repair()
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("finished", result.stderr)
@@ -1720,7 +1760,7 @@ class PhaseRepairTests(unittest.TestCase):
         self.assertTrue(phase_reservation.record_active(
             self.directory, phase_reservation.Acquisition("r1", "c1", "a" * 40)))
         _ = (self.directory / phase_reservation.FILES_FILE).write_text("./new.rs\nmodule/\nmodule/nested/file.rs\n")
-        self.map_sessions({DIRECTOR_SESSION + ".phase-34h": "r1"})
+        self.map_sessions({work_name.legacy_work_name(DIRECTOR_SESSION, "34h"): "r1"})
         ledger = self.main / ".git" / phase_reservation.LEDGER_DIRECTORY
         self.environment["REPAIR_SESSION_MAP"] = str(ledger / phase_reservation.SESSION_MAP_FILE)
         self.environment["REPAIR_TARGET_HEAD"] = target_head
@@ -1830,7 +1870,7 @@ class PhaseRepairTests(unittest.TestCase):
 
     def test_repair_to_refuses_the_first_uncovered_phase_path(self) -> None:
         self.named_repair_board()
-        session = DIRECTOR_SESSION + ".phase-34h"
+        session = work_name.legacy_work_name(DIRECTOR_SESSION, "34h")
         for path in ("unreserved.rs", "modules/file.rs", "new.rs/"):
             with self.subTest(path=path):
                 _ = (self.directory / phase_reservation.FILES_FILE).write_text(
@@ -1847,7 +1887,7 @@ class PhaseRepairTests(unittest.TestCase):
         with mock.patch.object(os, "replace", side_effect=OSError("fixture replace failure")):
             failure = self.repair("--to", "r2")
         self.assertEqual(record.read_bytes(), before)
-        session = DIRECTOR_SESSION + ".phase-34h"
+        session = work_name.legacy_work_name(DIRECTOR_SESSION, "34h")
         self.assertEqual(phase_reservation.session_reservation(self.repo, session), ("r2", "c1"))
         self.assertNotEqual(failure.returncode, 0)
         self.assertIn("session maps to r2", failure.stderr)
@@ -1882,7 +1922,7 @@ class PhaseRepairTests(unittest.TestCase):
         failure = self.repair("--to", "r2")
         self.assertEqual(failure.returncode, 1, failure.stdout + failure.stderr)
         self.assertEqual(self.record_bytes(), before)
-        session = DIRECTOR_SESSION + ".phase-34h"
+        session = work_name.legacy_work_name(DIRECTOR_SESSION, "34h")
         self.assertEqual(phase_reservation.session_reservation(self.repo, session), ("r2", "c1"))
         self.assertIn("session maps to r2", failure.stderr)
         self.assertIn("record still names r1", failure.stderr)
@@ -1897,7 +1937,7 @@ class PhaseRepairTests(unittest.TestCase):
     def test_repair_to_reports_a_visible_mapping_without_berth_confirmation(self) -> None:
         self.named_repair_board()
         before = self.record_bytes()
-        session = DIRECTOR_SESSION + ".phase-34h"
+        session = work_name.legacy_work_name(DIRECTOR_SESSION, "34h")
         retry = phase_reservation.repair_command(self.session, "34h", self.repo) + " --to r2"
         run = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
 
@@ -1933,7 +1973,7 @@ class PhaseRepairTests(unittest.TestCase):
         self.named_repair_board()
         files = self.directory / phase_reservation.FILES_FILE
         files.unlink()
-        session = DIRECTOR_SESSION + ".phase-34h"
+        session = work_name.legacy_work_name(DIRECTOR_SESSION, "34h")
         self.assert_named_repair_refused("phase 34h has no paths in its files list")
         self.assertEqual(phase_reservation.session_reservation(self.repo, session), ("r1", "c1"))
         _ = files.write_text("\n  \n")
@@ -1963,7 +2003,7 @@ class PhaseRepairTests(unittest.TestCase):
 
     def test_repair_to_refuses_a_reservation_for_another_run(self) -> None:
         self.named_repair_board(run="c2")
-        self.map_sessions({DIRECTOR_SESSION + ".phase-34h": "r2"})
+        self.map_sessions({work_name.legacy_work_name(DIRECTOR_SESSION, "34h"): "r2"})
         self.assert_named_repair_refused("r2 belongs to another coordination run")
 
     def test_repair_to_refuses_a_reservation_for_another_worktree(self) -> None:
@@ -2007,7 +2047,7 @@ class PhaseRepairTests(unittest.TestCase):
 
     @process_boundary
     def test_a_lost_record_is_restored_from_the_live_phase_mapping_and_logged(self) -> None:
-        source = DIRECTOR_SESSION + ".phase-34h"
+        source = work_name.legacy_work_name(DIRECTOR_SESSION, "34h")
         self.map_sessions({source: "r1", DIRECTOR_SESSION: "unrelated"})
         result = self.repair()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -2035,12 +2075,14 @@ class PhaseRepairTests(unittest.TestCase):
         branch = subprocess.run(["git", "-C", str(self.main), "branch", "--show-current"], check=True,
                                 capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS).stdout.strip()
         head = phase_reservation.commit_id(self.repo, "HEAD")
+        name = work_name.make_work_name("reservation", datetime(2026, 12, 5, tzinfo=timezone.utc), ())
+        _ = (self.directory / work_name.WORK_NAME_FILE).write_text(name)
         self.environment["REPAIR_CLAIM_HEAD"] = head
         _ = (self.directory / phase_reservation.BASELINE_FILE).write_text(head + "\n")
         _ = (self.directory / phase_reservation.BASELINE_STATUS_FILE).write_text("?? existing.txt\n")
         _ = (self.directory / phase_reservation.FILES_FILE).write_text("changed.txt\n")
         for status in ("released_after_checkpoint", "outstanding"):
-            for mapping, post_failure in (({}, False), ({DIRECTOR_SESSION + ".phase-34h": "r1"}, False), ({}, True)):
+            for mapping, post_failure in (({}, False), ({name: "r1"}, False), ({}, True)):
                 with self.subTest(status=status, mapping=mapping, post_failure=post_failure):
                     for path in (self.directory / phase_reservation.STATE_FILE,
                                  self.directory / phase_reservation.REPAIRS_FILE,
@@ -2135,7 +2177,7 @@ class PhaseRepairTests(unittest.TestCase):
                 elif case == "finished_phase":
                     self.recorder_phases()
                 elif case == "unreadable_mapping":
-                    self.map_sessions({DIRECTOR_SESSION + ".phase-34h": "r2"})
+                    self.map_sessions({work_name.legacy_work_name(DIRECTOR_SESSION, "34h"): "r2"})
                     self.board({"r1": "released_after_checkpoint", "r2": ""})
                 else:
                     self.board({"r1": case})
@@ -2148,7 +2190,7 @@ class PhaseRepairTests(unittest.TestCase):
                 self.assertFalse((self.root / "posts.log").exists())
 
     def test_a_released_mapping_prints_reopen_commands_without_writing(self) -> None:
-        self.map_sessions({DIRECTOR_SESSION + ".phase-34h": "r1"})
+        self.map_sessions({work_name.legacy_work_name(DIRECTOR_SESSION, "34h"): "r1"})
         self.board({"r1": "released"})
         self.assert_reopen_refusal(self.repair())
 
@@ -2156,7 +2198,7 @@ class PhaseRepairTests(unittest.TestCase):
         path = self.directory / phase_reservation.STATE_FILE
         original = json.dumps(ACTIVE, indent=2) + "\n"
         _ = path.write_text(original)
-        self.map_sessions({DIRECTOR_SESSION + ".phase-34h": "another"})
+        self.map_sessions({work_name.legacy_work_name(DIRECTOR_SESSION, "34h"): "another"})
         result = self.repair()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("r1", result.stdout)
@@ -2185,7 +2227,7 @@ class PhaseRepairTests(unittest.TestCase):
         self.assert_reopen_refusal(self.repair())
 
     def test_a_phase_mapping_is_accepted_with_a_sibling_open(self) -> None:
-        self.map_sessions({DIRECTOR_SESSION + ".phase-34h": "r1"})
+        self.map_sessions({work_name.legacy_work_name(DIRECTOR_SESSION, "34h"): "r1"})
         sibling = phase_reservation.phase_directory(self.session, "35")
         _ = phase_reservation.enroll(sibling, "35", "board_ready")
         self.recorder_phases("34h", "35")
@@ -2195,7 +2237,7 @@ class PhaseRepairTests(unittest.TestCase):
                          {"kind": "enrolled_awaiting_first_touch", "phase": "35"})
 
     def test_a_missing_baseline_or_unreadable_board_never_creates_an_active_record(self) -> None:
-        self.map_sessions({DIRECTOR_SESSION + ".phase-34h": "r1"})
+        self.map_sessions({work_name.legacy_work_name(DIRECTOR_SESSION, "34h"): "r1"})
         (self.directory / phase_reservation.BASELINE_FILE).unlink()
         self.assertEqual(self.repair().returncode, 2)
         self.assertEqual(self.record_files(), [work_name.WORK_NAME_FILE])
@@ -2204,7 +2246,7 @@ class PhaseRepairTests(unittest.TestCase):
         self.assert_reopen_refusal(self.repair())
 
     def test_a_released_phase_mapping_does_not_adopt_the_directors_different_reservation(self) -> None:
-        self.map_sessions({DIRECTOR_SESSION + ".phase-34h": "released-phase", DIRECTOR_SESSION: "r1"})
+        self.map_sessions({work_name.legacy_work_name(DIRECTOR_SESSION, "34h"): "released-phase", DIRECTOR_SESSION: "r1"})
         self.assert_reopen_refusal(self.repair())
 
     def test_pending_checkpoint_release_proof_is_not_overwritten_by_repair(self) -> None:
@@ -2212,7 +2254,7 @@ class PhaseRepairTests(unittest.TestCase):
         self.assertTrue(phase_reservation.record_active(self.directory, phase_reservation.Acquisition("r1", "c1", "a" * 40)))
         phase_reservation.committed(self.directory, "b" * 40, repo=self.repo)
         original = (self.directory / phase_reservation.STATE_FILE).read_bytes()
-        self.map_sessions({DIRECTOR_SESSION + ".phase-34h": "r1"})
+        self.map_sessions({work_name.legacy_work_name(DIRECTOR_SESSION, "34h"): "r1"})
         for status in ("active", "outstanding", "released_after_checkpoint"):
             with self.subTest(status=status):
                 self.board({"r1": status})
@@ -2224,7 +2266,7 @@ class PhaseRepairTests(unittest.TestCase):
     def test_a_checkpoint_during_a_repair_keeps_its_pending_release_record(self) -> None:
         _ = phase_reservation.enroll(self.directory, "34h", "board_ready")
         self.assertTrue(phase_reservation.record_active(self.directory, phase_reservation.Acquisition("r1", "c1", "a" * 40)))
-        self.map_sessions({DIRECTOR_SESSION + ".phase-34h": "r2"})
+        self.map_sessions({work_name.legacy_work_name(DIRECTOR_SESSION, "34h"): "r2"})
         repair_thread = current_thread()
         checkpoint_waits = Event()
         guard = LauncherHangGuard("checkpoint during repair")
@@ -2272,7 +2314,7 @@ import json, os, subprocess, sys
 with open(os.environ["HELD_BERTH_LOG"], "a") as log:
     log.write(json.dumps([os.getcwd(), *sys.argv[1:]]) + "\n")
 board = json.load(open(os.environ["HELD_BOARD"]))
-if sys.argv[1] == "check":
+if sys.argv[1] in ("check", "claim"):
     print(json.dumps({"status": "unconfigured"}))
 elif sys.argv[1:] == ["board", "--json"]:
     print(os.environ["HELD_HOLDER_BOARD"])
@@ -2288,7 +2330,11 @@ elif sys.argv[1] == "release":
     json.dump(board, open(os.environ["HELD_BOARD"], "w"))
     print(json.dumps({"payload": {"data": {"status": "checkpointed"}}}))
 else:
-    print(json.dumps({"payload": {"data": {"lifecycle": board.get(sys.argv[3], {"status": "active"})}}}))
+    reservation = sys.argv[3]
+    path = {"r1": "src/one.py", "r2": "src/two.py"}.get(reservation, "")
+    data = {"reservation_id": reservation, "lifecycle": board.get(reservation, {"status": "active"}),
+            "race_extent": {"status": "editing", "scopes": [{"kind": "file", "path": path}]}}
+    print(json.dumps({"payload": {"data": data}}))
 '''
 
 
@@ -2449,6 +2495,13 @@ class HeldForTicketTests(unittest.TestCase):
             self.assertEqual(worker_panes.profile_worker_berth_environment(
                 live_worker, staff.StaffSnapshot((successor, live_worker)), self.session),
                 {"UNIT_RUN_DIR": str(self.session), phase_reservation.SESSION_ENVIRONMENT: source})
+            name_file = first / work_name.WORK_NAME_FILE
+            _ = name_file.write_text(phase_key)
+            with self.assertRaisesRegex(phase_reservation.StateRefused, "does not match the verified bound key"):
+                _ = phase_reservation.phase_session_for_owner(successor, self.session, "34h")
+            with self.assertRaisesRegex(phase_reservation.StateRefused, "does not match the verified bound key"):
+                _ = phase_reservation.phase_berth_session(self.session, destination, "34h")
+            _ = name_file.write_text(source)
             _ = recorder.write_text(json.dumps({"owner_staff_id": owner.id, "open_phases": open_phases}))
             _ = (first / phase_reservation.FILES_FILE).write_text("src/one.py\n")
             _ = (second / phase_reservation.FILES_FILE).write_text("src/two.py\n")

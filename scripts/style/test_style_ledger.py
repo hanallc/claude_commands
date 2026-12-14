@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from scripts.berth import work_name
 from scripts.style.ledger_test_support import add_saved_reservation_path, legacy_overlapping_tickets
 from scripts.style.ledger_test_support import ticket_owner_id
 
@@ -9,6 +10,7 @@ import unittest
 import fcntl
 import io
 import json
+import os
 import re
 import sqlite3
 import subprocess
@@ -2388,8 +2390,12 @@ print(' {{ "systemMessage": "Native hook message" }} ')
         hook = Path(__file__).resolve().parents[1] / "berth/install/hooks/berth_pre_edit.sh"
         event = {"session_id": owner.current_session, "cwd": str(self.unit), "tool_name": "Edit",
                  "tool_input": {"file_path": str(self.unit / path)}}
+        # Seed the legacy mapping through the native hook.
+        old_staff = self.root / "legacy-hook-staff.json"
+        _ = old_staff.write_text(json.dumps({"schema": 2, "rows": []}))
         return subprocess.run([str(hook)], input=json.dumps(event), capture_output=True, text=True,
-                              cwd=self.unit, check=False, timeout=TEST_HANG_GUARD_SECS)
+                              cwd=self.unit, env={**os.environ, "STAFF_FILE": str(old_staff)}, check=False,
+                              timeout=TEST_HANG_GUARD_SECS)
 
     def phase_edit(self, owner: staff.StaffRow, ticket: str, reservation: str, path: str) -> Path:
         reservation = BERTH_CLAIMS[reservation]
@@ -2397,6 +2403,8 @@ print(' {{ "systemMessage": "Native hook message" }} ')
         run = self.root / ("ticket-run-" + ticket)
         directory = phase_reservation.phase_directory(run, "7")
         _ = phase_reservation.enroll(directory, "7", "board_ready")
+        name = work_name.legacy_work_name(owner.current_session, "7")
+        _ = (directory / work_name.WORK_NAME_FILE).write_text(name)
         _ = (run / recorder_state.STATE_FILENAME).write_text(json.dumps({
             "owner_staff_id": owner.id, "open_phases": [{"id": "7", "title": ticket, "status": "active"}]}))
         head = self.git("rev-parse", "HEAD", cwd=self.unit)
@@ -2406,7 +2414,7 @@ print(' {{ "systemMessage": "Native hook message" }} ')
         _ = executable.write_text(f"""#!{sys.executable}
 import os, sys
 assert sys.argv[1:] == ['check', {path!r}, '--json']
-assert os.environ['CARGO_BERTH_SESSION_ID'] == {str(owner.current_session) + '.phase-7'!r}
+assert os.environ['CARGO_BERTH_SESSION_ID'] == {name!r}
 print({json.dumps(answer)!r})
 """)
         executable.chmod(0o755)
@@ -2452,7 +2460,7 @@ print({json.dumps(answer)!r})
         foreign = {**snapshot, "reservation_id": BERTH_CLAIMS["foreign"],
                    "holder": {"worktree_root": str(foreign_root or self.style), "branch": "refs/heads/style/main"}}
         _ = executable.write_text(f"""#!{sys.executable}
-import json, subprocess, sys
+import json, os, subprocess, sys
 from pathlib import Path
 log = Path({str(calls)!r})
 previous = log.read_text().splitlines() if log.exists() else []
@@ -2488,6 +2496,8 @@ else:
         assert (verb, args) == ('release', ['--json', '--'])
     with log.open('a') as file:
         file.write(reservation + '\\n')
+    with log.with_suffix('.names').open('a') as file:
+        file.write(json.dumps([reservation, os.environ.get('CARGO_BERTH_SESSION_ID')]) + '\\n')
     if reservation == {retry!r} and previous.count(reservation) < {retry_attempts!r}:
         print(json.dumps({{'status': 'outstanding', 'message': 'waiting for integration'}}))
         sys.exit(0)
@@ -2558,9 +2568,28 @@ else:
 
         calls = self.fake_berth_release(directors=("director",))
         self.checkpoint_ticket("1583", path, rule, directory)
-        with mock.patch.object(berth_board, "read_board", side_effect=read_berth_board):
+        with (mock.patch.object(berth_board, "read_board", side_effect=read_berth_board),
+              mock.patch.dict(os.environ, {work_name.SESSION_ENVIRONMENT: "another-work"})):
             self.merge_ticket("1583")
         self.assertEqual(self.released(calls), ["previous-claim", "saved-phase", "director"])
+        self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
+        names = [cast(list[str | None], json.loads(line)) for line in calls.with_suffix(".names").read_text().splitlines()]
+        self.assertIn([BERTH_CLAIMS["saved-phase"], work_name.read_work_name(directory)], names)
+
+    def test_saved_claim_release_uses_the_checkpoint_work_name(self) -> None:
+        self.sync()
+        path = self.sources[0]
+        rule = self.assign_ticket("1583", path)
+        directory = self.phase_edit(self.style_director(), "1583", "phase-1583", path)
+        name = work_name.read_work_name(directory)
+        self.assertTrue(name)
+        calls = self.fake_berth_release(directors=("phase-1583",))
+        self.checkpoint_ticket("1583", path, rule, directory)
+        with mock.patch.dict(os.environ, {work_name.SESSION_ENVIRONMENT: "another-work"}):
+            self.merge_ticket("1583")
+        self.assertEqual(self.released(calls), ["phase-1583"])
+        self.assertEqual(calls.with_suffix(".names").read_text().splitlines(),
+                         [json.dumps([BERTH_CLAIMS["phase-1583"], name])])
         self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
 
     def test_first_merge_preserves_a_director_claim_that_two_tickets_share(self) -> None:

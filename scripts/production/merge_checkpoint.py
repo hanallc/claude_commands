@@ -1601,6 +1601,29 @@ class NoBatchGateRun(NamedTuple):
 NO_BATCH_GATE_RUN = NoBatchGateRun()
 
 
+def _checkpoint_work_name(request: MergeRequest) -> str:
+    staff_record = request.staff_record
+    owner = staff_record.by_id(request.unit.staff_id) if staff_record is not None else None
+    if owner is None:
+        return ""
+    checkout = request.production.checkout
+    commit = good(git(checkout, "rev-parse", "--verify", request.commit + "^{commit}"), "merge")
+    events, _ = progress_history.load_events(("checkpoint",), record=staff_record)
+    runs: set[Path] = set()
+    for event in events:
+        if event.get("phase_id") != request.phase or event.get("checkpoint_commit") != commit:
+            continue
+        recorded_owner = event.get("owner_staff_id")
+        if recorded_owner != owner.id and (recorded_owner or event.get("working_dir") != str(request.unit.worktree)):
+            continue
+        run = event.get("session_dir")
+        if isinstance(run, str) and Path(run).is_absolute():
+            runs.add(Path(run))
+    if len(runs) > 1:
+        raise phase_reservation.StateRefused(f"{commit}: more than one run recorded phase {request.phase}")
+    return phase_reservation.phase_session_for_owner(owner, next(iter(runs)), request.phase) if runs else ""
+
+
 def merge(request: MergeRequest, *, batch_checkout: BatchGateRun | NoBatchGateRun = NO_BATCH_GATE_RUN,
           save_delivery: bool = True) -> str:
     checkout = request.production.checkout
@@ -1622,9 +1645,7 @@ def merge(request: MergeRequest, *, batch_checkout: BatchGateRun | NoBatchGateRu
     with build_folders.tool_folder("merge-message") as directory:
         message_path = Path(directory) / f"merge_{short}.msg"
         _ = message_path.write_text(message + "\n", encoding="utf-8")
-        owner = (request.staff_record.by_id(request.unit.staff_id)
-                 if request.staff_record is not None else None)
-        key = phase_reservation.retained_phase_key(owner, request.phase) if owner is not None else ""
+        key = _checkpoint_work_name(request)
         options = ("--no-ff", "-q", "-F", str(message_path))
         result = (run_merge_command(checkout, batch_checkout, "merge", request.commit, *options, berth_session=key)
                   if key else run_merge_command(checkout, batch_checkout, "merge", request.commit, *options))

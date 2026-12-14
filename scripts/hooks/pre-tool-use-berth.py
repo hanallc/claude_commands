@@ -150,21 +150,20 @@ def decide(raw: str, *, claude: bool = False) -> int:
         return _refuse("the Berth work folder is missing") if bound or claude else 0
     if not paths:
         return 0
-    root = phase_reservation.repository_root(Path(cwd))
     try:
-        if claude and not bound:
-            path = Path(paths[0])
-            scopes = _claude_scopes(root, Path(cwd), path) if root is not None else []
-            if not scopes and (edited_root := _edited_checkout(path)) is not None and edited_root != root:
-                root = edited_root
-                scopes = _claude_scopes(root, root, path)
-        else:
-            scopes = phase_reservation.repository_paths(root, Path(cwd), paths) if root is not None else []
+        edits: dict[Path, list[str]] = {}
+        for value in paths:
+            path = Path(cwd) / value
+            if (root := _edited_checkout(path)) is not None:
+                scopes = (_claude_scopes(root, root, path) if claude and not bound
+                          else phase_reservation.repository_paths(root, Path(cwd), [value]))
+                if scopes:
+                    edits.setdefault(root, []).extend(scopes)
     except (OSError, ValueError) as error:
         return _refuse(str(error))
-    if root is None:
+    if not edits and phase_reservation.repository_root(Path(cwd)) is None:
         return _native_claude_hook(raw) if claude and not bound else 0
-    if not scopes:
+    if not edits:
         return 0
     session_id = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
     if claude and isinstance(payload_session, str):
@@ -180,38 +179,42 @@ def decide(raw: str, *, claude: bool = False) -> int:
     except ValueError:
         # An unreadable recorder state gives no recorder list; check as before the recorder listed phases.
         phases = phase_reservation.held_phases(session_dir)
-    try:
-        phases = phase_reservation.enrolled_phases(phases, root, session_id)
-    except phase_reservation.StateRefused as error:
-        return _refuse(str(error))
-    missing = phase_reservation.missing_record_phases(phases, scopes, root)
-    if missing:
-        commands = "; ".join(phase_reservation.repair_command(session_dir, phase.phase, root) for phase in missing)
-        return _refuse(f"phase reservation record missing; restore it from berth's ledger: {commands}.")
-    attribution = phase_reservation.attribute(phases, scopes, root)
-    if isinstance(attribution, phase_reservation.Attribution) and attribution.refused:
-        return _refuse(phase_reservation.refusal_reason(phases, attribution.refused))
-    groups = list(attribution.by_phase.items()) if isinstance(attribution, phase_reservation.Attribution) else [(None, scopes)]
-    for phase, phase_scopes in groups:
+    for root, scopes in edits.items():
         try:
-            if phase is not None:
-                exact = (claude and not bound) or phase.phase.startswith(phase_reservation.EDIT_WORK_PREFIX)
-                answer = phase_reservation.check_phase_edit(root, phase_scopes, session_id, phase, phases,
-                                                           exact=exact, owner=claude_owner)
-            elif bound:
-                key = phase_reservation.phase_berth_session(session_dir, session_id)
-                answer = phase_reservation.check(root, phase_scopes, key)
-            else:
-                answer = phase_reservation.check_adhoc_edit(session_dir, root, phase_scopes, session_id,
-                                                           owner=claude_owner)
+            enrolled = phase_reservation.enrolled_phases(phases, root, session_id)
+            missing = phase_reservation.missing_record_phases(enrolled, scopes, root)
+            if missing:
+                commands = "; ".join(phase_reservation.repair_command(session_dir, phase.phase, root) for phase in missing)
+                return _refuse(f"phase reservation record missing; restore it from berth's ledger: {commands}.")
+            attribution = phase_reservation.attribute(enrolled, scopes, root)
+            if isinstance(attribution, phase_reservation.Attribution) and attribution.refused:
+                return _refuse(phase_reservation.refusal_reason(enrolled, attribution.refused))
+            groups = (list(attribution.by_phase.items()) if isinstance(attribution, phase_reservation.Attribution)
+                      else [(None, scopes)])
+            for phase, phase_scopes in groups:
+                if phase is not None:
+                    exact = (claude and not bound) or phase.phase.startswith(phase_reservation.EDIT_WORK_PREFIX)
+                    answer = phase_reservation.check_phase_edit(root, phase_scopes, session_id, phase, enrolled,
+                                                               exact=exact, owner=claude_owner)
+                else:
+                    key = phase_reservation.phase_berth_session(session_dir, session_id)
+                    owner = (staff.local_snapshot().owner_of(session_id) if bound and claude_owner is None
+                             else claude_owner)
+                    if owner is not None and owner.kind == "unit":
+                        answer = phase_reservation.check_adhoc_edit(session_dir, root, phase_scopes, session_id,
+                                                                   owner=owner)
+                    else:
+                        answer = phase_reservation.check(root, phase_scopes, key)
+                if bound and not held and answer.status == phase_reservation.UNCONFIGURED:
+                    continue
+                if answer.status in phase_reservation.FAILS_OPEN:
+                    if held or bound:
+                        return _refuse("binding reservation ledger is unreadable")
+                    continue
+                if answer.status != phase_reservation.CLEAR:
+                    return _refuse(f"{answer.status}: {answer.message or 'no detail'}.")
         except (OSError, ValueError) as error:
             return _refuse(str(error))
-        if bound and not held and answer.status == phase_reservation.UNCONFIGURED:
-            continue
-        if answer.status in phase_reservation.FAILS_OPEN:
-            return _refuse("binding reservation ledger is unreadable") if held or bound else 0
-        if answer.status != phase_reservation.CLEAR:
-            return _refuse(f"{answer.status}: {answer.message or 'no detail'}.")
     return 0
 
 

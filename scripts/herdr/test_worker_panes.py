@@ -1,6 +1,7 @@
 """Worker operations preserve native identity and proved pane ownership."""
 from __future__ import annotations
 
+from scripts.berth import work_name
 from scripts.direct import pass_record as pass_recorder
 
 import io
@@ -1065,6 +1066,10 @@ class WorkerPaneTests(StaffTestCase):
         run = Path(os.environ["UNIT_RUN_DIR"])
         state = run / "progress_history_state.json"
         if not state.exists():
+            name = work_name.legacy_work_name(self.parent.current_session, "earlier")
+            directory = run / "phases/earlier"
+            directory.mkdir(parents=True, exist_ok=True)
+            write_text_atomic(directory / work_name.WORK_NAME_FILE, name)
             history = prepare_recorder_history(run / "history.jsonl")
             write_text_atomic(state, json.dumps({"owner_staff_id": self.parent.id, "working_dir": str(self.root),
                 "open_phases": [{"id": "earlier", "title": "Earlier", "instance_id": "earlier-phase", "started_at": 1,
@@ -1842,7 +1847,7 @@ class WorkerPaneTests(StaffTestCase):
         opened = self.start()
         assert isinstance(opened, worker_panes.OpenWorker)
         key = "CARGO_BERTH_SESSION_ID"
-        expected = f"{self.parent.current_session}.phase-earlier"
+        expected = work_name.legacy_work_name(self.parent.current_session, "earlier")
         self.assertEqual(self.world.requests[-1][2].get(key), expected)
         entries = pane_launch.read(pane_launch.record_directory() / f"{self.world.session}.json")
         self.assertEqual(entries[opened.pane]["environment"].get(key), expected)
@@ -4261,7 +4266,7 @@ worker.{row.id}=320000
                 self.assertEqual(arguments[arguments.index("--model") + 1],
                                  models_registry.launch_settings("direct", "impl", family).model)
                 self.assertEqual(environment["CODEX_HOME" if family == "codex" else "CLAUDE_CONFIG_DIR"], str(target))
-                self.assertEqual(environment.get("CARGO_BERTH_SESSION_ID"), f"{self.parent.current_session}.phase-earlier")
+                self.assertEqual(environment.get("CARGO_BERTH_SESSION_ID"), work_name.legacy_work_name(self.parent.current_session, "earlier"))
 
     @staticmethod
     def select_codex_account(label: str) -> None:
