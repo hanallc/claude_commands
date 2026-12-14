@@ -47,6 +47,7 @@ SCRIPTS = REPOSITORY_ROOT / "scripts"
 # Direct CLI and imported callers share the picker's domain variants.
 _ = sys.modules.setdefault("scripts.accounts.accounts", sys.modules[__name__])
 
+from scripts.production.development_roles import base_kind
 from scripts.whoami import account  # noqa: E402
 from scripts.herdr import herdr_types  # noqa: E402
 from scripts.whoami.account import ResolvedHistoryLabel as ResolvedHistoryLabel, HistoricalAccountUnresolved as HistoricalAccountUnresolved  # noqa: E402
@@ -2090,7 +2091,7 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
                     staff.StaffId(worker_id) if worker_id else member_launch.LAUNCH_WITHOUT_STAFF)
                 if worker_id and test_role:
                     row = staff.local_snapshot().by_id(staff.StaffId(worker_id))
-                    if row is not None and development_roles.is_test_role(row.name):
+                    if row is not None and development_roles.is_test_kind(row.kind):
                         worker = row
                 configured = member_launch.worker_launch(source.role.value, "claude", member=worker, name=name,
                                                          configuration=configuration)
@@ -2122,7 +2123,7 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
             if not isinstance(row, member_launch.LaunchWithoutStaff):
                 from scripts.herdr import pane_launch
 
-                if (row.kind == "producer" and development_roles.is_test_role(row.name)
+                if (base_kind(row.kind) == "producer" and development_roles.is_test_kind(row.kind)
                         and pane_launch.producer_launch_request_key(row.id) in environment
                         and environment.get(models_registry.OPERATION_ENVIRONMENT[0])):
                     configuration = models_registry.launch_snapshot(environment)
@@ -2533,8 +2534,8 @@ def quota_recovery_target(row: staff.StaffRow, record: staff.StaffSnapshot, fami
 
     group = moves.member_group(row)
     role = role_map.member_account_role(group, family)
-    test_role = development_roles.is_test_role(row.name)
-    codex_worker = family == "codex" and row.kind == "worker"
+    test_role = development_roles.is_test_kind(row.kind)
+    codex_worker = family == "codex" and base_kind(row.kind) == "worker"
     pin = (moves.member_pin(row.id, role, test_pin=True) if test_role
            else moves.member_pin(row.id, role, test_pin=True, test_role=False))
     if isinstance(pin, note_file.NumberedAccountLabel):
@@ -2573,7 +2574,7 @@ def try_quota_member_move(owner: staff.StaffOwner, record: staff.StaffSnapshot,
     from scripts.whoami import quota_state
 
     row, family = owner.row, owner.family
-    if row.kind == "worker" and family == "codex" and quota_state.no_worker_mode():
+    if base_kind(row.kind) == "worker" and family == "codex" and quota_state.no_worker_mode():
         return False
     if isinstance(moves.member_move_claim(row.id, owner.native_session), moves.MemberMoveClaim):
         return True
@@ -4708,7 +4709,7 @@ def move_profile_account(row: staff.StaffRow, record: staff.StaffSnapshot, targe
     """Move one selected test member on its existing account-move path."""
     from scripts.production import development_roles
 
-    if not development_roles.is_test_role(row.name):
+    if not development_roles.is_test_kind(row.kind):
         return SessionMoveRefused(row.id, "an account submission requires a test member")
     account = note_file.parse_account_label(target)
     if not isinstance(account, note_file.NumberedAccountLabel):
@@ -4718,7 +4719,7 @@ def move_profile_account(row: staff.StaffRow, record: staff.StaffSnapshot, targe
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         return SessionMoveRefused(row.id, str(error))
     reason = "account move by hand"
-    if row.kind == "worker":
+    if base_kind(row.kind) == "worker":
         pane_moves = cast(PaneMoves, cast(object, import_module("scripts.accounts.pane_moves")))
         return pane_moves.move_worker(row, record, target, reason, pane_moves.run_for_worker(row, record), operation=operation)
     batch = cast(SessionBatchMove, import_module("scripts.agents.stop_resume").move_sessions)
@@ -4966,7 +4967,7 @@ def _move_worker_row(pane_moves: PaneMoves, row: staff.StaffRow, record: staff.S
     from scripts.production import staff
 
     try:
-        if row.kind == "producer":
+        if base_kind(row.kind) == "producer":
             owner = staff.resolve_owner(record, row.id)
             if (not user_command and isinstance(owner, staff.StaffOwner)
                     and not _producer_recovery_keeps_family(owner)):
@@ -5231,7 +5232,7 @@ def detached_move_context(identity: str) -> str:
         if len(matches) != 1:
             return ""
         row = matches[0]
-    if row.kind != "worker":
+    if base_kind(row.kind) != "worker":
         return ""
     pane_moves = cast(PaneMoves, cast(object, import_module("scripts.accounts.pane_moves")))
     context = cast(Callable[[Path, str], str], import_module("scripts.agents.detached_runs").resume_context)
@@ -5472,7 +5473,7 @@ def _run_group_move(
     attempted = tuple(row.id for row in rows) if pending is None else pending
     unfinished = tuple(identity for identity in attempted if identity not in finished)
     cleanup_rows = (*rows, *members.inactive) if pending is None else rows
-    test_members = tuple(row.id for row in cleanup_rows if development_roles.is_test_role(row.name))
+    test_members = tuple(row.id for row in cleanup_rows if development_roles.is_test_kind(row.kind))
     handed_off = tuple(row.id for row, outcome in zip(rows, outcomes)
                        if isinstance(outcome, stop_results.MoveHandedOff) and not isinstance(outcome, moves.MoveInProgress))
     return GroupMoveExecution(result, unfinished, test_members, notices, discovery_pending, handed_off)
@@ -6088,7 +6089,7 @@ def move(session: str, target: str, *, dry_run: bool = False, why: str = "", ale
         matches = [item for item in live if item.session_id == session]
         if not matches:
             matches = [item for item in live if item.name == session]
-        if len(matches) == 1 and development_roles.is_test_role(matches[0].name):
+        if len(matches) == 1 and matches[0].kind not in ("top-level", "session") and development_roles.is_test_kind(matches[0].kind):
             _ = moves.test_member_account("units", requested=target)
         on_target = False
         if len(matches) == 1 and session_account_label(matches[0]) == target:
@@ -6103,7 +6104,7 @@ def move(session: str, target: str, *, dry_run: bool = False, why: str = "", ale
                     matches = [item for item in live if item.session_id == session]
                     if len(matches) == 1 and session_account_label(matches[0]) == target:
                         member = staff.initial_snapshot().by_current_session(session)
-                        if member is not None and member.kind != "session" and development_roles.is_test_role(member.name):
+                        if member is not None and member.kind != "session" and development_roles.is_test_kind(member.kind):
                             test_member = member
                             _ = moves.supersede_group_member_move(member.id, session)
                             saved = moves.read_latest_request(session)
@@ -10685,10 +10686,10 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
         return host == machine or staff.worktree_host(host) == staff.worktree_host(machine)
 
     def local_member(member: staff.StaffRow) -> bool:
-        if (isinstance(member.ownership, staff.RecordedOwnership) and development_roles.is_test_role(member.name)
-                and member.kind in ("unit", "showrunner", "producer")):
+        if (isinstance(member.ownership, staff.RecordedOwnership) and development_roles.is_test_kind(member.kind)
+                and base_kind(member.kind) in ("unit", "showrunner", "producer")):
             return local_host(member.ownership.host)
-        owner = (membership.parent_of(member) or member) if member.kind == "worker" else member
+        owner = (membership.parent_of(member) or member) if base_kind(member.kind) == "worker" else member
         if isinstance(owner.doc, staff.LiveDoc):
             return owner.doc.machine == machine
         location = owner.worktree
@@ -10719,10 +10720,10 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
     settings_by_pid = {pid: _session_config_dir(pid) for pid in dict.fromkeys(session["pid"] for session in running)}
     live = {session["sessionId"]: session for session in running}
     directors = (*staff.active(membership, "unit"), *staff.active(membership, "showrunner"))
-    test_directors = {member.id for member in directors if development_roles.is_test_role(member.name)}
+    test_directors = {member.id for member in directors if development_roles.is_test_kind(member.kind)}
     producers = {member.id: member for member in staff.active(membership, "producer") if local_member(member)}
     test_producers = {member.id for member in staff.active(membership, "producer")
-                      if development_roles.is_test_role(member.name)}
+                      if development_roles.is_test_kind(member.kind)}
 
     @cache
     def legacy_producer_family() -> str:
@@ -10796,6 +10797,8 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
             if include_session_starts:
                 record_start(directory, _session_started_at(session["pid"], session.get("procStart", "")))
         owner = membership.by_current_session(identity)
+        if owner is not None and development_roles.is_test_kind(owner.kind):
+            continue
         if owner is not None and owner.id in test_directors:
             if owner.id in changed_owners:
                 continue
@@ -10939,6 +10942,8 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
 
         for states in _observe_worker_panes(worker_panes, parents, membership).values():
             for state in states:
+                if state.row.kind != "worker":
+                    continue
                 if isinstance(state, worker_panes.OpenWorker):
                     worker_pane_ids[state.row.current_session] = state.pane
                 evidence = session_staff.worker_backend(membership, state.row.id)

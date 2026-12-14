@@ -18,7 +18,7 @@ class MemberAccountTests(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         path = root / "groups.json"
         _ = path.write_text(json.dumps({"units": "claude2", "test": {"claude": "claude9", "codex": "codex9"}}))
-        row = staff.StaffRow(staff.StaffId("fixture"), "unit", "i1716-fixture-unit", staff.STAFF_ROOT,
+        row = staff.StaffRow(staff.StaffId("fixture"), "test_unit", "i1716-fixture-unit", staff.STAFF_ROOT,
                              current_session=staff.StaffId(""), home=staff.SessionHome(root / ".claude2"))
         claude = accounts.NamedAccount("claude9", root / ".claude9")
         codex = accounts.CodexWorkersAccount("codex9", root / ".codex9")

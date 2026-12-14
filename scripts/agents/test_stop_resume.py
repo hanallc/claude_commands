@@ -2787,7 +2787,7 @@ class StopResumeTests(unittest.TestCase):
                     self.set_test_accounts()
                 _ = write_registry(registry, {"producer_defaults": {"model": default},
                     "roles": {f"producer.{name}.model": named}}, update=True)
-                row = staff.StaffRow(staff.StaffId(f"{name}-owner"), "producer", name, staff.STAFF_ROOT,
+                row = staff.StaffRow(staff.StaffId(f"{name}-owner"), staff.admission_kind("producer", name), name, staff.STAFF_ROOT,
                                      current_session=staff.StaffId(identity))
                 self.tab_titles["w1:t9"] = name
                 with (patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((row,))),
@@ -4352,8 +4352,8 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual(staff.by_id(row.id), replace(paused, paused=staff.Active()))
 
     def test_resume_keeps_a_running_test_director_paused_until_its_profile_publishes(self) -> None:
-        parent = fixture_member("showrunner", name="i1716-fixture-parent")
-        row = fixture_member("unit", name="i1716-fixture-director", parent=parent.id,
+        parent = fixture_member("test_showrunner", name="i1716-fixture-parent")
+        row = fixture_member("test_unit", name="i1716-fixture-director", parent=parent.id,
                              runtime_id=self.entry["session_id"],
                              worktree=staff.PresentWorktree(remote.local_machine(), self.root))
         paused = staff.pause(row.id, "Fixture pause.")
@@ -4867,7 +4867,7 @@ class StopResumeTests(unittest.TestCase):
 
     def test_switch_source_release_keeps_its_fence_through_an_unproved_stop(self) -> None:
         identity = self.entry["session_id"]
-        row = fixture_member("producer", name="i1716-gomez-2-stop-source", runtime_id=identity)
+        row = fixture_member("test_producer", name="i1716-gomez-2-stop-source", runtime_id=identity)
         row = staff.publish_owner(row, row.current_session, "claude", remote.local_machine(),
                                   started_at=datetime.now(timezone.utc))
         fenced = staff.fence_switch_owner(row)
@@ -4899,8 +4899,8 @@ class StopResumeTests(unittest.TestCase):
         from scripts.lib.conf_fixture import APPROVED_MODEL_PROFILES
 
         machine = remote.local_machine()
-        parent = fixture_member("showrunner", name="i1716-gomez-13-peer-showrunner")
-        unit = fixture_member("unit", name="i1716-gomez-13-peer-unit-director", parent=parent.id,
+        parent = fixture_member("test_showrunner", name="i1716-gomez-13-peer-showrunner")
+        unit = fixture_member("test_unit", name="i1716-gomez-13-peer-unit-director", parent=parent.id,
                               worktree=staff.PresentWorktree(machine, self.root))
         unit = staff.set_home(unit.id, staff.SessionHome(self.root / ".claude3"))
         unit = staff.publish_owner(unit, unit.current_session, "claude", machine, started_at=datetime.now(timezone.utc))
@@ -4949,7 +4949,7 @@ class StopResumeTests(unittest.TestCase):
         self.set_test_accounts()
         name = "i1716-gomez-15-deferred-switch"
         machine = remote.local_machine()
-        member = fixture_member("producer", name=name, worktree=staff.PresentWorktree(machine, self.root))
+        member = fixture_member("test_producer", name=name, worktree=staff.PresentWorktree(machine, self.root))
         member = staff.set_home(member.id, staff.SessionHome(self.root / ".claude3"))
         member = staff.publish_owner(member, member.current_session, "claude", machine,
                                      started_at=datetime.now(timezone.utc))
@@ -5006,7 +5006,7 @@ class StopResumeTests(unittest.TestCase):
     def test_retry_preserves_the_successor_of_a_main_profile_switch(self) -> None:
         machine = remote.local_machine()
         name = "i1716-gomez-14-main-successor"
-        source = fixture_member("producer", name=name, worktree=staff.PresentWorktree(machine, self.root))
+        source = fixture_member("test_producer", name=name, worktree=staff.PresentWorktree(machine, self.root))
         source = staff.set_home(source.id, staff.SessionHome(self.root / ".claude3"))
         at = datetime.now(timezone.utc)
         source = staff.publish_owner(source, source.current_session, "claude", machine, started_at=at)
@@ -5062,7 +5062,7 @@ class StopResumeTests(unittest.TestCase):
     def check_retry_exports_saved_switch(self, step: stop_resume.ProfileSwitchStep) -> None:
         name = "i1716-gomez-13-export-" + step.name.lower().replace("_", "-")
         machine = remote.local_machine()
-        member = fixture_member("producer", name=name, worktree=staff.PresentWorktree(machine, self.root))
+        member = fixture_member("test_producer", name=name, worktree=staff.PresentWorktree(machine, self.root))
         member = staff.set_home(member.id, staff.SessionHome(self.root / ".claude3"))
         member = staff.publish_owner(member, member.current_session, "claude", machine,
                                      started_at=datetime.now(timezone.utc))
@@ -5111,7 +5111,7 @@ class StopResumeTests(unittest.TestCase):
     def test_peer_restore_refusal_keeps_the_proved_switch_fenced_until_retry(self) -> None:
         machine = remote.local_machine()
         name = "i1716-gomez-10-peer-restore"
-        member = fixture_member("producer", name=name, worktree=staff.PresentWorktree(machine, self.root))
+        member = fixture_member("test_producer", name=name, worktree=staff.PresentWorktree(machine, self.root))
         member = staff.set_home(member.id, staff.SessionHome(self.root / ".claude3"))
         member = staff.publish_owner(member, member.current_session, "claude", machine,
                                      started_at=datetime.now(timezone.utc))
@@ -5185,7 +5185,7 @@ class StopResumeTests(unittest.TestCase):
 
     def test_profile_switch_rollback_leaves_a_replacement_in_the_saved_pane(self) -> None:
         machine = remote.local_machine()
-        member = fixture_member("producer", name="i1716-gomez-8-rollback-replacement",
+        member = fixture_member("test_producer", name="i1716-gomez-8-rollback-replacement",
                                 worktree=staff.PresentWorktree(machine, self.root))
         member = staff.set_home(member.id, staff.SessionHome(self.root / ".claude3"))
         at = datetime.now(timezone.utc)
@@ -5235,7 +5235,7 @@ class StopResumeTests(unittest.TestCase):
 
     def test_profile_switch_rollback_requires_the_legacy_successor_receipt(self) -> None:
         machine = remote.local_machine()
-        member = fixture_member("producer", name="i1716-gomez-8-rollback-receipt",
+        member = fixture_member("test_producer", name="i1716-gomez-8-rollback-receipt",
                                 worktree=staff.PresentWorktree(machine, self.root))
         member = staff.set_home(member.id, staff.SessionHome(self.root / ".claude3"))
         at = datetime.now(timezone.utc)
@@ -5266,7 +5266,7 @@ class StopResumeTests(unittest.TestCase):
 
     def test_profile_switch_checks_the_destination_before_fencing_its_successor(self) -> None:
         machine = remote.local_machine()
-        member = fixture_member("producer", name="i1716-gomez-8-rollback-proof",
+        member = fixture_member("test_producer", name="i1716-gomez-8-rollback-proof",
                                 worktree=staff.PresentWorktree(machine, self.root))
         member = staff.set_home(member.id, staff.SessionHome(self.root / ".claude3"))
         at = datetime.now(timezone.utc)
@@ -5335,7 +5335,7 @@ class StopResumeTests(unittest.TestCase):
 
     def test_profile_switch_source_stop_has_no_fallback_when_staff_lookup_misses(self) -> None:
         machine = remote.local_machine()
-        member = fixture_member("producer", name="i1716-gomez-8-source-miss",
+        member = fixture_member("test_producer", name="i1716-gomez-8-source-miss",
                                 worktree=staff.PresentWorktree(machine, self.root))
         member = staff.set_home(member.id, staff.SessionHome(self.root / ".claude3"))
         at = datetime.now(timezone.utc)
@@ -5371,7 +5371,7 @@ class StopResumeTests(unittest.TestCase):
 
     def test_profile_switch_recovers_the_tab_opened_before_its_pane_was_saved(self) -> None:
         machine = remote.local_machine()
-        member = fixture_member("producer", name="i1716-gomez-8-reservation-crash",
+        member = fixture_member("test_producer", name="i1716-gomez-8-reservation-crash",
                                 worktree=staff.PresentWorktree(machine, self.root))
         member = staff.set_home(member.id, staff.SessionHome(self.root / ".claude3"))
         member = staff.publish_owner(member, member.current_session, "claude", machine, started_at=datetime.now(timezone.utc))
@@ -5436,7 +5436,7 @@ class StopResumeTests(unittest.TestCase):
 
     def check_unbound_reservation_rolls_back(self, *, legacy: bool) -> None:
         machine = remote.local_machine()
-        member = fixture_member("producer", name="i1716-gomez-8-unbound-reservation",
+        member = fixture_member("test_producer", name="i1716-gomez-8-unbound-reservation",
                                 worktree=staff.PresentWorktree(machine, self.root))
         member = staff.set_home(member.id, staff.SessionHome(self.root / ".claude3"))
         member = staff.publish_owner(member, member.current_session, "claude", machine, started_at=datetime.now(timezone.utc))
@@ -5521,7 +5521,7 @@ class StopResumeTests(unittest.TestCase):
         from scripts.lib.conf_fixture import APPROVED_MODEL_PROFILES
 
         self.set_test_accounts(claude=test_claude)
-        member = fixture_member("producer", name=f"i1716-gomez-8-rollback-{failure}",
+        member = fixture_member("test_producer", name=f"i1716-gomez-8-rollback-{failure}",
                                 worktree=staff.PresentWorktree(remote.local_machine(), self.root))
         home = staff.SessionHome(self.root / ".claude3")
         member = staff.set_home(member.id, home)
@@ -5796,9 +5796,9 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual((resolved.native_session, resolved.family, resolved.generation), (member.current_session, "claude", 2))
 
     def test_profile_destination_requires_director_permissions_and_the_visible_profile(self) -> None:
-        producer = fixture_member("producer", name="i1716-gomez-2-proof-producer")
-        showrunner = fixture_member("showrunner", name="i1716-gomez-2-proof-showrunner")
-        unit = fixture_member("unit", name="i1716-gomez-2-proof-unit", parent=showrunner.id)
+        producer = fixture_member("test_producer", name="i1716-gomez-2-proof-producer")
+        showrunner = fixture_member("test_showrunner", name="i1716-gomez-2-proof-showrunner")
+        unit = fixture_member("test_unit", name="i1716-gomez-2-proof-unit", parent=showrunner.id)
         settings = models_registry.LaunchSettings("codex", "gpt-test", "high", "")
         home = self.root / ".codex2"
         account = accounts.CodexWorkersAccount("codex2", home)
@@ -6628,7 +6628,7 @@ class StopResumeTests(unittest.TestCase):
         for corrupt_claim in (False, True):
             with self.subTest(corrupt_claim=corrupt_claim):
                 if corrupt_claim:
-                    owner = fixture_member("producer", name="i1716-gomez-4-corrupt-legacy-producer")
+                    owner = fixture_member("test_producer", name="i1716-gomez-4-corrupt-legacy-producer")
                     claim = moves.store_file().parent / "member-move-claims" / moves.native_row_key(owner.id)
                     atomic_file.write_text_atomic(claim, '{"generation": "invalid"}')
                 for command in ("result", "retry", "result"):
@@ -6702,7 +6702,7 @@ class StopResumeTests(unittest.TestCase):
             if claim_state == "empty":
                 claims.mkdir(parents=True)
             elif claim_state == "finished":
-                test_member = fixture_member("showrunner", name="i1716-gomez-7-finished")
+                test_member = fixture_member("test_showrunner", name="i1716-gomez-7-finished")
                 atomic_file.write_text_atomic(claims / moves.native_row_key(test_member.id), '{"generation": 1}')
             for command, exact in (("result", False), ("retry", False), ("retry", True)):
                 with (self.subTest(claim_state=claim_state, command=command, exact=exact),
@@ -10674,7 +10674,7 @@ class FreshJobStopTests(StaffTestCase):
         from scripts.production import document_job
         from scripts.usage import collect
 
-        parent = fixture_member("showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
+        parent = fixture_member("test_showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
         brief = astra_work.DocumentBrief(parent.id, "fixture-stop-job", "designer", "", str(self.root), "Work.", (), ())
         folder = astra_work.job_folder(astra_work.document_job_id(parent.id, brief.request_id))
         profile = astra_work.JobProfile("claude", "opus", "high", "", "claude1")
@@ -10756,7 +10756,7 @@ class MoveNowTests(unittest.TestCase):
         test = staff.StaffId(str(uuid4()))
         record = staff.StaffSnapshot((
             staff.StaffRow(live, "showrunner", "fixture-live", staff.STAFF_ROOT, current_session=live),
-            staff.StaffRow(test, "showrunner", "i1716-fixture-move", staff.STAFF_ROOT, current_session=test),
+            staff.StaffRow(test, "test_showrunner", "i1716-fixture-move", staff.STAFF_ROOT, current_session=test),
         ))
         resumed: list[str] = []
 

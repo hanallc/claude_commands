@@ -22,7 +22,7 @@ from scripts.lib import atomic_file, build_folders, models_registry
 from scripts.maintenance.vault_save import install_producer_media_rules
 from scripts.message import roster
 from scripts.production import staff
-from scripts.production.development_roles import is_test_role
+from scripts.production.development_roles import base_kind, is_test_kind, is_test_role
 
 if TYPE_CHECKING:
     from scripts.production import the_list
@@ -58,7 +58,7 @@ def _text(values: Mapping[str, object], key: str) -> str:
 
 
 def _producer_rows(record: staff.StaffSnapshot, name: str) -> list[staff.StaffRow]:
-    return [row for row in record.all_rows if row.kind == "producer" and name in (row.name, row.id, row.current_session)]
+    return [row for row in record.all_rows if base_kind(row.kind) == "producer" and name in (row.name, row.id, row.current_session)]
 
 
 def lookup(name: str, record: staff.StaffSnapshot) -> staff.StaffRow | None:
@@ -77,7 +77,7 @@ def pending_test_rename_reference(old: str, new: str, record: staff.StaffSnapsho
     if not (is_test_role(old) and is_test_role(new)):
         return None
     row = lookup(new, record)
-    if row is None or row.name != new:
+    if row is None or row.name != new or not is_test_kind(row.kind):
         return None
     for reference in dict.fromkeys((row.id, row.current_session)):
         saved = _read(_path("rename", reference))
@@ -139,7 +139,7 @@ def add(name: str, *, job: str = "") -> int:
     path = producer_creation.record_path(name)
     with producer_creation.operation(name):
         record = staff.initial_snapshot()
-        matches = [row for row in record.find(kind="producer") if row.name == name]
+        matches = [row for row in record.find(kind=staff.admission_kind("producer", name)) if row.name == name]
         if len(matches) > 1:
             raise ValueError(f"{name}: several producer rows have this name")
         own = matches[0] if matches else None
@@ -178,7 +178,7 @@ def add(name: str, *, job: str = "") -> int:
         if not isinstance(result, stop_resume.ClaudeUp):
             raise ValueError(result.reason if isinstance(result, stop_resume.ResumeFailed) else f"{name}: first start failed")
         admitted = staff.initial_snapshot().by_current_session(result.session_id)
-        if admitted is None or admitted.name != name or admitted.kind != "producer":
+        if admitted is None or admitted.name != name or base_kind(admitted.kind) != "producer":
             raise ValueError(f"{name}: the first start did not record the producer")
         producer_creation.write_record(path, {**producer_creation.read_record(path), "staff": admitted.id,
                                                "account": result.account, "tab": result.pane_id})
@@ -240,10 +240,10 @@ def rename(old: str, new: str, repair_displays: Callable[[staff.StaffRow, str], 
         if saved:
             if _text(saved, "name") != new:
                 raise ValueError(f"{old}: retry the rename to {_text(saved, 'name')}")
-            if (row.kind != "producer" or row.name not in (previous, new)
+            if (base_kind(row.kind) != "producer" or row.name not in (previous, new)
                     or journal_reference != old and journal_reference not in (row.id, row.current_session)):
                 raise ValueError(f"{path}: the saved rename no longer matches its producer")
-        if row.kind != "producer" or row.awaits_legacy_removal:
+        if base_kind(row.kind) != "producer" or row.awaits_legacy_removal:
             raise ValueError(f"{old}: no active producer")
         _protect_morty(row)
         _require_local(row)
@@ -254,7 +254,7 @@ def rename(old: str, new: str, repair_displays: Callable[[staff.StaffRow, str], 
             _require_no_admission(new)
             record = staff.initial_snapshot()
             row = record.by_id(row.id)
-            if (row is None or row.kind != "producer" or row.name not in (previous, new)
+            if (row is None or base_kind(row.kind) != "producer" or row.name not in (previous, new)
                     or row.awaits_legacy_removal):
                 raise ValueError(f"{old}: the producer changed before the rename")
             _require_local(row)
@@ -331,7 +331,7 @@ def finish_removed(reference: str, record: staff.StaffSnapshot) -> bool:
         if raw is None:
             continue
         row = staff.StaffRow.from_json(raw)
-        if (row.kind == "producer" and path in (_path("retire", row.id), _retirement_completion_path(row))
+        if (base_kind(row.kind) == "producer" and path in (_path("retire", row.id), _retirement_completion_path(row))
                 and record.by_id(row.id) is None and reference in (row.id, row.name, row.current_session)):
             matches[row.id] = row, path
     if len(matches) > 1:
@@ -347,7 +347,7 @@ def _showrunner(item: the_list.ListItem, record: staff.StaffSnapshot) -> staff.S
     from scripts.production import the_list
 
     row = record.by_id(item.owner) if not isinstance(item.owner, the_list.UnassignedOwner) else None
-    while row is not None and row.kind != "showrunner":
+    while row is not None and base_kind(row.kind) != "showrunner":
         row = record.parent_of(row)
     return row
 
@@ -389,7 +389,7 @@ def retire(reference: str, *, to: str | None, duty_to: str | None = None) -> int
             _require_no_admission(name)
             record = staff.initial_snapshot()
             row = record.by_id(row.id)
-            if row is None or row.kind != "producer" or row.name != name or row.worktree != expected_worktree:
+            if row is None or base_kind(row.kind) != "producer" or row.name != name or row.worktree != expected_worktree:
                 raise ValueError(f"{reference}: the producer changed before retirement")
             _require_local(row)
             if staff.hand_over_retirement_duties(record, row, duty_to, list_to=to):

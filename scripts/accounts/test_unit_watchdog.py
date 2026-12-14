@@ -97,8 +97,8 @@ class QualifiedRecoveryTests(StaffTestCase):
 
     def test_queued_recovery_leaves_the_successor_alone(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-1"
-        parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
-        director = fixture_member("unit", name=f"{prefix}-director", parent=parent.id)
+        parent = fixture_member("test_showrunner", name=f"{prefix}-showrunner")
+        director = fixture_member("test_unit", name=f"{prefix}-director", parent=parent.id)
         first = staff.publish_owner(director, director.current_session, "claude", "natedev", started_at=NOW)
         owner = staff.resolve_owner(staff.snapshot(), director.id)
         assert isinstance(owner, staff.StaffOwner)
@@ -119,7 +119,7 @@ class QualifiedRecoveryTests(StaffTestCase):
 
     def test_queued_recovery_requires_a_native_stop_after_its_pane_is_absent(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-1"
-        parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
+        parent = fixture_member("test_showrunner", name=f"{prefix}-showrunner")
         cases = (
             ("stopped", herdr.StoppedConversation(), sessions.SessionNotLive(), ""),
             ("live", herdr.LiveConversation("codex", (123,)), sessions.LiveSessionProcess(123), ""),
@@ -128,7 +128,7 @@ class QualifiedRecoveryTests(StaffTestCase):
         )
         families: tuple[staff.NativeFamily, ...] = ("codex", "claude")
         for family in families:
-            director = fixture_member("unit", name=f"{prefix}-{family}", parent=parent.id)
+            director = fixture_member("test_unit", name=f"{prefix}-{family}", parent=parent.id)
             _ = staff.publish_owner(director, director.current_session, family, "natedev", started_at=NOW)
             owner = staff.resolve_owner(staff.snapshot(), director.id)
             assert isinstance(owner, staff.StaffOwner)
@@ -153,8 +153,8 @@ class QualifiedRecoveryTests(StaffTestCase):
 
     def test_watchdog_resumes_only_the_admitted_account_move(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-1"
-        parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
-        director = fixture_member("unit", name=f"{prefix}-director", parent=parent.id)
+        parent = fixture_member("test_showrunner", name=f"{prefix}-showrunner")
+        director = fixture_member("test_unit", name=f"{prefix}-director", parent=parent.id)
         _ = staff.publish_owner(director, director.current_session, "claude", "natedev", started_at=NOW)
         owner = staff.resolve_owner(staff.snapshot(), director.id)
         assert isinstance(owner, staff.StaffOwner)
@@ -189,8 +189,8 @@ class QualifiedRecoveryTests(StaffTestCase):
 
     def test_watchdog_recovers_the_saved_move_after_the_source_host_is_lost(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-1"
-        parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
-        director = fixture_member("unit", name=f"{prefix}-director", parent=parent.id,
+        parent = fixture_member("test_showrunner", name=f"{prefix}-showrunner")
+        director = fixture_member("test_unit", name=f"{prefix}-director", parent=parent.id,
                                   worktree=staff.PresentWorktree("natedev", self.root))
         first = staff.publish_owner(director, director.current_session, "claude", "natedev", started_at=NOW)
         original = staff.resolve_owner(staff.snapshot(), director.id)
@@ -273,8 +273,8 @@ class QualifiedRecoveryTests(StaffTestCase):
 
     def test_quota_signal_rechecks_the_move_claim_and_account_capacity(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-1"
-        parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
-        director = fixture_member("unit", name=f"{prefix}-director", parent=parent.id)
+        parent = fixture_member("test_showrunner", name=f"{prefix}-showrunner")
+        director = fixture_member("test_unit", name=f"{prefix}-director", parent=parent.id)
         _ = staff.publish_owner(director, director.current_session, "codex", "natedev", started_at=NOW)
         lifetime = ProcessLifetime(12345, "fixture-start")
         process = codex_hard_stop.AccountStopProcess(
@@ -336,8 +336,8 @@ class QualifiedRecoveryTests(StaffTestCase):
 
     def test_quota_signal_requires_an_exact_native_claim_when_no_staff_row_matches(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-1"
-        parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
-        director = fixture_member("unit", name=f"{prefix}-director", parent=parent.id)
+        parent = fixture_member("test_showrunner", name=f"{prefix}-showrunner")
+        director = fixture_member("test_unit", name=f"{prefix}-director", parent=parent.id)
         _ = staff.publish_owner(director, director.current_session, "codex", "natedev", started_at=NOW)
         leader = ProcessLifetime(12345, "fixture-start")
         process = codex_hard_stop.AccountStopProcess(
@@ -390,8 +390,8 @@ class QualifiedRecoveryTests(StaffTestCase):
 
     def test_notice_retry_keeps_its_receipt_after_director_transfer(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-1"
-        parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
-        director = fixture_member("unit", name=f"{prefix}-director", parent=parent.id)
+        parent = fixture_member("test_showrunner", name=f"{prefix}-showrunner")
+        director = fixture_member("test_unit", name=f"{prefix}-director", parent=parent.id)
         first = staff.publish_owner(director, director.current_session, "codex", "natedev", started_at=NOW)
         successor = staff.native_id(fixture_runtime_id(f"{prefix}-successor"))
         sent: list[str] = []
@@ -547,8 +547,8 @@ class QualifiedRecoveryTests(StaffTestCase):
     def test_notice_proof_write_failure_blocks_retry_past_the_cutoff(self) -> None:
         _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "machines.conf")
         prefix = f"i1716-{uuid4().hex[:8]}-5a"
-        parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
-        director = fixture_member("unit", name=f"{prefix}-director", parent=parent.id)
+        parent = fixture_member("test_showrunner", name=f"{prefix}-showrunner")
+        director = fixture_member("test_unit", name=f"{prefix}-director", parent=parent.id)
         first = staff.publish_owner(director, director.current_session, "codex", "natedev", started_at=NOW)
         owner = staff.resolve_owner(staff.snapshot(), director.id)
         assert isinstance(owner, staff.StaffOwner)
@@ -556,7 +556,7 @@ class QualifiedRecoveryTests(StaffTestCase):
         delivered: list[str] = []
         unproved: list[staff.DeliveryReservation] = []
         delivery_id = f"{prefix}-notice"
-        options = send.parse(["--announcement", "--from", prefix, "--to", director.id, "--recipient-kind", "unit",
+        options = send.parse(["--announcement", "--from", prefix, "--to", director.id, "--recipient-kind", "test_unit",
                               "--delivery-id", delivery_id, "--text", "Fixture recovery notice"])
 
         def visible(thread: str) -> roster.Roster:

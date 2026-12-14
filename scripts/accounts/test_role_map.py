@@ -752,11 +752,11 @@ class RoleMapTests(unittest.TestCase):
         parent_id = staff.StaffId(str(uuid4()))
         unit_id = staff.StaffId(str(uuid4()))
         worker_id = staff.StaffId(str(uuid4()))
-        parent = staff.StaffRow(parent_id, "showrunner", f"{prefix}-parent", staff.StaffRoot(),
+        parent = staff.StaffRow(parent_id, "test_showrunner", f"{prefix}-parent", staff.StaffRoot(),
                                 current_session=staff.StaffId(str(uuid4())))
-        unit = staff.StaffRow(unit_id, "unit", f"{prefix}-unit", staff.ReportsTo(parent_id),
+        unit = staff.StaffRow(unit_id, "test_unit", f"{prefix}-unit", staff.ReportsTo(parent_id),
                               current_session=staff.StaffId(str(uuid4())), unit_type=staff.UnitDetails("direct"))
-        worker = staff.StaffRow(worker_id, "worker", f"{prefix}-worker", staff.ReportsTo(unit_id),
+        worker = staff.StaffRow(worker_id, "test_worker", f"{prefix}-worker", staff.ReportsTo(unit_id),
                                 current_session=staff.StaffId(str(uuid4())),
                                 role=staff.KnownWorkerRole("impl"))
         atomic_file.write_text_atomic(self.server_home / "staff.json", json.dumps({
@@ -831,7 +831,7 @@ class RoleMapTests(unittest.TestCase):
         _ = (self.server_home / ".local/state/accounts/groups.json").write_text('{"units":"claude2","test":null}')
         identity = staff.StaffId(str(uuid4()))
         live = staff.StaffRow(identity, "unit", "fixture-unit", staff.STAFF_ROOT, current_session=identity)
-        test = replace(live, name="i1716-fixture-unit")
+        test = replace(live, kind="test_unit", name="i1716-fixture-unit")
         with (patch.object(role_map, "ssh_role_map", side_effect=self.remote),
               redirect_stderr(io.StringIO()) as errors):
             self.assertEqual(member_account.resume_account("claude", live),
@@ -869,7 +869,7 @@ class RoleMapTests(unittest.TestCase):
             with (self.subTest(document_role=document_role, family=family),
                   patch.object(role_map, "is_role_map_host", return_value=True)):
                 name = f"{prefix}-{document_role}"
-                row = staff.StaffRow(staff.StaffId(name), "worker", name, staff.ReportsTo(unit),
+                row = staff.StaffRow(staff.StaffId(name), "test_worker", name, staff.ReportsTo(unit),
                                      current_session=staff.StaffId(f"{name}-native"),
                                      home=staff.SessionHome(self.home / f".{family}3"),
                                      design_claim=staff.DesignWorkerClaim(design_id, document_role))

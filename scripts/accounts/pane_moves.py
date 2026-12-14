@@ -466,7 +466,7 @@ def finish_worker_authority_claim(member: staff.StaffId, account: str, *, operat
 
 
 def _finish_worker_authority(move: WorkerMove, result: SessionMoveOutcome) -> SessionMoveOutcome:
-    if not isinstance(result, (stop_results.ClaudeUp, accounts.SessionIdlePaneClosed)) or not development_roles.is_test_role(move.row.name):
+    if not isinstance(result, (stop_results.ClaudeUp, accounts.SessionIdlePaneClosed)) or not development_roles.is_test_kind(move.row.kind):
         return result
     if isinstance(result, accounts.SessionIdlePaneClosed) and not move.operation:
         return result
@@ -503,7 +503,7 @@ def preview_worker(row: staff.StaffRow, record: staff.StaffSnapshot, target: str
     move = _worker_move(row, record, target, why, run)
     if isinstance(move, accounts.SessionMoveRefused):
         return move
-    if development_roles.is_test_role(row.name):
+    if development_roles.is_test_kind(row.kind):
         try:
             _ = moves.test_member_account(move.account_role, requested=target)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
@@ -513,7 +513,7 @@ def preview_worker(row: staff.StaffRow, record: staff.StaffSnapshot, target: str
 
 def move_worker(row: staff.StaffRow, record: staff.StaffSnapshot, target: str, why: str, run: Path, *,
                 operation: str = "") -> SessionMoveOutcome:
-    if development_roles.is_test_role(row.name) and isinstance(row.job_binding, staff.DocumentJobBinding):
+    if development_roles.is_test_kind(row.kind) and isinstance(row.job_binding, staff.DocumentJobBinding):
         active = staff.resolve_document_job(record, row.current_session)
         if not isinstance(active, staff.ActiveDocumentJob) or active.owner.staff_id != row.id:
             return accounts.SessionMoveRefused(row.id, "the document job owner is unproved")
@@ -534,7 +534,7 @@ def move_worker(row: staff.StaffRow, record: staff.StaffSnapshot, target: str, w
 def _move_worker(move: WorkerMove, claim_renewals: ExitStack) -> SessionMoveOutcome:
     row = move.row
     name = staff.WorkerName.parse(row.name)
-    test_move = development_roles.is_test_role(row.name)
+    test_move = development_roles.is_test_kind(row.kind)
     if test_move:
         try:
             with accounts.worker_moves_remote_checks():

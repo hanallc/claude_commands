@@ -23,6 +23,7 @@ from threading import Event, Thread
 from uuid import uuid4
 from typing import TYPE_CHECKING, Literal, NotRequired, ReadOnly, TypedDict, Protocol, cast, override, assert_never
 
+from scripts.production.development_roles import base_kind
 from scripts.accounts import role_map, worker_names
 from scripts.agents.stop_results import MoveHandedOff, StopFailed
 from scripts.lib import conf, file_lock, machines, process_start
@@ -81,12 +82,12 @@ def development_move_member(reference: str) -> bool:
         row = staff.local_snapshot().by_member_reference(reference)
     except staff.StaffUnreadable:
         return False
-    return row is not None and development_roles.is_test_role(row.name)
+    return row is not None and development_roles.is_test_kind(row.kind)
 
 
 def member_group(row: staff.StaffRow) -> role_map.ClaudeGroup:
     """Return the Claude group that owns a staff launch."""
-    return "units" if row.kind == "unit" else "producers" if row.kind == "producer" else "showrunners"
+    return "units" if base_kind(row.kind) == "unit" else "producers" if base_kind(row.kind) == "producer" else "showrunners"
 
 
 def _member_pin_document(path: Path) -> dict[str, object]:
@@ -1010,10 +1011,10 @@ def profile_submission_inputs(scope: ProfileMoveScope, target: ProfileMoveTarget
 
 def is_test_profile_member(row: staff.StaffRow, kind: str) -> bool:
     """Identify a continuing test member of a role."""
-    if row.awaits_legacy_removal or not development_roles.is_test_role(row.name):
+    if row.awaits_legacy_removal or not development_roles.is_test_kind(row.kind):
         return False
-    if row.kind != "worker":
-        return row.kind == kind
+    if base_kind(row.kind) != "worker":
+        return base_kind(row.kind) == kind
     return (isinstance(row.role, staff.KnownWorkerRole)
             and any(group == "workers" and role == row.role.value and kind in ("worker", role)
                     for role, group, _, _ in PROFILE_ROLES)
@@ -2793,7 +2794,8 @@ def _add_legacy_recovery(row: MoveMemberProgress, target: str, recovery: dict[st
             recovery[staff_row.current_session] = target
 
 
-def _preserve_group_recovery(batch_id: str, recovery: dict[str, str], *, preserve_operation: bool) -> set[str]:
+def _preserve_group_recovery(batch_id: str, recovery: dict[str, str], *, preserve_operation: bool,
+                             test_producers: Collection[str] = ()) -> set[str]:
     retained: set[str] = set()
     if not recovery:
         return retained
@@ -2802,8 +2804,9 @@ def _preserve_group_recovery(batch_id: str, recovery: dict[str, str], *, preserv
             saved = _read_move_request(latest_request_path(identity))
             if isinstance(saved, PendingMoveRequest) and saved.request.request_id == batch_id:
                 account = saved.request.target if saved.request.explicit_group_scope else target
-                test_role = bool(saved.request.generation) and is_development_move_name(saved.member.name)
-                keep_id = preserve_operation and test_role
+                test_producer = identity in test_producers
+                test_role = test_producer or bool(saved.request.generation)
+                keep_id = test_producer or (preserve_operation and test_role)
                 request = replace(saved.request, request_id=batch_id if keep_id else uuid4().hex, target=account,
                                   explicit_group_scope=True, owner=None)
                 write_latest_request(identity, request, name=saved.member.name, test_role=test_role)
@@ -2867,8 +2870,18 @@ def clear_moves(batch_id: str | None) -> int:
             _add_claim_admissions(path.stem, development, admissions)
             for member, admission in peer_admissions.items():
                 _ = admissions.setdefault(member, admission)
+            test_producers: set[str] = set()
+            if development and admissions:
+                # A test producer move can use the sessions group in the saved progress.
+                try:
+                    membership = staff.local_snapshot()
+                except staff.StaffUnreadable:
+                    membership = staff.StaffSnapshot(())
+                test_producers = {admission.identity for member, admission in admissions.items()
+                                  if (owner := membership.by_id(staff.StaffId(member))) is not None
+                                  and owner.kind == "test_producer"}
             _ = _preserve_group_recovery(path.stem, {admission.identity: admission.target for admission in admissions.values()},
-                                         preserve_operation=progress.group == "producers")
+                                         preserve_operation=progress.group == "producers", test_producers=test_producers)
             if has_receipts:
                 admission_directory = _group_admissions(path.stem)
                 for receipt in admission_directory.glob("native-*"):
@@ -3664,7 +3677,7 @@ def _read_move_request(path: Path) -> PendingMoveRequest | NoLatestMoveRequest:
 
 def retained_group_retry(row: staff.StaffRow) -> PendingMoveRequest | NoLatestMoveRequest:
     """Read a group move that a hand move superseded."""
-    if not development_roles.is_test_role(row.name):
+    if not development_roles.is_test_kind(row.kind):
         return NoLatestMoveRequest()
     try:
         claims = read_member_move_claims(row.id)

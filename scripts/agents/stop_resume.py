@@ -59,7 +59,7 @@ from scripts.agents.profile_switch_journal import (
 )
 from scripts.herdr import pane_launch
 from scripts.production import development_roles, staff
-from scripts.production.development_roles import is_test_role
+from scripts.production.development_roles import base_kind, is_test_kind, is_test_role
 from scripts.production.staff import member_machine as member_machine
 from scripts.production.production_doc import EnrolledPaths, ProductionPathsError
 from scripts.lib.resume_message import (
@@ -198,9 +198,9 @@ def code_mode_opening(row: StaffRow, record: StaffSnapshot, folder: Path, home: 
                       source_pane: code_mode.TakeoverSourcePane | code_mode.NoTakeoverSourcePane =
                       code_mode.NoTakeoverSourcePane.CURRENT) -> herdr.OpeningPrompt:
     """Bind the new session before sending its role opening."""
-    if row.kind == "unit":
+    if base_kind(row.kind) == "unit":
         opening = _unit_takeover_opening(row, record, folder)
-    elif row.kind == "showrunner" and isinstance(row.doc, staff.LiveDoc):
+    elif base_kind(row.kind) == "showrunner" and isinstance(row.doc, staff.LiveDoc):
         opening = f"/showrunner:produce {row.doc.path} resume"
     else:
         raise ValueError(f"{row.name}: the staff row has no director opening")
@@ -219,7 +219,7 @@ def code_mode_opening(row: StaffRow, record: StaffSnapshot, folder: Path, home: 
         fields: dict[str, object] = {"session": identity, "source": row.current_session,
                                      "home": str(transcript.config_dir), "text": text, "since": since.isoformat()}
         destination = (staff.NativeOwnerStart("claude", remote.local_machine(), since)
-                       if isinstance(row.ownership, staff.RecordedOwnership) and is_test_role(row.name)
+                       if isinstance(row.ownership, staff.RecordedOwnership) and is_test_kind(row.kind)
                        else staff.UNPROVED_NATIVE_START)
         if isinstance(destination, staff.NativeOwnerStart):
             fields["source_owner"] = row.to_json()
@@ -252,7 +252,7 @@ def confirm_director_opening(row: StaffRow, pending: code_mode.PendingDirectorOp
         place = herdr.herdr_place_of(pid)
         if not isinstance(place, herdr.HerdrPlace) or place.session != client.session:
             continue
-        test_role = is_test_role(row.name)
+        test_role = is_test_kind(row.kind)
         if test_role and isinstance(pending, RecordedDirectorOpening):
             if (pending.source_owner.id != row.id
                     or staff.worktree_host(pending.destination_host) != staff.worktree_host(remote.local_machine())):
@@ -415,7 +415,7 @@ def producer_conflicts(name: str, client: herdr.Herdr) -> list[tuple[str, str]]:
 
     panes = client.panes()
     membership = staff.initial_snapshot()
-    member = next((row for row in membership.find(kind="producer") if row.name == name), None)
+    member = next((row for row in membership.rows if base_kind(row.kind) == "producer" and row.name == name), None)
     entries = pane_record.read(client.session)
     references = pane_launch.named_references(name, membership, entries)
     evidence = pane_launch.NativePaneEvidence(panes, client.scan_row_panes(membership, [dict(pane) for pane in panes]))
@@ -423,7 +423,7 @@ def producer_conflicts(name: str, client: herdr.Herdr) -> list[tuple[str, str]]:
     for reference in references:
         if isinstance(reference, pane_launch.StaffLaunchReference):
             owner = membership.by_id(reference.id)
-            if owner is None or owner.kind != "producer":
+            if owner is None or base_kind(owner.kind) != "producer":
                 continue
             identity = str(owner.current_session)
         else:
@@ -448,7 +448,7 @@ def producer_conflicts(name: str, client: herdr.Herdr) -> list[tuple[str, str]]:
             raise ValueError(f"producer thread registry is unreadable: {daemon.sessions.reason}")
         named.extend((row.thread_id, ()) for row in daemon.sessions
                      if (member := membership.by_current_session(row.thread_id)) is not None
-                     and member.kind == "producer" and member.name == name)
+                     and base_kind(member.kind) == "producer" and member.name == name)
     for identity, pids in named:
         places = [pane["pane_id"] for pane in panes if pane["session_id"] == identity]
         if not places:
@@ -574,9 +574,9 @@ def adopt_named_producer(request: ProducerFirstStart, identity: str, pane: str, 
                 producer_start = staff.NativeOwnerStart(kind, machine, datetime.fromisoformat(entry["written_at"]))
             elif entry["pane_id"]:
                 pane_record.write(client.session, entry)
-            clone = (is_test_role(request.name) and isinstance(member, staff.StaffRow)
+            clone = (isinstance(member, staff.StaffRow) and is_test_kind(member.kind)
                      and isinstance(member.clone_of, staff.ProducerClone))
-            row = staff.ensure("producer", name=request.name, runtime_id=native,
+            row = staff.ensure(staff.admission_kind("producer", request.name), name=request.name, runtime_id=native,
                 worktree=staff.PresentWorktree(machine, folder),
                 doc=staff.DOC_UNFILLED if clone else staff.LiveDoc(machine, request.folder),
                 producer_start=producer_start, expected_owner=source_owner, recover_committed=recover_committed)
@@ -628,7 +628,7 @@ def _locked_first_producer_resume(request: ProducerFirstStart, *, to: str, why: 
         if resend_opening and (not isinstance(opening, PendingProducerOpening) or not path.is_file()):
             return ResumeFailed(request.name, "there is no reserved pane with a pending opening prompt")
         record = staff.initial_snapshot()
-        row = next((row for row in record.rows if row.kind == "producer" and row.name == request.name), None)
+        row = next((row for row in record.rows if base_kind(row.kind) == "producer" and row.name == request.name), None)
         if row is None:
             return _first_producer_resume(request, to=to, client=client,
                                           opening=opening, marker=marker, resend_opening=resend_opening)
@@ -760,7 +760,7 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
     began = monotonic()
     admission = ExitStack()
     try:
-        test_role = is_test_role(request.name)
+        test_role = is_test_kind(member.kind) if isinstance(member, staff.StaffRow) else is_test_role(request.name)
         clone = (test_role and isinstance(member, staff.StaffRow)
                  and isinstance(member.clone_of, staff.ProducerClone))
         if not clone and not (request.folder / "README.md").is_file():
@@ -959,7 +959,7 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
                 folder = member.worktree
             if not isinstance(member.doc, staff.DocUnfilled):
                 document = member.doc
-        row = staff.ensure("producer", name=request.name, runtime_id=identity, worktree=folder, doc=document,
+        row = staff.ensure(staff.admission_kind("producer", request.name), name=request.name, runtime_id=identity, worktree=folder, doc=document,
                            expected_owner=pending.source_owner, recover_committed=recovering_admission)
         expectation = pane_record.producer_launch_request(row, identity, request.folder, pending.home, settings, configuration)
         with (pane_launch.producer_launch_request(expectation),
@@ -1614,7 +1614,7 @@ def profile_switch_is_fenced(row: StaffRow, operation: str, *, previous_operatio
 
 def profile_switch_needs_preflight(row: StaffRow, operation: str, *, previous_operation: str = "") -> bool:
     """Check whether the switch still needs to stop its source."""
-    return is_test_role(row.name) and all(
+    return is_test_kind(row.kind) and all(
         ProfileSwitchJournal.read(_profile_switch_path(candidate, row.id), row).needs_preflight
         for candidate in (operation, previous_operation) if candidate)
 
@@ -1750,7 +1750,7 @@ def stop_profile_switch(row: StaffRow, record: StaffSnapshot, settings: models_r
             return _recover_profile_source(record, original, settings.kind, operation, path, journal, claim,
                                            restore_profile, retain_claim=retain_claim)
         group = role_map.member_account_role(moves.member_group(row), settings.kind)
-        if is_test_role(row.name):
+        if is_test_kind(row.kind):
             _ = moves.test_member_account(group, requested=account)
         launch = restart.prepare_profile_switch(row, record, settings, account, operation, configuration=configuration)
         if journal.needs_preflight and not preflight_checked:
@@ -1864,7 +1864,7 @@ def _start_profile_switch(row: StaffRow, record: StaffSnapshot, source: StaffRow
     fenced = journal.source
     handoff = work.get("berth")
     try:
-        if is_test_role(row.name):
+        if is_test_kind(row.kind):
             group = role_map.member_account_role(moves.member_group(row), settings.kind)
             _ = moves.test_member_account(group, requested=launch.account.label)
         if journal.needs_export:
@@ -1942,7 +1942,7 @@ def _start_profile_switch(row: StaffRow, record: StaffSnapshot, source: StaffRow
             if moves.read_member_move_claims(row.id).admitted != claim:
                 return ProfileSwitchPending("the profile move claim changed before the Berth binding")
             phase_reservation.bind_phase_handoff(fenced, destination.identity, operation, handoff)
-        if journal.exported is not None and is_test_role(fenced.name):
+        if journal.exported is not None and is_test_kind(fenced.kind):
             _profile_switch_backup().restore_for_switch(member=fenced.id, destination=destination.identity,
                                                         native_start=destination.proof.encode(), account_home=launch.home.path)
         if isinstance(launch.admission, worker_admission.WorkerStartAllowed) and row.current_session == fenced.current_session:
@@ -2102,7 +2102,7 @@ def stop_producer(identity: StaffId, why: str, *, deadline: float,
     """Protect an intentional producer stop with a hold under the row lock."""
     with staff.row_operation(identity):
         row = staff.initial_snapshot().rows_by_id.get(identity)
-        if row is None or row.kind != "producer":
+        if row is None or base_kind(row.kind) != "producer":
             return SessionNotFound(identity)
         machine = member_machine(row)
         if machine and machine != remote.local_machine() and machine != remote.this_machine():
@@ -2139,10 +2139,10 @@ def _stop_recorded(session: str, kind: str = "", *,
     row = record.by_id(source.id) if source is not None else _stop_staff_row(record, session)
     if source is not None and not _matches_profile_source(row, source, session):
         return StopFailed(session, "the fenced source changed before the stop")
-    if row is not None and development_roles.is_test_role(row.name) and isinstance(row.job_binding, staff.DocumentJobBinding):
+    if row is not None and development_roles.is_test_kind(row.kind) and isinstance(row.job_binding, staff.DocumentJobBinding):
         return stop_document_job(record, row)
     before = None
-    if row is not None and row.kind == "worker":
+    if row is not None and base_kind(row.kind) == "worker":
         worker = session_staff.worker_backend(record, row.id)
         if isinstance(worker, session_staff.RecordedWorker):
             kind = worker.backend.family
@@ -2518,7 +2518,7 @@ def stop_unit_workers(unit: StaffId, record: StaffSnapshot, *,
     from scripts.herdr import worker_panes
     from scripts.agents import restart
 
-    members = [row for row in record.find(kind="worker", parent=unit) if row.id not in keep_running]
+    members = [row for row in record.children(unit, "worker") if row.id not in keep_running]
     if not members:
         return []
     try:
@@ -2557,7 +2557,7 @@ def resume_arguments(entry: pane_launch.NativePaneLaunch, *,
         names = LaunchNames.read()
     row = names.tab_record.by_member_reference(pane_launch.reference_id(entry))
     current = names.resume(entry)
-    if row is not None and row.kind == "producer":
+    if row is not None and base_kind(row.kind) == "producer":
         restart = cast(RowStarter, cast(object, import_module("scripts.agents.restart")))
         return restart.producer_resume(row, current, configuration=configuration, mode=mode)[2]
     return pane_record.resume_arguments(current, record=names.tab_record, configuration=configuration, mode=mode)
@@ -2677,7 +2677,7 @@ def _exec_in_own_pane(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch
     record = staff.initial_snapshot()
     row = record.by_member_reference(entry["session_id"])
     if message and (kind == "claude" or (
-            row is not None and row.kind in ("unit", "showrunner") and isinstance(row.paused, staff.Paused))):
+            row is not None and base_kind(row.kind) in ("unit", "showrunner") and isinstance(row.paused, staff.Paused))):
         command.append(message)
     if row is not None and isinstance(row.exited, staff.Exited):
         _ = staff.resume(str(row.id))
@@ -3033,7 +3033,7 @@ def resume_for_upkeep(identity: StaffId) -> ResumeResult | StoppedOnPurpose | No
         if shutdown_record.active():
             return None
         row = staff.initial_snapshot().rows_by_id.get(identity)
-        if row is None or row.kind != "producer":
+        if row is None or base_kind(row.kind) != "producer":
             return SessionNotFound(identity)
         if isinstance(row.exited, staff.Exited) or isinstance(row.paused, staff.Paused):
             return StoppedOnPurpose(row.name)
@@ -3084,7 +3084,7 @@ def _resume(session: str, *, why: str = "resumed by name", to: str | None = None
         if len(members) == 1:
             member = members[0]
             with staff.row_operation(str(member.id)):
-                if member.kind == "producer" and isinstance(member.exited, staff.Exited):
+                if base_kind(member.kind) == "producer" and isinstance(member.exited, staff.Exited):
                     _ = staff.resume(str(member.id))
                 if (isinstance(_move_resume.get(), ResumeOutsideMove) and not isinstance(member.paused, staff.Paused)
                         and not isinstance(member.resume_pending, staff.ResumePending)):
@@ -3105,7 +3105,7 @@ def _resume_from_names(session: str, names: LaunchNames, *, why: str, to: str | 
         return ResumeFailed(session, f"ambiguous name; candidates: {candidates}")
     if matches:
         member = matches[0]
-        if development_roles.is_test_role(member.name) and isinstance(member.job_binding, staff.DocumentJobBinding):
+        if development_roles.is_test_kind(member.kind) and isinstance(member.job_binding, staff.DocumentJobBinding):
             return ResumeFailed(session, "a fresh document job cannot resume as a continuing worker\n" +
                                 "A continuing worker does not use the saved job brief and access rules.")
         if isinstance(member.worktree, staff.RemovedWorktree):
@@ -3115,7 +3115,7 @@ def _resume_from_names(session: str, names: LaunchNames, *, why: str, to: str | 
             route = remote.machine_alias(machine)
             if not isinstance(route, remote.MachineAlias) or route.alias != remote.this_machine():
                 return ResumeFailed(session, f"session is on {machine}")
-        if member.kind == "producer":
+        if base_kind(member.kind) == "producer":
             try:
                 saved = producer_creation.read_record(producer_creation.record_path(member.name))
                 if (_producer_admission_path(member.name).exists()
@@ -3204,10 +3204,10 @@ def _unit_resume_owner(production: str, unit: StaffRow, record: StaffSnapshot) -
 
 
 def _enrolled_showrunner_worker(row: staff.StaffRow, record: staff.StaffSnapshot) -> bool:
-    if row.kind != "worker":
+    if base_kind(row.kind) != "worker":
         return False
     owner = record.parent_of(row)
-    if owner is None or owner.kind != "showrunner":
+    if owner is None or base_kind(owner.kind) != "showrunner":
         return False
     from scripts.herdr.worker_panes import enrolled_worker_owner
 
@@ -3296,9 +3296,9 @@ def _paused_codex_move_launch(row: StaffRow | None, kind: Literal["claude", "cod
     account = note_file.parse_account_label(target)
     if row is None or kind != "codex" or not isinstance(account, note_file.NumberedAccountLabel) or account.tool != "codex":
         return member_launch.LaunchWithoutStaff()
-    if is_test_role(row.name):
+    if is_test_kind(row.kind):
         _ = moves.test_member_account("workers", requested=target)
-    role = "director" if row.kind == "unit" else "showrunner"
+    role = "director" if base_kind(row.kind) == "unit" else "showrunner"
     settings = models_registry.launch_settings("production", role, "codex")
     return member_launch.ConfiguredLaunch(account, member_launch.ModelId(settings.model), member_launch.Effort(settings.effort))
 
@@ -3382,7 +3382,7 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
         row = names.tab_record.by_current_session(identity)
         pause = row.paused if row is not None else staff.Active()
         move = _move_resume.get()
-        paused_director = row is not None and row.kind in ("unit", "showrunner") and isinstance(pause, staff.Paused)
+        paused_director = row is not None and base_kind(row.kind) in ("unit", "showrunner") and isinstance(pause, staff.Paused)
         paused_move = paused_director and isinstance(move, MoveResume)
         keep_workers = keep_workers or paused_director
         exit_continuation = row.resume_pending if row is not None and isinstance(row.exited, staff.Exited) else staff.NoPendingResume()
@@ -3422,9 +3422,9 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
                 return recovered
             entry = recovered
         configuration = None
-        if row is not None and row.kind == "producer":
+        if row is not None and base_kind(row.kind) == "producer":
             configuration = models_registry.launch_snapshot()
-            if is_test_role(row.name):
+            if is_test_kind(row.kind):
                 kind = models_registry.producer_launch_settings(name=row.name, configuration=configuration).kind
             else:
                 kind = models_registry.producer_launch_settings(configuration=configuration).kind
@@ -3464,7 +3464,7 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
             if row is not None and isinstance(running, ClaudeUp) and isinstance(running.pid, int) and running.account != "unknown account":
                 member_account.repair_home(row, kind, running.pid)
             return running
-        if (row is not None and row.kind == "unit" and not pending
+        if (row is not None and base_kind(row.kind) == "unit" and not pending
                 and (parent := names.tab_record.parent_of(row)) is not None):
             from scripts.production import unit_lookup
 
@@ -3476,7 +3476,7 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
                 case unit_lookup.ProvedAbsentUnit():
                     pass
         mode = worker_mode() if row is not None and not keep_workers else NO_WORKERS
-        if isinstance(mode, WorkersHeld) and row is not None and row.kind == "worker" and kind == "codex":
+        if isinstance(mode, WorkersHeld) and row is not None and base_kind(row.kind) == "worker" and kind == "codex":
             return ResumeFailed(identity, "no-worker mode keeps Codex workers stopped")
         if row is None and entry is None:
             return SessionNotFound(session)
@@ -3484,7 +3484,7 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
             if (row.kind != "session" and kind == "claude" and to
                     and isinstance(_move_resume.get(), ResumeOutsideMove)):
                 _ = accounts.claude_account_dir(to)
-                _ = moves.pin_member(row.id, moves.member_group(row), to, test_pin=development_roles.is_test_role(row.name))
+                _ = moves.pin_member(row.id, moves.member_group(row), to, test_pin=development_roles.is_test_kind(row.kind))
             result = _resume_through_restart(row, names.tab_record, entry, client, kind, to=to or "",
                 why=why, configuration=configuration, keep_workers=keep_workers, paused_director=paused_director,
                 pending=pending, same_pane_continuation=same_pane_continuation, began=began)
@@ -3512,7 +3512,7 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
             print(f"anomaly: {identity}: session home is unknown; select the normal account", file=sys.stderr)
         configured = codex_launch
         if isinstance(configured, member_launch.LaunchWithoutStaff) and row is not None and row.kind != "session":
-            if is_test_role(row.name) and configuration is not None:
+            if is_test_kind(row.kind) and configuration is not None:
                 configured = member_launch.configured_launch(row.id, worker_family=kind, configuration=configuration)
             else:
                 configured = member_launch.configured_launch(row.id, worker_family=kind)
@@ -3534,8 +3534,8 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
             _ = entry.pop("implicit_claude_home", None)
             entry["environment"] = {**entry["environment"], **account_environment}
         expectation = None
-        if row is not None and row.kind == "producer":
-            if (is_test_role(row.name) and configuration is not None
+        if row is not None and base_kind(row.kind) == "producer":
+            if (is_test_kind(row.kind) and configuration is not None
                     and models_registry.producer_profile_is_bound(row.name, configuration)):
                 profile = models_registry.producer_launch_settings(name=row.name, configuration=configuration)
                 expectation = pane_record.producer_launch_request(
@@ -3553,7 +3553,7 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
                     print(f"{identity}: account record anomaly: {error}", file=sys.stderr)
         else:
             _ = entry.pop("config_dir", None)
-        if row is not None and row.kind == "producer" and not (
+        if row is not None and base_kind(row.kind) == "producer" and not (
                 isinstance(tab, herdr.TabSession) and os.environ.get("HERDR_SESSION") == client.session
                 and os.environ.get("HERDR_PANE_ID") == tab.pane_id):
             space = herdr.row_workspace(row, names.tab_record, row.name)
@@ -3589,7 +3589,7 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
         detached = ""
         from scripts.production import worker
         try:
-            if row is not None and row.kind == "worker":
+            if row is not None and base_kind(row.kind) == "worker":
                 from scripts.agents import detached_runs
                 from scripts.herdr import worker_panes
 
@@ -3614,7 +3614,7 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
         else:
             message = resume_message(why, move=AccountMove(source_label, label) if source_label != label else NO_ACCOUNT_MOVE,
                                      workers=workers, own_pass=own, unit=row, detached=detached) if (kind != "codex" or row is not None) and (
-                                         row is None or row.kind != "worker" or isinstance(own, BusyPass) or detached) else ""
+                                         row is None or base_kind(row.kind) != "worker" or isinstance(own, BusyPass) or detached) else ""
         completed = entry
         if expectation is not None:
             start_scope.enter_context(pane_launch.producer_launch_request(expectation))
@@ -4109,7 +4109,7 @@ def _early_exit(identity: str, pane: str, account: str, elapsed: float, *, reque
     environment = entry["environment"] if entry else {}
     session_name = row.name if row is not None else str(entry.get("name", "")) if entry else ""
     name = session_name or identity
-    unit = row.name if row is not None and row.kind == "unit" else ""
+    unit = row.name if row is not None and base_kind(row.kind) == "unit" else ""
     notice = None
     if isinstance(_move_resume.get(), ResumeOutsideMove) and environment.get(PROBE_ENV) != "1":
         unique = bool(session_name) and len(pane_launch.named_references(session_name, record, entries)) == 1
@@ -4179,7 +4179,7 @@ def _prepare_move_request(reference: str, plan: MoveStopTarget, target: str, why
         raise ValueError(f"invalid move target: {target}")
     tool = label.tool
     source_home: staff.SessionHome | staff.HomeUnknown = staff.HomeUnknown()
-    if row is not None and row.kind in ("unit", "showrunner") and isinstance(row.paused, staff.Paused):
+    if row is not None and base_kind(row.kind) in ("unit", "showrunner") and isinstance(row.paused, staff.Paused):
         current = moves.read_latest_request(identity)
         if not isinstance(current, moves.LatestMoveRequest) or current.request_id != batch.request_id:
             raise MoveRequestRefused("another request owns the move")
@@ -4192,7 +4192,7 @@ def _prepare_move_request(reference: str, plan: MoveStopTarget, target: str, why
                     source = home_label
                     source_home = home_record
         if source != current.source_account and not moves.record_move_source(
-                identity, batch.request_id, source, test_role=development_roles.is_test_role(row.name)):
+                identity, batch.request_id, source, test_role=development_roles.is_test_kind(row.kind)):
             raise MoveRequestRefused("another request owns the move")
     elif not source:
         if identity in batch.saved_retries:
@@ -4350,7 +4350,7 @@ def _unit_restart_refusals(plans: Mapping[str, MoveStopTarget], record: StaffSna
 
     units = {session: (plan, row) for session, plan in plans.items()
              if isinstance(plan.source, LiveMoveSource)
-             and (row := plan.member.staff_row(record)) is not None and row.kind == "unit"}
+             and (row := plan.member.staff_row(record)) is not None and base_kind(row.kind) == "unit"}
     if not units:
         return {}
     try:
@@ -4647,7 +4647,7 @@ def _lock_move_row(session: str, target: str, cleanup: ExitStack, admitted: Mapp
                 batch.saved_retries[identity] = queued_retry
             batch.queued.add(identity)
             if (owner is not None and batch.intent is moves.ExplicitMoveTarget.REQUESTED_ACCOUNT
-                    and not batch.is_retry(identity) and development_roles.is_test_role(owner.name)):
+                    and not batch.is_retry(identity) and development_roles.is_test_kind(owner.kind)):
                 superseded = moves.supersede_group_member_move(owner.id, identity)
                 if isinstance(superseded, moves.MemberMoveRequest) and isinstance(superseded.driver, moves.NativeGroupMove):
                     batch.superseded_groups[identity] = superseded
@@ -4729,7 +4729,7 @@ def _native_move_member(reference: str, entries: Mapping[str, pane_record.PaneLa
 def _staff_move_member(identity: staff.StaffId, record: StaffSnapshot) -> ResolvedMoveMember:
     row = record.by_id(identity)
     return ResolvedMoveMember(pane_launch.StaffLaunchReference(identity), record.qualified_name(row) if row else "",
-                              test_role=row is not None and development_roles.is_test_role(row.name))
+                              test_role=row is not None and development_roles.is_test_kind(row.kind))
 
 
 def _batch_member(reference: str, record: StaffSnapshot,
@@ -5037,7 +5037,7 @@ def move_sessions(sessions: list[str], target: str, *, why: str, warn_seconds: i
         if retry_command and isinstance(request, moves.PendingMoveRequest) and intent is moves.ExplicitMoveTarget.GROUP_ACCOUNT:
             identity = request.member.reference
             owner = record.by_current_session(identity)
-            if owner is not None and development_roles.is_test_role(owner.name):
+            if owner is not None and development_roles.is_test_kind(owner.kind):
                 claim = moves.native_group_claim(owner.id, identity)
                 if retry_authority_admission or (isinstance(claim, moves.MemberMoveClaim)
                         and (claim.request.operation, claim.request.account) == (request.request.request_id, target)):
@@ -5056,7 +5056,7 @@ def move_sessions(sessions: list[str], target: str, *, why: str, warn_seconds: i
             if isinstance(request, (moves.PendingMoveRequest, DetachedMoveRequest)) and not fixed_member:
                 owner = record.by_current_session(session)
                 member = _native_move_member(session, entries,
-                    development_name=owner.name if owner is not None and development_roles.is_test_role(owner.name) else "")
+                    development_name=owner.name if owner is not None and development_roles.is_test_kind(owner.kind) else "")
             else:
                 member = (_staff_move_member(staff.StaffId(session), record)
                           if fixed_member else _batch_member(session, record, entries))
@@ -5157,8 +5157,8 @@ def _read_move_source(member: ResolvedMoveMember, identity: str, record: StaffSn
                     _ = scope.enter_context(pane_launch.observed_kind_panes(source_panes))
                     _ = scope.enter_context(herdr.observe_runtime_identities(source_panes.identities))
                     _ = scope.enter_context(herdr.observed_move_panes(source_panes.reads))
-                if owner is not None and owner.kind == "producer":
-                    if is_test_role(owner.name):
+                if owner is not None and base_kind(owner.kind) == "producer":
+                    if is_test_kind(owner.kind):
                         configuration = models_registry.launch_snapshot()
                         kind = models_registry.producer_launch_settings(name=owner.name, configuration=configuration).kind
                         if models_registry.producer_profile_is_bound(owner.name, configuration):
@@ -5219,7 +5219,7 @@ def _retry_pause_move_prompt(pause: staff.Paused, running: ClaudeUp, request: mo
 def _retry_live_move(row: LockedMoveRow, running: ClaudeUp, record: StaffSnapshot, request_id: str,
                      why: str) -> ClaudeUp | ResumePending | StopFailed:
     owner = row.member.staff_row(record)
-    if owner is None or owner.kind not in ("unit", "showrunner") or not isinstance(owner.paused, staff.Paused):
+    if owner is None or base_kind(owner.kind) not in ("unit", "showrunner") or not isinstance(owner.paused, staff.Paused):
         return running
     try:
         current = moves.read_latest_request(row.identity)
@@ -5764,7 +5764,7 @@ def _run_move_pass(sessions: list[str], *, watch: MoveHolderWatch, aliases: dict
                 with _move_source_pass(record):
                     for session, row in tuple(locks.items()):
                         owner = row.member.staff_row(record)
-                        test_role = owner is not None and development_roles.is_test_role(owner.name)
+                        test_role = owner is not None and development_roles.is_test_kind(owner.kind)
                         prepared = _prepare_locked_row(row, batch, account, record, check_presence=check_presence,
                                                        test_role=test_role, why=why)
                         if isinstance(prepared, MoveStopTarget):
@@ -6002,7 +6002,7 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
             return
         test_group = {session: plan for session, plan in group.items()
                       if (owner := plan.member.staff_row(admitted_record)) is not None
-                      and development_roles.is_test_role(owner.name)}
+                      and development_roles.is_test_kind(owner.kind)}
         test_plans.update(test_group)
         fences, preflight_failures, remote_checked = _group_admission_preflight(
             batch, test_group, locks, target, admitted_record)
@@ -6040,7 +6040,7 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
             if session in preflight_failures:
                 continue
             row = plan.member.staff_row(admitted_record)
-            if row is None or row.kind != "worker":
+            if row is None or base_kind(row.kind) != "worker":
                 continue
             try:
                 if pane_record.publication_for_session(plan.identity, record=admitted_record) is None:
@@ -6056,7 +6056,7 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
             else:
                 for session, plan in needs_role.items():
                     row = plan.member.staff_row(record)
-                    if row is None or row.kind != "worker":
+                    if row is None or base_kind(row.kind) != "worker":
                         continue
                     policy = worker_panes.checked_role_policy(worker_panes.dispatch_role(row), member=row)
                     if isinstance(policy, worker_panes.StartRefused):
@@ -6081,7 +6081,7 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
                 if session in failures or row is None or row.kind == "session":
                     continue
                 try:
-                    test_pin = development_roles.is_test_role(row.name)
+                    test_pin = development_roles.is_test_kind(row.kind)
                     locked = locks[session]
                     if test_pin and not role_map.is_role_map_host():
                         try:
@@ -6176,11 +6176,11 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
         client = herdr.Herdr(herdr.shared_session())
 
         units = {session: DeferredUnitMoveFailure(admitted_record.qualified_name(row)) for session, plan in ready.items()
-                 if (row := plan.member.staff_row(admitted_record)) is not None and row.kind == "unit"}
+                 if (row := plan.member.staff_row(admitted_record)) is not None and base_kind(row.kind) == "unit"}
         deferred_workers = {session: row for session in test_plans
                             if (row := ready[session].member.staff_row(admitted_record)) is not None
-                            and row.kind in ("unit", "showrunner") and not isinstance(row.paused, staff.Paused)
-                            and admitted_record.find(kind="worker", parent=row.id) and not role_map.is_role_map_host()}
+                            and base_kind(row.kind) in ("unit", "showrunner") and not isinstance(row.paused, staff.Paused)
+                            and admitted_record.children(row.id, "worker") and not role_map.is_role_map_host()}
 
         def resume_stopped(identity: str, attempt: MoveStopAttempt,
                            reporting: ReportMoveFailureNow | DeferredUnitMoveFailure, *, defer_workers: bool
@@ -6188,7 +6188,7 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
             request = attempt.request
             source = "" if isinstance(request, MoveRequestNotRecorded) else request.notice_source
             row = admitted_record.by_current_session(identity)
-            paused = row is not None and row.kind in ("unit", "showrunner") and isinstance(row.paused, staff.Paused)
+            paused = row is not None and base_kind(row.kind) in ("unit", "showrunner") and isinstance(row.paused, staff.Paused)
             move = MoveResume(source if paused or not batch.is_retry(identity) else "", defer_worker_restore=defer_workers)
             token = _move_failure_reporting.set(reporting)
             move_token = _move_resume.set(move)
@@ -6202,7 +6202,7 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
                         return moves.MoveSuperseded(identity)
                 with ExitStack() as launch:
                     _ = launch.enter_context(worker_panes.use_checked_resume_policies(worker_policies))
-                    test_role = row is not None and development_roles.is_test_role(row.name)
+                    test_role = row is not None and development_roles.is_test_kind(row.kind)
                     if row is not None and test_role and isinstance(label, note_file.NumberedAccountLabel):
                         role = role_map.member_account_role(moves.member_group(row), label.tool)
                         _ = launch.enter_context(moves.use_move_launch_account(row.id, role, target))
@@ -6439,7 +6439,7 @@ def _reconcile_move(identity: str, name: str, destination: str, request: moves.L
         if (isinstance(request, moves.LatestMoveRequest) and moves.is_development_move_name(name)
                 and (request.explicit_group_scope or destination.startswith("group:")) and not role_map.is_role_map_host()):
             member = staff.local_snapshot().by_current_session(identity)
-            if member is not None and development_roles.is_test_role(member.name):
+            if member is not None and development_roles.is_test_kind(member.kind):
                 try:
                     checked = moves.read_authority_group_claim(member.id, request.request_id)
                 except role_map.RemoteCommandRefused:
@@ -6454,7 +6454,7 @@ def _reconcile_move(identity: str, name: str, destination: str, request: moves.L
                     return moves.MoveSuperseded(identity)
                 request = current
             owner = record.by_current_session(identity)
-            development_member = owner.id if owner is not None and development_roles.is_test_role(owner.name) else None
+            development_member = owner.id if owner is not None and development_roles.is_test_kind(owner.kind) else None
             pending = _pending_destination(identity, destination, request, development_member=development_member, authority=authority)
             member = (_staff_move_member(owner.id, record) if owner is not None
                       else ResolvedMoveMember(pane_launch.NativeLaunchReference(identity), name))
@@ -6462,7 +6462,7 @@ def _reconcile_move(identity: str, name: str, destination: str, request: moves.L
             if isinstance(source, StopFailed):
                 return source
             paused_director = (isinstance(request, moves.LatestMoveRequest) and owner is not None
-                               and owner.kind in ("unit", "showrunner") and isinstance(owner.paused, staff.Paused))
+                               and base_kind(owner.kind) in ("unit", "showrunner") and isinstance(owner.paused, staff.Paused))
             if isinstance(source, SessionNotFound) or (isinstance(source, LiveMoveSource)
                     and source.session.account == pending.account and not paused_director):
                 if isinstance(request, moves.LatestMoveRequest):
@@ -6491,7 +6491,7 @@ def _reconcile_move(identity: str, name: str, destination: str, request: moves.L
 
 def _local_development_move_rows() -> tuple[StaffRow, ...]:
     try:
-        return tuple(row for row in staff.local_snapshot().rows if development_roles.is_test_role(row.name))
+        return tuple(row for row in staff.local_snapshot().rows if development_roles.is_test_kind(row.kind))
     except staff.StaffUnreadable:
         return ()
 

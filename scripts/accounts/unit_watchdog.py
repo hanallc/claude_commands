@@ -26,7 +26,7 @@ from typing import NotRequired, TypedDict, Protocol, cast
 from scripts.accounts import moves, outage_alerts, role_map
 from scripts.herdr import herdr_types
 from scripts.production import session_staff, showrunners, staff
-from scripts.production.development_roles import is_test_role
+from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.whoami import account
 from scripts.agents import shutdown_failures, stop_results
 from scripts.agents.shutdown_failures import RestartFailureNotice as RestartFailureNotice
@@ -239,10 +239,10 @@ def _sources(report_failure: Callable[[str], None] = lambda _message: None) -> d
     record = staff.initial_snapshot()
     sources: dict[tuple[str, str], RecoverySource | NoRecovery] = {}
     label = ""
-    for member in staff.active(record, "unit"):
+    for member in (*staff.active(record, "unit"), *staff.active(record, "test_unit")):
         if not isinstance(member.worktree, staff.PresentWorktree):
             continue
-        test_role = is_test_role(member.name)
+        test_role = is_test_kind(member.kind)
         if not test_role and member.worktree.machine != local_machine():
             continue
         generation = 0
@@ -340,7 +340,7 @@ def _restart(label: str, identity: str, source: str, generation: int = 0) -> str
             if current is None:
                 return "staff member no longer exists"
             member = current
-            test_role = is_test_role(member.name)
+            test_role = is_test_kind(member.kind)
             ownership = staff.resolve_owner(record, member.id) if test_role else staff.LegacyOwner(member)
             if isinstance(ownership, (staff.OwnerFenced, staff.OwnerStopped, staff.OwnerUnproved)):
                 return ownership.reason
@@ -353,7 +353,7 @@ def _restart(label: str, identity: str, source: str, generation: int = 0) -> str
                 return f"{member.id}: recovery owner proof is unavailable"
             identity = member.current_session
             parent = record.parent_of(member)
-            if member.kind == "unit" and parent is not None:
+            if base_kind(member.kind) == "unit" and parent is not None:
                 match live_units.listing_in(parent.name, _fresh_units()).checked_unit(member.name):
                     case unit_lookup.ProvedAbsentUnit() | unit_lookup.NonAgentPaneHolders():
                         pass
@@ -423,7 +423,7 @@ def _restart(label: str, identity: str, source: str, generation: int = 0) -> str
         choice = accounts.quota_recovery_target(member, record, family, exhausted, now)
         if not isinstance(choice, accounts.PickedAccount):
             return RecoveryPending(f"{exhausted} has no eligible {family} recovery account")
-        scope = moves.ProfileMoveScope(member.kind, member.id)
+        scope = moves.ProfileMoveScope(base_kind(member.kind), member.id)
         target = moves.ProfileMoveTarget(account=choice.label)
         request_id = uuid.uuid4().hex
         preview = accounts.preview_move(scope, target, request_id)

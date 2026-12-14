@@ -275,6 +275,18 @@ class TurnEndTests(unittest.TestCase):
         self.case.setUp()
         self.addCleanup(self.case.doCleanups)
 
+    def use_test_parent(self) -> None:
+        self.case.fixture.use_test_parent()
+        owner = self.case.fixture.parent
+        _ = staff.set_run(owner.id, staff.OpenRun(self.case.run_dir))
+        path = self.case.run_dir / "progress_history_state.json"
+        saved = cast(dict[str, object], json.loads(path.read_text()))
+        saved["owner_staff_id"] = owner.id
+        main = cast(dict[str, object], saved["main_agent"])
+        main["session_id"] = owner.current_session
+        atomic_file.write_text_atomic(path, json.dumps(saved))
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"CODEX_THREAD_ID": owner.current_session})))
+
     def codex_caller(self, row: staff.StaffRow, host: str) -> roster.Roster:
         entry = roster.RosterEntry(
             machine=host, kind="codex", role="unit director", name=row.name, status="idle",
@@ -286,6 +298,7 @@ class TurnEndTests(unittest.TestCase):
         return roster.Roster([entry], [])
 
     def test_a_late_worker_result_follows_its_director_once_after_a_move(self) -> None:
+        self.use_test_parent()
         _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / "config/machines.conf",
                                      Path(os.environ["CONF_DIR"]) / "machines.conf")
         _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "staff.conf",
@@ -821,6 +834,7 @@ class TurnEndTests(unittest.TestCase):
                     stopped=quota_alert.StoppedWorker(str(self.case.fixture.parent.current_session), row.name))
 
     def test_manual_quota_refusal_retries_the_same_entry_until_relay_accepts(self) -> None:
+        self.use_test_parent()
         root = self.case.fixture.root
         name = f"i1716-{uuid4().hex[:8]}-1-impl"
         _ = write_registry(root / "conf/models.conf", {"assignments": {"direct": "codex"}})

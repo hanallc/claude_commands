@@ -356,7 +356,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         fixture = set_up_fixture(self.addCleanup, test_stop_resume.StopResumeTests(configuration=configuration))
         machine = remote.local_machine()
         name = "i1716-gomez-13-peer-producer"
-        member = fixture_member("producer", name=name, worktree=staff.PresentWorktree(machine, fixture.root))
+        member = fixture_member("test_producer", name=name, worktree=staff.PresentWorktree(machine, fixture.root))
         member = staff.set_home(member.id, staff.SessionHome(fixture.root / ".claude3"))
         member = staff.publish_owner(member, member.current_session, "claude", machine,
                                      started_at=datetime.now(timezone.utc))
@@ -388,7 +388,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         fixture = set_up_fixture(self.addCleanup, test_stop_resume.StopResumeTests(configuration=configuration))
         machine = remote.local_machine()
         name = "i1716-gomez-8-cli-open-switch"
-        member = fixture_member("producer", name=name, worktree=staff.PresentWorktree(machine, fixture.root))
+        member = fixture_member("test_producer", name=name, worktree=staff.PresentWorktree(machine, fixture.root))
         member = staff.set_home(member.id, staff.SessionHome(fixture.root / ".claude3"))
         member = staff.publish_owner(member, member.current_session, "claude", machine,
                                      started_at=datetime.now(timezone.utc))
@@ -5705,12 +5705,15 @@ class NamedProfileRenameTests(StaffTestCase):
 import json, sys
 from scripts.lib import models_registry
 from scripts.production import staff
+from scripts.production.development_roles import base_kind
 
 record = staff.snapshot()
 configuration = models_registry.preview_snapshot()
 profiles = []
 for kind, identity in zip(sys.argv[1::2], sys.argv[2::2], strict=True):
-    owner = models_registry.resolve_profile_owner(kind, identity, record)
+    member = record.by_id(staff.StaffId(identity))
+    assert member is not None and member.kind == kind
+    owner = models_registry.resolve_profile_owner(base_kind(member.kind), identity, record)
     profile = models_registry.resolve_owned_profile(owner, configuration)
     profiles.append([profile.key, profile.triple.value(), profile.settings.service_tier])
 print(json.dumps(profiles))
@@ -5765,7 +5768,8 @@ print(json.dumps(profiles))
         unique = fixture_member("unit", name=self.prefix + "unique-name", parent=owner.id)
         worker = fixture_worker(self.prefix + "worker", unit.id)
         worker = staff.set_worker_role(worker.id, staff.KnownWorkerRole("review"))
-        control = fixture_member("unit", name="control-old", parent=owner.id)
+        control_parent = fixture_member("showrunner", name="control-parent")
+        control = fixture_member("unit", name="control-old", parent=control_parent.id)
         unit_key, worker_key = f"unit.{unit.name}.model", f"worker.{worker.id}.model"
         unique_key, namesake_key = f"unit.{unique.name}.model", f"unit.{namesake_owner.name}/{namesake.name}.model"
         new_unit = self.prefix + "renamed-unit-member"
@@ -5789,7 +5793,8 @@ print(json.dumps(profiles))
 
     def test_live_rename_to_a_test_name_skips_profile_receipts(self) -> None:
         runner = fixture_member("showrunner", name=self.prefix + "gate-owner")
-        live = fixture_member("unit", name="control-live", parent=runner.id)
+        live_parent = fixture_member("showrunner", name="control-parent")
+        live = fixture_member("unit", name="control-live", parent=live_parent.id)
         test = fixture_member("unit", name=self.prefix + "gate-source", parent=runner.id)
         live_target, test_target = self.prefix + "from-live", self.prefix + "from-test"
         _ = write_registry(self.registry, {"roles": {

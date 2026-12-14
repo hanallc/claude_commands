@@ -643,6 +643,13 @@ class WorkerPaneTests(StaffTestCase):
                 self.write_test_route()
             yield
 
+    def use_test_parent(self) -> None:
+        self.forget_rows(self.parent_id)
+        runner = fixture_member("test_showrunner", name="i1716-fixture-12-showrunner")
+        self.parent_id = fixture_member("test_unit", name="i1716-fixture-12-director", parent=runner.id,
+                                        worktree=staff.PresentWorktree("natedev", self.root)).id
+        self.world.add(self.parent, "w1:p0")
+
     def worker(self, name: str = "impl2", *, family: Literal["claude", "codex"] = "claude") -> staff.StaffRow:
         backend = staff.ClaudeBackend() if family == "claude" else staff.CodexBackend(Path(os.environ["CODEX_HOME"]))
         row = fixture_worker(name, self.parent.id, backend=backend)
@@ -679,6 +686,7 @@ class WorkerPaneTests(StaffTestCase):
                     self.assertTrue(all("model_reasoning_effort" not in argument for argument in native))
 
     def test_worker_admission_checks_the_resolved_profile_in_the_launch_receipt(self) -> None:
+        self.use_test_parent()
         row = self.worker("i1716-00e4a339-6-receipt", family="codex")
         row = staff.set_worker_role(row.id, staff.KnownWorkerRole("impl"))
         registry = self.root / "conf/models.conf"
@@ -710,6 +718,7 @@ class WorkerPaneTests(StaffTestCase):
         self.assertIn('service_tier="flex"', self.world.requests[-1][1])
 
     def test_new_test_worker_binds_only_the_test_account(self) -> None:
+        self.use_test_parent()
         _ = write_registry(self.root / "conf/models.conf", {"roles": {"worker.implement.model": "codex:gpt-test:high"}}, update=True)
         configuration = models_registry.launch_snapshot()
         name = staff.WorkerName.parse("i1716-fixture-new-worker")
@@ -941,6 +950,7 @@ class WorkerPaneTests(StaffTestCase):
         self.assertEqual(self.world.launches, [])
 
     def test_caller_policy_without_configuration_starts_without_a_registry_read(self) -> None:
+        self.use_test_parent()
         policy = worker_panes.worker_policy(models_registry.LaunchSettings("codex", "gpt-fixture", "high", ""))
         name = staff.WorkerName.parse("i1716-00e4a339-6-caller-policy")
         with patch.object(models_registry, "launch_snapshot", side_effect=OSError("cannot read models.conf")) as read:
@@ -3139,6 +3149,7 @@ worker.{row.id}=320000
                 self.assertEqual((self.staff_state(), self.world.foreground, len(self.world.launches), self.world.stops), before)
 
     def test_restored_family_change_launches_with_catch_up_and_keeps_the_receipt(self) -> None:
+        self.use_test_parent()
         _ = write_config_fixture(self.root / "conf/machines.conf")
         row = self.worker("i1716-00e4a339-3b-review", family="claude")
         row = staff.publish_owner(row, row.current_session, "claude", remote.local_machine(),

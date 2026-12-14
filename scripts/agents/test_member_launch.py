@@ -1395,7 +1395,7 @@ gpt-test=medium,high
         self.assertEqual(member_launch.configured_launch(self.row.id).account.label, "claude2")
 
     def test_a_test_role_launch_refuses_an_old_authority_without_a_test_route(self) -> None:
-        row = replace(self.row, name="i1716-gomez-6-launch-director", id=staff.StaffId(self.conversation))
+        row = replace(self.row, kind="test_unit", name="i1716-gomez-6-launch-director", id=staff.StaffId(self.conversation))
         with (patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((row,))) as read,
               patch.object(role_map, "is_role_map_host", return_value=False),
               patch.object(role_map, "ssh_role_map", return_value='{"groups":{"units":"claude2"},"workers":"codex2"}') as ssh,
@@ -1405,7 +1405,7 @@ gpt-test=medium,high
         read.assert_called_once_with()
 
     def test_a_test_role_launch_uses_its_family_test_account(self) -> None:
-        row = replace(self.row, name="i1716-fixture-unit")
+        row = replace(self.row, kind="test_unit", name="i1716-fixture-unit")
         _ = self.groups.write_text(json.dumps({"units": "claude2", "test": {"claude": "claude9", "codex": "codex9"}}))
         cases: tuple[tuple[member_launch.Family, str], ...] = (("claude", "claude9"), ("codex", "codex9"))
         for family, label in cases:

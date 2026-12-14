@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast
 from uuid import uuid4
 
+from scripts.production.development_roles import base_kind
 from scripts.lib import atomic_file, conf, folder_publication
 
 if TYPE_CHECKING:
@@ -118,7 +119,7 @@ def member_for(row: staff.StaffRow, record: staff.StaffSnapshot) -> Member:
     from scripts.production import staff
 
     name = row.name
-    parent = record.by_id(row.parent.id) if row.kind == "worker" and isinstance(row.parent, staff.ReportsTo) else None
+    parent = record.by_id(row.parent.id) if base_kind(row.kind) == "worker" and isinstance(row.parent, staff.ReportsTo) else None
     if parent is not None and not name.startswith(f"{parent.name}-"):
         name = f"{parent.name}-{name}"
     return Member(str(row.id), name)

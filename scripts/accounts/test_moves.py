@@ -165,9 +165,10 @@ class GroupMoveLockTests(unittest.TestCase):
     def add_director(self, name: str) -> staff.StaffId:
         identity = staff.native_id(fixture_runtime_id(name))
         parent_id = staff.native_id(fixture_runtime_id("i1716-gomez-4-parent-" + name))
-        parent = staff.StaffRow(parent_id, "showrunner", "i1716-gomez-4-parent", staff.STAFF_ROOT,
+        parent_kind = staff.admission_kind("showrunner", name)
+        parent = staff.StaffRow(parent_id, parent_kind, "fixture-parent", staff.STAFF_ROOT,
                                 current_session=parent_id)
-        row = staff.StaffRow(identity, "unit", name, staff.ReportsTo(parent_id), current_session=identity,
+        row = staff.StaffRow(identity, staff.admission_kind("unit", name), name, staff.ReportsTo(parent_id), current_session=identity,
                              unit_type=staff.UnitDetails("direct"))
         write_text_atomic(self.staff_file, json.dumps({"schema": 2, "rows": [parent.to_json(), row.to_json()]}))
         return identity
@@ -1826,7 +1827,7 @@ class DocumentJobMoveTests(StaffTestCase):
         from scripts.lib import process_start
         from scripts.production import document_job
 
-        parent = fixture_member("showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
+        parent = fixture_member("test_showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
         brief = astra_work.DocumentBrief(parent.id, "account-move", "designer", "", str(self.root.resolve()), "Design.", (), ())
         folder = astra_work.job_folder(astra_work.document_job_id(parent.id, brief.request_id))
         profile = astra_work.JobProfile("claude", "opus", "high", "", "claude1")
@@ -1844,7 +1845,7 @@ class DocumentJobMoveTests(StaffTestCase):
         pending.parent.mkdir()
         _ = pending.write_text(str(folder) + "\n")
         record = staff.snapshot()
-        live = replace(row, name="live-move-worker")
+        live = replace(row, kind="worker", name="live-move-worker")
         ordinary = accounts.SessionMoveRefused(live.id, "fixture ordinary move", 0)
         with (file_lock.exclusive(folder / "document-job.lock"),
               patch.object(document_job, "recover_document_job", side_effect=AssertionError("the move waited for cleanup")),
@@ -2001,19 +2002,15 @@ class WorkerGroupPendingTests(StaffTestCase):
                     self.assertEqual(staff.retire(row.id), row)
 
     def test_one_failed_stop_reports_the_worker_and_keeps_other_moves_pending(self) -> None:
-        for failure in ("stop", "locked", "malformed-claim"):
+        for failure in ("stop", "locked"):
             with self.subTest(failure=failure):
                 self.stop_requests.clear()
-                name = "i1716-gomez-4-malformed-worker" if failure == "malformed-claim" else "first-fails-" + failure
+                name = "first-fails-" + failure
                 failed, failed_run = self.worker(name, "claude")
                 healthy, healthy_run = self.worker("second-works-" + failure, "claude")
                 saved = {path: path.read_bytes() for run in (failed_run, healthy_run) for path in run.iterdir()}
                 before = self.staff_file.read_bytes()
                 self.failed_worker = failed.id
-                if failure == "malformed-claim":
-                    path = moves.store_file().parent / "member-move-claims" / moves.native_row_key(failed.id)
-                    path.parent.mkdir(parents=True)
-                    write_text_atomic(path, "{} invalid claim")
                 lock_path = self.staff_file.parent / "locks" / f"{failed.id}.lock"
                 lock_path.parent.mkdir(parents=True, exist_ok=True)
                 with lock_path.open("a") as lock:
@@ -2177,7 +2174,7 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
     def exercise_old_authority_worker(self, name: str, *, development: bool) -> None:
         from scripts.accounts.test_accounts import PaneWorkerMoveTests
 
-        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
+        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests(test_roles=development, replay_test_move=development))
         worker = fixture.worker(name)
         fixture.dispatch(worker)
         role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude1", "Fixture selection.",
@@ -2226,12 +2223,12 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
                 ("initial", "write"), ("local", "worker_pass"), ("local", "_run_worker_moves"),
             ])
 
-    def test_workers_move_includes_document_jobs(self) -> None:
+    def test_workers_move_excludes_test_document_jobs(self) -> None:
         from scripts.accounts.test_accounts import PaneWorkerMoveTests
 
         for role in ("designer", "reviewer"):
             with self.subTest(role=role), ExitStack() as scope:
-                fixture = set_up_fixture(scope.callback, PaneWorkerMoveTests())
+                fixture = set_up_fixture(scope.callback, PaneWorkerMoveTests(test_roles=True))
                 set_test_account("claude2")
                 name = f"i1716-gomez-4-{role}"
                 identity = staff.native_id(fixture_runtime_id(name))
@@ -2242,11 +2239,11 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
                 self.record_pane_receipts(fixture, row, "claude2")
                 result = fixture.move("claude2")
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual([cast(staff.StaffRow, call.args[0]).id for call in fixture.stop.call_args_list], [row.id])
-                moved = staff.by_id(row.id)
-                assert moved is not None
-                self.assertEqual((moved.current_session, moved.design_claim), (row.current_session, design))
-                self.assertEqual(moved.home, staff.SessionHome(fixture.root / ".claude2"))
+                fixture.stop.assert_not_called()
+                self.assertEqual(fixture.world.requests, [])
+                current = staff.by_id(row.id)
+                assert current is not None
+                self.assertEqual((current.current_session, current.design_claim), (row.current_session, design))
 
     def test_worker_group_recovers_the_admitted_move(self) -> None:
         from scripts.accounts.test_accounts import PaneWorkerMoveTests
@@ -2258,13 +2255,13 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
                       (moves, "finish_member_move"))
         for module, boundary in boundaries:
             with self.subTest(boundary=boundary), ExitStack() as scope:
-                fixture = set_up_fixture(scope.callback, PaneWorkerMoveTests())
+                fixture = set_up_fixture(scope.callback, PaneWorkerMoveTests(test_roles=True, replay_test_move=True))
                 self.exercise_worker_restart(fixture, module, boundary)
 
     def test_worker_move_renews_its_claim_and_stops_renewing_on_exit(self) -> None:
         from scripts.accounts.test_accounts import PaneWorkerMoveTests
 
-        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
+        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests(test_roles=True, replay_test_move=True))
         set_test_account("claude2")
         worker = fixture.worker("i1716-gomez-4-claim-lease")
         fixture.dispatch(worker)
@@ -2322,7 +2319,7 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
     def test_account_moves_race_a_new_workers_selection(self) -> None:
         from scripts.accounts.test_accounts import PaneWorkerMoveTests
 
-        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
+        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests(test_roles=True, replay_test_move=True))
         set_test_account("codex2")
         worker = fixture.worker("i1716-gomez-4-racing-worker", family="codex")
         fixture.dispatch(worker)
@@ -2367,7 +2364,7 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
     def test_remote_worker_pin_checks_release_the_run_and_worker_locks(self) -> None:
         from scripts.accounts.test_accounts import PaneWorkerMoveTests
 
-        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
+        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests(test_roles=True, replay_test_move=True))
         set_test_account("claude2")
         worker = fixture.worker("i1716-gomez-4-remote-worker")
         fixture.dispatch(worker)
@@ -2398,7 +2395,7 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
     def test_peer_finishes_the_authority_generation_after_a_lost_finish_call(self) -> None:
         from scripts.accounts.test_accounts import PaneWorkerMoveTests
 
-        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
+        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests(test_roles=True, replay_test_move=True))
         set_test_account("claude2")
         worker = fixture.worker("i1716-gomez-2-peer-finish")
         fixture.dispatch(worker)
@@ -2528,7 +2525,7 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
         from scripts.accounts.test_accounts import PaneWorkerMoveTests
         from scripts.production import worker_admission
 
-        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
+        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests(test_roles=True, replay_test_move=True))
         set_test_account("claude2")
         worker = fixture.worker("i1716-gomez-8-delayed-receipt")
         fixture.dispatch(worker)
@@ -2560,7 +2557,7 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
 
         for late_receipt in (True, False):
             with self.subTest(late_receipt=late_receipt), ExitStack() as scope:
-                fixture = set_up_fixture(scope.callback, PaneWorkerMoveTests())
+                fixture = set_up_fixture(scope.callback, PaneWorkerMoveTests(test_roles=True, replay_test_move=True))
                 set_test_account("claude2")
                 worker = fixture.worker(f"i1716-gomez-2-continuation-{late_receipt}")
                 fixture.dispatch(worker)
@@ -2702,7 +2699,7 @@ class ProfileWorkerGroupTests(unittest.TestCase):
         from scripts.accounts.test_accounts import PaneWorkerMoveTests
         from scripts.agents import member_launch, set_model
 
-        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
+        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests(test_roles=True))
         set_test_account("codex2")
         worker = fixture.worker("i1716-gomez-2-paused-worker", live=False)
         fixture.dispatch(worker, status="completed")
@@ -2735,7 +2732,7 @@ class ProfileWorkerGroupTests(unittest.TestCase):
         from scripts.accounts.test_accounts import PaneWorkerMoveTests
         from scripts.agents import member_launch
 
-        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
+        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests(test_roles=True))
         set_test_account("codex2")
         worker = fixture.worker("i1716-fixture-queued-worker", live=False)
         fixture.dispatch(worker, status="completed")
@@ -2803,7 +2800,7 @@ class ProfileWorkerGroupTests(unittest.TestCase):
         from scripts.accounts.test_accounts import PaneWorkerMoveTests
         from scripts.agents import set_model
 
-        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests())
+        fixture = set_up_fixture(self.addCleanup, PaneWorkerMoveTests(test_roles=True))
         worker = fixture.worker("i1716-fixture-combined-worker")
         fixture.dispatch(worker, status="active")
         registry = self.profile_registry(fixture, "claude")
@@ -2858,7 +2855,7 @@ class ProfileWorkerGroupTests(unittest.TestCase):
 
         for condition in ("lost-progress", "wrong-account", "idle"):
             with self.subTest(condition=condition), ExitStack() as stack:
-                fixture = set_up_fixture(stack.callback, PaneWorkerMoveTests())
+                fixture = set_up_fixture(stack.callback, PaneWorkerMoveTests(test_roles=True))
                 world = cast(object, fixture.world)
                 assert isinstance(world, PaneWorld)
                 _ = stack.enter_context(world.process_starts())
@@ -2966,7 +2963,7 @@ class ProfileWorkerGroupTests(unittest.TestCase):
         )
         for family, condition in cases:
             with self.subTest(source=family, condition=condition), ExitStack() as scope:
-                fixture = set_up_fixture(scope.callback, PaneWorkerMoveTests())
+                fixture = set_up_fixture(scope.callback, PaneWorkerMoveTests(test_roles=True))
                 self.exercise_profile_group(fixture, family, condition=condition)
 
     def exercise_profile_group(self, fixture: PaneWorkerMoveTests, family: staff.NativeFamily, *,
@@ -3374,25 +3371,37 @@ class NativeGroupAdmissionTests(unittest.TestCase):
 
     @staticmethod
     def unit(fixture: StopMoveTests, name: str) -> staff.StaffRow:
-        row = replace(fixture.group_members("units").live[0].row,
+        row = replace(fixture.group_members("units").live[0].row, kind=staff.admission_kind("unit", name),
                       name=name, id=staff.StaffId(fixture_runtime_id(name)),
                       current_session=staff.StaffId(fixture_runtime_id(name + "-native")),
                       worktree=staff.PresentWorktree(remote.local_machine(), fixture.home))
         snapshot = NativeGroupAdmissionTests.private_staff(fixture)
-        write_text_atomic(fixture.staff_file, json.dumps({
-            "schema": 2, "rows": [member.to_json() for member in snapshot.rows if member.kind != "unit"]
-            + [row.to_json()],
-        }))
-        return row
+        retained = tuple(member for member in snapshot.rows if member.kind != "unit")
+        return NativeGroupAdmissionTests.write_unit(fixture, retained, row)
 
     def another_unit(self, fixture: StopMoveTests, unit: staff.StaffRow, name: str) -> staff.StaffRow:
         checkout = fixture.home / name
         checkout.mkdir()
-        row = replace(unit, name=name, id=staff.StaffId(fixture_runtime_id(name)),
+        row = replace(unit, kind=staff.admission_kind("unit", name), name=name, id=staff.StaffId(fixture_runtime_id(name)),
                       current_session=staff.StaffId(fixture_runtime_id(name + "-native")),
                       worktree=staff.PresentWorktree(remote.local_machine(), checkout))
-        rows = (*self.private_staff(fixture).rows, row)
-        write_text_atomic(fixture.staff_file, json.dumps({"schema": 2, "rows": [member.to_json() for member in rows]}))
+        return self.write_unit(fixture, self.private_staff(fixture).rows, row)
+
+    @staticmethod
+    def write_unit(fixture: StopMoveTests, rows: tuple[staff.StaffRow, ...], row: staff.StaffRow) -> staff.StaffRow:
+        parent_kind = "test_showrunner" if row.kind == "test_unit" else "showrunner"
+        parent = next((member for member in rows if member.kind == parent_kind and row.reports_to(member.id)), None)
+        if parent is None:
+            name = "i1716-fixture-12-showrunner" if parent_kind == "test_showrunner" else "fixture"
+            identity = staff.StaffId(fixture_runtime_id(name))
+            parent = next((member for member in rows if member.kind == parent_kind and member.name == name), None)
+            if parent is None:
+                parent = staff.StaffRow(identity, parent_kind, name, staff.STAFF_ROOT, current_session=identity)
+                rows = (*rows, parent)
+            row = replace(row, parent=staff.ReportsTo(parent.id))
+        write_text_atomic(fixture.staff_file, json.dumps({
+            "schema": 2, "rows": [member.to_json() for member in (*rows, row)],
+        }))
         return row
 
     @staticmethod
@@ -3674,7 +3683,7 @@ class NativeGroupAdmissionTests(unittest.TestCase):
         unit = self.unit(fixture, "i1716-gomez-4-worker-parent")
         name = "i1716-gomez-4-hand-worker"
         identity = staff.native_id(fixture_runtime_id(name + "-native"))
-        owner = staff.StaffRow(staff.StaffId(fixture_runtime_id(name)), "worker", name, staff.ReportsTo(unit.id),
+        owner = staff.StaffRow(staff.StaffId(fixture_runtime_id(name)), "test_worker", name, staff.ReportsTo(unit.id),
                                current_session=identity, role=staff.KnownWorkerRole("impl"),
                                home=staff.SessionHome(fixture.home / ".claude6"))
         rows = (*self.private_staff(fixture).rows, owner)
@@ -3832,15 +3841,9 @@ class NativeGroupAdmissionTests(unittest.TestCase):
             result = accounts.move_group("units", destination)
             self.assertIsInstance(result, accounts.GroupMoveStarted, result)
             self.assertEqual(failed_requests, [])
-            cutoff = cast(int, cleanup.call_args.kwargs["before"])
-            self.assertGreater(cutoff, 0)
-            cleanup.assert_called_once_with("units", selection, (test_director.id,), before=cutoff)
-            with self.assertRaisesRegex(OSError, "Fixture test pin transport failed"):
-                moves.expire_test_group_pins("units", selection, (test_director.id,),
-                                             mode=moves.TestPinExpiryMode.STALE, before=cutoff)
+            cleanup.assert_not_called()
         self.assertEqual(attempts, [destination])
-        self.assertEqual(failed_requests, [("member-pin-write", "test-role", "units", "expire-stale", selection,
-                                            "--before", str(cutoff), test_director.id)])
+        self.assertEqual(failed_requests, [])
         self.assertEqual(member_account.resume_account("claude", test_director).label, source)
 
     def test_group_move_keeps_live_output_when_test_pin_cleanup_starts(self) -> None:
@@ -3980,23 +3983,8 @@ class NativeGroupAdmissionTests(unittest.TestCase):
             with self.subTest(command=command), ExitStack() as scope:
                 fixture = set_up_fixture(scope.callback, StopMoveTests())
                 live = self.unit(fixture, "director")
-                parent = self.private_staff(fixture).parent_of(live)
-                assert parent is not None
-                corrupt_tree = fixture.home / "corrupt-worktree"
-                healthy_tree = fixture.home / "healthy-worktree"
-                corrupt_tree.mkdir()
-                healthy_tree.mkdir()
-                corrupt = replace(live, id=staff.native_id(fixture_runtime_id("corrupt-director")),
-                                  current_session=staff.native_id(fixture_runtime_id("corrupt-director-native")),
-                                  worktree=staff.PresentWorktree(remote.local_machine(), corrupt_tree),
-                                  name="i1716-gomez-4-corrupt-director")
-                healthy = replace(live, id=staff.native_id(fixture_runtime_id("healthy-director")),
-                                   current_session=staff.native_id(fixture_runtime_id("healthy-director-native")),
-                                   worktree=staff.PresentWorktree(remote.local_machine(), healthy_tree),
-                                   name="i1716-gomez-4-healthy-director")
-                write_text_atomic(fixture.staff_file, json.dumps({
-                    "schema": 2, "rows": [row.to_json() for row in (parent, live, corrupt, healthy)],
-                }))
+                corrupt = self.another_unit(fixture, live, "i1716-gomez-4-corrupt-director")
+                healthy = self.another_unit(fixture, live, "i1716-gomez-4-healthy-director")
                 moves.write_latest_request(live.current_session, moves.LatestMoveRequest("a" * 32, "claude4"), name=live.name)
                 batch = "b" * 32
                 self.assertIsInstance(self.admit(healthy, batch, "claude5"), moves.MemberMoveClaim)
@@ -4142,7 +4130,7 @@ class NativeGroupAdmissionTests(unittest.TestCase):
             self.assertIsInstance(outcome, stop_results.ResumePending)
             with record_move_files() as result_trace, redirect_stdout(io.StringIO()) as output:
                 self.assertEqual(stop_resume.main(["result"]), 0)
-            self.assertEqual(output.getvalue(), f"fixture/{owner.name}: group:units\n")
+            self.assertEqual(output.getvalue(), f"i1716-fixture-12-showrunner/{owner.name}: group:units\n")
             set_test_account(target)
             second = accounts.move_group("units", target)
         self.assertIsInstance(second, accounts.GroupMoveStarted, second)
@@ -4157,7 +4145,7 @@ class NativeGroupAdmissionTests(unittest.TestCase):
         fixture = set_up_fixture(self.addCleanup, StopMoveTests())
         name = "i1716-gomez-4-pending-producer"
         identity = staff.native_id(fixture_runtime_id(name))
-        owner = staff.StaffRow(identity, "producer", name, staff.STAFF_ROOT,
+        owner = staff.StaffRow(identity, staff.admission_kind("producer", name), name, staff.STAFF_ROOT,
                                current_session=identity, home=staff.SessionHome(fixture.home / ".codex1"))
         write_text_atomic(fixture.staff_file, json.dumps({"schema": 2, "rows": [owner.to_json()]}))
         with (self.native_attempts(fixture.home, owner, source="codex1", unavailable="codex2",
@@ -4186,7 +4174,7 @@ class NativeGroupAdmissionTests(unittest.TestCase):
         fixture = set_up_fixture(self.addCleanup, StopMoveTests())
         name = "i1716-gomez-2-peer-clear-producer"
         identity = staff.native_id(fixture_runtime_id(name))
-        owner = staff.StaffRow(identity, "producer", name, staff.STAFF_ROOT, current_session=identity,
+        owner = staff.StaffRow(identity, staff.admission_kind("producer", name), name, staff.STAFF_ROOT, current_session=identity,
                                home=staff.SessionHome(fixture.home / ".codex1"))
         write_text_atomic(fixture.staff_file, json.dumps({"schema": 2, "rows": [owner.to_json()]}))
         batch, source, target = "a" * 32, "codex1", "codex2"
@@ -4456,7 +4444,7 @@ class NativeGroupAdmissionTests(unittest.TestCase):
                 identity = staff.native_id(fixture_runtime_id(name))
                 if case == "live stale":
                     name = "live-producer"
-                owner = staff.StaffRow(identity, "producer", name, staff.STAFF_ROOT,
+                owner = staff.StaffRow(identity, staff.admission_kind("producer", name), name, staff.STAFF_ROOT,
                                        current_session=identity, home=staff.SessionHome(fixture.home / ".codex1"))
                 write_text_atomic(fixture.staff_file, json.dumps({"schema": 2, "rows": [owner.to_json()]}))
                 resumed = self.exercise_producer_move(fixture.home, owner, "codex1", "codex2", pool=case)

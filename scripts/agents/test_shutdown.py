@@ -743,7 +743,7 @@ class ProfileResumeTests(StaffTestCase):
         self.assert_resume_publishes_the_staged_profile(legacy_group=False, remote_receipt=True)
 
     def test_resume_reports_profile_publication_failures_on_one_line(self) -> None:
-        director = local_unit("i1716-fixture-publication", fixture_member("showrunner", name="production").id)
+        director = local_unit("i1716-fixture-publication", fixture_member("test_showrunner", name="i1716-fixture-12-production").id)
         pause = staff.Paused("2026-11-24T08:31:00-08:00", "director", "review")
         _ = staff.set_hold(director.id, pause)
         for error, reason in (

@@ -312,7 +312,7 @@ class CloneCommandTests(StaffTestCase):
         clone_name = f"i1716-fork-5-clone-{family}"
         self.folder = self.clone_scratch / source_name
         self.folder.mkdir()
-        producer = staff.ensure("producer", name=source_name, runtime_id=origin,
+        producer = staff.ensure("test_producer", name=source_name, runtime_id=origin,
                                 worktree=staff.PresentWorktree("natedev", self.folder))
         registry = self.root / "models.conf"
         profiles = {f"producer.{source_name}.model": override}

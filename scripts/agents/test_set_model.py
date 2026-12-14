@@ -22,7 +22,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from scripts.accounts import accounts, moves, role_map, test_accounts, unit_watchdog, worker_names
-from scripts.accounts.test_role_map import set_fixture_test_route
+from scripts.accounts.test_role_map import set_fixture_test_route as set_fixture_test_route
 from scripts.backup import state_backup, state_backup_peer
 from scripts.agents import member_launch, pane_record, remote, restart, set_model, shutdown, stop_resume, test_stop_resume, worker_lifecycle
 from scripts.agents.stop_results import shutdown_state_root
@@ -188,7 +188,7 @@ def absent_peer(arguments: list[str], *, limit: remote.RemoteCallLimit) -> tuple
     return 0, json.dumps({identity: ["absent", ""] for identity in arguments[2::2]})
 
 
-def set_up_pane_move(test: unittest.TestCase, template: Path) -> test_accounts.PaneWorkerMoveTests:
+def set_up_pane_move(test: unittest.TestCase, template: Path, *, test_roles: bool = True) -> test_accounts.PaneWorkerMoveTests:
     """Give the shared pane fixture private settings."""
     test_stop_resume.profile_switch_configuration().copy_to(template)
     with (template / "accounts.conf").open("a") as settings:
@@ -199,7 +199,7 @@ def set_up_pane_move(test: unittest.TestCase, template: Path) -> test_accounts.P
 
     with (patch.object(memory_test_support, "_CONFIG_ROOT", template),
           patch.object(test_accounts, "copy_config_file_fixture", side_effect=copy_private_accounts)):
-        fixture = set_up_fixture(test.addCleanup, test_accounts.PaneWorkerMoveTests())
+        fixture = set_up_fixture(test.addCleanup, test_accounts.PaneWorkerMoveTests(test_roles=test_roles))
     set_fixture_test_route(claude="claude1", codex="codex2")
     return fixture
 
@@ -248,13 +248,13 @@ class SetModelTests(unittest.TestCase):
         _ = self.enterContext(patch.object(remote, "run_remote", side_effect=absent_peer))
         _ = self.enterContext(patch.object(moves, "store_file", return_value=self.root / "moves.jsonl"))
 
-    def pane_move_fixture(self) -> test_accounts.PaneWorkerMoveTests:
-        fixture = set_up_pane_move(self, self.root / "move-templates")
+    def pane_move_fixture(self, *, test_roles: bool = True) -> test_accounts.PaneWorkerMoveTests:
+        fixture = set_up_pane_move(self, self.root / "move-templates", test_roles=test_roles)
         _ = (fixture.root / "conf/set_model.conf").write_bytes((self.registry.parent / "set_model.conf").read_bytes())
         return fixture
 
     def test_rename_moves_all_approved_rows_with_the_unit(self) -> None:
-        fixture = self.pane_move_fixture()
+        fixture = self.pane_move_fixture(test_roles=False)
         _ = self.registry.write_text("""\
 [roles]
 unit=claude:opus:medium
@@ -302,7 +302,7 @@ unit.director=flex
         ]}))
 
     def member(self, name: str, kind: staff.Kind = "producer") -> staff.StaffRow:
-        return staff.StaffRow(staff.StaffId(f"staff-{name}"), kind, name, staff.StaffRoot(),
+        return staff.StaffRow(staff.StaffId(f"staff-{name}"), staff.admission_kind(kind, name), name, staff.StaffRoot(),
                               worktree=staff.PresentWorktree("natedev", self.root),
                               home=staff.SessionHome(self.root), current_session=staff.StaffId(f"native-{name}"),
                               unit_type=staff.UnitDetails("direct") if kind == "unit" else staff.NotUnit())
@@ -538,7 +538,7 @@ unit.director=flex
                 FakeHerdr.calls.clear()
                 fixture = FakePane("claude", "Fixture history", status="Fable 5.2 medium",
                                    agent_status=herdr.AgentStatus.WORKING, refuses=True)
-                name = MOVE_FIXTURE + "footer" if ellipsis else "brain"
+                name = "fixture-footer" if ellipsis else "brain"
                 pane = self.row(name, fixture)
                 waited_for: list[str] = []
                 now = time.monotonic()
@@ -624,7 +624,7 @@ unit.director=flex
         name = f"i1716-{uuid4().hex[:8]}-designer"
         parent = staff.StaffId(fixture_runtime_id("profile-parent"))
         native = staff.StaffId(fixture_runtime_id(name))
-        row = staff.StaffRow(native, "worker", name, staff.ReportsTo(parent), current_session=native,
+        row = staff.StaffRow(native, "test_worker", name, staff.ReportsTo(parent), current_session=native,
             ownership=staff.RecordedOwnership(1, "codex", "natedev"),
             job_binding=staff.DocumentJobBinding("fixture-job", "designer", 1))
         before = self.registry.read_bytes()
@@ -730,9 +730,9 @@ unit.director=flex
                 _ = (config / "set_model.conf").write_bytes((self.registry.parent / "set_model.conf").read_bytes())
                 identity = case.entry["session_id"]
                 machine = remote.local_machine()
-                parent = fixture_member("showrunner", name=MOVE_FIXTURE + "parent",
+                parent = fixture_member("showrunner", name="fixture-restart-parent",
                                         doc=staff.LiveDoc(machine, case.root / "production.md"))
-                row = fixture_member("unit", name=MOVE_FIXTURE + "restart", parent=parent.id, runtime_id=identity,
+                row = fixture_member("unit", name="fixture-restart-director", parent=parent.id, runtime_id=identity,
                                      worktree=staff.PresentWorktree(machine, case.root))
                 row = staff.set_home(row.id, staff.SessionHome(case.root / ".claude3"))
                 if save_first:
@@ -790,7 +790,7 @@ unit.director=flex
             self.assert_panes(self.invoke("producers", "sol", absent=(row,)), 1, "brain: the live session has no herdr pane\n")
 
     def test_a_producer_start_reads_the_value_that_set_model_wrote(self) -> None:
-        named, other = PROFILE_FIXTURE + "producer-named", PROFILE_FIXTURE + "producer-other"
+        named, other = PROFILE_FIXTURE + "producer-named", "fixture-producer-other"
         for profiles, section, key, initial, model, effort, command in (
             ("[producers]\n", "producers", named, "Fable 5.2 high", "opus", "medium", OPUS_COMMAND),
             (conf_fixture.APPROVED_MODEL_PROFILES.replace("producer.model=claude:fable:high", "producer.model=claude:opus:medium"),
@@ -806,7 +806,7 @@ unit.director=flex
                 self.assertEqual((started.kind, started.model, started.effort), ("claude", model, effort))
                 self.assertEqual(models_registry.parse_registry(self.registry.read_text())[section][key],
                                  "claude:fable:high")
-                recipients = (other,) if section == "roles" else (named, other)
+                recipients = (other,)
                 self.assertEqual(FakeHerdr.calls, [
                     (name, f"native-{name}", text)
                     for name in recipients for text in (command, f"/effort {effort}")
@@ -1155,7 +1155,7 @@ unit.director=flex
                 _ = self.registry.write_text(before)
                 (self.root / "last_success").unlink(missing_ok=True)
                 FakeHerdr.calls.clear()
-                name = "i1716-00e4a339-4-" + key
+                name = "fixture-design-" + key
                 member = replace(self.member(name, "worker"), role=staff.KnownWorkerRole(
                     "astra-designer" if key == "designer" else "astra-reviewer"))
                 pane = self.row(name, FakePane("codex", "Fixture history"), member=member)
@@ -1263,7 +1263,7 @@ unit.director=flex
         _ = self.enterContext(patch.object(moves, "store_file", return_value=fixture.root / "moves.jsonl"))
         _ = set_up_fixture(self.addCleanup, fixture)
         machine = remote.local_machine()
-        member = fixture_member("producer", name="i1716-gomez-8-source-account-refused",
+        member = fixture_member("test_producer", name="i1716-gomez-8-source-account-refused",
                                 worktree=staff.PresentWorktree(machine, fixture.root))
         source_home = staff.SessionHome(fixture.root / ".claude3")
         member = staff.set_home(member.id, source_home)
@@ -1318,7 +1318,7 @@ unit.director=flex
         _ = self.enterContext(patch.object(moves, "store_file", return_value=fixture.root / "moves.jsonl"))
         _ = set_up_fixture(self.addCleanup, fixture)
         machine = remote.local_machine()
-        member = fixture_member("producer", name="i1716-gomez-8-switch-host-loss",
+        member = fixture_member("test_producer", name="i1716-gomez-8-switch-host-loss",
                                 worktree=staff.PresentWorktree(machine, fixture.root))
         member = staff.set_home(member.id, staff.SessionHome(fixture.root / ".claude3"))
         started = datetime.now(timezone.utc)
@@ -1606,7 +1606,7 @@ unit.director=flex
             assert isinstance(director.parent, staff.ReportsTo)
             checkout = fixture.root / "second-checkout"
             checkout.mkdir()
-            directors.append(fixture_member("unit", name="i1716-gomez-13-peer-second-director",
+            directors.append(fixture_member("test_unit", name="i1716-gomez-13-peer-second-director",
                                             parent=director.parent, worktree=staff.PresentWorktree(machine, checkout)))
         peer = test_stop_resume.ProfileSwitchRevision(self)
         groups: list[tuple[staff.StaffRow, ...]] = []
@@ -1826,7 +1826,7 @@ unit.director=flex
         if legacy_progress:
             checkout = fixture.root / "main-second-checkout"
             checkout.mkdir()
-            second = fixture_member("unit", name="i1716-gomez-14-main-second-director", parent=fixture.owner.parent,
+            second = fixture_member("test_unit", name="i1716-gomez-14-main-second-director", parent=fixture.owner.parent,
                                     worktree=staff.PresentWorktree(machine, checkout))
             second_run = fixture.root / "main-second-run"
             second_run.mkdir()
@@ -2210,7 +2210,7 @@ unit.director=flex
         return moves.TrackedMove(progress, moves.own_claim_owner(), now)
 
     def test_local_rollout_reports_only_a_running_move_for_the_staff_id(self) -> None:
-        name = MOVE_FIXTURE + "local"
+        name = "fixture-local-move"
         member_row = replace(self.member(name, "unit"), id=staff.StaffId(name))
         row, pane = self.row(name, FakePane("claude", "Fixture history"), member=member_row)
         running = self.move_record(row)
@@ -2256,7 +2256,7 @@ unit.director=flex
         self.assertEqual(FakeHerdr.calls, [])
 
     def test_peer_rollout_reports_a_move_that_starts_during_pane_checks(self) -> None:
-        name = MOVE_FIXTURE + "peer"
+        name = "fixture-peer-move"
         member = replace(self.member(name, "unit"), id=staff.StaffId(name))
         row, pane = self.row(name, FakePane("claude", "Fixture history"), member=member)
         moving = self.move_record(row)

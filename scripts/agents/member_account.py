@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Literal, cast
 from collections.abc import Callable
+from scripts.production.development_roles import base_kind
 from scripts.herdr.place import HerdrPlace
 from importlib import import_module
 from pathlib import Path
@@ -32,7 +33,7 @@ def producer_account(kind: Literal["claude", "codex"], *, to: str = "") -> accou
 def resume_account(kind: Literal["claude", "codex"], row: StaffRow | SessionWithoutStaffRow = SESSION_WITHOUT_STAFF_ROW,
                    *, to: str | accounts.AccountSelection = "") -> accounts.AccountSelection:
     """Select the requested, saved, pinned or group account for a resume."""
-    if not isinstance(row, SessionWithoutStaffRow) and development_roles.is_test_role(row.name):
+    if not isinstance(row, SessionWithoutStaffRow) and development_roles.is_test_kind(row.kind):
         group = role_map.member_account_role(moves.member_group(row), kind)
         requested = to if isinstance(to, str) else to.label
         selected = moves.member_pin(row.id, group, test_pin=True)
@@ -54,9 +55,9 @@ def resume_account(kind: Literal["claude", "codex"], row: StaffRow | SessionWith
                 else accounts.NamedAccount(accounts.claude_config_label(row.home.path), row.home.path))
     if kind == "codex":
         return accounts.role_account("workers")
-    if not isinstance(row, SessionWithoutStaffRow) and row.kind == "producer":
+    if not isinstance(row, SessionWithoutStaffRow) and base_kind(row.kind) == "producer":
         return accounts.role_account("producer")
-    if not isinstance(row, SessionWithoutStaffRow) and row.kind in ("unit", "showrunner"):
+    if not isinstance(row, SessionWithoutStaffRow) and base_kind(row.kind) in ("unit", "showrunner"):
         return accounts.role_account(row.kind)
     return accounts.role_account("unit")
 
@@ -65,7 +66,7 @@ def implicit_claude_resume(row: StaffRow | SessionWithoutStaffRow, entry: pane_l
                            target: str | accounts.AccountSelection) -> pane_launch.ImplicitClaudeHome | pane_launch.SelectedClaudeAccount:
     """Reuse the implicit account when a standalone Claude resumes on its saved home."""
     if (not target and isinstance(row, staff.StaffRow) and row.kind == "session"
-            and not development_roles.is_test_role(row.name) and pane_launch.saved_kind(entry) == "claude"):
+            and not development_roles.is_test_kind(row.kind) and pane_launch.saved_kind(entry) == "claude"):
         implicit = pane_launch.implicit_claude_home(entry)
         if isinstance(implicit, pane_launch.ImplicitClaudeHome) and row.home == staff.SessionHome(implicit.config_dir):
             return implicit

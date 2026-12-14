@@ -341,7 +341,7 @@ class ProducerTransferTests(unittest.TestCase):
             name = f"{prefix}-producer"
             world = fixture.world
             machine = remote.local_machine()
-            row = fixture_member("producer", name=name, runtime_id=fixture_runtime_id(f"{prefix}-original"),
+            row = fixture_member("test_producer", name=name, runtime_id=fixture_runtime_id(f"{prefix}-original"),
                                  doc=staff.LiveDoc(machine, world.folder / "current.md"))
             started = datetime(2026, 12, 6, tzinfo=timezone.utc)
             original = staff.publish_owner(row, row.current_session, "claude", machine, started_at=started)

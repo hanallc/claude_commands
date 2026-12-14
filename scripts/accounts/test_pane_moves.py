@@ -15,7 +15,7 @@ from scripts.production import staff
 
 class PaneMoveRecoveryTests(unittest.TestCase):
     def test_failed_test_destination_resumes_the_live_source(self) -> None:
-        fixture = set_up_fixture(self.addCleanup, test_accounts.PaneWorkerMoveTests())
+        fixture = set_up_fixture(self.addCleanup, test_accounts.PaneWorkerMoveTests(test_roles=True))
         worker = fixture.worker("i1716-fixture-legacy-pane")
         fixture.dispatch(worker)
         worker = staff.set_home(worker.id, staff.SessionHome(fixture.account_home("claude1")))
@@ -41,7 +41,7 @@ class PaneMoveRecoveryTests(unittest.TestCase):
         self.assertEqual(fixture.world.requests[-1][2]["CLAUDE_CONFIG_DIR"], str(fixture.account_home("claude1")))
 
     def test_next_pane_move_completes_the_claim_after_host_loss(self) -> None:
-        fixture = set_up_fixture(self.addCleanup, test_accounts.PaneWorkerMoveTests())
+        fixture = set_up_fixture(self.addCleanup, test_accounts.PaneWorkerMoveTests(test_roles=True))
         worker = fixture.worker("i1716-gomez-2-pane-host-loss")
         fixture.dispatch(worker)
         worker = staff.set_home(worker.id, staff.SessionHome(fixture.account_home("claude1")))

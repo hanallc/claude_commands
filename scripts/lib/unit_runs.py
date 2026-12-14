@@ -7,6 +7,7 @@ A new run folder goes in its director's session folder, at <session root>/<name>
 Older run folders stay in /tmp/claude/unit or the former delegate root until they end.
 """
 from __future__ import annotations
+from scripts.production.development_roles import base_kind
 try:
     with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
 except FileNotFoundError:
@@ -75,7 +76,7 @@ def run_owner(fields: Mapping[str, object], record: staff.StaffSnapshot) -> staf
     reference = fields.get(OWNER_FIELD)
     if isinstance(reference, str) and reference:
         row = record.by_id(staff.StaffId(reference))
-        if row is None or row.kind not in ("unit", "showrunner"):
+        if row is None or base_kind(row.kind) not in ("unit", "showrunner"):
             raise staff.StaffUnreadable(f"run owner {reference}: unit staff row is unavailable")
         return row
     return RunOwnerUnrecorded("run has no unit staff owner")
@@ -405,7 +406,7 @@ def _has_resumable_workers(run: Path, *, record: staff.StaffSnapshot | RunStaffA
     read_dispatch = cast(Callable[[staff.StaffId, Path], object], recorder.active_dispatch)
     active_dispatch_type = cast(type[object], recorder.ActiveDispatch)
     return any(isinstance(read_dispatch(row.id, run), active_dispatch_type)
-               for row in snapshot.find(kind="worker") if row.name in names)
+               for row in snapshot.rows if base_kind(row.kind) == "worker" and row.name in names)
 
 
 def held_by_session(root_override: str | Path | None = None, *,
