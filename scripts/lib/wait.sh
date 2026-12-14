@@ -71,8 +71,13 @@ print_new_lines() {
 }
 
 watch_alive() {
-    if [[ -n "$pid" ]] && ! kill -0 "$pid" 2>/dev/null; then
-        return 1
+    if [[ -n "$pid" ]]; then
+        kill -0 "$pid" 2>/dev/null || return 1
+        local pid_stat
+        if { IFS= read -r pid_stat < "/proc/$pid/stat"; } 2>/dev/null; then
+            pid_stat=${pid_stat##*) }
+            [[ "${pid_stat%% *}" != [ZX] ]] || return 1
+        fi
     fi
     if [[ -n "$unit" ]] && ! systemctl --user --quiet is-active "$unit"; then
         return 1
