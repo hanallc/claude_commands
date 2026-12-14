@@ -30,7 +30,7 @@ from zoneinfo import ZoneInfo
 from scripts.direct import phase_reservation, plan_history  # noqa: E402
 from scripts.agents import worker_lifecycle
 from scripts.copies.copies_test_support import copy_fixture_snapshot
-from scripts.lib import atomic_file, build_folders, conf, conf_fixture
+from scripts.lib import atomic_file, berth_bound, build_folders, conf, conf_fixture
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.production import staff
 from scripts.production.cli_fixture import invoke_cli, process_boundary, process_boundary_for_case
@@ -2323,7 +2323,7 @@ class HeldForTicketTests(unittest.TestCase):
             _ = recorder.write_text(json.dumps({"owner_staff_id": owner.id, "open_phases": [open_phases[0]]}))
             worker_environment = worker_panes.profile_worker_berth_environment(worker, record, self.session)
             self.assertEqual(worker_environment[phase_reservation.SESSION_ENVIRONMENT], source)
-            self.assertEqual(worker_environment[phase_reservation.BOUND_PHASE_ENVIRONMENT], "1")
+            self.assertEqual(worker_environment[berth_bound.BOUND_PHASE_ENVIRONMENT], "1")
             self.assertEqual(worker_panes.profile_worker_berth_environment(
                 live_worker, staff.StaffSnapshot((successor, live_worker)), self.session), {})
             _ = recorder.write_text(json.dumps({"owner_staff_id": owner.id, "open_phases": open_phases}))
