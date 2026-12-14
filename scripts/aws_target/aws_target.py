@@ -79,6 +79,9 @@ SNAPSHOT_FAILED_ALERT = 27
 CPU_GATE_IMAGE_ALERT = 68
 CPU_GATE_IMAGE_ALERT_STATE = 'cpu-gate-image-alert.json'
 CPU_GATE_IMAGE_ACTION = 'Run the CPU gate image step.'
+CPU_GATE_IMAGE_MISSING_REASON = 'no available image for the live package list'
+CPU_GATE_IMAGE_READ_ACTION = ('The image step does not run for a read failure. '
+                              'The check reads AWS again at the next check.')
 PRICE_READ_ACTION_KEY = 'aws-price-read'
 QUOTA_HISTORY_ACTION = 'servicequotas:ListRequestedServiceQuotaChangeHistoryByQuota'
 PLACEMENT_SCORE_ACTION = 'ec2:GetSpotPlacementScores'
@@ -452,6 +455,12 @@ def send_duty_notice(duty: staff.Duty, sender: str, message: str, delivery_timeo
 
 
 def aws_read_reason(error: Exception, limit: int) -> str:
+    if isinstance(error, subprocess.TimeoutExpired):
+        seconds = str(error.timeout).removesuffix('.0')
+        return f'timeout after {seconds} s'[:limit]
+    if isinstance(error, subprocess.CalledProcessError):
+        return f'command exited with status {error.returncode}'[:limit]
+
     from scripts.aws_target import admin_secrets
 
     raw_lines: list[str] = []
@@ -470,8 +479,18 @@ class CpuGateImageCheckHeld(RuntimeError):
     """A refused key stopped the CPU gate image check."""
 
 
+class CpuGateImageFailure(TypedDict):
+    state: Literal['missing', 'read failed']
+    reason: str
+
+
+def cpu_gate_image_read_failure(error: Exception, limit: int) -> CpuGateImageFailure:
+    reason = aws_read_reason(error, limit) or type(error).__name__
+    return {'state': 'read failed', 'reason': reason}
+
+
 def cpu_gate_image_check(configuration: conf.ConfigRead, *, directory: Path | None = None,
-                         execute: AwsExecutor = execute_command) -> tuple[int, dict[str, str]]:
+                         execute: AwsExecutor = execute_command) -> tuple[int, dict[str, CpuGateImageFailure]]:
     """Read the current CPU gate image status in each gate region."""
     from scripts.aws_target import admin_secrets
 
@@ -488,10 +507,9 @@ def cpu_gate_image_check(configuration: conf.ConfigRead, *, directory: Path | No
         description = image_description({'revision': host_revision(), 'packages': list(gate.words('packages'))})
         api = scaler_snapshot_api(configuration, admin_secrets.credentials_file(), execute, single_attempt=True)
     except (OSError, ValueError, KeyError) as error:
-        reason = aws_read_reason(error, reason_limit) or type(error).__name__
-        return len(regions), dict.fromkeys(regions, f'read failed ({reason})')
+        return len(regions), dict.fromkeys(regions, cpu_gate_image_read_failure(error, reason_limit))
 
-    def read_region(region: str) -> str:
+    def read_region(region: str) -> CpuGateImageFailure | None:
         if directory is not None and isinstance(key_refusal.read(directory), key_refusal.KeyRefused):
             raise CpuGateImageCheckHeld
         try:
@@ -499,28 +517,39 @@ def cpu_gate_image_check(configuration: conf.ConfigRead, *, directory: Path | No
                                                f'Name=description,Values={description}')
             if any(image.get('Description') == description and image.get('State') == 'available'
                    for image in ledger.rows(reply, 'Images')):
-                return ''
-            return 'no available image for the live package list'
+                return None
+            return {'state': 'missing', 'reason': CPU_GATE_IMAGE_MISSING_REASON}
         except (AwsUnavailable, OSError, ValueError, subprocess.SubprocessError) as error:
-            reason = aws_read_reason(error, reason_limit) or type(error).__name__
-            return f'read failed ({reason})'
+            return cpu_gate_image_read_failure(error, reason_limit)
 
     with ThreadPoolExecutor(max_workers=8) as workers:
-        return len(regions), {region: reason for region, reason in zip(regions, workers.map(read_region, regions))
-                              if reason}
+        return len(regions), {region: failure for region, failure in zip(regions, workers.map(read_region, regions))
+                              if failure is not None}
 
 
-def cpu_gate_image_alert_text(failures: dict[str, str]) -> str:
-    return '\n'.join(('RED ALERT: CPU gate images are unavailable.',
-                      *(f'{region}: {reason}.' for region, reason in failures.items()),
-                      f'Gate boxes download their tools at each start. {CPU_GATE_IMAGE_ACTION}'))
+def cpu_gate_image_alert_text(failures: dict[str, CpuGateImageFailure]) -> tuple[str, str, str]:
+    missing = [f'{region}: {failure["reason"]}' for region, failure in failures.items()
+               if failure['state'] == 'missing']
+    read_failed = [f'{region}: read failed ({failure["reason"]})' for region, failure in failures.items()
+                   if failure['state'] == 'read failed']
+    actions: list[str] = []
+    notices: list[str] = []
+    if missing:
+        actions.append(CPU_GATE_IMAGE_ACTION)
+        notices.extend(('RED ALERT: CPU gate images are unavailable.', *(f'{line}.' for line in missing),
+                        f'Gate boxes download their tools at each start. {CPU_GATE_IMAGE_ACTION}'))
+    if read_failed:
+        actions.append(CPU_GATE_IMAGE_READ_ACTION)
+        notices.extend(('RED ALERT: The CPU gate image check cannot read AWS.',
+                        *(f'{line}.' for line in read_failed), CPU_GATE_IMAGE_READ_ACTION))
+    return '\n'.join((*missing, *read_failed)), ' '.join(actions), '\n'.join(notices)
 
 
 class CpuGateImageAlertState(TypedDict, total=False):
     last_check: int
     last_send: int
     fault_since: int
-    failures: dict[str, str]
+    failures: dict[str, CpuGateImageFailure]
     recovery_pending: bool
 
 
@@ -536,8 +565,21 @@ def read_cpu_gate_image_alert_state(path: Path) -> CpuGateImageAlertState:
             state[key] = value
     failures = values.get('failures')
     if isinstance(failures, dict):
-        state['failures'] = {region: reason for region, reason in cast(dict[object, object], failures).items()
-                             if isinstance(region, str) and isinstance(reason, str)}
+        parsed: dict[str, CpuGateImageFailure] = {}
+        for region, failure in cast(dict[object, object], failures).items():
+            if not isinstance(region, str):
+                continue
+            if isinstance(failure, str):
+                if failure == CPU_GATE_IMAGE_MISSING_REASON:
+                    parsed[region] = {'state': 'missing', 'reason': failure}
+                else:
+                    parsed[region] = {'state': 'read failed', 'reason': 'an earlier read failed'}
+            elif isinstance(failure, dict):
+                fields = cast(dict[object, object], failure)
+                status, reason = fields.get('state'), fields.get('reason')
+                if status in ('missing', 'read failed') and isinstance(reason, str):
+                    parsed[region] = {'state': status, 'reason': reason}
+        state['failures'] = parsed
     if values.get('recovery_pending') is True:
         state['recovery_pending'] = True
     return state
@@ -586,12 +628,15 @@ def cpu_gate_image_alert_tick(settings_path: Path, directory: Path, *, execute: 
         if failures:
             since = state.setdefault('fault_since', now)
             _ = state.pop('recovery_pending', None)
-            message = cpu_gate_image_alert_text(failures)
+            happened, action, message = cpu_gate_image_alert_text(failures)
             if (cpu_gate_image_notice_due(configuration, state, int(clock())) and switch.allowed(CPU_GATE_IMAGE_ALERT)
                     and send_cpu_gate_image_notice(configuration, message, urgent=True)):
                 state['last_send'] = int(clock())
+            alert = active.ActiveAlert(happened=happened, since=since, action=action, notice=message,
+                                       sent_to='aws-gate-faults duty' if 'last_send' in state else '—',
+                                       clears='All gate regions have current images.')
         else:
-            since = None
+            alert = None
             _ = state.pop('fault_since', None)
             if state.pop('last_send', None) is not None:
                 state['recovery_pending'] = True
@@ -603,14 +648,10 @@ def cpu_gate_image_alert_tick(settings_path: Path, directory: Path, *, execute: 
         if updated_state != saved_state:
             write_text_atomic(path, updated_state)
         try:
-            if since is None:
+            if alert is None:
                 active.clear(CPU_GATE_IMAGE_ALERT)
             else:
-                active.record(CPU_GATE_IMAGE_ALERT, active.ActiveAlert(
-                    happened='\n'.join(f'{region}: {reason}' for region, reason in failures.items()),
-                    since=since, action=CPU_GATE_IMAGE_ACTION, notice=message,
-                    sent_to='aws-gate-faults duty' if 'last_send' in state else '—',
-                    clears='All gate regions have current images.'))
+                active.record(CPU_GATE_IMAGE_ALERT, alert)
         except OSError as error:
             print(f'aws_target: could not update the Alerts page state ({type(error).__name__})', file=sys.stderr)
 
@@ -1268,7 +1309,11 @@ def main() -> int:
         return 0
     if args.command == 'cpu-gate-image-preview':
         count, failures = cpu_gate_image_check(conf.read(args.settings))
-        print(cpu_gate_image_alert_text(failures) if failures else f'CPU gate images are in all {count} gate regions.')
+        if failures:
+            _, _, message = cpu_gate_image_alert_text(failures)
+        else:
+            message = f'CPU gate images are in all {count} gate regions.'
+        print(message)
         return 0
     deadline = args.tick_deadline
     if deadline is None and (inherited := os.environ.get(_TICK_DEADLINE_ENV)) is not None:
