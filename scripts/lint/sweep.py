@@ -97,6 +97,7 @@ from scripts.lib.process_failure import failure_detail
 from scripts.lib.process_start import ProcessStart, Started, proc_table_start, process_start
 from scripts.lib.user_zone import user_zone  # noqa: E402
 if TYPE_CHECKING:
+    from scripts.lint import session_sweep
     from scripts.lint import tmp_sweep
     from scripts.copies import copies
     from scripts.lib import scratch
@@ -5889,6 +5890,33 @@ def _remove_checked_finished_worktree(row: FinishedWorktree, snapshot: staff.Sta
     return 1
 
 
+def remove_session_rows(rows: session_sweep.SessionRows, cutoff: float) -> int:
+    """Remove each listed ended session folder and old clone target, and record each removal."""
+    from scripts.lint import session_sweep
+
+    status = 0
+    for folder in rows.folders:
+        status |= _record_session_removal(folder, "ended session folder",
+                                          lambda: session_sweep.remove_ended_folder(folder, cutoff))
+    for row in rows.targets:
+        status |= _record_session_removal(row.path, "session clone target",
+                                          lambda: session_sweep.remove_old_target(row, cutoff))
+    return status
+
+
+def _record_session_removal(path: Path, cause: Literal["ended session folder", "session clone target"],
+                            remove: Callable[[], session_sweep.Removed | str]) -> int:
+    try:
+        result = remove()
+    except (OSError, ValueError, removal_guard.Refused, conf.Unusable) as error:
+        result = removal_guard.single_line(error)
+    if isinstance(result, str):
+        print(f"kept {str(path)!r}: {result}")
+        return 0
+    print(f"removed {cause} {str(path)!r}")
+    return 0 if record_sweep_removal(str(path), cause, result.size, "whole", time.time()) else 1
+
+
 def worktree_locked(path: Path) -> bool:
     """Check if Git has a lock record for this worktree."""
     try:
@@ -5968,6 +5996,10 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
                 else finished_output.FinishedBuildFolders())
     worktree_rows = (finished_worktree_rows(plan) if isinstance(scope, finished_output.AllSweepFolders)
                      else finished_worktree_rows(plan, scope=scope))
+    from scripts.lint import session_sweep
+
+    session_rows = (session_sweep.session_rows(plan, cutoff)
+                    if isinstance(scope, finished_output.AllSweepFolders) else session_sweep.SessionRows())
     fixed = finished_output.fixed_build_folders(root) if has_root else ()
     if isinstance(scope, finished_output.RepositorySweep):
         fixed = tuple(path for path in fixed if path.parent == root / scope.word)
@@ -5977,7 +6009,8 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
         return 0
     listing = plan.publish()
     print(f"removal list: {listing}")
-    if not (finished.worktree_outputs or parts or finished.numbered_copies or worktree_rows):
+    if not (finished.worktree_outputs or parts or finished.numbered_copies or worktree_rows
+            or session_rows.folders or session_rows.targets):
         return 0
     if settings.text("removal.mode") != "remove":
         for copy in finished.numbered_copies:
@@ -5989,6 +6022,11 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
     # A removed worktree makes its build output finished; the next sweep removes that output.
     for row in worktree_rows:
         status |= remove_finished_worktree(row)
+    if session_rows.folders or session_rows.targets:
+        if session_sweep.session_removal_proved():
+            status |= remove_session_rows(session_rows, cutoff)
+        else:
+            print("session sweep: report only. The session proof record is missing or invalid.")
     for copy in finished.numbered_copies:
         status |= finished_output.remove_finished_numbered_copy(
             copy, cutoff=cutoff, on_failure=notices.record_failure, on_kept=notices.kept_checkouts.__setitem__)

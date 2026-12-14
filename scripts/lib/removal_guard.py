@@ -98,6 +98,37 @@ class Form(Enum):
         return self in (Form.EMPTY_UNIT, Form.EMPTY_REPO)
 
 
+class SessionForm(Enum):
+    """A form below the session root. The guard reads no configured template for it.
+
+    FOLDER is an ended session folder, <session root>/<folder>; it goes whole, Git clones included.
+    TARGET is a Cargo target in a clone, <session root>/<folder>/<clone path>/target; the clone path is one to
+    SESSION_CLONE_DEPTH names."""
+
+    FOLDER = ("<folder>",)
+    TARGET = ("<folder>", "<clone path>", "target")
+
+    @property
+    def empty(self) -> bool:
+        return False
+
+    def fits(self, parts: Sequence[str]) -> bool:
+        """Whether a path below the session root, as parts, has this form."""
+        if not parts or SESSION_OTHER_OWNERS.fullmatch(parts[0]) is not None:
+            return False
+        if not all(NAME.fullmatch(part) and ".." not in part and not part.startswith(".") for part in parts):
+            return False
+        if self is SessionForm.FOLDER:
+            return len(parts) == 1
+        return 3 <= len(parts) <= 2 + SESSION_CLONE_DEPTH and parts[-1] == SESSION_TARGET
+
+
+SESSION_CLONE_DEPTH = 3
+SESSION_TARGET = "target"
+# claude-<uid> belongs to tmp_sweep and run to unit_runs; the session sweep never removes them.
+SESSION_OTHER_OWNERS = re.compile(r"claude-[0-9]+|run")
+
+
 class MirrorForm(Enum):
     MAC = ("<repo>",)
     LINUX = ("<repo-key>", "<target-slot>")
@@ -229,7 +260,7 @@ class CheckedEntry:
     parent: int
     name: str
     info: os.stat_result
-    form: Form
+    form: Form | SessionForm
     root: Path
     root_identity: Identity
     ancestors: tuple[tuple[int, str, Identity], ...]
@@ -519,7 +550,20 @@ class RemovalGuard:
             yield checked
 
     @contextmanager
-    def _checked_walk(self, resolved: Path, form: Form, root_identity: Identity) -> Generator[CheckedEntry]:
+    def check_session(self, path: Path, form: SessionForm) -> Generator[CheckedEntry]:
+        """Hold the checked parent of a path in a session form. Use only a guard from read_session_root."""
+        if isinstance(self.build_root, MissingBuildRoot):
+            raise Refused(RefusalReason.UNVERIFIED_PATH, str(self.root))
+        if not path.is_absolute() or ".." in path.parts or not path.is_relative_to(self.root):
+            raise Refused(RefusalReason.OUTSIDE_ROOT, str(path))
+        if not form.fits(path.relative_to(self.root).parts):
+            raise Refused(RefusalReason.UNMATCHED_FORM, str(path))
+        # Each step opens without links, so a link in the path refuses the walk.
+        with self._checked_walk(path, form, self.build_root.expected) as checked:
+            yield checked
+
+    @contextmanager
+    def _checked_walk(self, resolved: Path, form: Form | SessionForm, root_identity: Identity) -> Generator[CheckedEntry]:
         with ExitStack() as opened:
             root_fd = os.open(self.root, DIRECTORY_FLAGS)
             _ = opened.callback(os.close, root_fd)
@@ -585,19 +629,37 @@ def read(*, mount_reader: Callable[[], tuple[Path, ...]] | None = None,
             raise Refused(RefusalReason.INVALID_ROOT, str(top))
     except (OSError, RuntimeError, ValueError) as error:
         raise Refused(RefusalReason.UNVERIFIED_PATH, str(error)) from error
-    if mount_reader is None:
-        if sys.platform == "darwin":
-            mount_reader = _mac_mount_points
-        elif sys.platform == "linux":
-            mount_reader = _linux_mount_points
-        else:
-            raise Refused(RefusalReason.UNAVAILABLE_MOUNTS, sys.platform)
-    return RemovalGuard(home, root, protected,
-                        tuple(form for _, form in setting.value), names or known_names(), mount_snapshot(mount_reader))
+    return RemovalGuard(home, root, protected, tuple(form for _, form in setting.value), names or known_names(),
+                        mount_snapshot(mount_reader or _platform_mount_reader()))
+
+
+def _platform_mount_reader() -> Callable[[], tuple[Path, ...]]:
+    if sys.platform == "darwin":
+        return _mac_mount_points
+    if sys.platform == "linux":
+        return _linux_mount_points
+    raise Refused(RefusalReason.UNAVAILABLE_MOUNTS, sys.platform)
+
+
+def read_session_root(root: Path, *, mount_reader: Callable[[], tuple[Path, ...]] | None = None) -> RemovalGuard:
+    """Read the session root and the mount table once. The guard checks only the session forms."""
+    home = Path.home().resolve()
+    try:
+        protected = frozenset(identity(path.stat()) for path in (home, *home.parents))
+        resolved = root.resolve(strict=True)
+        checked = CheckedBuildRoot(resolved, identity(resolved.stat()))
+    except (OSError, RuntimeError, ValueError) as error:
+        raise Refused(RefusalReason.UNVERIFIED_PATH, str(error)) from error
+    if (not root.is_absolute() or root.is_symlink() or resolved != root or resolved == Path("/")
+            or home.is_relative_to(resolved) or checked.expected in protected):
+        raise Refused(RefusalReason.INVALID_ROOT, str(root))
+    return RemovalGuard(home, checked, protected, (), KnownNames(frozenset(), frozenset()),
+                        mount_snapshot(mount_reader or _platform_mount_reader()))
 
 
 class BuildRemoval(Enum):
     BY_FORM = "the build folder matches a removal form"
+    SESSION_FOLDER = "an ended session folder whose Git work is on a remote"
 
 
 class CleanupRemoval(Enum):
@@ -775,6 +837,16 @@ def remove(checked: CheckedEntry, *, account: Callable[[str, os.stat_result], No
         _remove(checked, BuildRemoval.BY_FORM, account)
 
 
+def remove_session_folder(checked: CheckedEntry, *, account: Callable[[str, os.stat_result], None] | None = None) -> None:
+    """Remove a checked ended session folder. The caller proved that each Git repository in it is saved.
+
+    Git metadata goes last in each folder, so a stopped removal leaves each clone readable by Git."""
+    if checked.form is not SessionForm.FOLDER:
+        raise Refused(RefusalReason.UNMATCHED_FORM, str(checked.path))
+    with _hold_cleanup_changes((checked.path,)):
+        _remove(checked, BuildRemoval.SESSION_FOLDER, account)
+
+
 class _PathChangeHolds(Protocol):
     def hold_path_changes(self, paths: Iterable[Path]) -> AbstractContextManager[object]: ...
 
@@ -844,6 +916,7 @@ def _remove(checked: CheckedEntry | CheckedCleanupPath, approval: ApprovedCleanu
     cleanup = isinstance(approval, (ApprovedCleanup, ProvedCopyCleanup))
     copied = isinstance(approval, ProvedCopyCleanup)
     saved_git = (isinstance(approval, ApprovedCleanup) and approval.kind is CleanupRemoval.SAVED_CHECKOUT)
+    session = approval is BuildRemoval.SESSION_FOLDER
     if isinstance(approval, ProvedCopyCleanup) and approval.source != checked.path:
         raise ChangedEntry("the copy proof names a different source")
     parents: list[tuple[int, str, Identity]] = []
@@ -879,7 +952,7 @@ def _remove(checked: CheckedEntry | CheckedCleanupPath, approval: ApprovedCleanu
                 try:
                     names = os.listdir(folder)
                     in_saved_git = saved_git and path.is_relative_to(checked.path / ".git")
-                    if not (in_saved_git or copied):
+                    if not (in_saved_git or copied or session):
                         git_names = {child.casefold() for child in names}
                         if saved_git and path == checked.path and ".git" in names:
                             git_names.discard(".git")
@@ -887,7 +960,7 @@ def _remove(checked: CheckedEntry | CheckedCleanupPath, approval: ApprovedCleanu
                             raise ChangedEntry("holds Git work" if cleanup else "the folder contains Git metadata")
                     if not isinstance(approval, BuildRemoval) and tuple(sorted(names)) != approval.entries[path].children:
                         raise ChangedEntry(f"entries changed before removal: {path}")
-                    marker_last = (saved_git or copied) and path == checked.path and ".git" in names
+                    marker_last = ".git" in names and (session or ((saved_git or copied) and path == checked.path))
                     if marker_last:
                         names.remove(".git")
                     if cleanup:
