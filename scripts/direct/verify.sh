@@ -2915,6 +2915,17 @@ phase_wait_finish_all() {
 PHASE_RESOURCE_WAIT=""
 PLACEMENT_WAIT_MEMORY=0
 PLACEMENT_RETRY_NOTICE_SHOWN=0
+announce_routing_hold_wait() {
+    local path="$HOLD_WAIT_DIR/routing-diagnostic" previous="$HOLD_WAIT_DIR/last-routing-diagnostic"
+    local diagnostic
+    [[ -s "$path" ]] || return 0
+    if cmp -s "$path" "$previous"; then return 0; fi
+    cat "$path" >&2
+    cp "$path" "$previous" || return $?
+    IFS= read -r diagnostic < "$path" || true
+    printf '%s; waiting (tests that can run on the Mac keep running there).\n' "${diagnostic%.}" >&2
+}
+
 buildlog_memory_event() {
     case "$1" in
         first)
@@ -2972,23 +2983,13 @@ buildlog_memory_event() {
             [[ "$evidence" != *$'\n'* ]] || holder=${evidence#*$'\n'}
             if [[ "$resource:$reason" == natedev:blocked ]]; then
                 reason="build hold"
-                if ! cmp -s "$HOLD_WAIT_DIR/routing-diagnostic" "$HOLD_WAIT_DIR/last-routing-diagnostic"; then
-                    cat "$HOLD_WAIT_DIR/routing-diagnostic" >&2
-                    cp "$HOLD_WAIT_DIR/routing-diagnostic" "$HOLD_WAIT_DIR/last-routing-diagnostic"
-                fi
             fi
             if [[ "$PHASE_RESOURCE_WAIT" != "$resource:$reason" ]]; then
                 phase_wait_finish resource
                 PHASE_RESOURCE_WAIT="$resource:$reason"
-                phase_wait_start resource "$reason" "$holder" supplied
-                if [[ "$PHASE_RESOURCE_WAIT" == "natedev:build hold" ]]; then
-                    local diagnostic=""
-                    IFS= read -r diagnostic < "$HOLD_WAIT_DIR/routing-diagnostic" || true
-                    printf '%s; waiting (tests that can run on the Mac keep running there).\n' "${diagnostic%.}" >&2
-                fi
-            else
-                phase_wait_start resource "$reason" "$holder" supplied
             fi
+            phase_wait_start resource "$reason" "$holder" supplied
+            if [[ "$PHASE_RESOURCE_WAIT" == "natedev:build hold" ]]; then announce_routing_hold_wait; fi
             ;;
         done|left)
             collect_routing_wait
@@ -3961,7 +3962,12 @@ finish_mac_pass() {
 # Check the hold without announcing a wait before placement.
 check_routing_hold() {
     local admission=0
-    if build_hold_nothing_held; then return 0; fi
+    if build_hold_nothing_held; then
+        if [[ -f "$HOLD_WAIT_DIR/last-routing-diagnostic" ]]; then
+            rm -f -- "$HOLD_WAIT_DIR/last-routing-diagnostic"
+        fi
+        return 0
+    fi
     verify_helper "$BUILD_TARGETS_SCRIPT" register-local --call-id "$BUILDLOG_CALL_ID" --pid $$ --session "${PLACEMENT_SESSION:-}" \
         2>"$HOLD_WAIT_DIR/routing-diagnostic" || admission=$?
     if (( admission != 10 )); then
@@ -5158,6 +5164,8 @@ route_test() {
                     PLACEMENT_TOKEN_CHECK_EPISODE=$PLACEMENT_EPISODE
                     continue
                 fi
+                # Host evidence can be pending after the local hold check finds a hold.
+                if (( admission == 10 )); then announce_routing_hold_wait; fi
                 if [[ "${verify_can_handoff:-0}" == 1 ]]; then
                     VERIFY_WAIT_ROUTE=$(declare -p last_decline wait_reason wait_holder refresh_source)
                 fi
