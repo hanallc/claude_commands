@@ -45,7 +45,7 @@ from scripts.lib import legacy_identity, models_registry
 from scripts.lib.transcripts import open_transcript, transcript_paths, transcript_source
 from scripts.message import sessions
 from scripts.production import staff
-from scripts.production.development_roles import is_test_role
+from scripts.production.development_roles import base_kind, is_test_role
 from scripts.herdr.pane_launch import PaneLaunch as PaneLaunch
 from scripts.herdr.pane_launch import (
     KEPT_NAMES as KEPT_NAMES,
@@ -293,10 +293,13 @@ def member_compact_window(session_id: str, record: staff.StaffSnapshot | None = 
 
     record = staff.initial_snapshot() if record is None else record
     owner = record.by_member_reference(session_id)
-    if owner is None or owner.kind == "session":
+    if owner is None:
+        return []
+    role = base_kind(owner.kind)
+    if role == "session":
         return []
     return models_registry.compact_window_arguments(
-        owner.kind, member=owner, record=record, session_id=session_id, configuration=configuration)
+        role, member=owner, record=record, session_id=session_id, configuration=configuration)
 
 
 class ResumeModeSource(Enum):

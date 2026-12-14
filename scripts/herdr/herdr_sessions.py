@@ -32,6 +32,7 @@ from scripts.production.showrunners import registered_showrunners, require_compl
 from scripts.accounts import accounts  # noqa: E402
 from scripts.whoami import account  # noqa: E402
 from scripts.production import staff  # noqa: E402
+from scripts.production.development_roles import base_kind  # noqa: E402
 from scripts.agents import code_mode, member_launch, remote
 from scripts.lib import claude_flags, models_registry
 from scripts.lib import names as display_names  # noqa: E402
@@ -202,9 +203,10 @@ def _launch(verb: str, arguments: list[str]) -> int:
         if member is not None or values.keys() & pane_launch.MODEL_FLAGS:
             configuration = models_registry.optional_launch_snapshot(prepared.env)
             prepared = replace(prepared, model_configuration=configuration)
-            if member is not None and member.kind != "session":
+            role = base_kind(member.kind) if member is not None else "session"
+            if member is not None and role != "session":
                 claude_arguments.extend(models_registry.compact_window_arguments(
-                    member.kind, member=member, record=record, session_id=options.session_id,
+                    role, member=member, record=record, session_id=options.session_id,
                     configuration=configuration))
         with ExitStack() as locks:
             switch: code_mode.CodeModeSwitch | code_mode.ResumeConversation = code_mode.ResumeConversation.CURRENT
