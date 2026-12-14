@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
-from scripts.lib import atomic_file, names
+from scripts.lib import atomic_file, names, peer_reach
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.lib.test_names import fixture_names
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -1367,7 +1367,7 @@ class BroadcastTests(unittest.TestCase):
         result, output, errors = self.run_main("--showrunners", "Finish this work", here=False)
         self.assertEqual((result, errors), (0, ""), output)
         call, = self.ssh_calls()
-        self.assertEqual(call[:3], ["-o", "BatchMode=yes", "mac"])
+        self.assertEqual(call[:5], [*peer_reach.ssh_options(), "mac"])
         self.assertEqual(shlex.split(call[-1]), [
             "env", "-u", "CODEX_THREAD_ID", "-u", "CLAUDE_CODE_SESSION_ID",
             f"BROADCAST_SEND={self.root / 'send.py'}", "BROADCAST_CLOSING_MACHINES=fixture and mac",
@@ -1430,20 +1430,7 @@ class BroadcastTests(unittest.TestCase):
             self.assertIn("session:peer-hana", errors)
             self.assertEqual(self.sends() + self.peer_sends(), [])
 
-    def test_of_refuses_before_delivery_when_the_peer_cannot_prove_director_uniqueness(self) -> None:
-        runner = staff.StaffRow(staff.StaffId("runner"), "showrunner", "hana", staff.StaffRoot(),
-                                current_session=staff.StaffId("id-hana"))
-        unit = staff.StaffRow(staff.StaffId("local-unit"), "unit", "trunk", staff.ReportsTo(runner.id),
-                              current_session=staff.StaffId("id-trunk"))
-        for scope, target, group in (("--of", "trunk", "--workers"), ("--production", "hana", "--units")):
-            with (self.subTest(scope=scope), patch.object(staff, "initial_snapshot",
-                                                         return_value=staff.StaffSnapshot((runner, unit)))):
-                result, output, errors = self.run_main(scope, target, group, "finish", here=False, SSH_FAIL="1")
-                self.assertEqual(result, 1, output + errors)
-                self.assertEqual(self.sends() + self.peer_sends(), [])
-                self.assertEqual(len([line for line in output.splitlines() if "NOT sent" in line]), 1)
-                self.assertTrue(all("roster.py" in call[-1] for call in self.ssh_calls()))
-
+    def test_production_refuses_before_delivery_when_a_session_record_list_is_unreadable(self) -> None:
         for scope, target, here, local_problems, peer_problems in (
             ("--production", "hana", False, ["Claude session records: cannot list /local/sessions"], []),
             ("--production", "hana", False, [], ["Claude session records: cannot list /peer/sessions"]),
@@ -1519,6 +1506,66 @@ class BroadcastTests(unittest.TestCase):
         self.assertEqual(self.peer_sends(), [])
         self.assertEqual(len(self.ssh_calls()), 2)
         self.assertTrue(all("roster.py" in call[-1] for call in self.ssh_calls()))
+
+    def test_production_send_reaches_local_units_when_the_peer_is_not_reached(self) -> None:
+        runner = staff.StaffRow(staff.StaffId("runner"), "showrunner", "hana", staff.StaffRoot(),
+                                current_session=staff.StaffId("id-hana"))
+        local = staff.StaffRow(staff.StaffId("local-unit"), "unit", "trunk", staff.ReportsTo(runner.id),
+                               current_session=staff.StaffId("id-trunk"))
+        peer = staff.StaffRow(staff.StaffId("peer-unit"), "unit", "fps", staff.ReportsTo(runner.id),
+                              current_session=staff.StaffId("peer-fps"),
+                              ownership=staff.RecordedOwnership(1, "claude", "mac"))
+        reason = "ssh: connection refused"
+        with patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((runner, local, peer))):
+            result, output, errors = self.run_main("--production", "hana", "--units", "rule", here=False, SSH_FAIL="1")
+        self.assertEqual(result, 1, output + errors)
+        self.assertEqual([command[1] for command in self.sends()], ["session:id-trunk"], output + errors)
+        self.assertEqual(self.peer_sends(), [])
+        self.assertIn(reason, output)
+
+    def test_of_resolves_the_unit_from_staff_when_the_peer_is_not_reached(self) -> None:
+        runner = staff.StaffRow(staff.StaffId("runner"), "showrunner", "hana", staff.StaffRoot(),
+                                current_session=staff.StaffId("id-hana"))
+        local = staff.StaffRow(staff.StaffId("local-unit"), "unit", "trunk", staff.ReportsTo(runner.id),
+                               current_session=staff.StaffId("id-trunk"))
+        peer = staff.StaffRow(staff.StaffId("peer-unit"), "unit", "fps", staff.ReportsTo(runner.id),
+                              current_session=staff.StaffId("peer-fps"),
+                              ownership=staff.RecordedOwnership(1, "claude", "mac"))
+        reason = "ssh: connection refused"
+        with patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((runner, local, peer))):
+            with self.subTest(unit="local"):
+                result, output, errors = self.run_main("--of", "trunk", "--workers", "finish", here=False, SSH_FAIL="1")
+                self.assertEqual(result, 1, output + errors)
+                self.assertEqual([command[1] for command in self.sends()], ["worker:run-a/fps-impl"], output + errors)
+                self.assertIn(reason, output)
+            with self.subTest(unit="peer"):
+                result, output, errors = self.run_main("--of", "fps", "--workers", "finish", here=False, SSH_FAIL="1")
+                self.assertEqual(result, 1, output + errors)
+                self.assertEqual([command[1] for command in self.sends()], ["worker:run-a/fps-impl"], output + errors)
+                self.assertIn(reason, output)
+        self.assertEqual(self.peer_sends(), [])
+        self.assertTrue(all("roster.py" in call[-1] for call in self.ssh_calls()))
+
+    def test_a_lost_connection_after_a_connect_failure_starts_no_second_ssh(self) -> None:
+        self.peer_rows = [replace(entry("peer runner", "session:peer-runner", role="showrunner"), machine="mac")]
+        record = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = cast(object, self.enterContext(patch.object(peer_reach, "_record_folder", return_value=record)))
+        reason = "ssh: connect to host mac port 22: Connection timed out"
+        run_process = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
+        deliveries: list[list[str]] = []
+
+        def run(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if command[0] == "ssh" and "/production/broadcast.py" in command[-1]:
+                deliveries.append(command)
+                return subprocess.CompletedProcess(command, 255, "", f"{reason}\n")
+            return run_process(command, **options)
+
+        with patch.object(subprocess, "run", side_effect=run):
+            result, output, errors = self.run_main("--showrunners", "Finish this work", here=False)
+        self.assertEqual(result, 1, output + errors)
+        self.assertIn("Connection timed out", output)
+        self.assertEqual(len(deliveries), 1, deliveries)
+        self.assertEqual(self.peer_sends(), [])
 
     def test_production_resolves_the_unreached_showrunner_address_from_staff(self) -> None:
         runner = staff.StaffRow(staff.StaffId("runner"), "showrunner", "hana", staff.StaffRoot(),

@@ -657,7 +657,7 @@ class PauseWorkersTests(StaffTestCase):
 
         def ssh(command: list[str], text: str, _timeout: float) -> tuple[int, str, str]:
             nonlocal attempts
-            self.assertEqual(command[3], "mac")
+            self.assertEqual(command[-2], "mac")
             args = shlex.split(command[-1])[2:]
             if args == ["once-receipt", key]:
                 if not receipt_visible:
