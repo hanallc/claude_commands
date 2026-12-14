@@ -633,6 +633,8 @@ TEST_CONFIG_DEFAULTS = {
         "natedev.hosts=natedev\n"
         "mac.platform=darwin\n"
         "mac.hosts=Nates-MacBook-Pro-2023\n"
+        "peer.connect_seconds=5\n"
+        "peer.not_reached_seconds=60\n"
     ),
     "merge_checkpoint.conf": "mac_pull_retry_seconds=2\n",
     "memory_feed.conf": (

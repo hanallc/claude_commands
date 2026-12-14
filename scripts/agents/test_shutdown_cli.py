@@ -46,7 +46,7 @@ from scripts.herdr.test_worker_panes import PaneWorld
 from scripts.lib import folder_publication
 from scripts.lib import (
     atomic_file, build_folder_lock, build_folders, build_copies, build_copies_test_support, conf, conf_fixture, git_files,
-    merged_branch, models_registry, origin_deletion, process_group, process_start, scratch, unit_runs,
+    merged_branch, models_registry, origin_deletion, peer_reach, process_group, process_start, scratch, unit_runs,
 )
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
@@ -111,8 +111,8 @@ class AgentsUsageTests(unittest.TestCase):
             return nullcontext()
 
         def run_ssh(argv: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
-            self.assertEqual(argv[:4], ["ssh", "-o", "BatchMode=yes", "mac"])
-            command = shlex.split(argv[4].partition(";")[0])
+            self.assertEqual(argv[:6], ["ssh", *peer_reach.ssh_options(), "mac"])
+            command = shlex.split(argv[6].partition(";")[0])
             self.assertEqual(command[-6:],
                 ["resume", "--here", "--why=retry after exit", "--to=claude 4", "--", row.id])
             with (mock.patch.object(shutdown, "local_machine", return_value=host),
@@ -193,7 +193,7 @@ class AgentsUsageTests(unittest.TestCase):
                 self.assertEqual(ssh.call_count, calls)
                 if calls:
                     restore.assert_not_called()
-                    self.assertEqual(shlex.split(cast(list[str], ssh.call_args.args[0])[4].partition(";")[0])[-2:],
+                    self.assertEqual(shlex.split(cast(list[str], ssh.call_args.args[0])[6].partition(";")[0])[-2:],
                                      ["--", child.id])
                 else:
                     restore.assert_called_once_with(parent.id, only=frozenset({child.id}))
@@ -794,6 +794,10 @@ natedev.hosts=natedev
 # one of: linux, darwin
 mac.platform=darwin
 mac.hosts=Nates-MacBook-Pro-2023
+# range: 1..60
+peer.connect_seconds=5
+# range: 0..600
+peer.not_reached_seconds=60
 """,
     "scratch": """\
 holds_file=~/.local/state/scratch/holds.json
