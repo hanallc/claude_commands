@@ -2585,30 +2585,56 @@ def _claim_work(phase: OpenPhase, scopes: list[str], session_id: str, *,
     if not baseline:
         return _check_berth(root, _file_arguments(scopes), key)
     command = ["cargo-berth", "claim", *_claim_target(root, run, owner), "--head", baseline, *_file_arguments(scopes), "--json"]
+    answer, holders = _run_claim(root, key, baseline, command)
+    if not holders:
+        return answer
+    order = [argument for holder in holders for argument in ("--after", holder)]
+    retry = [*command[:-1], *order, "--overlap-why", "Integrate this work after the overlapping holders.", "--json"]
+    answer, _ = _run_claim(root, key, baseline, retry)
+    if answer.acquisition is not None:
+        return answer
+    command_line = f"cd {shlex.quote(str(root))} && {SESSION_ENVIRONMENT}={shlex.quote(key)} {shlex.join(retry)}"
+    message = answer.message.rstrip().rstrip(".")
+    detail = f" {message}." if message else ""
+    recovery = f"Overlapping holders are {', '.join(holders)}. Run `{command_line}`."
+    return CheckAnswer("claim_refused", f"cargo-berth returned {answer.status}.{detail} {recovery}", None)
+
+
+def _run_claim(root: Path, key: str, baseline: str, command: list[str]) -> tuple[CheckAnswer, tuple[str, ...]]:
+    """Read the claim result and the holders named by an answer without a reservation."""
     try:
         result = subprocess.run(command, cwd=root, env={**os.environ, SESSION_ENVIRONMENT: key},
                                 capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL,
                                 timeout=CHECK_TIMEOUT_SECONDS)
     except FileNotFoundError:
-        return CheckAnswer("not_installed", "the cargo-berth binary is not on PATH", None)
+        return CheckAnswer("not_installed", "the cargo-berth binary is not on PATH", None), ()
     except subprocess.TimeoutExpired:
-        return CheckAnswer("timed_out", f"cargo-berth claim did not answer within {CHECK_TIMEOUT_SECONDS} seconds", None)
+        return CheckAnswer("timed_out", f"cargo-berth claim did not answer within {CHECK_TIMEOUT_SECONDS} seconds", None), ()
     try:
         envelope = _object(cast(object, json.loads(result.stdout)))
     except ValueError:
-        return CheckAnswer("malformed", result.stderr.strip() or "cargo-berth claim printed no JSON envelope", None)
+        return CheckAnswer("malformed", result.stderr.strip() or "cargo-berth claim printed no JSON envelope", None), ()
     status, message = _string(envelope.get("status")), _string(envelope.get("message"))
-    if status != "claimed" or result.returncode:
-        return CheckAnswer(status or "malformed", message, None)
     payload = _object(envelope.get("payload"))
     data = _object(payload.get("data"))
+    if status == "answered" and not result.returncode and payload.get("kind") == "claim":
+        blockers = data.get("blockers")
+        if not isinstance(blockers, list) or not blockers:
+            return CheckAnswer("malformed", "cargo-berth claim did not name any overlapping holders", None), ()
+        try:
+            holders = tuple(dict.fromkeys(berth_claim_id(value, "cargo-berth claim") for value in cast(list[object], blockers)))
+        except StateRefused as error:
+            return CheckAnswer("malformed", str(error), None), ()
+        return CheckAnswer(status, message, None), holders
+    if status != "claimed" or result.returncode:
+        return CheckAnswer(status or "malformed", message, None), ()
     reservation, coordination_run = _string(data.get("reservation_id")), _string(data.get("coordination_run_id"))
     if payload.get("kind") != "claim" or not reservation or not coordination_run:
-        return CheckAnswer("malformed", "cargo-berth claim did not identify the reservation and run", None)
+        return CheckAnswer("malformed", "cargo-berth claim did not identify the reservation and run", None), ()
     mapping = _string(_object(data.get("session_mapping_publication")).get("status"))
     if mapping not in ("published", LEFT_UNMAPPED) and session_reservation(root, key) != (reservation, coordination_run):
-        return CheckAnswer("unmapped", f"cargo-berth did not publish the mapping for {reservation}", None)
-    return CheckAnswer(CLEAR, message, Acquisition(reservation, coordination_run, baseline), mapping)
+        return CheckAnswer("unmapped", f"cargo-berth did not publish the mapping for {reservation}", None), ()
+    return CheckAnswer(CLEAR, message, Acquisition(reservation, coordination_run, baseline), mapping), ()
 
 
 def check_adhoc_edit(run: Path, root: Path, scopes: list[str], session_id: str, *,

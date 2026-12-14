@@ -130,7 +130,9 @@ def _check_checkout(root: Path, scopes: list[str], session_dir: Path, session_id
             ledger_unread |= answer.status == phase_reservation.LEDGER_UNREADABLE
             continue
         if answer.status != phase_reservation.CLEAR:
-            return EditCheck(f"{answer.status}: {answer.message or 'no detail'}.")
+            message = answer.message.strip() or "no detail"
+            suffix = "" if message.endswith((".", "!", "?")) else "."
+            return EditCheck(f"{answer.status}: {message}{suffix}")
     return EditCheck(ledger_unread=ledger_unread)
 
 
