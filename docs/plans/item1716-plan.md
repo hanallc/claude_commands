@@ -456,7 +456,7 @@ Phase 5 connects the endpoint and its recovery. This phase changes the live page
 
 **Acceptance gate:** Run the staff and development role tests and the affected gate.
 
-### Phase 12 — Run test kinds on their own role code  · status: todo
+### Phase 12 — Run test kinds on their own role code  · status: done
 
 **Depends on:** Phase 11
 
@@ -478,7 +478,7 @@ Phase 5 connects the endpoint and its recovery. This phase changes the live page
 
 **Acceptance gate:** Run the affected gate.
 
-### Phase 13 — Give test kinds their own accounts  · status: todo
+### Phase 13 — Give test kinds their own accounts  · status: done
 
 **Merge rule:** Merges together with Phases 12 and 14. Until Phase 12, `i1716-` rows sit in the live groups, so a test refusal can fail a live group move or director restart.
 
@@ -495,7 +495,7 @@ Phase 5 connects the endpoint and its recovery. This phase changes the live page
 
 **Acceptance gate:** Run the accounts, moves and member account tests and the affected gate.
 
-### Phase 14 — Keep test kinds out of real groups  · status: todo
+### Phase 14 — Keep test kinds out of real groups  · status: done
 
 **Depends on:** Phase 12, Phase 13
 **Merge rule:** This phase is part of the first merge that can start a test session.
@@ -519,6 +519,8 @@ Phase 5 connects the endpoint and its recovery. This phase changes the live page
    6. Add the command that sets the `groups.json` test key (for nate's go). No hand edit.
 
 **Acceptance gate:** One test for each path in specs 1–4, and the affected gate.
+
+**Joint tip (Phases 12–14):** `bc8f4d0b5d`, affected gate PASS (866 modules). Three repair rounds. Decisions: no read-time conversion of `i1716-` rows (the live record holds none, and a live rename to an `i1716-` name keeps its live kind); Claude worker launch takes the admitted kind as a required argument. Open minor findings (rare or operator-only): test pane discovery runs under the watchdog lock; a manual move of one worker can pin a live worker to the reserved test account; a live showrunner renamed to `i1716-` cannot refresh its document binding.
 
 ### Phase 15 — Update the tests to test kinds  · status: merged into Phase 12
 
