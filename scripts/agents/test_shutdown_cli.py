@@ -4025,14 +4025,18 @@ class RetireUnitTests(ShutdownRepositoryFixture):
 
 
     def orphan_child(self, session_id: str) -> ManagedProcess[bytes]:
-        child = self.enterContext(launch_process([sys.executable, "-c", "import sys; sys.stdin.read()"],
-                                 stdin=subprocess.PIPE, cwd=self.worktree,
+        code = "import os, sys\nos.write(1, b'R')\nsys.stdin.read()"
+        child = self.enterContext(launch_process([sys.executable, "-c", code],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=self.worktree,
                                  env={**os.environ, "CLAUDE_CODE_SESSION_ID": session_id}))
         def cleanup() -> None:
             if child.stdin is not None:
                 child.stdin.close()
             _ = child.wait(timeout=TEST_HANG_GUARD_SECS)
         self.addCleanup(cleanup)
+        assert child.stdout is not None
+        with child.stdout as ready:
+            self.assertEqual(ready.read(1), b"R", "the orphan fixture did not start")
         return child
 
     def test_dead_sessions_orphan_group_is_signalled_after_identity_checks(self) -> None:
