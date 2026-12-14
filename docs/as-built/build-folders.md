@@ -361,6 +361,7 @@ The nightly sweep uses both hosts and all managed repositories. When the Mac is 
 With `removal.mode=report`, the sweep publishes the list and keeps every folder.
 The sweep sends the `build-folder-sweep-alerts` duty holder one keyed notice per folder that needs a person. It sends notices in report mode too.
 The duty holder also receives nightly sweep failures.
+A run that keeps the whole build root (`kept, not listed: <root>`) records a failure for the root. The second such run in a row sends one notice. A run whose checks list the root clears the count.
 A finished worktree with uncommitted work needs a person.
 An expired numbered copy needs a person when it has uncommitted work, commits outside `origin/main`, or ignored files that no tool makes again.
 The duty holder gets one notice for each such copy; the sweep prints its "kept" line on each run.

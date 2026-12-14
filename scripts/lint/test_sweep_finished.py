@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import errno
+import hashlib
 import fcntl
 import io
 import json
@@ -1106,6 +1107,28 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         remove.assert_not_called()
         self.assertTrue(path.is_dir())
         self.assertNotIn('"copy release"', self.records())
+
+    def test_a_root_kept_whole_in_two_runs_sends_one_notice_and_a_listing_run_clears_it(self) -> None:
+        path = self.idle_copy(1)
+        root = build_folders.build_root().resolve()
+        marker = self.root / removal_guard.LIST_DIRECTORY / "sweep-keeps" / hashlib.sha256(os.fsencode(root)).hexdigest()
+        with mock.patch.object(sweep, "send_sweep_keep") as send:
+            with (mock.patch.object(finished_output, "_build_process_scan_failure", return_value="the scan failed"),
+                  redirect_stderr(io.StringIO())):
+                for count in (0, 1, 2):
+                    status, printed = self.run_sweep("report")
+                    self.assertEqual(status, 0, printed)
+                    self.assertEqual(send.call_count, count)
+            # The send uses --once-per-key, so the same key reaches the duty holder once.
+            first, second = send.call_args_list
+            self.assertEqual(first, second)
+            self.assertEqual((first.args[0], first.args[2]), (root, "the scan failed"))
+            self.assertTrue(marker.exists())
+            status, printed = self.run_sweep("report")
+            self.assertEqual(status, 0, printed)
+            self.assertEqual(send.call_count, 2)
+        self.assertFalse(marker.exists())
+        self.assertTrue(path.is_dir())
 
     def test_report_notices_a_repeated_fixed_folder_refusal_without_removal(self) -> None:
         path = self.idle_copy(1)

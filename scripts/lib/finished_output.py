@@ -68,6 +68,7 @@ DAY_SECONDS = 86_400
 class SweepFailureKind(Enum):
     GUARD_REFUSAL = "the removal guard refused the folder"
     INCOMPLETE_REMOVAL = "removal did not complete"
+    ROOT_KEPT = "the sweep kept the whole build root"
 
 
 @dataclass(frozen=True)
@@ -78,6 +79,10 @@ class SweepFailure:
 
 def ignore_sweep_failure(_path: Path, _failure: SweepFailure) -> None:
     """Discard failure data when the caller makes no sweep notices."""
+
+
+def ignore_sweep_path(_path: Path) -> None:
+    """Discard path data when the caller makes no sweep notices."""
 
 
 @dataclass(frozen=True)
@@ -1351,10 +1356,15 @@ def _record_runner_use(owners: TargetOwnerIndex, uses: dict[str, TargetUse], pro
 def unprotected_output_folders(paths: tuple[Path, ...], root: Path, *,
                                report_use: Collection[Path] = (),
                                report_checkouts: Mapping[Path, Path] | None = None,
-                               read_runner_uses: Callable[[str, int], None] | None = None) -> tuple[Path, ...]:
+                               read_runner_uses: Callable[[str, int], None] | None = None,
+                               on_failure: Callable[[Path, SweepFailure], None] = ignore_sweep_failure,
+                               on_listed: Callable[[Path], None] = ignore_sweep_path,
+                               ) -> tuple[Path, ...]:
     """Keep staff home outputs and folders that a process uses.
 
     A folder in report_use, or a checkout location in report_checkouts, gets a "kept" line that names the process.
+    A check that keeps the whole root goes to on_failure, so a second run in a row sends one notice.
+    A run whose checks list the root calls on_listed, which clears that count.
     """
     from scripts.lint import tmp_sweep
 
@@ -1371,19 +1381,23 @@ def unprotected_output_folders(paths: tuple[Path, ...], root: Path, *,
     if not paths:
         return ()
     root = root.resolve()
+
+    def keep_root(reason: str) -> tuple[Path, ...]:
+        print(f"kept, not listed: {root} ({reason})", file=sys.stderr)
+        on_failure(root, SweepFailure(SweepFailureKind.ROOT_KEPT, reason))
+        return ()
+
     try:
         protected = {folder for home in staff_home_outputs(root) for folder in (home, *home.parents)}
     except (OSError, RuntimeError, ValueError) as error:
-        print(f"kept, not listed: {root} ({removal_guard.single_line(error)})", file=sys.stderr)
-        return ()
+        return keep_root(removal_guard.single_line(error))
     candidates = {resolved: path for path in paths if (resolved := path.resolve()) not in protected}
     if not candidates:
         return ()
 
     uses = tmp_sweep.removal_process_paths(str(root) + os.sep, read_runner_uses=read_runner_uses)
     if failure := _build_process_scan_failure(uses, keep_kernel_hidden=True):
-        print(f"kept, not listed: {root} ({removal_guard.single_line(failure)})", file=sys.stderr)
-        return ()
+        return keep_root(removal_guard.single_line(failure))
     assert isinstance(uses, tmp_sweep.ProcessUsesKnown)
     for name, pid, how in uses.paths:
         location = Path(name)
@@ -1396,15 +1410,11 @@ def unprotected_output_folders(paths: tuple[Path, ...], root: Path, *,
         for location in tuple(candidates):
             use = mac_process_table_use(processes, location)
             if isinstance(use, BuildProcessScanUnavailable):
-                print(f"kept, not listed: {root} ({use.reason})", file=sys.stderr)
-                return ()
+                return keep_root(use.reason)
             if isinstance(use, TargetUse):
                 report(candidates.pop(location), f"pid {use.pid} {use.how}")
+    on_listed(root)
     return tuple(candidates.values())
-
-
-def ignore_sweep_path(_path: Path) -> None:
-    """Discard path data when the caller makes no sweep notices."""
 
 
 def ignore_kept_checkout(_path: Path, _reason: checkout_safety.WorktreeKeepReason) -> None:
@@ -1501,6 +1511,7 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
         (*old, *finished, *sorted(saved_locations)), root, report_use=frozenset(finished),
         report_checkouts=copy_locations,
         read_runner_uses=partial(_record_runner_use, owners, runner_uses) if finished else None,
+        on_failure=on_failure, on_listed=on_assess,
     ))
     copy_paths: set[Path] = set()
     for path, locations in saved.items():
