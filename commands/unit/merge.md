@@ -86,6 +86,7 @@ The showrunner records the producer's go for the exact commit.
 Run `land_queue.py list` to see which rows need migration.
 Ask the showrunner to run `migrate` and record each approval as described in `commands/showrunner/produce.md`.
 A "merge line" notice from `land_queue` means rows wait for you. Act on it when no group of yours runs.
+A "merge line" notice that a group published to your branch means: run the CI and land of that branch.
 When the line is free, call `land_queue.py take-bump`.
 It returns a fix for an open `merge blocking` item first, then a bump row.
 Dispatch its arguments to `merge_checkpoint.py` as a single command.
