@@ -131,6 +131,7 @@ def process_directories() -> ProcessDirectoriesRead | ProcessDirectoriesUnreadab
 
 class WorktreeKeepReason(Enum):
     UNIT_HOME = "the worktree is a unit home"
+    PRODUCTION_CHECKOUT = "a production registers the worktree or its branch, or the production check failed"
     MERGE_GATE = "the worktree is the gate checkout of a merge checkpoint"
     LOCK_HELD = "a process holds the checkout lock"
     UNSTARTED = "the worktree has no recorded commit of its own"

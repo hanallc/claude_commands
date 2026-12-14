@@ -1995,6 +1995,7 @@ class UnreadableProcessProofTests(unittest.TestCase):
 
 WORKTREE_PROOF = """
 import fcntl
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -2032,6 +2033,20 @@ for name in ("gate", "held"):
     git(units / name, "commit", "-q", "--allow-empty", "-m", f"Land the {name} work")
     git(units / name, "push", "-q", "origin", "HEAD:main")
 (Path(git(units / "gate", "rev-parse", "--absolute-git-dir")) / "checkpoint-gate-owner").write_text("merge\\n")
+# A merge integration checkout is landed and clean after a promotion, but its production registers it.
+git(source, "worktree", "add", "-q", "-b", "proof-integration", str(units / "integration"),
+    git(home / "proof.git", "rev-parse", "main"))
+git(units / "integration", "commit", "-q", "--allow-empty", "-m", "Merge a phase")
+git(units / "integration", "push", "-q", "origin", "HEAD:main")
+git(source, "fetch", "-q", "origin")
+document = source / "proof-production.md"
+document.write_text(f"# Proof production\\n\\n- **Merge checkout:** `{units / 'integration'}`\\n")
+record = json.loads((home / "staff.json").read_text())
+for row in record["rows"]:
+    if row["kind"] == "showrunner":
+        row["doc"] = {"machine": "natedev", "path": str(document), "state": "live"}
+        row["showrunner_log"] = "proof-log.md"
+(home / "staff.json").write_text(json.dumps(record))
 with open(units / "held.lock", "w") as held:
     fcntl.flock(held, fcntl.LOCK_EX)
     result = subprocess.run([str(Path(checkout) / "scripts/lib/py"), str(Path(checkout) / "scripts/lint/sweep.py"),
@@ -2062,9 +2077,10 @@ class FinishedWorktreeProofTests(unittest.TestCase):
         local = sandbox.host_path(units)
         self.assertFalse((local / "landed").exists())
         self.assertTrue((local / "fresh" / ".git").exists())
-        for name in ("gate", "held"):
+        for name in ("gate", "held", "integration"):
             self.assertTrue((local / name / ".git").exists(), printed)
             self.assertNotIn(f"removed worktree {str(units / name)!r}", printed)
+        self.assertIn(f"kept {units / 'integration'}: {checkout_safety.WorktreeKeepReason.PRODUCTION_CHECKOUT.value}", printed)
         self.assertEqual((local / "changed" / "new.txt").read_text(), "keep")
         self.assertEqual(keep.read_text(), CANARY)
         self.assertEqual(sandbox.outside.read_bytes(), outside)
