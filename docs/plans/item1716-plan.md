@@ -70,20 +70,13 @@ In the Phase column, a bare number is a phase of this plan. A unit name with a n
 | 5, pugsley 4 | Branches, Rebuilds, Alerts, Mockups, Placement disk, Settings and shared controls. In `scripts/review_links/`, inspect `branch_page.py:137`, `change_browser.py:203`, `alerts_page.py:226`, `images.py:356,457`, `placement_disk.py:26`, `settings_page.py:385`, `page_frame.py:67,98`, `review_submissions.py:1646,1856`, and `serve.py:184,2055,2070`. |
 | 6 | Built footer, List 2401. Implementation `d9ec590d33:scripts/statusline/codex_footer.py:75,145–175,193` reads local assignment state and renders `statusline.jq` for its MCP resource. Gate revision `5e9a6c5f43` contains that implementation. Native model proof uses `scripts/lib/session_footer.py:27,63` and `scripts/agents/set_model.py:236`. |
 
-**Pilot acceptance.** Phase 6 owns steps 1–9. Apply the timed switch trials in steps 1–8 to the four continuing roles. Test fresh document jobs separately in step 9. Phase 7 owns step 10.
+**Pilot acceptance.** nate's scope (December 12): natedev only, a few switches, real accounts, short tests, and nothing that affects running roles.
 
-1. Measure one native switch and one matched account move in each direction before pricing the remaining pilot.
-2. Start both timers at the operator request. Stop each timer at the first verified action on the assigned work.
-3. Include configuration publication, host confirmation, the catch-up read, stop, start and ownership proof. Record pane readiness separately.
-4. Run at least 20 matched pairs per direction. Match role, work, host, turns since the last compaction and starting state.
-5. Cover both hosts, busy and idle members, and members with and without a compaction.
-6. Require median and nearest-rank p95 times to equal or beat their matched account controls in each direction.
-7. Per direction on each host, test the member with the most turns since its last compaction. Include a Codex member that moves directly after a compaction.
-8. Require each long trial to meet its own matched control. For 20 trials, p95 uses result 19.
-9. Record failed and unproved attempts. For the four continuing roles, verify ownership, permissions, receipt counts, and that the new session has the summary, where one exists, and the turns since the last compaction. For each ad hoc role, verify a fresh session, the document inputs, the write limits and one reply under each family.
-10. Compare matched work in two consecutive 24-hour windows after functional acceptance. Phase 6 test parents schedule fresh work for each window. Phase 7 reads their receipts.
-
-On December 4, 33 account moves succeeded, with a 31.9-second median and a 116.1-second p95. Their timer ended at the move result. Use fresh controls with an actual work receipt. The source is `~/.local/state/accounts/move-progress/` on natedev.
+1. Run on natedev only, with the `i1716-` test roles on the normal launch path. Use accounts that no live group uses.
+2. Run 3 profile switches from Claude to Codex and 3 from Codex to Claude over the test roles. Run no matched account controls and no time statistics.
+3. For each switch, prove the role continues its work: the same staff ID and conversation history, the same task, the same worker threads, and the next step done. Record the proof per switch.
+4. Change only `i1716-` rows through `set-model --member`. Reset those rows at the end.
+5. Copy, link or read no credential or auth file. Ask nate for no login.
 
 ## Phases
 
@@ -208,23 +201,19 @@ gomez phase 3 restores reservations. pugsley phase 5 supplies fresh jobs, recove
 
 #### Work Order
 
-**Goal:** Prove matched switches for four continuing roles and fresh document jobs for the designer and reviewer.
+**Goal:** Prove on natedev that a test role picks up its work correctly after a switch between Claude and Codex.
 
-**Test roles.** New pilot producer, showrunner, unit director, ordinary worker, ad hoc designer and independent ad hoc reviewer on both hosts.
+**Test roles.** `i1716-pilot-producer`, `-showrunner`, `-unit` and `-worker` on natedev.
 
 **Spec:**
 
-1. Verify the integration revision includes the built List 2401 footer. Exercise its read-only status resource. Compare observed native model and effort separately. Cover both families and both hosts.
-   Before either publisher emits new role keys, install wednesday phase 7’s compatible decoder on natedev and the Mac. Keep both publishers in legacy mode. Feed each installed decoder isolated old and extended documents through its normal fetch path. Verify fresh cache replacement and both job roles on each host. Record the host, executable revision and tested formats. Enable extended publication only with both matching receipts. Keep legacy publication if either proof is missing. Before downgrading a decoder, restore legacy output on both hosts and refresh both caches with that format. Verify one fresh extended exchange in each direction separately from the form.
-2. Stage the accepted adapters in pilot launch paths on both hosts. Verify them against the installed registry revision. Restrict moves to the four continuing test roles. Give each ad hoc job a new test identity and an authorized caller. Use only new pilot staff rows and test work. Verify available capacity before any start. Keep group changes inside the private pilot configuration. Check each unit through console, roster and parent delivery. Check any existing bridge requirement for other pilot roles. Prove native completion and hook trust on the Mac for each role; the private role install passes on Linux only.
-3. Run steps 1–9 of Pilot acceptance in Delegation Context. Record every matched pair, receipt, missing trial and failure. Require the median, p95 and every long trial to meet their matched controls.
-4. For each continuing role, verify that the destination session receives the summary and the turns since the last compaction through the restart catch-up, and verify the owner, native permissions and receipt count. Through the CLI and Accounts, change each ad hoc role’s next-job profile. Start distinct jobs on both families. Record each job ID, document inputs, effective profile, allowed outputs and reply. Verify that the other job’s history never enters the new session.
-5. Have the test parents schedule matched work for each of the two observation windows. Start the first window after functional acceptance and schedule readiness on both hosts. Reserve distinct request IDs for each window. Record the host, role, caller, input digest, expected output, profile and scheduled time for each pair. Use equivalent private inputs and separate output paths.
-6. Measure local baselines on both hosts. Start a private designer, reviewer and ordinary `worker.review` on each host with opposite family assignments. Keep them active for the local view checks. Release the document jobs separately and keep the ordinary worker active. Record each observation with the job ID.
-7. The installed Accounts form shows document job counts only when a caller supplies the `DocumentJobSessions` projection. Make the form read the wednesday verified local job counts. Keep the fixture regression.
-8. Close the phase after functional acceptance, schedule verification and the receipt handoff. Phase 7 runs and observes the two windows.
-9. Before step 2 stages the adapters, repair the Phase 1 hook minors. Remove `codex-stops/` receipts (`hook_dispatch.py:671`) when their session ends, so the folder does not grow. Write a receipt for an active first Stop (F023). Make private Claude compaction treat a stale staff run as inactive (F025). Make the hook stdin JSON read (`hook_dispatch.py:717`) report bad input on stderr and keep main's exit code. Add a test for each.
-10. Install the role-tool hook only in design homes, not in the homes of the four continuing pilot roles. Test that a continuing role in a private home keeps its tools.
+1. Launch the four test roles on the normal launch path, on accounts that no live group uses. Check each staff ID, parent and pane.
+2. Run Pilot acceptance steps 1–5. Before each command, check that the target is a recorded `i1716-` staff ID.
+3. Retire the test roles and reset their `i1716-` rows at the end.
+4. The installed Accounts form shows document job counts only when a caller supplies the `DocumentJobSessions` projection. Make the form read the wednesday verified local job counts. Keep the fixture regression.
+5. Close the phase after the 6 continuation proofs and the cleanup.
+6. Before step 1 launches the test roles, repair the Phase 1 hook minors. Remove `codex-stops/` receipts (`hook_dispatch.py:671`) when their session ends, so the folder does not grow. Write a receipt for an active first Stop (F023). Make private Claude compaction treat a stale staff run as inactive (F025). Make the hook stdin JSON read (`hook_dispatch.py:717`) report bad input on stderr and keep main's exit code. Add a test for each.
+7. Install the role-tool hook only in design homes, not in the homes of the four continuing pilot roles. Test that a continuing role in a private home keeps its tools.
 
 **Files:**
 
@@ -242,49 +231,44 @@ gomez phase 3 restores reservations. pugsley phase 5 supplies fresh jobs, recove
 
 **Constraints from prior phases:** Use the proved unit, recovery, ad hoc job, quota, console and HTTP contracts. Phase 5 integration alone cannot prove real transfers.
 
-**Acceptance gate:** Run `./scripts/lib/py -m unittest scripts.production.test_role_family_pilot` and the affected gate. Complete at least 20 matched pairs per direction. Apply the speed and long-trial gates to the four continuing roles. Require the two document roles to pass the fresh-job and permission checks. Require both decoder receipts and fresh exchanges. Match each local display to its own active jobs and completion receipts with the peer unavailable. Verify both private schedules, their authorized callers and the observer’s read access before starting either window.
+**Acceptance gate:** Run `./scripts/lib/py -m unittest scripts.production.test_role_family_pilot` and the affected gate. Record a continuation proof for each of the 6 switches. Confirm no live role changed and every test role is retired.
 
-On each launch host, read installed Accounts status and Models. Render the installed form against those local results on the Mac without starting Studio. Require one increase per local role, account, model and effort. Match local session names. Count only the ordinary review worker under `workers`. Exclude a distinct peer-only job and its model. Disconnect the peer in the private transport and require identical displayed counts, models and names. After each document job finishes, require its local count to return to baseline.
-
-### Phase 7 — Compare the two rollout observation windows  · status: todo
+### Phase 7 — Record the pilot switch proofs  · status: todo
 
 **Depends on:** Phase 6
 
-Phase 6 supplies functional acceptance, the two private work schedules and the receipt handoff.
+Phase 6 supplies the six switch proofs, `switch-1.md` to `switch-6.md`, and the cleanup result. They replace the two observation windows (brain's call, December 13).
 
 #### Work Order
 
-**Goal:** Decide rollout eligibility from two measured 24-hour windows.
+**Goal:** Decide rollout eligibility from the six Phase 6 switch proofs.
 
-**Test roles.** Phase 6’s four continuing pilot roles and two fresh document roles on each host in each window. The Phase 6 test parents dispatch the work.
+**Test roles.** None. This phase reads the Phase 6 evidence only.
 
 **Spec:**
 
-1. Observe two consecutive 24-hour windows after functional acceptance. Record their exact boundaries and the two schedules. The observer reads the receipts and usage on natedev and the Mac. Only the test parents start the scheduled work.
-   In each window, the test parents assign one task per continuing role on each host and one fresh job per document role on each host. Run the first window under the control profiles and the second under the comparison profiles. Match task, host, acceptance rule and time within the window. Each parent records the dispatch or job ID and supplies the acceptance receipt ID to the observer. Include the native usage reference for continuing roles and the usage receipt keyed by job ID for each fresh job. Keep earlier functional receipts separate.
-2. Match each request to its caller, host and acceptance receipt. Verify the continuing staff ID or the fresh document job ID. Count only work started and accepted in its assigned window. Count each accepted request once. Record retries, extra work, failures, missing receipts and shared resource use separately. After job cleanup, join each job ID to its usage receipt and each continuing session to its dated role. Compare provider categories with the local and Mac ledger totals for all six roles. Deduplicate shared turns across sources.
-3. Require at least one matched accepted pair for each of six roles on each host. This requires 12 accepted results per window, including four fresh document jobs. Require different job IDs across windows. Match the accepted outputs before comparing resource use. An incomplete pair makes rollout eligibility inconclusive. Report the shortfall and retain the pilot limit.
+1. Read the six switch proofs. For each switch, check the same staff ID and conversation, the same task, the same worker threads and the next step done.
+2. Check the cleanup result: every `i1716-` test role is retired and every `i1716-` row is reset.
+3. Record each switch with its role, direction and result. A failed or missing proof makes rollout eligibility inconclusive. Report the shortfall and keep the pilot limit.
 
 **Files:**
 
-- `docs/as-built/accounts.md` — impl owns window measurements and measured resource changes.
-- `docs/as-built/agent-registry.md` — test owns the cross-check of work receipts and resulting rollout limits.
+- `docs/as-built/agent-registry.md` — impl owns the switch proof record and the rollout result.
 
-**Workers:** 2 writers
+**Workers:** 1 writer
 
-- `impl` — hub: `docs/as-built/accounts.md`. Own the account and resource record.
-- `test` — opens as impl. Own the independent receipt cross-check and rollout evidence.
+- `impl` — hub: `docs/as-built/agent-registry.md`. Own the proof record.
 
-**Constraints from prior phases:** Phase 6 owns the schedules and parent delivery. The observer has read-only access to receipts and usage. Both windows exclude production staff.
+**Constraints from prior phases:** Phase 6 owns the proofs. This phase changes no role and no account.
 
-**Acceptance gate:** Reconcile both windows against the parents’ receipt IDs and installed usage totals. Require matching native and ledger counts for each token category, role, family and host. Treat missing, duplicate or incomplete usage as an inconclusive comparison. Publish the sample by role and host after the second window. Report rollout eligibility to Nate before wider use. Verify both as-built documents with `git diff --check`.
+**Acceptance gate:** All six proofs pass and the cleanup is complete. Report rollout eligibility to nate before wider use. Verify the as-built document with `git diff --check`.
 
 ### Phase 8 — Remove the old role configuration  · status: todo
 
 **Depends on:** Phase 7
 **Waits for:** wednesday phase 5 on `familyplan-worktree`.
 
-wednesday phase 5 supplies both installed publication receipts. Phase 7 finishes the two shared as-built guides and records both observation windows. Keep one compatible reader revision throughout those windows.
+wednesday phase 5 supplies both installed publication receipts. Phase 7 records the six pilot switch proofs. Keep one compatible reader revision until Phase 7 closes.
 
 #### Work Order
 
@@ -425,7 +409,7 @@ wednesday phase 5 supplies both installed publication receipts. Phase 7 finishes
 - `impl` — hub: `scripts/lib/models_registry.py`. Own the readers, writers, runtime callers, commands and guides.
 - `test` — opens as impl. Own the test files and fixture helpers, including `scripts/lib/conf_fixture.py`.
 
-**Constraints from prior phases:** Keep both wednesday phase 5 receipts and the closed observation record from Phase 7. Preserve both live configuration files and the observed rollout results during strict-reader deployment. These are on `familyplan-worktree` before this phase starts: wednesday phase 5.
+**Constraints from prior phases:** Keep both wednesday phase 5 receipts and the switch proof record from Phase 7. Preserve both live configuration files and the observed rollout results during strict-reader deployment. These are on `familyplan-worktree` before this phase starts: wednesday phase 5.
 
 **Acceptance gate:** Run `./scripts/lib/py -m unittest scripts.lib.test_models_registry scripts.lib.test_models_registry_fixture scripts.agents.test_models_conf_publish scripts.direct.test_assign_claude_effort` and the affected gate. Run `bash scripts/agents/test_models_config.sh` with private homes. Repeat the wednesday phase 5 launch, pacer and named pin checks with the strict reader. Run the hold-history, hold-wait and token-wait tests. Verify newly recorded task keys through the public recorder. Exercise both CLI entry points and generated help. Run `git grep` across the entire tracked tree for retired sections, task literals, constructed prefixes and command examples. Classify each match, including matches outside this file list. Require zero active old-form writers, readers, instructions or positive fixtures. Keep refusal examples and historical evidence identifiable. Verify both host receipts and zero production member actions.
 
@@ -484,7 +468,7 @@ The table supplies the proposed List titles and predecessor items. Use 1716 as t
 | 17 | morticia 4 | Use one Accounts move form | — | M | 3.24 | 2.91 | 0 | 0.00–2.91 |
 | 18 | morticia 5 | Connect the Accounts move endpoint | 11, 17 | T | 0.97 | 1.29 | 0 | 35.57–36.86 |
 | 19 | morticia 6 | Run the six-role acceptance pilot | 13, 15, 16, 18 | 1.5T + 0.5H + 0.5F | 2.05 | 2.78 | 0 | 48.54–51.32 |
-| 20 | morticia 7 | Compare the two rollout observation windows | 19 | T | 0.97 | 1.29 | 48 | 51.32–100.61 |
+| 20 | morticia 7 | Record the pilot switch proofs | 19 | T | 0.97 | 1.29 | 48 | 51.32–100.61 |
 | 21 | morticia 8 | Remove the old role configuration | 9, 20 | 3M + G | 11.39 | 10.85 | 0 | 100.61–111.46 |
 
 1. Start **1, 2, 3, 7, 8 and 17** together. Prioritize 1, 2 and 3 for the first unit.

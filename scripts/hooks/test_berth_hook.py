@@ -32,6 +32,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 HOOK = Path(__file__).with_name("pre-tool-use-berth.py")
+SHELL_HOOK = Path(__file__).with_name("post-tool-use-berth.py")
 DIRECTOR = fixture_runtime_id("sid-director")
 RESERVATION = "01a13f9c-0000-7000-8000-000000000001"
 RUN = "01a13f9c-0000-7000-8000-0000000000aa"
@@ -500,6 +501,75 @@ class BerthHookTests(unittest.TestCase):
         self.assertEqual(self.hook(patch_text("*** Update File: src/lib.rs"), tool="shell").stdout, "")
         outside = self.hook(patch_text(f"*** Add File: {self.root / 'scratch' / 'notes.md'}"))
         self.assertEqual((outside.returncode, outside.stdout), (0, ""), outside.stderr)
+        self.assertEqual(self.berth_calls(), [])
+
+    def shell_hook(self, cwd: Path | None = None, remote: bool = False) -> subprocess.CompletedProcess[str]:
+        # Every required field of Codex 0.177's post-tool-use.command.input schema, for a shell command.
+        payload = {"hook_event_name": "PostToolUse", "tool_name": "Bash", "cwd": str(cwd or self.repo),
+                   "session_id": "codex-thread-1", "model": "gpt-test", "permission_mode": "bypassPermissions",
+                   "tool_input": {"command": "python3 - <<'EOF'"}, "tool_response": {"exit_code": 0},
+                   "tool_use_id": "call-1", "transcript_path": None, "turn_id": "turn-1",
+                   "tool_target_is_remote": remote}
+        return subprocess.run([sys.executable, str(SHELL_HOOK)], input=json.dumps(payload), capture_output=True,
+                              text=True, check=False, env=self.environment, timeout=TEST_HANG_GUARD_SECS)
+
+    def test_a_shell_command_that_changed_no_file_asks_no_berth(self) -> None:
+        result = self.shell_hook()
+        self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
+        self.assertEqual(self.berth_calls(), [])
+        self.assertEqual(self.state(), AWAITING)
+
+    def test_a_shell_write_claims_its_changed_paths_once(self) -> None:
+        # List 2783: a Codex writer edited source through a python heredoc, and berth saw no path.
+        _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
+        _ = (self.repo / "src" / "new.rs").write_text("fn c() {}\n")
+        result = self.shell_hook(cwd=self.repo / "src")
+        self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
+        self.assertEqual(self.berth_calls(), [{"argv": ["check", "src/lib.rs", "src/new.rs", "--json"],
+                                               "cwd": str(self.repo), "session": f"{DIRECTOR}.phase-15"}])
+        self.assertEqual(self.state()["kind"], "active")
+        again = self.shell_hook()
+        self.assertEqual((again.returncode, again.stdout), (0, ""), again.stderr)
+        self.assertEqual(len(self.berth_calls()), 1)
+        (self.repo / "src" / "lib.rs").unlink()
+        deleted = self.shell_hook()
+        self.assertEqual((deleted.returncode, deleted.stdout), (0, ""), deleted.stderr)
+        self.assertEqual(len(self.berth_calls()), 1)
+
+    def test_a_shell_write_of_a_held_path_stops_the_worker_at_each_command(self) -> None:
+        self.answer(envelope("blocked_by_overlap", "src/lib.rs is held by reservation 01a1 of run hana"))
+        _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
+        for attempt in (1, 2):
+            with self.subTest(attempt=attempt):
+                result = self.shell_hook()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                output = cast(dict[str, object], json.loads(result.stdout))
+                self.assertEqual((output["continue"], output["decision"]), (False, "block"))
+                self.assertIn("blocked_by_overlap: src/lib.rs is held by reservation 01a1 of run hana.",
+                              str(output["stopReason"]))
+                self.assertEqual(len(self.berth_calls()), attempt)
+        self.assertEqual(self.state(), AWAITING)
+
+    def test_a_shell_write_meets_the_fail_open_answers_of_the_edit_hook(self) -> None:
+        _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
+        # The edit hook asks each time; the shell hook asks again only after an unread ledger.
+        for status, calls in (("ledger_unreadable", 2), ("ledger_unreadable", 4), ("unconfigured", 6), ("unconfigured", 7)):
+            with self.subTest(status=status, calls=calls):
+                self.answer(envelope(status, "fixture answer"))
+                edit = self.hook(patch_text("*** Update File: src/lib.rs"))
+                result = self.shell_hook()
+                self.assertEqual((edit.stdout, result.returncode, result.stdout), ("", 0, ""), result.stderr)
+                self.assertEqual(len(self.berth_calls()), calls)
+        self.assertEqual(self.state(), AWAITING)
+
+    def test_a_shell_command_outside_a_unit_a_repository_or_this_filesystem_asks_no_berth(self) -> None:
+        _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
+        outside = self.root / "scratch"
+        outside.mkdir()
+        self.assertEqual(self.shell_hook(cwd=outside).stdout, "")
+        self.assertEqual(self.shell_hook(remote=True).stdout, "")
+        _ = self.environment.pop("CLAUDE_CODE_SESSION_ID")
+        self.assertEqual(self.shell_hook().stdout, "")
         self.assertEqual(self.berth_calls(), [])
 
     def test_a_missing_engine_refuses_the_edit(self) -> None:

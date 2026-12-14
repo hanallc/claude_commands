@@ -36,6 +36,7 @@ from scripts.herdr.launch_records import (
     saved_kind as saved_kind,
     validate_pane_launch,
 )
+from scripts.lib.berth_bound import BOUND_PHASE_ENVIRONMENT
 from scripts.lib.probe_session import PROBE_ENV
 from scripts.lib import atomic_file, legacy_identity, models_registry
 from scripts.lib.claude_flags import LaunchArguments, parse_claude_arguments
@@ -43,7 +44,7 @@ from scripts.herdr.pane_env import BERTH_SESSION_ENV as BERTH_SESSION_ENV, CODE_
 from scripts.production import development_roles, staff
 
 # The launch environment a resume must give back. Credentials never enter the record.
-BERTH_BOUND_ENV = "UNIT_BERTH_BOUND"
+BERTH_BOUND_ENV = BOUND_PHASE_ENVIRONMENT
 KEPT_NAMES = frozenset({"ENABLE_TOOL_SEARCH", BERTH_SESSION_ENV, PROBE_ENV, CODE_MODE_ENV})
 # Claude flags whose value the resume repeats; every other argument stays out of the record.
 NAME_FLAGS = frozenset({"-n", "--name"})
