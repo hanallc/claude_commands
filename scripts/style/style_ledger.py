@@ -10190,6 +10190,7 @@ class Ledger:
                 if self.synced_commit() != at:
                     raise moved_tip()
                 changed_ids = tuple(item.finding.finding_id for item in changed)
+                anchors: Mapping[str, str]
                 if tip is None:
                     current, anchors = self._proposal_declarations(changed_ids, at, approved)
                 else:
