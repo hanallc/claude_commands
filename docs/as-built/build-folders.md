@@ -232,6 +232,8 @@ Each command needs Nate's go.
 Migration leaves these checkouts and sessions in place.
 It keeps the user's `~/worktrees/nate_style-message-clarity` checkout.
 Tool-owned checkouts, such as Claude Code worktrees and temporary gate checkouts, stay with their tools.
+The merge checkpoint gate checkout `<workspace>/<repo>/<merge unit>/gate` links its `target` to `<roots.build>/<repo>/<merge unit>/gate`.
+Each gate start cleans the checkout with `git clean -ffdx` and then makes the link again, so Cargo writes only to the build disk.
 
 Migration keeps build unit folders, numbered copies, CI runner folders, and main outputs. It keeps checkouts that contain the build root or a build repository folder. A legacy scratch clone stays with its linked worktrees if migration must keep one of them.
 

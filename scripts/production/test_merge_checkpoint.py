@@ -675,6 +675,28 @@ class MergeCheckpointTests(MergeCheckpointFixture):
             self.assertEqual(child_gate.checkout, expected)
             self.assertNotEqual(merge_checkpoint.single_green_path(gate), merge_checkpoint.single_green_path(child_gate))
 
+    def test_a_new_gate_checkout_links_its_target_to_its_build_folder(self) -> None:
+        with mock.patch.dict(os.environ):
+            _ = os.environ.pop("MERGE_CHECKPOINT_GATE_ROOT", None)
+            production = production_doc.read_production("example")
+            merge_unit = self.record_serving_merge_unit(production)
+            gate = merge_checkpoint.open_gate_checkout(production)
+            expected = build_folders.output_path(build_folders.repo_word(self.checkout), merge_unit.name, "gate")
+            self.assertEqual(gate.output, expected)
+            self.assertTrue(gate.output.is_relative_to(self.root), gate.output)
+            target = gate.checkout / "target"
+
+            merge_checkpoint.start_gate_checkout(gate, gate.start_tip)
+            self.assertEqual(target.readlink(), gate.output)
+            self.assertTrue(gate.output.is_dir())
+            _ = (target / "cache.txt").write_text("kept\n")
+
+            # The clean at the next gate start removes the link; the start links it again, and the output stays.
+            merge_checkpoint.start_gate_checkout(gate, gate.start_tip)
+            self.assertEqual(target.readlink(), gate.output)
+            self.assertEqual((gate.output / "cache.txt").read_text(), "kept\n")
+            self.assertEqual(self.git("status", "--porcelain", "--untracked-files=all", cwd=gate.checkout), "")
+
     def test_gate_root_uses_the_serving_merge_unit_name(self) -> None:
         with mock.patch.dict(os.environ, {"MERGE_CHECKPOINT_GATE_ROOT": self.env["MERGE_CHECKPOINT_GATE_ROOT"]}):
             production = production_doc.read_production("example")
