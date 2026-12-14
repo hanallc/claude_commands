@@ -227,12 +227,6 @@ def _recover_claim_source(needed: WorkerMoveNeedsRollback) -> accounts.SessionMo
     absent = "source not started; no fresh proof that the target process is absent"
     if not isinstance(_observe(move), (worker_panes.StoppedWorker, worker_panes.ClosedWorker)):
         return _rollback_result(needed, absent)
-    try:
-        with accounts.worker_moves_remote_checks():
-            _ = moves.pin_member(move.row.id, move.account_role, needed.source, action=moves.MemberPinAction.ROLLBACK,
-                                 test_pin=development_roles.is_test_role(move.row.name))
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
-        return _rollback_result(needed, f"source not started; cannot pin {needed.source}: {' '.join(str(error).splitlines())}")
     name = staff.WorkerName.parse(move.row.name)
     with worker_panes.worker_lock(move.parent, name) as hold:
         if isinstance(hold, worker_panes.Kept):

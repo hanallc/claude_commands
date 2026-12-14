@@ -199,8 +199,16 @@ def set_up_pane_move(test: unittest.TestCase, template: Path) -> test_accounts.P
     with (patch.object(memory_test_support, "_CONFIG_ROOT", template),
           patch.object(test_accounts, "copy_config_file_fixture", side_effect=copy_private_accounts)):
         fixture = set_up_fixture(test.addCleanup, test_accounts.PaneWorkerMoveTests())
+    set_fixture_test_route(claude="claude1", codex="codex2")
     return fixture
 
+
+def set_fixture_test_route(*, claude: str, codex: str = "codex2") -> None:
+    path = role_map.groups_file()
+    groups = cast(dict[str, object], json.loads(path.read_text())) if path.exists() else {}
+    groups["test"] = {"claude": claude, "codex": codex}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _ = path.write_text(json.dumps(groups))
 
 
 class SetModelTests(unittest.TestCase):
@@ -724,6 +732,7 @@ unit.director=flex
                 case = test_stop_resume.StopResumeTests(configuration=test_stop_resume.profile_switch_configuration())
                 _ = scope.enter_context(patch.object(moves, "store_file", return_value=case.root / "moves.jsonl"))
                 _ = set_up_fixture(scope.callback, case)
+                set_fixture_test_route(claude="claude4")
                 config = Path(os.environ["CONF_DIR"])
                 _ = (config / "set_model.conf").write_bytes((self.registry.parent / "set_model.conf").read_bytes())
                 identity = case.entry["session_id"]
@@ -859,6 +868,45 @@ unit.director=flex
         status, output, errors = self.invoke(*arguments, absent=members)
         self.assertEqual((status, errors), (0, ""), errors)
         return cast(set_model.ModelPreview, json.loads(output))
+
+    def test_named_model_preview_uses_only_the_test_account(self) -> None:
+        name = "i1716-fixture-preview-producer"
+        row = replace(self.member(name), home=staff.SessionHome(self.root / ".claude2"))
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(producers="claude2"), "codex2",
+                                  test=role_map.TestAccounts(claude="claude9"))
+        scope = set_model.ProfileMoveScope("producers", name)
+        target = set_model.ProfileMoveTarget("opus", "high", "", False)
+        request = "fixture-profile-route"
+        with (staff.supplied_snapshot(staff.StaffSnapshot((row,))),
+              patch.object(accounts, "read_authoritative_role_map", return_value=routes) as read):
+            preview = set_model.preview_move(scope, target, request)
+            self.assertEqual(preview["account"], "claude9")
+            self.assertEqual([member["account"] for member in preview.get("members", ())], ["claude9"])
+            refusal = set_model.preview_move(scope, replace(target, account="claude2"), request)
+            self.assertIn("the claude test account is claude9", refusal["reason"])
+            default = set_model.ProfileMoveScope("producers", "")
+            live = set_model.preview_move(default, target, request)
+            read.return_value = replace(routes, test=role_map.TestAccounts())
+            self.assertEqual(set_model.preview_move(default, target, request), live)
+            self.assertEqual(set_model.preview_move(scope, target, request)["reason"], "missing claude test account")
+
+    def test_account_move_preview_checks_the_test_route_before_account_readiness(self) -> None:
+        row = self.member("i1716-fixture-move-producer")
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(producers="claude2"), "codex2",
+                                  test=role_map.TestAccounts(claude="claude9"))
+        scope = set_model.ProfileMoveScope("producers", row.name)
+        target = set_model.ProfileMoveTarget("", "", "claude2", False)
+        with (staff.supplied_snapshot(staff.StaffSnapshot((row,))),
+              patch.object(set_model, "_observe", return_value={row.id: set_model.SessionResult(set_model.SessionState.ABSENT)}),
+              patch.object(restart, "session_launch", side_effect=FileNotFoundError),
+              patch.object(accounts, "read_authoritative_role_map", return_value=routes),
+              patch.object(accounts, "check_profile_switch_account") as check):
+            refused = set_model.preview_move(scope, target, "fixture-account-route")
+            self.assertIn("the claude test account is claude9", refused["reason"])
+            check.assert_not_called()
+            preview = set_model.preview_move(scope, replace(target, account="claude9"), "fixture-account-route")
+            self.assertTrue(preview["eligible"], preview)
+            check.assert_called_once_with("claude", "claude9")
 
     def test_combined_preview_keeps_the_saved_catalog_and_private_git_state(self) -> None:
         members = self.profile_members()
@@ -1151,7 +1199,7 @@ unit.director=flex
         target = set_model.ProfileMoveTarget("sol", "high", "codex2")
         request = name + "-request"
         record = staff.StaffSnapshot((member,))
-        routes = role_map.RoleMap(role_map.StoredGroupSelections(), "codex2")
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(), "codex2", test=role_map.TestAccounts(codex="codex2"))
         interrupted = False
 
         def switch(row: staff.StaffRow, _record: staff.StaffSnapshot, _settings: models_registry.LaunchSettings,
@@ -1208,6 +1256,7 @@ unit.director=flex
         target = set_model.ProfileMoveTarget("sol", "high", "codex1")
         request = member.name + "-request"
         fixture.select_launch_account("workers", "codex1")
+        set_fixture_test_route(claude="claude3", codex="codex1")
         resumes: list[tuple[staff.SessionHome, tuple[str, ...]]] = []
 
         def check_account(family: staff.NativeFamily, label: str) -> accounts.AccountSelection:
@@ -1259,6 +1308,7 @@ unit.director=flex
         profiles = REGISTRY.replace("sol=gpt-6.1-sol", "sol=gpt-6.2-sol") + conf_fixture.APPROVED_MODEL_PROFILES
         _ = write_registry(self.registry, base_text=profiles)
         fixture.select_launch_account("workers", "codex1")
+        set_fixture_test_route(claude="claude3", codex="codex1")
         account = accounts.CodexWorkersAccount("codex1", fixture.root / ".codex1")
         watchdog = unit_watchdog._restart  # pyright: ignore[reportPrivateUsage]
 
@@ -1491,7 +1541,9 @@ unit.director=flex
             next_target = set_model.ProfileMoveTarget("opus", "high", "claude1")
             next_request = request + "-return"
             next_preview = accounts.preview_move(named, next_target, next_request)
-            next_result = accounts.apply_move(next_preview["preview_id"], next_request, scope=named, target=next_target)
+            with patch.object(accounts, "check_profile_switch_account",
+                              return_value=accounts.NamedAccount("claude1", fixture.account_home("claude1"))):
+                next_result = accounts.apply_move(next_preview["preview_id"], next_request, scope=named, target=next_target)
             self.assertEqual((next_result.exit_code, next_result.report.get("status")), (0, "confirmed"), next_result.report)
             next_operation = next_result.report.get("operation_id", "")
             self.assertTrue(next_operation)
@@ -2039,13 +2091,16 @@ unit.director=flex
         _ = self.registry.write_text(base + removed + other)
         pin, group = ("codex3", "workers") if family == "codex" else ("claude3", "producers")
         with (patch.dict(os.environ, {"HOME": str(self.root)}),
-              patch.object(role_map, "is_role_map_host", return_value=True)):
+              patch.object(role_map, "is_role_map_host", return_value=True),
+              patch.object(set_model, "_account_process_home", return_value=self.root / f".{pin}"),
+              patch.object(accounts, "codex_home_label", side_effect=accounts.claude_config_label)):
             accounts_file = worker_names.accounts_config_file()
             accounts_file.parent.mkdir(parents=True, exist_ok=True)
             _ = accounts_file.write_text('{"workers":"codex2"}\n')
             groups_file = role_map.groups_file()
             groups_file.parent.mkdir(parents=True, exist_ok=True)
             _ = groups_file.write_text('{"producers":"claude2"}\n')
+            set_fixture_test_route(claude="claude3", codex="codex3")
             self.assertTrue(moves.pin_member(member.id, group, pin, test_pin=True, action=moves.MemberPinAction.ROLLBACK))
             request = ("producers", "--member", member.id, "--remove-override", "--request-id", name)
             preview = self.profile_preview(*request, "--dry-run", members=(member,))
@@ -2059,8 +2114,8 @@ unit.director=flex
             saved = self.registry.read_text()
             self.assertEqual(models_registry.parse_registry(saved), models_registry.parse_registry(base + other))
             self.assertEqual(FakeHerdr.calls, before)
-            code, _out, error = self.invoke(*submit, panes=(pane,))
-        self.assertEqual(code, 0, error)
+            code, output, error = self.invoke(*submit, panes=(pane,))
+        self.assertEqual(code, 0, output + error)
         self.assertEqual(self.registry.read_text(), saved)
         self.assertEqual(FakeHerdr.calls[len(before):],
                          [(name, member.current_session, command) for command in commands])
@@ -2307,6 +2362,7 @@ class AccountProfileRetryTests(unittest.TestCase):
         _ = staff.set_hold(worker.id, staff.Paused(at, "", "Fixture pause."))
         role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude2", "Fixture account.", at))
         self.assertTrue(moves.pin_member(worker.id, "showrunners", "claude1", test_pin=True))
+        set_fixture_test_route(claude="claude2")
         scope = set_model.ProfileMoveScope("worker", worker.id)
         target = set_model.ProfileMoveTarget("opus", "medium", "claude2")
         request = "paused-profile-publication-fixture"
@@ -2353,11 +2409,13 @@ class AccountProfileRetryTests(unittest.TestCase):
         fixture.world.processes[source_pid].environment["CLAUDE_CONFIG_DIR"] = str(source)
         at = datetime.now(timezone.utc).isoformat()
         role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude1", "Fixture group.", at))
+        set_fixture_test_route(claude="claude2")
         authority_store = moves.store_file()
         serve = WorkerGroupAdmissionTests().use_pane_peer(fixture)
         finishes: list[tuple[str, ...]] = []
 
-        def send(arguments: tuple[str, ...]) -> str:
+        def send(arguments: tuple[str, ...], *, record_timeout: bool = True) -> str:
+            del record_timeout
             if arguments[:2] == ("member-move-claim", "finish"):
                 finishes.append(arguments)
                 if len(finishes) == 1:

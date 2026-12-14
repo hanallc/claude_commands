@@ -808,8 +808,16 @@ class RoleMapTests(unittest.TestCase):
             self.assertEqual(json.loads(role_map.encode_role_map(role_map.decode_role_map(json.dumps(document)))), document)
 
         for test in (None, {"claude": "codex9"}, {"codex": 9}, {"codex": "codex0"}):
-            with self.subTest(test=test), self.assertRaisesRegex(ValueError, r"invalid .*test account"):
-                _ = role_map.decode_role_map(json.dumps({**original, "test": test}))
+            with self.subTest(test=test), redirect_stderr(io.StringIO()) as errors:
+                decoded = role_map.decode_role_map_strict(json.dumps({**original, "test": test}))
+                self.assertEqual(decoded, legacy)
+                self.assertIn("accounts: anomaly: invalid", errors.getvalue())
+        path = self.home / ".local/state/accounts/groups.json"
+        self.seed(self.home, groups={"units": "claude2"}, workers="codex2")
+        _ = path.write_text('{"units":"claude2","test":null}')
+        with patch.object(role_map, "is_role_map_host", return_value=True), redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(role_map.read_authoritative_role_map(), legacy)
+        self.assertIn("invalid test account route", errors.getvalue())
 
     def test_live_resume_does_not_send_a_pin_request_to_the_authority(self) -> None:
         identity = staff.StaffId(str(uuid4()))

@@ -51,16 +51,18 @@ def document_job_profile(role: staff.DocumentJobRole, name: str, *, explicit_ast
 
 
 def document_job_launch_options(job: astra_work.DocumentJob, folder: Path) -> tuple[dict[str, str], list[str]]:
+    _, environment, arguments = _document_job_launch(job, folder)
+    return environment, arguments
+
+
+def _document_job_launch(job: astra_work.DocumentJob, folder: Path) -> tuple[astra_work.JobProfile, dict[str, str], list[str]]:
     from scripts.agents import member_launch
     from scripts.hooks import codex_hooks
-    from scripts.whoami.note_file import NumberedAccountLabel, parse_account_label
 
     profile = job.profile
-    choice = parse_account_label(profile.account)
-    if not isinstance(choice, NumberedAccountLabel) or choice.tool != profile.family:
-        raise ValueError("The saved document job account cannot run its native family.")
-    configured = member_launch.ConfiguredLaunch(choice, member_launch.ModelId(profile.model),
-                                                 member_launch.Effort(profile.effort))
+    settings = models_registry.LaunchSettings(profile.family, profile.model, profile.effort, profile.service_tier)
+    configured = member_launch.document_job_account(settings)
+    profile = replace(profile, account=configured.account.label)
     selected = accounts.configured_launch_account(configured)
     home = (selected.dir if isinstance(selected, accounts.NamedAccount) else selected.home).resolve()
     checkout = Path(job.brief.checkout)
@@ -68,7 +70,6 @@ def document_job_launch_options(job: astra_work.DocumentJob, folder: Path) -> tu
         hook = codex_hooks.document_job_hooks(folder, home, checkout, profile.family)
     except codex_hooks.HookError as error:
         raise ValueError(str(error)) from error
-    settings = models_registry.LaunchSettings(profile.family, profile.model, profile.effort, profile.service_tier)
     if profile.family == "claude":
         key = "CLAUDE_CONFIG_DIR"
         tools = "Read,Grep,Glob,Edit,Write" if job.brief.role == "designer" else worker_panes.CLAUDE_REVIEW_TOOLS
@@ -94,7 +95,7 @@ def document_job_launch_options(job: astra_work.DocumentJob, folder: Path) -> tu
             options.extend(("-c", f"model_instructions_file={json.dumps(str(context_path))}"))
         arguments = member_launch.codex_command(options, settings=settings, sandbox=sandbox,
                                                   trust_folder=checkout).arguments
-    return {key: str(home), member_launch.DOCUMENT_JOB_ENV: str(folder)}, arguments
+    return profile, {key: str(home), member_launch.DOCUMENT_JOB_ENV: str(folder)}, arguments
 
 
 def verify_document_job_policy(job: astra_work.DocumentJob, folder: Path, account_home: str, environment: dict[str, str],
@@ -206,7 +207,7 @@ def start_document_job(folder: Path, caller: staff.StaffRow) -> astra_work.Docum
             for revision in job.brief.documents:
                 if astra_work.job_input_revision(checkout, folder, revision.path) != revision:
                     raise ValueError("A document revision changed before launch.")
-            environment, arguments = document_job_launch_options(job, folder)
+            profile, environment, arguments = _document_job_launch(job, folder)
             prepared = herdr.prepare_agent_environment(str(checkout), environment)
             if isinstance(prepared, nix_env.Refused):
                 raise ValueError(str(prepared))
@@ -219,7 +220,7 @@ def start_document_job(folder: Path, caller: staff.StaffRow) -> astra_work.Docum
             account_key = "CODEX_HOME" if job.profile.family == "codex" else "CLAUDE_CONFIG_DIR"
             attempt = astra_work.JobLaunchUnproved(remote.local_machine(), datetime.now(timezone.utc).isoformat(),
                                                   client.session, environment[account_key])
-            job = replace(job, launch=attempt)
+            job = replace(job, profile=profile, launch=attempt)
             pending = _job_pending_path(job.id)
             pending.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             atomic_file.write_text_atomic(pending, str(folder) + "\n", new_file_mode=0o600)

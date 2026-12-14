@@ -207,10 +207,12 @@ def account_directory(selected: ClaudeLaunchAccount) -> Path:
 
 
 def account_for_launch(child: ProductionDocument, resume: str | None, target: str = "", config_dir: str = "") -> ClaudeLaunchAccount:
-    """Every launch uses the configured showrunners account, including resumes."""
-    _ = child
+    """Select the account for a new or resumed showrunner."""
     from scripts.accounts import accounts
     try:
+        if development_roles.is_test_role(child.name):
+            return accounts.account_for_group_launch("showrunner", resume=bool(resume),
+                                                     target=target, config_dir=config_dir, test_role=True)
         return accounts.account_for_group_launch("showrunner", resume=bool(resume),
                                                  target=target, config_dir=config_dir)
     except accounts.AccountsError as error:
@@ -431,7 +433,9 @@ def _main(argv: list[str]) -> int:
         if family == "codex":
             if cast(str, args.config_dir):
                 raise Refusal("a Codex showrunner uses the numbered workers account")
-            codex_account = accounts.select_unit_codex_account(cast(str, args.account))
+            target = cast(str, args.account)
+            codex_account = (accounts.select_unit_codex_account(target, test_role=True)
+                             if development_roles.is_test_role(child.name) else accounts.select_unit_codex_account(target))
             selected = accounts.CodexWorkersAccount(codex_account.label, codex_account.home)
             home = selected.home
         else:

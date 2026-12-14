@@ -192,15 +192,20 @@ def _pin_selection(path: Path, groups: dict[str, object], group: role_map.Role) 
 
 
 def _local_member_pin(staff_id: staff.StaffId, group: role_map.Role, *,
-                      test_pin: bool) -> NumberedAccountLabel | FollowMemberGroup:
+                      test_pin: bool, test_role: bool) -> NumberedAccountLabel | FollowMemberGroup:
     path = role_map.groups_file()
     group_map = _member_pin_document(path)
-    if test_pin:
+    if test_pin and test_role:
         account = role_map.test_accounts(group_map).account(_pin_family(group))
         if staff_id in _member_pins(path, group_map, _PAUSED_PROFILE_PINS):
             raise ValueError(PAUSED_PROFILE_PUBLICATION_PENDING)
         return account
     pin = _member_pins(path, group_map, role_map.LIVE_MEMBER_PINS).get(staff_id)
+    if test_pin:
+        if staff_id in _member_pins(path, group_map, _PAUSED_PROFILE_PINS):
+            raise ValueError(PAUSED_PROFILE_PUBLICATION_PENDING)
+        test_pins = _member_pins(path, group_map, role_map.TEST_MEMBER_PINS)
+        pin = role_map.member_family_pins(test_pins.get(staff_id, pin)).get(_pin_family(group))
     if not isinstance(pin, dict):
         return FollowMemberGroup()
     fields = cast(dict[str, object], pin)
@@ -240,25 +245,29 @@ def development_pin_command_unsupported(error: role_map.RemoteCommandRefused) ->
 
 
 def member_pin(staff_id: staff.StaffId, group: role_map.Role, *,
-               test_pin: bool) -> NumberedAccountLabel | FollowMemberGroup:
+               test_pin: bool, test_role: bool = True) -> NumberedAccountLabel | FollowMemberGroup:
     """Read the pin while its group selection is current."""
     launch = _move_launch_account.get()
     if launch is not None and (staff_id, group) == (launch.member, launch.group):
         return launch.account
     if role_map.is_role_map_host():
-        return _local_member_pin(staff_id, group, test_pin=test_pin)
+        return _local_member_pin(staff_id, group, test_pin=test_pin, test_role=test_role)
     arguments = ("member-pin-read", staff_id, group)
     if test_pin:
-        account = test_member_account(group)
+        account = test_member_account(group) if test_role else None
         try:
             result = role_map.ssh_role_map((*arguments, "test-role")).strip()
         except role_map.RemoteCommandRefused as error:
             if not development_pin_command_unsupported(error):
                 raise
+            if account is not None:
+                return account
+        else:
+            if account is None:
+                return _pin_label(result, group) if result else FollowMemberGroup()
+            if result and result != account.label:
+                raise role_map.RoleAccountUnavailable(f"{result}: the {account.tool} test account is {account.label}")
             return account
-        if result and result != account.label:
-            raise role_map.RoleAccountUnavailable(f"{result}: the {account.tool} test account is {account.label}")
-        return account
     result = role_map.ssh_role_map(arguments).strip()
     return _pin_label(result, group) if result else FollowMemberGroup()
 
@@ -300,7 +309,7 @@ def pin_member(staff_id: staff.StaffId, group: role_map.Role, target: str, *, te
         return True
     with _member_selection_lock() as path:
         group_map = _member_pin_document(path)
-        live_pins = {} if test_pin else _member_pins(path, group_map, role_map.LIVE_MEMBER_PINS)
+        live_pins = _member_pins(path, group_map, role_map.LIVE_MEMBER_PINS)
         selection = (_test_pin_selection(group_map, group, requested=label) if test_pin
                      else _pin_selection(path, group_map, group))
         if expected_revision and _pin_revision(selection) != expected_revision:
@@ -319,6 +328,9 @@ def pin_member(staff_id: staff.StaffId, group: role_map.Role, target: str, *, te
                                   **({"profile": True} if action is MemberPinAction.PROFILE else {})}
             test_pins[staff_id] = family_pins
             group_map[role_map.TEST_MEMBER_PINS] = test_pins
+            if staff_id in live_pins:
+                del live_pins[staff_id]
+                group_map[role_map.LIVE_MEMBER_PINS] = live_pins
         else:
             if clear:
                 if staff_id not in live_pins:
@@ -431,17 +443,37 @@ def expire_test_group_pins(group: role_map.ClaudeGroup, selection_id: str, membe
             write_text_atomic(path, json.dumps(group_map, sort_keys=True) + "\n")
 
 
-def member_move_revision(group: role_map.Role, *, member: str, target: str = "") -> str:
-    """Read a test selection revision from its authority."""
+def member_move_revision(group: role_map.Role, *, member: str, target: str = "", test_role: bool = True) -> str:
+    """Read a member selection revision from its authority."""
+    if not test_role and group == "workers" and member and target and _profile_switch_owns_account(staff.StaffId(member), target):
+        target = ""
     if not role_map.is_role_map_host():
         arguments = ("member-pin-read", member, group, "test-role", "revision")
         return role_map.ssh_role_map((*arguments, target) if target else arguments).strip()
     with _member_selection_lock() as path:
         group_map = _member_pin_document(path)
-        selection = _test_pin_selection(group_map, group)
+        selection = _test_pin_selection(group_map, group) if test_role else _pin_selection(path, group_map, group)
         if target and selection.label != target:
-            return ""
+            if test_role or not _test_member_pin_matches(path, group_map, member, selection, target):
+                return ""
         return _pin_revision(selection)
+
+
+def _test_member_pin_matches(path: Path, group_map: dict[str, object], member: str,
+                             selection: MemberPinSelection, target: str) -> bool:
+    pins = _member_pins(path, group_map, role_map.TEST_MEMBER_PINS)
+    raw = role_map.member_family_pins(pins.get(member)).get(_pin_family(selection.role))
+    if not isinstance(raw, dict):
+        return False
+    pin = cast(dict[str, object], raw)
+    return (pin.get("profile") is True
+            and (pin.get("group"), pin.get("selection"), pin.get("label")) == (selection.role, selection.revision, target))
+
+
+def _profile_switch_owns_account(member: staff.StaffId, target: str) -> bool:
+    claim = read_member_move_claims(member).admitted
+    return (isinstance(claim, MemberMoveClaim) and claim.request.driver is ProfileFamilyMove.SWITCH
+            and claim.request.account == target)
 
 
 @contextmanager

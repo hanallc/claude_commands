@@ -11990,6 +11990,10 @@ class PaneWorkerMoveLaunchTests(unittest.TestCase):
             with self.subTest(role=role), ExitStack() as scope:
                 fixture = set_up_fixture(scope.callback, PaneWorkerMoveTests())
                 name = f"i1716-00e4a339-6-{role}-move"
+                path = role_map.groups_file()
+                selections = cast(dict[str, object], json.loads(path.read_text()))
+                selections["test"] = {"claude": "claude2"}
+                _ = path.write_text(json.dumps(selections))
                 identity = staff.native_id(fixture_runtime_id(name))
                 claim = staff.DesignWorkerClaim(identity, role)
                 row = staff.ensure_worker(identity, name, fixture.owner.id, design_claim=claim)
@@ -13085,6 +13089,9 @@ class PickerTests(unittest.TestCase):
         record = staff.StaffSnapshot((worker,))
         self.assert_picked("codex3", tool="codex", exclude=frozenset({"codex1"}))
         accounts.set_role("workers", "codex2")
+        path = role_map.groups_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.write_text('{"test":{"codex":"codex2"}}')
         self.assertEqual(moves.member_move_revision("workers", member=worker.id, target="codex3"), "")
         target = accounts.quota_recovery_target(worker, record, "codex", "codex1", self.now)
         assert isinstance(target, accounts.PickedAccount)
@@ -13092,6 +13099,33 @@ class PickerTests(unittest.TestCase):
         self.reading("Codex", "workers@example.invalid", 0, 3)
         self.assertIsInstance(accounts.quota_recovery_target(worker, record, "codex", "codex1", self.now),
                               accounts.NoAccountWithRoom)
+
+    def test_live_worker_recovery_uses_its_legacy_pin_and_current_revision(self) -> None:
+        self.codex("codex2", "workers@example.invalid")
+        self.reading("Codex", "workers@example.invalid", 20, 3)
+        identity = staff.StaffId("01a145de-ed00-7000-8000-000000000001")
+        row = staff.StaffRow(identity, "worker", "fixture-worker", staff.STAFF_ROOT, current_session=identity)
+        record = staff.StaffSnapshot((row,))
+        role_map.write_role_map(role_map.RoleMapChange("workers", "codex3", "Fixture selection.", self.now.isoformat()))
+        path = role_map.groups_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        revision_line = (path.parent / "roles.jsonl").read_text().splitlines()[-1]
+        pin = {"group": "workers", "selection": {"label": "codex3", "revision": revision_line},
+               "label": "codex2", "profile": True}
+        _ = path.write_text(json.dumps({"test_member_pins": {identity: {"codex": pin}}}))
+        with patch.object(moves, "member_move_revision", wraps=moves.member_move_revision) as revision:
+            selected = accounts.quota_recovery_target(row, record, "codex", "codex1", self.now)
+            assert isinstance(selected, accounts.PickedAccount)
+            self.assertEqual(selected.label, "codex2")
+            revision.assert_called_once_with("workers", member=identity, target="codex2", test_role=False)
+        with patch.object(moves, "member_move_revision", return_value=""):
+            self.assertIsInstance(accounts.quota_recovery_target(row, record, "codex", "codex1", self.now),
+                                  accounts.NoAccountWithRoom)
+        path.unlink()
+        with patch.object(moves, "member_move_revision", return_value="") as revision:
+            self.assertIsInstance(accounts.quota_recovery_target(row, record, "codex", "codex1", self.now),
+                                  accounts.NoAccountWithRoom)
+        revision.assert_called_once_with("workers", member=identity, target="codex3", test_role=False)
 
     def test_quota_stop_checks_the_admitted_claim_for_the_current_session(self) -> None:
         _ = self.enterContext(isolated_staff_file(self.home / "staff.jsonl", {}, private_model_config=True))
@@ -13149,6 +13183,9 @@ class PickerTests(unittest.TestCase):
         unit = staff.StaffRow(identity, "unit", "i1716-fixture-1-director", staff.STAFF_ROOT,
                              current_session=identity)
         record = staff.StaffSnapshot((unit,))
+        path = role_map.groups_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.write_text('{"test":{"claude":"claude1"}}')
         self.assertTrue(moves.pin_member(unit.id, "units", "claude1", test_pin=True))
         self.store_fable("claude1", 0)
         self.assertTrue(accounts.account_quota_available("claude", "claude1", accounts.account_dir("claude1"), self.now))

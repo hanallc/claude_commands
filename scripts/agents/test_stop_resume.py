@@ -2783,6 +2783,8 @@ class StopResumeTests(unittest.TestCase):
         )
         for name, default, named, bound in cases:
             with self.subTest(producer=name):
+                if bound:
+                    self.set_test_accounts()
                 _ = write_registry(registry, {"producer_defaults": {"model": default},
                     "roles": {f"producer.{name}.model": named}}, update=True)
                 row = staff.StaffRow(staff.StaffId(f"{name}-owner"), "producer", name, staff.STAFF_ROOT,
@@ -3424,9 +3426,10 @@ class StopResumeTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         configuration = self.root / "configuration"
+        profile_switch = self.id().rsplit(".", 1)[-1] in PROFILE_SWITCH_TESTS
         if self.configuration is not None:
             self.configuration.copy_to(configuration)
-        elif self.id().rsplit(".", 1)[-1] in PROFILE_SWITCH_TESTS:
+        elif profile_switch:
             profile_switch_configuration().copy_to(configuration)
         elif write_config_fixture is WRITE_CONFIG_FIXTURE and write_machine_config is WRITE_MACHINE_CONFIG:
             stop_resume_configuration().copy_to(configuration)
@@ -3459,6 +3462,8 @@ class StopResumeTests(unittest.TestCase):
         _ = self.enterContext(patch.object(send, "STATE", self.root / "state/message"))
         self.assertTrue(moves.store_file().is_relative_to(self.root))
         write_staff_launch_accounts(self.root, claude="claude3")
+        if profile_switch:
+            self.set_test_accounts()
         for label in ("claude2", "claude3", "claude4"):
             login = f"{label}@example.invalid"
             create_staff_launch_claude_account(label, login)
@@ -3542,6 +3547,12 @@ class StopResumeTests(unittest.TestCase):
     def select_launch_account(self, role: role_map.Role, label: str) -> None:
         role_map.write_role_map(role_map.RoleMapChange(role, label, "fixture selection",
                                                       datetime.now(timezone.utc).isoformat()))
+
+    def set_test_accounts(self, *, claude: str = "claude3") -> None:
+        path = role_map.groups_file()
+        groups = cast(dict[str, object], json.loads(path.read_text()))
+        groups["test"] = {"claude": claude, "codex": "codex1"}
+        atomic_file.write_text_atomic(path, json.dumps(groups))
 
     def process_account(self, _pid: int) -> account.ConfiguredClaudeFolder:
         return account.ConfiguredClaudeFolder(self.root / (".claude4" if self.launched else ".claude3"))
@@ -4138,8 +4149,9 @@ class StopResumeTests(unittest.TestCase):
             self.assert_prompt_cancellation_requested(log, row)
             return ""
         self.start.side_effect = start_after_request
-        self.assertEqual(stop_resume.move("alpha", "claude4", why="limit"),
-                         stop_resume.ClaudeUp("019b3a40-4250-7000-8000-000000000102", "w1:p2", "claude4"))
+        with patch.object(moves, "test_member_account", side_effect=AssertionError("A live move read test accounts.")):
+            self.assertEqual(stop_resume.move("alpha", "claude4", why="limit"),
+                             stop_resume.ClaudeUp("019b3a40-4250-7000-8000-000000000102", "w1:p2", "claude4"))
         self.assert_prompt_cancellation_requested(log, row)
 
     def test_failed_prompt_retirement_stays_requested_until_the_watcher_confirms_it(self) -> None:
@@ -4346,6 +4358,7 @@ class StopResumeTests(unittest.TestCase):
                              worktree=staff.PresentWorktree(remote.local_machine(), self.root))
         paused = staff.pause(row.id, "Fixture pause.")
         groups = self.root / "groups.json"
+        atomic_file.write_text_atomic(groups, '{"test":{"claude":"claude3"}}')
         operation = "a" * 32
         running = stop_resume.ClaudeUp(row.current_session, self.entry["pane_id"], "claude3")
         with (patch.object(role_map, "is_role_map_host", return_value=True),
@@ -4933,6 +4946,7 @@ class StopResumeTests(unittest.TestCase):
         self.check_retry_exports_saved_switch(stop_resume.ProfileSwitchStep.DESTINATION_PROVED)
 
     def test_deferred_profile_switch_recovers_from_stopped_and_removes_the_old_journal(self) -> None:
+        self.set_test_accounts()
         name = "i1716-gomez-15-deferred-switch"
         machine = remote.local_machine()
         member = fixture_member("producer", name=name, worktree=staff.PresentWorktree(machine, self.root))
@@ -5503,6 +5517,7 @@ class StopResumeTests(unittest.TestCase):
     def check_profile_source_recovery(self, failure: str) -> None:
         from scripts.lib.conf_fixture import APPROVED_MODEL_PROFILES
 
+        self.set_test_accounts()
         member = fixture_member("producer", name=f"i1716-gomez-8-rollback-{failure}",
                                 worktree=staff.PresentWorktree(remote.local_machine(), self.root))
         home = staff.SessionHome(self.root / ".claude3")
@@ -5730,6 +5745,7 @@ class StopResumeTests(unittest.TestCase):
         if failure == "account-mismatch":
             role_map.write_role_map(role_map.RoleMapChange("producers", "claude3", "Fixture account selection.",
                                                          datetime.now(timezone.utc).isoformat()))
+            self.set_test_accounts(claude="claude4")
             revision = moves.member_move_revision("producers", member=member.id)
             later_operation = sha256((member.name + "-later-account").encode()).hexdigest()[:32]
             account_move = moves.MemberMoveRequest(later_operation, revision, "claude4",

@@ -1204,6 +1204,8 @@ gpt-test=medium,high
         profile = astra_work.JobProfile("claude", "fable", "high", "", "claude1")
         job = astra_work.reserve_document_job(folder, brief, profile)
         with (patch.object(accounts, "claude_account_dir", return_value=home),
+              patch.object(role_map, "read_authoritative_role_map", return_value=role_map.RoleMap(
+                  role_map.StoredGroupSelections(), "", test=role_map.TestAccounts(claude="claude1"))),
               patch.object(codex_hooks, "document_job_hooks", return_value=folder / "job-settings.json")):
             environment, arguments = document_job.document_job_launch_options(job, folder)
 

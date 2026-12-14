@@ -2528,9 +2528,11 @@ def quota_recovery_target(row: staff.StaffRow, record: staff.StaffSnapshot, fami
     role = role_map.member_account_role(group, family)
     test_role = development_roles.is_test_role(row.name)
     codex_worker = family == "codex" and row.kind == "worker"
-    pin = moves.member_pin(row.id, role, test_pin=test_role)
+    pin = (moves.member_pin(row.id, role, test_pin=True) if test_role
+           else moves.member_pin(row.id, role, test_pin=True, test_role=False))
     if isinstance(pin, note_file.NumberedAccountLabel):
-        if pin.label == source or (codex_worker and not test_role and read_role_map(fresh=True).workers != pin.label):
+        if pin.label == source or (codex_worker and not test_role
+                                   and not moves.member_move_revision(role, member=row.id, target=pin.label, test_role=False)):
             return NoAccountWithRoom(NoResetKnown(), ())
         _ = check_profile_switch_account(family, pin.label)
         only = pin.label
@@ -2544,7 +2546,7 @@ def quota_recovery_target(row: staff.StaffRow, record: staff.StaffSnapshot, fami
         only = ""
         if codex_worker:
             if (not isinstance(selected, str) or not _label_is(selected, "codex") or selected == source
-                    or read_role_map(fresh=True).workers != selected):
+                    or not moves.member_move_revision(role, member=row.id, target=selected, test_role=False)):
                 return NoAccountWithRoom(NoResetKnown(), ())
             only = selected
     model_family = refusals.UNKNOWN_FAMILY
@@ -3139,12 +3141,17 @@ def prepare_claude_launch(label: str, *, resume: bool, starts_session: bool = Tr
 
 def account_for_group_launch(role: Literal["unit", "showrunner"], *, resume: bool,
                              target: str = "", config_dir: str = "", source_fallback: bool = False,
-                             prepare: bool = True) -> ClaudeLaunchAccount:
+                             prepare: bool = True, test_role: bool = False) -> ClaudeLaunchAccount:
     """Resolve the group account or the source account of a moved unit."""
     if source_fallback:
         if role != "unit" or not resume or not target or config_dir:
             raise AccountsError("a source fallback needs a unit restore and its source account")
         selected = NamedAccount(target, claude_account_dir(target))
+    elif test_role:
+        group = "units" if role == "unit" else "showrunners"
+        label = profile_preview_account(read_authoritative_role_map(), "claude", group,
+                                        requested=target, test_role=True).label
+        selected = NamedAccount(label, claude_account_dir(label))
     else:
         selected = role_account(role)
     label = selected.label

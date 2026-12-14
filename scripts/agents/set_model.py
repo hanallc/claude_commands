@@ -690,19 +690,29 @@ def _profile_preview(request: ModelRequest, role: Role, owner: models_registry.P
                      key: str, source: str,
                      configuration: models_registry.RegistryEditBase, *, preserved_account: str = "",
                      actual_account: str = "", pilot: bool = False, scheduled: bool = False,
-                     saved_preview: ModelPreview | None = None) -> ModelPreview:
+                     saved_preview: ModelPreview | None = None, test_scope: bool = False) -> ModelPreview:
     """Resolve the requested profile and account against frozen inputs."""
     ad_hoc = request.role in DESIGN_TASKS.values()
+    test_role = test_scope or (isinstance(owner, models_registry.EnrolledProfileOwner) and is_test_role(owner.name))
     account, reason, account_revision = "", "", ""
     if not ad_hoc:
         group: role_map.ClaudeGroup = (
             "units" if role.kind == "unit" else "producers" if role.kind == "producer" else "showrunners")
         try:
             routes = accounts.read_authoritative_role_map()
+            if not test_role:
+                routes = replace(routes, test=role_map.TestAccounts())
             account_revision = role_map.encode_role_map(replace(routes, upcoming_moves=()))
             before_family = saved_preview["actual_profile"]["family"] if saved_preview is not None else actual.settings.kind
             destination = _settings_from_profile(saved_preview["profile"]) if saved_preview is not None else desired
-            if scheduled:
+            if test_role:
+                account = accounts.profile_preview_account(routes, desired.kind, group, requested=request.account,
+                                                           test_role=True).label
+                if scheduled:
+                    _ = accounts.scheduled_profile_destination(account, destination.kind)
+                elif pilot and request.account and before_family != destination.kind:
+                    _ = _pilot_profile_account(account, destination, configuration)
+            elif scheduled:
                 account = accounts.scheduled_profile_destination(request.account, destination.kind)
             elif pilot and request.account and before_family != destination.kind:
                 account = _pilot_profile_account(request.account, destination, configuration)
@@ -869,7 +879,7 @@ def _member_preview(row: staff.StaffRow, actual: models_registry.LaunchSettings,
     family = row.ownership.family if isinstance(row.ownership, staff.RecordedOwnership) else actual.kind
     before["family"] = family
     actual_account = preview.get("actual_account", "") or _profile_member_account(row, family)
-    keeps_account = family == target.kind and not preview["requested_account"]
+    keeps_account = not is_test_role(row.name) and family == target.kind and not preview["requested_account"]
     return ProfileMemberResult(member=row.name, owner=row.id,
                                account=(actual_account or preview["account"]) if keeps_account else preview["account"],
                                actual_profile=before, actual_account=actual_account,
@@ -952,12 +962,13 @@ def _prepare_profile_move(selection: ProfileMoveScope, desired: ProfileMoveTarge
     native_family = (enrolled.ownership.family if enrolled is not None and
                      isinstance(enrolled.ownership, staff.RecordedOwnership) else actual.settings.kind)
     actual_account = _profile_member_account(enrolled, native_family) if enrolled is not None else ""
-    pin = _profile_removal_pin(enrolled, target.kind) if remove_override and enrolled is not None else ""
+    pin = (_profile_removal_pin(enrolled, target.kind) if remove_override and enrolled is not None
+           and not is_test_role(enrolled.name) else "")
     if not pin and not account and native_family == target.kind:
         pin = actual_account
     preview = _profile_preview(request, role, owner, actual, target, key, source, configuration,
                                preserved_account=pin, actual_account=actual_account, pilot=pilot, scheduled=scheduled,
-                               saved_preview=saved_preview)
+                               saved_preview=saved_preview, test_scope=group_scope and not pilot_role)
     if remove_override:
         preview["preview_id"] = _removal_binding(request, owner, configuration, key) + preview["preview_id"]
     members: list[PreparedProfileMember] = []
@@ -977,9 +988,9 @@ def _prepare_profile_move(selection: ProfileMoveScope, desired: ProfileMoveTarge
                 continue
             member_edit = models_registry.prepare_profile_edit(member_role, member_owner, "", configuration,
                 models_registry.role_profile(target.kind, model, effort))
-            result = _member_preview(row, current.settings, member_edit.result.settings, preview)
-            if pilot_role and not account and result["actual_profile"]["family"] == target.kind and result["account"]:
-                result.update(eligible=True, reason="")
+            member_preview = (_profile_preview(request, role, member_owner, current, member_edit.result.settings,
+                                               key, source, configuration, test_scope=True) if pilot_role else preview)
+            result = _member_preview(row, current.settings, member_edit.result.settings, member_preview)
             members.append(PreparedProfileMember(row, member_edit, member_role, result))
         if members:
             binding = [(item.result, _preview_key(item.edit.key, role_first, approved),
@@ -1088,10 +1099,9 @@ def _preview_account_move(scope: ProfileMoveScope, target: ProfileMoveTarget, re
     family: staff.NativeFamily = "codex" if target.account.startswith("codex") else "claude"
     reason = ""
     try:
+        _ = accounts.profile_preview_account(accounts.read_authoritative_role_map(), family, "units",
+                                             requested=target.account, test_role=True)
         _ = accounts.check_profile_switch_account(family, target.account)
-        if family == "codex":
-            _ = accounts.profile_preview_account(accounts.read_authoritative_role_map(), family, "units",
-                                                 requested=target.account)
     except (accounts.AccountsError, ValueError) as error:
         reason = str(error)
     members: list[ProfileMemberResult] = []
@@ -1347,7 +1357,7 @@ def _save_pilot_role_default(prepared: PreparedProfileMove, target: ProfileMoveT
 
 def _profile_removal_pin(row: staff.StaffRow, family: staff.NativeFamily) -> str:
     group = role_map.member_account_role(moves.member_group(row), family)
-    pin = moves.member_pin(row.id, group, test_pin=True)
+    pin = moves.member_pin(row.id, group, test_pin=True, test_role=is_test_role(row.name))
     return "" if isinstance(pin, moves.FollowMemberGroup) else pin.label
 
 
@@ -1359,6 +1369,10 @@ def _verify_switch_profile(member: PreparedProfileMember, expected: ProfileMembe
     current = models_registry.resolve_owned_profile(owner, configuration)
     if _profile_values(current.settings) != expected["profile"] or current.key != source:
         raise ValueError("the destination profile changed before the stop")
+    if is_test_role(member.row.name):
+        _ = accounts.profile_preview_account(accounts.read_authoritative_role_map(), current.settings.kind,
+            moves.member_group(member.row), requested=expected["account"], test_role=True)
+        return
     pin = _profile_removal_pin(member.row, current.settings.kind) if remove_override else ""
     if pin:
         if pin != expected["account"]:

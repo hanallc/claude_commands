@@ -12,7 +12,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from scripts.astra import astra_work
-from scripts.accounts import accounts
+from scripts.accounts import accounts, role_map
 from scripts.agents import member_launch
 from scripts.direct import assign
 from scripts.herdr import herdr, turn_end, worker_panes
@@ -120,6 +120,7 @@ class DocumentJobCleanupTests(StaffTestCase):
         brief = astra_work.DocumentBrief(parent.id, "startup-exit", "reviewer", "", str(checkout), "Review.", (), ())
         _ = staff.reserve_document_job_host(parent, job_id, brief.digest, "natedev")
         profile = astra_work.JobProfile("claude", "opus", "high", "", "claude1")
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(showrunners="claude1"), "codex2")
         pane: herdr.PaneIdentity = {"pane_id": "w1:p0", "workspace_id": "w1", "session_id": parent.current_session}
         failure = herdr.AgentNotStarted(str(herdr.AgentExited("fixture-herdr", "w1:p1")))
         selected = self.root / "account"
@@ -133,7 +134,8 @@ class DocumentJobCleanupTests(StaffTestCase):
 
         with (patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p0", "USAGE_STATE_DIR": str(self.root / "usage")}),
               patch.object(document_job, "document_job_profile", return_value=profile),
-              patch.object(accounts, "configured_launch_account", return_value=accounts.NamedAccount("claude1", selected)),
+              patch.object(role_map, "read_authoritative_role_map", return_value=routes) as read,
+              patch.object(accounts, "configured_launch_account", return_value=accounts.NamedAccount("claude9", selected)) as choose,
               patch.object(codex_hooks, "document_job_hooks", return_value=folder / "job-settings.json"),
               patch.object(herdr, "prepare_agent_environment", side_effect=prepare),
               patch.object(herdr, "shared_session", return_value="fixture-herdr"),
@@ -144,7 +146,15 @@ class DocumentJobCleanupTests(StaffTestCase):
               patch.object(collect, "write_job_usage", wraps=collect.write_job_usage) as write_usage,
               patch.object(document_job, "_deliver_document_job_notice", return_value=True) as notice,
               patch.object(herdr, "launch_prepared_agent", return_value=herdr.AgentLaunched("w1:p1", failure)) as launch):
-            first = document_job.open_document_job(folder, brief, parent)
+            with self.assertRaisesRegex(role_map.RoleAccountUnavailable, "missing claude test account"):
+                _ = document_job.open_document_job(folder, brief, parent)
+            launch.assert_not_called()
+            choose.assert_not_called()
+            read.return_value = replace(routes, test=role_map.TestAccounts(claude="claude9"))
+            first = document_job.start_document_job(folder, parent)
+            self.assertEqual(first.profile.account, "claude9")
+            configured = cast(member_launch.ConfiguredLaunch, choose.call_args.args[0])
+            self.assertEqual(configured.account.label, "claude9")
             prepared = cast(herdr.PreparedAgentEnvironment, launch.call_args.args[2])
             self.assertEqual(prepared.env["CLAUDE_CONFIG_DIR"], str(selected))
             self.assertEqual(prepared.env[member_launch.DOCUMENT_JOB_ENV], str(folder))

@@ -1774,7 +1774,7 @@ def bind_worker_launch(record: staff.StaffSnapshot, owner: staff.StaffRow, name:
             settings = role_launch_settings(role, "assigned", configuration)
         if model_override is not None:
             settings = model_override(settings)
-        configured = _configured_worker_profile(row, settings)
+        configured = _configured_worker_profile(row, settings, name=name.value)
         if configured.account.tool != settings.kind:
             raise ValueError("the worker launch family changed")
         if isinstance(policy, UseRolePolicy):
@@ -1795,7 +1795,12 @@ def bind_worker_launch(record: staff.StaffSnapshot, owner: staff.StaffRow, name:
 
 def _configured_worker_profile(row: staff.StaffRow | None,
                                settings: models_registry.LaunchSettings, *,
-                               local_only: bool = False) -> member_launch.ConfiguredLaunch:
+                               local_only: bool = False, name: str = "") -> member_launch.ConfiguredLaunch:
+    if row is None and is_test_role(name):
+        group = "workers" if settings.kind == "codex" else "showrunners"
+        pin = moves.test_member_account(group)
+        return member_launch.ConfiguredLaunch(pin, member_launch.ModelId(settings.model),
+                                              member_launch.Effort(settings.effort))
     if row is not None:
         group = "workers" if settings.kind == "codex" else "showrunners"
         test_pin = development_roles.is_test_role(row.name)
@@ -2760,6 +2765,8 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
                          else models_registry.FRESH_LAUNCH_CONFIGURATION)
         if isinstance(binding, WorkerLaunchBinding):
             configured = binding.configured
+        elif row is None and is_test_role(name.value):
+            configured = _configured_worker_profile(row, policy.settings, name=name.value)
         elif row is not None and row.role == staff.KnownWorkerRole(role):
             configured = member_launch.configured_launch(row.id, worker_family=policy.settings.kind, configuration=configuration)
         else:

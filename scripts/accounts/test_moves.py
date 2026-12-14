@@ -715,7 +715,9 @@ class GroupMoveLockTests(unittest.TestCase):
             self.assertEqual(moves.member_pin(member, "workers", test_pin=True), note_file.NumberedAccountLabel("codex", 9))
             with self.assertRaisesRegex(role_map.RoleAccountUnavailable, "the claude test account is claude9"):
                 _ = moves.pin_member(member, "units", "claude2", test_pin=True, action=moves.MemberPinAction.ROLLBACK)
-            self.assertEqual(moves.member_pin(member, "units", test_pin=False), note_file.NumberedAccountLabel("claude", 2))
+            self.assertIsInstance(moves.member_pin(member, "units", test_pin=False), moves.FollowMemberGroup)
+            document = cast(dict[str, object], json.loads(path.read_text()))
+            self.assertEqual(document["member_pins"], {})
 
     def test_profile_pin_admits_its_codex_destination_without_changing_the_pool(self) -> None:
         member = staff.StaffId(fixture_runtime_id("i1716-fixture-director"))
@@ -2810,7 +2812,8 @@ class ProfileWorkerGroupTests(unittest.TestCase):
         scope = moves.ProfileMoveScope("worker", worker.id)
         target = moves.ProfileMoveTarget("opus", "medium", "claude2")
         nonce = "same-family-fixture"
-        route = role_map.RoleMap(role_map.StoredGroupSelections(showrunners="claude2"), "codex2")
+        route = role_map.RoleMap(role_map.StoredGroupSelections(showrunners="claude2"), "codex2",
+                                 test=role_map.TestAccounts(claude="claude2"))
         old_account = set_model.SessionResult(set_model.SessionState.CONFIRMED, account="claude1")
         new_account = replace(old_account, account="claude2")
         with (patch.object(accounts, "read_authoritative_role_map", return_value=route),

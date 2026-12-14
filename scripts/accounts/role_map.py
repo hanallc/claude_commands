@@ -201,13 +201,17 @@ def test_accounts(document: Mapping[str, object]) -> TestAccounts:
     if "test" not in document:
         return TestAccounts()
     raw = document["test"]
-    if not isinstance(raw, dict):
-        raise ValueError("invalid test account route")
-    fields = cast(dict[str, object], raw)
-    for family, label in fields.items():
-        if family not in ("claude", "codex") or not isinstance(label, str):
-            raise ValueError(f"invalid {family} test account")
-    return TestAccounts(cast(str | None, fields.get("claude")), cast(str | None, fields.get("codex")))
+    try:
+        if not isinstance(raw, dict):
+            raise ValueError("invalid test account route")
+        fields = cast(dict[str, object], raw)
+        for family, label in fields.items():
+            if family not in ("claude", "codex") or not isinstance(label, str):
+                raise ValueError(f"invalid {family} test account")
+        return TestAccounts(cast(str | None, fields.get("claude")), cast(str | None, fields.get("codex")))
+    except ValueError as error:
+        _report_anomaly(str(error))
+        return TestAccounts()
 
 
 @dataclass(frozen=True)
@@ -1069,7 +1073,7 @@ def _update_command_map(changes: Iterable[tuple[RoleMapChange, SelectionSource]]
                 workers = change.label
             else:
                 groups[change.role] = _stored_group_selection(change, source)
-        scope.value = replace(scope.value, groups=groups, workers=workers)
+        scope.value = RoleMap(groups, workers, scope.value.workers_claude, test=scope.value.test)
 
 
 def _write_workers_claude_route(change: WorkersClaudeRouteChange) -> None:

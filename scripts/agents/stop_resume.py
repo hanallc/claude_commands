@@ -6119,7 +6119,19 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
 
     with ThreadPoolExecutor(max_workers=len(selected)) as pool:
         if prepare is None:
-            start_stops(plans, pool)
+            if batch.intent is moves.ExplicitMoveTarget.REQUESTED_ACCOUNT:
+                live: dict[str, MoveStopTarget] = {}
+                test: dict[str, MoveStopTarget] = {}
+                for session, plan in plans.items():
+                    row = plan.member.staff_row(admitted_record)
+                    group = test if row is not None and is_test_role(row.name) else live
+                    group[session] = plan
+                if live:
+                    start_stops(live, pool)
+                if test:
+                    start_stops(test, pool)
+            else:
+                start_stops(plans, pool)
         else:
             for session in selected:
                 try:

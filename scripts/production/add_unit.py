@@ -1992,6 +1992,9 @@ def account_for_launch(request: RequestedUnitLaunch, target: str = "", config_di
             return accounts.NamedAccount(conversation.account, accounts.claude_account_dir(conversation.account))
         elif source_fallback:
             raise Refusal("--source-fallback requires a resumed session and its pane launch account")
+        if development_roles.is_test_role(request.unit_id):
+            return accounts.account_for_group_launch("unit", resume=isinstance(request.session, ResumedSession),
+                                                     target=target, config_dir=config_dir, test_role=True)
         return accounts.account_for_group_launch("unit", resume=isinstance(request.session, ResumedSession),
                                                  target=target, config_dir=config_dir, source_fallback=source_fallback)
     except accounts.AccountsError as error:
@@ -2381,7 +2384,8 @@ def _main(argv: list[str]) -> int:
                     raise Refusal("a Codex unit uses the numbered workers account")
                 if isinstance(request.session, ResumedSession) and isinstance(request.session.handoff, AttachRunningSession):
                     raise Refusal("a Codex unit uses --resume")
-                codex_account = accounts.select_unit_codex_account(target_account)
+                codex_account = (accounts.select_unit_codex_account(target_account, test_role=True) if test_role
+                                 else accounts.select_unit_codex_account(target_account))
                 if not isinstance(pilot, NoPilotLaunch):
                     check_pilot_codex_account(codex_account, preparation.profile.settings)
                 unit_account = accounts.CodexWorkersAccount(codex_account.label, codex_account.home)
@@ -2390,7 +2394,7 @@ def _main(argv: list[str]) -> int:
                 if target_dir or source_fallback:
                     raise Refusal("a pilot uses its numbered account")
                 label = accounts.profile_preview_account(accounts.read_authoritative_role_map(), "claude", "units",
-                                                         requested=target_account)
+                                                         requested=target_account, test_role=True)
                 unit_account = accounts.NamedAccount(label.label, accounts.claude_account_dir(label.label))
                 problems = accounts.check(unit_account.label)
                 if problems:
