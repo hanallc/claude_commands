@@ -9,12 +9,13 @@ Rule A: an ended session folder goes whole. The session ended when all of these 
 2. The folder record in .holds is readable and older than build_folders.conf folders.unused_days.
 3. No staff row has the record owner's id. An open pass belongs to a worker, which has a staff row.
 4. The recorded session does not run. Unknown counts as running.
-5. No process uses a path in the folder.
+5. No process of this user uses a path in the folder. Session folders belong to this user. As on /build, the scan
+   reads only this user's processes, and a process that it cannot read does not count (nate, Dec 14).
 6. Each Git repository in the folder has no work that is not on a remote. A bare repository keeps the folder.
 
 Rule B: in each other folder, only an old Cargo target of a clone goes, by the finished-build-folder rule.
 A clone is a folder one to removal_guard.SESSION_CLONE_DEPTH levels down that holds .git and Cargo.toml.
-Its target holds CACHEDIR.TAG. The target goes when no process uses the clone, no Cargo lock in it is held,
+Its target holds CACHEDIR.TAG. The target goes when no process uses the clone (rule 5 scan), no Cargo lock in it is held,
 and its last use is older than folders.unused_days. The last use is the newest mtime in the target or of its use
 stamp (finished_output.form_last_used, as on /build). No rule reads ctime. Large files and other output stay.
 
@@ -184,6 +185,12 @@ def path_use(uses: tmp_sweep.ProcessUsesKnown, path: Path) -> str:
                 "")
 
 
+def live_use(path: Path) -> str:
+    """The process of this user that uses the path, or why the scan failed. Unreadable processes do not count."""
+    uses = finished_output.user_process_uses(str(path))
+    return uses if isinstance(uses, str) else path_use(uses, path)
+
+
 def target_age(path: Path, cutoff: float) -> str | int:
     """The disk size of the target, or why it stays by its last use. Links are not followed."""
     if finished_output.form_last_used(path, 0.0) >= cutoff:
@@ -279,11 +286,10 @@ def session_rows(plan: removal_guard.RemovalList | removal_guard.ListMode, cutof
     folders = session_folders(root)
     if not folders:
         return rows
-    uses = tmp_sweep.process_uses_with_lsof(tmp_sweep.PROC_DIR, str(root) + os.sep)
-    if failure := tmp_sweep.removal_process_scan_failure(uses):
-        print(f"kept every session folder: {failure}")
+    uses = finished_output.user_process_uses(str(root) + os.sep)
+    if isinstance(uses, str):
+        print(f"kept every session folder: {uses}")
         return rows
-    assert isinstance(uses, tmp_sweep.ProcessUsesKnown)
     owners = SessionOwners.read()
     for folder in folders:
         ended = ended_folder(folder, owners, uses, cutoff)
@@ -323,7 +329,7 @@ def remove_ended_folder(folder: Path, cutoff: float) -> Removed | str:
             return SessionKeepReason.FOLDER_HELD.value
         if (reason := SessionOwners.read().keep(folder, cutoff)) is not None:
             return reason.value
-        if use := tmp_sweep.live_entry_use(folder):
+        if use := live_use(folder):
             return f"{SessionKeepReason.IN_USE.value} ({use})"
         size = folder_git_work(folder)
         if isinstance(size, str):
@@ -342,7 +348,7 @@ def remove_old_target(row: SessionTarget, cutoff: float) -> Removed | str:
         locks = finished_output.hold_idle_target(row.path, held)
         if isinstance(locks, str):
             return locks
-        if use := tmp_sweep.live_entry_use(row.clone):
+        if use := live_use(row.clone):
             return f"{SessionKeepReason.IN_USE.value} ({use})"
         size = target_age(row.path, cutoff)
         if isinstance(size, str):

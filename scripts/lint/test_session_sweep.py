@@ -36,6 +36,27 @@ import sys
 import time
 
 checkout, tools, hold, lock, proved = sys.argv[1:]
+# The sweep cannot read the fd folder of one process of this user, as it cannot read pid 1 on natedev.
+DENY = '''
+import errno
+import os
+import runpy
+import sys
+
+denied = f"/proc/{sys.argv.pop(1)}/fd"
+scandir = os.scandir
+
+
+def read(path=".", *arguments):
+    if os.fspath(path) == denied:
+        raise PermissionError(errno.EACCES, "the fixture denies access to the fd folder")
+    return scandir(path, *arguments)
+
+
+os.scandir = read
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+'''
 os.environ["PATH"] = tools + ":" + os.environ["PATH"]
 os.environ.update({"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_AUTHOR_NAME": "Proof",
                    "GIT_AUTHOR_EMAIL": "proof@example.invalid", "GIT_COMMITTER_NAME": "Proof",
@@ -104,6 +125,10 @@ for script, path in ((lock, holds / "live.lock"), (hold, root / "busy/clone"),
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     assert child.stdout.readline() == "ready\\n"
     holders.append(child)
+unreadable = subprocess.Popen([sys.executable, "-c", "import sys; print('ready', flush=True); sys.stdin.read()"],
+                              cwd="/", stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+assert unreadable.stdout.readline() == "ready\\n"
+holders.append(unreadable)
 python = str(Path(checkout) / "scripts/lib/py")
 
 
@@ -112,7 +137,7 @@ def run(*arguments):
 
 
 def sweep():
-    return run(str(Path(checkout) / "scripts/lint/sweep.py"), "--unused-folders")
+    return run("-c", DENY, str(unreadable.pid), str(Path(checkout) / "scripts/lint/sweep.py"), "--unused-folders")
 
 
 if proved == "proved":
@@ -159,6 +184,7 @@ class SessionSweepProofTests(unittest.TestCase):
         result = sandbox.python("-c", SESSION_PROOF, str(LINUX_CHECKOUT), str(Path(git).parent), HOLD, LOCK, proved)
         printed = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, printed)
+        self.assertNotIn("kept every session folder", printed)
         for folder, reason in KEPT_FOLDERS:
             self.assertIn(f"kept /session/{folder}: {reason}", printed)
         for folder, reason in KEPT_TARGETS:
