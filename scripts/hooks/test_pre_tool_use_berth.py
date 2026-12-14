@@ -261,6 +261,8 @@ class ClaudeBerthTests(unittest.TestCase):
             self.assertEqual(phase_reservation.main(args), 0)
         self.assertEqual(self.calls, [(["release", "r1", "--json"], base, None)])
         self.map_reservation(*former)
+        self.assertEqual(phase_reservation.read_phase_work_name(directory, base), former[1])
+        self.map_reservation(former[1], work_name.legacy_work_name("other-session", "37"))
         with self.assertRaisesRegex(phase_reservation.StateRefused, "several keys name reservation r1"):
             _ = phase_reservation.read_phase_work_name(directory, base)
 
