@@ -5514,10 +5514,13 @@ class StopResumeTests(unittest.TestCase):
             with self.subTest(failure=failure):
                 self.check_profile_source_recovery(failure)
 
-    def check_profile_source_recovery(self, failure: str) -> None:
+    def test_profile_switch_rolls_back_to_the_proved_live_account(self) -> None:
+        self.check_profile_source_recovery("start-refused", test_claude="claude9")
+
+    def check_profile_source_recovery(self, failure: str, *, test_claude: str = "claude3") -> None:
         from scripts.lib.conf_fixture import APPROVED_MODEL_PROFILES
 
-        self.set_test_accounts()
+        self.set_test_accounts(claude=test_claude)
         member = fixture_member("producer", name=f"i1716-gomez-8-rollback-{failure}",
                                 worktree=staff.PresentWorktree(remote.local_machine(), self.root))
         home = staff.SessionHome(self.root / ".claude3")
@@ -10747,6 +10750,37 @@ class MoveNowTests(unittest.TestCase):
     @staticmethod
     def up(name: str, target: str = "claude3") -> stop_resume.ClaudeUp:
         return stop_resume.ClaudeUp(name, "w1:p1", target)
+
+    def test_mixed_move_resumes_the_live_member_before_test_preflight(self) -> None:
+        live = staff.StaffId(str(uuid4()))
+        test = staff.StaffId(str(uuid4()))
+        record = staff.StaffSnapshot((
+            staff.StaffRow(live, "showrunner", "fixture-live", staff.STAFF_ROOT, current_session=live),
+            staff.StaffRow(test, "showrunner", "i1716-fixture-move", staff.STAFF_ROOT, current_session=test),
+        ))
+        resumed: list[str] = []
+
+        def resume(identity: str, target: str, *_args: object) -> stop_resume.ClaudeUp:
+            resumed.append(identity)
+            return self.up(identity, target)
+
+        def preflight(*_args: object, **_kwargs: object) -> Never:
+            self.assertEqual(resumed, [live])
+            raise role_map.RoleAccountUnavailable("missing claude test account")
+
+        with (staff.supplied_snapshot(record),
+              patch.object(stop_resume, "_move_now", new=REAL_MOVE_NOW),
+              patch.object(stop_resume, "_read_move_source", return_value=stop_resume.StoppedMoveSource()),
+              patch.object(stop_resume, "_record_launches"),
+              patch.object(stop_resume, "_stop", return_value=stop_resume.NotRunning(live)),
+              patch.object(stop_resume, "_resume_move", side_effect=resume),
+              patch.object(accounts, "check_move_target", return_value=accounts.MoveTargetReady(
+                  accounts.NamedAccount("claude3", self.root / ".claude3"))),
+              patch.object(moves, "test_member_account", side_effect=preflight) as check):
+            results = stop_resume.move_sessions([test, live], "claude3", why="fixture", cause="auto",
+                                                staff_members=(test, live), source_accounts={live: "claude2"})
+        self.assertEqual(results, [stop_resume.StopFailed(test, "missing claude test account"), self.up(live)])
+        check.assert_called_once_with("units", requested="claude3")
 
     def test_move_progress_records_the_order_and_each_result_before_the_batch_ends(self) -> None:
         from threading import Event

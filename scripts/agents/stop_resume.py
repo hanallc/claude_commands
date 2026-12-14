@@ -2023,9 +2023,6 @@ def _recover_profile_source(record: StaffSnapshot, original: models_registry.Lau
         if not isinstance(stopped, (Stopped, NotRunning)) or not isinstance(
                 herdr.read_conversation(journal.destination, failed_family), herdr.StoppedConversation):
             return ProfileSwitchPending("the failed destination has no stop proof")
-    if is_test_role(source.name):
-        group = role_map.member_account_role(moves.member_group(source), original.kind)
-        _ = moves.test_member_account(group, requested=label)
     launch = restart.prepare_profile_switch(replace(current, home=source.home), record, original, label, operation,
                                             resume_source=True)
     work = cast(restart.ProfileWorkState, json.loads(path.with_suffix(".work.json").read_text(encoding="utf-8")))
@@ -5800,11 +5797,13 @@ def _run_move_pass(sessions: list[str], *, watch: MoveHolderWatch, aliases: dict
                             _write_move_progress(batch, session, results[session])
                     if ready:
                         groups = (ready,)
-                        if (0 < len(test_sessions) < len(ready) and not batch.preserves_saved_request()
-                                and (isinstance(batch.intent, moves.SelectedGroupMove)
-                                     or batch.intent is moves.ExplicitMoveTarget.GROUP_ACCOUNT
-                                     and account.startswith("codex"))
-                                and not role_map.is_role_map_host()):
+                        if (0 < len(test_sessions) < len(ready)
+                                and (batch.intent is moves.ExplicitMoveTarget.REQUESTED_ACCOUNT
+                                     or (not batch.preserves_saved_request()
+                                         and (isinstance(batch.intent, moves.SelectedGroupMove)
+                                              or batch.intent is moves.ExplicitMoveTarget.GROUP_ACCOUNT
+                                              and account.startswith("codex"))
+                                         and not role_map.is_role_map_host()))):
                             groups = ({session: plan for session, plan in ready.items() if session not in test_sessions},
                                       {session: plan for session, plan in ready.items() if session in test_sessions})
                         for group in groups:
@@ -6119,19 +6118,7 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
 
     with ThreadPoolExecutor(max_workers=len(selected)) as pool:
         if prepare is None:
-            if batch.intent is moves.ExplicitMoveTarget.REQUESTED_ACCOUNT:
-                live: dict[str, MoveStopTarget] = {}
-                test: dict[str, MoveStopTarget] = {}
-                for session, plan in plans.items():
-                    row = plan.member.staff_row(admitted_record)
-                    group = test if row is not None and is_test_role(row.name) else live
-                    group[session] = plan
-                if live:
-                    start_stops(live, pool)
-                if test:
-                    start_stops(test, pool)
-            else:
-                start_stops(plans, pool)
+            start_stops(plans, pool)
         else:
             for session in selected:
                 try:

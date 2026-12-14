@@ -25,6 +25,7 @@ import unittest
 from unittest.mock import patch
 
 from scripts.accounts import accounts, moves, pane_moves, role_map, unit_watchdog
+from scripts.accounts.test_role_map import set_fixture_test_route
 from scripts.agents import catch_up, pane_record, remote, restart, stop_resume
 from scripts.agents.stop_results import ClaudeUp, shutdown_state_root
 from scripts.aws_target import ledger
@@ -1752,8 +1753,6 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
         self.assertFalse(self.send_log.exists())
 
     def test_worker_only_switch_group_restores_each_worker_without_a_director_claim(self) -> None:
-        from scripts.agents.test_set_model import set_fixture_test_route
-
         self.use_private_recovery_config()
         producer, showrunner, unit, first = self.staff_for_recovery("claude", phase="3c")
         second_id, unrelated_id = staff.StaffId(str(uuid4())), staff.StaffId(str(uuid4()))
@@ -1847,11 +1846,9 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
         self.assertFalse(self.send_log.exists())
 
     def test_managed_export_and_import_allow_a_move_of_the_same_staff_row(self) -> None:
-        from scripts.agents.test_set_model import set_fixture_test_route
-        from scripts.agents.test_stop_resume import profile_switch_configuration
-
         self.use_private_recovery_config()
-        _ = (self.root / "config/shutdown.conf").write_bytes(dict(profile_switch_configuration().files)["shutdown.conf"])
+        _ = (self.root / "config/shutdown.conf").write_text(
+            "# whole: 1..300\nmove_stop_margin_seconds=3\n# range: 0..300\nmove.stuck_seconds=75\n")
         producer, showrunner, unit, reviewer = self.staff_for_recovery("claude", phase="3d")
         source, target = self.root / "source", self.root / "target"
         unit = replace(unit, run=staff.OpenRun(target), ownership=reviewer.ownership)

@@ -243,9 +243,18 @@ def start_document_job(folder: Path, caller: staff.StaffRow) -> astra_work.Docum
                 return job
             pane = launched.pane
         else:
+            from scripts.agents import member_launch
+
             attempt = job.launch
             if not staff.same_worktree_host(attempt.host, remote.local_machine()):
                 return job
+            profile = job.profile
+            settings = models_registry.LaunchSettings(profile.family, profile.model, profile.effort, profile.service_tier)
+            configured = member_launch.document_job_account(settings)
+            selected = accounts.configured_launch_account(configured)
+            home = selected.dir if isinstance(selected, accounts.NamedAccount) else selected.home
+            if Path(attempt.account_home) != home.resolve():
+                raise ValueError(f"The saved document job home does not match the {profile.family} test account {selected.label}.")
             client = herdr.Herdr(attempt.herdr_session)
             matches = [row for row in client.panes() if row.get("label") == job.name]
             if len(matches) != 1:

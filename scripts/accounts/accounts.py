@@ -2078,21 +2078,28 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
         configuration: models_registry.LaunchModelConfiguration | models_registry.FreshLaunchConfiguration = (
             models_registry.FRESH_LAUNCH_CONFIGURATION)
         name = ""
-        if isinstance(source, BackgroundClaudeWorker) and isinstance(source.role, staff.KnownWorkerRole):
-            worker_id = environment.get("STAFF_ID", "")
-            configuration = models_registry.current_launch_snapshot()
-            worker: staff.StaffRow | staff.StaffId | member_launch.LaunchWithoutStaff = (
-                staff.StaffId(worker_id) if worker_id else member_launch.LAUNCH_WITHOUT_STAFF)
-            if worker_id and "--name" in arguments:
-                from scripts.lib.claude_flags import parse_claude_flags
+        if isinstance(source, BackgroundClaudeWorker):
+            from scripts.lib.claude_flags import parse_claude_flags
 
-                name = parse_claude_flags(arguments).value(frozenset({"--name"}))
-                if development_roles.is_test_role(name):
+            name = parse_claude_flags(arguments).value(frozenset({"--name", "-n"}))
+            test_role = development_roles.is_test_role(name)
+            if isinstance(source.role, staff.KnownWorkerRole):
+                worker_id = environment.get("STAFF_ID", "")
+                configuration = models_registry.current_launch_snapshot()
+                worker: staff.StaffRow | staff.StaffId | member_launch.LaunchWithoutStaff = (
+                    staff.StaffId(worker_id) if worker_id else member_launch.LAUNCH_WITHOUT_STAFF)
+                if worker_id and test_role:
                     row = staff.local_snapshot().by_id(staff.StaffId(worker_id))
                     if row is not None and development_roles.is_test_role(row.name):
                         worker = row
-            configured = member_launch.worker_launch(source.role.value, "claude", member=worker, configuration=configuration)
-            name = source.role.value
+                configured = member_launch.worker_launch(source.role.value, "claude", member=worker, name=name,
+                                                         configuration=configuration)
+                name = source.role.value
+            elif test_role:
+                label = moves.test_member_account("showrunners").label
+                selected = prepare_claude_launch(label, resume=False)
+                environment = {key: value for key, value in environment.items() if key not in ACCOUNT_LAUNCH_VARIABLES}
+                environment.update(selected.variables)
         elif isinstance(intent, member_launch.UnitLaunchIntent):
             _ = environment.pop(member_launch.UNIT_LAUNCH_INTENT_ENV, None)
             row = _launch_member(tool, arguments, identity)

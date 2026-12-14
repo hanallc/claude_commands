@@ -13,6 +13,7 @@ import unittest
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from threading import Event
@@ -36,6 +37,14 @@ from scripts.whoami import agent_accounts, usage_store
 from scripts.whoami.account_test_support import store_usage, write_codex_auth
 
 send_role_map_command = role_map.ssh_role_map
+
+
+def set_fixture_test_route(*, claude: str, codex: str = "codex2") -> None:
+    path = role_map.groups_file()
+    groups = cast(dict[str, object], json.loads(path.read_text())) if path.exists() else {}
+    groups["test"] = {"claude": claude, "codex": codex}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _ = path.write_text(json.dumps(groups))
 
 
 def setUpModule() -> None:
@@ -810,14 +819,26 @@ class RoleMapTests(unittest.TestCase):
         for test in (None, {"claude": "codex9"}, {"codex": 9}, {"codex": "codex0"}):
             with self.subTest(test=test), redirect_stderr(io.StringIO()) as errors:
                 decoded = role_map.decode_role_map_strict(json.dumps({**original, "test": test}))
-                self.assertEqual(decoded, legacy)
-                self.assertIn("accounts: anomaly: invalid", errors.getvalue())
-        path = self.home / ".local/state/accounts/groups.json"
-        self.seed(self.home, groups={"units": "claude2"}, workers="codex2")
-        _ = path.write_text('{"units":"claude2","test":null}')
-        with patch.object(role_map, "is_role_map_host", return_value=True), redirect_stderr(io.StringIO()) as errors:
-            self.assertEqual(role_map.read_authoritative_role_map(), legacy)
-        self.assertIn("invalid test account route", errors.getvalue())
+                self.assertEqual(replace(decoded, test=role_map.TestAccounts()), legacy)
+                self.assertIsNone(decoded.test.claude)
+                self.assertIsNone(decoded.test.codex)
+                with self.assertRaisesRegex(role_map.RoleAccountUnavailable, "invalid test account route"):
+                    _ = decoded.test.account("claude")
+                self.assertEqual(errors.getvalue(), "")
+
+    def test_live_launch_reads_a_malformed_test_route_without_a_warning(self) -> None:
+        self.seed(self.server_home, groups={"units": "claude2"}, workers="codex2")
+        _ = (self.server_home / ".local/state/accounts/groups.json").write_text('{"units":"claude2","test":null}')
+        identity = staff.StaffId(str(uuid4()))
+        live = staff.StaffRow(identity, "unit", "fixture-unit", staff.STAFF_ROOT, current_session=identity)
+        test = replace(live, name="i1716-fixture-unit")
+        with (patch.object(role_map, "ssh_role_map", side_effect=self.remote),
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(member_account.resume_account("claude", live),
+                             accounts.NamedAccount("claude2", self.home / ".claude2"))
+            with self.assertRaisesRegex(role_map.RoleAccountUnavailable, "invalid test account route"):
+                _ = member_account.resume_account("claude", test)
+        self.assertEqual(errors.getvalue(), "")
 
     def test_live_resume_does_not_send_a_pin_request_to_the_authority(self) -> None:
         identity = staff.StaffId(str(uuid4()))

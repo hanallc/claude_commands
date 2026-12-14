@@ -517,6 +517,31 @@ class NativeClaudeWorkerTests(StaffTestCase):
         self.assertEqual(started["account"], str(Path.home() / ".claude2"))
         self.assertEqual(started["STAFF_ID"], "")
 
+    def test_background_test_worker_uses_only_the_test_account_before_enrollment(self) -> None:
+        command = worker_command("i1716-fixture-worker", self.fixture.run_dir, self.fixture.work,
+                                 self.fixture.prompt, self.root / "summary", self.root / "log", role="impl")
+        environment = self.fixture.environment
+        missing = subprocess.run(command, cwd=self.fixture.work, env=environment, capture_output=True,
+                                 text=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(missing.returncode, 1, missing.stdout + missing.stderr)
+        self.assertIn("missing claude test account", missing.stderr)
+        self.assertFalse(self.fixture.backend_log.exists())
+        self.assertFalse(self.fixture.sent.exists())
+
+        home = Path.home()
+        test_account = home / ".claude9"
+        test_account.mkdir()
+        self.write_json(test_account / ".claude.json", {"oauthAccount": {"emailAddress": "test@example.invalid"}})
+        self.write_json(home / ".local/state/accounts/groups.json",
+                        {"showrunners": "claude2", "test": {"claude": "claude9"}})
+        launched = subprocess.run(command, cwd=self.fixture.work, env=environment, capture_output=True,
+                                  text=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(launched.returncode, 0, launched.stdout + launched.stderr)
+        started, = self.backend_calls()
+        self.assertEqual(started["account"], str(test_account))
+        self.assertEqual(started["STAFF_ID"], "")
+        self.assertTrue(self.fixture.sent.exists())
+
     def test_worker_waits_for_its_registry_record_after_the_banner_then_publishes(self) -> None:
         fake_modules = self.root / "fake-modules"
         fake_modules.mkdir()

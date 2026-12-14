@@ -22,6 +22,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from scripts.accounts import accounts, moves, role_map, test_accounts, unit_watchdog, worker_names
+from scripts.accounts.test_role_map import set_fixture_test_route
 from scripts.backup import state_backup, state_backup_peer
 from scripts.agents import member_launch, pane_record, remote, restart, set_model, shutdown, stop_resume, test_stop_resume, worker_lifecycle
 from scripts.agents.stop_results import shutdown_state_root
@@ -201,14 +202,6 @@ def set_up_pane_move(test: unittest.TestCase, template: Path) -> test_accounts.P
         fixture = set_up_fixture(test.addCleanup, test_accounts.PaneWorkerMoveTests())
     set_fixture_test_route(claude="claude1", codex="codex2")
     return fixture
-
-
-def set_fixture_test_route(*, claude: str, codex: str = "codex2") -> None:
-    path = role_map.groups_file()
-    groups = cast(dict[str, object], json.loads(path.read_text())) if path.exists() else {}
-    groups["test"] = {"claude": claude, "codex": codex}
-    path.parent.mkdir(parents=True, exist_ok=True)
-    _ = path.write_text(json.dumps(groups))
 
 
 class SetModelTests(unittest.TestCase):
@@ -890,6 +883,29 @@ unit.director=flex
             self.assertEqual(set_model.preview_move(default, target, request), live)
             self.assertEqual(set_model.preview_move(scope, target, request)["reason"], "missing claude test account")
 
+    def test_model_preview_refuses_a_test_account_that_fails_readiness(self) -> None:
+        row = self.member("i1716-fixture-preview-unready")
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(producers="claude2"), "codex2",
+                                  test=role_map.TestAccounts(codex="codex9"))
+        scope = set_model.ProfileMoveScope("producers", row.name)
+        target = set_model.ProfileMoveTarget("sol", "high", "codex9", False)
+        reason = "codex9: fixture account is unavailable"
+        for scheduled, pilot, check in (
+                (True, False, "scheduled_profile_destination"),
+                (False, True, "profile_account_capacity")):
+            with (self.subTest(scheduled=scheduled, pilot=pilot),
+                  staff.supplied_snapshot(staff.StaffSnapshot((row,))),
+                  patch.object(accounts, "read_authoritative_role_map", return_value=routes),
+                  patch.object(accounts, check, side_effect=accounts.AccountsError(reason)) as readiness):
+                preview = set_model.preview_move(scope, target, "fixture-unready", pilot=pilot, scheduled=scheduled)
+                self.assertEqual((preview["account"], preview["eligible"], preview["account_verified"]), ("", False, False))
+                self.assertEqual(preview["reason"], reason)
+                members = preview.get("members")
+                assert members is not None
+                member, = members
+                self.assertEqual((member["account"], member["eligible"], member["reason"]), ("", False, reason))
+                readiness.assert_called_once()
+
     def test_account_move_preview_checks_the_test_route_before_account_readiness(self) -> None:
         row = self.member("i1716-fixture-move-producer")
         routes = role_map.RoleMap(role_map.StoredGroupSelections(producers="claude2"), "codex2",
@@ -904,6 +920,11 @@ unit.director=flex
             refused = set_model.preview_move(scope, target, "fixture-account-route")
             self.assertIn("the claude test account is claude9", refused["reason"])
             check.assert_not_called()
+            check.side_effect = accounts.AccountsError("fixture account is unavailable")
+            refused = set_model.preview_move(scope, replace(target, account="claude9"), "fixture-account-route")
+            self.assertEqual((refused["account"], refused["eligible"], refused["account_verified"]), ("", False, False))
+            self.assertEqual(refused["reason"], "fixture account is unavailable")
+            check.reset_mock(side_effect=True)
             preview = set_model.preview_move(scope, replace(target, account="claude9"), "fixture-account-route")
             self.assertTrue(preview["eligible"], preview)
             check.assert_called_once_with("claude", "claude9")

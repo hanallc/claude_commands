@@ -425,6 +425,7 @@ def director_launch(role: DirectorRole) -> ConfiguredLaunch:
 
 def worker_launch(role: staff.WorkerRole, family: Family, *,
                   member: staff.StaffRow | staff.StaffId | LaunchWithoutStaff = LAUNCH_WITHOUT_STAFF,
+                  name: str = "",
                   configuration: models_registry.LaunchModelConfiguration | models_registry.FreshLaunchConfiguration =
                   models_registry.FRESH_LAUNCH_CONFIGURATION) -> ConfiguredLaunch:
     """Read the worker role settings before staff admission."""
@@ -434,16 +435,20 @@ def worker_launch(role: staff.WorkerRole, family: Family, *,
         approved = registry_rows.approved_role_form(configuration.text)
         if approved and not isinstance(member, LaunchWithoutStaff) and not role.startswith("astra-"):
             identity = member.id if isinstance(member, staff.StaffRow) else member
-            name = member.name if isinstance(member, staff.StaffRow) else ""
+            profile_name = member.name if isinstance(member, staff.StaffRow) else ""
             settings = models_registry.resolve_profile(
-                "worker", name, "", identity, role, configuration, requested_family=family).settings
+                "worker", profile_name, "", identity, role, configuration, requested_family=family).settings
         else:
             settings = models_registry.worker_launch_settings(role, family, configuration=configuration)
         tier = settings.service_tier if approved else ""
+        group = "workers" if settings.kind == "codex" else "showrunners"
+        if is_test_role(name) and not (isinstance(member, staff.StaffRow) and is_test_role(member.name)):
+            account = moves.test_member_account(group)
+            return ConfiguredLaunch(account, ModelId(settings.model), Effort(settings.effort), service_tier=tier)
         if not isinstance(member, LaunchWithoutStaff):
             member_id = member.id if isinstance(member, staff.StaffRow) else member
             test_role = isinstance(member, staff.StaffRow) and development_roles.is_test_role(member.name)
-            pin = moves.member_pin(member_id, "workers" if settings.kind == "codex" else "showrunners", test_pin=test_role)
+            pin = moves.member_pin(member_id, group, test_pin=test_role)
             if isinstance(pin, NumberedAccountLabel):
                 return ConfiguredLaunch(pin, ModelId(settings.model), Effort(settings.effort), service_tier=tier)
         return _launch_settings(settings, role_map.read_role_map(), "showrunners", claude_worker=True, service_tier=tier)

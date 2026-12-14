@@ -706,12 +706,13 @@ def _profile_preview(request: ModelRequest, role: Role, owner: models_registry.P
             before_family = saved_preview["actual_profile"]["family"] if saved_preview is not None else actual.settings.kind
             destination = _settings_from_profile(saved_preview["profile"]) if saved_preview is not None else desired
             if test_role:
-                account = accounts.profile_preview_account(routes, desired.kind, group, requested=request.account,
-                                                           test_role=True).label
+                selected = accounts.profile_preview_account(routes, desired.kind, group, requested=request.account,
+                                                            test_role=True).label
                 if scheduled:
-                    _ = accounts.scheduled_profile_destination(account, destination.kind)
+                    _ = accounts.scheduled_profile_destination(selected, destination.kind)
                 elif pilot and request.account and before_family != destination.kind:
-                    _ = _pilot_profile_account(account, destination, configuration)
+                    _ = _pilot_profile_account(selected, destination, configuration)
+                account = selected
             elif scheduled:
                 account = accounts.scheduled_profile_destination(request.account, destination.kind)
             elif pilot and request.account and before_family != destination.kind:
@@ -1097,11 +1098,13 @@ def _preview_account_move(scope: ProfileMoveScope, target: ProfileMoveTarget, re
     launch_configuration = models_registry.LaunchModelConfiguration(*configuration)
     observations = _observe(rows)
     family: staff.NativeFamily = "codex" if target.account.startswith("codex") else "claude"
+    account = ""
     reason = ""
     try:
-        _ = accounts.profile_preview_account(accounts.read_authoritative_role_map(), family, "units",
-                                             requested=target.account, test_role=True)
-        _ = accounts.check_profile_switch_account(family, target.account)
+        selected = accounts.profile_preview_account(accounts.read_authoritative_role_map(), family, "units",
+                                                    requested=target.account, test_role=True).label
+        _ = accounts.check_profile_switch_account(family, selected)
+        account = selected
     except (accounts.AccountsError, ValueError) as error:
         reason = str(error)
     members: list[ProfileMemberResult] = []
@@ -1113,7 +1116,7 @@ def _preview_account_move(scope: ProfileMoveScope, target: ProfileMoveTarget, re
             continue
         refusal = reason or (f"{row.name} uses {settings.kind}" if settings.kind != family else "")
         profile = _profile_values(settings)
-        members.append(ProfileMemberResult(member=row.name, owner=row.id, account=target.account, actual_account=source,
+        members.append(ProfileMemberResult(member=row.name, owner=row.id, account=account, actual_account=source,
             actual_profile=profile, profile=profile, eligible=not refusal, reason=refusal, revision=configuration.revision,
             native_session=row.current_session, owner_generation=row.ownership.generation
             if isinstance(row.ownership, staff.RecordedOwnership) else 0, operation_id="", status="preview"))
@@ -1122,7 +1125,7 @@ def _preview_account_move(scope: ProfileMoveScope, target: ProfileMoveTarget, re
                                  sort_keys=True).encode()).hexdigest()
     token = sha256(f"{revision}:{request_id}".encode()).hexdigest()
     profile = members[0]["profile"] if len(members) == 1 else PreviewProfile(family=family, model="", effort="")
-    preview = ModelPreview(role=scope.role, key=scope.member, source=scope.role, account=target.account,
+    preview = ModelPreview(role=scope.role, key=scope.member, source=scope.role, account=account,
                            requested_account=target.account, account_verified=not reason, eligible=not reason,
                            reason=reason, actual_profile=profile, profile=profile, revision=revision,
                            request_id=request_id, preview_id=token, members=members)
@@ -1372,6 +1375,8 @@ def _verify_switch_profile(member: PreparedProfileMember, expected: ProfileMembe
     if is_test_role(member.row.name):
         _ = accounts.profile_preview_account(accounts.read_authoritative_role_map(), current.settings.kind,
             moves.member_group(member.row), requested=expected["account"], test_role=True)
+        if explicit_pilot_account:
+            _ = _pilot_profile_account(expected["account"], current.settings, configuration)
         return
     pin = _profile_removal_pin(member.row, current.settings.kind) if remove_override else ""
     if pin:

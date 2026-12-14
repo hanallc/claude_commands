@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from scripts.astra import astra_work
 from scripts.accounts import accounts, role_map
-from scripts.agents import member_launch
+from scripts.agents import member_launch, remote
 from scripts.direct import assign
 from scripts.herdr import herdr, turn_end, worker_panes
 from scripts.hooks import codex_hooks
@@ -175,6 +175,38 @@ class DocumentJobCleanupTests(StaffTestCase):
         assert isinstance(final.outcome, astra_work.DocumentJobOutcome)
         self.assertTrue(final.outcome.cleaned)
         self.assertFalse((folder / "native").exists())
+
+    def test_unproved_launch_on_a_live_account_cannot_submit_the_brief(self) -> None:
+        parent = fixture_member("showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
+        brief = astra_work.DocumentBrief(parent.id, "unproved-live", "designer", "",
+                                        str(self.root.resolve()), "Design.", (), ())
+        folder = astra_work.job_folder(astra_work.document_job_id(parent.id, brief.request_id))
+        job = astra_work.reserve_document_job(folder, brief, astra_work.JobProfile("claude", "opus", "high", "", "claude2"))
+        live = self.root / ".claude2"
+        attempt = astra_work.JobLaunchUnproved("natedev", datetime.now(timezone.utc).isoformat(), "fixture-herdr", str(live))
+        astra_work.write_document_job(folder, replace(job, launch=attempt))
+        _ = (folder / "brief.md").write_text("Design.")
+        notes = self.root / "account-notes"
+        notes.mkdir()
+        _ = (notes / "claude9.md").write_text("---\nlogin: test@example.invalid\n---\n")
+        routes = role_map.RoleMap({"showrunners": "claude2"}, "", test=role_map.TestAccounts(claude="claude9"))
+        pane: herdr.PaneIdentity = {"pane_id": "w1:p1", "workspace_id": "w1", "label": job.name,
+                                    "terminal_id": "fixture-terminal", "session_id": fixture_runtime_id(job.name)}
+        with (patch.dict(os.environ, {"AGENT_NOTES_DIR": str(notes)}),
+              patch.object(remote, "local_machine", return_value="natedev"),
+              patch.object(role_map, "read_authoritative_role_map", return_value=routes),
+              patch.object(herdr, "herdr_binary", return_value="fixture-herdr"),
+              patch.object(herdr.Herdr, "panes", return_value=[pane]),
+              patch.object(herdr.Herdr, "pane_row", return_value=pane),
+              patch.object(herdr.Herdr, "foreground_launch") as observe,
+              patch.object(staff, "publish_document_job") as publish,
+              patch.object(herdr.Herdr, "prompt") as prompt):
+            with self.assertRaisesRegex(ValueError, "does not match the claude test account claude9"):
+                _ = document_job.start_document_job(folder, parent)
+        observe.assert_not_called()
+        publish.assert_not_called()
+        prompt.assert_not_called()
+        self.assertEqual(astra_work.read_document_job(folder).launch, attempt)
 
     def test_unproved_closed_launch_records_an_interruption_and_keeps_the_account(self) -> None:
         parent = fixture_member("showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")

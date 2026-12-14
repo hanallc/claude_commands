@@ -17,7 +17,7 @@ from io import TextIOWrapper
 from pathlib import Path
 from typing import cast
 
-from scripts.accounts import accounts
+from scripts.accounts import accounts, moves
 from scripts.agents import member_launch, worker_lifecycle
 from scripts.lib import agent_program, conf, models_registry, nix_env, session_folder
 from scripts.lib.transcripts import open_transcript
@@ -163,19 +163,27 @@ def _prepare_launch(turn: ClaudeTurn, environment: dict[str, str], *,
     model = ""
     configuration: models_registry.LaunchModelConfiguration | models_registry.FreshLaunchConfiguration = (
         models_registry.FRESH_LAUNCH_CONFIGURATION)
+    test_role = is_test_role(turn.name)
     try:
         if isinstance(role, staff.KnownWorkerRole):
             configuration = models_registry.launch_snapshot(environment)
-            if isinstance(member, str) and is_test_role(turn.name):
+            if isinstance(member, str) and test_role:
                 row = staff.local_snapshot().by_id(member)
                 if row is not None and is_test_role(row.name):
                     member = row
-            configured = member_launch.worker_launch(role.value, "claude", member=member, configuration=configuration)
-            account = accounts.prepare_claude_launch(configured.account.label, resume=False)
+            configured = member_launch.worker_launch(role.value, "claude", member=member, name=turn.name,
+                                                     configuration=configuration)
+            label = configured.account.label
+            model = configured.model
+        elif test_role:
+            label = moves.test_member_account("showrunners").label
+        else:
+            label = ""
+        if label:
+            account = accounts.prepare_claude_launch(label, resume=False)
             for key in account.remove:
                 _ = environment.pop(key, None)
             environment.update(account.variables)
-            model = configured.model
         else:
             selected = accounts.account_for_unscoped_launch(environment, workers=turn.workers)
             if isinstance(selected, accounts.NamedAccount):
@@ -231,7 +239,7 @@ def _start(turn: ClaudeTurn, binary: str, environment: dict[str, str],
     settings.update({name: "" for name in environment if name not in loaded.env and name != "CONF_DIR"})
     settings.update({name: environment.get(name, "") for name in
                      ("UNIT_RUN_DIR", "UNIT_TEAM_ROLE", "MODELS_CONFIG_FILE")})
-    if isinstance(prepared.role, staff.KnownWorkerRole):
+    if isinstance(prepared.role, staff.KnownWorkerRole) or is_test_role(turn.name):
         for name in accounts.ACCOUNT_LAUNCH_VARIABLES:
             _ = settings.pop(name, None)
     else:

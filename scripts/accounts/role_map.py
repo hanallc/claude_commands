@@ -178,6 +178,7 @@ class TestAccountDocument(TypedDict, total=False):
 class TestAccounts:
     claude: str | None = None
     codex: str | None = None
+    malformed: bool = False
 
     def __post_init__(self) -> None:
         for family in ("claude", "codex"):
@@ -188,6 +189,8 @@ class TestAccounts:
                     raise ValueError(f"invalid {family} test account")
 
     def account(self, family: Literal["claude", "codex"], *, requested: str = "") -> NumberedAccountLabel:
+        if self.malformed:
+            raise RoleAccountUnavailable("invalid test account route")
         label = self.claude if family == "claude" else self.codex
         account = parse_account_label(label or "")
         if not isinstance(account, NumberedAccountLabel):
@@ -209,9 +212,8 @@ def test_accounts(document: Mapping[str, object]) -> TestAccounts:
             if family not in ("claude", "codex") or not isinstance(label, str):
                 raise ValueError(f"invalid {family} test account")
         return TestAccounts(cast(str | None, fields.get("claude")), cast(str | None, fields.get("codex")))
-    except ValueError as error:
-        _report_anomaly(str(error))
-        return TestAccounts()
+    except ValueError:
+        return TestAccounts(malformed=True)
 
 
 @dataclass(frozen=True)
@@ -262,7 +264,7 @@ class RoleMapDocument(TypedDict):
     workers: str
     workers_claude: NotRequired[WorkersClaudeRouteDocument]
     upcoming_moves: NotRequired[list[str]]
-    test: NotRequired[TestAccountDocument]
+    test: NotRequired[TestAccountDocument | None]
 
 
 class RoleChangeDocument(TypedDict):
@@ -625,7 +627,9 @@ def _map_document(value: RoleMap) -> RoleMapDocument:
         test["claude"] = value.test.claude
     if value.test.codex is not None:
         test["codex"] = value.test.codex
-    if test:
+    if value.test.malformed:
+        document["test"] = None
+    elif test:
         document["test"] = test
     return document
 
