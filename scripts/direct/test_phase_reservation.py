@@ -196,6 +196,40 @@ class WorktreeAttributionTests(unittest.TestCase):
         self.assertEqual(self.claim("2", self.second), (0, ""))
         self.assertEqual((directory / phase_reservation.WORKTREE_FILE).read_text(), str(self.second) + "\n")
 
+    def record_legacy_work(self) -> tuple[Path, str]:
+        state_file = self.session / plan_history.STATE_FILENAME
+        state = cast(dict[str, object], json.loads(state_file.read_text()))
+        state["open_phases"] = [{"id": name, "instance_id": f"work-{name}", "status": "active"}
+                               for name in ("1", "2")]
+        _ = state_file.write_text(json.dumps(state))
+        directory = phase_reservation.phase_directory(self.session, "1")
+        _ = phase_reservation.enroll(directory, "1", "board_ready")
+        _ = (directory / work_name.WORK_NAME_FILE).write_text(work_name.legacy_work_name("former-session", "1"))
+        head = phase_reservation.commit_id(self.first, "HEAD")
+        self.assertTrue(phase_reservation.record_active(directory, phase_reservation.Acquisition("r1", "c1", head)))
+        phase_reservation.committed(directory, head, repo=self.first)
+        return directory, head
+
+    def test_claim_uses_the_open_legacy_group_in_the_same_checkout(self) -> None:
+        _ = self.record_legacy_work()
+        self.assertEqual(self.claim("2", self.first), (0, ""))
+        self.assertEqual(work_name.read_work_name(phase_reservation.phase_directory(self.session, "2")),
+                         work_name.legacy_work_name("former-session", "work-2"))
+
+    def test_claim_uses_a_start_time_after_the_legacy_work_is_released(self) -> None:
+        directory, checkpoint = self.record_legacy_work()
+        self.assertTrue(phase_reservation.clear(directory, released=checkpoint, repo=self.first))
+        self.assertTrue(work_name.read_work_name(directory))
+        self.assertEqual(self.claim("2", self.first), (0, ""))
+        self.assertTrue(work_name.has_start_time(work_name.read_work_name(
+            phase_reservation.phase_directory(self.session, "2"))))
+
+    def test_claim_uses_a_start_time_in_a_second_checkout(self) -> None:
+        _ = self.record_legacy_work()
+        self.assertEqual(self.claim("2", self.second), (0, ""))
+        self.assertTrue(work_name.has_start_time(work_name.read_work_name(
+            phase_reservation.phase_directory(self.session, "2"))))
+
     def test_claim_uses_the_production_merge_branch(self) -> None:
         directory = phase_reservation.phase_directory(self.session, "1")
         _ = phase_reservation.enroll(directory, "1", "board_ready")

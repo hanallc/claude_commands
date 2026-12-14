@@ -48,4 +48,4 @@ if ! command -v cargo-berth >/dev/null 2>&1; then
 fi
 
 script_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd) || exit 2
-"$script_root/lib/py" "$script_root/hooks/pre-tool-use-berth.py" --claude || exit 2
+exec "$script_root/lib/py" "$script_root/hooks/pre-tool-use-berth.py" --claude

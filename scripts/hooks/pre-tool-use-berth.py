@@ -7,11 +7,12 @@ except FileNotFoundError:
     pass
 
 import json
+import os
 import subprocess
 import sys
 from typing import cast
 
-from scripts.hooks import berth_edit_check  # noqa: E402
+from scripts.lib.berth_bound import BOUND_PHASE_ENVIRONMENT  # noqa: E402
 
 
 def _refuse(reason: str) -> int:
@@ -34,22 +35,25 @@ def decide(raw: str, *, claude: bool = False) -> int:
     except ValueError:
         return _native_claude_hook(raw) if claude else 0
     fields = cast(dict[str, object], payload) if isinstance(payload, dict) else {}
-    answer = berth_edit_check.check_edit(fields, claude=claude)
+    try:
+        from scripts.hooks import berth_edit_check
+
+        answer = berth_edit_check.check_edit(fields, claude=claude)
+    except Exception as error:
+        reason = f"The Berth edit check failed ({type(error).__name__}): {error}"
+        if not claude:
+            return _refuse(reason)
+        if os.environ.get(BOUND_PHASE_ENVIRONMENT) == "1":
+            print(reason, file=sys.stderr)
+            return 2
+        return _native_claude_hook(raw)
     if answer.native_claude:
         return _native_claude_hook(raw)
     return _refuse(answer.reason) if answer.reason else 0
 
 
 def main() -> int:
-    claude = sys.argv[1:] == ["--claude"]
-    try:
-        return decide(sys.stdin.read(), claude=claude)
-    except Exception as error:
-        reason = f"The Berth edit check failed ({type(error).__name__}): {error}"
-        if claude:
-            print(reason, file=sys.stderr)
-            return 2
-        return _refuse(reason)
+    return decide(sys.stdin.read(), claude=sys.argv[1:] == ["--claude"])
 
 
 if __name__ == "__main__":

@@ -44,6 +44,13 @@ class WorkNameTests(unittest.TestCase):
         _ = (self.directory / work_name.WORK_NAME_FILE).write_text(legacy + "\n")
         self.assertEqual(work_name.read_work_name(self.directory), legacy)
 
+    def test_a_legacy_group_gets_a_free_name_for_the_work_id(self) -> None:
+        start = datetime.fromisoformat("2026-12-05T12:13:07+00:00")
+        previous = work_name.legacy_work_name("former-session", "work-2")
+        name = work_name.make_work_name("organon", start, {previous}, legacy_session="former-session", work_id="work-2")
+        self.assertEqual(name, work_name.legacy_work_name("former-session", "work-2-2"))
+        self.assertEqual(work_name.legacy_session_id(name), "former-session")
+
     def test_only_work_name_builds_berth_names(self) -> None:
         scripts = Path(__file__).resolve().parents[1]
         commands = scripts.parent / "commands"

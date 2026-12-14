@@ -296,12 +296,13 @@ Loop/verbose only:
    <RetainPhaseReservation/>. The checkpoint commit exists, but the
    phase does not complete until a later invocation confirms either the normal
    first-attempt reply or the matching already-journalled checkpoint above.
-8. Release the unit's ad hoc edits in this checkout at the full checkpoint commit.
+8. Release the unit's ad hoc edits in the checkout where step 6 made the commit.
 
    ```sh
-   phase_reservation.py release-adhoc-edit --session-dir "${SESSION_DIR}" --commit <full checkpoint hash>
+   phase_reservation.py release-adhoc-edit --session-dir "${SESSION_DIR}" --repo "<checkpoint checkout>" --commit <full checkpoint hash>
    ```
 
+   If ad hoc files have uncommitted changes, the command keeps the record and lists the files.
    If release fails, retain the record and retry this step on recovery.
 9. Run <PushCheckpoint/>. Outside a production, report
    `Checkpoint <short hash> — phase N: <title>.` with its push note, if any.

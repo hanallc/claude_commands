@@ -449,19 +449,19 @@ def check_phase_edit(root: Path, scopes: list[str], session_id: str,
                      phase: OpenPhase, phases: list[OpenPhase], *, exact: bool = False,
                      owner: staff.StaffRow | None = None) -> CheckAnswer:
     """Keep the phase checkout fixed while the hook checks and records the edit."""
-    from scripts.berth import work_name
-
     with phase_lock(phase.directory):
         current = phase_worktree(phase.directory).root.resolve()
         if current != root.resolve():
             raise StateRefused(f"Phase {phase.phase} now uses {current}. Retry the edit in that checkout.")
-        key = _require_work_name(phase.directory.parent.parent, session_id, phase.phase)
         state = read_state(phase.directory)
-        if (state.get("kind") == AWAITING_FIRST_TOUCH and work_name.has_start_time(key)
-                and _held_acquisition(root, phase, key) is None):
-            claimed = _claim_work(phase, scopes, session_id, owner=owner)
-            if claimed.status != CLEAR:
-                return claimed
+        if state.get("kind") == AWAITING_FIRST_TOUCH:
+            key = _require_work_name(phase.directory.parent.parent, session_id, phase.phase)
+            if os.environ.get(BOUND_PHASE_ENVIRONMENT) != "1" and key != os.environ.get(SESSION_ENVIRONMENT):
+                key = _start_work_name(phase, owner=owner, session_id=session_id)
+            if _uses_explicit_claim(phase, key, owner) and _held_acquisition(root, phase, key) is None:
+                claimed = _claim_work(phase, scopes, session_id, owner=owner)
+                if claimed.status != CLEAR:
+                    return claimed
         answer = phase_check(root, scopes, session_id, phase, exact=exact)
         if answer.status == CLEAR:
             try:
@@ -871,10 +871,12 @@ def phase_berth_session(run: Path, session_id: str, phase: str = "") -> str:
 
 
 def _require_work_name(run: Path, session_id: str, phase: str) -> str:
-    key = phase_berth_session(run, session_id, phase)
-    if not key:
-        key = read_phase_work_name(phase_directory(run, phase), session_id)
-    return key
+    from scripts.berth import work_name
+
+    if key := phase_berth_session(run, session_id, phase):
+        return key
+    directory = phase_directory(run, phase)
+    return read_phase_work_name(directory, session_id, preferred=work_name.legacy_work_name(session_id, directory.name))
 
 
 def read_phase_work_name(directory: Path, base: str, *, root: Path | None = None, preferred: str = "") -> str:
@@ -892,7 +894,7 @@ def read_phase_work_name(directory: Path, base: str, *, root: Path | None = None
     if root is None:
         checkout = _string(fields.get(WORKTREE))
         root = Path(checkout) if checkout else phase_worktree(directory).root
-    return _legacy_mapped_name(root, state, legacy)
+    return _legacy_mapped_name(root, state, legacy, base=base)
 
 
 def _unmapped_message(acquisition: Acquisition) -> str:
@@ -2352,11 +2354,15 @@ def _claim_command(args: argparse.Namespace) -> int:
     return 0
 
 
+def _work_name_history_directory() -> Path:
+    record = staff.record_path()
+    return record.with_name(record.name + "-berth-work")
+
+
 def _unit_work_names(unit: staff.StaffRow) -> Path:
     """Locate the unit's name history beside the staff record."""
-    record = staff.record_path()
     member = sha256(unit.id.encode("utf-8")).hexdigest()
-    return record.with_name(record.name + "-berth-work") / (member + ".json")
+    return _work_name_history_directory() / (member + ".json")
 
 
 def _allocated_work_names(path: Path) -> set[str]:
@@ -2374,11 +2380,16 @@ def _forget_released_work_name(directory: Path, owner: staff.StaffRow | None = N
     from scripts.berth import work_name
 
     name = work_name.read_work_name(directory)
-    if not work_name.has_start_time(name):
+    if not name or not _work_name_history_directory().is_dir():
         return
     if owner is None:
         run = directory.parent.parent
-        record = staff.snapshot()
+        try:
+            record = staff.snapshot()
+        except staff.StaffUnreadable:
+            if work_name.has_start_time(name):
+                raise
+            return
         recorded = unit_runs.recorded_run_owner(unit_runs.read_run_fields(run), record)
         if isinstance(recorded, staff.StaffRow):
             owner = recorded
@@ -2399,6 +2410,34 @@ def _forget_released_work_name(directory: Path, owner: staff.StaffRow | None = N
             write_text_atomic(history, json.dumps(sorted(used)) + "\n")
 
 
+def _open_legacy_session(phase: OpenPhase, unit: staff.StaffRow, instances: dict[str, str]) -> str:
+    """Read the old work group in this run and checkout."""
+    from scripts.berth import work_name
+
+    run = phase.directory.parent.parent
+    root = phase.worktree.root.resolve()
+    home = retained_phase_home(unit)
+    if home is None and not isinstance(unit.worktree, staff.WorktreeUnfilled):
+        home = unit.worktree.path
+    has_recorder = (run / recorder_state.STATE_FILENAME).is_file()
+    for sibling in _handoff_phases(run, instances):
+        if sibling == phase.directory:
+            continue
+        name = work_name.read_work_name(sibling)
+        if not (session := work_name.legacy_session_id(name)):
+            continue
+        _, state = _read_located_phase_state(sibling)
+        holds_reservation = _string(state.get("kind")) in HOLDS_RESERVATION
+        if has_recorder and sibling.name not in instances and not holds_reservation:
+            continue
+        checkout = phase_worktree_override(sibling) or home
+        if checkout is None or checkout.resolve() != root:
+            continue
+        if state or session_reservation(root, name) is not None:
+            return session
+    return ""
+
+
 def _start_work_name(phase: OpenPhase, *, owner: staff.StaffRow | None = None, session_id: str = "") -> str:
     """Save the work name before any cargo-berth call."""
     from scripts.berth import work_name
@@ -2411,7 +2450,8 @@ def _start_work_name(phase: OpenPhase, *, owner: staff.StaffRow | None = None, s
     if _string(read_state(directory).get("kind")) in HOLDS_RESERVATION:
         return read_phase_work_name(directory, identity, root=phase.worktree.root)
     unit = owner if owner is not None else _run_unit(run, staff.snapshot())
-    instance = _open_phase_instances(run).get(directory.name)
+    instances = _open_phase_instances(run)
+    instance = instances.get(directory.name)
     bound = os.environ.get(BOUND_PHASE_ENVIRONMENT) == "1"
     if bound:
         _ = phase_berth_session(run, identity)
@@ -2433,13 +2473,27 @@ def _start_work_name(phase: OpenPhase, *, owner: staff.StaffRow | None = None, s
         used = _allocated_work_names(history)
         used.update(work_name.read_work_name(each) for each in directory.parent.iterdir() if each.is_dir())
         used.discard("")
-        name = work_name.make_work_name(unit.name, start, used)
+        legacy_session = _open_legacy_session(phase, unit, instances)
+        name = work_name.make_work_name(unit.name, start, used, legacy_session=legacy_session,
+                                        work_id=instance or phase.phase)
         used.add(name)
         write_text_atomic(history, json.dumps(sorted(used)) + "\n")
         if instance:
             _save_instance_name(directory, instance, name)
         write_text_atomic(directory / work_name.WORK_NAME_FILE, name + "\n")
         return name
+
+
+def _uses_explicit_claim(phase: OpenPhase, key: str, owner: staff.StaffRow | None) -> bool:
+    """Keep the claim path for newly allocated names of either form."""
+    from scripts.berth import work_name
+
+    if work_name.has_start_time(key):
+        return True
+    if not work_name.legacy_session_id(key) or work_name.read_work_name(phase.directory) != key:
+        return False
+    unit = owner if owner is not None else _run_unit(phase.directory.parent.parent, staff.snapshot())
+    return key in _allocated_work_names(_unit_work_names(unit))
 
 
 def _claim_target(root: Path, run: Path, owner: staff.StaffRow | None) -> list[str]:
@@ -2467,14 +2521,12 @@ def _claim_target(root: Path, run: Path, owner: staff.StaffRow | None) -> list[s
 
 def _claim_work(phase: OpenPhase, scopes: list[str], session_id: str, *,
                 owner: staff.StaffRow | None = None) -> CheckAnswer:
-    from scripts.berth import work_name
-
     root = phase.worktree.root
     run = phase.directory.parent.parent
     key = _require_work_name(run, session_id, phase.phase)
     if held := _held_acquisition(root, phase, key):
         return CheckAnswer(CLEAR, "the phase already holds its reservation", held)
-    if not work_name.has_start_time(key):
+    if not _uses_explicit_claim(phase, key, owner):
         return check(root, scopes, key)
     baseline = read_baseline_file(phase.directory / BASELINE_FILE)
     if not baseline:
@@ -2520,6 +2572,7 @@ def check_adhoc_edit(run: Path, root: Path, scopes: list[str], session_id: str, 
             (phase.directory / work_name.WORK_NAME_FILE).unlink(missing_ok=True)
             marker.unlink()
         if not read_state(phase.directory):
+            (phase.directory / FILES_FILE).unlink(missing_ok=True)
             write_text_atomic(phase.directory / WORKTREE_FILE, str(phase.worktree.root) + "\n")
             try:
                 _write_fresh_baselines(phase.directory, root)
@@ -2546,7 +2599,8 @@ def check_adhoc_edit(run: Path, root: Path, scopes: list[str], session_id: str, 
             answer = phase_check(root, scopes, session_id, phase, exact=True)
         if answer.status == CLEAR:
             _ = _record_own_acquisition_locked(answer, root, [phase], session_id, phase)
-            write_text_atomic(phase.directory / FILES_FILE, "\n".join(scopes) + "\n")
+            files = dict.fromkeys([*_read_phase_files(phase.directory), *scopes])
+            write_text_atomic(phase.directory / FILES_FILE, "\n".join(files) + "\n")
         return answer
 
 
@@ -2554,6 +2608,22 @@ def _adhoc_edit_phase(run: Path, root: Path) -> OpenPhase:
     root = root.resolve()
     name = EDIT_WORK_PREFIX + sha256(os.fsencode(root)).hexdigest()
     return OpenPhase(name, phase_directory(run, name), KnownPhaseWorktree(root))
+
+
+def _require_clean_adhoc_files(root: Path, directory: Path) -> None:
+    files = _read_phase_files(directory)
+    if not files:
+        raise StateRefused(f"{directory}: the ad hoc file list is empty")
+    status = subprocess.run(
+        ["git", "--literal-pathspecs", "-C", str(root), "status", "--porcelain=v1", "-z",
+         "--untracked-files=all", "--ignored=matching", "--no-renames", "--", *files],
+        capture_output=True, check=False,
+    )
+    if status.returncode:
+        raise StateRefused(f"{root}: Git cannot check the ad hoc files: {os.fsdecode(status.stderr).strip()}")
+    if status.stdout:
+        changed = [repr(os.fsdecode(entry[3:])) for entry in status.stdout.split(b"\0") if entry]
+        raise StateRefused(f"{root}: ad hoc files have uncommitted changes: {', '.join(changed)}")
 
 
 def release_adhoc_edit(run: Path, root: Path, checkpoint: str) -> str:
@@ -2592,6 +2662,7 @@ def release_adhoc_edit(run: Path, root: Path, checkpoint: str) -> str:
                 raise StateRefused(f"{root}: HEAD does not match checkpoint {checkpoint}")
             if session_reservation(root, key) != (reservation, fields["coordination_run_id"]):
                 raise StateRefused(f"{path}: the ad hoc reservation mapping changed")
+            _require_clean_adhoc_files(root, phase.directory)
             pending = {**fields, "checkpoint_commit": checkpoint}
             pending_state: dict[str, object] = {"kind": PENDING, PENDING_FIELD: pending}
             _write_state(phase.directory, pending_state)
@@ -2607,6 +2678,8 @@ def release_adhoc_edit(run: Path, root: Path, checkpoint: str) -> str:
             if (commit_id(root, "HEAD") != checkpoint
                     or session_reservation(root, key) != (reservation, fields.get("coordination_run_id"))):
                 raise StateRefused(f"{path}: HEAD or the ad hoc reservation mapping changed")
+            if kind == PENDING:
+                _require_clean_adhoc_files(root, phase.directory)
             _ = _berth(root, "release", reservation, session_key=key)
             board = _lifecycle(root, reservation)
         if board.get("status") not in CHECKPOINT_RELEASED or board.get("protected_tip") != checkpoint:
@@ -2652,7 +2725,7 @@ def _claim_files_locked(session_dir: Path, directory: Path, root: Path) -> int:
     return 0
 
 
-def _legacy_mapped_name(root: Path, state: dict[str, object], preferred: str) -> str:
+def _legacy_mapped_name(root: Path, state: dict[str, object], preferred: str, *, base: str) -> str:
     """Recover the ledger key when an older release used a different legacy name."""
     fields = _object(state.get(PENDING_FIELD if state.get("kind") == PENDING else "active_phase_reservation"))
     pair = (_string(fields.get("reservation_id")), _string(fields.get("coordination_run_id")))
@@ -2671,6 +2744,8 @@ def _legacy_mapped_name(root: Path, state: dict[str, object], preferred: str) ->
         return preferred
     if len(matches) == 1:
         return matches[0]
+    if base in matches:
+        return base
     if matches:
         raise StateRefused(f"{mapping}: several keys name reservation {pair[0]}")
     return preferred
@@ -2707,7 +2782,7 @@ def _migrate_checkout_names(root: Path, directories: list[Path], run: Path, base
             verified = bool(key)
             _, state = _read_located_phase_state(directory)
             if not verified:
-                key = _legacy_mapped_name(root, state, work_name.legacy_work_name(base, directory.name))
+                key = _legacy_mapped_name(root, state, work_name.legacy_work_name(base, directory.name), base=base)
             if key == base:
                 bare_phases.add(directory)
             unnamed.append((directory, key, state, verified))

@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import io
-import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -22,9 +22,8 @@ from unittest import mock
 from scripts.copies.copies_test_support import copies_environment
 from scripts.style.ledger_test_support import DEFAULT_STYLE_ASSIGNMENTS, ticket_owner_id, write_style_units
 from scripts.style.style_config import StyleUnitAssignment
-from scripts.style.style_selection_compare_support import normalize_reply
 
-from scripts.style import approved_renames
+from scripts.style import approved_renames, style_next_adapter, style_reader
 from scripts.style import style_footprint
 from scripts.style import style_plan
 from scripts.style import style_proposals
@@ -32,6 +31,7 @@ from scripts.production import proposal_issue
 
 from scripts.lib import berth_board
 from scripts.lib.git_test_support import fixture_git_environment
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.style import fake_fmt
 from scripts.style.style_child_test_support import style_cli_command, unqueued_style_children
 from scripts.style.style_reader_test_support import python_reader
@@ -56,22 +56,6 @@ CLASS_RULES = (
 )
 
 
-def install_unconfigured_board(folder: Path, repo: Path) -> Path:
-    """Install a board executable that also serves child processes."""
-    folder.mkdir(parents=True, exist_ok=True)
-    envelope: dict[str, object] = {
-        "output_contract_version": 6, "verb": "board", "status": "unconfigured", "exit_code": 4,
-        "reservations": [], "blocked_by": [],
-        "message": f"this repository has no cargo-berth configuration at {repo}/.claude/config/berth.toml; run `cargo-berth init` to create it",
-        "presentation": {"kind": "rendered_blocks", "blocks": []},
-        "payload": {"kind": "no_facts", "alerts": []},
-    }
-    executable = folder / "cargo-berth"
-    _ = executable.write_text(f"#!{sys.executable}\nimport sys\nprint({json.dumps(envelope)!r})\nsys.exit(4)\n")
-    executable.chmod(0o755)
-    return executable
-
-
 @contextmanager
 def private_class_catalog(root: Path) -> Generator[None]:
     """Provide a fixed catalog independent of the mechanical class list."""
@@ -93,6 +77,22 @@ def unit_staff_id(name: str) -> str:
     return proposal_issue.staff_reference(name, "unit").id
 
 
+def configure_selector_fixture(environment: dict[str, str]) -> None:
+    """Set the selector and protocol for a private fixture."""
+    _ = write_config_fixture(Path(environment["CONF_DIR"]) / "style_reader.conf", "selection=rust\nprotocol=1\n")
+
+
+def require_installed_selector() -> None:
+    """Skip this integration test if the selector is absent."""
+    if shutil.which(os.environ.get("STYLE_READER_BINARY") or "cargo-style") is None:
+        raise unittest.SkipTest("requires the installed cargo-style selector")
+
+
+def installed_selector() -> Path:
+    require_installed_selector()
+    return style_reader.reader_binary()
+
+
 def run_style_command(root: Path, case: unittest.TestCase, command: list[str], *,
                       capture_output: bool = False, text: bool = False,
                       check: bool = False, cwd: Path | str | None = None, env: dict[str, str] | None = None,
@@ -107,6 +107,8 @@ def run_style_command(root: Path, case: unittest.TestCase, command: list[str], *
         module = next((item for item in (style_plan, style_ledger, style_footprint, proposal_issue)
                        if Path(command[1]) == Path(item.__file__ or "")), None)
     if module is style_plan and process_boundary_for_case(case):
+        if arguments and arguments[0] in ("next-phase", "queue"):
+            require_installed_selector()
         command = style_cli_command(Path(command[1]), *arguments)
         module = None
     executable = Path(command[0])
@@ -207,6 +209,7 @@ class StylePlanFixture(unittest.TestCase):
         cls.snapshot = cls.template_repo.parent / "snapshot"
         cls.fixture_root.mkdir()
         cls.fixture_environment = copies_environment(cls.fixture_root)
+        configure_selector_fixture(cls.fixture_environment)
         with private_class_catalog(fixture_parent):
             cls.fixture_classes = mechanical_classes.classes()
         fixture = cls(methodName="runTest")
@@ -232,6 +235,7 @@ class StylePlanFixture(unittest.TestCase):
 
     def configure_fixture(self) -> None:
         _ = self.enterContext(python_reader())
+        _ = self.enterContext(mock.patch.object(style_next_adapter, "reader_binary", new=installed_selector))
         _ = self.enterContext(unqueued_style_children())
         _ = self.enterContext(mock.patch.object(mechanical_classes, "classes", return_value=self.fixture_classes))
         self.root = self.fixture_root
@@ -291,6 +295,7 @@ class StylePlanFixture(unittest.TestCase):
         _ = parent.write_text(self.production("main"))
         self.doc.parent.mkdir(parents=True)
         _ = self.doc.write_text(self.production("style/main"))
+        self.proposals_field(self.root / "proposals")
         self.style_units()
         self.plan = self.unit / "docs/style-production/units/names-unit.md"
         self.plan.parent.mkdir(parents=True)
@@ -321,9 +326,10 @@ class StylePlanFixture(unittest.TestCase):
         _ = unit_config.write(worktree, unit_config.UnitConfig(plan, unit_config.NoAppPort(), ()))
 
     def proposals_field(self, folder: Path) -> None:
-        """Name the Proposals folder in the production doc once."""
-        if "**Proposals:**" not in self.doc.read_text():
-            _ = self.doc.write_text(self.doc.read_text() + f"- **Proposals:** {folder}\n")
+        """Set the Proposals folder in the fixture document."""
+        source = re.sub(r"(?m)^- \*\*Proposals:\*\* .*\n", "", self.doc.read_text())
+        header, section, rest = source.partition("\n## ")
+        _ = self.doc.write_text(header.rstrip() + f"\n- **Proposals:** {folder}\n" + section + rest)
 
     def plan_header(self) -> str:
         return "\n".join([
@@ -364,13 +370,6 @@ class StylePlanFixture(unittest.TestCase):
         with style_ledger.open_ledger(self.repo) as ledger:
             ledger.set_tip(self.tip, "style/main")
 
-    def candidates(self, family: rules.Family = "names", blocked: tuple[str, ...] = ()) -> tuple[style_plan.TicketSelection, ...]:
-        self.finish_judging()
-        ledger = self.ledger()
-        board = self.board(*blocked)
-        busy = style_plan.busy_files(self.repo, self.doc, ledger, ticket_owner_id(family), board)
-        return style_plan.candidate_tickets(self.repo, ledger, busy, family, base=self.base(family))
-
     def base(self, family: rules.Family = "names") -> style_plan.UnitBase:
         return style_plan.unit_base(self.repo, f"demo-style-{family}")
 
@@ -395,7 +394,9 @@ class StylePlanFixture(unittest.TestCase):
         output, errors = io.StringIO(), io.StringIO()
         with redirect_stdout(output), redirect_stderr(errors):
             code = style_plan.main(["next-phase", "--unit", "names", "--plan", str(self.plan), "--repo", str(self.repo)])
-        return code, normalize_reply(output.getvalue()), errors.getvalue()
+        reply = "".join(line for line in output.getvalue().splitlines(keepends=True)
+                        if not line.startswith("no available work: "))
+        return code, reply, errors.getvalue()
 
 
     def record(self, rule: str, path: str, commit: str, ticket: str = "outside") -> None:
@@ -431,9 +432,6 @@ class StylePlanFixture(unittest.TestCase):
         _ = fixture_unit_location(recorded_showrunner("sample-style", self.doc, "sample"), "types", types)
         return plan
 
-    def names_files(self) -> set[str]:
-        return {path for ticket in self.candidates("names") for path in ticket.files}
-
     def prepare_binary_crate(self) -> None:
         (self.repo / self.sources[0]).unlink()
         self.write("crates/alpha/src/main.rs", "fn main() {}\n")
@@ -441,33 +439,6 @@ class StylePlanFixture(unittest.TestCase):
         for checkout in (self.style, self.unit):
             _ = self.git("merge", "--ff-only", "main", cwd=checkout)
         self.sync()
-
-    def held_cell_with_final_findings(self) -> tuple[str, tuple[style_plan.TicketSelection, ...]]:
-        """Hold crate alpha's lib.rs under an open proposal, then change only another file of its crate."""
-        read = self.rule("read", "tier: C\nfamily: names\ninput_scope: crate\n")
-        self.sync()
-        _ = self.held_proposal(read, self.sources[0])
-        self.write(self.sources[1], "pub fn changed() {}\n")
-        self.tip = self.commit()
-        self.sync()
-        self.unit_takes_tip()
-        for path in self.sources[1:]:
-            self.record(read, path, self.tip)
-        return read, (style_plan.TicketSelection("read", "names", "crates/alpha", (self.sources[0],), (read,)),)
-
-    def hold_more(self, read: str, *states: str) -> None:
-        """Add one finding to crate alpha's lib.rs in each state."""
-        ledger = self.ledger()
-        blob = next(item.blob for item in rules.load_rules(self.repo) if item.rule_id == read)
-        for number, state in enumerate(states, len(ledger.held_findings(style_ledger.AllHeldFindings())) + 1):
-            finding = ledger.hold(read, self.sources[0], number, f"defect {number}", "rename", "before", "after", blob, "outside")
-            if state == "unfiled":
-                continue
-            ledger.file_held(finding.finding_id, self.root / "proposal.md")
-            with closing(sqlite3.connect(ledger.database)) as connection:
-                _ = connection.execute("UPDATE held_findings SET state=?,withdrawn_by=? WHERE finding_id=?",
-                                       (state, int(state == "withdrawn"), finding.finding_id))
-                connection.commit()
 
     def judged_at_unit_tip_then_style_moves(self) -> tuple[str, str]:
         """Judge crate alpha's lib.rs at the unit tip, merge that into the style branch, then change crate alpha there.
@@ -534,14 +505,6 @@ class StylePlanFixture(unittest.TestCase):
         for checkout in (self.style, self.unit):
             _ = self.git("merge", "--ff-only", "main", cwd=checkout)
         self.sync()
-
-    def buildable_decisions(self, issues: tuple[Path, ...]) -> tuple[style_plan.BuildableDecision, ...]:
-        """Read approved fixture decisions for focused tests of the shared batch admission."""
-        definitions = {item.rule_id: item for item in rules.load_rules(self.repo)}
-        with self.ledger() as ledger:
-            findings = tuple((issue, ledger.proposal_findings(issue)) for issue in issues)
-        return tuple(style_plan.BuildableDecision(issue, definitions[members[0].rule], "crates/alpha", members)
-                     for issue, members in findings)
 
     def verification_ticket(self) -> str:
         """An assigned crate-alpha ticket with its base saved for package verification."""

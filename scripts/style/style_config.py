@@ -20,7 +20,7 @@ class StyleConfigError(ValueError):
 
 
 class ReaderSource(StrEnum):
-    """The code that supplies one style refill input: Python or the installed cargo-style."""
+    """The source of a style input."""
 
     PYTHON = "python"
     RUST = "rust"
@@ -38,9 +38,10 @@ def refill_reader() -> ReaderSource:
     return _configured_source("reader", "STYLE_TEST_READER_SOURCE")
 
 
-def refill_selection() -> ReaderSource:
-    """Read the source that selects the next ticket and lists the queue."""
-    return _configured_source("selection", "STYLE_TEST_SELECTION_SOURCE")
+def require_rust_selection() -> None:
+    """Require the Rust selector for refill and queue."""
+    if _configured_source("selection", "STYLE_TEST_SELECTION_SOURCE") is ReaderSource.PYTHON:
+        raise StyleConfigError("selection=python is no longer supported. Set selection=rust in style_reader.conf.")
 
 
 def refill_membership() -> ReaderSource:

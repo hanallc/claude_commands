@@ -152,8 +152,10 @@ def check_edit(fields: dict[str, object], cwd: str = "", paths: list[str] | None
         except (OSError, ValueError):
             if bound and not claude:
                 return EditCheck("the staff record is unreadable")
-    if claude and not bound and (owner is None or owner.kind != "unit"):
-        return EditCheck(native_claude=True)
+    if claude and not bound:
+        if owner is None or owner.kind != "unit":
+            return EditCheck(native_claude=True)
+        session_id = owner.current_session or session_id
     if paths is None:
         edit = _pre_edit_paths(fields, unit_edit=claude or bound, claude=claude)
         if isinstance(edit, EditCheck):
