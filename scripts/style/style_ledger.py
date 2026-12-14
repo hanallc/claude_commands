@@ -6132,16 +6132,14 @@ class Ledger:
     def record_berth_claim(self, id: str, reservation: str, worktree: Path, *,
                            phase_directory: Path | None = None) -> None:
         """Save the exact claim that the phase acquired."""
-        from scripts.berth import work_name
         from scripts.direct import phase_reservation
 
         _ = phase_reservation.berth_claim_id(reservation, f"ticket {id}")
         root = worktree.resolve()
         if self.git_common_directory(root) != self.git_common_directory(self.repo):
             raise LedgerError(f"ticket {id}: Berth claim needs a worktree in this repository")
-        name = work_name.read_work_name(phase_directory) if phase_directory is not None else ""
-        if phase_directory is not None and not name:
-            raise LedgerError(f"{phase_directory}: the work has no cargo-berth name")
+        name = (phase_reservation.read_phase_work_name(phase_directory, staff.caller_identity(), root=root)
+                if phase_directory is not None else "")
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
             ticket = self._ticket(id)
@@ -6356,7 +6354,6 @@ class Ledger:
             return (HeldReservationRelease(f"berth claims stay pending: {error}", True),)
 
     def _release_saved_berth_claims(self, id: str) -> tuple[HeldReservationRelease, ...]:
-        from scripts.berth import work_name
         from scripts.direct import phase_reservation
 
         releases: list[HeldReservationRelease] = []
@@ -6376,9 +6373,8 @@ class Ledger:
                     if phase_reservation.holds_ticket_claim(checkpoint, ticket, reservation):
                         directory = checkpoint
                         try:
-                            name = work_name.read_work_name(directory)
-                            if not name:
-                                raise phase_reservation.StateRefused(f"{directory}: the work has no cargo-berth name")
+                            name = phase_reservation.read_phase_work_name(
+                                directory, staff.caller_identity(), root=Path(worktree))
                         except (OSError, ValueError) as error:
                             releases.append(HeldReservationRelease(f"ticket {ticket}: reservation {reservation} stays held: {error}", True))
                             continue

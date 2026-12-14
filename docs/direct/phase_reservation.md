@@ -162,11 +162,13 @@ Do not dispatch until this contract reaches one of its four persisted states.
    | `busy` | Stop with “the ledger is busy, try again” and the exact board command to rerun; do not retry. |
 2. Run `phase_reservation.py claim --session-dir "${SESSION_DIR}" --phase <id> --repo <folder>`.
    This command saves the name and checkout before the claim.
-   The claim uses the production's merge branch as its target.
+   In the production's repository, the claim uses the production's merge branch as its target.
+   In other repositories, Berth selects the target.
    When the files list supplies no exact files, the first edit claims its paths.
 3. The Claude and Codex edit hooks use the stored name of the work in the edited checkout.
    When several pieces of work use the checkout, exactly one files list must cover each path.
    When the checkout has no open work, the first edit opens ad hoc work.
+   The unit's next checkpoint in that checkout ends the ad hoc work.
    The edit hook records its reservation as `Active`.
    A path a sibling phase holds can produce `left_unmapped`.
    The hook allows that edit without recording the sibling's reservation.
@@ -178,5 +180,7 @@ Do not dispatch until this contract reaches one of its four persisted states.
    A refusal stops the turn and leaves the path unchecked.
    The shell hook needs separate registration.
 5. Use the checkpoint commands for full drift and release.
-   These commands select the stored work name and the recorded reservation.
+   These commands select the work name and the recorded reservation.
+   Legacy work uses its original Berth key until release.
+   Release removes the name from the unit's allocation list.
 </CoordinatePhaseReservation>

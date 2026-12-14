@@ -7,8 +7,10 @@ from collections.abc import Collection
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from scripts.herdr.pane_env import BERTH_SESSION_ENV
+
 WORK_NAME_FILE = "berth_work_name"
-SESSION_ENVIRONMENT = "CARGO_BERTH_SESSION_ID"
+SESSION_ENVIRONMENT = BERTH_SESSION_ENV
 _LEGACY_SEPARATOR = ".phase-"
 _STAMP = re.compile(r"\.\d{4}-\d{2}-\d{2}\.\d{2}:\d{2}:\d{2}\Z")
 
@@ -32,7 +34,7 @@ def read_work_name(directory: Path) -> str:
         name = path.read_text(encoding="utf-8").removesuffix("\n")
     except FileNotFoundError:
         return ""
-    if not name or len(name) > 256 or any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in name):
+    if not name or any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in name):
         raise ValueError(f"{path}: invalid cargo-berth work name")
     return name
 

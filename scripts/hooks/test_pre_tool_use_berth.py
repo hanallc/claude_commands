@@ -1,6 +1,7 @@
 """Test Claude edit attribution against a fixture cargo-berth."""
 from __future__ import annotations
 
+import io
 import json
 import os
 import runpy
@@ -8,6 +9,7 @@ import subprocess
 import tempfile
 import unittest
 from collections.abc import Callable
+from contextlib import redirect_stderr
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,6 +19,8 @@ from unittest import mock
 from scripts.berth import work_name
 from scripts.direct import phase_reservation
 from scripts.direct.test_phase_reservation import isolate_fixture_git
+from scripts.hooks import berth_edit_check
+from scripts.lib import unit_runs
 from scripts.production import staff
 
 
@@ -32,6 +36,7 @@ class ClaudeBerthTests(unittest.TestCase):
     calls: list[tuple[list[str], str, object]] = []
     head = ""
     record = staff.StaffSnapshot(())
+    protected_tip = ""
 
     @override
     def setUp(self) -> None:
@@ -50,6 +55,7 @@ class ClaudeBerthTests(unittest.TestCase):
                                current_session=staff.StaffId("fixture-session"), run=staff.OpenRun(self.session_dir),
                                worktree=staff.PresentWorktree("natedev", self.repo))
         self.record = staff.StaffSnapshot(rows=(owner,))
+        self.protected_tip = ""
         _ = self.enterContext(mock.patch.object(staff, "local_snapshot", return_value=self.record))
         _ = self.enterContext(mock.patch.object(staff, "snapshot", return_value=self.record))
         _ = self.enterContext(mock.patch.object(staff, "record_path", return_value=self.folder / "staff.json"))
@@ -59,12 +65,19 @@ class ClaudeBerthTests(unittest.TestCase):
         def run(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
             if command[0] != "cargo-berth":
                 return original(command, **options)
-            environment = cast(dict[str, str], options.get("env", os.environ))
+            environment = cast(dict[str, str], options.get("env") or os.environ)
             self.calls.append((command[1:], environment.get(work_name.SESSION_ENVIRONMENT, ""), options.get("input")))
             acquired = {"reservation_id": "r1", "coordination_run_id": "c1", "phase_start_head": self.head,
                         "session_mapping_publication": {"status": "published"}}
             if command[1] == "claim":
                 status, data = "claimed", acquired
+            elif command[1] == "board":
+                status = "outstanding" if self.protected_tip else "active"
+                data = {"reservation_id": "r1", "lifecycle": {
+                    "status": status, "protected_tip": self.protected_tip}}
+            elif command[1] == "release":
+                self.protected_tip = phase_reservation.commit_id(cast(Path, options["cwd"]), "HEAD")
+                status, data = "outstanding", {"reservation_id": "r1", "protected_tip": self.protected_tip}
             else:
                 status, data = "clear", {"acquisition": acquired}
             result = {"status": status, "payload": {"kind": command[1], "data": data}}
@@ -116,8 +129,107 @@ class ClaudeBerthTests(unittest.TestCase):
 
     def test_a_non_unit_session_passes_its_native_session_to_the_engine_hook(self) -> None:
         payload = self.payload("producer-session")
-        self.assertEqual(self.decide(payload, claude=True), 0)
+        with mock.patch.dict(os.environ):
+            _ = os.environ.pop(work_name.SESSION_ENVIRONMENT, None)
+            self.assertEqual(self.decide(payload, claude=True), 0)
         self.assertEqual(self.calls, [(["hook", "pre-tool-use"], "", payload)])
+
+    def test_a_claude_unit_edit_without_a_scope_runs_the_native_hook(self) -> None:
+        outside = self.folder / "outside.txt"
+        payload = self.payload(path=outside)
+        self.assertEqual(self.decide(payload, claude=True), 0)
+        self.assertEqual([(args, raw) for args, _, raw in self.calls], [(["hook", "pre-tool-use"], payload)])
+
+    def test_a_codex_worker_uses_the_director_to_find_a_lost_legacy_record(self) -> None:
+        unit = self.record.rows[0]
+        worker = staff.StaffRow(staff.StaffId("worker"), "worker", "impl", staff.ReportsTo(unit.id),
+                                current_session=staff.StaffId("codex-worker"))
+        _ = (self.session_dir / "progress_history_state.json").write_text(json.dumps({
+            "owner_staff_id": unit.id, "open_phases": [{"id": "3", "status": "active"}],
+        }))
+        self.map_reservation(work_name.legacy_work_name(unit.current_session, "3"))
+        payload = json.dumps({"session_id": worker.current_session, "cwd": str(self.repo), "tool_name": "apply_patch",
+                              "tool_input": {"command": "*** Add File: example.txt\n+example\n"}})
+        with (mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((unit, worker))),
+              mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": unit.current_session,
+                                           "UNIT_RUN_DIR": "", phase_reservation.BOUND_PHASE_ENVIRONMENT: "0"}),
+              mock.patch.object(unit_runs, "open_run", return_value=self.session_dir) as open_run,
+              mock.patch("sys.stdout", new_callable=io.StringIO) as output):
+            self.assertEqual(self.decide(payload, claude=False), 0)
+        open_run.assert_called_once_with(unit.current_session)
+        self.assertIn("phase reservation record missing", output.getvalue())
+        self.assertEqual(self.calls, [])
+
+    def test_an_error_in_the_claude_edit_check_exits_two(self) -> None:
+        hook = Path(__file__).with_name("pre-tool-use-berth.py")
+        main = cast(Callable[[], int], runpy.run_path(str(hook))["main"])
+        with (mock.patch("sys.argv", [str(hook), "--claude"]),
+              mock.patch("sys.stdin", io.StringIO(self.payload())),
+              mock.patch.object(berth_edit_check, "check_edit", side_effect=RuntimeError("fixture error")),
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(main(), 2)
+        self.assertIn("fixture error", errors.getvalue())
+
+    def map_reservation(self, name: str) -> None:
+        ledger = self.repo / ".git" / phase_reservation.LEDGER_DIRECTORY
+        ledger.mkdir(exist_ok=True)
+        _ = (ledger / phase_reservation.SESSION_MAP_FILE).write_text(json.dumps({"identities": {
+            name: {"reservation_id": "r1", "coordination_run_id": "c1"},
+        }}))
+
+    def test_legacy_work_without_a_saved_name_uses_its_original_key(self) -> None:
+        directory = phase_reservation.phase_directory(self.session_dir, "3")
+        _ = phase_reservation.enroll(directory, "3", "board_ready")
+        _ = (directory / phase_reservation.WORKTREE_FILE).write_text(str(self.repo) + "\n")
+        _ = (directory / phase_reservation.BASELINE_FILE).write_text(self.head + "\n")
+        current = work_name.legacy_work_name("fixture-session", "3")
+        original = work_name.legacy_work_name("former-session", "3")
+        for state, expected in ((phase_reservation.AWAITING_FIRST_TOUCH, current),
+                                (phase_reservation.ACTIVE, original), (phase_reservation.PENDING, original)):
+            with self.subTest(state=state):
+                if state == phase_reservation.ACTIVE:
+                    self.map_reservation(original)
+                if state == phase_reservation.PENDING:
+                    phase_reservation.committed(directory, self.head)
+                self.assertEqual(phase_reservation.read_state(directory)["kind"], state)
+                self.assertEqual(self.decide(self.payload(), claude=True), 0)
+                self.assertEqual(self.calls[-1], (["check", "--path", "file:example.txt", "--json"], expected, None))
+                self.assertFalse((directory / work_name.WORK_NAME_FILE).exists())
+
+    def test_the_checkpoint_releases_adhoc_edits_and_removes_the_name_from_history(self) -> None:
+        self.assertEqual(self.decide(self.payload(), claude=True), 0)
+        phase, = phase_reservation.open_phases(self.session_dir)
+        name = work_name.read_work_name(phase.directory)
+        self.map_reservation(name)
+        history_dir = self.folder / "staff.json-berth-work"
+        history, = history_dir.glob("*.json")
+        allocated = cast(list[str], json.loads(history.read_text()))
+        self.assertEqual(allocated, [name])
+        other = work_name.make_work_name("other work", datetime(2026, 12, 5, tzinfo=timezone.utc), ())
+        _ = history.write_text(json.dumps([name, other]))
+        args = ["release-adhoc-edit", "--session-dir", str(self.session_dir), "--repo", str(self.repo),
+                "--commit", self.head]
+        with mock.patch.object(staff, "caller_identity", return_value="fixture-session"):
+            self.assertEqual(phase_reservation.main(args), 0)
+            self.assertEqual(phase_reservation.main(args), 0)
+        self.assertEqual([key for argv, key, _ in self.calls if argv[0] == "release"], [name])
+        self.assertEqual(phase_reservation.open_phases(self.session_dir), [])
+        self.assertEqual((phase.directory / phase_reservation.RELEASED_FILE).read_text().strip(), self.head)
+        self.assertEqual(json.loads(history.read_text()), [other])
+
+    def test_a_standalone_repository_uses_its_own_integration_target(self) -> None:
+        other = self.folder / "production"
+        _ = subprocess.run(["git", "init", "-qb", "production-integration", str(other)], check=True, capture_output=True)
+        document = other / "production.md"
+        _ = document.write_text("# Production fixture\n")
+        production = staff.StaffRow(staff.StaffId("production"), "showrunner", "production", staff.StaffRoot(),
+                                    current_session=staff.StaffId("production-session"), doc=staff.LiveDoc("natedev", document))
+        unit = replace(self.record.rows[0], parent=staff.ReportsTo(production.id))
+        record = staff.StaffSnapshot((unit, production))
+        with (mock.patch.object(staff, "local_snapshot", return_value=record),
+              mock.patch.object(staff, "snapshot", return_value=record)):
+            self.assertEqual(self.decide(self.payload(), claude=True), 0)
+        self.assertEqual(self.calls[0][0], ["claim", "--head", self.head, "--path", "file:example.txt", "--json"])
 
     def test_an_edit_in_a_nested_checkout_uses_that_checkouts_phase(self) -> None:
         nested = self.repo / "nested"

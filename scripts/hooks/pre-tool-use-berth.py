@@ -41,7 +41,15 @@ def decide(raw: str, *, claude: bool = False) -> int:
 
 
 def main() -> int:
-    return decide(sys.stdin.read(), claude=sys.argv[1:] == ["--claude"])
+    claude = sys.argv[1:] == ["--claude"]
+    try:
+        return decide(sys.stdin.read(), claude=claude)
+    except Exception as error:
+        reason = f"The Berth edit check failed ({type(error).__name__}): {error}"
+        if claude:
+            print(reason, file=sys.stderr)
+            return 2
+        return _refuse(reason)
 
 
 if __name__ == "__main__":

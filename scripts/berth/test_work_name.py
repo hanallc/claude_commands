@@ -14,8 +14,9 @@ from scripts.berth import work_name
 
 
 def berth_name_literals(source: str) -> list[int]:
-    # These date formats use the dot that separates the date and time in a work name.
-    pattern = re.compile(r"[.]phase" + r"-|%Y-%m-%d[.]|[.]%H:%M:%S")
+    # These formats use a dot between the date and time in a work name.
+    iso = r"\.iso" + r"""format\((?:sep\s*=\s*)?['"]\.['"]|\.iso""" + r"""format\(.*\.replace\(\s*['"]T['"]\s*,\s*['"]\.['"]"""
+    pattern = re.compile(r"[.]phase" + r"-|%Y-%m-%d[.]|[.]%H:%M:%S|" + iso)
     return [number for number, line in enumerate(source.splitlines(), 1) if pattern.search(line)]
 
 
@@ -45,26 +46,36 @@ class WorkNameTests(unittest.TestCase):
 
     def test_only_work_name_builds_berth_names(self) -> None:
         scripts = Path(__file__).resolve().parents[1]
+        commands = scripts.parent / "commands"
         builder = scripts / "berth" / "work_name.py"
         config_fixture = scripts / "mac_test" / "test_linux_runner.py"
         config_key = re.compile(r"(?:target_budget_gib|devshell|linux_only)\.phase" + r"-copy=")
         matches: list[str] = []
-        for path in scripts.rglob("*"):
-            if path.suffix not in (".py", ".sh") or path == builder:
-                continue
-            source = path.read_text(encoding="utf-8")
-            if path == config_fixture:
-                source = config_key.sub("", source)
-            matches.extend(f"{path.relative_to(scripts)}:{number}" for number in berth_name_literals(source))
+        for directory in (scripts, commands):
+            for path in directory.rglob("*"):
+                if path.suffix not in (".py", ".sh", ".md") or path == builder:
+                    continue
+                source = path.read_text(encoding="utf-8")
+                if path == config_fixture:
+                    source = config_key.sub("", source)
+                matches.extend(f"{path.relative_to(scripts.parent)}:{number}" for number in berth_name_literals(source))
         self.assertEqual(matches, [])
 
     def test_suffix_literals_in_variables_are_detected(self) -> None:
         legacy = ".phase" + "-"
         timestamp = "%Y-%m-%d" + "." + "%H:%M:%S"
+        iso = "iso" + "format"
         examples = (
             f"form = '{{}}{{:{timestamp}}}'\nname = form.format(unit, start)",
             f"suffix='{legacy}'\nname=\"$native$suffix$phase\"",
+            f"name = unit + '.' + start.{iso}(sep='.', timespec='seconds')",
+            f"name = unit + '.' + start.{iso}().replace('T', '.')",
         )
         for source in examples:
             with self.subTest(source=source):
                 self.assertEqual(berth_name_literals(source), [1])
+
+    def test_a_long_saved_name_keeps_its_full_value(self) -> None:
+        name = "a" * 256 + ".2026-12-05.12:13:07"
+        _ = (self.directory / work_name.WORK_NAME_FILE).write_text(name + "\n")
+        self.assertEqual(work_name.read_work_name(self.directory), name)

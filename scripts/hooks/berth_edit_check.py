@@ -139,17 +139,16 @@ def check_edit(fields: dict[str, object], cwd: str = "", paths: list[str] | None
     bound = os.environ.get(BOUND_PHASE_ENVIRONMENT) == "1"
     director = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
     payload_session = fields.get("session_id")
-    session_id = (payload_session if isinstance(payload_session, str) and payload_session
-                  else staff.caller_identity())
+    caller = (payload_session if isinstance(payload_session, str) and payload_session
+              else staff.caller_identity())
+    session_id = director if director and not (bound or claude) else caller
     member = owner = None
     if session_id or director:
         try:
             record = staff.local_snapshot()
-            member = record.by_member_reference(session_id)
-            if member is None and not (bound or claude) and director:
-                session_id = director
-                member = record.by_member_reference(director)
-            owner = record.owner_of(session_id)
+            reference = caller if record.by_member_reference(caller) is not None else session_id
+            member = record.by_member_reference(reference)
+            owner = record.owner_of(reference)
         except (OSError, ValueError):
             if bound and not claude:
                 return EditCheck("the staff record is unreadable")
@@ -161,10 +160,7 @@ def check_edit(fields: dict[str, object], cwd: str = "", paths: list[str] | None
             return edit
         cwd, paths = edit
 
-    session_dir = _seat_session_dir(session_id)
-    if session_dir is None and director and director != session_id and not (claude or bound):
-        if owner is None or owner.current_session == director:
-            session_dir = _seat_session_dir(director)
+    session_dir = _seat_session_dir((director or session_id) if not claude else session_id)
     if member is not None and member.kind == "unit" and (claude or session_dir is None):
         if isinstance(member.run, staff.OpenRun):
             session_dir = member.run.path
@@ -180,16 +176,15 @@ def check_edit(fields: dict[str, object], cwd: str = "", paths: list[str] | None
         except (OSError, ValueError) as error:
             return EditCheck(str(error))
     if session_dir is None:
-        required = bound or claude or owner is not None and owner.kind == "unit"
-        return EditCheck("the Berth work folder is missing" if required else "")
+        return EditCheck("the Berth run is missing" if bound else "", native_claude=claude and not bound)
     if not paths:
-        return EditCheck()
+        return EditCheck(native_claude=claude)
 
     exact_claude = claude and not bound
     try:
         edits = _edits(Path(cwd), paths, claude=exact_claude)
         if not edits:
-            return EditCheck(native_claude=exact_claude and phase_reservation.repository_root(Path(cwd)) is None)
+            return EditCheck(native_claude=claude)
         work_name.require_native_session(session_id)
         try:
             phases = phase_reservation.open_phases(session_dir)
