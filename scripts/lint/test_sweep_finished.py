@@ -426,16 +426,14 @@ class FinishedFolderTests(unittest.TestCase):
         self.assertIn(f"kept, not listed: {self.build}", line)
         self.assertIn("cannot read staff record", line)
 
-    def test_expiry_lists_build_output_but_keeps_the_numbered_copy(self) -> None:
+    def test_expiry_scans_build_output_and_numbered_copies_once(self) -> None:
         _, path = self.old_output()
         copy = output(self.build, "1")
         scan = tmp_sweep.ProcessUsesKnown([], unreadable_process_pids=(FIRST_FIXTURE_PID,))
         with (mock.patch.object(sys, "platform", "linux"),
-              mock.patch.object(tmp_sweep, "removal_process_paths", return_value=scan) as read,
-              redirect_stderr(errors := io.StringIO())):
+              mock.patch.object(tmp_sweep, "removal_process_paths", return_value=scan) as read):
             self.assertEqual(finished_output.unprotected_output_folders(
-                (path, copy), self.build, ignore_unreadable_for=(path,)), (path,))
-        self.assertIn(f"kept, not listed: {copy} (process use scan is incomplete", errors.getvalue())
+                (path, copy), self.build, ignore_unreadable=True), (path, copy))
         read.assert_called_once()
 
     def test_unavailable_process_table_keeps_build_output(self) -> None:
@@ -1290,15 +1288,15 @@ class FinishedNumberedCopyTests(unittest.TestCase):
                     proc = self.root / "proc"
                     proc.mkdir()
                     (proc / str(child.pid)).symlink_to(Path("/proc") / str(child.pid))
-                    scan = checkout_safety.linux_process_directories(proc)
+                    scan = tmp_sweep.process_paths(str(proc), str(path), user_processes_only=True)
                 else:
-                    scan = checkout_safety.ProcessDirectoriesRead((path,))
-                with mock.patch.object(checkout_safety, "process_directories", return_value=scan):
+                    scan = tmp_sweep.ProcessUsesKnown([(str(path), child.pid, tmp_sweep.WORKS_IN)])
+                with mock.patch.object(tmp_sweep, "removal_process_paths", return_value=scan):
                     status, printed = self.run_sweep("remove")
             finally:
                 _ = child.communicate(timeout=10)
         self.assertEqual(status, 0, printed)
-        self.assertIn(f"kept {str(path)!r}: a process works in the checkout", printed)
+        self.assertIn(f"kept {str(path)!r}: a process works in the checkout (pid {child.pid} ", printed)
         self.assertTrue((path / "source.txt").is_file())
         self.assertNotIn('"copy release"', self.records())
 
@@ -1338,8 +1336,8 @@ class FinishedNumberedCopyTests(unittest.TestCase):
     def test_saved_removal_keeps_a_staged_checkout_with_a_live_process(self) -> None:
         path = self.idle_copy(1)
         stage = interrupt_copy_after_staging(path)
-        scan = checkout_safety.ProcessDirectoriesRead((stage,))
-        with mock.patch.object(checkout_safety, "process_directories", return_value=scan):
+        scan = tmp_sweep.ProcessUsesKnown([(str(stage), FIRST_FIXTURE_PID, tmp_sweep.WORKS_IN)])
+        with mock.patch.object(tmp_sweep, "removal_process_paths", return_value=scan):
             status, printed = self.run_sweep("remove")
         self.assertEqual(status, 0, printed)
         self.assertIn(f"kept {str(path)!r}: a process works in the checkout", printed)

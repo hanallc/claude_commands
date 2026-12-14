@@ -928,6 +928,9 @@ def claim_group(*, retry_filing: RetryFiling | None = None, destination: tuple[s
     _fetch_queued_commits()
     with _reconciled() as (items, groups):
         _release_finished_groups(items, groups, retry_filing=retry_filing)
+        # A group stopped by a remote with no connection runs again at the next line pass, with no hand step (List 2831).
+        if destination is None and not requested and (rerun := _rerun_group(groups)) is not None:
+            return _saved_claim(rerun)
         pending = _pending_bump()
         eligible: list[tuple[LineItem, _ClaimEntry]] = []
         refusals: dict[BatchCommit, str] = {}
@@ -1362,6 +1365,38 @@ def close_group(group: merge_group_record.GroupRecord) -> merge_group_record.Gro
         if any(member.outcome is merge_bisect.Outcome.HELD_WITH_ANCESTOR for member in group.members):
             write_text_atomic(line_path(), json.dumps(items, indent=1) + "\n")
         return group.close()
+
+
+def _rerun_path(group_id: str) -> Path:
+    return land_runs.state_dir() / "groups" / "rerun" / group_id
+
+
+def request_rerun(group_id: str) -> None:
+    """Make the next claim-group return this open group: its last run opened no connection to the remote (List 2831)."""
+    path = _rerun_path(group_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_text_atomic(path, "")
+
+
+def clear_rerun(group_id: str) -> None:
+    """The group runs again now, so the next claim needs no rerun of it."""
+    _rerun_path(group_id).unlink(missing_ok=True)
+
+
+def _rerun_group(groups: dict[str, merge_group_record.GroupRecord]) -> merge_group_record.GroupRecord | None:
+    """The first open group with a rerun request that the caller serves and no run holds."""
+    from scripts.production import merge_group_record
+
+    running = land_runs.running_lands()
+    serves = _caller_serves()
+    for group in groups.values():
+        if not _rerun_path(group.group_id).exists():
+            continue
+        if group.step is merge_group_record.Step.DONE:
+            clear_rerun(group.group_id)
+        elif not _running(group, running) and serves(group.pinned.production):
+            return group
+    return None
 
 
 def _resume_path(group: merge_group_record.GroupRecord) -> Path:

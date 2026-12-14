@@ -1364,6 +1364,10 @@ A List that reads as empty is a read fault: the group stays held and returns no 
 Recovery restores each claim by request ID.
 `recover-group` and `run-group` rebuild a missing batch from the saved members, including for Phase 5 groups.
 `run-group` uses the saved batch and releases the rows when the group ends.
+A Git command that fails because ssh opens no connection to the remote sent nothing (List 2831).
+Its group stays open with no hold, records no failed result and sends the units no notice.
+The run saves a rerun request, so the next `claim-group` returns that group with no hand step. The next run clears the request.
+A refused key or a rejected push still stops as before.
 The queue saves final failure receipts before it closes a held group.
 The group keeps its record if the line lacks the original request for a pending or held checkpoint.
 The queue removes merged and returned requests by the member's saved request ID.
