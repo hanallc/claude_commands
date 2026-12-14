@@ -2801,7 +2801,8 @@ class WorkerCommandTests(unittest.TestCase):
                     send_keys(pane, *keys, target=target, expected_text=expected_text)
                     self.agent.compact_inputs[pane] = ""
 
-                def compact_composer(pane: str) -> herdr.ComposerInput:
+                def compact_composer(pane: str, *, codex: bool = False) -> herdr.ComposerInput:
+                    del codex
                     return herdr.ComposerInput(self.agent.compact_inputs.get(pane, ""))
 
                 with (patch.object(self.fixture.world, "composer", side_effect=compact_composer),
@@ -2935,7 +2936,8 @@ class WorkerCommandTests(unittest.TestCase):
                     send_keys(pane, *keys, target=target, expected_text=expected_text)
                     self.agent.compact_inputs[pane] = ""
 
-                def compact_composer(pane: str) -> herdr.ComposerInput:
+                def compact_composer(pane: str, *, codex: bool = False) -> herdr.ComposerInput:
+                    del codex
                     return herdr.ComposerInput(self.agent.compact_inputs.get(pane, ""))
 
                 with (ExitStack() as live_runs, patch.object(worker, "_spawn_compaction", side_effect=queue),
