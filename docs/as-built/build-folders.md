@@ -374,6 +374,8 @@ Unit homes, unstarted worktrees, active use, and work that awaits publication st
 Dry-run prints the assessment without publishing a list or sending a notice.
 The sweep lists worktree output `<build root>/<repo>/<unit>/<short name>` at once, with no cutoff, when `~/worktrees/<repo>` exists and `~/worktrees/<repo>/<unit>/<short name>` does not.
 A worktree that exists keeps its output, because the next phase of the unit builds there.
+An expired output of a worktree that exists gets the Git checks of the finished-worktree rule (`checkout_safety.checkout_keep_reason`). A worktree with commits outside `origin/main`, changes or kept ignored files keeps its output, and the sweep prints the reason.
+An expired folder that a process uses stays through the shared process scan. `ExpiredFolderProofTests` proves both cases in bubblewrap, in report and remove modes.
 For each output that stays whole, the sweep lists the target folder parts that no later build reads (`target_leftovers`, L2828):
 
 1. Kind 1: `deps/` and `.fingerprint/` of a profile whose newest build wrote `build/<package>/<hash>`. `examples/` stays.
@@ -443,6 +445,7 @@ A worktree is finished when all of these are true:
 3. No process has its working folder in it.
    On Linux the scan reads each thread's cwd link in `/proc`. A thread in exit has no cwd link.
    The scan skips that thread only when a second read of its stat proves the exit: the entry is gone, the state is Z or X, or the flags have `PF_EXITING`.
+   When each thread of a process is in exit, the scan skips the process if its own stat shows the same proof.
    With no proof, the scan cannot prove the worktree free, and the sweep keeps every finished worktree for that round.
 4. The sweep only: a commit was made in it. Its HEAD reflog has a commit, cherry-pick, revert, rebase pick or merge commit.
    This keeps a worktree that a unit made for its next work, also after a fast-forward to main.

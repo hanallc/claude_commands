@@ -2273,6 +2273,44 @@ class PromptSubmissionTests(unittest.TestCase):
             self.assertIsInstance(self.submit(), herdr.PromptSubmitted)
         self.assertEqual(len(self.typed), 1)
 
+    def test_opening_prompt_uses_the_codex_composer_with_a_wrapped_footer(self) -> None:
+        pane = "destination:p1"
+        text = "resume the saved work"
+        self.screen = (
+            "› Reply with ready. Do not use tools.\n\n"
+            "• ready\n\n"
+            "› \x1b[2mAsk Codex to do anything\x1b[0m\n\n"
+            "  pilot-director unit for pilot-showrunner |\n"
+            "  ~/worktrees/claude/pilot-director/worktree | pilot-\n"
+            "  director…\n"
+            "  ← for agents · ? for shortcuts             ⚠ 1 warning · f2 to view"
+        )
+        info = {"shell_pid": 23455, "foreground_process_group_id": 23456,
+                "foreground_processes": [{"pid": 23456, "argv": ["codex"]}]}
+        foreground_test_support.write_reply_argv(self.root / "proc", {"process_info": info})
+        native = herdr.NativeAgentProcess(herdr.PaneSessionReport(self.transcript.session_id), "codex-start", {})
+
+        def result(*arguments: str) -> dict[str, object]:
+            if arguments == ("agent", "get", pane):
+                return {"agent": {"agent": "codex", "agent_status": "done", "interactive_ready": True}}
+            self.assertEqual(arguments, ("pane", "process-info", "--pane", pane))
+            return {"process_info": info}
+
+        def readiness(target: str) -> herdr.WorkerReadiness:
+            return type(self.client).readiness(self.client, target)
+
+        self.submit_on_type = True
+        with (patch.object(self.client, "result", side_effect=result),
+              patch.object(self.client, "readiness", side_effect=readiness),
+              patch.object(herdr, "native_process", return_value=native),
+              patch.object(herdr, "prompt_recipient_process",
+                           return_value=herdr.PromptRecipientUnavailable("no Claude registry entry")) as registry):
+            outcome = self.submit(timeout_ms=1000, text=text)
+        self.assertIsInstance(outcome, herdr.PromptSubmitted)
+        self.assertEqual(self.typed, [(pane, script_prompt(text), 0)])
+        self.assertEqual(self.enters, [])
+        registry.assert_not_called()
+
     def test_opening_prompt_respects_a_codex_childs_terminal_input(self) -> None:
         self.submit_on_type = True
         info = {"process_info": {"shell_pid": 23455, "foreground_process_group_id": 23456,
@@ -2282,21 +2320,29 @@ class PromptSubmissionTests(unittest.TestCase):
                                  ]}}
         foreground_test_support.write_reply_argv(self.root / "proc", info)
         native = herdr.NativeAgentProcess(herdr.PaneSessionReport(self.transcript.session_id), "fixture-start", {})
-        for holds_terminal in (True, False):
-            with self.subTest(holds_terminal=holds_terminal):
+        for holds_terminal, replaced in ((True, False), (False, True), (False, False)):
+            with self.subTest(holds_terminal=holds_terminal, replaced=replaced):
                 self.elapsed = 0
                 self.typed.clear()
+                self.screen = "› \x1b[2mAsk Codex to do anything\x1b[0m"
                 device = herdr.StdinCharacterDevice(3) if holds_terminal else herdr.NonTerminalStdin.PROVED
+                replacement = herdr.NativeAgentProcess(native.identity, "replacement-start", {}) if replaced else native
                 with (patch.object(herdr, "_PLATFORM", "linux"),
                       patch.object(herdr, "_linux_process_stat", return_value=["S", "23456", "0", "0", "3"]),
                       patch.object(herdr, "_stdin_device", return_value=device) as stdin,
-                      patch.object(herdr, "native_process", return_value=native),
+                      patch.object(herdr, "native_process", side_effect=(native, replacement, replacement)),
+                      patch.object(self.client, "readiness", return_value={"codex": True,
+                          "agent_status": herdr.AgentStatus.DONE, "interactive_ready": True}),
                       patch.object(self.client, "result", return_value=info)):
                     outcome = self.submit()
                 stdin.assert_called_once_with(23457, darwin=False)
                 if holds_terminal:
                     assert isinstance(outcome, herdr.PromptNotSubmitted)
                     self.assertIn("terminal held by hook", outcome.reason)
+                    self.assertEqual(self.typed, [])
+                elif replaced:
+                    assert isinstance(outcome, herdr.PromptNotSubmitted)
+                    self.assertIn("recipient changed", outcome.reason)
                     self.assertEqual(self.typed, [])
                 else:
                     self.assertIsInstance(outcome, herdr.PromptSubmitted)

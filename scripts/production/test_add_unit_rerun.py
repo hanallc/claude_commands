@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack, nullcontext, redirect_stdout
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from dataclasses import replace
 import io
 import json
@@ -21,7 +21,7 @@ from scripts.production import add_showrunner, add_unit, showrunners
 from scripts.production import add_showrunner_test_support
 from scripts.accounts import accounts, role_map
 from scripts.agents import member_launch, pane_record
-from scripts.herdr import herdr, herdr_types, pane_launch, turn_end, worker_panes
+from scripts.herdr import foreground_test_support, herdr, herdr_types, pane_launch, turn_end, worker_panes
 from scripts.direct import pass_record
 from scripts.direct.assign_launcher_test_support import AssignLauncherFixture
 from scripts.production import unit_lookup
@@ -518,18 +518,63 @@ class AddUnitRerunTests(AddUnitTestCase):
             events.append("first turn ended")
             return herdr.ObservedAgentState(herdr.AgentStatus.DONE)
 
-        def submit(target: str, prompt: herdr.OpeningPrompt, at: datetime, _timeout: int) -> herdr.PromptSubmitted:
+        def submit(target: str, prompt: herdr.OpeningPrompt, at: datetime, _timeout: int) -> herdr.PromptSubmitOutcome:
             self.assertEqual(target, current_pane)
             owner = staff.authority_snapshot().by_current_session(identity)
             assert owner is not None
             self.assertEqual((owner.name, owner.parent), (name, staff.ReportsTo(production.owner.id)))
             self.assertEqual(prompt.transcript, herdr.SessionTranscript(Path(environment["CODEX_HOME"]), identity))
             self.assertIn("Read ~/.claude/commands/unit/direct.md in full.", prompt.text)
+            self.assertEqual(add_unit.read_opening(opening)["session_id"], identity)
             if case == "standby":
                 self.assertIn("Read ~/.claude/commands/unit/direct.md in full.", role_start())
-            self.assertEqual(add_unit.read_opening(opening)["session_id"], identity)
+                return herdr.PromptNotSubmitted("destination never became ready for input", state="not_sent")
             events.append("opening")
             return herdr.PromptSubmitted(at)
+
+        def retry_standby() -> CompletedProcess[str]:
+            saved = add_unit.read_opening(opening)
+            self.assertEqual(saved["session_id"], identity)
+            self.assertNotIn("prompt_attempted", saved)
+            owner = staff.authority_snapshot().by_current_session(identity)
+            assert owner is not None
+            self.assertEqual(owner.name, name)
+            self.assertTrue(add_unit.unit_intent_path(production, name).is_file())
+            info = {"shell_pid": pid - 1, "foreground_process_group_id": pid,
+                    "foreground_processes": [{"pid": pid, "argv": arguments}]}
+            foreground_test_support.write_reply_argv(Path(self.env["HERDR_PROC"]), {"process_info": info})
+            rollout = Path(self.env["HOME"]) / ".codex" / "sessions" / f"rollout-{identity}.jsonl"
+            rollout.parent.mkdir(exist_ok=True)
+            (Path(environment["CODEX_HOME"]) / "sessions").symlink_to(rollout.parent, target_is_directory=True)
+            at = datetime.fromisoformat(saved["launched_at"]) + timedelta(seconds=1)
+
+            def result(*command: str) -> dict[str, object]:
+                if command == ("agent", "get", pane):
+                    return {"agent": {"agent": "codex", "agent_status": "done", "interactive_ready": True}}
+                self.assertEqual(command, ("pane", "process-info", "--pane", pane))
+                return {"process_info": info}
+
+            def run(*command: str) -> str:
+                if command == ("pane", "read", pane, "--source", "visible", "--format", "ansi"):
+                    return ("› \x1b[2mAsk Codex to do anything\x1b[0m\n\n"
+                            "  pilot-director unit for pilot-showrunner |\n"
+                            "  ~/worktrees/pilot-director/worktree | pilot-\n"
+                            "  director…\n"
+                            "  ← for agents · ? for shortcuts             ⚠ 1 warning · f2 to view")
+                self.assertEqual(command[:3], ("agent", "prompt", pane))
+                self.assertEqual(len(command), 4)
+                self.assertIn(saved["prompt"], command[3])
+                self.assertEqual(staff.by_id(owner.id), owner)
+                with rollout.open("a", encoding="utf-8") as stream:
+                    _ = stream.write(json.dumps({"type": "event_msg", "timestamp": at.isoformat(),
+                        "payload": {"type": "user_message", "message": command[3]}}) + "\n")
+                events.append("opening")
+                return ""
+
+            with (patch.object(herdr.Herdr, "result", side_effect=result),
+                  patch.object(herdr.Herdr, "run", side_effect=run),
+                  patch.object(sessions, "running_sessions", return_value=[])):
+                return pilot_cli(self, name, *options, "--account", "codex2")
 
         native_process = herdr.NativeAgentProcess(herdr.EnvironmentThread(identity), "pilot-start", environment)
         launch = nullcontext() if case == "standby" else patch.object(herdr, "launch_prepared_agent", side_effect=start)
@@ -549,23 +594,30 @@ class AddUnitRerunTests(AddUnitTestCase):
               patch.object(herdr.Herdr, "wait_turn_end", side_effect=wait_first_turn),
               patch.object(herdr, "native_process", return_value=native_process),
               patch.object(herdr.Herdr, "native_pane_process", return_value=native_process),
-              patch.object(pane_record, "process_arguments", return_value=arguments),
-              patch.object(herdr.Herdr, "submit_opening_prompt", side_effect=submit)):
-            if case in ("lost-move-reply", "prompt-not-delivered", "live-pid", "start-not-delivered"):
-                stopped = pilot_cli(self, name, *options, "--account", "codex2")
-                self.assertEqual(stopped.returncode, 2, stopped.stderr)
-                self.assertIn("to retry", stopped.stderr)
-                self.assertIsNone(staff.authority_snapshot().by_current_session(identity))
-                if case in ("lost-move-reply", "start-not-delivered"):
-                    self.assertEqual(add_unit.read_opening(opening)["pane"], pane)
-                else:
-                    self.assertIn("to stop the saved process", stopped.stderr)
-                    self.assertIn("AgentProcessIdentity(199100, 123)", stopped.stderr)
-                    opened.assert_not_called()
-                    self.assertEqual(events, [])
-                    saved_process = None
-                    running = False
-            result = pilot_cli(self, name, *options, "--account", "codex2")
+              patch.object(pane_record, "process_arguments", return_value=arguments)):
+            if case == "standby":
+                with patch.object(herdr.Herdr, "submit_opening_prompt", side_effect=submit):
+                    pending = pilot_cli(self, name, *options, "--account", "codex2")
+                self.assertEqual(pending.returncode, 2, pending.stderr)
+                self.assertIn("destination never became ready for input", pending.stderr)
+                result = retry_standby()
+            else:
+                with patch.object(herdr.Herdr, "submit_opening_prompt", side_effect=submit):
+                    if case in ("lost-move-reply", "prompt-not-delivered", "live-pid", "start-not-delivered"):
+                        stopped = pilot_cli(self, name, *options, "--account", "codex2")
+                        self.assertEqual(stopped.returncode, 2, stopped.stderr)
+                        self.assertIn("to retry", stopped.stderr)
+                        self.assertIsNone(staff.authority_snapshot().by_current_session(identity))
+                        if case in ("lost-move-reply", "start-not-delivered"):
+                            self.assertEqual(add_unit.read_opening(opening)["pane"], pane)
+                        else:
+                            self.assertIn("to stop the saved process", stopped.stderr)
+                            self.assertIn("AgentProcessIdentity(199100, 123)", stopped.stderr)
+                            opened.assert_not_called()
+                            self.assertEqual(events, [])
+                            saved_process = None
+                            running = False
+                    result = pilot_cli(self, name, *options, "--account", "codex2")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(opened.call_count, int(not retained))
             prompted.assert_not_called()
