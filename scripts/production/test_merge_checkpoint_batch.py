@@ -3577,6 +3577,38 @@ if Path({marker!r}).is_file() and not (state / "validation-green").exists():
             self.assertEqual(land_runs.last_results()[beta.commit]["state"], "returned")
             self.assertEqual(land_queue.read_items(), [])
 
+    def test_a_push_with_no_connection_keeps_the_group_open_for_run_group(self) -> None:
+        # List 2831 (Dec 14): a DNS fault failed a group push, and the stop told the units the showrunner would inspect it.
+        alpha = self.row("alpha", 1)
+        real_git = merge_checkpoint.git
+        failed: list[tuple[str, ...]] = []
+
+        def git(checkout: Path, *args: str, berth_session: str = "") -> subprocess.CompletedProcess[str]:
+            if args[:1] == ("push",) and not failed:
+                failed.append(args)
+                return subprocess.CompletedProcess(["git", *args], 128, "", (
+                    "ssh: Could not resolve hostname github.com: Temporary failure in name resolution\n"
+                    "fatal: Could not read from remote repository.\n"))
+            return real_git(checkout, *args, berth_session=berth_session)
+
+        with self.gate(lambda _: self.red()), patch.object(merge_checkpoint, "git", side_effect=git):
+            stopped = self.batch(alpha)
+        self.assertEqual(stopped.returncode, 1, self.last_batch_output)
+        self.assertTrue(failed, self.last_batch_output)
+        group = self.group()
+        self.assertIsNot(group.step, merge_group_record.Step.DONE)
+        self.assertIn(f"run land_queue.py run-group {group.group_id} again", self.last_batch_output)
+        self.assertNotIn("send alpha:", self.last_batch_output)
+        with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+            self.assertNotIn(alpha.commit, land_runs.last_results())
+            recovered = land_queue.recover_group()
+        self.assertEqual(recovered.group_id if recovered is not None else "", group.group_id)
+
+        with self.gate(lambda _: self.red()):
+            resumed = self.batch(alpha, approve=False)
+        self.assertEqual(resumed.returncode, 0, self.last_batch_output)
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED)
+
     def test_a_requested_return_at_adding_entries_takes_the_row_out(self) -> None:
         # Group 52 (Dec 13): a failure in no row's own files stops the group at adding_entries.
         # The line then asks it to return beta; the next run returns beta there and merges alpha.

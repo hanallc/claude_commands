@@ -49,6 +49,13 @@ class Stop(Exception):
         self.message: str = message
 
 
+class OriginUnreachable(Stop):
+    """ssh opened no connection to the remote, so the command sent nothing (List 2831)."""
+
+    def __init__(self, step: str, detail: str) -> None:
+        super().__init__(step, "failed", detail, "no connection opened, so nothing was sent; run the same command again")
+
+
 def tool(name: str, fallback: Path, override: str) -> str:
     return os.environ.get(override) or shutil.which(name) or str(fallback)
 
