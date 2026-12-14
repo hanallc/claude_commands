@@ -3623,8 +3623,8 @@ def add_shot_flags(parser: argparse.ArgumentParser, *,
     _ = parser.add_argument("--pitch", type=float)
     _ = parser.add_argument(
         "--margin", type=float,
-        help=f"0 to {hana_shot_settings.number('max_margin')}; viewport fraction to reserve for a fit. "
-        "Selected targets use Hana's G margin.",
+        help=(f"0 to {hana_shot_settings.number('max_margin')}; viewport fraction to reserve for a fit. "
+              + "Selected targets use Hana's G margin."),
     )
     _ = parser.add_argument("--focus", help="x,y,z (pose mode)")
     _ = parser.add_argument("--radius", type=float)
