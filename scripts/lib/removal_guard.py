@@ -44,6 +44,8 @@ LEGACY_TOP = frozenset(("cargo", "paths", "hana-ci", "session"))
 PROTECTED_TOP = LEGACY_TOP | USER_REMOVAL_ROOTS
 RESERVED_UNIT_NAMES = frozenset(("main", "ci", "scratch"))
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+# A part name can start with a dot (.fingerprint); "." and ".." never match.
+PART_NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*|\.[A-Za-z0-9_-][A-Za-z0-9_.-]*")
 
 
 class UnknownMaker(Enum):
@@ -471,8 +473,26 @@ class RemovalGuard:
         """Hold the checked parent until the caller finishes with the entry."""
         if isinstance(self.build_root, MissingBuildRoot):
             raise Refused(RefusalReason.UNVERIFIED_PATH, str(self.root))
-        root_identity = self.build_root.expected
         resolved, form = self.checked_location(path)
+        with self._checked_walk(resolved, form, self.build_root.expected) as checked:
+            yield checked
+
+    @contextmanager
+    def check_part(self, anchor: Path, path: Path) -> Generator[CheckedEntry]:
+        """Hold the checked parent of one part inside a build folder that matches a form."""
+        if isinstance(self.build_root, MissingBuildRoot):
+            raise Refused(RefusalReason.UNVERIFIED_PATH, str(self.root))
+        folder, form = self.checked_location(anchor)
+        if form.empty or not path.is_relative_to(folder) or path == folder:
+            raise Refused(RefusalReason.UNMATCHED_FORM, str(path))
+        if any(not PART_NAME.fullmatch(name) for name in path.relative_to(folder).parts):
+            raise Refused(RefusalReason.UNMATCHED_FORM, str(path))
+        # Each step opens without links, so a link in the part refuses the walk.
+        with self._checked_walk(path, form, self.build_root.expected) as checked:
+            yield checked
+
+    @contextmanager
+    def _checked_walk(self, resolved: Path, form: Form, root_identity: Identity) -> Generator[CheckedEntry]:
         with ExitStack() as opened:
             root_fd = os.open(self.root, DIRECTORY_FLAGS)
             _ = opened.callback(os.close, root_fd)
@@ -1106,6 +1126,10 @@ class RemovalList:
     def add_checked(self, checked: CheckedEntry, size: int, reason: str, stamp: str) -> bool:
         """Record a folder that passed the removal guard."""
         return self._add(Tool.BUILD, checked.path, checked.path, size, UnknownMaker.NO_EVIDENCE, reason, stamp)
+
+    def add_checked_part(self, checked: CheckedEntry, anchor: Path, size: int, reason: str, stamp: str) -> bool:
+        """Record a part of the anchor build folder that passed the removal guard."""
+        return self._add(Tool.BUILD, checked.path, anchor, size, UnknownMaker.NO_EVIDENCE, reason, stamp)
 
     def add_manual(self, tool: Tool, path: Path, anchor: Path, size: int, reason: str,
                    evidence: ManualReviewEvidence = UnknownMaker.NO_EVIDENCE) -> bool:

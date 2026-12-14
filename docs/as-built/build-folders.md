@@ -372,6 +372,18 @@ Unit homes, unstarted worktrees, active use, and work that awaits publication st
 Dry-run prints the assessment without publishing a list or sending a notice.
 The sweep lists worktree output `<build root>/<repo>/<unit>/<short name>` at once, with no cutoff, when `~/worktrees/<repo>` exists and `~/worktrees/<repo>/<unit>/<short name>` does not.
 A worktree that exists keeps its output, because the next phase of the unit builds there.
+For each output that stays whole, the sweep lists the target folder parts that no later build reads (`target_leftovers`, L2828):
+
+1. Kind 1: `deps/` and `.fingerprint/` of a profile whose newest build wrote `build/<package>/<hash>`. `examples/` stays.
+2. Kind 2: each finished incremental session older than the newest finished session of its crate folder. A `-working` session stays.
+
+A held Cargo lock keeps the parts of its profile with no notice.
+Each part row passes `removal_guard.RemovalGuard.check_part`: the output matches a form, and the walk to the part opens no link and crosses no mount.
+The row has the part as its path, the output as its anchor, the kind as its reason, and a fingerprint.
+In `remove` mode, `sweep.remove_listed_part` takes the output lease and its Cargo locks, and checks the use of the whole output.
+Under the locks it checks the part rule and the fingerprint again, then removes the part.
+The build log records each removal with the cause `leftover part`.
+`LeftoverPartProofTests` in `scripts/lint/test_sweep_finished.py` proves both modes in bubblewrap.
 The sweep uses `finished_output.assess_whole_folder` to check finished folders and folders selected with `--target-dir`.
 `sweep.py hand-check <path>` runs the same checks on one path before a removal by hand, and removes nothing.
 For a kept target folder, it also lists the parts that no later build reads, from `target_leftovers` (`docs/as-built/removal-by-hand.md`, check 5).

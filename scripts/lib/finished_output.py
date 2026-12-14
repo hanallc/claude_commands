@@ -627,6 +627,7 @@ def removed_entry_account(entry: PendingUnlink, confirmed: bool) -> ConfirmedDel
 
 class LeasedCargoGroup(Enum):
     MAC_OUTPUT = "the caller holds the output locks for this group"
+    OUTPUT_PART = "the caller holds the output lease and Cargo locks for this part"
 
 
 def remove_checked_entry(checked: removal_guard.CheckedEntry,
@@ -668,6 +669,7 @@ def remove_checked_entry(checked: removal_guard.CheckedEntry,
 def record_sweep_removal(target: str,
                          cause: Literal[
                              "budget take", "floor take", "abandoned session", "finished worktree", "copy release",
+                             "leftover part",
                          ],
                          bytes_freed: int, extent: Literal["whole", "partial"], at: float) -> bool:
     """One build-log row per target take, including when stdout is discarded."""
@@ -1054,6 +1056,8 @@ class FinishedBuildFolders:
 
     worktree_outputs: tuple[Path, ...] = ()
     numbered_copies: tuple[FinishedNumberedCopy, ...] = ()
+    kept_outputs: tuple[Path, ...] = ()
+    """Outputs that stay whole. The sweep lists their target folder parts that no later build reads."""
 
 
 STAFF_HOME_OUTPUT = "an active staff home uses this output"
@@ -1455,11 +1459,11 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
 
     if isinstance(scope, AllSweepFolders):
         records = build_folders.numbered_copy_records()
-        forms = build_folders.form_folders(root, removal_guard.PROTECTED_TOP)
+        forms = tuple(build_folders.form_folders(root, removal_guard.PROTECTED_TOP))
     else:
         units = tuple(scoped_build_units(root, scope))
         records = saved_copy_removals(units)
-        forms = build_folders.repository_folder_forms(root / scope.word) if units else ()
+        forms = tuple(build_folders.repository_folder_forms(root / scope.word)) if units else ()
     saved: dict[Path, tuple[Path, ...]] = {}
     for record in records:
         if isinstance(record, build_folders.NumberedCopyRemovalPending):
@@ -1534,7 +1538,9 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
                 assess_whole_folder(
                     guard, path, plan, FINISHED_REASON, runner_uses, check_use=check_use, on_failure=on_failure,
                 )
-    return FinishedBuildFolders(tuple(finished), tuple(FinishedNumberedCopy(path) for path in sorted(copy_paths)))
+    whole = {*finished, *copy_paths, *saved, *saved_locations}
+    kept = tuple(path for path, _ in forms if path not in whole)
+    return FinishedBuildFolders(tuple(finished), tuple(FinishedNumberedCopy(path) for path in sorted(copy_paths)), kept)
 
 
 def list_copy(plan: removal_guard.RemovalList | removal_guard.ListMode, path: Path, root: Path, reason: str, *,

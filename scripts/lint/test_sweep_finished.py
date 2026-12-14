@@ -1620,6 +1620,105 @@ class FinishedFolderProofTests(unittest.TestCase):
         self.assertIn(str(PRIVATE / "gone"), records)
 
 
+LEFTOVER_PROOF = """
+from pathlib import Path
+import subprocess
+import sys
+
+checkout = sys.argv[1]
+result = subprocess.run([str(Path(checkout) / "scripts/lib/py"), str(Path(checkout) / "scripts/lint/sweep.py"),
+                         "--unused-folders"], capture_output=True, text=True)
+print(result.stdout, end="")
+print(result.stderr, end="", file=sys.stderr)
+raise SystemExit(result.returncode)
+"""
+OLD = 1_000_000_000
+NEW = OLD + 1000
+
+
+def cargo_output(build: Path, name: str) -> dict[str, Path]:
+    """Write a target folder with both Cargo layouts and three incremental sessions. Give its parts by name."""
+    profile = build / "proof" / "unit" / name / "debug"
+    parts = {
+        "deps": profile / "deps",
+        "fingerprint": profile / ".fingerprint",
+        "examples": profile / "examples",
+        "older": profile / "incremental" / "proof-0abc" / "s-a-1-svh",
+        "newest": profile / "incremental" / "proof-0abc" / "s-b-2-svh",
+        "working": profile / "incremental" / "proof-0abc" / "s-c-3-working",
+        "unit": profile / "build" / "proof" / "0123456789abcdef",
+    }
+    for part in parts.values():
+        part.mkdir(parents=True)
+        _ = (part / "output").write_text(CANARY)
+    _ = (profile / ".cargo-lock").write_text("")
+    for key in ("deps", "fingerprint", "examples", "older", "working"):
+        for path in (parts[key] / "output", parts[key]):
+            os.utime(path, (OLD, OLD))
+    for path in (parts["newest"] / "output", parts["newest"], parts["unit"] / "output", parts["unit"]):
+        os.utime(path, (NEW, NEW))
+    return parts
+
+
+@unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
+class LeftoverPartProofTests(unittest.TestCase):
+    """L2828 e: the sweep removes kind 1 and kind 2 parts of an output in use, and nothing else."""
+
+    def run_sweep(self, mode: str) -> tuple[RemovalSandbox, dict[str, Path], dict[str, Path], str]:
+        parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-leftover-proof-"))).resolve()
+        sandbox = RemovalSandbox(parent / "fixture")
+        sandbox.configure()
+        set_removal_mode(sandbox.host_path(sandbox.home / "config/build_folders.conf"), mode)
+        outside = sandbox.outside.read_bytes()
+        build = sandbox.host_path(Path("/build"))
+        for name in ("live", "held"):
+            sandbox.host_path(sandbox.home / "worktrees/proof/unit" / name).mkdir(parents=True)
+        live, held = cargo_output(build, "live"), cargo_output(build, "held")
+        keep = sandbox.host_path(sandbox.home / "keep.txt")
+        _ = keep.write_text(CANARY)
+        (live["deps"] / "escape").symlink_to(sandbox.home / "keep.txt")
+        for path in (live["deps"] / "escape", live["deps"]):
+            os.utime(path, (OLD, OLD), follow_symlinks=False)
+        # A build in another process namespace holds this lock, so the process scan in the sandbox cannot see it.
+        with open(held["deps"].parent / ".cargo-lock") as cargo:
+            fcntl.flock(cargo, fcntl.LOCK_EX)
+            result = sandbox.python("-c", LEFTOVER_PROOF, str(LINUX_CHECKOUT))
+        printed = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, printed)
+        listed = {PRIVATE / "live/debug/deps", PRIVATE / "live/debug/.fingerprint",
+                  PRIVATE / "live/debug/incremental/proof-0abc/s-a-1-svh"}
+        for path in listed:
+            self.assertIn(f"listed for removal: {path} (sweep, kind ", printed)
+        self.assertEqual(printed.count("listed for removal: "), len(listed), printed)
+        lists = list(sandbox.host_path(sandbox.home / removal_guard.LIST_DIRECTORY).glob("*.jsonl"))
+        self.assertEqual(len(lists), 1, printed)
+        rows = [removal_guard.ListedEntry.parse(line) for line in lists[0].read_text().splitlines()]
+        self.assertEqual({row.path for row in rows}, listed)
+        self.assertEqual({row.anchor for row in rows}, {PRIVATE / "live"})
+        self.assertTrue(all(row.fingerprint for row in rows))
+        self.assertEqual(keep.read_text(), CANARY)
+        self.assertEqual(sandbox.outside.read_bytes(), outside)
+        for key in ("examples", "newest", "working", "unit"):
+            self.assertEqual((live[key] / "output").read_text(), CANARY, key)
+        for key, path in held.items():
+            self.assertEqual((path / "output").read_text(), CANARY, key)
+        return sandbox, live, held, printed
+
+    def test_report_mode_lists_the_parts_and_removes_nothing(self) -> None:
+        _, live, _, printed = self.run_sweep("report")
+        self.assertNotIn("removed ", printed)
+        for key in ("deps", "fingerprint", "older"):
+            self.assertEqual((live[key] / "output").read_text(), CANARY, key)
+
+    def test_remove_mode_removes_only_the_listed_parts_and_records_them(self) -> None:
+        sandbox, live, _, printed = self.run_sweep("remove")
+        for key in ("deps", "fingerprint", "older"):
+            self.assertIn(f"removed {str(live[key]).replace(str(sandbox.fixture), '')!r}", printed)
+            self.assertFalse(live[key].exists(), key)
+        records = "".join(path.read_text() for path in sandbox.host_path(sandbox.home / "buildlog").rglob("*.jsonl"))
+        self.assertEqual(records.count('"leftover part"'), 3, records)
+
+
 WORKTREE_PROOF = """
 import fcntl
 import os
