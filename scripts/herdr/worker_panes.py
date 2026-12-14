@@ -2677,6 +2677,9 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
             return StartRefused(StartRefusal.BUSY_ROLE_CHANGE, "the worker changed before startup")
     elif refreshed is not None:
         return StartRefused(StartRefusal.BUSY_ROLE_CHANGE, "the worker changed before startup")
+    kind = refreshed.kind if refreshed is not None else staff.admission_kind("worker", allowed.name)
+    if kind not in ("worker", "test_worker"):
+        return AdmissionRefused("the admitted row is not a worker")
     if isinstance(binding, WorkerLaunchBinding):
         if paused := binding.hold():
             return AdmissionRefused(paused.refusal())
@@ -2740,7 +2743,7 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
             if not isinstance(activity, herdr.PaneAtShell):
                 if isinstance(claim, staff.DesignWorkerClaim):
                     return _uncertain(owner, "the interrupted design worker lacks published policy proof")
-                test_worker = staff.admission_kind("worker", name.value) == "test_worker"
+                test_worker = kind == "test_worker"
                 if explicit or test_worker:
                     try:
                         family = policy.settings.kind
@@ -2752,7 +2755,10 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
                             variable = "CODEX_HOME" if family == "codex" else "CLAUDE_CONFIG_DIR"
                             home = Path(running.environment.get(variable) or Path.home() / f".{family}")
                             label = accounts.codex_home_label(home) if family == "codex" else accounts.claude_config_label(home)
-                            if note_file.canonical_label(label) != target.label:
+                            if family == "claude" and home.resolve() != accounts.claude_account_dir(target.label).resolve():
+                                return StartRefused(StartRefusal.ACCOUNT_UNAVAILABLE,
+                                    f"{home}: the Claude test account {target.label} uses another home")
+                            if family == "codex" and note_file.canonical_label(label) != target.label:
                                 return StartRefused(StartRefusal.ACCOUNT_UNAVAILABLE,
                                     f"{label}: the {family} test account is {target.label}")
                         if explicit and not _uses_dispatch_run(running, allowed.run):
@@ -2802,13 +2808,13 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
                          else models_registry.FRESH_LAUNCH_CONFIGURATION)
         if isinstance(binding, WorkerLaunchBinding):
             configured = binding.configured
-        elif row is None and is_test_role(name.value):
+        elif row is None and kind == "test_worker":
             configured = _configured_worker_profile(row, policy.settings, name=name.value)
         elif row is not None and row.role == staff.KnownWorkerRole(role):
             configured = member_launch.configured_launch(row.id, worker_family=policy.settings.kind, configuration=configuration)
         else:
             configured = member_launch.worker_launch(role, policy.settings.kind,
-                member=row if row is not None else member_launch.LAUNCH_WITHOUT_STAFF, configuration=configuration)
+                member=row if row is not None else member_launch.LAUNCH_WITHOUT_STAFF, kind=kind, configuration=configuration)
         if configured.account.tool != policy.settings.kind:
             return StartRefused(StartRefusal.INVALID_ROLE_CONFIGURATION, "the worker launch family changed")
         if isinstance(account, DestinationWorkerAccount):

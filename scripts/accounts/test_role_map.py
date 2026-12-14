@@ -102,7 +102,7 @@ class RoleMapTests(unittest.TestCase):
             self.assertEqual((code, error), (0, ""))
             self.assertIn("Proposed test accounts · Claude claude3 · Codex codex3", output)
             self.assertEqual(path.read_bytes(), before)
-            transport.assert_called_once_with(("role-map-read",), record_timeout=False)
+            transport.assert_called_once_with(("test-accounts", "preview", "claude3", "codex3"), record_timeout=False)
             code, output, error = self.cli("test-accounts", "submit", "claude3", "codex3")
             self.assertEqual((code, error), (0, ""))
             self.assertIn("Saved test accounts", output)
@@ -114,17 +114,32 @@ class RoleMapTests(unittest.TestCase):
             self.assertIn("invalid claude test account", error)
             self.assertEqual(path.read_bytes(), saved)
 
+        saved_fields = cast(dict[str, object], json.loads(saved))
+        saved_fields["member_pins"] = {"fixture-unit": {"group": "units", "selection": "claude2", "label": "claude4"}}
+        _ = path.write_text(json.dumps(saved_fields))
+        saved = path.read_bytes()
+        cases = (
+            ("claude2", "codex3", "the live units group uses this account"),
+            ("claude3", "codex1", "the live workers group uses this account"),
+            ("claude4", "codex3", "a live member pin uses this account"),
+        )
         with patch.object(role_map, "ssh_role_map", side_effect=self.remote):
-            for claude, codex, group in (("claude2", "codex3", "units"), ("claude3", "codex1", "workers")):
+            for claude, codex, reason in cases:
                 code, _, error = self.cli("test-accounts", "preview", claude, codex)
                 self.assertEqual(code, 1)
-                self.assertIn(f"the live {group} group uses this account", error)
+                self.assertIn(reason, error)
         with (scratch_account_home(self.server_home, {}, clear=False),
               patch.object(socket, "gethostname", return_value="natedev")):
-            for claude, codex, group in (("claude2", "codex3", "units"), ("claude3", "codex1", "workers")):
+            for claude, codex, reason in cases:
                 code, _, error = self.cli("test-accounts", "submit", claude, codex)
                 self.assertEqual(code, 1)
-                self.assertIn(f"the live {group} group uses this account", error)
+                self.assertIn(reason, error)
+                self.assertEqual(path.read_bytes(), saved)
+            selections: tuple[tuple[role_map.Role, str], ...] = (("units", "claude3"), ("workers", "codex3"))
+            for group, label in selections:
+                change = role_map.RoleMapChange(group, label, "Fixture selection.", datetime.now(timezone.utc).isoformat())
+                with self.assertRaisesRegex(role_map.RoleMapWriteRefused, "test route uses this account"):
+                    role_map.write_role_map(change)
                 self.assertEqual(path.read_bytes(), saved)
 
     def test_named_workers_route_reaches_a_mac_launch_and_its_offline_cache(self) -> None:
@@ -341,6 +356,8 @@ class RoleMapTests(unittest.TestCase):
               }, clear=False),
               patch.object(socket, "gethostname", return_value="natedev")):
             code, output, error = self.cli(*arguments)
+        if arguments[:2] == ("test-accounts", "preview") and code:
+            raise role_map.RemoteCommandRefused(error.strip())
         self.assertEqual((code, error), (0, ""))
         return output
 

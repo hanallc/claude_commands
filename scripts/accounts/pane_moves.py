@@ -227,10 +227,11 @@ def _recover_claim_source(needed: WorkerMoveNeedsRollback) -> accounts.SessionMo
     absent = "source not started; no fresh proof that the target process is absent"
     if not isinstance(_observe(move), (worker_panes.StoppedWorker, worker_panes.ClosedWorker)):
         return _rollback_result(needed, absent)
+    source = needed.source
     if development_roles.is_test_kind(move.row.kind):
         try:
             with accounts.worker_moves_remote_checks():
-                _ = moves.test_member_account(move.account_role)
+                source = moves.test_member_account(move.account_role).label
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             return _rollback_result(needed, f"source not started; {' '.join(str(error).splitlines())}")
     name = staff.WorkerName.parse(move.row.name)
@@ -240,13 +241,13 @@ def _recover_claim_source(needed: WorkerMoveNeedsRollback) -> accounts.SessionMo
         if (moves.read_member_move_claims(move.row.id).admitted != claim
                 or not isinstance(_observe(move), (worker_panes.StoppedWorker, worker_panes.ClosedWorker))):
             return _rollback_result(needed, absent)
-        with moves.use_move_launch_account(move.row.id, move.account_role, needed.source):
+        with moves.use_move_launch_account(move.row.id, move.account_role, source):
             rollback = worker_panes.start_or_resume(move.parent, name, needed.role,
-                        account=worker_panes.DestinationWorkerAccount(needed.source), lock=hold, policy=needed.policy)
+                        account=worker_panes.DestinationWorkerAccount(source), lock=hold, policy=needed.policy)
         if isinstance(rollback, worker_panes.OpenWorker):
-            _ = _continue_pass(move, rollback, move.target, needed.source)
+            _ = _continue_pass(move, rollback, move.target, source)
             _ = moves.finish_member_move(move.row.id, claim)
-            return _rollback_result(needed, f"source resumed on {needed.source}")
+            return _rollback_result(needed, f"source resumed on {source}")
         return _rollback_result(needed, _failed(move.row, rollback).reason)
 
 
@@ -255,8 +256,11 @@ def _recover_source(move: WorkerMove, source: str, role: staff.WorkerRole, polic
     fresh = _observe(move)
     if not isinstance(fresh, (worker_panes.StoppedWorker, worker_panes.ClosedWorker)):
         return "source not started; no fresh proof that the target process is absent"
+    test_role = development_roles.is_test_kind(move.row.kind)
     try:
-        _ = moves.pin_member(move.row.id, move.account_role, source, action=moves.MemberPinAction.ROLLBACK, test_pin=False)
+        if test_role:
+            source = moves.test_member_account(move.account_role).label
+        _ = moves.pin_member(move.row.id, move.account_role, source, action=moves.MemberPinAction.ROLLBACK, test_pin=test_role)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         return f"source not started; cannot pin {source}: {' '.join(str(error).splitlines())}"
     rollback = worker_panes.start_or_resume(move.parent, staff.WorkerName.parse(move.row.name), role,

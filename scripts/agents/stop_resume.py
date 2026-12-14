@@ -4133,7 +4133,7 @@ def _early_exit(identity: str, pane: str, account: str, elapsed: float, *, reque
             print(f"{identity}: could not save the restart failure: {error}", file=sys.stderr)
     exited = unit_watchdog.ExitRecovery(identity, notice, origin=(
         unit_watchdog.WatchdogResumeExit(unit, account) if unit and why == unit_watchdog.RECOVERY_REASON
-        else unit_watchdog.OtherResumeExit()))
+        else unit_watchdog.OtherResumeExit()), kind="test_unit" if row is not None and row.kind == "test_unit" else "unit")
     if unit:
         try:
             recovery = unit_watchdog.run(datetime.now(timezone.utc), dry_run=False, exited=exited)
@@ -4753,6 +4753,11 @@ def _batch_member(reference: str, record: StaffSnapshot,
     return ResolvedMoveMember(pane_launch.NativeLaunchReference(reference), "")
 
 
+def _is_test_move_reference(record: StaffSnapshot, reference: str) -> bool:
+    row = record.by_member_reference(reference)
+    return row is not None and is_test_kind(row.kind)
+
+
 def _begin_move_progress(batch: MoveBatch, record: StaffSnapshot, entries: Mapping[str, pane_record.PaneLaunch],
                          cause: moves.MoveCause, why: str, *, request_only: bool = False) -> None:
     if isinstance(batch.origin, DetachedScheduledMove):
@@ -4763,7 +4768,11 @@ def _begin_move_progress(batch: MoveBatch, record: StaffSnapshot, entries: Mappi
                 or not tracked.progress.active):
             raise ValueError("the scheduled move no longer owns its batch")
         references = {session: member.reference for session, member in batch.members.items()}
-        # The handoff already saved this owner and roster.
+        saved = tracked.progress
+        live_members = tuple(member for member in saved.members if not _is_test_move_reference(record, member.member.reference))
+        if live_members != saved.members:
+            tracked = replace(tracked, progress=replace(saved, members=live_members))
+            _publish_move_progress(tracked)
         batch.progress = MoveBatchProgress(tracked, references)
         batch.progress.record_step(moves.MoveStep.SCHEDULED_PROGRESS_READ, elapsed)
         return
@@ -5048,16 +5057,14 @@ def move_sessions(sessions: list[str], target: str, *, why: str, warn_seconds: i
         batch.request_id = request.request_id
     elif isinstance(intent, moves.SelectedGroupMove) and intent.initial_batch:
         batch.request_id = intent.initial_batch
-    scheduled_members: frozenset[str] = frozenset()
-    if batch.admits_one_at_a_time(cause, warn_seconds):
-        scheduled_members = frozenset(staff_members)
-        if isinstance(request, DetachedScheduledMove):
-            scheduled_members |= frozenset(request.staff_members)
     try:
         record = staff.initial_snapshot()
+        fixed_members: Collection[staff.StaffId | str] = staff_members
+        if isinstance(request, DetachedMoveRequest):
+            fixed_members = frozenset[str]((*staff_members, *request.staff_members))
         if excludes_test:
-            selected = [session for session in selected if session in scheduled_members
-                        or (row := record.by_member_reference(session)) is None or not is_test_kind(row.kind)]
+            selected = [session for session in selected if not _is_test_move_reference(record, session)]
+            fixed_members = frozenset(member for member in fixed_members if not _is_test_move_reference(record, member))
             if not selected:
                 return []
         if retry_command and isinstance(request, moves.PendingMoveRequest) and intent is moves.ExplicitMoveTarget.GROUP_ACCOUNT:
@@ -5077,8 +5084,7 @@ def move_sessions(sessions: list[str], target: str, *, why: str, warn_seconds: i
         aliases: dict[str, str] = {}
         sources = batch.source_accounts
         for session in selected:
-            fixed_member = (session in staff_members
-                            or isinstance(request, DetachedMoveRequest) and session in request.staff_members)
+            fixed_member = session in fixed_members
             if isinstance(request, (moves.PendingMoveRequest, DetachedMoveRequest)) and not fixed_member:
                 owner = record.by_current_session(session)
                 member = _native_move_member(session, entries,
@@ -5086,9 +5092,7 @@ def move_sessions(sessions: list[str], target: str, *, why: str, warn_seconds: i
             else:
                 member = (_staff_move_member(staff.StaffId(session), record)
                           if fixed_member else _batch_member(session, record, entries))
-            if excludes_test and session not in scheduled_members and (
-                    member.test_role or ((row := record.by_current_session(member.reference)) is not None
-                                         and is_test_kind(row.kind))):
+            if excludes_test and (member.test_role or _is_test_move_reference(record, member.reference)):
                 continue
             primary = by_owner.setdefault(member.owner, session)
             aliases[session] = primary
@@ -5688,21 +5692,6 @@ def _run_scheduled_moves(selected: list[str], target: str, *, why: str, requeste
                        scheduled=batch.preparation, staff_members=staff_args)
         return [MoveHandedOff(batch.native_sessions[session]) for session in selected]
 
-    live = [session for session in selected if not batch.members[session].test_role]
-    tests = [session for session in selected if batch.members[session].test_role]
-    results: dict[str, MoveResult] = {}
-    for group in (live, tests):
-        if group:
-            outcomes = _run_scheduled_batch(group, target, why=why, requester=requester, cause=cause,
-                                            source_accounts=source_accounts, record=record, batch=batch)
-            results.update(zip(group, outcomes, strict=True))
-            batch.results.update(results)
-    return [results[session] for session in selected]
-
-
-def _run_scheduled_batch(selected: list[str], target: str, *, why: str, requester: str,
-                         cause: moves.MoveCause, source_accounts: Mapping[str, str],
-                         record: StaffSnapshot, batch: MoveBatch) -> list[MoveResult]:
     with ExitStack() as access, herdr.process_action():
         locks: dict[str, LockedMoveRow] = {}
         admitted: dict[str, LockedMoveRow] = {}
@@ -5714,7 +5703,8 @@ def _run_scheduled_batch(selected: list[str], target: str, *, why: str, requeste
             batch.record_member_step(session, moves.MoveStep.ROW_LOCK, began)
             if not isinstance(row, LockedMoveRow):
                 return row
-            if row.session != session:
+            if row.session != session or row.member.test_role:
+                row.lock.close()
                 return moves.MoveSuperseded(row.identity)
             locks[session] = row
             if not _claim_locked_row(row, batch, target, admitted, new=True):

@@ -561,7 +561,8 @@ class NativeClaudeWorkerTests(StaffTestCase):
         for member, turn_name, expected in (
                 (renamed, renamed.name, test_account),
                 (live, "i1716-launch-worker", home / ".claude2")):
-            with self.subTest(member=member.name):
+            with (self.subTest(member=member.name),
+                  patch.object(staff, "local_snapshot", side_effect=staff.StaffUnreadable("fixture staff is unreadable")) as read):
                 turn = claude_worker.ClaudeTurn(turn_name, self.fixture.run_dir, self.fixture.work,
                     self.fixture.prompt, self.root / "summary", self.root / "log", "", "", "impl",
                     member.id, True, self.fixture.environment)
@@ -569,6 +570,7 @@ class NativeClaudeWorkerTests(StaffTestCase):
                 self.assertIsInstance(prepared, claude_worker.PreparedClaudeLaunch)
                 assert isinstance(prepared, claude_worker.PreparedClaudeLaunch)
                 self.assertEqual(prepared.environment["CLAUDE_CONFIG_DIR"], str(expected))
+                read.assert_not_called()
 
     def test_worker_waits_for_its_registry_record_after_the_banner_then_publishes(self) -> None:
         fake_modules = self.root / "fake-modules"

@@ -858,6 +858,8 @@ class UnitWatchdogTests(unittest.TestCase):
         self.assertEqual(len(self.commands), 1)
 
     def test_test_discovery_reports_one_failure_after_live_recovery_dispatch(self) -> None:
+        from scripts.lib.file_lock import LockAvailability, probe_existing_exclusive
+
         _ = self.add_unit("alpha")
         self.die("alpha")
         _ = self.pass_at(0)
@@ -867,13 +869,17 @@ class UnitWatchdogTests(unittest.TestCase):
                      ) -> dict[tuple[str, str], unit_watchdog.RecoverySource | unit_watchdog.NoRecovery]:
             if kind == "test_unit":
                 self.assertIn("job", unit_watchdog._read_state()["alpha"])  # pyright: ignore[reportPrivateUsage]
+                lock = unit_watchdog._state_file().with_suffix(".lock")  # pyright: ignore[reportPrivateUsage]
+                self.assertIs(probe_existing_exclusive(lock), LockAvailability.AVAILABLE)
                 raise OSError("fixture test lookup failed")
             return sources(report, kind=kind)
 
         with patch.object(unit_watchdog, "_sources", side_effect=discover):
             lines = self.pass_at(2)
+            exit_report = self.pass_at(2, exited=unit_watchdog.ExitRecovery("alpha", None))
         self.assertEqual([line for line in lines if "fixture test lookup failed" in line],
                          ["watchdog: test unit discovery: fixture test lookup failed"])
+        self.assertFalse(any("test lookup" in line for line in exit_report))
         self.complete_jobs()
         self.assertEqual(len(self.commands), 1)
 

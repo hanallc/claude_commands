@@ -20,6 +20,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from functools import wraps
+from importlib import import_module
 from pathlib import Path
 from typing import Literal, NotRequired, ParamSpec, TypeVar, TypedDict, cast
 
@@ -218,6 +219,20 @@ def test_accounts(document: Mapping[str, object]) -> TestAccounts | MalformedTes
         return TestAccounts(cast(str | None, fields.get("claude")), cast(str | None, fields.get("codex")))
     except ValueError:
         return MalformedTestAccounts()
+
+
+def reserved_test_label(test: TestAccounts | MalformedTestAccounts, family: Literal["claude", "codex"]) -> str:
+    if isinstance(test, MalformedTestAccounts):
+        return ""
+    label = test.claude if family == "claude" else test.codex
+    parsed = parse_account_label(label or "")
+    return parsed.label if isinstance(parsed, NumberedAccountLabel) else ""
+
+
+def check_live_account(test: TestAccounts | MalformedTestAccounts, label: str) -> None:
+    parsed = parse_account_label(label)
+    if isinstance(parsed, NumberedAccountLabel) and parsed.label == reserved_test_label(test, parsed.tool):
+        raise RoleMapWriteRefused(f"{parsed.label}: the {parsed.tool} test route uses this account")
 
 
 @dataclass(frozen=True)
@@ -671,11 +686,15 @@ def encode_role_map(value: RoleMap, *, include_test: bool = True) -> str:
     return json.dumps(document, sort_keys=True)
 
 
-def _local_role_map() -> RoleMap:
+def _group_document() -> dict[str, object]:
     try:
-        raw = _object(groups_file())
+        return _object(groups_file())
     except FileNotFoundError:
-        raw = {}
+        return {}
+
+
+def _local_role_map() -> RoleMap:
+    raw = _group_document()
     try:
         values = worker_names.configuration(worker_names.read_accounts_document())
     except FileNotFoundError:
@@ -1052,6 +1071,9 @@ def _write_role_changes(changes: tuple[RoleMapChange, ...], description: str,
             path = state.file if workers else groups_file()
             previous = path.read_text(encoding="utf-8") if path.exists() else None
             values = _object(path) if previous else {}
+            test = test_accounts(_group_document() if workers else values)
+            for change in changes:
+                check_live_account(test, change.label)
             _recover_locked_role_history(history)
             size = history.stat().st_size if history.exists() else -1
             if workers:
@@ -1103,6 +1125,8 @@ def _write_role_changes(changes: tuple[RoleMapChange, ...], description: str,
                 raise
             if intent is not None:
                 intent.unlink()
+    except RoleMapWriteRefused:
+        raise
     except (OSError, ValueError) as error:
         raise RoleMapWriteRefused(f"accounts: could not write {description} on {ROLE_MAP_HOST}") from error
     _update_command_map(resolved)
@@ -1132,17 +1156,34 @@ def _write_workers_claude_route(change: WorkersClaudeRouteChange) -> None:
                 stored = _object(path) if path.exists() else {}
                 values = worker_names.configuration(stored)
                 if isinstance(change.account, NamedWorkersClaudeAccount):
+                    check_live_account(test_accounts(_group_document()), change.account.label)
                     values["workers_claude"] = {"label": change.account.label, "until": change.account.until.isoformat()}
                 else:
                     _ = values.pop("workers_claude", None)
                 # A refusal can ask for the route it already has; the file then keeps its bytes and time.
                 if values != stored:
                     _atomic_write(path, json.dumps(values, sort_keys=True) + "\n")
+    except RoleMapWriteRefused:
+        raise
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         raise RoleMapWriteRefused(f"accounts: could not write Claude workers route on {ROLE_MAP_HOST}") from error
     scope = _command_map.get()
     if isinstance(scope, CommandRoleMap) and isinstance(scope.value, RoleMap):
         scope.value = replace(scope.value, workers_claude=change.account)
+
+
+def _checked_test_account_route(change: TestAccountRouteChange) -> RoleMap:
+    routes = _local_role_map()
+    change.check_live_routes(routes)
+    check_live_member_pin_accounts = cast(Callable[[TestAccountRouteChange], None],
+        getattr(import_module("scripts.accounts.moves"), "check_live_member_pin_accounts"))
+    check_live_member_pin_accounts(change)
+    return routes
+
+
+def preview_test_account_route(change: TestAccountRouteChange) -> RoleMap:
+    with _groups_lock(), worker_names.roles_lock():
+        return _checked_test_account_route(change)
 
 
 def _write_test_account_route(change: TestAccountRouteChange) -> None:
@@ -1151,7 +1192,7 @@ def _write_test_account_route(change: TestAccountRouteChange) -> None:
             _ = ssh_role_map(("role-map-write", json.dumps(_change_document(change), sort_keys=True)))
         else:
             with group_map_write_lock(), worker_names.roles_lock():
-                change.check_live_routes(_local_role_map())
+                _ = _checked_test_account_route(change)
                 path = groups_file()
                 document = _object(path) if path.exists() else {}
                 route = {"claude": change.claude, "codex": change.codex}

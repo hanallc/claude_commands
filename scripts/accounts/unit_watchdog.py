@@ -88,6 +88,7 @@ class ExitRecovery:
     notice: RestartFailureNotice | None
     managed: bool = False
     origin: WatchdogResumeExit | OtherResumeExit = OtherResumeExit()
+    kind: Literal["unit", "test_unit"] = "unit"
 
 
 @dataclass(frozen=True)
@@ -133,6 +134,12 @@ class NoRecovery:
     """The unit has no launch record or its newest launch has ended."""
     session_id: str
     kind: Literal["unit", "test_unit"] = "unit"
+
+
+@dataclass(frozen=True)
+class TestRecoveryDiscovery:
+    sources: dict[tuple[str, str], RecoverySource | NoRecovery]
+    showrunners: showrunners.ShowrunnerDiscovery
 
 
 def _state_file() -> Path:
@@ -611,9 +618,39 @@ def run(now: datetime, *, dry_run: bool, exited: ExitRecovery | None = None) -> 
     """Serialize direct calls with the same state lock as the scheduled pass."""
     if not role_map.is_role_map_host():
         return []
+    if exited is not None:
+        if exited.kind == "test_unit":
+            return _test_pass(now, dry_run=dry_run, exited=exited)
+        return _run_pass(now, dry_run=dry_run, exited=exited)
+    lines = _run_pass(now, dry_run=dry_run)
+    lines.extend(_test_pass(now, dry_run=dry_run))
+    return lines
+
+
+def _test_pass(now: datetime, *, dry_run: bool, exited: ExitRecovery | None = None) -> list[str]:
+    lines: list[str] = []
+    try:
+        with herdr.process_snapshot():
+            sources = _sources(lines.append, kind="test_unit")
+            if not sources:
+                return lines
+            runners = showrunners.registered_showrunners(kind="test_showrunner")
+            if runners.lookup_failures:
+                reason = " ".join(" ".join(runners.failures).splitlines())
+                lines.append(f"watchdog: test showrunner discovery: {reason}")
+        discovery = TestRecoveryDiscovery(sources, runners)
+        lines.extend(_run_pass(now, dry_run=dry_run, exited=exited, tests=discovery))
+    except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+        reason = " ".join(str(error).splitlines())
+        lines.append(f"watchdog: test unit discovery: {reason}")
+    return lines
+
+
+def _run_pass(now: datetime, *, dry_run: bool, exited: ExitRecovery | None = None,
+              tests: TestRecoveryDiscovery | None = None) -> list[str]:
     if dry_run:
         with herdr.process_snapshot():
-            return _run(now, dry_run=True)
+            return _run(now, dry_run=True, tests=tests)
     path = _state_file().with_suffix(".lock")
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as lock:
@@ -621,7 +658,7 @@ def run(now: datetime, *, dry_run: bool, exited: ExitRecovery | None = None) -> 
         with herdr.process_snapshot():
             token = _recovery_observations.set(cache(_fresh_units))
             try:
-                return _run(now, dry_run=dry_run, exited=exited)
+                return _run(now, dry_run=False, exited=exited, tests=tests)
             finally:
                 _recovery_observations.reset(token)
 
@@ -665,8 +702,9 @@ def _code_revision() -> str:
     return result.stdout.strip() if result.returncode == 0 else ""
 
 
-def _run(now: datetime, *, dry_run: bool, exited: ExitRecovery | None = None) -> list[str]:
-    """Check local production units, under the watcher's lock."""
+def _run(now: datetime, *, dry_run: bool, exited: ExitRecovery | None = None,
+         tests: TestRecoveryDiscovery | None = None) -> list[str]:
+    """Check local units under the watchdog lock."""
     lines: list[str] = []
     runners = showrunners.ShowrunnerDiscovery()
     from scripts.maintenance.settings import settings
@@ -691,8 +729,8 @@ def _run(now: datetime, *, dry_run: bool, exited: ExitRecovery | None = None) ->
                 _retain_exit(exited, outage, state)
             elif (outage := state.get(exited.identity)) is not None and "job" in outage:
                 _retain_exit(exited, outage, state)
-        sources = _sources(lines.append)
-        runners = showrunners.registered_showrunners()
+        sources = _sources(lines.append) if tests is None else tests.sources
+        runners = showrunners.registered_showrunners() if tests is None else tests.showrunners
         observed_at = time.time()
 
         @cache
@@ -837,27 +875,12 @@ def _run(now: datetime, *, dry_run: bool, exited: ExitRecovery | None = None) ->
                     retained.update({key: value for key, value in state.items() if key not in retained})
                     lines.append(f"watchdog: {production}: {error}")
 
-        check_productions(runners, sources, test_role=False, deadline=dispatch_deadline, observed_at=observed_at)
-        if not dry_run and retained != before:
-            _write_state(retained)
-            before = deepcopy(retained)
-        try:
-            test_deadline = time.monotonic() + limits.recovery_dispatch_seconds
-            test_sources = _sources(lines.append, kind="test_unit")
-            if test_sources:
-                test_runners = showrunners.registered_showrunners(kind="test_showrunner")
-                if test_runners.lookup_failures:
-                    reason = " ".join(" ".join(test_runners.failures).splitlines())
-                    lines.append(f"watchdog: test showrunner discovery: {reason}")
-                check_productions(test_runners, test_sources, test_role=True, deadline=test_deadline, observed_at=time.time())
-        except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
-            reason = " ".join(str(error).splitlines())
-            lines.append(f"watchdog: test unit discovery: {reason}")
+        check_productions(runners, sources, test_role=tests is not None, deadline=dispatch_deadline, observed_at=observed_at)
         if not dry_run and retained != before:
             _write_state(retained)
     except (OSError, ValueError) as error:
         lines.append(f"watchdog: {error}")
-    if runners.lookup_failures:
+    if tests is None and runners.lookup_failures:
         for line in lines:
             print(line)
         _ = showrunners.require_complete(runners)

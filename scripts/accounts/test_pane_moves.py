@@ -14,18 +14,20 @@ from scripts.production import staff
 
 
 class PaneMoveRecoveryTests(unittest.TestCase):
-    def test_failed_test_destination_resumes_the_live_source(self) -> None:
+    def test_failed_test_destination_recovers_on_the_current_test_account(self) -> None:
         fixture = set_up_fixture(self.addCleanup, test_accounts.PaneWorkerMoveTests(test_roles=True))
         worker = fixture.worker("i1716-fixture-legacy-pane")
         fixture.dispatch(worker)
         worker = staff.set_home(worker.id, staff.SessionHome(fixture.account_home("claude1")))
         record = staff.snapshot()
         start = worker_panes.start_or_resume
+        attempts: list[str] = []
 
         def fail_destination(parent: staff.StaffId, name: staff.WorkerName, role: staff.WorkerRole, *,
                              account: worker_panes.DestinationWorkerAccount, lock: worker_panes.WorkerLockHold,
                              policy: worker_panes.LaunchPolicy) -> worker_panes.WorkerStart:
-            if account.label == "claude2":
+            attempts.append(account.label)
+            if len(attempts) == 1:
                 return worker_panes.StartRefused(worker_panes.StartRefusal.ACCOUNT_UNAVAILABLE, "fixture destination failure")
             return start(parent, name, role, account=account, lock=lock, policy=policy)
 
@@ -37,8 +39,9 @@ class PaneMoveRecoveryTests(unittest.TestCase):
                 result = pane_moves.move_worker(worker, record, "claude2", "Fixture move.", fixture.run_dir)
             self.assertEqual(moves.test_member_account("showrunners").label, "claude2")
         assert isinstance(result, accounts.SessionMoveRefused), result
-        self.assertIn("source resumed on claude1", result.reason)
-        self.assertEqual(fixture.world.requests[-1][2]["CLAUDE_CONFIG_DIR"], str(fixture.account_home("claude1")))
+        self.assertIn("source resumed on claude2", result.reason)
+        self.assertEqual(attempts, ["claude2", "claude2"])
+        self.assertEqual(fixture.world.requests[-1][2]["CLAUDE_CONFIG_DIR"], str(fixture.account_home("claude2")))
 
     def test_next_pane_move_completes_the_claim_after_host_loss(self) -> None:
         fixture = set_up_fixture(self.addCleanup, test_accounts.PaneWorkerMoveTests(test_roles=True))

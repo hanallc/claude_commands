@@ -244,6 +244,26 @@ def _local_member_pin(staff_id: staff.StaffId, group: role_map.Role, *,
     return _pin_label(fields.get("label"), group)
 
 
+def check_live_member_pin_accounts(change: role_map.TestAccountRouteChange) -> None:
+    """Refuse a test route that uses a current live member pin."""
+    path = role_map.groups_file()
+    document = _member_pin_document(path)
+    pins = _member_pins(path, document, role_map.LIVE_MEMBER_PINS)
+    if not pins:
+        return
+    for group in (*role_map.CLAUDE_GROUPS, "workers"):
+        selection = _pin_selection(path, document, group)
+        label = change.codex if group == "workers" else change.claude
+        for pin in pins.values():
+            if isinstance(pin, dict):
+                fields = cast(dict[str, object], pin)
+                if fields.get("group") != selection.role or fields.get("selection") != selection.revision:
+                    continue
+                target = fields.get("label")
+                if isinstance(target, str) and parse_account_label(target) == parse_account_label(label):
+                    raise role_map.RoleMapWriteRefused(f"{label}: a live member pin uses this account")
+
+
 def _pin_family(group: role_map.Role) -> AccountFamily:
     return "codex" if group == "workers" else "claude"
 
@@ -279,7 +299,7 @@ def member_pin(staff_id: staff.StaffId, group: role_map.Role, *,
     launch = _move_launch_account.get()
     if launch is not None and (staff_id, group) == (launch.member, launch.group):
         if test_pin and test_role:
-            _ = test_member_account(group)
+            return test_member_account(group)
         return launch.account
     if role_map.is_role_map_host():
         return _local_member_pin(staff_id, group, test_pin=test_pin, test_role=test_role)

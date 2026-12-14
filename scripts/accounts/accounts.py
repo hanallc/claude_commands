@@ -2031,7 +2031,7 @@ class BackgroundClaudeWorker:
     """A worker launch whose caller holds the session folder."""
 
     role: staff.KnownWorkerRole | staff.WorkerRoleUnknown
-    kind: member_launch.WorkerStaffKind | member_launch.WorkerKindSource = member_launch.WorkerKindSource.LOOK_UP
+    kind: member_launch.WorkerStaffKind
 
 
 class AgentLaunchIdentity(Enum):
@@ -2040,14 +2040,13 @@ class AgentLaunchIdentity(Enum):
 
 def prepared_worker_exec_command(role: staff.KnownWorkerRole | staff.WorkerRoleUnknown,
                                  program: str, arguments: list[str], *,
-                                 kind: member_launch.WorkerStaffKind | member_launch.WorkerKindSource =
-                                 member_launch.WorkerKindSource.LOOK_UP) -> list[str]:
+                                 kind: member_launch.WorkerStaffKind) -> list[str]:
     """Run the Accounts gate in the worker child."""
     from scripts.production import staff
 
     return [sys.executable, str(Path(__file__).resolve()), "exec-prepared-worker",
             role.value if isinstance(role, staff.KnownWorkerRole) else "",
-            *([kind] if isinstance(kind, str) else []), program, *arguments]
+            kind, program, *arguments]
 
 
 def configured_launch_environment(launch: member_launch.ConfiguredLaunch) -> dict[str, str]:
@@ -2087,37 +2086,21 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
         configuration: models_registry.LaunchModelConfiguration | models_registry.FreshLaunchConfiguration = (
             models_registry.FRESH_LAUNCH_CONFIGURATION)
         name = ""
-        if isinstance(source, BackgroundClaudeWorker):
+        if isinstance(source, BackgroundClaudeWorker) and isinstance(source.role, staff.KnownWorkerRole):
             from scripts.lib.claude_flags import parse_claude_flags
 
-            name = parse_claude_flags(arguments).value(frozenset({"--name", "-n"}))
             worker_id = staff.StaffId(environment.get("STAFF_ID", ""))
-            recorded_worker = None
-            kind = source.kind
-            if kind is member_launch.WorkerKindSource.LOOK_UP:
-                if worker_id:
-                    try:
-                        recorded_worker = staff.local_snapshot().by_id(worker_id)
-                    except staff.StaffAbsent:
-                        pass
-                test_role = (development_roles.is_test_kind(recorded_worker.kind) if recorded_worker is not None
-                             else development_roles.is_test_role(name))
-                kind = "test_worker" if test_role else "worker"
-            if isinstance(source.role, staff.KnownWorkerRole):
-                configuration = models_registry.current_launch_snapshot()
-                worker: staff.StaffRow | staff.StaffId | member_launch.LaunchWithoutStaff = (
-                    recorded_worker or (worker_id if worker_id else member_launch.LAUNCH_WITHOUT_STAFF))
-                configured = member_launch.worker_launch(source.role.value, "claude", member=worker, name=name, kind=kind,
-                                                         configuration=configuration)
-                name = source.role.value
-            elif kind == "test_worker":
-                try:
-                    label = moves.test_member_account("showrunners").label
-                except (OSError, ValueError) as error:
-                    raise AccountsError(str(error)) from error
-                selected = prepare_claude_launch(label, resume=False)
-                environment = {key: value for key, value in environment.items() if key not in ACCOUNT_LAUNCH_VARIABLES}
-                environment.update(selected.variables)
+            worker = worker_id if worker_id else member_launch.LAUNCH_WITHOUT_STAFF
+            name = parse_claude_flags(arguments).value(frozenset({"--name", "-n"})) if source.kind == "test_worker" else ""
+            configuration = models_registry.current_launch_snapshot()
+            configured = member_launch.worker_launch(source.role.value, "claude", member=worker, name=name,
+                                                     kind=source.kind, configuration=configuration)
+            name = source.role.value
+        elif isinstance(source, BackgroundClaudeWorker) and source.kind == "test_worker":
+            label = moves.test_member_account("showrunners").label
+            selected = prepare_claude_launch(label, resume=False)
+            environment = {key: value for key, value in environment.items() if key not in ACCOUNT_LAUNCH_VARIABLES}
+            environment.update(selected.variables)
         elif isinstance(intent, member_launch.UnitLaunchIntent):
             _ = environment.pop(member_launch.UNIT_LAUNCH_INTENT_ENV, None)
             row = _launch_member(tool, arguments, identity)
@@ -2578,7 +2561,8 @@ def quota_recovery_target(row: staff.StaffRow, record: staff.StaffSnapshot, fami
     if family == "claude":
         configured = member_launch.staff_launch_settings(row, record, models_registry.launch_snapshot(), worker_family=family)
         model_family = refusals.model_family(configured.model, refusals.claude_families())
-    candidate = pick(family, now, exclude=frozenset({source}), prefer_weekly_room=True, family=model_family, only=only)
+    candidate = pick(family, now, exclude=frozenset({source}), prefer_weekly_room=True, family=model_family, only=only,
+                     test_role=test_role)
     if isinstance(candidate, PickedAccount) and not account_quota_available(family, candidate.label, candidate.dir, now):
         return NoAccountWithRoom(NoResetKnown(), candidate.reasons)
     return candidate
@@ -3478,13 +3462,20 @@ def fable_weekly_reading(reading: FreshReading | StaleReading | refusals.NoReadi
 def pick(tool: Literal["claude", "codex"], now: datetime, *, exclude: frozenset[str] = _NO_EXCLUSIONS, keep: KeepAccount | NoKeep = _NO_KEEP, prefer_weekly_room: bool = False,
          reading_age_minutes: int | ConfiguredReadingAge = _CONFIGURED_READING_AGE, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS,
          family: refusals.ModelFamily | refusals.UnknownFamily = refusals.UNKNOWN_FAMILY,
-         require_fable_weekly: bool = False, only: str = "") -> PickedAccount | NoAccountWithRoom:
+         require_fable_weekly: bool = False, only: str = "", test_role: bool = False) -> PickedAccount | NoAccountWithRoom:
     """Keep a working account, otherwise spend the weekly allowance resetting soonest.
 
     A refusal for another model family leaves the account a candidate; an unknown family honors every refusal.
     """
     needs_fable = tool == "claude" and (require_fable_weekly or family == refusals.FABLE_FAMILY)
     exclude = frozenset(numbered_account_label(label, tool).label for label in exclude)
+    if not test_role:
+        try:
+            test_label = role_map.reserved_test_label(read_role_map().test, tool)
+        except AccountsError:
+            test_label = ""
+        if test_label:
+            exclude |= frozenset({test_label})
     keep = KeepAccount(numbered_account_label(keep.label, tool).label) if isinstance(keep, KeepAccount) else keep
     candidates: list[tuple[str, Path, str]] = []
     if tool == "claude":
@@ -3957,7 +3948,11 @@ def placement(group: ClaudeGroup, now: datetime, *, exclude: frozenset[str] = _N
     chosen = pick("claude", now, exclude=exclude, keep=NoKeep(), reading_age_minutes=stale_minutes, account_config=account_config,
                   family=family, require_fable_weekly=refusals.FABLE_FAMILY in group_model_families(group))
     if isinstance(chosen, NoAccountWithRoom):
-        label = group_label(group_accounts(), group)
+        routes = read_role_map()
+        label = group_label(_group_accounts(routes.groups), group)
+        test_label = role_map.reserved_test_label(routes.test, "claude")
+        if test_label and isinstance(label, str) and note_file.canonical_label(label) == test_label:
+            label = GROUP_NOT_CONFIGURED
         directory = claude_account_dir(label) if isinstance(label, str) and _label_is(label, "claude") else GROUP_NOT_CONFIGURED
         return GroupPlacement(group, label, directory, GroupNoRoom(chosen), chosen.reasons)
     eligible: list[PickedAccount] = []
@@ -4233,7 +4228,9 @@ def claim_group_selection(group: ClaudeGroup, holder: moves.GroupLockHolder = mo
 
 
 def _reusable_group_transition(group: ClaudeGroup, label: str) -> GroupTransition | None:
-    with role_map.supplied_role_map(read_role_map(fresh=True)):
+    routes = read_role_map(fresh=True)
+    role_map.check_live_account(routes.test, label)
+    with role_map.supplied_role_map(routes):
         transition = group_transition(group)
         current = group_label(group_accounts(), group)
     if (isinstance(transition, GroupTransition) and current == label
@@ -5392,7 +5389,7 @@ def move_group(group: ClaudeGroup, target: str, *, dry_run: bool = False, why: s
             return MoveRefused(str(error))
         except GroupMoveUnconfirmed as error:
             return GroupMoveStartFailed((), target, "", f"{error}\n", 1)
-        except (GroupMoveBusy, GroupMoveTargetRefused) as error:
+        except (GroupMoveBusy, GroupMoveTargetRefused, role_map.RoleMapWriteRefused) as error:
             return _record_hand_refusal(group, target, MoveRefused(str(error)), dry_run=dry_run,
                                         group=group, initiator=initiator)
         except (OSError, subprocess.SubprocessError):
@@ -12072,8 +12069,14 @@ def _test_account_route_command(options: CommandLine) -> int:
     except ValueError as error:
         raise AccountsError(str(error)) from error
     if options.test_route_action == "preview":
-        routes = read_authoritative_role_map()
-        change.check_live_routes(routes)
+        if not role_map.is_role_map_host():
+            try:
+                output = role_map.ssh_role_map(("test-accounts", "preview", change.claude, change.codex), record_timeout=False)
+            except (OSError, subprocess.SubprocessError) as error:
+                raise AccountsError(str(error)) from error
+            print(output, end="")
+            return 0
+        routes = role_map.preview_test_account_route(change)
         current = routes.test
         if isinstance(current, role_map.MalformedTestAccounts):
             print("Test accounts before change · invalid test account route")
@@ -12110,16 +12113,8 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
     if argv[:1] == ["exec-prepared-worker"]:
         from scripts.production import staff
 
-        command = argv[1:]
-        kind: member_launch.WorkerStaffKind | member_launch.WorkerKindSource = member_launch.WorkerKindSource.LOOK_UP
-        match command:
-            case [role, ("worker" | "test_worker") as admitted, *rest]:
-                kind = admitted
-                command = [role, *rest]
-            case _:
-                pass
-        match command:
-            case [role, program, "--bg", *arguments] if not role or role in staff.WORKER_ROLES:
+        match argv[1:]:
+            case [role, ("worker" | "test_worker") as kind, program, "--bg", *arguments] if not role or role in staff.WORKER_ROLES:
                 worker_role = staff.KnownWorkerRole(role) if role in staff.WORKER_ROLES else staff.WorkerRoleUnknown()
                 try:
                     return _exec_program("claude", _launch_program("claude", os.environ, override=program),
@@ -12127,7 +12122,7 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
                 except (OSError, ValueError) as error:
                     print(" ".join(str(error).splitlines()), file=sys.stderr)
             case _:
-                print("accounts: exec-prepared-worker requires the role, program and --bg", file=sys.stderr)
+                print("accounts: exec-prepared-worker requires the role, worker kind, program and --bg", file=sys.stderr)
         return 2
     if argv[:1] == ["exec-prepared"]:
         match argv[1:]:

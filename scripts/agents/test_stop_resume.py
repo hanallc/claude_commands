@@ -4911,7 +4911,7 @@ class StopResumeTests(unittest.TestCase):
         registry = models_registry.registry_path()
         _ = write_registry(registry, {"roles": {"unit.model": "claude:opus:high"}},
                            base_text=registry.read_text() + APPROVED_MODEL_PROFILES)
-        self.select_launch_account("workers", "codex1")
+        self.select_launch_account("workers", "codex2")
         account = accounts.CodexWorkersAccount("codex1", self.root / ".codex1")
         scope = set_model.ProfileMoveScope("units", f"{parent.name}/{unit.name}")
         target = set_model.ProfileMoveTarget("gpt-test", "high", account.label)
@@ -5747,9 +5747,9 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual(staff.by_id(member.id), result.member)
         self.assertIs(moves.read_member_move_claims(member.id).admitted, moves.NoAdmittedMemberMove.NONE)
         if failure == "account-mismatch":
+            self.set_test_accounts(claude="claude4")
             role_map.write_role_map(role_map.RoleMapChange("producers", "claude3", "Fixture account selection.",
                                                          datetime.now(timezone.utc).isoformat()))
-            self.set_test_accounts(claude="claude4")
             revision = moves.member_move_revision("producers", member=member.id)
             later_operation = sha256((member.name + "-later-account").encode()).hexdigest()[:32]
             account_move = moves.MemberMoveRequest(later_operation, revision, "claude4",
@@ -5770,7 +5770,7 @@ class StopResumeTests(unittest.TestCase):
         _ = write_registry(registry, {"roles": profiles},
                            base_text=registry.read_text() + approved_profiles)
         before = models_registry.parse_registry(registry.read_text())["roles"]
-        role_map.write_role_map(role_map.RoleMapChange("workers", "codex1", "Fixture pool.",
+        role_map.write_role_map(role_map.RoleMapChange("workers", "codex2", "Fixture pool.",
                                                      datetime.now(timezone.utc).isoformat()))
         scope = set_model.ProfileMoveScope("producers", member.id)
         target = set_model.ProfileMoveTarget("gpt-test", "high", "codex1")
