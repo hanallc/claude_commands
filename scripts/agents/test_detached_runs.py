@@ -10552,6 +10552,38 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
         self.assertIn("Error: This content was flagged for possible cybersecurity risk.", notice)
         self.assertIs(worker_lifecycle.read_json_object(path).get("turn_failed_notice_accepted"), True)
 
+    def test_a_result_the_worker_did_not_take_gives_no_failed_turn_notice(self) -> None:
+        row = self.fixture.worker("turn-error-undelivered", family="codex")
+        pane = "w1:p8"
+        self.fixture.world.add(row, pane, family="codex")
+        backend = staff.backend(row)
+        assert isinstance(backend, staff.CodexBackend)
+        source = worker_admission.transcript_source(row, backend)
+        submitted_at = time.time() - 2
+        error_at = datetime.fromtimestamp(submitted_at + 0.5, timezone.utc).isoformat()
+        with source.open("a", encoding="utf-8") as stream:
+            _ = stream.write(json.dumps({"timestamp": error_at, "type": "event_msg", "payload": {
+                "type": "task_complete", "last_agent_message": None,
+                "error": {"message": "This content was flagged for possible cybersecurity risk."}}}) + "\n")
+        # The last case is the control: the same record with an "already delivered" text sends the notice.
+        cases = (("sent", f"sent: worker {row.name} at {pane}", 0),
+                 ("unconfirmed", "unconfirmed: herdr agent prompt: agent_prompt_stalled", 0),
+                 ("none", "", 0), ("delivered", "already delivered: ", 1))
+        for run_id, delivery, notices in cases:
+            with self.subTest(delivery=delivery):
+                record = self.record(row, f"undelivered-{run_id}")
+                record.update(status="finished", exit_code=0, pid=DEAD_PID, pane_dispatch_id=run_id,
+                              delivery=delivery + (record["run_id"] if delivery.startswith("already") else ""),
+                              worker_result_attempt={"session": str(row.current_session), "submitted_at": submitted_at,
+                                                     "transcript_path": str(source),
+                                                     "transcript_identity": file_lock.device_key(source)})
+                path = Path(record["log"]).with_suffix(".json")
+                write_text_atomic(path, json.dumps(record))
+                with patch.object(send, "send", return_value=send.Result("sent", "notice accepted")) as notify:
+                    detached_runs.report_failed_turns(self.run_dir, row, run_id)
+                self.assertEqual(notify.call_count, notices)
+                self.assertIs(worker_lifecycle.read_json_object(path).get("turn_failed_notice_accepted"), bool(notices) or None)
+
     def check_blocked_notice_after_refused_push(self, pane: str, *, accepted: bool) -> None:
         name = f"blocked-notice-{pane.rsplit('p', 1)[-1]}"
         row = self.fixture.worker(name)
