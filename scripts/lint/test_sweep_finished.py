@@ -2086,6 +2086,104 @@ class FinishedWorktreeProofTests(unittest.TestCase):
         self.assertEqual(sandbox.outside.read_bytes(), outside)
 
 
+MERGE_CHECKOUT_PROOF = """
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+checkout, tools = sys.argv[1:]
+os.environ["PATH"] = tools + ":" + os.environ["PATH"]
+os.environ.update({"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_AUTHOR_NAME": "Proof",
+                   "GIT_AUTHOR_EMAIL": "proof@example.invalid", "GIT_COMMITTER_NAME": "Proof",
+                   "GIT_COMMITTER_EMAIL": "proof@example.invalid"})
+home = Path.home()
+
+
+def git(path, *arguments):
+    return subprocess.run(["git", "-C", str(path), *arguments], check=True, capture_output=True,
+                          text=True).stdout.strip()
+
+
+source = home / "rust/proof"
+git(home, "init", "-q", "--bare", "--initial-branch=main", str(home / "proof.git"))
+git(source, "remote", "set-url", "origin", str(home / "proof.git"))
+git(source, "commit", "-q", "--allow-empty", "-m", "Start")
+git(source, "push", "-q", "origin", "main")
+units = home / "worktrees/proof/unit"
+
+
+def landed(name, *add):
+    git(source, "worktree", "add", "-q", *add, str(units / name), git(home / "proof.git", "rev-parse", "main"))
+    git(units / name, "commit", "-q", "--allow-empty", "-m", f"Merge the {name} work")
+    git(units / name, "push", "-q", "origin", "HEAD:main")
+
+
+# The control: a landed, clean unit worktree that the sweep lists.
+landed("landed", "--detach")
+# (a) A merge integration checkout on main that a production registers.
+landed("registered", "-b", "proof-integration")
+# (b) A merge integration checkout with a merge that is not on main yet.
+landed("ahead", "-b", "proof-ahead")
+git(units / "ahead", "commit", "-q", "--allow-empty", "-m", "Merge a phase that waits for promotion")
+# (c) A checkout on a merge tip that a checkpoint group ref names.
+landed("group", "--detach")
+git(source, "update-ref", "refs/checkpoint-groups/g-20261214T111158-205a6385/s1", git(units / "group", "rev-parse", "HEAD"))
+git(source, "fetch", "-q", "origin")
+document = source / "proof-production.md"
+document.write_text(f"# Proof production\\n\\n- **Merge checkout:** `{units / 'registered'}`\\n")
+record = json.loads((home / "staff.json").read_text())
+for row in record["rows"]:
+    if row["kind"] == "showrunner":
+        row["doc"] = {"machine": "natedev", "path": str(document), "state": "live"}
+        row["showrunner_log"] = "proof-log.md"
+(home / "staff.json").write_text(json.dumps(record))
+result = subprocess.run([str(Path(checkout) / "scripts/lib/py"), str(Path(checkout) / "scripts/lint/sweep.py"),
+                         "--unused-folders"], capture_output=True, text=True)
+print(result.stdout, end="")
+print(result.stderr, end="", file=sys.stderr)
+raise SystemExit(result.returncode)
+"""
+
+MERGE_CHECKOUT_KEEPS = (("registered", checkout_safety.WorktreeKeepReason.PRODUCTION_CHECKOUT),
+                        ("ahead", checkout_safety.WorktreeKeepReason.AWAITING_MAIN),
+                        ("group", checkout_safety.WorktreeKeepReason.CHECKPOINT_GROUP))
+
+
+@unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
+class MergeCheckoutProofTests(unittest.TestCase):
+    def sweep(self, mode: str) -> tuple[RemovalSandbox, str]:
+        parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-merge-checkout-proof-"))).resolve()
+        sandbox = RemovalSandbox(parent / "fixture")
+        sandbox.configure()
+        set_removal_mode(sandbox.host_path(sandbox.home / "config/build_folders.conf"), mode)
+        git = shutil.which("git")
+        assert git is not None
+        result = sandbox.python("-c", MERGE_CHECKOUT_PROOF, str(LINUX_CHECKOUT), str(Path(git).parent))
+        printed = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, printed)
+        units = sandbox.home / "worktrees/proof/unit"
+        for name, reason in MERGE_CHECKOUT_KEEPS:
+            self.assertIn(f"kept {units / name}: {reason.value}\n", printed)
+            self.assertNotIn(f"{units / name} (sweep,", printed)
+            self.assertNotIn(f"removed worktree {str(units / name)!r}", printed)
+            self.assertTrue((sandbox.host_path(units) / name / ".git").exists(), printed)
+        return sandbox, printed
+
+    def test_report_mode_lists_no_merge_checkout(self) -> None:
+        sandbox, printed = self.sweep("report")
+        units = sandbox.home / "worktrees/proof/unit"
+        self.assertIn(f"kept for a manual removal list: {units / 'landed'} (sweep, finished worktree)", printed)
+        self.assertTrue((sandbox.host_path(units) / "landed" / ".git").exists())
+
+    def test_remove_mode_removes_no_merge_checkout(self) -> None:
+        sandbox, printed = self.sweep("remove")
+        units = sandbox.home / "worktrees/proof/unit"
+        self.assertIn(f"removed worktree {str(units / 'landed')!r}", printed)
+        self.assertFalse((sandbox.host_path(units) / "landed").exists())
+
+
 EXPIRED_PROOF = """
 import os
 from pathlib import Path

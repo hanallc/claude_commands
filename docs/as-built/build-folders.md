@@ -440,6 +440,7 @@ A worktree is finished when all of these are true:
 1. It is not a unit home in staff, and it belongs to the unit.
    It is not a merge checkpoint's gate checkout: its Git directory has no `checkpoint-gate-owner` file.
    No production registers it or its branch, for example as its `Merge checkout`. A production check that fails keeps the worktree.
+   No ref under `refs/checkpoint-groups` points at its HEAD: such a checkout is on a merge tip. A ref check that fails keeps the worktree.
    No process holds the `<worktree>.lock` file beside it.
 2. HEAD is on `origin/main`, and the worktree is clean, untracked files included.
    It holds no ignored file except `__pycache__`, `.pytest_cache` and `.direnv` folders and the `target` link.
