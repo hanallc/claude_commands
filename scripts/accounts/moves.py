@@ -106,6 +106,34 @@ def _member_pins(path: Path, document: dict[str, object], key: str) -> dict[str,
     return cast(dict[str, object], pins)
 
 
+def test_pin_members() -> frozenset[staff.StaffId]:
+    """Read the member IDs in the test pin store."""
+    if not role_map.is_role_map_host():
+        raise ValueError("read test pins on the account authority")
+    path = role_map.groups_file()
+    return frozenset(staff.StaffId(member) for member in
+                     _member_pins(path, _member_pin_document(path), role_map.TEST_MEMBER_PINS))
+
+
+def remove_retired_test_pins(members: Collection[staff.StaffId]) -> None:
+    """Remove both families of test pins for absent members."""
+    if not members:
+        return
+    if not role_map.is_role_map_host():
+        raise ValueError("remove test pins on the account authority")
+    with _member_selection_lock() as path:
+        record = staff.authority_snapshot()
+        if record.completeness is not staff.StaffCompleteness.COMPLETE:
+            raise ValueError("the staff record is incomplete")
+        enrolled = {member.id for member in record.all_rows} | {member.current_session for member in record.all_rows}
+        document = _member_pin_document(path)
+        pins = _member_pins(path, document, role_map.TEST_MEMBER_PINS)
+        removed = (pins.keys() & set(members)) - enrolled
+        if removed:
+            document[role_map.TEST_MEMBER_PINS] = {member: pin for member, pin in pins.items() if member not in removed}
+            write_text_atomic(path, json.dumps(document, sort_keys=True) + "\n")
+
+
 _PAUSED_PROFILE_PINS = "paused_profile_pins"
 PAUSED_PROFILE_PUBLICATION_PENDING = "The paused profile move is pending. Retry the move before resuming the member."
 

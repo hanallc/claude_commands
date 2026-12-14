@@ -2755,6 +2755,74 @@ class AccountsTests(unittest.TestCase):
             flags=["--model", "gpt-6.2-sol", "-c", 'model_reasoning_effort="medium"'],
             changes=((1, "gpt-6.2-sol", "medium"), (2, "gpt-6.2-astra", "xhigh")))
 
+    def test_codex_producer_model_uses_upkeep_evidence_when_the_footer_is_cut(self) -> None:
+        from scripts.lib import transcripts
+
+        home = self.home / ".codex1"
+        identity = "producer-session"
+        process = accounts.CodexRoleProcess(42, "idle", "fixture-start")
+        started = datetime(2026, 12, 4, tzinfo=timezone.utc)
+        path = home / "sessions" / f"rollout-{identity}.jsonl"
+        path.parent.mkdir(parents=True)
+        rows = ({"type": "session_meta", "payload": {"id": identity}},
+                {"type": "turn_context", "payload": {"model": "gpt-6.2-sol", "effort": "high"}})
+        _ = path.write_text("".join(json.dumps({**row, "timestamp": started.isoformat()}) + "\n" for row in rows))
+        recorder = accounts.WorkerModelRecorder(read_footers=True)
+        upkeep = accounts.SessionModelReader(recorder)
+        footer = ("  long producer assignment | long folder…",)
+        expected = accounts.ObservedSessionModel("gpt-6.2-sol", "high")
+        with (patch.object(upkeep, "_footer", return_value=footer),
+              patch.object(accounts, "_session_started_at", return_value=started)):
+            self.assertEqual(upkeep.codex(home, identity, process=process), expected)
+        reader = accounts.SessionModelReader()
+        with (patch.object(reader, "_footer", return_value=footer),
+              patch.object(accounts, "_read_worker_models", return_value=recorder.models),
+              patch.object(transcripts, "open_transcript", side_effect=AssertionError("render read a rollout"))):
+            self.assertEqual(reader.codex(home, identity, process=process), expected)
+            changed = replace(process, started="replacement-start")
+            self.assertIsInstance(reader.codex(home, identity, process=changed), accounts.SessionModelUnknown)
+
+    def test_codex_producer_model_rejects_unproved_rollouts(self) -> None:
+        home = self.home / ".codex1"
+        identity = "producer-session"
+        started = datetime(2026, 12, 4, tzinfo=timezone.utc)
+        process = accounts.CodexRoleProcess(42, "idle", "fixture-start")
+        path = home / "sessions" / f"rollout-{identity}.jsonl"
+        path.parent.mkdir(parents=True)
+        duplicate = path.with_name(f"rollout-second-{identity}.jsonl")
+
+        def rollout(header_id: str) -> str:
+            rows = ({"type": "session_meta", "payload": {"id": header_id}},
+                    {"type": "turn_context", "payload": {"model": "gpt-6.2-sol", "effort": "high"}})
+            return "".join(json.dumps({**row, "timestamp": started.isoformat()}) + "\n" for row in rows)
+
+        valid = rollout(identity)
+        for case, contents in (("wrong header", rollout("other-session")), ("duplicate", valid),
+                               ("incomplete record", valid + "{"), ("malformed record", valid + "{\n")):
+            with self.subTest(case=case):
+                _ = path.write_text(contents)
+                if case == "duplicate":
+                    _ = duplicate.write_text(valid)
+                else:
+                    duplicate.unlink(missing_ok=True)
+                reader = accounts.SessionModelReader(accounts.WorkerModelRecorder(read_footers=True))
+                with (patch.object(reader, "_footer", return_value=("long producer assignment…",)),
+                      patch.object(accounts, "_session_started_at", return_value=started)):
+                    self.assertIsInstance(reader.codex(home, identity, process=process), accounts.SessionModelUnknown)
+
+    def test_codex_producer_model_requires_a_cut_footer_and_strict_saved_evidence(self) -> None:
+        home = self.home / ".codex1"
+        identity = "producer-session"
+        process = accounts.CodexRoleProcess(42, "idle", "fixture-start")
+        key = accounts.WorkerModelKey(str(home), identity, "codex", process.pid, process.started)
+        saved = {key: accounts.ObservedSessionModel("gpt-6.2-sol", "high")}
+        for footer in ((), ("full assignment",), ("cut assignment…",)):
+            with self.subTest(footer=footer):
+                reader = accounts.SessionModelReader()
+                with (patch.object(reader, "_footer", return_value=footer),
+                      patch.object(accounts, "_read_worker_models", return_value=saved)):
+                    self.assertIsInstance(reader.codex(home, identity, process=process), accounts.SessionModelUnknown)
+
     def test_worker_models_share_the_transcript_search_during_upkeep(self) -> None:
         home = self.home / ".codex1"
         started = datetime(2026, 12, 4, tzinfo=timezone.utc)

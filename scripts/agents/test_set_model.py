@@ -16,6 +16,7 @@ from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from textwrap import wrap
 from types import SimpleNamespace
 from typing import ClassVar, cast, override
 from unittest.mock import patch
@@ -26,14 +27,15 @@ from scripts.backup import state_backup, state_backup_peer
 from scripts.agents import member_launch, pane_record, remote, restart, set_model, shutdown, stop_resume, test_stop_resume, worker_lifecycle
 from scripts.agents.stop_results import shutdown_state_root
 from scripts.herdr import herdr, herdr_types
-from scripts.lib import conf_fixture, models_registry, registry_rows
+from scripts.lib import conf_fixture, models_registry, registry_rows, session_footer, user_zone
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lib.test_models_registry import write_registry
 from scripts.lint import memory_test_support
-from scripts.message import codex_daemon, sessions
+from scripts.message import codex_daemon, process_identity, sessions
 from scripts.production import session_staff, staff, unit_lookup
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
+from scripts.statusline import assignment, codex_footer
 
 REGISTRY = """[producer_defaults]
 model=claude:fable:high
@@ -486,6 +488,88 @@ unit.director=flex
         pane = self.row("brain", fixture)
         self.assert_panes(self.invoke("producers", "sol", panes=(pane,)), 1, "brain: unconfirmed\n")
         self.assertEqual(FakeHerdr.calls, [("brain", "native-brain", "/model gpt-6.2-sol --reasoning=high")])
+
+    def test_account_preview_proves_the_codex_profile_in_a_cut_footer(self) -> None:
+        pane = "i1716-pilot-director"
+        identity = f"native-{pane}"
+        fixture = FakePane("codex", "• ready")
+        unit = replace(self.member(pane, "unit"), ownership=staff.RecordedOwnership(1, "codex", remote.local_machine()))
+        observation = self.row(pane, fixture, member=unit)
+        _ = (self.root / "models_cache.json").write_text(json.dumps({"models": [
+            {"slug": "gpt-6.2-sol", "display_name": "GPT-6.2 Sol"},
+        ]}))
+        fields = {"assignment": "i1716-pilot-director unit for i1716-pilot-showrunner",
+                  "role": "unit-director", "branch": "i1716-pilot-director-worktree"}
+        snapshot: dict[str, object] = {"thread": {"id": identity,
+            "workspace": {"cwd": str(Path.home() / "worktrees/claude/i1716-pilot-director/worktree")},
+            "model": {"display_name": "GPT-6.2 Sol", "reasoning_level": "high"}}}
+
+        def plain_row(row: str) -> dict[str, object]:
+            return {"text": codex_footer.SGR.sub("", row)}
+
+        with (patch.object(assignment, "read_footer", return_value=assignment.SessionFooter(
+                  fields, assignment.RenderSources(), False)),
+              patch.object(user_zone, "user_zone_name", return_value="America/New_York"),
+              patch.object(codex_footer, "codex_home_role_label", return_value="codex2"),
+              patch.object(codex_footer, "styled_row", side_effect=plain_row)):
+            footer = codex_footer.render(snapshot)
+        lines = [line for row in cast(list[dict[str, str]], footer["children"]) for line in wrap(row["text"], 68)]
+        self.assertGreater(len(lines), 3)
+        fixture.status = "\n  ".join(lines[:3]) + "…\n  ← for agents · ? for shortcuts    ⚠ 1 warning · f2 to view"
+        self.assertNotIn("GPT-6.2 Sol", fixture.status)
+        started = process_identity.process_start(os.getpid())
+        assert started is not None
+        native = replace(self.native_pane_process(pane, "codex", 1), started=started)
+        launch = herdr.ForegroundLaunch(native, 11, str(self.root),
+                                       ["codex", "--model", "gpt-6-astra", "-c", "model_reasoning_effort=medium"])
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(), "codex1")
+        now = datetime.now(timezone.utc).isoformat()
+        earlier = datetime(2000, 1, 1, tzinfo=timezone.utc).isoformat()
+        header = {"timestamp": earlier, "type": "session_meta", "payload": {"id": identity}}
+        old_turn = {"timestamp": earlier, "type": "turn_context", "payload": {"model": "gpt-6-astra", "effort": "medium"}}
+        current_turn = {"timestamp": now, "type": "turn_context", "payload": {"model": "gpt-6.2-sol", "effort": "high"}}
+        current_settings = cast(dict[str, object], json.loads(codex_settings_record(identity, "gpt-6.2-sol", "high")))
+        settings_row = {**current_settings, "timestamp": now}
+        fixture.codex_rollout.parent.mkdir()
+
+        with (patch.object(FakeHerdr, "foreground_launch", return_value=launch),
+              patch.object(FakeHerdr, "native_pane_process", return_value=native),
+              patch.object(accounts, "check_profile_switch_account",
+                           return_value=accounts.CodexWorkersAccount("codex1", self.root / ".codex1")),
+              patch.object(accounts, "read_authoritative_role_map", return_value=routes),
+              patch.object(accounts, "codex_home_label", return_value="codex2")):
+            cut_footer = fixture.status
+            for label, rows, status, proved in (
+                ("settings", (settings_row,), cut_footer, True),
+                ("turn", (current_turn,), cut_footer, True),
+                ("stale", (), cut_footer, False),
+                ("unmarked footer", (current_turn,), "long assignment", False),
+                ("no footer", (current_turn,), "", False),
+            ):
+                with self.subTest(evidence=label):
+                    fixture.status = status
+                    _ = fixture.codex_rollout.write_text("".join(json.dumps(row) + "\n"
+                        for row in (header, old_turn, *rows)))
+                    code, output, error = self.invoke("units", "--member", unit.name, "--account", "codex1", "--dry-run",
+                                                      panes=(observation,))
+                    if proved:
+                        self.assertEqual(code, 0, error)
+                        preview = cast(set_model.ModelPreview, json.loads(output))
+                        self.assertEqual(preview["actual_profile"],
+                                         {"family": "codex", "model": "gpt-6.2-sol", "effort": "high"})
+                        self.assertEqual((preview.get("actual_account"), preview["account"]), ("codex2", "codex1"))
+                    else:
+                        self.assertEqual(code, 2, output + error)
+                        self.assertIn("the Codex profile is unproved", error)
+        self.assertEqual(FakeHerdr.calls, [])
+
+    def test_codex_receipt_confirms_the_change_when_the_footer_is_cut(self) -> None:
+        pane = self.row("brain", FakePane("codex", "Fixture history", status="gpt-6.1-sol medium",
+                                          final_status="long assignment | long folder…"))
+        profile = {session_footer.ScreenModel("gpt-6.2-sol", "high")}
+        with patch.object(accounts, "codex_pane_models", return_value=profile) as model:
+            self.assert_panes(self.invoke("producers", "sol", panes=(pane,)), 0, "100 percent\n")
+        model.assert_called_once()
 
     def test_codex_receipt_requires_the_new_footer_before_the_pane_deadline(self) -> None:
         command_footer = FakeHerdr.command_footer
