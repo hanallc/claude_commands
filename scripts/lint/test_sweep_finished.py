@@ -1785,6 +1785,70 @@ class LeftoverPartProofTests(unittest.TestCase):
         self.assertEqual(records.count('"leftover part"'), 3, records)
 
 
+CONDITION_TWO_PROOF = """
+import errno
+from functools import partial
+import os
+from pathlib import Path
+import sys
+from unittest.mock import patch
+
+sys.path.insert(0, sys.argv[1])
+from scripts.lib import finished_output
+from scripts.lint import sweep, tmp_sweep
+
+proc = Path("/tmp/fake-proc")
+current = os.geteuid()
+for pid, cwd in ((17, "/"), (18, "/build/proof/unit/busy")):
+    process = proc / str(pid)
+    (process / "fd").mkdir(parents=True)
+    (process / "cwd").symlink_to(cwd)
+    (process / "status").write_text(f"State:\\tS\\nUid:\\t{current}\\t{current}\\t{current}\\t{current}\\n"
+                                   "CapPrm:\\t0000000000000000\\nThreads:\\t1\\n")
+    (process / "maps").touch()
+(proc / "17/fd/3").symlink_to("/build/proof/unit/free/debug/output")
+scandir = os.scandir
+
+
+def read(path):
+    if path == str(proc / "17/fd"):
+        raise PermissionError(errno.EACCES, "the fixture denies access to the fd folder")
+    return scandir(path)
+
+
+with (patch.object(tmp_sweep, "PROC_DIR", str(proc)), patch.object(os, "scandir", side_effect=read),
+      patch.object(sweep, "process_uses", partial(finished_output.process_uses, proc=str(proc)))):
+    scan = tmp_sweep.removal_process_paths("/build/")
+    assert isinstance(scan, tmp_sweep.ProcessUsesKnown), scan
+    assert scan.unreadable_process_pids == (17,), scan
+    raise SystemExit(sweep.main(["--unused-folders"]))
+"""
+
+
+@unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
+class UnreadableProcessProofTests(unittest.TestCase):
+    """L2828 condition 2: an unreadable process keeps no folder; a readable process keeps the folder it uses."""
+
+    def test_remove_mode_removes_the_free_folder_and_keeps_the_used_folder(self) -> None:
+        parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-unreadable-proof-"))).resolve()
+        sandbox = RemovalSandbox(parent / "fixture")
+        sandbox.configure()
+        set_removal_mode(sandbox.host_path(sandbox.home / "config/build_folders.conf"), "remove")
+        outside = sandbox.outside.read_bytes()
+        build = sandbox.host_path(Path("/build"))
+        sandbox.host_path(sandbox.home / "worktrees/proof/unit").mkdir(parents=True)
+        free, busy = output(build, "free"), output(build, "busy")
+        result = sandbox.python("-c", CONDITION_TWO_PROOF, str(LINUX_CHECKOUT))
+        printed = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, printed)
+        self.assertNotIn("kept, not listed: /build ", printed)
+        self.assertIn(f"removed {str(PRIVATE / 'free')!r}", printed)
+        self.assertIn(f"kept {str(PRIVATE / 'busy')!r}: pid 18 ", printed)
+        self.assertFalse(free.exists())
+        self.assertEqual((busy / "debug" / "output").read_text(), CANARY)
+        self.assertEqual(sandbox.outside.read_bytes(), outside)
+
+
 WORKTREE_PROOF = """
 import fcntl
 import os
