@@ -2194,8 +2194,14 @@ def read_authoritative_role_map() -> RoleMap:
 
 
 def profile_preview_account(routes: RoleMap, family: member_launch.Family, group: ClaudeGroup, *,
-                            requested: str = "", claude_worker: bool = False) -> note_file.NumberedAccountLabel:
+                            requested: str = "", claude_worker: bool = False,
+                            test_role: bool = False) -> note_file.NumberedAccountLabel:
     """Select a numbered account from the supplied authority response."""
+    if test_role:
+        try:
+            return routes.test.account(family, requested=requested)
+        except role_map.RoleAccountUnavailable as error:
+            raise AccountsError(str(error)) from error
     if family == "codex":
         label = routes.workers
     elif (claude_worker and isinstance(routes.workers_claude, role_map.NamedWorkersClaudeAccount)
@@ -2516,12 +2522,15 @@ def check_profile_switch_account(family: member_launch.Family, label: str) -> Ac
 def quota_recovery_target(row: staff.StaffRow, record: staff.StaffSnapshot, family: member_launch.Family,
                           source: str, now: datetime) -> PickedAccount | NoAccountWithRoom:
     """Use the member's family, pin and model to select capacity."""
+    from scripts.production import development_roles
+
     group = moves.member_group(row)
     role = role_map.member_account_role(group, family)
+    test_role = development_roles.is_test_role(row.name)
     codex_worker = family == "codex" and row.kind == "worker"
-    pin = moves.member_pin(row.id, role, test_pin=True)
+    pin = moves.member_pin(row.id, role, test_pin=test_role)
     if isinstance(pin, note_file.NumberedAccountLabel):
-        if pin.label == source or (codex_worker and not moves.member_move_revision(role, member=row.id, target=pin.label)):
+        if pin.label == source or (codex_worker and not test_role and read_role_map(fresh=True).workers != pin.label):
             return NoAccountWithRoom(NoResetKnown(), ())
         _ = check_profile_switch_account(family, pin.label)
         only = pin.label
@@ -2535,7 +2544,7 @@ def quota_recovery_target(row: staff.StaffRow, record: staff.StaffSnapshot, fami
         only = ""
         if codex_worker:
             if (not isinstance(selected, str) or not _label_is(selected, "codex") or selected == source
-                    or not moves.member_move_revision(role, member=row.id, target=selected)):
+                    or read_role_map(fresh=True).workers != selected):
                 return NoAccountWithRoom(NoResetKnown(), ())
             only = selected
     model_family = refusals.UNKNOWN_FAMILY
@@ -2604,11 +2613,12 @@ def quota_stop_account(family: member_launch.Family, home: Path | agent_accounts
     return ""
 
 
-def select_unit_codex_account(requested: str = "") -> SelectableCodexAccount:
-    """Check the authoritative workers account without repair."""
+def select_unit_codex_account(requested: str = "", *, test_role: bool = False) -> SelectableCodexAccount:
+    """Check the authoritative Codex account."""
     if requested:
         _ = numbered_account_label(requested, "codex")
-    label = profile_preview_account(read_authoritative_role_map(), "codex", "units", requested=requested)
+    label = profile_preview_account(read_authoritative_role_map(), "codex", "units", requested=requested,
+                                    test_role=test_role)
     selected = check_codex_target(label.label, accounts_home() / ".codex", repair=False)
     problems = check(label.label)
     if problems:
@@ -2618,12 +2628,16 @@ def select_unit_codex_account(requested: str = "") -> SelectableCodexAccount:
 
 def validate_unit_launch_account(intent: member_launch.UnitLaunchIntent) -> None:
     """Check that current authority and local login still permit this launch."""
+    from scripts.production import development_roles
+
     label = intent.account.label
+    test_role = development_roles.is_test_role(intent.name)
     if intent.account.tool == "codex":
-        selected_codex = select_unit_codex_account(label)
+        selected_codex = select_unit_codex_account(label, test_role=True) if test_role else select_unit_codex_account(label)
         home, login = selected_codex.home, selected_codex.login
     else:
-        selected = profile_preview_account(read_authoritative_role_map(), "claude", "units", requested=label)
+        selected = profile_preview_account(read_authoritative_role_map(), "claude", "units", requested=label,
+                                           test_role=test_role)
         home = claude_account_dir(selected.label)
         problems = check(label)
         if problems:
@@ -4682,6 +4696,13 @@ def move_profile_account(row: staff.StaffRow, record: staff.StaffSnapshot, targe
 
     if not development_roles.is_test_role(row.name):
         return SessionMoveRefused(row.id, "an account submission requires a test member")
+    account = note_file.parse_account_label(target)
+    if not isinstance(account, note_file.NumberedAccountLabel):
+        return SessionMoveRefused(row.id, f"{target}: expected a numbered test account")
+    try:
+        _ = moves.test_member_account(role_map.member_account_role(moves.member_group(row), account.tool), requested=target)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        return SessionMoveRefused(row.id, str(error))
     reason = "account move by hand"
     if row.kind == "worker":
         pane_moves = cast(PaneMoves, cast(object, import_module("scripts.accounts.pane_moves")))
@@ -6053,6 +6074,8 @@ def move(session: str, target: str, *, dry_run: bool = False, why: str = "", ale
         matches = [item for item in live if item.session_id == session]
         if not matches:
             matches = [item for item in live if item.name == session]
+        if len(matches) == 1 and development_roles.is_test_role(matches[0].name):
+            _ = moves.test_member_account("units", requested=target)
         on_target = False
         if len(matches) == 1 and session_account_label(matches[0]) == target:
             owner = matches[0]
@@ -11851,7 +11874,7 @@ def _member_pin_command(arguments: list[str]) -> int:
                 before=before)
         case ["member-pin-read", identity, "units" | "showrunners" | "producers" | "workers" as group,
               "test-role", "revision", *target] if len(target) <= 1 and moves.development_move_member(identity):
-            print(moves.member_move_revision(group, target=target[0] if target else ""))
+            print(moves.member_move_revision(group, member=identity, target=target[0] if target else ""))
         case ["member-pins-current", "units" | "showrunners" | "producers" as group]:
             if moves.group_has_member_pins(group):
                 print("yes")

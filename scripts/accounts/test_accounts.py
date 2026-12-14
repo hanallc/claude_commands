@@ -293,6 +293,18 @@ class AccountsConfigurationTests(unittest.TestCase):
         clear_notes_directory_cache()
         self.addCleanup(clear_notes_directory_cache)
 
+    def test_profile_preview_uses_only_the_test_account_for_each_family(self) -> None:
+        routes = role_map.RoleMap({"units": "claude2"}, "codex2", test=role_map.TestAccounts("claude9", "codex9"))
+        self.assertEqual(accounts.profile_preview_account(routes, "claude", "units", test_role=True).label, "claude9")
+        self.assertEqual(accounts.profile_preview_account(routes, "codex", "units", test_role=True).label, "codex9")
+        self.assertEqual(accounts.profile_preview_account(routes, "claude", "units").label, "claude2")
+        self.assertEqual(accounts.profile_preview_account(routes, "codex", "units").label, "codex2")
+        with self.assertRaisesRegex(accounts.AccountsError, "the codex test account is codex9"):
+            _ = accounts.profile_preview_account(routes, "codex", "units", test_role=True, requested="codex2")
+        legacy = role_map.RoleMap(routes.groups, routes.workers)
+        with self.assertRaisesRegex(accounts.AccountsError, "missing codex test account"):
+            _ = accounts.profile_preview_account(legacy, "codex", "units", test_role=True)
+
     def test_shipped_trust_row_expands_to_the_same_folders_as_the_old_list(self) -> None:
         root = Path(__file__).resolve().parents[2]
         row = conf.settings((root / "config/accounts.conf").read_text(encoding="utf-8"))["trust.folders"]

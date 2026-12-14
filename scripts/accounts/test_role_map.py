@@ -289,8 +289,9 @@ class RoleMapTests(unittest.TestCase):
         self.assertEqual(row["source_account"], selected)
         self.assertEqual(selection["source_account"], selected)
 
-    def remote(self, arguments: tuple[str, ...]) -> str:
+    def remote(self, arguments: tuple[str, ...], *, record_timeout: bool = True) -> str:
         """Run the real remote CLI against a second scratch home, never a shell or ssh."""
+        del record_timeout
         with (scratch_account_home(self.server_home, {
                   "AGENT_NOTES_DIR": str(self.server_home / "notes"),
                   "STAFF_FILE": str(self.server_home / "staff.json"),
@@ -730,9 +731,11 @@ class RoleMapTests(unittest.TestCase):
             self.assertEqual(member_account.producer_account("codex"), workers)
             self.assertEqual(member_account.resume_account("codex", row), workers)
 
-    def test_peer_resume_reads_family_pins_before_and_after_a_role_map_write(self) -> None:
+    def test_peer_resume_uses_test_accounts_after_a_live_role_map_write(self) -> None:
         self.seed(self.server_home, groups={"units": "claude2", "showrunners": "claude1"})
-        for label in ("codex1", "codex3"):
+        for label in ("claude9", "codex9"):
+            _ = (self.home / "notes" / f"{label}.md").write_text(f"---\nlogin: {label}@example.invalid\n---\n")
+        for label in ("codex1", "codex9"):
             home = self.home / f".{label}"
             home.mkdir()
             write_codex_auth(home, f"{label}@example.invalid")
@@ -756,12 +759,14 @@ class RoleMapTests(unittest.TestCase):
         live_id = staff.StaffId(str(uuid4()))
         _ = groups.write_text(json.dumps({
             "units": "claude2", "showrunners": "claude1",
+            "test": {"claude": "claude9", "codex": "codex9"},
             "member_pins": {live_id: claude_pin},
             "test_member_pins": {unit_id: {"claude": claude_pin}, worker_id: {"codex": codex_pin}},
         }))
         with patch.object(role_map, "ssh_role_map", side_effect=self.remote):
-            claude = accounts.NamedAccount("claude3", self.home / ".claude3")
-            codex = accounts.CodexWorkersAccount("codex3", self.home / ".codex3")
+            claude = accounts.NamedAccount("claude9", self.home / ".claude9")
+            codex = accounts.CodexWorkersAccount("codex9", self.home / ".codex9")
+            (self.home / ".claude9").mkdir()
             self.assertEqual(member_account.resume_account("claude", unit), claude)
             self.assertEqual(member_account.resume_account("codex", worker), codex)
 
@@ -773,32 +778,38 @@ class RoleMapTests(unittest.TestCase):
                 unit_id: {"claude": claude_pin}, worker_id: {"codex": codex_pin},
             })
 
-            _ = moves.pin_member(unit_id, "workers", "codex3", action=moves.MemberPinAction.ROLLBACK, test_pin=True)
+            _ = moves.pin_member(unit_id, "workers", "codex9", action=moves.MemberPinAction.ROLLBACK, test_pin=True)
             self.assertEqual(member_account.resume_account("codex", unit), codex)
             self.assertEqual(member_account.resume_account("claude", unit), claude)
 
             role_map.write_role_map(role_map.RoleMapChange("units", "claude1", "fixture", at, "unit-move"))
-            self.assertEqual(member_account.resume_account("claude", unit),
-                             accounts.NamedAccount("claude1", self.home / ".claude1"))
+            self.assertEqual(member_account.resume_account("claude", unit), claude)
             self.assertEqual(member_account.resume_account("codex", unit), codex)
 
-            _ = moves.pin_member(worker_id, "showrunners", "claude3", test_pin=True)
-            _ = moves.pin_member(worker_id, "workers", "codex1", test_pin=True)
-            self.assertEqual(member_account.resume_account("codex", worker),
-                             accounts.CodexWorkersAccount("codex1", self.home / ".codex1"))
+            _ = moves.pin_member(worker_id, "showrunners", "claude9", test_pin=True)
+            with self.assertRaisesRegex(ValueError, "the codex test account is codex9"):
+                _ = moves.pin_member(worker_id, "workers", "codex1", test_pin=True)
+            self.assertEqual(member_account.resume_account("codex", worker), codex)
             self.assertEqual(member_account.resume_account("claude", worker), claude)
             document = cast(dict[str, object], json.loads(groups.read_text()))
             self.assertEqual(document["member_pins"], {live_id: claude_pin})
 
-        fallback_cases: tuple[tuple[Literal["claude", "codex"], staff.StaffRow, accounts.AccountSelection], ...] = (
-            ("claude", worker, accounts.NamedAccount("claude1", self.home / ".claude1")),
-            ("codex", unit, accounts.CodexWorkersAccount("codex1", self.home / ".codex1")),
-        )
         with (patch.object(role_map, "ssh_role_map", side_effect=OSError("fixture offline")),
-              redirect_stderr(io.StringIO())):
-            for family, row, expected in fallback_cases:
-                with self.subTest(offline_family=family):
-                    self.assertEqual(member_account.resume_account(family, row), expected)
+              self.assertRaisesRegex(role_map.RoleMapUnavailable, "fixture offline")):
+            _ = member_account.resume_account("claude", worker)
+
+    def test_test_accounts_round_trip_and_validate_each_family(self) -> None:
+        original = {"groups": {"units": "claude2"}, "workers": "codex2"}
+        legacy = role_map.decode_role_map(json.dumps(original))
+        self.assertEqual(json.loads(role_map.encode_role_map(legacy)), original)
+
+        for test in ({"claude": "claude9"}, {"codex": "codex9"}, {"claude": "claude9", "codex": "codex9"}):
+            document = {**original, "test": test}
+            self.assertEqual(json.loads(role_map.encode_role_map(role_map.decode_role_map(json.dumps(document)))), document)
+
+        for test in (None, {"claude": "codex9"}, {"codex": 9}, {"codex": "codex0"}):
+            with self.subTest(test=test), self.assertRaisesRegex(ValueError, r"invalid .*test account"):
+                _ = role_map.decode_role_map(json.dumps({**original, "test": test}))
 
     def test_live_resume_does_not_send_a_pin_request_to_the_authority(self) -> None:
         identity = staff.StaffId(str(uuid4()))
@@ -812,24 +823,26 @@ class RoleMapTests(unittest.TestCase):
         self.assertEqual(selected, accounts.NamedAccount("claude2", self.home / ".claude2"))
         self.assertEqual([call.args[0] for call in send.call_args_list], [("role-map-read",)])
 
-    def test_document_job_resume_keeps_its_launch_account(self) -> None:
+    def test_document_job_resume_uses_the_test_route(self) -> None:
         prefix = f"i1716-{uuid4().hex}-1"
         unit = staff.StaffId(f"{prefix}-unit")
         design_id = str(uuid4())
-        codex_home = self.home / ".codex3"
-        codex_home.mkdir()
-        write_codex_auth(codex_home, "codex3@example.invalid")
+        self.seed(self.home, groups={"units": "claude3"}, workers="codex3")
+        groups = self.home / ".local/state/accounts/groups.json"
+        _ = groups.write_text('{"test":{"claude":"claude9","codex":"codex9"}}')
+        for label in ("claude9", "codex9"):
+            _ = (self.home / "notes" / f"{label}.md").write_text(f"---\nlogin: {label}@example.invalid\n---\n")
         cases: tuple[tuple[Literal["designer", "reviewer"], Literal["claude", "codex"], accounts.AccountSelection], ...] = (
-            ("designer", "claude", accounts.NamedAccount("claude3", self.home / ".claude3")),
-            ("reviewer", "codex", accounts.CodexWorkersAccount("codex3", codex_home)),
+            ("designer", "claude", accounts.NamedAccount("claude9", self.home / ".claude9")),
+            ("reviewer", "codex", accounts.CodexWorkersAccount("codex9", self.home / ".codex9")),
         )
         for document_role, family, expected in cases:
-            with self.subTest(document_role=document_role, family=family):
+            with (self.subTest(document_role=document_role, family=family),
+                  patch.object(role_map, "is_role_map_host", return_value=True)):
                 name = f"{prefix}-{document_role}"
-                home = expected.dir if isinstance(expected, accounts.NamedAccount) else expected.home
                 row = staff.StaffRow(staff.StaffId(name), "worker", name, staff.ReportsTo(unit),
                                      current_session=staff.StaffId(f"{name}-native"),
-                                     home=staff.SessionHome(home),
+                                     home=staff.SessionHome(self.home / f".{family}3"),
                                      design_claim=staff.DesignWorkerClaim(design_id, document_role))
                 self.assertEqual(member_account.resume_account(family, row), expected)
 

@@ -1749,6 +1749,9 @@ def stop_profile_switch(row: StaffRow, record: StaffSnapshot, settings: models_r
             claim = _admit_profile_switch(source, request)
             return _recover_profile_source(record, original, settings.kind, operation, path, journal, claim,
                                            restore_profile, retain_claim=retain_claim)
+        group = role_map.member_account_role(moves.member_group(row), settings.kind)
+        if is_test_role(row.name):
+            _ = moves.test_member_account(group, requested=account)
         launch = restart.prepare_profile_switch(row, record, settings, account, operation, configuration=configuration)
         if journal.needs_preflight and not preflight_checked:
             preflight_profile_switch((row.id,))
@@ -1775,8 +1778,7 @@ def stop_profile_switch(row: StaffRow, record: StaffSnapshot, settings: models_r
             if accounts.check_profile_switch_account(settings.kind, account) != launch.account:
                 raise ValueError("the destination account changed before the stop")
             if pin_account and not journal.account_applied:
-                group = role_map.member_account_role(moves.member_group(row), settings.kind)
-                selection = moves.member_move_revision(group, member=row.id, target=account if group == "workers" else "")
+                selection = moves.member_move_revision(group, member=row.id, target=account)
                 if not selection or not moves.pin_member(row.id, group, account, expected_revision=selection, test_pin=True):
                     return ProfileSwitchPending("the destination account changed before the stop")
                 journal = replace(journal, account_applied=True)
@@ -1862,6 +1864,9 @@ def _start_profile_switch(row: StaffRow, record: StaffSnapshot, source: StaffRow
     fenced = journal.source
     handoff = work.get("berth")
     try:
+        if is_test_role(row.name):
+            group = role_map.member_account_role(moves.member_group(row), settings.kind)
+            _ = moves.test_member_account(group, requested=launch.account.label)
         if journal.needs_export:
             step = ProfileSwitchStep.EXPORTED if journal.step is ProfileSwitchStep.STOPPED else journal.step
             journal = replace(journal, step=step, exported=True)
@@ -2018,6 +2023,9 @@ def _recover_profile_source(record: StaffSnapshot, original: models_registry.Lau
         if not isinstance(stopped, (Stopped, NotRunning)) or not isinstance(
                 herdr.read_conversation(journal.destination, failed_family), herdr.StoppedConversation):
             return ProfileSwitchPending("the failed destination has no stop proof")
+    if is_test_role(source.name):
+        group = role_map.member_account_role(moves.member_group(source), original.kind)
+        _ = moves.test_member_account(group, requested=label)
     launch = restart.prepare_profile_switch(replace(current, home=source.home), record, original, label, operation,
                                             resume_source=True)
     work = cast(restart.ProfileWorkState, json.loads(path.with_suffix(".work.json").read_text(encoding="utf-8")))
@@ -3291,6 +3299,8 @@ def _paused_codex_move_launch(row: StaffRow | None, kind: Literal["claude", "cod
     account = note_file.parse_account_label(target)
     if row is None or kind != "codex" or not isinstance(account, note_file.NumberedAccountLabel) or account.tool != "codex":
         return member_launch.LaunchWithoutStaff()
+    if is_test_role(row.name):
+        _ = moves.test_member_account("workers", requested=target)
     role = "director" if row.kind == "unit" else "showrunner"
     settings = models_registry.launch_settings("production", role, "codex")
     return member_launch.ConfiguredLaunch(account, member_launch.ModelId(settings.model), member_launch.Effort(settings.effort))
@@ -5847,9 +5857,17 @@ def _group_admission_preflight(batch: MoveBatch, plans: Mapping[str, MoveStopTar
     failures: dict[str, StopFailed] = {}
     checked: set[str] = set()
     recovering = batch.preserves_saved_request()
-    if not isinstance(intent, moves.SelectedGroupMove) and not workers_pool and not recovering:
-        return fences, failures, checked
     if not plans:
+        return fences, failures, checked
+    account = note_file.parse_account_label(target)
+    if isinstance(account, note_file.NumberedAccountLabel):
+        try:
+            with accounts.worker_moves_remote_checks():
+                _ = moves.test_member_account("workers" if account.tool == "codex" else "units", requested=target)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            failures.update((session, StopFailed(plan.identity, str(error))) for session, plan in plans.items())
+            return fences, failures, checked
+    if not isinstance(intent, moves.SelectedGroupMove) and not workers_pool and not recovering:
         return fences, failures, checked
     remote = not role_map.is_role_map_host()
     revision = intent.selection_id if isinstance(intent, moves.SelectedGroupMove) else ""
@@ -5889,7 +5907,9 @@ def _group_admission_preflight(batch: MoveBatch, plans: Mapping[str, MoveStopTar
                 if remote and not recovering:
                     current = fences[session]
                     member = staff.StaffId(current.reference)
-                    request = moves.MemberMoveRequest(current.operation, current.revision, target,
+                    selection = (moves.member_move_revision(group, member=member, target=target)
+                                 if isinstance(intent, moves.SelectedGroupMove) else current.revision)
+                    request = moves.MemberMoveRequest(current.operation, selection, target,
                                                       moves.NativeGroupMove(current.reference, current.identity))
                     try:
                         generation = moves.admit_authority_member_move(

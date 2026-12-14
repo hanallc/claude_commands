@@ -356,6 +356,7 @@ def configured_launch(staff_id: staff.StaffId, *, worker_family: Family | Litera
             if (row.kind != "unit" or row.name != intent.name or row.parent != staff.ReportsTo(staff.StaffId(intent.parent_id))
                     or not isinstance(row.worktree, staff.PresentWorktree) or row.worktree.path.resolve() != intent.checkout):
                 raise LaunchConfigurationRefused("the bound unit launch names another staff owner")
+            _ = role_map.read_authoritative_role_map().test.account(intent.account.tool, requested=intent.account.label)
             return intent.launch()
         if isinstance(configuration, models_registry.FreshLaunchConfiguration):
             configuration = models_registry.current_launch_snapshot()
@@ -451,8 +452,9 @@ def worker_launch(role: staff.WorkerRole, family: Family, *,
 
 
 def document_job_account(settings: models_registry.LaunchSettings) -> ConfiguredLaunch:
-    """Select the worker account for the document job's saved profile."""
-    return _launch_settings(settings, role_map.read_role_map(), "showrunners", claude_worker=True)
+    """Select the test account for the document job."""
+    account = role_map.read_authoritative_role_map().test.account(settings.kind)
+    return ConfiguredLaunch(account, ModelId(settings.model), Effort(settings.effort))
 
 
 def producer_launch(name: str, *,
@@ -464,6 +466,9 @@ def producer_launch(name: str, *,
             configuration = models_registry.current_launch_snapshot()
         settings = models_registry.producer_launch_settings(name=name, configuration=configuration)
         tier = settings.service_tier if registry_rows.approved_role_form(configuration.text) else ""
+        if is_test_role(name):
+            account = role_map.read_authoritative_role_map().test.account(settings.kind)
+            return ConfiguredLaunch(account, ModelId(settings.model), Effort(settings.effort), service_tier=tier)
         return _launch_settings(settings, role_map.read_role_map(), "producers", service_tier=tier)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         raise LaunchConfigurationRefused(f"{name}: {' '.join(str(error).splitlines())}") from error

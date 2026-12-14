@@ -169,6 +169,47 @@ class ExplicitStoredRoleMap:
 RoleMapProvenance = CurrentRoleMap | CachedAfterFetchFailure | ExplicitStoredRoleMap
 
 
+class TestAccountDocument(TypedDict, total=False):
+    claude: str
+    codex: str
+
+
+@dataclass(frozen=True)
+class TestAccounts:
+    claude: str | None = None
+    codex: str | None = None
+
+    def __post_init__(self) -> None:
+        for family in ("claude", "codex"):
+            label = self.claude if family == "claude" else self.codex
+            if label is not None:
+                account = parse_account_label(label)
+                if not isinstance(account, NumberedAccountLabel) or account.tool != family:
+                    raise ValueError(f"invalid {family} test account")
+
+    def account(self, family: Literal["claude", "codex"], *, requested: str = "") -> NumberedAccountLabel:
+        label = self.claude if family == "claude" else self.codex
+        account = parse_account_label(label or "")
+        if not isinstance(account, NumberedAccountLabel):
+            raise RoleAccountUnavailable(f"missing {family} test account")
+        if requested and parse_account_label(requested) != account:
+            raise RoleAccountUnavailable(f"{requested}: the {family} test account is {account.label}")
+        return account
+
+
+def test_accounts(document: Mapping[str, object]) -> TestAccounts:
+    if "test" not in document:
+        return TestAccounts()
+    raw = document["test"]
+    if not isinstance(raw, dict):
+        raise ValueError("invalid test account route")
+    fields = cast(dict[str, object], raw)
+    for family, label in fields.items():
+        if family not in ("claude", "codex") or not isinstance(label, str):
+            raise ValueError(f"invalid {family} test account")
+    return TestAccounts(cast(str | None, fields.get("claude")), cast(str | None, fields.get("codex")))
+
+
 @dataclass(frozen=True)
 class RoleMap:
     groups: StoredGroupSelections
@@ -176,6 +217,7 @@ class RoleMap:
     workers_claude: WorkersClaudeAccount = DEFAULT_WORKERS_CLAUDE_ACCOUNT
     provenance: RoleMapProvenance = field(default_factory=CurrentRoleMap, compare=False)
     upcoming_moves: tuple[str, ...] = ()
+    test: TestAccounts = field(default_factory=TestAccounts)
 
 
 @dataclass(frozen=True)
@@ -216,6 +258,7 @@ class RoleMapDocument(TypedDict):
     workers: str
     workers_claude: NotRequired[WorkersClaudeRouteDocument]
     upcoming_moves: NotRequired[list[str]]
+    test: NotRequired[TestAccountDocument]
 
 
 class RoleChangeDocument(TypedDict):
@@ -553,7 +596,7 @@ def _decode_role_map(text: str, report_anomaly: Callable[[str], None]) -> RoleMa
         raise ValueError("invalid upcoming moves")
     return RoleMap(_groups(cast(dict[str, object], groups), report_anomaly),
                    workers, _workers_claude_account(fields),
-                   upcoming_moves=tuple(cast(list[str], upcoming)))
+                   upcoming_moves=tuple(cast(list[str], upcoming)), test=test_accounts(fields))
 
 
 def decode_role_map(text: str) -> RoleMap:
@@ -573,6 +616,13 @@ def _map_document(value: RoleMap) -> RoleMapDocument:
     if isinstance(value.workers_claude, NamedWorkersClaudeAccount):
         document["workers_claude"] = WorkersClaudeRouteDocument(
             label=value.workers_claude.label, until=value.workers_claude.until.isoformat())
+    test = TestAccountDocument()
+    if value.test.claude is not None:
+        test["claude"] = value.test.claude
+    if value.test.codex is not None:
+        test["codex"] = value.test.codex
+    if test:
+        document["test"] = test
     return document
 
 
@@ -582,9 +632,9 @@ def encode_role_map(value: RoleMap) -> str:
 
 def _local_role_map() -> RoleMap:
     try:
-        groups = _groups(_object(groups_file()))
+        raw = _object(groups_file())
     except FileNotFoundError:
-        groups = StoredGroupSelections()
+        raw = {}
     try:
         values = worker_names.configuration(worker_names.read_accounts_document())
     except FileNotFoundError:
@@ -592,7 +642,7 @@ def _local_role_map() -> RoleMap:
     workers = values.get("workers", "")
     if not isinstance(workers, str):
         raise ValueError("invalid workers account")
-    return RoleMap(groups, workers, _workers_claude_account(values))
+    return RoleMap(_groups(raw), workers, _workers_claude_account(values), test=test_accounts(raw))
 
 
 def _atomic_write(path: Path, contents: str) -> None:
@@ -1019,7 +1069,7 @@ def _update_command_map(changes: Iterable[tuple[RoleMapChange, SelectionSource]]
                 workers = change.label
             else:
                 groups[change.role] = _stored_group_selection(change, source)
-        scope.value = RoleMap(groups, workers, scope.value.workers_claude)
+        scope.value = replace(scope.value, groups=groups, workers=workers)
 
 
 def _write_workers_claude_route(change: WorkersClaudeRouteChange) -> None:
