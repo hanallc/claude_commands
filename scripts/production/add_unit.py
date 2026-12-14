@@ -28,7 +28,7 @@ from scripts.herdr import herdr_types
 from scripts.herdr import pane_launch
 from scripts.herdr import herdr
 from scripts.agents import member_launch, pane_record, remote
-from scripts.lib import autocompact, build_folders, codex_models_cache, git_exclude, git_files, models_registry, registry_rows
+from scripts.lib import autocompact, build_folders, codex_models_cache, conf, git_exclude, git_files, models_registry, registry_rows
 from scripts.worktree import worktree_records, worktrees
 
 SCRIPTS = Path(__file__).resolve().parents[1]
@@ -1314,10 +1314,16 @@ def host_session_name(request: UnitLaunch) -> str:
     return herdr.generated_session_name(unit_names.branch(production_name, name))
 
 
-class VerifiedDirectorPane(NamedTuple):
+@dataclass(frozen=True)
+class VerifiedDirectorPane:
     place: herdr.HerdrPlace
     transcript: herdr.SessionTranscript
-    launch: pane_launch.CurrentLaunch | None = None
+
+
+@dataclass(frozen=True)
+class VerifiedCodexLaunch(VerifiedDirectorPane):
+    launch: pane_launch.CurrentLaunch
+    arguments: list[str]
 
 
 class UnitAdmissionOptions(TypedDict, total=False):
@@ -1329,19 +1335,32 @@ class UnitResumeOptions(TypedDict, total=False):
 
 
 def verify_codex_director(place: herdr.HerdrPlace, home: Path, folder: Path,
-                          settings: models_registry.LaunchSettings) -> VerifiedDirectorPane:
+                          settings: models_registry.LaunchSettings, *,
+                          moved_from: herdr.ExistingPane | None = None) -> VerifiedCodexLaunch:
     """Read the exact foreground process before publishing its staff owner."""
-    entry = herdr.Herdr(place.session).codex_launch(place.pane)
+    client = herdr.Herdr(place.session)
+    entry = client.codex_launch(place.pane)
     pid, started = entry.get("pid"), entry.get("proc_start", "")
     if pid is None or not started or Path(entry["cwd"]).resolve() != folder.resolve():
         raise Refusal("the Codex pane does not prove the launch folder and process")
-    process = herdr.native_process(pid, "codex")
+    expected_panes = {place.pane}
+    if moved_from is None:
+        process = herdr.native_process(pid, "codex")
+    else:
+        # The process can retain its original pane ID. Prove the foreground on the saved terminal.
+        observed = client.pane_agent_process(place.pane, moved_from.terminal)
+        process = client.native_pane_process(place.pane, "codex", herdr.PROGRAM_TIMEOUT_SECONDS)
+        if (observed.pid != pid or not isinstance(observed.start_ticks, int)
+                or client.pane_agent_process(place.pane, moved_from.terminal) != observed):
+            raise Refusal("the Codex process changed during the pane move")
+        expected_panes.add(moved_from.pane)
     if (process.current_identity != entry["session_id"] or process.started != started
-            or process.environment.get("HERDR_PANE_ID") != place.pane
+            or process.environment.get("HERDR_PANE_ID") not in expected_panes
             or process.environment.get("HERDR_SESSION", "default") != place.session):
         raise Refusal("the Codex process changed before admission")
-    pane_record.verify_native_profile(settings, pane_record.process_arguments(pid), process.environment, home)
-    return VerifiedDirectorPane(place, herdr.SessionTranscript(home, process.current_identity), entry)
+    arguments = pane_record.process_arguments(pid)
+    pane_record.verify_native_profile(settings, arguments, process.environment, home)
+    return VerifiedCodexLaunch(place, herdr.SessionTranscript(home, process.current_identity), entry, arguments)
 
 
 def submit_codex_director(pane: VerifiedDirectorPane, text: str, at: datetime, timeout_ms: int, *,
@@ -1458,17 +1477,26 @@ def launch_codex_unit(request: UnitLaunch, intent: member_launch.UnitLaunchInten
         fields["launched_at"] = launched_at.isoformat()
         _ = fields.pop("first_turn_pid", None)
         _ = fields.pop("first_turn_start", None)
+    if not resume:
+        fields["first_turn_prompt"] = conf.read("direct").text("worker_first_turn_text")
     write_text_atomic(pending, json.dumps(fields) + "\n")
     options = member_launch.codex_command(settings=intent.profile.settings, trust_folder=prepared.directory).arguments
     if resume:
         options.extend(("resume", resume))
+    else:
+        # Bind the prompt to the new process through its launch arguments.
+        options.extend(("--", fields["first_turn_prompt"]))
     launched = herdr.launch_prepared_agent(host, herdr.ExistingPane(fields["pane"], fields["terminal"]),
         prepared, "codex", options, herdr.NoOpeningPrompt(), timeout_ms,
         agent=host_session_name(request), client=client, configured=intent.launch())
     if isinstance(launched.outcome, herdr.PromptNotSubmitted):
         return launched.outcome
     if launched.pane != fields["pane"]:
-        raise Refusal("the Codex launch did not use the claimed pane")
+        if client.command_terminal(launched.pane) != fields["terminal"]:
+            raise Refusal("the Codex launch did not use the claimed terminal")
+        _ = fields.setdefault("original_pane", fields["pane"])
+        fields["pane"] = launched.pane
+        write_text_atomic(pending, json.dumps(fields) + "\n")
     return complete_claimed_codex_unit(request, intent, client, pending, fields)
 
 
@@ -1663,21 +1691,31 @@ def recover_codex_unit(request: UnitLaunch, intent: member_launch.UnitLaunchInte
     if fields.get("herdr_session") and fields.get("pane"):
         place = herdr.HerdrPlace(fields["herdr_session"], fields["pane"])
         client = herdr.Herdr(place.session)
-        if not isinstance(row := client.pane_row(place.pane), herdr.NoPane):
-            if not fields.get("terminal") or fields["terminal"] != row.get("terminal_id"):
-                raise Refusal(codex_claim_recovery(client, place.pane, "the claimed terminal changed"))
+        row = client.pane_row(place.pane)
+        terminal = fields.get("terminal")
+        if terminal and (isinstance(row, herdr.NoPane) or row.get("terminal_id") != terminal):
+            matches = [pane for pane in client.panes() if pane.get("terminal_id") == terminal]
+            if len(matches) > 1:
+                raise Refusal(f"{terminal}: the claimed terminal has more than one pane")
+            if matches:
+                row = matches[0]
+                place = herdr.HerdrPlace(place.session, row["pane_id"])
+                _ = fields.setdefault("original_pane", fields["pane"])
+                fields["pane"] = place.pane
+                write_text_atomic(pending, json.dumps(fields) + "\n")
+        if not isinstance(row, herdr.NoPane):
+            if not terminal or row.get("terminal_id") != terminal:
+                raise Refusal(f"{place.pane}: the claimed terminal changed")
             if not isinstance(client.pane_activity(place.pane), herdr.PaneAtShell):
                 return complete_claimed_codex_unit(request, intent, client, pending, fields)
         if not identity:
-            if started_pid := fields.get("first_turn_pid"):
-                try:
-                    os.kill(int(started_pid), 0)
-                except ProcessLookupError:
-                    pass
-                else:
-                    reason = ("the claimed pane is missing" if isinstance(row, herdr.NoPane)
-                              else "the first Codex process still exists")
-                    raise Refusal(codex_claim_recovery(client, place.pane, reason))
+            if saved := saved_first_turn(fields):
+                current = herdr.agent_process_identity(saved.pid)
+                if current is not None:
+                    if isinstance(current.start_ticks, herdr.ProcessGenerationUnavailable):
+                        raise Refusal(current.start_ticks.reason)
+                    if current == saved:
+                        raise Refusal(stop_first_turn(saved, "the first Codex process still runs outside the claimed pane"))
             if isinstance(row, herdr.NoPane):
                 pending.unlink(missing_ok=True)
             return NoPendingOpening()
@@ -1710,9 +1748,21 @@ def recover_codex_unit(request: UnitLaunch, intent: member_launch.UnitLaunchInte
     return finish_codex_unit_opening(request, intent, pane, pending, fields)
 
 
-def codex_claim_recovery(client: herdr.Herdr, pane: str, reason: str) -> str:
-    command = shlex.join(client.argv("pane", "list"))
-    return f"{pane}: {reason}. Run {command} to inspect the retained launch."
+def saved_first_turn(fields: Mapping[str, str]) -> herdr.AgentProcessIdentity | None:
+    if not (pid := fields.get("first_turn_pid")):
+        return None
+    start = fields.get("first_turn_start", "")
+    if not pid.isdecimal() or int(pid) <= 0 or not start.isdecimal():
+        raise Refusal("the saved Codex process identity is invalid")
+    return herdr.AgentProcessIdentity(int(pid), int(start))
+
+
+def stop_first_turn(process: herdr.AgentProcessIdentity, reason: str) -> str:
+    check = ("import os, signal; from scripts.herdr.herdr import AgentProcessIdentity, check_target; "
+             f"p = AgentProcessIdentity({process.pid}, {process.start_ticks}); "
+             'check_target(p, action="signal") and os.kill(p.pid, signal.SIGTERM)')
+    command = shlex.join([str(SCRIPTS / "lib/py"), "-c", check])
+    return f"pid {process.pid}: {reason}. Run {command} to stop the saved process."
 
 
 def complete_claimed_codex_unit(request: UnitLaunch, intent: member_launch.UnitLaunchIntent,
@@ -1723,41 +1773,52 @@ def complete_claimed_codex_unit(request: UnitLaunch, intent: member_launch.UnitL
 
     pane_id, terminal = fields["pane"], fields["terminal"]
     place = herdr.HerdrPlace(client.session, pane_id)
-    first_turn_pid = fields.get("first_turn_pid")
+    original_pane = fields.get("original_pane")
+    moved_from = herdr.ExistingPane(original_pane, terminal) if original_pane and original_pane != pane_id else None
+    saved = saved_first_turn(fields)
+    startup = fields.get("first_turn_prompt", "")
+
+    def verify() -> VerifiedCodexLaunch:
+        if moved_from is not None:
+            return verify_codex_director(place, intent.home, request.session_cwd, intent.profile.settings, moved_from=moved_from)
+        return verify_codex_director(place, intent.home, request.session_cwd, intent.profile.settings)
+
     try:
-        pane = verify_codex_director(place, intent.home, request.session_cwd, intent.profile.settings)
+        pane = verify()
     except herdr.CodexPaneStarting as error:
-        if fields.get("session_id") or fields.get("resume") or first_turn_pid:
-            raise Refusal(codex_claim_recovery(client, pane_id, error.reason)) from error
+        if fields.get("session_id") or fields.get("resume"):
+            raise Refusal(error.reason) from error
+        first_pid = error.state.pid
+        pane = None
+    except herdr.CodexSessionPending as error:
+        raise Refusal(str(error)) from error
+    else:
+        first_pid = pane.launch.get("pid")
+    startup_arguments = ["--", startup] if startup else []
+    started_with_prompt = pane is not None and bool(startup_arguments) and pane.arguments[-2:] == startup_arguments
+    if not fields.get("session_id") and (pane is None or started_with_prompt or saved is not None):
         process = client.pane_agent_process(pane_id, terminal)
-        if process.pid != error.state.pid or isinstance(process.start_ticks, herdr.ProcessGenerationUnavailable):
-            raise Refusal(codex_claim_recovery(client, pane_id, "the Codex process is unproved"))
+        if process.pid != first_pid or not isinstance(process.start_ticks, int):
+            raise Refusal(f"{pane_id}: the first Codex process is unproved")
+        if saved is not None and process != saved:
+            raise Refusal(f"{pane_id}: the first Codex process changed")
         fields["first_turn_pid"] = str(process.pid)
         fields["first_turn_start"] = str(process.start_ticks)
         write_text_atomic(pending, json.dumps(fields) + "\n")
+        if pane is None and (not startup_arguments or pane_record.process_arguments(process.pid)[-2:] != startup_arguments):
+            raise Refusal(stop_first_turn(process, "the launch did not include the first prompt"))
+        seconds = min(request.timeout, conf.read("direct").number("worker_first_turn_seconds"))
         try:
-            native = worker_panes.first_turn_session(client, pane_id, terminal, timeout=request.timeout)
-        except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as failure:
-            reason = " ".join(str(failure).splitlines())
-            raise Refusal(codex_claim_recovery(client, pane_id, reason)) from failure
-        pane = verify_codex_director(place, intent.home, request.session_cwd, intent.profile.settings)
-        if pane.transcript.session_id != native or client.pane_agent_process(pane_id, terminal) != process:
-            raise Refusal(codex_claim_recovery(client, pane_id, "the Codex process changed after its first turn"))
-    except herdr.CodexSessionPending as error:
-        raise Refusal(codex_claim_recovery(client, pane_id, str(error))) from error
-    else:
-        if first_turn_pid and not fields.get("session_id"):
-            process = client.pane_agent_process(pane_id, terminal)
-            if (str(process.pid), str(process.start_ticks)) != (first_turn_pid, fields.get("first_turn_start")):
-                raise Refusal(codex_claim_recovery(client, pane_id, "the first Codex process changed"))
-            remaining = int(request.timeout * 1000)
-            if remaining <= 0 or isinstance(client.wait_turn_end(pane_id, remaining), herdr.WaitTimedOut):
-                raise Refusal(codex_claim_recovery(client, pane_id, "the first turn is still pending"))
-            pane = verify_codex_director(place, intent.home, request.session_cwd, intent.profile.settings)
-            if client.pane_agent_process(pane_id, terminal) != process:
-                raise Refusal(codex_claim_recovery(client, pane_id, "the Codex process changed after its first turn"))
-    if fields.get("first_turn_pid") and pane.launch is not None:
+            native = worker_panes.wait_first_turn(client, pane_id, time.monotonic() + seconds,
+                                                  session=pane.transcript.session_id if pane is not None else "")
+        except herdr_types.HerdrFailure as error:
+            raise Refusal(stop_first_turn(process, str(error))) from error
+        pane = verify()
+        if (pane.launch.get("pid") != process.pid or pane.transcript.session_id != native
+                or client.pane_agent_process(pane_id, terminal) != process):
+            raise Refusal(f"{pane_id}: the Codex process changed after its first turn")
         pane_record.write(client.session, {**pane.launch, "name": host_session_name(request)})
+    assert pane is not None
     return finish_codex_unit_opening(request, intent, pane, pending, fields)
 
 
@@ -1767,6 +1828,9 @@ def finish_codex_unit_opening(request: UnitLaunch, intent: member_launch.UnitLau
     expected = fields.get("session_id") or fields.get("resume")
     if expected and pane.transcript.session_id != expected:
         raise Refusal(f"{expected}: the Codex pane has another session")
+    if not expected:
+        command_file = staff.unit_command(saved_unit_type(fields)).removeprefix("/").replace(":", "/")
+        fields["prompt"] = f"Read ~/.claude/commands/{command_file}.md in full.\n\n{fields['prompt']}"
     fields["session_id"] = pane.transcript.session_id
     fields["pane"] = pane.place.pane
     write_text_atomic(pending, json.dumps(fields) + "\n")
@@ -2376,14 +2440,19 @@ def _main(argv: list[str]) -> int:
                 assert isinstance(intent, member_launch.UnitLaunchIntent)
                 reservation = reserve_admission(request, identity_record, publication_scope)
                 _ = publish_unit(ready, record=identity_record)
-                recovered_codex = recover_codex_unit(request, intent)
-                outcome = (launch_session(request, ready.director, prompt_for(request), unit_account, intent=intent,
-                                          **resume_options)
-                           if isinstance(recovered_codex, NoPendingOpening) else recovered_codex)
-                if isinstance(outcome, herdr.PromptNotSubmitted):
-                    raise Refusal(f"{request.unit_id}: {outcome.publication_error or outcome.reason}")
-                if outcome.publication_error is not None:
-                    raise Refusal(f"{request.unit_id}: {outcome.publication_error}")
+                try:
+                    recovered_codex = recover_codex_unit(request, intent)
+                    outcome = (launch_session(request, ready.director, prompt_for(request), unit_account, intent=intent,
+                                              **resume_options)
+                               if isinstance(recovered_codex, NoPendingOpening) else recovered_codex)
+                    if isinstance(outcome, herdr.PromptNotSubmitted):
+                        raise Refusal(outcome.publication_error or outcome.reason)
+                    if outcome.publication_error is not None:
+                        raise Refusal(outcome.publication_error)
+                except (Refusal, herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
+                    retry = shlex.join([str(SCRIPTS / "lib/py"), str(Path(__file__).resolve()), *argv])
+                    detail = " ".join(str(error).splitlines())
+                    raise Refusal(f"{request.unit_id}: {detail} Run {retry} to retry.") from error
                 if reservation is not None:
                     confirm_admission(request, reservation)
                 record(request)

@@ -1,12 +1,15 @@
 """A stopped add-unit command finishes on the same row and session."""
 from __future__ import annotations
 
-from contextlib import ExitStack
+from collections.abc import Callable
+from contextlib import ExitStack, redirect_stdout
 from datetime import datetime, timezone
 from dataclasses import replace
+import io
 import json
 import os
 from pathlib import Path
+import runpy
 from subprocess import CompletedProcess
 from typing import cast, override
 from uuid import UUID, uuid4
@@ -376,20 +379,16 @@ class AddUnitRerunTests(AddUnitTestCase):
         pilot = prepare_pilot_launch(self)
         with patch.dict(os.environ, self.env):
             production = read_production(pilot.parent.name)
-        cases = (
-            ("standby", ("--standby",)),
-            ("plan", ("--plan", "docs/plans/given.md")),
-            ("retained-shell", ("--standby",)),
-            ("missing-pane", ("--standby",)),
-            ("lost-first-reply", ("--standby",)),
-        )
-        for label, options in cases:
-            with self.subTest(launch=label):
-                self.assert_fresh_codex_unit(production, pilot.name + "-" + label, options, case=label)
+        cases = ("standby", "plan", "retained-shell", "missing-pane", "exited", "reused-pid",
+                 "live-pid", "prompt-not-delivered", "start-not-delivered", "moved-pane", "lost-move-reply")
+        for case in cases:
+            with self.subTest(launch=case):
+                self.assert_fresh_codex_unit(production, pilot.name + "-" + case, case=case)
 
-    def assert_fresh_codex_unit(self, production: Production, name: str, options: tuple[str, ...], *,
-                                case: str) -> None:
+    def assert_fresh_codex_unit(self, production: Production, name: str, *, case: str) -> None:
+        options = ("--plan", "docs/plans/given.md") if case == "plan" else ("--standby",)
         pane, terminal, pid = "w1:p1", "pilot-terminal", 199100
+        process = herdr.AgentProcessIdentity(pid, 123)
         identity = fixture_runtime_id(name)
         opening = add_unit.opening_record(production, name)
         worktree = self.unit_tree(name)
@@ -397,100 +396,142 @@ class AddUnitRerunTests(AddUnitTestCase):
         arguments: list[str] = []
         events: list[str] = []
         has_session = False
-        running = False
-        retained = case == "retained-shell"
-        missing_pane = "w1:p2"
-        if retained or case == "missing-pane":
+        running = case == "prompt-not-delivered"
+        retained = case in ("retained-shell", "prompt-not-delivered")
+        current_pane = pane
+        attempts = 0
+        saved_process = process if case == "live-pid" else (
+            herdr.AgentProcessIdentity(pid, 124) if case == "reused-pid" else None)
+        if retained or case in ("missing-pane", "exited", "reused-pid", "live-pid"):
             opening.parent.mkdir(parents=True, exist_ok=True)
-            _ = opening.write_text(json.dumps({
+            fields = {
                 "session_id": "", "unit_type": "direct", "prompt": "Wait on standby.", "resume": "",
                 "launched_at": datetime.now(timezone.utc).isoformat(), "herdr_session": "agents",
-                "pane": pane if retained else missing_pane, "terminal": terminal,
-            }))
+                "pane": pane if retained else "w1:p2", "terminal": terminal,
+            }
+            if case in ("exited", "reused-pid", "live-pid", "prompt-not-delivered"):
+                fields.update(first_turn_pid=str(pid), first_turn_start="123")
+            _ = opening.write_text(json.dumps(fields))
+
+        def role_start() -> str:
+            path = add_unit.SCRIPTS / "hooks/session-start-direct-resume.py"
+            main = cast(Callable[[], None], runpy.run_path(str(path))["main"])
+            payload = json.dumps({"native_family": "codex", "source": "startup", "session_id": identity})
+            output = io.StringIO()
+            with patch("sys.stdin", io.StringIO(payload)), redirect_stdout(output):
+                main()
+            return output.getvalue()
 
         def start(host: str, destination: herdr.ExistingPane, _prepared: herdr.PreparedAgentEnvironment,
                   kind: str, argv: list[str], _opening: object, _timeout: int, *,
                   agent: str, client: herdr.Herdr, configured: member_launch.ConfiguredLaunch) -> herdr.AgentLaunched:
-            nonlocal running
+            nonlocal running, current_pane, attempts
             del agent, client
             self.assertEqual((kind, destination), ("codex", herdr.ExistingPane(pane, terminal)))
             self.assertNotIn("resume", argv)
             self.assertNotIn("--remote-control", argv)
-            self.assertEqual(add_unit.read_opening(opening)["terminal"], terminal)
+            claim = add_unit.read_opening(opening)
+            self.assertEqual(claim["terminal"], terminal)
+            self.assertEqual(argv[-2:], ["--", claim["first_turn_prompt"]])
+            self.assertIn("Do not use tools.", argv[-1])
+            self.assertIsNone(staff.authority_snapshot().by_current_session(identity))
+            if case == "standby":
+                self.assertEqual(role_start(), "")
+            attempts += 1
+            if case == "start-not-delivered" and attempts == 1:
+                return herdr.AgentLaunched(pane, herdr.AgentNotStarted("the fixture did not receive the start"))
             events.append("start")
             running = True
-            arguments[:] = ["codex", *configured.arguments()]
-            environment.update(accounts.configured_launch_environment(configured), HERDR_SESSION=host, HERDR_PANE_ID=pane)
-            return herdr.AgentLaunched(pane, herdr.PromptSubmissionNotRequired())
+            arguments[:] = ["codex", *configured.arguments(), *argv[-2:]]
+            if case in ("moved-pane", "lost-move-reply"):
+                current_pane = "w2:p3"
+            environment.update(accounts.configured_launch_environment(configured),
+                               HERDR_SESSION=host, HERDR_PANE_ID=pane)
+            if case == "lost-move-reply":
+                raise herdr_types.HerdrFailure("the fixture lost the launch reply after moving the terminal")
+            return herdr.AgentLaunched(current_pane, herdr.PromptSubmissionNotRequired())
 
-        def native_session(_pane: str, _kind: str, _timeout: float) -> str:
-            if not has_session:
-                raise herdr.CodexPaneStarting(herdr.StartingCodexPane(pid))
+        def native_session(target: str, _kind: str, _timeout: float) -> str:
+            nonlocal has_session
+            self.assertEqual(target, current_pane)
+            self.assertTrue(running)
+            self.assertEqual(arguments[-2], "--")
+            has_session = True
+            events.append("session report")
             return identity
 
-        def foreground(_pane: str) -> pane_launch.CurrentLaunch:
-            native = native_session(pane, "codex", 0)
-            entry = pane_launch.launch(pane, native, str(worktree), environment, arguments, kind="codex")
+        def foreground(target: str) -> pane_launch.CurrentLaunch:
+            self.assertEqual(target, current_pane)
+            if not has_session:
+                raise herdr.CodexPaneStarting(herdr.StartingCodexPane(pid))
+            entry = pane_launch.launch(target, identity, str(worktree), environment, arguments, kind="codex")
             entry.update(pid=pid, proc_start="pilot-start")
             return entry
-
-        def first_prompt(target: str, observed_terminal: str, text: str) -> None:
-            nonlocal has_session
-            self.assertEqual((target, observed_terminal), (pane, terminal))
-            self.assertIn("Do not use tools.", text)
-            self.assertIsNone(staff.authority_snapshot().by_current_session(identity))
-            events.append("first prompt")
-            if case == "lost-first-reply":
-                raise herdr_types.HerdrFailure("the fixture lost the first prompt reply")
-            has_session = True
 
         def activity(_pane: str) -> herdr.PaneAtShell | herdr.PaneRunning:
             return herdr.PaneRunning(("codex",)) if running else herdr.PaneAtShell()
 
-        def pane_row(target: str) -> dict[str, str] | herdr.NoPane:
-            return herdr.NoPane(target) if target == missing_pane else {"terminal_id": terminal}
+        def process_identity(_pid: int) -> herdr.AgentProcessIdentity | None:
+            return saved_process
 
-        def wait_first_turn(_pane: str, _timeout: int) -> herdr.ObservedAgentState:
+        def pane_row(target: str) -> dict[str, str] | herdr.NoPane:
+            return ({"pane_id": current_pane, "terminal_id": terminal} if target == current_pane
+                    else herdr.NoPane(target))
+
+        def wait_first_turn(target: str, _timeout: int) -> herdr.ObservedAgentState:
+            self.assertEqual(target, current_pane)
             events.append("first turn ended")
             return herdr.ObservedAgentState(herdr.AgentStatus.DONE)
 
-        def submit(_pane: str, prompt: herdr.OpeningPrompt, at: datetime, _timeout: int) -> herdr.PromptSubmitted:
+        def submit(target: str, prompt: herdr.OpeningPrompt, at: datetime, _timeout: int) -> herdr.PromptSubmitted:
+            self.assertEqual(target, current_pane)
             owner = staff.authority_snapshot().by_current_session(identity)
             assert owner is not None
             self.assertEqual((owner.name, owner.parent), (name, staff.ReportsTo(production.owner.id)))
             self.assertEqual(prompt.transcript, herdr.SessionTranscript(Path(environment["CODEX_HOME"]), identity))
+            self.assertIn("Read ~/.claude/commands/unit/direct.md in full.", prompt.text)
+            if case == "standby":
+                self.assertIn("Read ~/.claude/commands/unit/direct.md in full.", role_start())
             self.assertEqual(add_unit.read_opening(opening)["session_id"], identity)
             events.append("opening")
             return herdr.PromptSubmitted(at)
 
+        native_process = herdr.NativeAgentProcess(herdr.EnvironmentThread(identity), "pilot-start", environment)
         with (patch.object(herdr, "start_server"), patch.object(herdr, "launch_prepared_agent", side_effect=start),
               patch.object(herdr.Herdr, "open_tab", return_value=pane) as opened,
               patch.object(herdr.Herdr, "command_terminal", return_value=terminal),
+              patch.object(herdr.Herdr, "panes", side_effect=lambda: [pane_row(current_pane)] if running else []),
               patch.object(herdr.Herdr, "pane_row", side_effect=pane_row),
               patch.object(herdr.Herdr, "pane_activity", side_effect=activity),
-              patch.object(herdr.Herdr, "pane_agent_process", return_value=herdr.AgentProcessIdentity(pid, 123)),
+              patch.object(herdr, "agent_process_identity", side_effect=process_identity),
+              patch.object(herdr.Herdr, "pane_agent_process", return_value=process),
               patch.object(herdr.Herdr, "codex_launch", side_effect=foreground),
               patch.object(herdr.Herdr, "native_session", side_effect=native_session),
-              patch.object(herdr.Herdr, "prompt_terminal", side_effect=first_prompt),
+              patch.object(herdr.Herdr, "prompt_terminal") as prompted,
               patch.object(herdr.Herdr, "wait_turn_end", side_effect=wait_first_turn),
-              patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(
-                  herdr.EnvironmentThread(identity), "pilot-start", environment)),
+              patch.object(herdr, "native_process", return_value=native_process),
+              patch.object(herdr.Herdr, "native_pane_process", return_value=native_process),
               patch.object(pane_record, "process_arguments", return_value=arguments),
               patch.object(herdr.Herdr, "submit_opening_prompt", side_effect=submit)):
-            if case == "lost-first-reply":
-                lost = pilot_cli(self, name, *options, "--account", "codex2")
-                self.assertEqual(lost.returncode, 2, lost.stderr)
-                self.assertIn("lost the first prompt reply", lost.stderr)
-                retry = pilot_cli(self, name, *options, "--account", "codex2")
-                self.assertEqual(retry.returncode, 2, retry.stderr)
-                self.assertIn("pane list", retry.stderr)
-                self.assertEqual(events, ["start", "first prompt"])
+            if case in ("lost-move-reply", "prompt-not-delivered", "live-pid", "start-not-delivered"):
+                stopped = pilot_cli(self, name, *options, "--account", "codex2")
+                self.assertEqual(stopped.returncode, 2, stopped.stderr)
+                self.assertIn("to retry", stopped.stderr)
                 self.assertIsNone(staff.authority_snapshot().by_current_session(identity))
-                has_session = True
+                if case in ("lost-move-reply", "start-not-delivered"):
+                    self.assertEqual(add_unit.read_opening(opening)["pane"], pane)
+                else:
+                    self.assertIn("to stop the saved process", stopped.stderr)
+                    self.assertIn("AgentProcessIdentity(199100, 123)", stopped.stderr)
+                    opened.assert_not_called()
+                    self.assertEqual(events, [])
+                    saved_process = None
+                    running = False
             result = pilot_cli(self, name, *options, "--account", "codex2")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(opened.call_count, int(not retained))
-        self.assertEqual(events, ["start", "first prompt", "first turn ended", "opening"])
+            prompted.assert_not_called()
+        self.assertEqual(events, ["start", "session report", "first turn ended", "opening"])
         self.assertFalse(opening.exists())
         self.assertFalse(add_unit.unit_intent_path(production, name).exists())
 
@@ -622,7 +663,7 @@ class AddUnitRerunTests(AddUnitTestCase):
             return entry
 
         def verify_then_lose_capacity(place: herdr.HerdrPlace, home: Path, folder: Path,
-                                      settings: LaunchSettings) -> add_unit.VerifiedDirectorPane:
+                                      settings: LaunchSettings) -> add_unit.VerifiedCodexLaunch:
             nonlocal capacity_lost
             verified = verify_director(place, home, folder, settings)
             capacity_lost = True
@@ -644,6 +685,8 @@ class AddUnitRerunTests(AddUnitTestCase):
               patch.object(herdr.Herdr, "command_terminal", return_value="pilot-terminal"),
               patch.object(herdr.Herdr, "pane_row", return_value={"terminal_id": "pilot-terminal"}),
               patch.object(herdr.Herdr, "pane_activity", return_value=herdr.PaneRunning(("codex",))),
+              patch.object(herdr.Herdr, "pane_agent_process", return_value=herdr.AgentProcessIdentity(pid, 123)),
+              patch.object(herdr.Herdr, "wait_turn_end", return_value=herdr.ObservedAgentState(herdr.AgentStatus.DONE)),
               patch.object(herdr.Herdr, "codex_launch", side_effect=foreground),
               patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(
                   herdr.EnvironmentThread(identity), "pilot-start", environment)),

@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING, NamedTuple, Protocol, Literal, cast, final
 from scripts.accounts import moves, role_map, session_state
 from scripts.herdr import herdr, pane_launch
 from scripts.herdr import herdr_types
-from scripts.lib import conf, file_lock, models_registry, nix_env, registry_rows, unit_runs
+from scripts.lib import conf, file_lock, models_registry, nix_env, operation_deadline, registry_rows, unit_runs
 from scripts.lib.berth_bound import BOUND_PHASE_ENVIRONMENT
 from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.lib.transcripts import uncompressed_path
@@ -2571,28 +2571,30 @@ def start_or_resume(parent: StaffId, name: WorkerName, role: WorkerRole | Worker
         return AdmissionRefused(str(error))
 
 
-def first_turn_session(client: herdr.Herdr, pane: str, terminal: str, *, timeout: float | None = None) -> str:
-    """Read the session report, then wait for the first Codex turn to end."""
+def first_turn_session(client: herdr.Herdr, pane: str, terminal: str) -> str:
+    """Send the first prompt and wait for the first Codex turn to end."""
     settings = conf.read("direct")
-    text = settings.text("worker_first_turn_text")
-    seconds = settings.number("worker_first_turn_seconds")
-    if timeout is not None:
-        seconds = min(seconds, timeout)
-        if seconds <= 0:
-            raise herdr_types.HerdrFailure("first turn timed out")
-    deadline = time.monotonic() + seconds
-    client.prompt_terminal(pane, terminal, text)
+    deadline = time.monotonic() + settings.number("worker_first_turn_seconds")
+    with operation_deadline.within(deadline):
+        client.prompt_terminal(pane, terminal, settings.text("worker_first_turn_text"))
+        return wait_first_turn(client, pane, deadline)
+
+
+def wait_first_turn(client: herdr.Herdr, pane: str, deadline: float, *, session: str = "") -> str:
+    """Read the session report and wait for the first Codex turn to end."""
     failure = "first turn timed out"
     while time.monotonic() < deadline:
         try:
-            session = client.native_session(pane, "codex", herdr.PROGRAM_TIMEOUT_SECONDS)
+            with operation_deadline.within(deadline):
+                session = session or client.native_session(pane, "codex", operation_deadline.remaining(herdr.PROGRAM_TIMEOUT_SECONDS))
         except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
             failure = str(error)
             _ = Event().wait(max(0, min(herdr.PANE_POLL_SECONDS, deadline - time.monotonic())))
             continue
         remaining_ms = int(max(0, deadline - time.monotonic()) * 1000)
-        if isinstance(client.wait_turn_end(pane, remaining_ms), herdr.WaitTimedOut):
-            raise herdr_types.HerdrFailure("first turn timed out")
+        with operation_deadline.within(deadline):
+            if remaining_ms <= 0 or isinstance(client.wait_turn_end(pane, remaining_ms), herdr.WaitTimedOut):
+                raise herdr_types.HerdrFailure("first turn timed out")
         return session
     raise herdr_types.HerdrFailure(failure)
 
