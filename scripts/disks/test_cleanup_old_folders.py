@@ -2649,6 +2649,14 @@ assert not loaded, sorted(loaded)
         self.assertRegex(output, rf"{str(fixture)!r}\t[0-9]+\twould remove")
         self.assertIn(f"{str(hana)!r}\tunknown\tcontains a model folder: {hana / 'main'}", output)
 
+    def test_disk_cleanup_excludes_a_managed_numbered_copy(self) -> None:
+        copy = self.candidate("hana/unit/1", home=self.build)
+        self.write_settings(f"{copy}, {copy.parent}")
+        status, output, errors = self.command("--host-list")
+        self.assertEqual((status, errors), (0, ""))
+        self.assertNotIn(f"{str(copy)!r}\t", output)
+        self.assertIn(f"{str(copy.parent)!r}\tunknown\tcontains a model folder: {copy}", output)
+
     def git(self, path: Path, *arguments: str) -> str:
         return subprocess.run(("git", "-C", str(path), *arguments), check=True,
                               capture_output=True, text=True).stdout.strip()

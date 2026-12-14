@@ -2,12 +2,11 @@
 from __future__ import annotations
 
 from pathlib import Path
-import stat
 import sys
 import tempfile
 import unittest
 
-from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, LINUX_PRIVATE_PATHS, RemovalSandbox
+from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, LINUX_PRIVATE_PATHS, RemovalSandbox, inventory
 
 
 SETUP = """
@@ -93,20 +92,6 @@ with patch.object(tmp_sweep, "PROC_DIR", str(proc)), patch.object(os, "scandir",
         status = worktrees.main()
         assert status == expected, (tree, status)
 """
-
-
-def inventory(root: Path) -> dict[Path, tuple[int, bytes | str]]:
-    """List each entry, its mode, and its file contents or link text."""
-    entries: dict[Path, tuple[int, bytes | str]] = {}
-    for path in root.rglob("*"):
-        mode = path.lstat().st_mode
-        payload: bytes | str = ""
-        if stat.S_ISLNK(mode):
-            payload = str(path.readlink())
-        elif stat.S_ISREG(mode):
-            payload = path.read_bytes()
-        entries[path.relative_to(root)] = (mode, payload)
-    return entries
 
 
 @unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")

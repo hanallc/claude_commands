@@ -5545,7 +5545,7 @@ with patch.object(subprocess, 'run', pause_clone):
         self.assertFalse(tree.exists())
 
     @unittest.skipUnless(sys.platform == "linux", "requires Linux process evidence")
-    def test_remove_keeps_an_unreadable_process_until_its_pid_exits(self) -> None:
+    def test_remove_ignores_an_unreadable_pid(self) -> None:
         with copies.standing(self.owner_id, self.source, copies.CommittedSource(self.head)) as tree:
             pass
         proc = Path(tmp_sweep.PROC_DIR)
@@ -5553,27 +5553,12 @@ with patch.object(subprocess, 'run', pause_clone):
         (proc / str(pid)).mkdir()
         (proc / "self").mkdir()
         _ = (proc / "self/status").write_text(f"NSpid:\t{os.getpid()}\n")
-        for probe_error in (PermissionError("cannot inspect live process"), None):
-            with self.subTest(probe_error=probe_error):
-                with mock.patch.object(os, "kill", return_value=None, side_effect=probe_error) as probe:
-                    kept = self.cli("remove", "--repo", str(self.source))
-                probe.assert_called_once_with(pid, 0)
-                self.assertEqual(kept.returncode, 0, kept.stderr)
-                self.assertIn("process use scan is incomplete", kept.stdout)
-                self.assertTrue(tree.is_dir())
-
-        _ = (proc / "self/status").write_text(f"NSpid:\t1234\t{os.getpid()}\n")
-        with mock.patch.object(os, "kill", side_effect=ProcessLookupError("pid exited")) as probe:
-            kept = self.cli("remove", "--repo", str(self.source))
-        probe.assert_not_called()
-        self.assertEqual(kept.returncode, 0, kept.stderr)
-        self.assertIn("process use scan is incomplete", kept.stdout)
-        self.assertTrue(tree.is_dir())
-
-        _ = (proc / "self/status").write_text(f"NSpid:\t{os.getpid()}\n")
-        with mock.patch.object(os, "kill", side_effect=ProcessLookupError("pid exited")) as probe:
+        scan = tmp_sweep.removal_process_paths(str(tree))
+        assert isinstance(scan, tmp_sweep.ProcessUsesKnown)
+        self.assertEqual(scan.unreadable_process_pids, (pid,))
+        with mock.patch.object(os, "kill", return_value=None) as probe:
             removed = self.cli("remove", "--repo", str(self.source))
-        probe.assert_called_once_with(pid, 0)
+        probe.assert_not_called()
         self.assertEqual(removed.returncode, 0, removed.stderr)
         self.assertEqual(removed.stdout, f"removed {tree}\n")
         self.assertFalse(tree.exists())

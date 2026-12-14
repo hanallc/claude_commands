@@ -9,6 +9,7 @@ import json
 import os
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 
@@ -20,6 +21,20 @@ LINUX_CHECKOUT = Path("/home/removal-source")
 MAC_BACKEND = Path("/usr/bin/sandbox-exec")
 CONFIG_ROOT_KEYS = frozenset(("sweep_floor_roots", "sweep_ci_targets", "folder_state_dir", "holds_file"))
 ROOT_CONFIGS = ("build_folders.conf", "lint.conf", "mac_test.conf", "scratch.conf")
+
+
+def inventory(root: Path) -> dict[Path, tuple[int, bytes | str]]:
+    """List each entry, its mode, and its file contents or link text."""
+    entries: dict[Path, tuple[int, bytes | str]] = {}
+    for path in root.rglob("*"):
+        mode = path.lstat().st_mode
+        payload: bytes | str = ""
+        if stat.S_ISLNK(mode):
+            payload = str(path.readlink())
+        elif stat.S_ISREG(mode):
+            payload = path.read_bytes()
+        entries[path.relative_to(root)] = (mode, payload)
+    return entries
 
 
 def run_mac_fixture_command(command: list[str], *, timeout: int, cwd: Path | None = None,

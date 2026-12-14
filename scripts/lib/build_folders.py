@@ -6677,7 +6677,8 @@ def expired_folder(path: Path, *, cutoff: float, parent: AuthorizedRemovalParent
             return False
     location = path if parent is None else parent.canonical(path)
     root = build_root().resolve() if parent is None else parent.build_root
-    return bool(_output_folder_protection().unprotected_output_folders((location,), root))
+    managed = isinstance(parse_resolved_form(location.resolve(), root), (BuildCopy, WorktreeOutput, MainOutput, CiOutput))
+    return bool(_output_folder_protection().unprotected_output_folders((location,), root, ignore_unreadable=managed))
 
 
 def staff_home_output_use(path: Path, root: Path) -> str:
@@ -6692,7 +6693,8 @@ def copy_removal_use(paths: tuple[Path, ...], root: Path, held: ExitStack, ignor
 class _OutputFolderProtection(Protocol):
     def recorded_output_names(self, checkout: Path, /, *, verify_assignments: bool = False) -> tuple[Path, ...]: ...
     def managed_move_names(self) -> Iterator[PublicationName]: ...
-    def unprotected_output_folders(self, paths: tuple[Path, ...], root: Path, /) -> tuple[Path, ...]: ...
+    def unprotected_output_folders(self, paths: tuple[Path, ...], root: Path, /, *,
+                                   ignore_unreadable: bool = False) -> tuple[Path, ...]: ...
     def staff_home_output_use(self, path: Path, root: Path, /) -> str: ...
     def copy_removal_use(self, paths: tuple[Path, ...], root: Path, held: ExitStack,
                          ignored_fds: frozenset[int], /) -> str: ...
