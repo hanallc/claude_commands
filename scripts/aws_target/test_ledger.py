@@ -3293,6 +3293,62 @@ class LedgerTests(CostFixture):
         self.assertEqual(phases, [('versions', LockAvailability.AVAILABLE), ('snapshot', LockAvailability.AVAILABLE),
                                  ('launches', LockAvailability.AVAILABLE), ('versions', LockAvailability.HELD)])
 
+    def test_compact_availability_reuses_totals_until_its_inputs_change(self) -> None:
+        day_end = self.start + 86400
+        now = day_end + 3600
+        self.inventory(self.start)
+        self.observe(self.start, 'terminated')
+        self.text_setting('accounting_zone', 'UTC')
+        self.costs({'daily_limit_usd': '2', 'monthly_limit_usd': '100'})
+        request = ledger.GateReservation('preview', now, now + 600, Decimal(1), Decimal(0),
+                                         instance_type='m7a.4xlarge', region='us-east-2')
+        ended = replace(request, attempt='ended', at=now - 3600, expires=now - 1800,
+                        state=ledger.GateTerminated(now - 1800, 'i-ended'))
+        with self.book.transaction() as state:
+            state.gate_reservations.append(ended)
+        bill = ledger.ChargeRead('2026-01-15', day_end, self.start, day_end, Decimal(1), Decimal(0), Decimal(0))
+        self.write_complete_bill_fixture(bill)
+        staging = self.root / 'staging'
+        self.book.stage_gate_start(staging, self.settings, now)
+        book = ledger.CostLedger(staging)
+        bill_path, = self.book.bill_paths()
+        (staging / 'charges').mkdir()
+        staged_bill = staging / 'charges' / bill_path.name
+        write_text_atomic(staged_bill, bill_path.read_text())
+
+        reader = ledger.GateSpendingReader(staging)
+        history = ledger._GateBookingHistory  # pyright: ignore[reportPrivateUsage]
+        with mock.patch.object(history, 'for_spending', autospec=True, side_effect=history.for_spending) as read_history:
+            def check(shift: int, expected: str, reads: int) -> None:
+                preview = replace(request, at=request.at + shift, expires=request.expires + shift)
+                self.assertEqual(reader.availability_booking_refusal(self.settings, preview), expected)
+                self.assertEqual(read_history.call_count, reads)
+                fresh = ledger.GateSpendingReader(staging)
+                self.assertEqual(fresh.gate_booking_refusal(fresh.read_snapshot(), self.settings, preview), expected)
+                read_history.reset_mock()
+
+            check(0, '', 1)
+            check(1, '', 0)
+
+            original = book.path.read_bytes()
+            with closing(sqlite3.connect(staging / ledger.GATE_BOOKING_HISTORY_NAME)) as db, db:
+                db.execute("UPDATE bookings SET reservation = json_set(reservation, '$.usd_per_hour', ?) "
+                           + 'WHERE attempt = ?', ('8', ended.attempt)).close()
+            self.assertEqual(book.path.read_bytes(), original)
+            check(2, 'daily_limit', 1)
+            check(3, 'daily_limit', 0)
+
+            ledger.write_spot_prices(staging, (ledger.RegionalSpotPrice(
+                'us-east-2', 'us-east-2a', request.instance_type, Decimal(1), now),))
+            check(4, '', 1)
+
+            usage = ledger.UsageTypeCost('USE2-SpotUsage:' + request.instance_type, Decimal(10), Decimal(1), 'Hrs')
+            write_text_atomic(staged_bill, json.dumps(ledger.charge_record(
+                replace(bill, actual_usd=Decimal(10), usage_types=(usage,)))))
+            check(5, 'daily_limit', 1)
+            check(6, 'daily_limit', 0)
+            check(self.start + 2 * 86400 - now, '', 1)
+
     def test_compact_publish_holds_the_launch_writer_lock_during_replace(self) -> None:
         self.inventory(self.start)
         self.observe(self.start, 'terminated')

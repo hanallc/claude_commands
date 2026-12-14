@@ -526,6 +526,10 @@ The queue checks slot availability and daily spending room before it grants AWS.
 The availability and spending checks use `GateSpendingReader`.
 The availability spending preview reads and prices its snapshot before it takes the ledger and journal locks.
 Under those locks, it checks the input versions and saves any limit notice for the older ledger format.
+For a compact ledger, the availability child keeps spending totals for the checked periods in memory.
+It reuses the totals while the preview terms, input versions, and spending periods still match.
+An expiry or another time change that affects the totals causes the child to calculate them again.
+The availability child releases the decoded ended bookings after each calculation.
 
 Each check runs in a child process of the admission service (`scripts/build_queue/scaler_reading.py`).
 A child without an answer within `api_timeout_s` ends, and the check shows "the AWS child process gave no answer in N s".
