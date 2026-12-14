@@ -1452,6 +1452,19 @@ def saved_copy_removals(units: Sequence[Path]) -> Iterator[build_folders.Numbere
                 yield record
 
 
+def _worktree_work_keep(form: build_folders.FolderForm, workspace: Path) -> checkout_safety.WorktreeKeepReason | None:
+    """Keep the expired output of a worktree that Git cannot prove finished, such as one with commits outside main.
+
+    The shared process scan checks the output itself, so this check reads no processes.
+    """
+    if not isinstance(form, build_folders.WorktreeOutput):
+        return None
+    source = workspace / form.repo / form.unit / form.short_name
+    if not os.path.lexists(source / ".git"):
+        return None
+    return checkout_safety.checkout_keep_reason(source, read_directories=lambda: checkout_safety.ProcessDirectoriesRead(()))
+
+
 def _numbered_copy_directories() -> checkout_safety.ProcessDirectoriesRead | checkout_safety.ProcessDirectoriesUnreadable:
     # On Linux the shared process scan already checks the working directories.
     if sys.platform == "linux":
@@ -1568,6 +1581,9 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
     finished = [path for path in finished if path in unused]
     for path in old:
         if path not in unused:
+            continue
+        if (reason := _worktree_work_keep(expiry_candidates[path], workspace)) is not None:
+            print(f"kept {str(path)!r}: {reason.value}")
             continue
         if isinstance(expiry_candidates[path], build_folders.BuildCopy):
             if keeps_checkout(path, (path,)):
