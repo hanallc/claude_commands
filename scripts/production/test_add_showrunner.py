@@ -3,6 +3,7 @@
 message sender: nothing real starts and nothing real is sent."""
 from __future__ import annotations
 
+from scripts.herdr import foreground_test_support
 from scripts.production.staff_test_support import ClaudeBackendFixture, StaffTestCase, fixture_member, fixture_runtime_id
 
 import io
@@ -788,6 +789,8 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         screen = "────────\n❯ \n────────"
         shell = 998040
         write_process(self.env, shell, 1, ["zsh"], {})
+        assert isinstance(pid, int)
+        foreground_test_support.write_argv(Path(self.env["HERDR_PROC"]), pid, ["claude"], parent=shell)
 
         def advance(seconds: float) -> None:
             nonlocal elapsed

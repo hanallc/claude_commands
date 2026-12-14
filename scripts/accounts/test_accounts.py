@@ -190,6 +190,8 @@ class PaneMoveFixture(Protocol):
     prompt: Callable[..., None]
     launch_directories: list[Path]
 
+    def bind_process_root(self, test: unittest.TestCase) -> None: ...
+
     def process_starts(self) -> AbstractContextManager[None]: ...
 
     def run(self, *arguments: str, deadline: float = ...) -> str: ...
@@ -1547,6 +1549,7 @@ class AccountsTests(unittest.TestCase):
         from scripts.herdr import herdr, worker_panes
         from scripts.production.staff_test_support import fixture_worker
         world = pane_move_fixture()
+        world.bind_process_root(self)
         world.add(members["a"], "w1:p0")
         for index in range(4):
             child = fixture_worker(f"codex-{index}", members["a"].id,
@@ -2701,6 +2704,7 @@ class AccountsTests(unittest.TestCase):
         row = fixture_worker("shared-worker", owner.id, backend=staff.CodexBackend(numbered))
         _ = staff.set_home(row.id, staff.SessionHome(numbered))
         world = pane_move_fixture()
+        world.bind_process_root(self)
         world.add(owner, "w1:p0")
         world.add(row, "w1:p99", family="codex")
         read_sessions = cast(Callable[..., accounts.LocalRoleSessions], getattr(accounts, "_read_local_role_sessions"))
@@ -2837,6 +2841,7 @@ class AccountsTests(unittest.TestCase):
                                    expected=parent.worktree)
         row = fixture_worker("models-worker", parent.id, backend=staff.CodexBackend(home))
         world = pane_move_fixture()
+        world.bind_process_root(self)
         world.add(parent, "w1:p0")
         pane = "w1:p1"
         world.add(row, pane, family="codex")

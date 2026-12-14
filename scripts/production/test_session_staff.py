@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest import mock
 from uuid import uuid4
 
+from scripts.herdr import foreground_test_support
 from scripts.agents import pane_record, remote
 from scripts.hooks import staff_start
 from scripts.lib import process_start, unit_runs
@@ -532,7 +533,11 @@ class StatusDiscoveryTests(StaffTestCase):
             return {"process_info": {"shell_pid": pid, "foreground_process_group_id": pid,
                                      "foreground_processes": [{"pid": pid, "argv": [program]}]}}
 
-        with (mock.patch.object(herdr, "live_sessions", return_value=[{"name": "agents"}]),
+        proc = self.root / "proc"
+        foreground_test_support.write_argv(proc, 910001, ["claude"])
+        foreground_test_support.write_argv(proc, 910002, ["zsh"])
+        with (mock.patch.dict(os.environ, {"HERDR_PROC": str(proc)}),
+              mock.patch.object(herdr, "live_sessions", return_value=[{"name": "agents"}]),
               mock.patch.object(herdr.Herdr, "listed", return_value=[{"pane_id": "w1:p1"}, {"pane_id": "w2:p1"}]),
               mock.patch.object(herdr.Herdr, "result", side_effect=read),
               mock.patch.object(process_table, "snapshot", return_value={
@@ -761,7 +766,8 @@ class StatusDiscoveryTests(StaffTestCase):
             with self.subTest(reason=str(failure), start=type(start).__name__, has_holder=has_holder):
                 holders = [holder] if has_holder else []
                 starts = {foreground_pid: start, holder_pid: process_start.Gone()}
-                with (mock.patch.object(herdr, "live_sessions", return_value=[{"name": place.session}]),
+                with (foreground_test_support.process_table(self.root / "proc", info),
+                      mock.patch.object(herdr, "live_sessions", return_value=[{"name": place.session}]),
                       mock.patch.object(herdr.Herdr, "listed", return_value=[{"pane_id": place.pane}]),
                       mock.patch.object(herdr.Herdr, "result", return_value={"process_info": info}),
                       mock.patch.object(herdr, "herdr_processes", return_value=holders),

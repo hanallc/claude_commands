@@ -20863,7 +20863,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                 _ = settings.write("patterns.tool={purpose}{suffix}\n")
         pane = "w1:p1"
         world = PaneWorld()
-        self.addCleanup(world.process_directory.cleanup)
+        world.bind_process_root(self)
         effort = "high"
         switched: list[str] = []
         source_account = publication.home / ".claude1"

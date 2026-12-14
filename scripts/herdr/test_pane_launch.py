@@ -20,15 +20,19 @@ from scripts.lib import atomic_file, legacy_identity, models_registry
 from scripts.lib.test_models_registry import write_registry
 from scripts.message import sessions
 from scripts.agents import code_mode, pane_record, set_model
-from scripts.herdr import herdr
+from scripts.herdr import foreground_test_support, herdr
 from scripts.herdr.test_herdr import codex_foreground_cases
 from scripts.worktree import worktree_records
 
 
 class LaunchEnvironmentTests(unittest.TestCase):
+    proc: Path = Path()
+
     @override
     def setUp(self) -> None:
         directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.proc = Path(directory) / "proc"
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"HERDR_PROC": str(self.proc)})))
         _ = self.enterContext(isolated_staff_file(Path(directory) / "staff.json", {}))
 
     def test_native_launch_translates_its_saved_folder(self) -> None:
@@ -53,6 +57,7 @@ class LaunchEnvironmentTests(unittest.TestCase):
         evidence = pane_launch.NativePaneEvidence((pane,), herdr.RowPaneScan({}, []))
         info = {"process_info": {"shell_pid": 41, "foreground_process_group_id": 42,
                                 "foreground_processes": [{"pid": 42, "argv": ["claude"]}]}}
+        foreground_test_support.write_argv(self.proc, 42, ["claude"])
         for error in (herdr.NativeRegistryUnavailable("pid 42: native registry identity is unavailable"),
                       ValueError("fixture identity is unreadable"), OSError("fixture process is unreadable"),
                       herdr_types.HerdrFailure("fixture pane is unreadable")):
@@ -251,6 +256,7 @@ class LaunchEnvironmentTests(unittest.TestCase):
                         if case == "wrong live transfer profile":
                             raise ValueError("fixture live profile differs")
 
+                    foreground_test_support.write_argv(self.proc, 999, [kind])
                     with (patch.object(staff, "initial_snapshot", return_value=record),
                           patch.object(staff, "local_snapshot", return_value=record),
                           patch.object(staff, "authority_snapshot", return_value=latest),

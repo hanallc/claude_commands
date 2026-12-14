@@ -64,7 +64,7 @@ from scripts.production.staff_test_support import (
 )
 from scripts.message.codex_test_support import write_codex_account
 from scripts.usage import agents_log
-from scripts.herdr import herdr, pane_launch
+from scripts.herdr import foreground_test_support, herdr, pane_launch
 from scripts.worktree import worktree_links
 from scripts.herdr.test_herdr import codex_foreground_cases
 from scripts.agents import pane_record, shutdown
@@ -429,13 +429,18 @@ def producer_first_fixture(kind: Literal["claude", "codex"], *,
 
         def pane_result(*arguments: str, deadline: float = math.inf) -> dict[str, object]:
             if arguments == ("pane", "process-info", "--pane", world.pane) and world.active:
-                return world.process_info()
+                return process_fixture()
             return result(*arguments, deadline=deadline)
+
+        def process_fixture() -> dict[str, object]:
+            reply = world.process_info()
+            foreground_test_support.write_reply_argv(Path(os.environ["HERDR_PROC"]), reply)
+            return reply
 
         def run(argv: list[str], timeout: float = herdr.PROGRAM_TIMEOUT_SECONDS, *,
                 environment: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
             if argv == case.client.argv("pane", "process-info", "--pane", world.pane) and world.active:
-                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": world.process_info()}), "")
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": process_fixture()}), "")
             return program(argv, timeout, environment=environment)
 
         def pane_command(*arguments: str) -> str:
@@ -1159,6 +1164,7 @@ class StopResumeTests(unittest.TestCase):
                         "messagingSocketPath": "", "updatedAt": 1, "procStart": "generation-1"}))
                     if location == "two-live":
                         second = fixture_runtime_id("second-live-dwight")
+                        foreground_test_support.write_argv(case.root / "proc", 457, ["claude"])
                         _ = (directory / "457.json").write_text(json.dumps({
                             "pid": 457, "sessionId": second, "name": "dwight", "cwd": str(world.folder),
                             "messagingSocketPath": "", "updatedAt": 1, "procStart": "generation-1"}))
@@ -3206,6 +3212,9 @@ class StopResumeTests(unittest.TestCase):
                     self.client.rows.append({"pane_id": "w1:p3", "tab_id": "w1:t9", "label": "other work",
                                              "workspace_id": "w1", "agent_session": {"kind": "none"}})
                 source_reads = 0
+                foreground_test_support.write_argv(self.root / "proc", 457, ["claude"])
+                foreground_test_support.write_argv(self.root / "proc", 458, ["claude"])
+                foreground_test_support.write_argv(self.root / "proc", 456, [family, "resume", current])
                 def layout(*arguments: str, deadline: float = math.inf) -> dict[str, object]:
                     nonlocal source_reads
                     if arguments == ("pane", "process-info", "--pane", "w1:p2") and exiting:
@@ -3555,7 +3564,10 @@ class StopResumeTests(unittest.TestCase):
                               "label": self.tab_titles.get(
                                   str(row.get("tab_id", str(row["pane_id"]) + ":tab")), row["label"]),
                               "pane_count": 1} for row in self.client.rows]}
-        return self.client_result(*arguments, deadline=deadline)
+        reply = self.client_result(*arguments, deadline=deadline)
+        if arguments[:2] == ("pane", "process-info"):
+            foreground_test_support.write_reply_argv(self.root / "proc", reply)
+        return reply
 
     def pane_run(self, *arguments: str) -> str:
         if arguments == ("session", "list", "--json"):
@@ -8173,6 +8185,7 @@ class StopResumeTests(unittest.TestCase):
         self.live.return_value = sessions.LiveSessionProcess(789)
         self.client.process_info = {"shell_pid": 998042, "foreground_process_group_id": 789,
             "foreground_processes": [{"pid": 789, "argv": ["claude"]}]}
+        foreground_test_support.write_argv(self.root / "proc", 789, ["claude"])
         _ = self.enterContext(patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(
             herdr.EnvironmentThread("another-live-session"), "generation-1", {})))
         _ = self.enterContext(patch.object(self.client, "result", side_effect=self.client_result))
@@ -10695,7 +10708,8 @@ class MoveNowTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         configuration = self.root / "config"
         environment = config_environment(configuration)
-        environment.update(HOME=str(self.root), STAFF_FILE=str(self.root / "staff.json"), HERDR_BIN=MISSING_HERDR_BIN)
+        environment.update(HOME=str(self.root), STAFF_FILE=str(self.root / "staff.json"), HERDR_BIN=MISSING_HERDR_BIN,
+                           HERDR_PROC=str(self.root / "proc"))
         _ = write_config_fixture(configuration / "shutdown.conf", "move_stop_margin_seconds=3\nmove.stuck_seconds=75\n")
         _ = cast(object, self.enterContext(patch.dict(os.environ, environment)))
         _ = self.enterContext(patch.object(sys, "platform", "linux"))
@@ -10790,6 +10804,7 @@ class MoveNowTests(unittest.TestCase):
         def socket_reply(method: str, *, pane_id: str) -> dict[str, object]:
             self.assertEqual(method, "pane.process_info")
             pid = next(pid for pid, identity in identities.items() if f"pane-{identity}" == pane_id)
+            foreground_test_support.write_argv(self.root / "proc", pid, ["claude"])
             return {"process_info": {"shell_pid": 10, "foreground_process_group_id": pid,
                     "foreground_processes": [{"pid": pid, "name": "claude", "argv": ["claude"]}]}}
 
@@ -10849,6 +10864,7 @@ class MoveNowTests(unittest.TestCase):
         def reply(method: str, *, pane_id: str) -> dict[str, object]:
             self.assertEqual(method, "pane.process_info")
             self.assertIn(pane_id, {item["pane_id"] for item in reports})
+            foreground_test_support.write_argv(self.root / "proc", 100, ["claude"])
             return {"process_info": {"shell_pid": 10, "foreground_process_group_id": 100,
                     "foreground_processes": [{"pid": 100, "name": "claude", "argv": ["claude"]}]}}
 

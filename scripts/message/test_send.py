@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from scripts.herdr import foreground_test_support
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.message.test_send_budget import write_configs
 from scripts.lint.memory_test_support import commit_config_fixture, write_config_fixture
@@ -506,6 +507,10 @@ send._bound_relay(message, 2, [], {}, attempt)
                     ("pane report has null kind after connection", pid, (observation,), conversation, "failed"),
                     ("registry changed during pane read", pid, (observation,), conversation, "failed")):
                 process = {"name": "claude", "pid": foreground, "argv": ["claude"] if case == "another owner" else []}
+                if case == "another owner":
+                    foreground_test_support.write_argv(proc, pid, ["claude"])
+                else:
+                    (proc / str(pid) / "cmdline").unlink(missing_ok=True)
                 info = {"process_info": {"foreground_processes": [process]}}
                 pane: dict[str, object] = {"pane_id": place.pane}
                 if pane_report:
@@ -9552,6 +9557,8 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         process = herdr.HerdrProcess(old_pid, place, {"CLAUDE_CODE_SESSION_ID": "recipient"}, "claude", "")
         successor = replace(process, pid=new_pid, place=new_place)
         read_liveness = sessions.process_liveness
+        proc = self.root / "restart-processes"
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"HERDR_PROC": str(proc)})))
 
         def read_native(pid: int, *_arguments: object) -> herdr.NativeAgentProcess:
             if pid == old_pid:
@@ -9598,6 +9605,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                                                        "pane_not_found")
                     if change == "shell":
                         old_file.unlink()
+                        foreground_test_support.write_argv(proc, new_pid, ["bash"])
                         return {"process_info": {"shell_pid": new_pid, "foreground_process_group_id": new_pid,
                                                  "foreground_processes": [{"pid": new_pid, "argv": ["bash"]}]}}
                     pid = old_pid
@@ -9605,6 +9613,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                         old_file.unlink()
                     if change in ("new process", "new pane"):
                         pid = new_pid
+                    foreground_test_support.write_argv(proc, pid, ["claude"])
                     return {"process_info": {"foreground_processes": [{"pid": pid, "argv": ["claude"]}]}}
 
                 with (mock.patch.object(unit_lookup, "checked_conversation", REAL_CHECKED_CONVERSATION),
