@@ -1366,7 +1366,7 @@ Recovery restores each claim by request ID.
 `run-group` uses the saved batch and releases the rows when the group ends.
 A Git command that fails because ssh opens no connection to the remote sent nothing (List 2831).
 Its group stays open with no hold, records no failed result and sends the units no notice.
-The run output tells the merge unit to run `run-group` again. Until then, the claim refuses other groups of that destination.
+The run saves a rerun request, so the next `claim-group` returns that group with no hand step. The next run clears the request.
 A refused key or a rejected push still stops as before.
 The queue saves final failure receipts before it closes a held group.
 The group keeps its record if the line lacks the original request for a pending or held checkpoint.

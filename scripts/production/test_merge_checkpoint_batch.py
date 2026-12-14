@@ -3597,17 +3597,20 @@ if Path({marker!r}).is_file() and not (state / "validation-green").exists():
         self.assertTrue(failed, self.last_batch_output)
         group = self.group()
         self.assertIsNot(group.step, merge_group_record.Step.DONE)
-        self.assertIn(f"run land_queue.py run-group {group.group_id} again", self.last_batch_output)
+        self.assertIn(f"Group {group.group_id} stays open: the next claim-group returns it", self.last_batch_output)
         self.assertNotIn("send alpha:", self.last_batch_output)
         with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
             self.assertNotIn(alpha.commit, land_runs.last_results())
-            recovered = land_queue.recover_group()
-        self.assertEqual(recovered.group_id if recovered is not None else "", group.group_id)
+            # The next line pass returns the open group with no hand step.
+            claim = land_queue.claim_group()
+        self.assertEqual(claim.group_id if claim is not None else "", group.group_id)
 
         with self.gate(lambda _: self.red()):
             resumed = self.batch(alpha, approve=False)
         self.assertEqual(resumed.returncode, 0, self.last_batch_output)
         self.outcomes(alpha=merge_bisect.Outcome.MERGED)
+        with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+            self.assertIsNone(land_queue.claim_group())
 
     def test_a_requested_return_at_adding_entries_takes_the_row_out(self) -> None:
         # Group 52 (Dec 13): a failure in no row's own files stops the group at adding_entries.
