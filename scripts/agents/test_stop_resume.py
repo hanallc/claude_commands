@@ -10782,6 +10782,26 @@ class MoveNowTests(unittest.TestCase):
         self.assertEqual(results, [stop_resume.StopFailed(test, "missing claude test account"), self.up(live)])
         check.assert_called_once_with("units", requested="claude3")
 
+    def test_real_group_batch_skips_a_test_member_before_lock_and_progress(self) -> None:
+        live, test = (staff.StaffId(str(uuid4())) for _ in range(2))
+        record = staff.StaffSnapshot((
+            staff.StaffRow(live, "showrunner", "fixture-live", staff.STAFF_ROOT, current_session=live),
+            staff.StaffRow(test, "test_showrunner", "fixture-test", staff.STAFF_ROOT, current_session=test),
+        ))
+        operation = uuid4().hex
+        original_lock = stop_resume._lock_move_row  # pyright: ignore[reportPrivateUsage]
+        with (staff.supplied_snapshot(record),
+              patch.object(stop_resume, "_lock_move_row", wraps=original_lock) as lock,
+              patch.object(stop_resume, "_read_move_source", return_value=stop_resume.StoppedMoveSource()),
+              patch.object(moves, "test_member_account", side_effect=AssertionError("test route"))):
+            result = stop_resume.move_sessions([test, live], "claude3", why="fixture", cause="auto",
+                intent=moves.ExplicitMoveTarget.GROUP_ACCOUNT, staff_members=(test, live), operation=operation)
+        self.assertEqual(result, [self.up(live)])
+        lock.assert_called_once()
+        self.assertEqual(lock.call_args.args[0], live)
+        members = moves.read_tracked_move(operation).progress.members
+        self.assertEqual([row.member.reference for row in members], [live])
+
     def test_move_progress_records_the_order_and_each_result_before_the_batch_ends(self) -> None:
         from threading import Event
 

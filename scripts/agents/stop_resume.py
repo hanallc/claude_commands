@@ -1980,6 +1980,14 @@ def _recover_profile_source(record: StaffSnapshot, original: models_registry.Lau
         return ProfileSwitchPending("the original account is unproved")
     label = (accounts.claude_config_label(source.home.path) if original.kind == "claude"
              else accounts.codex_home_label(source.home.path))
+    home = source.home
+    if is_test_kind(source.kind):
+        group = role_map.member_account_role(moves.member_group(source), original.kind)
+        test_account = moves.test_member_account(group)
+        if test_account.label != label:
+            label = test_account.label
+            account = accounts.check_profile_switch_account(original.kind, label)
+            home = staff.SessionHome(account.dir if isinstance(account, accounts.NamedAccount) else account.home)
     current = staff.authority_snapshot().by_id(source.id)
     if current is None or current.current_session not in (source.current_session, journal.destination):
         return ProfileSwitchPending("the original profile owner changed")
@@ -2023,7 +2031,7 @@ def _recover_profile_source(record: StaffSnapshot, original: models_registry.Lau
         if not isinstance(stopped, (Stopped, NotRunning)) or not isinstance(
                 herdr.read_conversation(journal.destination, failed_family), herdr.StoppedConversation):
             return ProfileSwitchPending("the failed destination has no stop proof")
-    launch = restart.prepare_profile_switch(replace(current, home=source.home), record, original, label, operation,
+    launch = restart.prepare_profile_switch(replace(current, home=home), record, original, label, operation,
                                             resume_source=True)
     work = cast(restart.ProfileWorkState, json.loads(path.with_suffix(".work.json").read_text(encoding="utf-8")))
     handoff = work.get("berth")
@@ -5022,6 +5030,10 @@ def move_sessions(sessions: list[str], target: str, *, why: str, warn_seconds: i
         return []
     members: dict[str, ResolvedMoveMember] = {}
     retry_command = user_command and why == _MOVE_RETRY_REASON
+    real_group = isinstance(intent, moves.FollowGroupAccount) or intent is moves.ExplicitMoveTarget.GROUP_ACCOUNT
+    # A retry of a saved test move keeps its member's own claim.
+    retry_test_member = (len(selected) == 1 and intent is moves.ExplicitMoveTarget.GROUP_ACCOUNT
+                         and (retry_command or isinstance(request, moves.PendingMoveRequest)))
     batch = MoveBatch(members, intent, request, target, is_retry_command=retry_command,
                       user_command=user_command, initiator=initiator, preparation=preparation)
     if batch.needs_transferred_claim():
@@ -5034,6 +5046,11 @@ def move_sessions(sessions: list[str], target: str, *, why: str, warn_seconds: i
         batch.request_id = intent.initial_batch
     try:
         record = staff.initial_snapshot()
+        if real_group and not retry_test_member:
+            selected = [session for session in selected
+                        if (row := record.by_member_reference(session)) is None or not is_test_kind(row.kind)]
+            if not selected:
+                return []
         if retry_command and isinstance(request, moves.PendingMoveRequest) and intent is moves.ExplicitMoveTarget.GROUP_ACCOUNT:
             identity = request.member.reference
             owner = record.by_current_session(identity)
@@ -5060,6 +5077,10 @@ def move_sessions(sessions: list[str], target: str, *, why: str, warn_seconds: i
             else:
                 member = (_staff_move_member(staff.StaffId(session), record)
                           if fixed_member else _batch_member(session, record, entries))
+            if real_group and not retry_test_member and (
+                    member.test_role or ((row := record.by_current_session(member.reference)) is not None
+                                         and is_test_kind(row.kind))):
+                continue
             primary = by_owner.setdefault(member.owner, session)
             aliases[session] = primary
             _ = members.setdefault(primary, member)
@@ -5068,9 +5089,11 @@ def move_sessions(sessions: list[str], target: str, *, why: str, warn_seconds: i
             if label := source_accounts.get(session):
                 _ = sources.setdefault(primary, label)
         selected = list(members)
+        if not selected:
+            return []
     except (OSError, ValueError, herdr_types.HerdrFailure) as error:
         results: list[MoveResult] = []
-        for session in sessions:
+        for session in selected:
             if (batch.needs_transferred_claim() and isinstance(request, DetachedMoveRequest)
                     and session not in request.staff_members):
                 try:
@@ -5084,7 +5107,7 @@ def move_sessions(sessions: list[str], target: str, *, why: str, warn_seconds: i
         for session in selected:
             _ = members.setdefault(session, ResolvedMoveMember(pane_launch.NativeLaunchReference(session), ""))
         _begin_move_progress(batch, staff.StaffSnapshot(()), {}, cause, why)
-        for session, result in zip(sessions, results):
+        for session, result in zip(selected, results):
             _write_move_progress(batch, session, result)
         _publish_batch_progress(batch, ended=True)
         return results
@@ -5101,7 +5124,7 @@ def move_sessions(sessions: list[str], target: str, *, why: str, warn_seconds: i
             except (OSError, ValueError, RecursionError) as error:
                 if not isinstance(batch.origin, DetachedScheduledMove):
                     raise
-                return [StopFailed(session, str(error)) for session in sessions]
+                return [StopFailed(session, str(error)) for session in aliases]
             for session, refusal in batch.results.items():
                 _write_move_progress(batch, session, refusal)
             eligible = [session for session in selected if session not in batch.results]
@@ -5127,7 +5150,7 @@ def move_sessions(sessions: list[str], target: str, *, why: str, warn_seconds: i
             for session in selected:
                 _write_move_progress(batch, session, batch.results[session])
             _publish_batch_progress(batch, ended=True)
-            return [batch.results[aliases[session]] for session in sessions]
+            return [batch.results[aliases[session]] for session in sessions if session in aliases]
     finally:
         _move_batch.reset(token)
         if entries or batch.native_sessions:
@@ -5798,12 +5821,7 @@ def _run_move_pass(sessions: list[str], *, watch: MoveHolderWatch, aliases: dict
                     if ready:
                         groups = (ready,)
                         if (0 < len(test_sessions) < len(ready)
-                                and (batch.intent is moves.ExplicitMoveTarget.REQUESTED_ACCOUNT
-                                     or (not batch.preserves_saved_request()
-                                         and (isinstance(batch.intent, moves.SelectedGroupMove)
-                                              or batch.intent is moves.ExplicitMoveTarget.GROUP_ACCOUNT
-                                              and account.startswith("codex"))
-                                         and not role_map.is_role_map_host()))):
+                                and batch.intent is moves.ExplicitMoveTarget.REQUESTED_ACCOUNT):
                             groups = ({session: plan for session, plan in ready.items() if session not in test_sessions},
                                       {session: plan for session, plan in ready.items() if session in test_sessions})
                         for group in groups:

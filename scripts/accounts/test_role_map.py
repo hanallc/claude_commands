@@ -93,6 +93,27 @@ class RoleMapTests(unittest.TestCase):
             code = accounts.main(list(arguments))
         return code, output.getvalue(), error.getvalue()
 
+    def test_preview_and_submit_the_test_route_on_the_authority(self) -> None:
+        self.seed(self.server_home, groups={"units": "claude2"})
+        path = self.server_home / ".local/state/accounts/groups.json"
+        before = path.read_bytes()
+        with patch.object(role_map, "ssh_role_map", side_effect=self.remote) as transport:
+            code, output, error = self.cli("test-accounts", "preview", "claude3", "codex3")
+            self.assertEqual((code, error), (0, ""))
+            self.assertIn("Proposed test accounts · Claude claude3 · Codex codex3", output)
+            self.assertEqual(path.read_bytes(), before)
+            transport.assert_called_once_with(("role-map-read",), record_timeout=False)
+            code, output, error = self.cli("test-accounts", "submit", "claude3", "codex3")
+            self.assertEqual((code, error), (0, ""))
+            self.assertIn("Saved test accounts", output)
+            self.assertEqual(json.loads(path.read_bytes()), {
+                "units": "claude2", "test": {"claude": "claude3", "codex": "codex3"}})
+            saved = path.read_bytes()
+            code, _, error = self.cli("test-accounts", "submit", "codex3", "codex1")
+            self.assertEqual(code, 1)
+            self.assertIn("invalid claude test account", error)
+            self.assertEqual(path.read_bytes(), saved)
+
     def test_named_workers_route_reaches_a_mac_launch_and_its_offline_cache(self) -> None:
         self.seed(self.home, groups={"showrunners": "claude1"})
         self.seed(self.server_home, groups={"showrunners": "claude2"})

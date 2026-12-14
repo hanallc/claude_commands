@@ -321,6 +321,25 @@ else:
         self.assertEqual(result, 0)
         self.assertIn("natedev:\n  no sessions on claude2\n", standard_output.getvalue())
 
+    def test_status_shows_the_recorded_test_kind(self) -> None:
+        session = complete_session(host={"kind": "terminal"})
+        session.update(kind="test_producer", name="fixture-test-producer")
+        report = inventory.parse_inventory(json.dumps({**empty_inventory(), "sessions": [session]}))
+        with (patch.object(status_entry, "inventory", return_value=report),
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(shutdown.main(["status", LOGIN, "--here"]), 0)
+        self.assertIn("\n  test_producer fixture-test-producer ", output.getvalue())
+        self.assertNotIn("\n  producer fixture-test-producer ", output.getvalue())
+
+    def test_peer_status_omits_the_test_route(self) -> None:
+        route = role_map.RoleMap({}, "codex1", test=role_map.TestAccounts("claude2", "codex3"))
+        payload = status_entry.PeerStatusAuthority(staff.StaffSnapshot(()), route).encode()
+        self.assertNotIn('"test"', payload)
+        self.assertIn('"test"', role_map.encode_role_map(route))
+        received = status_entry.decode_peer_status_authority(payload)
+        assert isinstance(received, status_entry.PeerStatusAuthority)
+        self.assertEqual(received.accounts.workers, "codex1")
+
     def test_status_names_the_workers_kept_by_the_director_pause(self) -> None:
         owner = fixture_member("showrunner", name="production")
         director = fixture_member("unit", name="selected", parent=owner.id)

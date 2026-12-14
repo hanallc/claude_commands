@@ -21,7 +21,7 @@ from datetime import datetime, timedelta, timezone
 from importlib import import_module
 from functools import cache, partial
 from pathlib import Path
-from typing import NotRequired, TypedDict, Protocol, cast
+from typing import Literal, NotRequired, TypedDict, Protocol, cast
 
 from scripts.accounts import moves, outage_alerts, role_map
 from scripts.herdr import herdr_types
@@ -125,6 +125,7 @@ class RecoverySource:
     identity: str
     generation: int = 0
     family: staff.NativeFamily = "claude"
+    kind: Literal["unit", "test_unit"] = "unit"
 
 
 @dataclass(frozen=True)
@@ -242,13 +243,16 @@ def _sources(report_failure: Callable[[str], None] = lambda _message: None) -> d
     for member in (*staff.active(record, "unit"), *staff.active(record, "test_unit")):
         if not isinstance(member.worktree, staff.PresentWorktree):
             continue
-        test_role = is_test_kind(member.kind)
+        kind: Literal["unit", "test_unit"] = "test_unit" if member.kind == "test_unit" else "unit"
+        test_role = kind == "test_unit"
         if not test_role and member.worktree.machine != local_machine():
             continue
         generation = 0
         family: staff.NativeFamily = "claude"
         parent = record.parent_of(member)
         production = parent.name if parent is not None else ""
+        if test_role and (production, member.name) in sources:
+            continue
         ownership = staff.resolve_owner(record, member.id) if test_role else staff.LegacyOwner(member)
         match ownership:
             case staff.LegacyOwner():
@@ -289,18 +293,26 @@ def _sources(report_failure: Callable[[str], None] = lambda _message: None) -> d
                 continue
             session = RecoverableUnit(session_id=member.current_session, name=member.name,
                 cwd=str(member.worktree.path), unit=member.name, production=production)
-            sources[(production, member.name)] = RecoverySource(session, target, member.id, generation, family)
+            sources[(production, member.name)] = RecoverySource(session, target, member.id, generation, family, kind)
             continue
-        if family == "claude" and not label:
+        if test_role:
             try:
-                label = accounts.role_account("unit").label
-            except accounts.AccountsError as error:
-                report_failure(f"watchdog: {error}")
-                return {}
+                source_label = moves.test_member_account("workers" if family == "codex" else "units").label
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                report_failure(f"watchdog: {production}/{member.name}: {error}")
+                continue
+        else:
+            if family == "claude" and not label:
+                try:
+                    label = accounts.role_account("unit").label
+                except accounts.AccountsError as error:
+                    report_failure(f"watchdog: {error}")
+                    return {}
+            source_label = label if family == "claude" else "Codex"
         session = RecoverableUnit(session_id=member.current_session, name=member.name,
             cwd=str(member.worktree.path), unit=member.name, production=production)
         sources[(production, member.name)] = RecoverySource(
-            session, label if family == "claude" else "Codex", member.id, generation, family)
+            session, source_label, member.id, generation, family, kind)
     return sources
 
 
@@ -547,7 +559,8 @@ def _live_recovery_session(owner: unit_lookup.UnitOwner, source: RecoverySource)
         case unit_lookup.UnknownUnit(reason=reason):
             raise OSError(reason)
         case unit_lookup.ProvedLiveUnit(owner=unit_lookup.LabeledSession(claude=unit_lookup.LiveClaude() as live)) | unit_lookup.ProvedLiveUnit(owner=unit_lookup.LiveClaude() as live):
-            if source.generation and (source.family != "claude" or source.session["session_id"] != live.session_id):
+            if (source.kind == "test_unit" or source.generation) and (
+                    source.family != "claude" or source.session["session_id"] != live.session_id):
                 raise OSError("the live session differs from the current recovery owner")
             return live.session_id
         case unit_lookup.ProvedLiveUnit(owner=unit_lookup.LabeledSession(

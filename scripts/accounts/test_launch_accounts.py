@@ -16,9 +16,11 @@ from unittest.mock import patch
 from uuid import UUID
 
 from scripts.accounts.home_test_support import scratch_account_home
-from scripts.accounts import accounts, nix_env_fake as fixtures
+from scripts.accounts import accounts, nix_env_fake as fixtures, role_map
+from scripts.agents import member_launch
 from scripts.lib import models_registry, session_folder
 from scripts.lib.probe_session import PROBE_ENV
+from scripts.production import staff
 
 
 # These are account decisions with a separate, explicit contract.
@@ -224,6 +226,43 @@ class ExecLaunchShellTests(unittest.TestCase):
         with redirect_stdout(output), redirect_stderr(error):
             code = accounts.main(["exec", label, "--", "argument with spaces"])
         return code, output.getvalue(), error.getvalue()
+
+    def test_background_launch_uses_the_recorded_kind_before_the_name(self) -> None:
+        identity = staff.StaffId(str(self.launch_id))
+        worker = staff.StaffRow(identity, "test_worker", "fixture-worker", staff.STAFF_ROOT, current_session=identity)
+        with (patch.dict(os.environ, {"STAFF_ID": identity}),
+              patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((worker,))),
+              patch.object(models_registry, "current_launch_snapshot"),
+              patch.object(member_launch, "worker_launch", return_value=member_launch.LAUNCH_WITHOUT_STAFF) as resolve,
+              patch.object(accounts, "_launch_program", return_value="claude"),
+              patch.object(os, "execvpe", side_effect=OSError("fixture stops before exec")),
+              redirect_stderr(io.StringIO())):
+            self.assertEqual(accounts.main(["exec-prepared-worker", "impl", "claude", "--bg", "--name", worker.name]), 2)
+        self.assertEqual(resolve.call_args.kwargs["member"], worker)
+
+    def test_background_test_worker_without_a_role_uses_the_test_account(self) -> None:
+        identity = staff.StaffId(str(self.launch_id))
+        groups = role_map.groups_file()
+        groups.parent.mkdir(parents=True, exist_ok=True)
+        _ = groups.write_text('{"showrunners":"claude2","test":{"claude":"claude3"}}')
+        test_home, live_home = str(self.home / ".claude3"), str(self.home / ".claude2")
+        prepared = accounts.PreparedAccount({"CLAUDE_CONFIG_DIR": test_home}, frozenset())
+        cases: tuple[tuple[staff.Kind, str, str], ...] = (
+            ("test_worker", "fixture-test-worker", test_home),
+            ("worker", "i1716-fixture-live-worker", live_home),
+        )
+        for kind, name, expected in cases:
+            worker = staff.StaffRow(identity, kind, name, staff.STAFF_ROOT, current_session=identity)
+            with (self.subTest(kind=kind),
+                  patch.dict(os.environ, {"STAFF_ID": identity, "CLAUDE_CONFIG_DIR": live_home}),
+                  patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((worker,))),
+                  patch.object(role_map, "is_role_map_host", return_value=True),
+                  patch.object(accounts, "_launch_program", return_value="claude"),
+                  patch.object(accounts, "prepare_claude_launch", return_value=prepared),
+                  patch.object(os, "execvpe", side_effect=OSError("fixture stops before exec")) as execute,
+                  redirect_stderr(io.StringIO())):
+                self.assertEqual(accounts.main(["exec-prepared-worker", "", "claude", "--bg", "--name", worker.name]), 2)
+            self.assertEqual(execute.call_args.args[2]["CLAUDE_CONFIG_DIR"], expected)
 
     def test_every_label_loads_the_launch_folder_before_exec_on_both_platforms(self) -> None:
         envrc = self.folder.parent / ".envrc"

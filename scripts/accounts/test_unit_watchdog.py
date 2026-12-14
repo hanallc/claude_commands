@@ -95,6 +95,27 @@ class QualifiedRecoveryTests(StaffTestCase):
             record, rows=tuple(fenced if row.id == fenced.id else row for row in record.rows)).encode())
         return fenced
 
+    def test_watchdog_selects_the_test_unit_route_by_kind(self) -> None:
+        live_parent = fixture_member("showrunner", name="fixture-live-parent")
+        test_parent = fixture_member("test_showrunner", name="fixture-test-parent")
+        worktree = staff.PresentWorktree("natedev", self.root)
+        live = fixture_member("unit", name="fixture-live-unit", parent=live_parent.id, worktree=worktree)
+        test = fixture_member("test_unit", name="fixture-test-unit", parent=test_parent.id, worktree=worktree)
+        groups = role_map.groups_file()
+        groups.parent.mkdir(parents=True, exist_ok=True)
+        _ = groups.write_text('{"units":"claude2","test":{"claude":"claude3"}}')
+        sources = unit_watchdog._sources  # pyright: ignore[reportPrivateUsage]
+        with (patch.object(unit_watchdog, "local_machine", return_value="natedev"),
+              patch.object(role_map, "is_role_map_host", return_value=True),
+              patch.object(pane_record, "launch_for_session", return_value={"ended": False})):
+            observed = sources()
+        live_source = observed[live_parent.name, live.name]
+        test_source = observed[test_parent.name, test.name]
+        assert isinstance(live_source, unit_watchdog.RecoverySource)
+        assert isinstance(test_source, unit_watchdog.RecoverySource)
+        self.assertEqual((live_source.kind, live_source.label), ("unit", "claude2"))
+        self.assertEqual((test_source.kind, test_source.label), ("test_unit", "claude3"))
+
     def test_queued_recovery_leaves_the_successor_alone(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-1"
         parent = fixture_member("test_showrunner", name=f"{prefix}-showrunner")

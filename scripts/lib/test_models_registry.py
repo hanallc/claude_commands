@@ -594,7 +594,7 @@ hand_made.claude.role=units
                           self.assertRaisesRegex(ValueError, rf"effective migration settings changed: {role}")):
                         _ = models_registry.preview_role_migration(self.repo)
 
-    def test_role_migration_omits_test_design_worker_pins(self) -> None:
+    def test_role_migration_uses_live_design_pins_and_omits_test_design_pins(self) -> None:
         from scripts.accounts import moves, role_map
 
         _ = write_registry(self.repo / "config/models.conf", {
@@ -612,10 +612,16 @@ hand_made.claude.role=units
         self.seed()
         designer = staff.StaffId("i1716-pinned-designer")
         reviewer = staff.StaffId("i1716-pinned-reviewer")
+        live_designer = staff.StaffId("fixture-pinned-designer")
+        live_reviewer = staff.StaffId("fixture-pinned-reviewer")
         record = staff.StaffSnapshot((
-            staff.StaffRow(designer, "worker", designer, staff.StaffRoot(), current_session=designer,
+            staff.StaffRow(designer, "test_worker", designer, staff.StaffRoot(), current_session=designer,
                            role=staff.KnownWorkerRole("astra-designer")),
-            staff.StaffRow(reviewer, "worker", reviewer, staff.StaffRoot(), current_session=reviewer,
+            staff.StaffRow(reviewer, "test_worker", reviewer, staff.StaffRoot(), current_session=reviewer,
+                           role=staff.KnownWorkerRole("astra-reviewer")),
+            staff.StaffRow(live_designer, "worker", live_designer, staff.StaffRoot(), current_session=live_designer,
+                           role=staff.KnownWorkerRole("astra-designer")),
+            staff.StaffRow(live_reviewer, "worker", live_reviewer, staff.StaffRoot(), current_session=live_reviewer,
                            role=staff.KnownWorkerRole("astra-reviewer")),
         ))
         with (patch.dict(os.environ, {**self.environment, **catalog}, clear=True),
@@ -625,11 +631,22 @@ hand_made.claude.role=units
               patch.object(models_registry, "_migration_worker_hold_account", return_value="fixture-account")):
             for identity in (designer, reviewer):
                 self.assertTrue(moves.pin_member(identity, "showrunners", "claude2", test_pin=True))
+            for identity in (live_designer, live_reviewer):
+                self.assertTrue(moves.pin_member(identity, "showrunners", "claude2", test_pin=False))
             preview = models_registry.preview_role_migration(self.repo)
-            for role, identity in (("designer", designer), ("reviewer", reviewer)):
+            for role, identity, live in (("designer", designer, live_designer), ("reviewer", reviewer, live_reviewer)):
                 with self.subTest(role=role):
                     self.assertEqual(preview.selections[role].profile.value(), "claude:sonnet:high")
                     self.assertNotIn(f"{role}@{identity}", preview.selections)
+                    label = f"{role}@{live}"
+                    self.assertEqual(preview.selections[label].profile.value(), "claude:opus:high")
+                    key = f"{role}.model"
+                    edit = registry_rows.RowChange("roles", key, f"{key}=claude:sonnet:high")
+                    after = preview.after._replace(models=registry_rows.replay(
+                        preview.after.models, registry_rows.approved_role_edits([edit]), False))
+                    with (patch.object(models_registry, "_role_migration_candidate", return_value=after),
+                          self.assertRaisesRegex(ValueError, rf"effective migration settings changed: {label}$")):
+                        _ = models_registry.preview_role_migration(self.repo)
 
     def test_role_migration_refuses_alias_changes_visible_on_pinned_accounts(self) -> None:
         from scripts.accounts import moves, role_map
@@ -1013,11 +1030,17 @@ mac.hosts=mac-fixture.local
                                         rf"worker hold settings changed: unit\.{director_id}\.worker\.implement"):
                 _ = models_registry.preview_role_migration(self.repo)
             pinned_worker = replace(worker, home=staff.SessionHome(claude1))
-            record.return_value = staff.StaffSnapshot((director, pinned_worker))
             _ = self.write(self.home / ".local/state/accounts/groups.json",
                            '{"showrunners":"claude2","test":{"claude":"claude1"}}')
+            record.return_value = staff.StaffSnapshot((director,))
+            without_worker = models_registry.preview_role_migration(self.repo)
+            record.return_value = staff.StaffSnapshot((director, replace(pinned_worker, kind="test_worker")))
             self.assertTrue(moves.pin_member(worker_id, "showrunners", "claude1", test_pin=True))
-            self.assertEqual(models_registry.preview_role_migration(self.repo), expected)
+            self.assertEqual(models_registry.preview_role_migration(self.repo), without_worker)
+            record.return_value = staff.StaffSnapshot((director, pinned_worker))
+            self.assertTrue(moves.pin_member(worker_id, "showrunners", "claude1", test_pin=False))
+            with self.assertRaisesRegex(ValueError, rf"worker hold settings changed: worker\.{worker_id}\.implement"):
+                _ = models_registry.preview_role_migration(self.repo)
         self.assertEqual(registry.read_bytes(), before)
 
     def test_role_migration_preserves_the_callers_hold_when_the_director_has_no_home(self) -> None:

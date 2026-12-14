@@ -801,6 +801,13 @@ unit.director=flex
                     for member in (designer, reviewer)
                 ])
 
+    def test_set_model_group_sends_the_model_only_to_real_producers(self) -> None:
+        live = self.row("fixture-live-producer", FakePane("codex", "Fixture history"))
+        test = self.row("fixture-test-producer", FakePane("codex", "Fixture history"), kind="test_producer")
+        code, _, error = self.invoke("producers", "sol", "high", panes=(live, test))
+        self.assertEqual(code, 0, error)
+        self.assertEqual([call[1] for call in FakeHerdr.calls], [live[0].current_session])
+
     def test_unit_move_passes_the_new_default_to_the_native_resume(self) -> None:
         registry = REGISTRY.replace("director=opus:medium", "director=fable:medium")
         for save_first, model, effort in ((True, "opus", "high"), (False, "fable", "medium")):
@@ -1343,6 +1350,12 @@ unit.director=flex
         self.assertEqual((profile.key, profile.settings.model, profile.settings.effort), (key, "fable", "high"))
 
     def test_i1716_rollback_resumes_the_saved_source_when_its_account_refuses(self) -> None:
+        self.check_test_rollback_account(route_changes=False)
+
+    def test_i1716_rollback_uses_the_current_test_route(self) -> None:
+        self.check_test_rollback_account(route_changes=True)
+
+    def check_test_rollback_account(self, *, route_changes: bool) -> None:
         fixture = test_stop_resume.StopResumeTests(configuration=test_stop_resume.profile_switch_configuration())
         _ = self.enterContext(patch.object(moves, "store_file", return_value=fixture.root / "moves.jsonl"))
         _ = set_up_fixture(self.addCleanup, fixture)
@@ -1363,8 +1376,11 @@ unit.director=flex
         fixture.select_launch_account("workers", "codex1")
         set_fixture_test_route(claude="claude3", codex="codex1")
         resumes: list[tuple[staff.SessionHome, tuple[str, ...]]] = []
+        expected_home = staff.SessionHome(fixture.root / ".claude4") if route_changes else source_home
 
         def check_account(family: staff.NativeFamily, label: str) -> accounts.AccountSelection:
+            if route_changes and (family, label) == ("claude", "claude4"):
+                return accounts.NamedAccount(label, expected_home.path)
             if (family, label) != ("codex", "codex1"):
                 raise accounts.AccountsError(f"Fixture account {label} is ineligible.")
             return accounts.CodexWorkersAccount(label, fixture.root / ".codex1")
@@ -1373,6 +1389,8 @@ unit.director=flex
                   started_at: datetime) -> restart.ProvedSwitchDestination:
             self.assertIs(client, fixture.client)
             if launch.settings.kind == "codex":
+                if route_changes:
+                    set_fixture_test_route(claude="claude4", codex="codex1")
                 raise restart.ProfileDestinationNotStarted("Fixture destination did not start.")
             resumes.append((launch.home, launch.arguments[:2]))
             proof = staff.NativeOwnerStart(launch.settings.kind, machine, started_at)
@@ -1391,7 +1409,7 @@ unit.director=flex
             result = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target)
 
         self.assertEqual((result.exit_code, result.report.get("status")), (1, "rolled back"), result.report)
-        self.assertEqual(resumes, [(source_home, ("--resume", member.current_session))])
+        self.assertEqual(resumes, [(expected_home, ("--resume", member.current_session))])
         owner = staff.resolve_owner(staff.authority_snapshot(), member.id)
         assert isinstance(owner, staff.StaffOwner), owner
         self.assertEqual((owner.native_session, owner.family, owner.generation), (member.current_session, "claude", 2))

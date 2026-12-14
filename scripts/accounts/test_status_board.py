@@ -217,6 +217,29 @@ class StatusBoardTests(unittest.TestCase):
         board = accounts.status_board(accounts.StatusReading((stale,), (), (), ZONE, NOW))
         self.assertEqual(board["rows"][0]["cells"]["dot"][0]["tone"], "error")
 
+    def test_board_omits_a_test_unit_found_through_a_saved_launch(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        home = root / ".claude1"
+        test = staff.StaffRow(staff.StaffId(str(uuid4())), "test_unit", "fixture-test-owner", staff.STAFF_ROOT,
+                              current_session=staff.StaffId(str(uuid4())))
+        old = str(uuid4())
+        session = sessions.SessionRecord(pid=42, sessionId=old, name=test.name, messagingSocketPath="",
+                                         updatedAt=1, tmux="", formerNames=[])
+        (root / "launch.json").touch()
+        read = accounts._read_local_role_sessions  # pyright: ignore[reportPrivateUsage]
+        with (patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((test,))),
+              patch.object(sessions, "sessions_dir", return_value=root / "registry"),
+              patch.object(sessions, "read_registry", return_value=session_records.RegistryRead((), ())),
+              patch.object(sessions, "running_sessions", return_value=[session]),
+              patch.object(pane_launch, "record_directory", return_value=root),
+              patch.object(pane_launch, "read_valid_entries", return_value={
+                  old: {"session_id": old, "staff_id": test.id, "written_at": 1}}),
+              patch.object(accounts, "_session_config_dir", return_value=account.ConfiguredClaudeFolder(home)),
+              patch.object(session_state, "running_detached_work", return_value=session_state.NO_DETACHED_WORK)):
+            observed = read(accounts.GroupAccounts(units="claude1"), include_workers=False)
+        self.assertEqual(observed.counts, {})
+        self.assertEqual(observed.members["units"], [])
+
     def test_local_model_counts_use_the_live_footer_of_each_staff_kind(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         claude_home, codex_home, second_codex_home = root / ".claude1", root / ".codex1", root / ".codex2"

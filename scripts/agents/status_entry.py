@@ -133,7 +133,7 @@ class PeerStatusAuthority:
     def encode(self) -> str:
         return json.dumps({
             "staff": self.membership.encode(),
-            "role_map": role_map.encode_role_map(self.accounts),
+            "role_map": role_map.encode_role_map(self.accounts, include_test=False),
         })
 
 

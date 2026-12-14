@@ -238,6 +238,15 @@ class RoleMapChange:
     reset: str = ""
 
 
+@dataclass(frozen=True)
+class TestAccountRouteChange:
+    claude: str
+    codex: str
+
+    def __post_init__(self) -> None:
+        _ = TestAccounts(self.claude, self.codex)
+
+
 class RoleMapUnavailable(ValueError):
     """Neither the authority nor a valid saved map can be read."""
 
@@ -292,7 +301,10 @@ class RoleHistoryEntry(TypedDict):
     source_account: NotRequired[str]
 
 
-def _change_document(change: RoleMapChange | WorkersClaudeRouteChange) -> RoleChangeDocument | dict[str, str]:
+def _change_document(change: RoleMapChange | WorkersClaudeRouteChange | TestAccountRouteChange
+                     ) -> RoleChangeDocument | dict[str, str]:
+    if isinstance(change, TestAccountRouteChange):
+        return {"role": "test", "claude": change.claude, "codex": change.codex}
     if isinstance(change, WorkersClaudeRouteChange):
         return {"role": "workers_claude", "label": (change.account.label
             if isinstance(change.account, NamedWorkersClaudeAccount) else ""), "until": (change.account.until.isoformat()
@@ -634,8 +646,11 @@ def _map_document(value: RoleMap) -> RoleMapDocument:
     return document
 
 
-def encode_role_map(value: RoleMap) -> str:
-    return json.dumps(_map_document(value), sort_keys=True)
+def encode_role_map(value: RoleMap, *, include_test: bool = True) -> str:
+    document = _map_document(value)
+    if not include_test:
+        _ = document.pop("test", None)
+    return json.dumps(document, sort_keys=True)
 
 
 def _local_role_map() -> RoleMap:
@@ -760,12 +775,17 @@ def cached_map_warning(provenance: CachedAfterFetchFailure) -> str:
     return f"role map from {stamp}; {ROLE_MAP_HOST} fetch failed: {provenance.failure}"
 
 
-def decode_role_map_change(text: str) -> RoleMapChange | WorkersClaudeRouteChange:
+def decode_role_map_change(text: str) -> RoleMapChange | WorkersClaudeRouteChange | TestAccountRouteChange:
     value = cast(object, json.loads(text))
     if not isinstance(value, dict):
         raise ValueError("role change must contain an object")
     fields = cast(dict[str, object], value)
     role, label, why, at = (fields.get(key) for key in ("role", "label", "why", "at"))
+    if role == "test":
+        claude, codex = fields.get("claude"), fields.get("codex")
+        if not isinstance(claude, str) or not isinstance(codex, str) or set(fields) != {"role", "claude", "codex"}:
+            raise ValueError("test account change requires one Claude label and one Codex label")
+        return TestAccountRouteChange(claude, codex)
     if role == "workers_claude":
         if not all(isinstance(item, str) for item in (label, why, at)):
             raise ValueError("invalid Claude workers route change")
@@ -907,10 +927,13 @@ def forward_role_map_write(change: RoleMapChange, *options: str) -> str:
 
 
 def write_role_map(
-    change: RoleMapChange | WorkersClaudeRouteChange, *,
+    change: RoleMapChange | WorkersClaudeRouteChange | TestAccountRouteChange, *,
     resolve_legacy_group_source: LegacyGroupSourceResolver = _no_legacy_group_source,
 ) -> None:
     change = decode_role_map_change(json.dumps(_change_document(change)))
+    if isinstance(change, TestAccountRouteChange):
+        _write_test_account_route(change)
+        return
     if isinstance(change, WorkersClaudeRouteChange):
         _write_workers_claude_route(change)
         return
@@ -1102,6 +1125,25 @@ def _write_workers_claude_route(change: WorkersClaudeRouteChange) -> None:
     scope = _command_map.get()
     if isinstance(scope, CommandRoleMap) and isinstance(scope.value, RoleMap):
         scope.value = replace(scope.value, workers_claude=change.account)
+
+
+def _write_test_account_route(change: TestAccountRouteChange) -> None:
+    try:
+        if not is_role_map_host():
+            _ = ssh_role_map(("role-map-write", json.dumps(_change_document(change), sort_keys=True)))
+        else:
+            with group_map_write_lock():
+                path = groups_file()
+                document = _object(path) if path.exists() else {}
+                route = {"claude": change.claude, "codex": change.codex}
+                if document.get("test") != route:
+                    document["test"] = route
+                    _atomic_write(path, json.dumps(document, sort_keys=True) + "\n")
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise RoleMapWriteRefused(f"accounts: could not write the test route on {ROLE_MAP_HOST}: {error}") from error
+    scope = _command_map.get()
+    if isinstance(scope, CommandRoleMap) and isinstance(scope.value, RoleMap):
+        scope.value = replace(scope.value, test=TestAccounts(change.claude, change.codex))
 
 
 def append_journal_line(descriptor: int, document: str, *, valid_row: Callable[[object], bool]) -> None:

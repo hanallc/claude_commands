@@ -5953,6 +5953,28 @@ class RefusalWatchTests(unittest.TestCase):
         move.assert_called_once()
         self.assertEqual(move.call_args.kwargs["cause"], "auto")
 
+    def test_group_discovery_and_automatic_move_skip_a_test_unit(self) -> None:
+        _ = self.groups()
+        live = self.owner("live-unit", host="unit")
+        test = self.owner("test-unit", host="unit")
+        record = self.membership()
+        record = replace(record, rows=tuple(
+            replace(row, kind="test_unit") if row.current_session == test["session_id"] else row
+            for row in record.rows))
+        self.next_entries(self.low_rule())
+        self.reading(SOURCE_LOGIN, 1)
+        with (patch.object(staff, "local_snapshot", return_value=record),
+              patch.object(staff, "snapshot", return_value=record),
+              patch.object(accounts, "move_sessions", wraps=accounts.move_sessions) as move):
+            group = accounts.group_move_members("units")
+            self.assertEqual([member.session.session_id for member in group.live], [live["session_id"]])
+            self.assertEqual(group.without_live_account, ())
+            self.assertEqual(group.inactive, ())
+            _ = self.cli()
+        move.assert_called_once()
+        self.assertEqual(tuple(cast(list[str] | tuple[str, ...], move.call_args.args[0])), (live["session_id"],))
+        self.assertEqual(move.call_args.kwargs["cause"], "auto")
+
     @contextmanager
     def automatic_startup_record(self, group: accounts.ClaudeGroup, target: str) -> Generator[None]:
         write = role_map.write_role_map
