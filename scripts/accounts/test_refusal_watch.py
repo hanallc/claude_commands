@@ -2355,6 +2355,49 @@ class RefusalWatchTests(unittest.TestCase):
         self.assertEqual(stored_group_labels(path)["units"], "claude3")
         self.assertEqual([move.target for move in self.moves.calls], ["claude3"])
 
+    def test_weekly_limit_move_keeps_its_target_when_the_reading_ages_at_admission(self) -> None:
+        path = self.groups()
+        _ = self.owner("limited", host="unit")
+        _ = self.transcript("limited", "You've hit your weekly limit.")
+        self.next_entries(self.hold_rule())
+        self.reading("main@example.invalid", 80, at=NOW - timedelta(minutes=9))
+        discover = refusal_watch._action_group_members  # pyright: ignore[reportPrivateUsage]
+        discoveries = 0
+
+        def members() -> dict[accounts.ClaudeGroup, list[accounts.LiveGroupMember]]:
+            nonlocal discoveries
+            discoveries += 1
+            if discoveries == 2:
+                WatchTime.at = NOW + timedelta(minutes=2)
+            return discover()
+
+        with (patch.object(refusal_watch, "_action_group_members", new=members),
+              patch.object(agent_accounts, "claude_live", side_effect=AssertionError("unexpected live usage read"))):
+            _ = refusal_watch.run(NOW, recover_units=False)
+
+        self.assertEqual(stored_group_labels(path)["units"], "claude2")
+        self.assertEqual(next_moves.read_next_moves(), ())
+        self.assertEqual([(move.session_id, move.target) for move in self.moves.calls], [("limited", "claude2")])
+
+    def test_weekly_limit_move_starts_before_usage_refresh_for_another_groups_head(self) -> None:
+        path = self.groups()
+        _ = self.owner("limited", host="unit")
+        _ = self.owner("scheduled", host="herdr", label="claude3")
+        _ = self.transcript("limited", "You've hit your weekly limit.")
+        self.next_entries(self.hold_rule(), self.low_rule("runner-low", group="showrunners"))
+        self.reading(TARGET_LOGIN, 0, at=NOW - timedelta(hours=1))
+
+        def refresh() -> None:
+            self.assertEqual(stored_group_labels(path), {"units": "claude2", "showrunners": "claude3"})
+            self.assertEqual([move.session_id for move in self.moves.calls], ["limited"])
+            self.reading(TARGET_LOGIN, 0)
+
+        _ = refusal_watch.run(NOW, refresh_usage=refresh, recover_units=False)
+
+        self.assertEqual(stored_group_labels(path)["showrunners"], "claude2")
+        self.assertEqual(next_moves.read_next_moves(), ())
+        self.assertEqual([move.session_id for move in self.moves.calls], ["limited", "scheduled"])
+
     def test_second_entry_starts_its_own_hold_on_the_pass_after_the_head_is_consumed(self) -> None:
         path = self.groups()
         first, second = self.hold_rule("first", target="claude3", minutes=5), self.hold_rule("second", minutes=5)

@@ -64,7 +64,8 @@ else:
 QUOTA_REFUSAL = "hit your usage limit"
 
 
-CLAUDE_LIMIT_PHRASES = ("hit your session limit", "hit your weekly limit")
+CLAUDE_WEEKLY_LIMIT_PHRASE = "hit your weekly limit"
+CLAUDE_LIMIT_PHRASES = ("hit your session limit", CLAUDE_WEEKLY_LIMIT_PHRASE)
 
 
 def refusal_zone() -> tzinfo:
@@ -282,7 +283,7 @@ def _auto_move_heads(rules: Iterable[AutoMoveRule | UnreadableNextMoveLog]) -> d
 def _current_weekly_limit(event: TranscriptRefusal | ProofRefusal, selection: GroupSelection,
                           source_dir: Path, now: datetime, stale_after: timedelta) -> bool:
     if (not isinstance(event, TranscriptRefusal) or event.window != refusals.KnownWindow("weekly")
-            or not isinstance(event.family, refusals.AllModels) or CLAUDE_LIMIT_PHRASES[1] not in event.text.casefold()
+            or not isinstance(event.family, refusals.AllModels) or CLAUDE_WEEKLY_LIMIT_PHRASE not in event.text.casefold()
             or not isinstance(selection.account, str) or accounts.claude_config_label(source_dir) != selection.account):
         return False
     at = event.refused_at.at
@@ -1026,6 +1027,36 @@ def _first_refusal(held: FirstRefusalObservation) -> refusals.AccountRefusal:
     return refusals.AccountRefusal("claude", held["login"], window, reset, datetime.fromisoformat(held["at"]), family)
 
 
+def _observe_refusal(state: WatchState, session_id: str, refusal: TranscriptRefusal | ProofRefusal,
+                     login: str, now: datetime, stale_after: timedelta, *, dry_run: bool) -> refusals.AccountRefusal:
+    previous = state["sessions"].get(session_id)
+    if previous and previous["entry_id"] == refusal.entry_id and "refusal" in previous:
+        return _first_refusal(previous["refusal"])
+    reading = refusals.stored_reading_with_age("claude", login, now, stale_after)
+    window = _refusal_window(refusal.window, reading, refusal.refused_at.at)
+    reset = refusal.reset
+    if (isinstance(reset, refusals.NoResetKnown) and isinstance(window, refusals.KnownWindow)
+            and isinstance(refusal.family, refusals.AllModels)
+            and isinstance(reading, (refusals.FreshReading, refusals.StaleReading))):
+        value = reading.weekly if window.name == "weekly" else reading.five_hour
+        if isinstance(value, refusals.ReadingWindow):
+            reset = value.reset
+    observed = refusals.AccountRefusal("claude", login, window, reset, refusal.refused_at.at, refusal.family)
+    if not dry_run:
+        observation = FirstRefusalObservation(login=login, window=refusals.window_name(window), at=observed.at.isoformat())
+        if isinstance(reset, refusals.KnownReset):
+            observation["reset"] = reset.at.isoformat()
+        if isinstance(refusal.family, refusals.ModelFamily):
+            observation["family"] = refusal.family.name
+        if not previous or previous["entry_id"] != refusal.entry_id:
+            if isinstance(refusal, TranscriptRefusal):
+                refusals.write_refusal(observed)
+            _set_transition(state, session_id, refusal.entry_id, "retry", "")
+        state["sessions"][session_id]["refusal"] = observation
+        _save_state(state)
+    return observed
+
+
 def _set_transition(state: WatchState, session_id: str, entry_id: str, transition: WatchTransition, move_id: str) -> None:
     previous = state["sessions"].get(session_id)
     current = WatchedSession(entry_id=entry_id, state=transition, move_id=move_id)
@@ -1166,13 +1197,15 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
               or session["session_id"] not in owner_groups]
     group_families = {group: accounts.group_family(group) for group in set(owner_groups.values())
                       if group != "ungrouped"}
-    weekly_limit_logins: dict[str, str] = {}
+    weekly_limits: dict[accounts.ClaudeGroup, WeeklyLimitMove] = {}
+    weekly_limit_owners: set[str] = set()
     for session in owners:
         session_id = session["session_id"]
         group_name = owner_groups.get(session_id, "ungrouped")
         head = heads.get(group_name) if group_name != "ungrouped" else None
         event = detected[session_id]
-        if head is None or not isinstance(head.at_reset, next_moves.NoTargetReset) or isinstance(event, NoSessionRefusal):
+        if (head is None or not isinstance(head.at_reset, next_moves.NoTargetReset)
+                or not isinstance(event, TranscriptRefusal)):
             continue
         source_dir = Path(session.get("config_dir", str(accounts.main_config_dir())))
         if not _current_weekly_limit(event, selection_checks[head.group], source_dir, now, stale_after):
@@ -1182,25 +1215,47 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
         if not login:
             continue
         if previous and previous["entry_id"] == event.entry_id:
-            if "refusal" in previous and login.casefold() != previous["refusal"]["login"].casefold():
+            if "refusal" in previous and (login.casefold() != previous["refusal"]["login"].casefold()
+                    or not refusals.applies_to_family(_first_refusal(previous["refusal"]).family, group_families[head.group])):
                 continue
             if previous["state"] == "waited" and any(
                     entry["kind"] == "waited" and entry["move_id"] == previous["move_id"]
                     and datetime.fromisoformat(entry["reset"]) <= now for entry in entries):
                 continue
-        weekly_limit_logins[session_id] = login
-    if owners and not dry_run and not weekly_limit_logins:
+        _ = _observe_refusal(state, session_id, event, login, now, stale_after, dry_run=dry_run)
+        refusing_logins.add(login.casefold())
+        weekly_limit_owners.add(session_id)
+        weekly_limits[head.group] = WeeklyLimitMove(
+            head, selection_checks[head.group], moves.MovePreparation(trigger_started, dict(step_times)))
+    moved_groups: set[accounts.ClaudeGroup] = set()
+    if weekly_limits:
+        lines.extend(run_auto_moves(now, dry_run=dry_run, account_config=account_config,
+                                    weekly_limits=tuple(weekly_limits.values())))
+        if not dry_run:
+            after_weekly = accounts.group_accounts()
+            moved_groups.update(group for group in weekly_limits
+                                if after_weekly.get(group) != selected_groups.get(group))
+            selected_groups = after_weekly
+            state = _load_state()
+            original_state = deepcopy(state)
+    # Start the weekly move before refreshing usage for other work.
+    other_owners = [session for session in owners if session["session_id"] not in weekly_limit_owners]
+    other_completion = any(
+        isinstance(target := accounts.group_label(selected_groups, group), str)
+        and not accounts.group_completion_paused(group)
+        and any(not accounts.session_on_account(member, target) for member in members)
+        for group, members in all_members.items() if group not in weekly_limits)
+    if owners and not dry_run and (other_owners or heads.keys() - weekly_limits.keys() or other_completion):
         refresh_usage()
         now = max(now, datetime.now(timezone.utc))
     waiting_groups: set[accounts.ClaudeGroup] = set()
-    weekly_limits: dict[accounts.ClaudeGroup, WeeklyLimitMove] = {}
     tick_logins = frozenset(identity.login.casefold() for session in owners
         if isinstance(detected[session["session_id"]], TranscriptRefusal)
         if isinstance(identity := accounts.account_identity(Path(session.get("config_dir", str(accounts.main_config_dir())))),
                       agent_accounts.NumberedAccount))
     tick_excluded = accounts.account_labels_for_logins(tick_logins)
     journaled_waits: dict[str, moves.WaitedMove] = {}
-    for session in owners:
+    for session in other_owners:
         session_id = session["session_id"]
         refusal = detected[session_id]
         previous = state["sessions"].get(session_id)
@@ -1222,7 +1277,7 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
                 # Restore the saved wait before destination preparation can block its continuation.
                 _set_transition(state, session_id, refusal.entry_id, "waited", journaled_wait["move_id"])
     # A short reset wait applies to the whole group.
-    for session in owners:
+    for session in other_owners:
         group_name = owner_groups.get(session["session_id"], "ungrouped")
         if group_name == "ungrouped" or group_name in heads:
             continue
@@ -1262,7 +1317,7 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
         if isinstance(window, refusals.KnownWindow) and window.name == "five_hour" and isinstance(preflight_reset, refusals.KnownReset) and timedelta(0) < preflight_reset.at - now < reset_wait:
             waiting_groups.add(group_name)
             continue
-    for session in owners:
+    for session in other_owners:
         session_id = session["session_id"]
         refusal = detected[session_id]
         if isinstance(refusal, NoSessionRefusal):
@@ -1275,36 +1330,8 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
                 and not (previous and previous["entry_id"] == refusal.entry_id and previous["state"] == "waited")):
             continue
         source_dir = Path(session.get("config_dir", str(accounts.main_config_dir())))
-        login = weekly_limit_logins.get(session_id) or accounts.claude_login(source_dir)
-        if previous and previous["entry_id"] == refusal.entry_id and "refusal" in previous:
-            account_refusal = _first_refusal(previous["refusal"])
-        else:
-            reading = refusals.stored_reading_with_age("claude", login, now, stale_after)
-            window = _refusal_window(refusal.window, reading, refusal.refused_at.at)
-            reset: refusals.KnownReset | refusals.NoResetKnown = refusals.NoResetKnown()
-            # A family refusal uses only its own reset.
-            if (isinstance(window, refusals.KnownWindow) and isinstance(refusal.family, refusals.AllModels)
-                    and isinstance(reading, (refusals.FreshReading, refusals.StaleReading))):
-                value = reading.weekly if window.name == "weekly" else reading.five_hour
-                if isinstance(value, refusals.ReadingWindow):
-                    reset = value.reset
-            if isinstance(refusal.reset, refusals.KnownReset):
-                reset = refusal.reset
-            account_refusal = refusals.AccountRefusal("claude", login, window, reset, refusal.refused_at.at, refusal.family)
-            if not dry_run:
-                observation = FirstRefusalObservation(login=login,
-                    window=refusals.window_name(account_refusal.window),
-                    at=account_refusal.at.isoformat())
-                if isinstance(account_refusal.reset, refusals.KnownReset):
-                    observation["reset"] = account_refusal.reset.at.isoformat()
-                if isinstance(account_refusal.family, refusals.ModelFamily):
-                    observation["family"] = account_refusal.family.name
-                if not previous or previous["entry_id"] != refusal.entry_id:
-                    if isinstance(refusal, TranscriptRefusal):
-                        refusals.write_refusal(account_refusal)
-                    _set_transition(state, session_id, refusal.entry_id, "retry", "")
-                state["sessions"][session_id]["refusal"] = observation
-                _save_state(state)
+        login = accounts.claude_login(source_dir)
+        account_refusal = _observe_refusal(state, session_id, refusal, login, now, stale_after, dry_run=dry_run)
         window, reset = account_refusal.window, account_refusal.reset
         wait_reset = refusal.reset if isinstance(refusal.reset, refusals.KnownReset) else reset
         journaled_wait = journaled_waits.get(session_id)
@@ -1326,12 +1353,9 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
         if isinstance(refusal, TranscriptRefusal):
             refusing_logins.add(login.casefold())
         subject = session_id + ": " + session["name"]
-        head = heads.get(group_name) if group_name != "ungrouped" else None
-        if head is not None and session_id in weekly_limit_logins:
-            weekly_limits[head.group] = WeeklyLimitMove(
-                head, selection_checks[head.group], moves.MovePreparation(trigger_started, dict(step_times)))
+        if group_name in moved_groups:
             continue
-        pending_head = head is not None
+        pending_head = group_name in heads
         if (isinstance(wait_reset, refusals.KnownReset) and (pending_head
                 or isinstance(window, refusals.KnownWindow) and window.name == "five_hour"
                 and timedelta(0) < wait_reset.at - now < reset_wait)):
@@ -1358,7 +1382,6 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
         discovery_seconds = monotonic() - discovery_started
         step_times[moves.MoveStep.MEMBER_DISCOVERY] = step_times.get(moves.MoveStep.MEMBER_DISCOVERY, 0) + discovery_seconds
 
-    moved_groups: set[accounts.ClaudeGroup] = set()
     busy_groups: set[accounts.ClaudeGroup] = set()
     no_room_groups: set[accounts.ClaudeGroup] = set()
     if not dry_run and state != original_state:
@@ -1513,7 +1536,7 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
     if not proof_group:
         before_rules = dict(selected_groups)
         lines.extend(run_auto_moves(now, dry_run=dry_run, moved_groups=frozenset(moved_groups | busy_groups),
-                                    account_config=account_config, weekly_limits=tuple(weekly_limits.values())))
+                                    account_config=account_config, skip_groups=frozenset(weekly_limits)))
         if not dry_run:
             selected_groups = accounts.group_accounts()
             moved_groups.update(group for group in accounts.CLAUDE_GROUPS
@@ -2092,19 +2115,12 @@ def _apply_auto_move_check(rule: AutoMoveRule, selection: GroupSelection, check:
         destination = accounts.NamedAccount(action.to, accounts.account_dir(action.to))
         checked_at = datetime.now(timezone.utc)
         admission = accounts.move_target_sign_in(destination, checked_at)
-        reading_unavailable: TargetReadingUnavailable | None = None
         if isinstance(admission, accounts.MoveTargetSignedIn):
             stale_after = timedelta(minutes=account_config.whole("usage_stale_minutes"))
             reading = refusals.stored_reading_with_age("claude", admission.identity.login, checked_at, stale_after)
             if isinstance(reading, refusals.FreshReading):
                 admission = accounts.claude_move_usage_refusal(action.to, reading, checked_at)
-            elif weekly_limit:
-                weekly = reading.weekly if isinstance(reading, refusals.StaleReading) else refusals.NoWindow()
-                reading_unavailable = TargetReadingUnavailable(
-                    weekly.at if isinstance(weekly, refusals.ReadingWindow) else NoTargetReading())
-        if reading_unavailable is not None:
-            lines = [_record_blocked_head(state, action, reading_unavailable, checked_at, False)]
-        elif isinstance(admission, accounts.MoveRefused):
+        if isinstance(admission, accounts.MoveRefused):
             lines = [_record_blocked_head(state, rule, TargetPreparationRefused(admission.reason), checked_at, False)]
         else:
             trigger = (f"{selection.account} reached its weekly limit" if weekly_limit else
@@ -2185,6 +2201,7 @@ def _replay_auto_moves(rules: list[AutoMoveRule], state: WatchState, now: dateti
 
 def _run_auto_moves_locked(now: datetime, *, source_readings: AutoMoveSourceReadings, dry_run: bool = False,
                    weekly_limits: tuple[WeeklyLimitMove, ...] = (),
+                   skip_groups: frozenset[accounts.ClaudeGroup] = NO_MOVED_GROUPS,
                    moved_groups: frozenset[accounts.ClaudeGroup] = NO_MOVED_GROUPS, account_config: conf.ConfigRead | accounts.ReadCurrentAccountSettings = accounts.CURRENT_ACCOUNT_SETTINGS) -> list[str]:
     """Apply log entries after the refusal pass while holding the log lock."""
     account_config = accounts.read_account_settings(account_config)
@@ -2198,7 +2215,7 @@ def _run_auto_moves_locked(now: datetime, *, source_readings: AutoMoveSourceRead
         if not dry_run:
             _remove_auto_move_entries(canceled)
         rules = [rule for rule in rules if rule.entry_id not in canceled]
-    lines = [rule.reason for rule in configured if isinstance(rule, UnreadableNextMoveLog)]
+    lines = [] if weekly_limits else [rule.reason for rule in configured if isinstance(rule, UnreadableNextMoveLog)]
     state = _load_state()
     original = deepcopy(state)
     heads = _auto_move_heads(rules)
@@ -2208,14 +2225,17 @@ def _run_auto_moves_locked(now: datetime, *, source_readings: AutoMoveSourceRead
             del hold_ids[entry_id]
     if not dry_run and state != original:
         _save_state(state)
-    replay = _replay_auto_moves(rules, state, now, dry_run=dry_run)
+    active_groups = ({limit.rule.group for limit in weekly_limits} if weekly_limits else heads.keys() - skip_groups)
+    replay = _replay_auto_moves([rule for rule in rules if rule.group in active_groups], state, now, dry_run=dry_run)
     for rule in heads.values():
-        if rule.entry_id in replay.consumed or rule.group in replay.deferred:
+        if rule.group not in active_groups or rule.entry_id in replay.consumed or rule.group in replay.deferred:
             continue
         selection = _read_group_selection(rule.group)
         observed_at = datetime.now(timezone.utc)
         hold = _current_saved_hold(state.get("auto_move_holds", {}), rule, selection)
         limit = next((limit for limit in weekly_limits if limit.rule == rule and limit.selection == selection), None)
+        if weekly_limits and limit is None:
+            continue
         preparation = limit.preparation if limit is not None else moves.MovePreparation(monotonic())
         check = _check_auto_move(rule, selection, observed_at, hold, now, account_config,
                                  dry_run=dry_run, moved_groups=moved_groups, source_readings=source_readings,
@@ -2233,6 +2253,7 @@ def _run_auto_moves_locked(now: datetime, *, source_readings: AutoMoveSourceRead
 def run_auto_moves(now: datetime, *, dry_run: bool = False,
                    source_readings: AutoMoveSourceReadings = _READ_LOCAL_AUTO_MOVE_SOURCES,
                    weekly_limits: tuple[WeeklyLimitMove, ...] = (),
+                   skip_groups: frozenset[accounts.ClaudeGroup] = NO_MOVED_GROUPS,
                    moved_groups: frozenset[accounts.ClaudeGroup] = NO_MOVED_GROUPS, account_config: conf.ConfigRead | accounts.ReadCurrentAccountSettings = accounts.CURRENT_ACCOUNT_SETTINGS) -> list[str]:
     """Consume entries under the log lock. Supplied source readings use account labels."""
     account_config = accounts.read_account_settings(account_config)
@@ -2240,10 +2261,11 @@ def run_auto_moves(now: datetime, *, dry_run: bool = False,
         return []
     if dry_run:
         return _run_auto_moves_locked(now, dry_run=True, moved_groups=moved_groups,
-                                      source_readings=source_readings, account_config=account_config, weekly_limits=weekly_limits)
+                                      source_readings=source_readings, account_config=account_config,
+                                      weekly_limits=weekly_limits, skip_groups=skip_groups)
     with next_moves.next_moves_lock():
         return _run_auto_moves_locked(now, moved_groups=moved_groups, source_readings=source_readings,
-                                      account_config=account_config, weekly_limits=weekly_limits)
+                                      account_config=account_config, weekly_limits=weekly_limits, skip_groups=skip_groups)
 
 
 def renew_expired_logins(now: datetime, dry_run: bool, *, account_config: conf.ConfigRead | accounts.ReadCurrentAccountSettings = accounts.CURRENT_ACCOUNT_SETTINGS) -> list[str]:

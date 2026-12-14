@@ -451,6 +451,9 @@ The member keeps the first result for each step when the batch checks the row ag
 The first signal time measures the stop attempt through successful SIGTERM.
 The confirmed exit time measures from SIGTERM until the stop confirms exit.
 A local scheduled group move also records the elapsed time from its trigger to each SIGTERM and confirmed exit.
+Each member checks its latest move request again after source preparation.
+The signal deadline lets the next member proceed if the current member cannot signal in time.
+A preparation failure affects only its member. The batch still restarts the members that it stopped.
 The same monotonic clock measures these times across the batch handoff.
 The writer uses its next progress write to save these times.
 The clock is monotonic. A record can omit any step that the writer did not reach or measure.
@@ -1210,9 +1213,10 @@ The move gives `<target> reset` as its reason.
 When Claude reports "hit your weekly limit" on the current group account, the watcher starts the head percent rule.
 The trigger does not require a fresh source reading or a completed hold.
 The watcher uses the same target checks and fallbacks, and writes no wait for the triggering session.
-The watcher skips the full usage refresh for this trigger.
+The watcher starts the weekly-limit move before it refreshes usage for other work in the same pass.
 It uses the stored target reading when the reading passes the age and quota checks.
 For a missing or stale reading, it requests usage for that target only.
+At admission, the watcher checks target sign-in and applies the quota check to any fresh reading.
 A reset rule at the head retains its queue position and trigger.
 For a Fable threshold, the watcher checks the Fable weekly percent left on both accounts.
 If the source reading is unavailable, it reports `cannot read the Fable weekly window` and leaves the entry queued.
