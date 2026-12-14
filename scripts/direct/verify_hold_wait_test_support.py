@@ -10,8 +10,10 @@ from scripts.lib.checkout_test_support import fixture_shim_source
 
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_pressure_reading
 
-from scripts.build_queue.admission_test_support import caller_admission, caller_provider_controls, private_caller_provider
-from scripts.build_queue import placement
+from scripts.build_queue.admission_test_support import (
+    AdmissionFixture, caller_admission, caller_provider_controls, private_caller_provider,
+)
+from scripts.build_queue import admission_protocol as wire, admission_service as service, placement
 
 import json
 import os
@@ -359,7 +361,7 @@ exit "$status"
     def stop_process(self, process: ManagedProcess[str]) -> None:
         self.fixture.stop_verify(process)
 
-    def start_memory_queued_lint(self) -> ManagedProcess[str]:
+    def start_memory_queued_lint(self, *, hold_reply: bool = False) -> ManagedProcess[str]:
         """Keep the real admission client waiting behind a private memory limit."""
         admission = caller_admission(self.fixture, self.fixture.root, self.fixture.environment)
         with admission.loop_turn():
@@ -372,9 +374,31 @@ exit "$status"
             "UNIT_RUN_DIR": str(self.fixture.board), "BUILDLOG_SYNC": "1",
             "LINT_SKIP_SWEEP": "1",
         })
+        queued = self.hold_memory_reply(admission) if hold_reply else None
         process = self.start("lint", "sample")
-        self.wait_for_call(process, "waiting for memory since")
+        if queued is None:
+            self.wait_for_call(process, "waiting for memory since")
+        else:
+            self.assertTrue(queued.wait(TEST_HANG_GUARD_SECS), "the service never registered the memory wait")
         return process
+
+    def hold_memory_reply(self, admission: AdmissionFixture) -> threading.Event:
+        """Keep the client waiting for the reply after the service registers it."""
+        handle_request = admission.server.handle_request
+        queued = threading.Event()
+
+        def hold(request: wire.Request,
+                 connection: service.Connection | service.NoConnection = service.NO_CONNECTION) -> list[wire.Reply]:
+            replies = handle_request(request, connection)
+            if (isinstance(request, wire.PlacementRequest) and request.episode in admission.server.waiters
+                    and any(isinstance(reply, wire.PlacementWait) and isinstance(reply.wait, wire.Wait)
+                            for reply in replies)):
+                queued.set()
+                return []
+            return replies
+
+        _ = self.enterContext(mock.patch.object(admission.server, "handle_request", side_effect=hold))
+        return queued
 
     def memory_queue_pids(self) -> set[int]:
         admission = caller_admission(self.fixture, self.fixture.root, self.fixture.environment)

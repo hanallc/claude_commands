@@ -51,7 +51,7 @@ def full_output_pipe() -> Generator[int]:
 
 class VerifyHoldWaitTests(VerifyHoldWaitFixture):
     def assert_group_stop_clears_memory_wait(self, signum: signal.Signals) -> None:
-        process = self.start_memory_queued_lint()
+        process = self.start_memory_queued_lint(hold_reply=True)
         queued = self.memory_queue_pids()
         self.assertTrue(queued, "the admission service must register the waiting step")
         self.assertEqual(queued, {process.pid},
@@ -143,7 +143,7 @@ fi
         # A new Python start per cleanup step made this exit pass the limit on slow hosts.
         trace = self.fixture.root / "python-starts.tsv"
         self.fixture.environment["VERIFY_PY_TRACE"] = str(trace)
-        process = self.start_memory_queued_lint()
+        process = self.start_memory_queued_lint(hold_reply=True)
         before = len(trace.read_text().splitlines()) if trace.exists() else 0
         started = time.monotonic()
         send_process_group(process.pid, signal.SIGTERM)
