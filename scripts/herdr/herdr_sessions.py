@@ -33,7 +33,6 @@ from scripts.accounts import accounts  # noqa: E402
 from scripts.whoami import account  # noqa: E402
 from scripts.production.development_roles import base_kind
 from scripts.production import staff  # noqa: E402
-from scripts.production.development_roles import base_kind  # noqa: E402
 from scripts.agents import code_mode, member_launch, remote
 from scripts.lib import claude_flags, models_registry
 from scripts.lib import names as display_names  # noqa: E402
