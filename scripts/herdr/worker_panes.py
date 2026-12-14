@@ -36,6 +36,7 @@ from scripts.accounts import moves, role_map, session_state
 from scripts.herdr import herdr, pane_launch
 from scripts.herdr import herdr_types
 from scripts.lib import conf, file_lock, models_registry, nix_env, registry_rows, unit_runs
+from scripts.lib.berth_bound import BOUND_PHASE_ENVIRONMENT
 from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.lib.transcripts import uncompressed_path
 from scripts.whoami import note_file, quota_state
@@ -2447,7 +2448,7 @@ def profile_worker_berth_environment(row: staff.StaffRow, record: staff.StaffSna
     environment = {"UNIT_RUN_DIR": str(run),
                    phase_reservation.SESSION_ENVIRONMENT: phase_reservation.phase_session_for_owner(owner, run, phase)}
     if phase_reservation.retained_phase_environment(owner).get("UNIT_RUN_DIR") == str(run):
-        environment[phase_reservation.BOUND_PHASE_ENVIRONMENT] = "1"
+        environment[BOUND_PHASE_ENVIRONMENT] = "1"
     return environment
 
 
@@ -2570,11 +2571,15 @@ def start_or_resume(parent: StaffId, name: WorkerName, role: WorkerRole | Worker
         return AdmissionRefused(str(error))
 
 
-def first_turn_session(client: herdr.Herdr, pane: str, terminal: str) -> str:
+def first_turn_session(client: herdr.Herdr, pane: str, terminal: str, *, timeout: float | None = None) -> str:
     """Read the session report, then wait for the first Codex turn to end."""
     settings = conf.read("direct")
     text = settings.text("worker_first_turn_text")
     seconds = settings.number("worker_first_turn_seconds")
+    if timeout is not None:
+        seconds = min(seconds, timeout)
+        if seconds <= 0:
+            raise herdr_types.HerdrFailure("first turn timed out")
     deadline = time.monotonic() + seconds
     client.prompt_terminal(pane, terminal, text)
     failure = "first turn timed out"
@@ -2870,7 +2875,7 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
         environment[phase_reservation.SESSION_ENVIRONMENT] = berth_session
         if (is_test_role(name.value)
                 and phase_reservation.retained_phase_environment(owner).get("UNIT_RUN_DIR") == str(allowed.run)):
-            environment[phase_reservation.BOUND_PHASE_ENVIRONMENT] = "1"
+            environment[BOUND_PHASE_ENVIRONMENT] = "1"
     else:
         unset_environment |= {phase_reservation.SESSION_ENVIRONMENT}
     if explicit or owner.kind == "unit" or isinstance(paths, EnrolledPaths):

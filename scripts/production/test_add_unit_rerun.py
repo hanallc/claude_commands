@@ -17,7 +17,7 @@ from scripts.production import add_showrunner, add_unit, showrunners
 from scripts.production import add_showrunner_test_support
 from scripts.accounts import accounts, role_map
 from scripts.agents import member_launch, pane_record
-from scripts.herdr import herdr, pane_launch, turn_end, worker_panes
+from scripts.herdr import herdr, herdr_types, pane_launch, turn_end, worker_panes
 from scripts.direct import pass_record
 from scripts.direct.assign_launcher_test_support import AssignLauncherFixture
 from scripts.production import unit_lookup
@@ -28,7 +28,7 @@ from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lib.test_models_registry import write_registry
 from scripts.lint.memory_test_support import config_environment, write_main_checkout_fixture
 from scripts.production.cli_fixture import invoke_cli
-from scripts.production.production_doc import Refusal, read_production
+from scripts.production.production_doc import Production, Refusal, read_production
 from scripts.production import staff, unit_config
 from scripts.production.staff_test_support import fixture_runtime_id, unit_membership
 from scripts.production.test_add_unit_accounts import PILOT_PROFILE, pilot_cli, prepare_pilot_launch, write_pilot_account
@@ -372,6 +372,128 @@ class AddUnitRerunTests(AddUnitTestCase):
         self.assertEqual([command for command in self.herdr_calls()[len(calls):]
                           if fixture_claude_pane_launch(command) or command[2:4] in (["pane", "close"], ["tab", "create"])], [])
 
+    def test_fresh_codex_unit_gets_its_identity_after_the_first_prompt(self) -> None:
+        pilot = prepare_pilot_launch(self)
+        with patch.dict(os.environ, self.env):
+            production = read_production(pilot.parent.name)
+        cases = (
+            ("standby", ("--standby",)),
+            ("plan", ("--plan", "docs/plans/given.md")),
+            ("retained-shell", ("--standby",)),
+            ("missing-pane", ("--standby",)),
+            ("lost-first-reply", ("--standby",)),
+        )
+        for label, options in cases:
+            with self.subTest(launch=label):
+                self.assert_fresh_codex_unit(production, pilot.name + "-" + label, options, case=label)
+
+    def assert_fresh_codex_unit(self, production: Production, name: str, options: tuple[str, ...], *,
+                                case: str) -> None:
+        pane, terminal, pid = "w1:p1", "pilot-terminal", 199100
+        identity = fixture_runtime_id(name)
+        opening = add_unit.opening_record(production, name)
+        worktree = self.unit_tree(name)
+        environment: dict[str, str] = {}
+        arguments: list[str] = []
+        events: list[str] = []
+        has_session = False
+        running = False
+        retained = case == "retained-shell"
+        missing_pane = "w1:p2"
+        if retained or case == "missing-pane":
+            opening.parent.mkdir(parents=True, exist_ok=True)
+            _ = opening.write_text(json.dumps({
+                "session_id": "", "unit_type": "direct", "prompt": "Wait on standby.", "resume": "",
+                "launched_at": datetime.now(timezone.utc).isoformat(), "herdr_session": "agents",
+                "pane": pane if retained else missing_pane, "terminal": terminal,
+            }))
+
+        def start(host: str, destination: herdr.ExistingPane, _prepared: herdr.PreparedAgentEnvironment,
+                  kind: str, argv: list[str], _opening: object, _timeout: int, *,
+                  agent: str, client: herdr.Herdr, configured: member_launch.ConfiguredLaunch) -> herdr.AgentLaunched:
+            nonlocal running
+            del agent, client
+            self.assertEqual((kind, destination), ("codex", herdr.ExistingPane(pane, terminal)))
+            self.assertNotIn("resume", argv)
+            self.assertNotIn("--remote-control", argv)
+            self.assertEqual(add_unit.read_opening(opening)["terminal"], terminal)
+            events.append("start")
+            running = True
+            arguments[:] = ["codex", *configured.arguments()]
+            environment.update(accounts.configured_launch_environment(configured), HERDR_SESSION=host, HERDR_PANE_ID=pane)
+            return herdr.AgentLaunched(pane, herdr.PromptSubmissionNotRequired())
+
+        def native_session(_pane: str, _kind: str, _timeout: float) -> str:
+            if not has_session:
+                raise herdr.CodexPaneStarting(herdr.StartingCodexPane(pid))
+            return identity
+
+        def foreground(_pane: str) -> pane_launch.CurrentLaunch:
+            native = native_session(pane, "codex", 0)
+            entry = pane_launch.launch(pane, native, str(worktree), environment, arguments, kind="codex")
+            entry.update(pid=pid, proc_start="pilot-start")
+            return entry
+
+        def first_prompt(target: str, observed_terminal: str, text: str) -> None:
+            nonlocal has_session
+            self.assertEqual((target, observed_terminal), (pane, terminal))
+            self.assertIn("Do not use tools.", text)
+            self.assertIsNone(staff.authority_snapshot().by_current_session(identity))
+            events.append("first prompt")
+            if case == "lost-first-reply":
+                raise herdr_types.HerdrFailure("the fixture lost the first prompt reply")
+            has_session = True
+
+        def activity(_pane: str) -> herdr.PaneAtShell | herdr.PaneRunning:
+            return herdr.PaneRunning(("codex",)) if running else herdr.PaneAtShell()
+
+        def pane_row(target: str) -> dict[str, str] | herdr.NoPane:
+            return herdr.NoPane(target) if target == missing_pane else {"terminal_id": terminal}
+
+        def wait_first_turn(_pane: str, _timeout: int) -> herdr.ObservedAgentState:
+            events.append("first turn ended")
+            return herdr.ObservedAgentState(herdr.AgentStatus.DONE)
+
+        def submit(_pane: str, prompt: herdr.OpeningPrompt, at: datetime, _timeout: int) -> herdr.PromptSubmitted:
+            owner = staff.authority_snapshot().by_current_session(identity)
+            assert owner is not None
+            self.assertEqual((owner.name, owner.parent), (name, staff.ReportsTo(production.owner.id)))
+            self.assertEqual(prompt.transcript, herdr.SessionTranscript(Path(environment["CODEX_HOME"]), identity))
+            self.assertEqual(add_unit.read_opening(opening)["session_id"], identity)
+            events.append("opening")
+            return herdr.PromptSubmitted(at)
+
+        with (patch.object(herdr, "start_server"), patch.object(herdr, "launch_prepared_agent", side_effect=start),
+              patch.object(herdr.Herdr, "open_tab", return_value=pane) as opened,
+              patch.object(herdr.Herdr, "command_terminal", return_value=terminal),
+              patch.object(herdr.Herdr, "pane_row", side_effect=pane_row),
+              patch.object(herdr.Herdr, "pane_activity", side_effect=activity),
+              patch.object(herdr.Herdr, "pane_agent_process", return_value=herdr.AgentProcessIdentity(pid, 123)),
+              patch.object(herdr.Herdr, "codex_launch", side_effect=foreground),
+              patch.object(herdr.Herdr, "native_session", side_effect=native_session),
+              patch.object(herdr.Herdr, "prompt_terminal", side_effect=first_prompt),
+              patch.object(herdr.Herdr, "wait_turn_end", side_effect=wait_first_turn),
+              patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(
+                  herdr.EnvironmentThread(identity), "pilot-start", environment)),
+              patch.object(pane_record, "process_arguments", return_value=arguments),
+              patch.object(herdr.Herdr, "submit_opening_prompt", side_effect=submit)):
+            if case == "lost-first-reply":
+                lost = pilot_cli(self, name, *options, "--account", "codex2")
+                self.assertEqual(lost.returncode, 2, lost.stderr)
+                self.assertIn("lost the first prompt reply", lost.stderr)
+                retry = pilot_cli(self, name, *options, "--account", "codex2")
+                self.assertEqual(retry.returncode, 2, retry.stderr)
+                self.assertIn("pane list", retry.stderr)
+                self.assertEqual(events, ["start", "first prompt"])
+                self.assertIsNone(staff.authority_snapshot().by_current_session(identity))
+                has_session = True
+            result = pilot_cli(self, name, *options, "--account", "codex2")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(opened.call_count, int(not retained))
+        self.assertEqual(events, ["start", "first prompt", "first turn ended", "opening"])
+        self.assertFalse(opening.exists())
+        self.assertFalse(add_unit.unit_intent_path(production, name).exists())
+
     def test_pilot_retry_keeps_its_publication_and_pending_native_pane(self) -> None:
         pilot = prepare_pilot_launch(self)
         identity, pane, pid = fixture_runtime_id(pilot.name), "w1:p1", 199100
@@ -494,7 +616,7 @@ class AddUnitRerunTests(AddUnitTestCase):
 
         def foreground(_pane: str) -> pane_launch.CurrentLaunch:
             if starting:
-                raise herdr.CodexPaneStarting(herdr.StartingCodexPane(pid))
+                raise herdr.CodexSessionPending(f"pid {pid}: Codex launch identity is unavailable")
             entry = pane_launch.launch(pane, identity, str(worktree), environment, arguments, kind="codex")
             entry.update(pid=pid, proc_start="pilot-start")
             return entry

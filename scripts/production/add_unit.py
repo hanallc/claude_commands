@@ -1317,6 +1317,7 @@ def host_session_name(request: UnitLaunch) -> str:
 class VerifiedDirectorPane(NamedTuple):
     place: herdr.HerdrPlace
     transcript: herdr.SessionTranscript
+    launch: pane_launch.CurrentLaunch | None = None
 
 
 class UnitAdmissionOptions(TypedDict, total=False):
@@ -1340,7 +1341,7 @@ def verify_codex_director(place: herdr.HerdrPlace, home: Path, folder: Path,
             or process.environment.get("HERDR_SESSION", "default") != place.session):
         raise Refusal("the Codex process changed before admission")
     pane_record.verify_native_profile(settings, pane_record.process_arguments(pid), process.environment, home)
-    return VerifiedDirectorPane(place, herdr.SessionTranscript(home, process.current_identity))
+    return VerifiedDirectorPane(place, herdr.SessionTranscript(home, process.current_identity), entry)
 
 
 def submit_codex_director(pane: VerifiedDirectorPane, text: str, at: datetime, timeout_ms: int, *,
@@ -1453,6 +1454,10 @@ def launch_codex_unit(request: UnitLaunch, intent: member_launch.UnitLaunchInten
             "launched_at": launched_at.isoformat(), "herdr_session": host, "pane": pane,
             "terminal": client.command_terminal(pane),
         }
+    elif not fields.get("session_id"):
+        fields["launched_at"] = launched_at.isoformat()
+        _ = fields.pop("first_turn_pid", None)
+        _ = fields.pop("first_turn_start", None)
     write_text_atomic(pending, json.dumps(fields) + "\n")
     options = member_launch.codex_command(settings=intent.profile.settings, trust_folder=prepared.directory).arguments
     if resume:
@@ -1462,9 +1467,9 @@ def launch_codex_unit(request: UnitLaunch, intent: member_launch.UnitLaunchInten
         agent=host_session_name(request), client=client, configured=intent.launch())
     if isinstance(launched.outcome, herdr.PromptNotSubmitted):
         return launched.outcome
-    pane = verify_codex_director(herdr.HerdrPlace(host, launched.pane), intent.home, request.session_cwd,
-                                 intent.profile.settings)
-    return finish_codex_unit_opening(request, intent, pane, pending, fields)
+    if launched.pane != fields["pane"]:
+        raise Refusal("the Codex launch did not use the claimed pane")
+    return complete_claimed_codex_unit(request, intent, client, pending, fields)
 
 
 def launch_session(
@@ -1659,15 +1664,22 @@ def recover_codex_unit(request: UnitLaunch, intent: member_launch.UnitLaunchInte
         place = herdr.HerdrPlace(fields["herdr_session"], fields["pane"])
         client = herdr.Herdr(place.session)
         if not isinstance(row := client.pane_row(place.pane), herdr.NoPane):
-            if fields.get("terminal") and fields["terminal"] != row.get("terminal_id"):
-                raise Refusal(f"{place.pane}: the claimed terminal changed")
+            if not fields.get("terminal") or fields["terminal"] != row.get("terminal_id"):
+                raise Refusal(codex_claim_recovery(client, place.pane, "the claimed terminal changed"))
             if not isinstance(client.pane_activity(place.pane), herdr.PaneAtShell):
-                pane = verify_codex_director(place, intent.home, request.session_cwd, intent.profile.settings)
-                return finish_codex_unit_opening(request, intent, pane, pending, fields)
-            if not identity:
-                return NoPendingOpening()
-        elif not identity:
-            pending.unlink(missing_ok=True)
+                return complete_claimed_codex_unit(request, intent, client, pending, fields)
+        if not identity:
+            if started_pid := fields.get("first_turn_pid"):
+                try:
+                    os.kill(int(started_pid), 0)
+                except ProcessLookupError:
+                    pass
+                else:
+                    reason = ("the claimed pane is missing" if isinstance(row, herdr.NoPane)
+                              else "the first Codex process still exists")
+                    raise Refusal(codex_claim_recovery(client, place.pane, reason))
+            if isinstance(row, herdr.NoPane):
+                pending.unlink(missing_ok=True)
             return NoPendingOpening()
     if not identity and isinstance(owner, models_registry.EnrolledProfileOwner):
         row = staff.authority_snapshot().by_id(staff.StaffId(owner.staff_id))
@@ -1695,6 +1707,57 @@ def recover_codex_unit(request: UnitLaunch, intent: member_launch.UnitLaunchInte
         raise Refusal(f"{identity}: the Codex pane has another session")
     if not fields:
         return herdr.PromptSubmitted(datetime.now(UTC))
+    return finish_codex_unit_opening(request, intent, pane, pending, fields)
+
+
+def codex_claim_recovery(client: herdr.Herdr, pane: str, reason: str) -> str:
+    command = shlex.join(client.argv("pane", "list"))
+    return f"{pane}: {reason}. Run {command} to inspect the retained launch."
+
+
+def complete_claimed_codex_unit(request: UnitLaunch, intent: member_launch.UnitLaunchIntent,
+                                client: herdr.Herdr, pending: Path, fields: dict[str, str]
+                                ) -> herdr.PromptSubmitOutcome:
+    """Prove the claimed Codex process before sending the unit opening."""
+    from scripts.herdr import worker_panes
+
+    pane_id, terminal = fields["pane"], fields["terminal"]
+    place = herdr.HerdrPlace(client.session, pane_id)
+    first_turn_pid = fields.get("first_turn_pid")
+    try:
+        pane = verify_codex_director(place, intent.home, request.session_cwd, intent.profile.settings)
+    except herdr.CodexPaneStarting as error:
+        if fields.get("session_id") or fields.get("resume") or first_turn_pid:
+            raise Refusal(codex_claim_recovery(client, pane_id, error.reason)) from error
+        process = client.pane_agent_process(pane_id, terminal)
+        if process.pid != error.state.pid or isinstance(process.start_ticks, herdr.ProcessGenerationUnavailable):
+            raise Refusal(codex_claim_recovery(client, pane_id, "the Codex process is unproved"))
+        fields["first_turn_pid"] = str(process.pid)
+        fields["first_turn_start"] = str(process.start_ticks)
+        write_text_atomic(pending, json.dumps(fields) + "\n")
+        try:
+            native = worker_panes.first_turn_session(client, pane_id, terminal, timeout=request.timeout)
+        except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as failure:
+            reason = " ".join(str(failure).splitlines())
+            raise Refusal(codex_claim_recovery(client, pane_id, reason)) from failure
+        pane = verify_codex_director(place, intent.home, request.session_cwd, intent.profile.settings)
+        if pane.transcript.session_id != native or client.pane_agent_process(pane_id, terminal) != process:
+            raise Refusal(codex_claim_recovery(client, pane_id, "the Codex process changed after its first turn"))
+    except herdr.CodexSessionPending as error:
+        raise Refusal(codex_claim_recovery(client, pane_id, str(error))) from error
+    else:
+        if first_turn_pid and not fields.get("session_id"):
+            process = client.pane_agent_process(pane_id, terminal)
+            if (str(process.pid), str(process.start_ticks)) != (first_turn_pid, fields.get("first_turn_start")):
+                raise Refusal(codex_claim_recovery(client, pane_id, "the first Codex process changed"))
+            remaining = int(request.timeout * 1000)
+            if remaining <= 0 or isinstance(client.wait_turn_end(pane_id, remaining), herdr.WaitTimedOut):
+                raise Refusal(codex_claim_recovery(client, pane_id, "the first turn is still pending"))
+            pane = verify_codex_director(place, intent.home, request.session_cwd, intent.profile.settings)
+            if client.pane_agent_process(pane_id, terminal) != process:
+                raise Refusal(codex_claim_recovery(client, pane_id, "the Codex process changed after its first turn"))
+    if fields.get("first_turn_pid") and pane.launch is not None:
+        pane_record.write(client.session, {**pane.launch, "name": host_session_name(request)})
     return finish_codex_unit_opening(request, intent, pane, pending, fields)
 
 
