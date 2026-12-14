@@ -202,7 +202,8 @@ def set_up_pane_move(test: unittest.TestCase, template: Path, *, test_roles: boo
     with (patch.object(memory_test_support, "_CONFIG_ROOT", template),
           patch.object(test_accounts, "copy_config_file_fixture", side_effect=copy_private_accounts)):
         fixture = set_up_fixture(test.addCleanup, test_accounts.PaneWorkerMoveTests(test_roles=test_roles))
-    set_fixture_test_route(claude="claude1", codex="codex2")
+    if test_roles:
+        set_fixture_test_route(claude="claude9", codex="codex9")
     return fixture
 
 
@@ -1514,9 +1515,9 @@ unit.director=flex
         self.write_cache("gpt-test")
         role_map.write_role_map(role_map.RoleMapChange("workers", "codex2", "Fixture pool.", at.isoformat()))
         scope = set_model.ProfileMoveScope("workers", worker.id)
-        target = set_model.ProfileMoveTarget("gpt-test", "high", "codex2")
+        target = set_model.ProfileMoveTarget("gpt-test", "high", "codex9")
         request = worker.name + "-request"
-        home = fixture.account_home("codex2")
+        home = fixture.account_home(target.account)
         pane = "w1:p1"
         self.assertIn(pane, fixture.world.locations)
 
@@ -1583,7 +1584,7 @@ unit.director=flex
         role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude1", "Fixture pool.", at.isoformat()))
         scope = set_model.ProfileMoveScope("workers")
         named = set_model.ProfileMoveScope("workers", worker.name)
-        target = set_model.ProfileMoveTarget("gpt-test", "high", "codex2")
+        target = set_model.ProfileMoveTarget("gpt-test", "high", "codex9")
         request = worker.name + "-request"
         stopped: list[str] = []
         launched: list[staff.NativeFamily] = []
@@ -1662,11 +1663,11 @@ unit.director=flex
             resume.assert_called_once()
             self.assertIs(moves.read_member_move_claims(worker.id).admitted, moves.NoAdmittedMemberMove.NONE)
 
-            next_target = set_model.ProfileMoveTarget("opus", "high", "claude1")
+            next_target = set_model.ProfileMoveTarget("opus", "high", "claude9")
             next_request = request + "-return"
             next_preview = accounts.preview_move(named, next_target, next_request)
-            with patch.object(accounts, "check_profile_switch_account",
-                              return_value=accounts.NamedAccount("claude1", fixture.account_home("claude1"))):
+            next_account = accounts.NamedAccount(next_target.account, fixture.account_home(next_target.account))
+            with patch.object(accounts, "check_profile_switch_account", return_value=next_account):
                 next_result = accounts.apply_move(next_preview["preview_id"], next_request, scope=named, target=next_target)
             self.assertEqual((next_result.exit_code, next_result.report.get("status")), (0, "confirmed"), next_result.report)
             next_operation = next_result.report.get("operation_id", "")
@@ -1739,7 +1740,7 @@ unit.director=flex
         self.write_cache("gpt-test")
         role_map.write_role_map(role_map.RoleMapChange("workers", "codex2", "Fixture pool.", at.isoformat()))
         scope = set_model.ProfileMoveScope("workers")
-        target = set_model.ProfileMoveTarget("gpt-test", "high", "codex2")
+        target = set_model.ProfileMoveTarget("gpt-test", "high", "codex9")
         request = director.name + "-request"
         if refuse_export:
             peer.refuse_export.add(groups[0][0].id)
@@ -1943,7 +1944,7 @@ unit.director=flex
         self.write_cache("gpt-test")
         role_map.write_role_map(role_map.RoleMapChange("workers", "codex2", "Fixture pool.", at.isoformat()))
         scope = set_model.ProfileMoveScope("workers")
-        target = set_model.ProfileMoveTarget("gpt-test", "high", "codex2")
+        target = set_model.ProfileMoveTarget("gpt-test", "high", "codex9")
         request = "i1716-gomez-10-group-request"
         destinations = {row.id: staff.native_id(fixture_runtime_id(f"{row.name}-destination")) for row in workers}
         proofs: dict[staff.StaffId, staff.NativeOwnerStart] = {}
@@ -1976,7 +1977,7 @@ unit.director=flex
 
         def restore(*, member: staff.StaffId, destination: staff.StaffId, native_start: str, account_home: Path) -> None:
             self.assertEqual((destination, staff.NativeOwnerStart.decode(native_start), account_home),
-                             (destinations[member], proofs[member], fixture.account_home("codex2")))
+                             (destinations[member], proofs[member], fixture.account_home(target.account)))
             self.assertIsInstance(staff.resolve_owner(staff.snapshot(), member), staff.OwnerFenced)
             claim = moves.read_member_move_claims(member).admitted
             assert isinstance(claim, moves.MemberMoveClaim), claim
@@ -2107,7 +2108,7 @@ unit.director=flex
                 self.assertIn("Fixture member 2 destination did not start.", outcomes[workers[1].id]["reason"])
                 operation = terminal.report.get("operation_id", "")
                 self.assertTrue(operation)
-                expected = {row.id: moves.MemberMoveRequest(operation, outcomes[row.id]["revision"], "codex2",
+                expected = {row.id: moves.MemberMoveRequest(operation, outcomes[row.id]["revision"], target.account,
                                                            moves.ProfileFamilyMove.SWITCH) for row in workers}
                 finish.assert_called_once_with(expected)
                 released = [moves.read_member_move_claims(row.id) for row in workers]
@@ -2484,9 +2485,10 @@ class AccountProfileRetryTests(unittest.TestCase):
         registry = ProfileWorkerGroupTests.profile_registry(fixture, "claude")
         at = datetime.now(timezone.utc).isoformat()
         _ = staff.set_hold(worker.id, staff.Paused(at, "", "Fixture pause."))
-        role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude2", "Fixture account.", at))
+        role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude3", "Fixture account.", at))
+        set_fixture_test_route(claude="claude1", codex="codex9")
         self.assertTrue(moves.pin_member(worker.id, "showrunners", "claude1", test_pin=True))
-        set_fixture_test_route(claude="claude2")
+        set_fixture_test_route(claude="claude2", codex="codex9")
         scope = set_model.ProfileMoveScope("worker", worker.id)
         target = set_model.ProfileMoveTarget("opus", "medium", "claude2")
         request = "paused-profile-publication-fixture"
@@ -2533,7 +2535,7 @@ class AccountProfileRetryTests(unittest.TestCase):
         fixture.world.processes[source_pid].environment["CLAUDE_CONFIG_DIR"] = str(source)
         at = datetime.now(timezone.utc).isoformat()
         role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude1", "Fixture group.", at))
-        set_fixture_test_route(claude="claude2")
+        set_fixture_test_route(claude="claude2", codex="codex9")
         authority_store = moves.store_file()
         serve = WorkerGroupAdmissionTests().use_pane_peer(fixture)
         finishes: list[tuple[str, ...]] = []

@@ -756,6 +756,7 @@ class RoleMapTests(unittest.TestCase):
                                           "cause": "by hand", "window": "unknown", "why": "scratch selection",
                                           "at": at, "source_account": "claude3"})
         self.assertEqual(groups["showrunners"], "claude1")
+        self.assertNotIn("test", groups)
         self.assertEqual(selected.groups, groups)
         self.assertEqual(selected.workers, "codex3")
         self.assertEqual(json.loads(accounts.accounts_config_file().read_text()), {"workers": "codex3"})
