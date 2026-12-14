@@ -2118,6 +2118,17 @@ def _claim_locations(path: Path, root: Path) -> set[Path]:
             if location.is_relative_to(root) and location != root}
 
 
+def _numbered_copy_containing(location: Path, root: Path) -> Path | None:
+    """Get the numbered copy that contains this path."""
+    if not location.is_relative_to(root):
+        return None
+    parts = location.relative_to(root).parts
+    if len(parts) < 3:
+        return None
+    candidate = root.joinpath(*parts[:3])
+    return candidate if isinstance(parse_resolved_form(candidate, root), BuildCopy) else None
+
+
 @contextmanager
 def build_folder_use(*paths: Path) -> Generator[tuple[int, ...]]:
     """Take shared claim locks for numbered copies and temporary folders that contain the paths."""
@@ -2129,10 +2140,8 @@ def build_folder_use(*paths: Path) -> Generator[tuple[int, ...]]:
             for depth in (1, 2):
                 if len(parts) >= depth and _TEMPORARY_BUILD_NAME.fullmatch(parts[depth - 1]):
                     folders.add(root.joinpath(*parts[:depth]))
-            if len(parts) >= 3:
-                numbered = root.joinpath(*parts[:3])
-                if isinstance(parse_resolved_form(numbered, root), BuildCopy):
-                    folders.add(numbered)
+            if (numbered := _numbered_copy_containing(location, root)) is not None:
+                folders.add(numbered)
     with _shared_claims(folders, root) as claims:
         yield claims
 
@@ -2202,6 +2211,16 @@ def parse_form(path: Path) -> ParsedFolder:
     except RuntimeError as error:
         return UnverifiedFolderPath(OSError(errno.ELOOP, str(error), str(path)))
     return parse_resolved_form(resolved, base)
+
+
+def _refuse_numbered_copy_removal(path: Path) -> None:
+    """Send numbered copy removal to the copies command."""
+    configured = folder_publication.configured_build_root(UseConfiguredValue.CURRENT).absolute()
+    effective = folder_publication.build_root_for_run(configured)
+    locations = (Path(os.path.abspath(path)), _resolve_form_path(path))
+    for root in {configured, effective, configured.resolve(), effective.resolve()}:
+        if any(_numbered_copy_containing(location, root) is not None for location in locations):
+            raise InvalidFolderForm(f"{path}: Use copies.py remove for a numbered build copy.")
 
 
 def worktree_removed(form: WorktreeOutput, workspace: Path) -> bool:
@@ -7914,6 +7933,7 @@ def _command(argv: Sequence[str]) -> int:
         if command == "remove":
             path = cast(Path, args.path)
             root = cast(Path | None, args.root)
+            _refuse_numbered_copy_removal(path)
             _release_build_folder(path)
             if root is None:
                 removal = _remove_build_folder(path)
