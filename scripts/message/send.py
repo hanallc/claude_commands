@@ -8031,6 +8031,19 @@ class _WorkerResultReadinessFailure(herdr_types.HerdrFailure):
     """The checks could not prove that the worker can receive the result."""
 
 
+def _require_empty_codex_input(client: herdr.Herdr, pane: str) -> None:
+    """Refuse a result while Codex shows no input box or shows other text in it."""
+    from scripts.herdr import herdr
+    try:
+        composer = client.composer(pane, codex=True)
+    except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
+        raise _WorkerResultReadinessFailure(f"the Codex input box is unreadable: {error}") from error
+    if isinstance(composer, herdr.NoComposer):
+        raise _WorkerResultReadinessFailure("the Codex input box is not shown")
+    if composer.text.strip():
+        raise _WorkerResultReadinessFailure("the Codex input box holds other text")
+
+
 def _stalled_result_input(client: herdr.Herdr, pane: str, worker: staff.StaffRow, text: str, reason: str) -> str:
     """Submit a result left in the input box once, or add the visible screen to the stall reason."""
     from scripts.herdr import herdr
@@ -8099,6 +8112,8 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
                     raise
                 if not (readiness["agent_status"].idle and readiness["interactive_ready"]):
                     raise _WorkerResultReadinessFailure("worker is not ready for input")
+                if isinstance(staff.backend(worker), staff.CodexBackend):
+                    _require_empty_codex_input(prompt_client, state.pane)
             def require_idle() -> None:
                 nonlocal checking_target, attempting_input, boundary, transcript
                 checking_target = False

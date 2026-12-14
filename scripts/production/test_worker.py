@@ -5102,6 +5102,27 @@ class WorkerCommandTests(unittest.TestCase):
     def test_an_alerted_result_the_stopped_worker_never_took_stops_holding_assign(self) -> None:
         self.assert_alerted_result_after_a_turn_without_done_stops_holding_assign(stopped=True)
 
+    def test_a_delivered_result_whose_turn_ended_with_an_error_lets_end_close_the_worker(self) -> None:
+        row, pane, path, _ = self.ended_pass_with_result("interrupted", "already delivered: late-result")
+        backend = staff.backend(row)
+        assert isinstance(backend, staff.CodexBackend)
+        source = worker_admission.transcript_source(row, backend)
+        delivered_at = time.time() - 1
+        record = cast(dict[str, object], json.loads(path.read_text()))
+        record.update(exit_code=0, delivered_at=delivered_at, worker_result_attempt={
+            "session": str(row.current_session), "submitted_at": delivered_at,
+            "transcript_path": str(source), "transcript_identity": file_lock.device_key(source)})
+        atomic_file.write_text_atomic(path, json.dumps(record))
+        self.agent.append(pane, "user", "Detached run: late-result\nResult: PASS")
+        code, _, errors = self.command("end", row.name)
+        self.assertEqual(code, worker.ExitCode.KEPT)
+        self.assertIn(worker.CompletionRecovery.WAITING_ON_REPLY.value, errors)
+
+        self.agent.append_codex_record(pane, {"timestamp": datetime.now(timezone.utc).isoformat(), "type": "event_msg",
+            "payload": {"type": "task_complete", "last_agent_message": None,
+                        "error": {"message": "This content was flagged for possible cybersecurity risk."}}})
+        self.assertEqual(self.command("end", row.name), (0, "done\n", ""))
+
     def test_an_alerted_result_still_holds_assign_after_the_transcript_moved(self) -> None:
         row, pane, path, assign_next = self.ended_pass_with_result(
             "interrupted", "unconfirmed: the worker transcript has no result receipt")

@@ -2075,6 +2075,7 @@ class WorkerResultDeliverySuppressed(Enum):
     SUCCESS_ONLY = "the worker requested pane delivery only on success"
     STOP_CANCELED = "a stop canceled the run before the worker received its result"
     ALERTED_NOT_TAKEN = "the director has the alert, and the idle worker never took the result"
+    TURN_FAILED = "the worker took the result, and its turn ended with an error"
 
 
 class RunFinishTimeUnknown(Enum):
@@ -2206,6 +2207,26 @@ def _alerted_result_not_taken(record: RunRecord, worker: staff.StaffRow) -> bool
     return ((isinstance(state, (worker_panes.StoppedWorker, worker_panes.ClosedWorker))
              or isinstance(state, worker_panes.OpenWorker) and state.status.idle)
             and worker_panes.transcript_quiet_since(Path(source), identity, submitted_at))
+
+
+def _delivered_result_turn_failed(record: RunRecord, worker: staff.StaffRow) -> bool:
+    """A delivered result needs no DONE when the turn that took it ended with an error, because no DONE follows."""
+    delivered_at = record.get("delivered_at")
+    if (record["status"] != "finished" or not record.get("delivery", "").startswith("already delivered: ")
+            or not isinstance(delivered_at, (int, float)) or isinstance(delivered_at, bool)
+            or not 0 < delivered_at < math.inf):
+        return False
+    attempt: object = record.get("worker_result_attempt")
+    match attempt:
+        case {"session": str(session), "transcript_path": str(source), "transcript_identity": str(identity)}:
+            pass
+        case _:
+            return False
+    if session != worker.current_session:
+        return False
+    from scripts.herdr import worker_panes
+
+    return bool(worker_panes.transcript_turn_error_since(Path(source), identity, delivered_at))
 
 
 def recover_stop_canceled_worker_pass(run: Path, worker: staff.StaffRow, instance: str) -> None:
@@ -2586,6 +2607,8 @@ def worker_results(runs: Path, worker: staff.StaffRow, *, since: float, pane_dis
             results[record["run_id"]] = WorkerRunReceipt(record, finished, WorkerResultDeliverySuppressed.STOP_CANCELED)
         elif _alerted_result_not_taken(record, worker):
             results[record["run_id"]] = WorkerRunReceipt(record, finished, WorkerResultDeliverySuppressed.ALERTED_NOT_TAKEN)
+        elif _delivered_result_turn_failed(record, worker):
+            results[record["run_id"]] = WorkerRunReceipt(record, finished, WorkerResultDeliverySuppressed.TURN_FAILED)
         elif not delivery or _worker_result_pending(delivery):
             results[record["run_id"]] = WorkerRunReceipt(record, finished, WorkerResultDeferred.PENDING)
         elif record["done_message_file"] and delivery == _success_only_delivery(command_result(record)):

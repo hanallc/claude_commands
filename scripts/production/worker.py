@@ -845,8 +845,14 @@ def dispatch_receipt(row: staff.StaffRow, line: str, dispatch_id: str, *,
     pending = unseen | live_ids | reap_required
     pending.update(run_id for run_id, result in deliveries.items()
                    if result.requires_done_after_finish and run_id not in covered)
+    failed_turns = {run_id for run_id, result in deliveries.items()
+                    if result.delivered_at is detached_runs.WorkerResultDeliverySuppressed.TURN_FAILED}
     if isinstance(reply, DispatchAwaitingReply):
-        pending.update(reply.runs)
+        if reply.runs and failed_turns.issuperset(reply.runs):
+            # The turn that took these results ended with an error, so no DONE follows (List 2840).
+            reply = DispatchSubmitted(reply.last_reply)
+        else:
+            pending.update(reply.runs)
     if unseen and isinstance(reply, DispatchComplete) and isinstance(verified, VerifiedPassDone):
         done_at = verified.done_at
         after_done = tuple(sorted(run_id for run_id in unseen if not (

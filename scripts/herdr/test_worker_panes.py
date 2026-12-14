@@ -117,6 +117,9 @@ def live_detached_run(run: Path, row: staff.StaffRow) -> Generator[None]:
                 raise
 
 
+CODEX_EMPTY_INPUT_SCREEN = "› \n"
+
+
 @final
 class PaneWorld(herdr.Herdr):
     """A private pane server supplies process facts to the real shared scan."""
@@ -133,6 +136,8 @@ class PaneWorld(herdr.Herdr):
         self.exiting_panes: set[str] = set()
         self.used_panes: set[str] = set()
         self.unknown: dict[str, str] = {}
+        # The visible screen of each pane; a Codex pane shows an empty input box until a test sets one.
+        self.screens: dict[str, str] = {}
         self.commands: list[tuple[str, ...]] = []
         self.reads: list[tuple[str, ...]] = []
         self.process_reads: list[str] = []
@@ -211,6 +216,8 @@ class PaneWorld(herdr.Herdr):
         fixture_session(row.current_session, staff.ClaudeBackend() if family == "claude" else
                         staff.CodexBackend(Path(os.environ["CODEX_HOME"])))
         self.used_panes.add(pane)
+        if family == "codex":
+            _ = self.screens.setdefault(pane, CODEX_EMPTY_INPUT_SCREEN)
         previous = [identity for identity, value in self.locations.items() if value["tab_id"] == tab]
         self.locations[pane] = {"pane_id": pane, "terminal_id": terminal or "terminal-" + pane,
                                 "workspace_id": workspace, "tab_id": tab, "label": label or row.name,
@@ -563,6 +570,8 @@ class PaneWorld(herdr.Herdr):
         self.commands.append(arguments)
         if arguments[:2] == ("pane", "close"):
             self.remove_pane(arguments[2])
+        elif arguments[:2] == ("pane", "read"):
+            return self.screens.get(arguments[2], "")
         elif arguments[:2] == ("agent", "prompt") and arguments[2] in self.foreground:
             pane = arguments[2]
             if arguments[3] == "/quit":
