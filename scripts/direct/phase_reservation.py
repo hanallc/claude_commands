@@ -1394,8 +1394,8 @@ def clear(phase_dir: Path, released: str = "", repo: Path = WORKING_DIRECTORY, *
     A state that owns no reservation clears at once. The pending release state clears only with
     `released`, the checkpoint commit whose release was confirmed: the recorded string itself, or any
     name `repo` resolves to the recorded commit. The recorded commit remains in the release marker
-    until enrollment restores the phase. `Active` clears only when berth's board in `repo` shows its
-    reservation released without a checkpoint; that clear writes no release marker.
+    until enrollment restores the phase. An `Active` record clears without a marker if Berth shows
+    release without a checkpoint. For a closed phase, Berth and a merge receipt can confirm its checkpoint release.
     Pass `ticket_claim` after Berth confirms a release. Clear only the matching pending claim."""
     if not (phase_dir / STATE_FILE).is_file() and not (phase_dir.parent.parent / STATE_FILE).is_file():
         return False
@@ -1415,8 +1415,8 @@ def clear(phase_dir: Path, released: str = "", repo: Path = WORKING_DIRECTORY, *
             if not released or (released != commit and commit_id(repo, released) != commit):
                 raise StateRefused(f"the pending release names checkpoint {commit}; pass --released {commit} after its release")
             released = commit
-        elif kind == ACTIVE and lifecycle(repo, _recorded(state)) == RELEASED_WITHOUT_CHECKPOINT:
-            released = ""
+        elif kind == ACTIVE:
+            released = _active_release_checkpoint(phase_dir, repo, state)
         elif kind not in BOARD_STATES.values():
             raise StateRefused(f"the phase is {kind}; commit its checkpoint and confirm the release first")
         if location != phase_dir:
@@ -1513,6 +1513,56 @@ def _released_at(repo: Path, found: dict[str, object], checkpoint: str, merged: 
     tip = _string(found.get("protected_tip"))
     return _string(found.get("status")) in CHECKPOINT_RELEASED and (
         tip == checkpoint or bool(tip) and _is_ancestor(repo, checkpoint, tip) and _is_ancestor(repo, tip, merged))
+
+
+def _active_release_checkpoint(directory: Path, repo: Path, state: dict[str, object]) -> str:
+    """Find the proof that permits clearing the recorded reservation."""
+    reservation = _recorded(state)
+    if not reservation:
+        raise StateRefused("the active phase record has no reservation ID")
+    board = _reservation_board_data(repo, reservation)
+    if board.get("reservation_id") != reservation:
+        raise StateRefused(f"Berth board did not confirm the identity of reservation {reservation}")
+    found = _object(board.get("lifecycle"))
+    status = _string(found.get("status")) or _string(board.get("status"))
+    if status == RELEASED_WITHOUT_CHECKPOINT:
+        return ""
+    if status != "released_after_checkpoint":
+        raise StateRefused(f"Berth board reports {status or 'no lifecycle'} for reservation {reservation}. Release proof is missing.")
+
+    from scripts.direct import pass_record, plan_history
+
+    run = directory.parent.parent
+    phase = _state_phase(state)
+    history = plan_history.read_run_history(plan_history.run_events_path(run))
+    if phase_directory_name(phase) != directory.name or not isinstance(history, plan_history.CompleteRunHistory):
+        raise StateRefused(f"No phase history proves closure for reservation {reservation}")
+    events = [event for event in history.events if event.get("phase_id") == phase]
+    last = next((event for event in reversed(events) if event.get("event_type") in ("phase_started", "phase_finished")), None)
+    if (last is None or last.get("event_type") != "phase_finished"
+            or not (instance := _string(last.get("phase_instance_id")))
+            or directory.name in _open_phase_instances(run)):
+        raise StateRefused(f"No phase history proves closure for reservation {reservation}")
+    checkpoints = {_string(event.get("checkpoint_commit")) for event in events
+                   if event.get("event_type") == "checkpoint" and event.get("phase_instance_id") == instance} - {""}
+    if not checkpoints:
+        raise StateRefused(f"Phase {phase} has no recorded checkpoint for reservation {reservation}")
+
+    path = plan_history.history_root() / "merge_receipts.jsonl"
+    try:
+        with path.open(encoding="utf-8") as receipts:
+            for line in receipts:
+                receipt = pass_record.json_object(line)
+                if receipt is None or (receipt.get("event_type"), receipt.get("phase_id")) != ("merge_receipt", phase):
+                    continue
+                checkpoint = _string(receipt.get("source_checkpoint"))
+                merged = _string(receipt.get("merge_commit"))
+                if (checkpoint in checkpoints and merged and _is_ancestor(repo, checkpoint, merged)
+                        and _released_at(repo, found, checkpoint, merged)):
+                    return checkpoint
+    except FileNotFoundError:
+        pass
+    raise StateRefused(f"No merge receipt for phase {phase} confirms the release of reservation {reservation}")
 
 
 def _held_commit(worktree: Path, role: str, name: str, reservation: str) -> str:
