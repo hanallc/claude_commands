@@ -562,6 +562,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/agents/reboot.py` | read | initial_snapshot, StaffId, StaffRow. The reboot checks live sessions and identifies saved sessions that still need to start. |
 | `scripts/agents/remote_control.py` | read | initial_snapshot |
 | `scripts/agents/restart.py` | write | initial_snapshot, row_operation, set_home |
+| `scripts/agents/retirement_journal.py` | read | StaffRow and WorktreeUnfilled identify the session and worktree in the journal. |
 | `scripts/agents/session_types.py` | read | snapshot |
 | `scripts/agents/status_entry.py` | read | The owner sends staff and roles to the peer. The peer validates the staff record with `decode_authority_snapshot`. |
 | `scripts/agents/set_model.py` | read | `initial_snapshot` and `active` select members by role. `by_id` checks the conversation on the peer. Live changes apply during a turn or while idle. |

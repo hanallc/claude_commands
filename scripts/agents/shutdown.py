@@ -120,6 +120,13 @@ from scripts.agents import (
     pane_record,
 )
 from scripts.agents.remote import other_machine, run_remote as run_remote, local_machine
+from scripts.agents.retirement_journal import (
+    NoRetirementJournal,
+    read_retirement_journal,
+    require_retirement_journal_location,
+    retirement_journal as retirement_journal,
+    saved_retirement as saved_retirement,
+)
 from scripts.agents.stop_results import StopResult, ResumeResult
 from scripts.whoami import agent_accounts, note_file, quota_state
 from scripts.whoami.account import (
@@ -2304,10 +2311,6 @@ def unit_machine_is_local(machine: str) -> bool:
     return machine.split(".", 1)[0].casefold() in {local_machine().split(".", 1)[0].casefold(), alias}
 
 
-def retirement_journal(row: staff.StaffRow) -> Path:
-    return retirement_journal_folder() / f"{row.id}.json"
-
-
 def unit_remote_command(action: str, row: staff.StaffRow, record: staff.StaffSnapshot,
                         *, merge_branch: str = "", finish_step: bool = False,
                         why: str | None = None, merge_tips: tuple[str, ...] = (),
@@ -2964,11 +2967,6 @@ def close_showrunner_terminals(owner: staff.StaffRow, targets: tuple[ShowrunnerT
 
 
 @dataclass(frozen=True)
-class NoRetirementJournal:
-    """The journal file does not exist."""
-
-
-@dataclass(frozen=True)
 class LegacyRetirementJournal:
     facts: dict[str, str]
 
@@ -2979,16 +2977,6 @@ class ActiveRetirementJournal:
 
 
 type RetiredRecordJournal = NoRetirementJournal | LegacyRetirementJournal | ActiveRetirementJournal
-
-
-def read_retirement_journal(journal: Path) -> dict[str, object] | NoRetirementJournal:
-    try:
-        saved = cast(object, json.loads(journal.read_text(encoding="utf-8")))
-    except FileNotFoundError:
-        return NoRetirementJournal()
-    if not isinstance(saved, dict):
-        raise ValueError(f"{journal}: invalid retirement journal")
-    return cast(dict[str, object], saved)
 
 
 RETIREMENT_JOURNAL_SHARED_FIELDS = frozenset({
@@ -3203,24 +3191,6 @@ def retirement_clear_worktree(unit: RetiringUnit, *, settings: conf.ConfigRead, 
         report_retirement_cleanup(row, "Checkout cleanup is incomplete", ". ".join(failed))
         return RetirementResult.PENDING
     return RetirementResult.COMPLETE
-
-def saved_retirement(row: staff.StaffRow) -> dict[str, object]:
-    """Read the facts needed to retry one removal."""
-    saved = read_retirement_journal(retirement_journal(row))
-    if isinstance(saved, NoRetirementJournal):
-        return {}
-    require_retirement_journal_location(row, saved)
-    return saved
-
-
-def require_retirement_journal_location(row: staff.StaffRow, saved: dict[str, object]) -> None:
-    if not all(isinstance(saved.get(key), str) for key in ("branch", "checkout", "pane_id", "pane_session")):
-        raise ValueError("invalid retirement journal")
-    if (isinstance(row.worktree, staff.WorktreeUnfilled)
-                  or saved.get("session") != row.current_session
-                  or saved.get("worktree") != str(row.worktree.path)):
-        raise ValueError("retirement retry facts belong to another conversation or worktree")
-
 
 def retirement_journal_matches_staff(row: staff.StaffRow, record: staff.StaffSnapshot,
                                      saved: dict[str, object]) -> bool:

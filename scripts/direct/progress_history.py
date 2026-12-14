@@ -7115,12 +7115,21 @@ def _store_checkpoint_event(state: dict[str, object], event: dict[str, object], 
             _append_event(state, event)
         return False
     phase = pass_recorder.string(event.get("phase_id"))
+    is_drop = event.get("event_type") == "phase_dropped"
+    writing_history = False
+
+    def append_history() -> None:
+        nonlocal writing_history
+        writing_history = True
+        _append_event(state, event)
+        writing_history = False
+
     try:
         membership = staff.snapshot()
         member = unit_runs.run_owner(state, membership)
         if not isinstance(member, staff.StaffRow) or member.kind != "unit":
             if append:
-                _append_event(state, event)
+                append_history()
             return False
         if not isinstance(member.parent, staff.ReportsTo):
             raise ValueError(f"{member.name}: the parent showrunner is unavailable")
@@ -7129,17 +7138,19 @@ def _store_checkpoint_event(state: dict[str, object], event: dict[str, object], 
         if voided is not None:
             change.update(action="void", unit_id=member.id, phase=phase, commit=voided["checkpoint_commit"],
                           time=voided["timestamp_epoch"], voided_event_id=voided["event_id"])
-        elif event.get("event_type") == "phase_dropped":
+        elif is_drop:
             change.update(action="drop", unit_id=member.id, phase=phase)
         else:
             record = checkpoint_store.from_event(member, member.parent.id, event)
             change.update(action="save", record=checkpoint_store.encode_record(record))
         if append:
             history_file = Path(pass_recorder.string(state.get("history_file")))
-            checkpoint_store.queue_change(change, member, phase, history=(history_file, lambda: _append_event(state, event)))
+            checkpoint_store.queue_change(change, member, phase, history=(history_file, append_history))
         else:
             checkpoint_store.queue_change(change, member, phase)
     except (OSError, ValueError, KeyError, OverflowError, RuntimeError, subprocess.TimeoutExpired) as error:
+        if is_drop and writing_history:
+            raise
         message = "checkpoint store: " + " ".join(str(error).split())
         if append:
             raise SystemExit(message) from error

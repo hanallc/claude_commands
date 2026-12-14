@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import NamedTuple, cast
 from urllib.parse import urlsplit
 
+from scripts.agents import retirement_journal
 from scripts.direct import pass_record, plan_history
 from scripts.lib import unit_runs
 from scripts.lib.proc_text import read_proc_text
@@ -579,9 +580,7 @@ def seed_changes(owner: staff.StaffRow, phase: str, events: list[dict[str, objec
 
 
 def retirement_checkout(owner: staff.StaffRow) -> Path:
-    from scripts.agents import shutdown
-
-    location = shutdown.saved_retirement(owner).get("checkout")
+    location = retirement_journal.saved_retirement(owner).get("checkout")
     if not isinstance(location, str) or not location:
         raise ValueError("the retirement record has no repository")
     return Path(location)

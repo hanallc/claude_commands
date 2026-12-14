@@ -15,7 +15,7 @@ from types import SimpleNamespace
 from typing import cast
 from unittest.mock import ANY, patch
 
-from scripts.agents import remote, shutdown
+from scripts.agents import remote, retirement_journal
 from scripts.lib.git_test_support import commit_repository
 from scripts.production import checkpoint_store, land_runs, production_doc, staff, stranded_checkpoints
 from scripts.production.cli_fixture import invoke_cli
@@ -395,7 +395,7 @@ class StrandedCheckpointTests(StaffTestCase):
         gate.mkdir()
         _ = (gate / "land_queue.json").write_text("[]")
         history = stranded_checkpoints.HistoryCandidates({(unit.id, "10"): events}, {}, ())
-        with (patch.object(shutdown, "retirement_journal", return_value=journal),
+        with (patch.object(retirement_journal, "retirement_journal", return_value=journal),
               patch.object(stranded_checkpoints, "history_candidates", return_value=history),
               patch.dict(os.environ, {"GATE_STATE_DIR": str(gate)})):
             missing_errors = io.StringIO()
