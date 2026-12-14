@@ -480,7 +480,8 @@ Rule A: an ended session folder goes whole. The session ended when all of these 
 
 1. No process holds the folder lock.
 2. The folder record in `.holds` is readable and older than `folders.unused_days`.
-3. No staff row has the record owner's id. An open pass belongs to a worker, which has a staff row.
+3. No staff row has the record owner's id, and no staff row has the record session as its id or current session.
+   A worker folder can keep its launch id as owner when its staff publication fails. An open pass belongs to a worker, which has a staff row.
 4. The recorded session does not run. Unknown liveness counts as running.
 5. No process of this user uses a path in the folder. As on `/build`, the scan (`finished_output.user_process_uses`)
    reads only this user's processes, and a process that it cannot read does not count (nate, Dec 14).
