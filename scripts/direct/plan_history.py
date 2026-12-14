@@ -39,10 +39,19 @@ PHASE_HEADING_PATTERN = re.compile(
     re.MULTILINE,
 )
 PHASE_STATUS_PATTERN = re.compile(r"·[ \t]*status:[ \t]*(?P<status>todo|done)\b")
-# `### Phase 12 Review` sits at the same heading level as a phase but is a
-# section inside one. A real phase heading always names a title after an
-# em-dash separator.
-PHASE_TITLE_PATTERN = re.compile(r"^[ \t]*[—–-][ \t]*\S")
+# `### Phase 12 Review` is a section within a phase.
+# A phase heading needs a status marker or a separator followed by a title.
+PHASE_TITLE_SEPARATOR = re.compile(r"^[ \t]*(?:(?P<dash>[—–-])|:)[ \t]*")
+PHASE_TITLE_PATTERN = re.compile(rf"{PHASE_TITLE_SEPARATOR.pattern}\S")
+MARKDOWN_FENCE_PATTERN = re.compile(
+    r"""
+    ^ (?P<fence>(?P<marker>[`~])(?P=marker){2,})(?!(?P=marker))
+      (?:(?<=~)[^\n]*|[^`\n]*)\n
+    .*?
+    ^ [ ]{0,3}(?P=fence)(?P=marker)*[ \t]*$
+    """,
+    re.MULTILINE | re.DOTALL | re.VERBOSE,
+)
 
 
 class PlanPhase(TypedDict):
@@ -186,6 +195,11 @@ def plan_member(plan_path: Path, *, resolver: session_staff.RowResolver | None =
     return resolver.member_by_folder(remote.local_machine(), plan_path.expanduser().resolve().parent)
 
 
+def _fenced_ranges(text: str) -> list[range]:
+    """Return the offsets of closed fences that start at column zero."""
+    return [range(match.start(), match.end()) for match in MARKDOWN_FENCE_PATTERN.finditer(text)]
+
+
 def plan_phase_details(plan_path: Path) -> tuple[list[PlanPhase], list[str]]:
     """Read phase headings and their recorded waits from one plan read."""
     snapshot = _history_snapshot.get()
@@ -195,29 +209,34 @@ def plan_phase_details(plan_path: Path) -> tuple[list[PlanPhase], list[str]]:
     phases: list[PlanPhase] = []
     seen: set[str] = set()
     duplicates: list[str] = []
-    headings = [match for match in PHASE_HEADING_PATTERN.finditer(text)
-                if PHASE_STATUS_PATTERN.search(match.group("rest")) or PHASE_TITLE_PATTERN.match(match.group("rest"))]
+    fenced_ranges = _fenced_ranges(text)
+    headings = [
+        match for match in PHASE_HEADING_PATTERN.finditer(text)
+        if not any(match.start() in fence for fence in fenced_ranges)
+        and (PHASE_STATUS_PATTERN.search(match["rest"]) or PHASE_TITLE_PATTERN.match(match["rest"]))
+    ]
     for index, match in enumerate(headings):
         rest = match.group("rest")
         status_match = PHASE_STATUS_PATTERN.search(rest)
-        # `### Phase 12 Review` and its like are sections, not phases.
-        if status_match is None and not PHASE_TITLE_PATTERN.match(rest):
-            continue
         identifier = match.group("id")
         if identifier in seen:
             duplicates.append(identifier)
             continue
         seen.add(identifier)
         title_text = rest if status_match is None else rest[: status_match.start()]
-        title_text = re.sub(r"^[ \t]*[—–-][ \t]*", "", title_text, count=1)
+        separator = PHASE_TITLE_SEPARATOR.match(title_text)
+        if separator is not None:
+            title_text = title_text[separator.end():]
         title = re.sub(
             r"[ \t]+\((?:commit[ \t]+)?(?:`[0-9a-fA-F]{7,40}`|[0-9a-fA-F]{7,40})\)[ \t]*$",
             "",
             title_text,
         ).strip()
-        # No status marker means the phase was shrunk into its as-built record,
-        # which only happens after the phase completed.
-        done = status_match is None or status_match.group("status") == "done"
+        # An as-built heading has a dash and no status marker.
+        if status_match is None:
+            done = separator is not None and separator["dash"] is not None
+        else:
+            done = status_match["status"] == "done"
         phase = PlanPhase(id=identifier, title=title, done=done)
         section = text[match.end():headings[index + 1].start() if index + 1 < len(headings) else len(text)]
         waits = re.search(r"(?im)^[ \t]*(?:[-*][ \t]+)?\*\*Waits for:\*\*[ \t]*(.+)$", section)
