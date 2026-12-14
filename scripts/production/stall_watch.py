@@ -23,8 +23,7 @@ import signal
 import subprocess
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from datetime import time as clock
@@ -1549,6 +1548,23 @@ class CheckpointRecipient(NamedTuple):
     zone: ZoneInfo
 
 
+def checkpoint_routes(deadline: float) -> dict[staff.StaffId, CheckpointRecipient]:
+    record = staff.snapshot()
+    runners = showrunners.registered_showrunners(deadline=deadline, membership=record)
+    identities = {row.name: row.id for row in record.find(kind="showrunner")}
+    recipients: dict[staff.StaffId, CheckpointRecipient] = {}
+    for configured in runners:
+        identity = identities.get(configured["name"])
+        route = _showrunner_route(configured, record) or configured.get("address", "")
+        if identity is None or not route:
+            continue
+        try:
+            recipients[identity] = CheckpointRecipient(route, ZoneInfo(configured["zone"]))
+        except (KeyError, ValueError):
+            continue
+    return recipients
+
+
 def checkpoint_diagnostic(reason: str) -> None:
     print("stall-watch: checkpoint: " + " ".join(reason.split()), file=sys.stderr)
 
@@ -1817,13 +1833,11 @@ def send_checkpoints(pending: list[checkpoint_store.Checkpoint], recipients: dic
                 checkpoint_diagnostic(str(error))
 
 
-def start_checkpoint_pass(recipients: dict[staff.StaffId, CheckpointRecipient], now: float, *,
-                          inspection_deadline: float, deadline: float) -> subprocess.Popen[str] | None:
+def start_checkpoint_pass(now: float, *, inspection_deadline: float,
+                          deadline: float) -> subprocess.Popen[str] | None:
     if time.monotonic() >= inspection_deadline:
         return None
-    request = json.dumps({"recipients": {identity: (recipient.route, recipient.zone.key)
-                                         for identity, recipient in recipients.items()},
-                          "now": now, "inspection_deadline": inspection_deadline,
+    request = json.dumps({"now": now, "inspection_deadline": inspection_deadline,
                           "deadline": deadline}, allow_nan=False)
     return subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "checkpoint-pass", request],
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
@@ -1856,53 +1870,56 @@ def finish_checkpoint_pass(process: subprocess.Popen[str], work_deadline: float,
         print(result.stderr, file=sys.stderr, end="")
 
 
-@contextmanager
-def run_checkpoint_pass(recipients: dict[staff.StaffId, CheckpointRecipient], now: float, *,
-                        inspection_deadline: float, deadline: float, cleanup_seconds: float) -> Generator[None]:
-    """Stop the checkpoint process group at the pass deadline."""
+def run_checkpoint_pass(now: float, *,
+                        inspection_deadline: float, deadline: float, cleanup_seconds: float) -> None:
+    """Stop the checkpoint process group at its deadline."""
     work_deadline = deadline - cleanup_seconds
-    with ExitStack() as stack:
-        process = None
-        try:
-            process = start_checkpoint_pass(recipients, now, inspection_deadline=min(inspection_deadline, work_deadline),
-                                            deadline=work_deadline)
-            if process is not None:
-                supervisor = stack.enter_context(ThreadPoolExecutor(max_workers=1))
-                _ = supervisor.submit(finish_checkpoint_pass, process, work_deadline, deadline)
-        except Exception as error:
-            if process is None:
-                checkpoint_diagnostic(str(error))
-            else:
-                checkpoint_process_error(process, deadline, error)
-        yield
+    try:
+        process = start_checkpoint_pass(now, inspection_deadline=min(inspection_deadline, work_deadline),
+                                        deadline=work_deadline)
+    except Exception as error:
+        checkpoint_diagnostic(str(error))
+        return
+    if process is not None:
+        finish_checkpoint_pass(process, work_deadline, deadline)
 
 
 def checkpoint_pass(payload: str) -> None:
     try:
         stall_minutes = showrunners.load_settings()["stall_minutes"]
         request = cast(dict[str, object], json.loads(payload))
-        routes = cast(dict[str, tuple[str, str]], request["recipients"])
-        recipients = {staff.StaffId(identity): CheckpointRecipient(route, ZoneInfo(zone))
-                      for identity, (route, zone) in routes.items()}
         now = finite_timestamp(request["now"])
         pending = checkpoint_deliveries(now, finite_timestamp(stall_minutes),
                                         deadline=finite_timestamp(request["inspection_deadline"]))
-        send_checkpoints(pending, recipients, now, deadline=finite_timestamp(request["deadline"]))
+        if pending:
+            deadline = finite_timestamp(request["deadline"])
+            if (began := time.monotonic()) < deadline:
+                recipients = checkpoint_routes((began + deadline) / 2)
+                send_checkpoints(pending, recipients, now, deadline=deadline)
     except Exception as error:
         checkpoint_diagnostic(str(error))
 
+
 def tick(now: float, *, deadline: float = math.inf) -> int:
     with herdr.pane_snapshot() as read_panes:
-        return watch_pass(now, deadline=deadline, read_panes=read_panes)
+        return _watch_pass(now, deadline=deadline, read_panes=read_panes)
 
 
-def watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list[herdr.PaneIdentity]]) -> int:
-    with ExitStack() as checkpoint_pass:
-        return _watch_pass(now, deadline=deadline, read_panes=read_panes, checkpoint_monitor=checkpoint_pass)
+def checkpoint_tick(now: float, *, deadline: float) -> None:
+    try:
+        from scripts.production.update_registration import STALL_WATCH_INTERVAL_MINUTES
+
+        began = time.monotonic()
+        end = min(deadline, began + STALL_WATCH_INTERVAL_MINUTES * 60)
+        if end > began:
+            cleanup = sender_limit(tunables.read("stall_watch"), "sender_cleanup_seconds").value
+            run_checkpoint_pass(now, inspection_deadline=(began + end - cleanup) / 2,
+                                deadline=end, cleanup_seconds=cleanup)
+    except Exception as error:
+        checkpoint_diagnostic(str(error))
 
 
-def _watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list[herdr.PaneIdentity]],
-                checkpoint_monitor: ExitStack) -> int:
+def _watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list[herdr.PaneIdentity]]) -> int:
     deadline = min(deadline, time.monotonic() + 110)
     PROMPT_WARNINGS.clear()
     pending = reconcile_prompts()
@@ -1915,8 +1932,7 @@ def _watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list
     except (OSError, ValueError) as error:
         print(f"stall-watch: using zero prompt grace: {error}", file=sys.stderr)
         grace = 0
-    checkpoint_deadline = deadline - delivery_reserve_seconds()
-    inspection_deadline = (time.monotonic() + checkpoint_deadline) / 2
+    inspection_deadline = deadline - delivery_reserve_seconds()
     sender = sender_configuration()
     rows = processes(deadline=inspection_deadline, limits=sender.limits)
     snapshot_failed = isinstance(rows, ProcessSnapshotFailure)
@@ -1925,7 +1941,6 @@ def _watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list
     runners = showrunners.ShowrunnerDiscovery()
     record = staff.StaffSnapshot(())
     work: list[PaneInspection | ShowrunnerPromptInspection] = []
-    checkpoint_recipients: dict[staff.StaffId, CheckpointRecipient] = {}
     try:
         record = staff.snapshot()
         for row in record.find(kind="unit"):
@@ -1946,23 +1961,17 @@ def _watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list
     else:
         showrunner_names = tuple(member.name for member in record.find(kind="showrunner")
                                  if not isinstance(member.worktree, staff.RemovedWorktree))
-        showrunner_ids = {member.name: member.id for member in record.find(kind="showrunner")}
         sibling_names_by_parent: dict[staff.ReportsTo | staff.StaffRoot, dict[staff.StaffId, str]] = {}
         runners = showrunners.registered_showrunners(deadline=inspection_deadline, membership=record)
         for configured in runners:
             # A showrunner that is not running has no one to tell: its units are not watched.
             showrunner_socket = _showrunner_route(configured, record)
-            checkpoint_route = showrunner_socket or configured.get("address", "")
-            if not checkpoint_route:
+            if not showrunner_socket:
                 continue
             try:
                 zone = ZoneInfo(configured["zone"])
             except (KeyError, ValueError):
                 print(f"stall-watch: invalid zone for {configured['name']}: {configured['zone']}", file=sys.stderr)
-                continue
-            if (identity := showrunner_ids.get(configured["name"])) is not None:
-                checkpoint_recipients[identity] = CheckpointRecipient(checkpoint_route, zone)
-            if not showrunner_socket:
                 continue
             try:
                 production_name = configured["name"]
@@ -2017,9 +2026,6 @@ def _watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list
             except (OSError, UnicodeError, ValueError) as error:
                 print(f"stall-watch: {configured['name']}: its units are not watched: {error}", file=sys.stderr)
                 continue
-    checkpoint_monitor.enter_context(run_checkpoint_pass(
-        checkpoint_recipients, now, inspection_deadline=checkpoint_deadline,
-        deadline=deadline, cleanup_seconds=sender.limits.cleanup_seconds))
     runs = unit_lookup.HeldRunLookup(record=record)
     pane_worker_parents = tuple(item.row for item in work if isinstance(item, PaneInspection))
     busy_pane_workers: PaneWorkersUnread | BusyPaneWorkerParents = PaneWorkersUnread()
@@ -2276,8 +2282,9 @@ def main() -> int:
         began = time.monotonic()
         now = float(os.environ.get("STALL_WATCH_NOW_EPOCH") or time.time())
         exit_code = tick(now, deadline=began + 110)
-        # The pass also reminds the owner of each permission case still open after 30 minutes.
         rca.remind(datetime.fromtimestamp(now, ZoneInfo("UTC")), deadline=began + 110)
+        # Leave time for the notifier's 120-second watchdog.
+        checkpoint_tick(now, deadline=began + 118)
     return exit_code
 
 

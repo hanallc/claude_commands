@@ -1040,10 +1040,9 @@ raise SystemExit(stall_watch.main())
         with (mock.patch.dict(os.environ, self.environment), redirect_stderr(errors),
               mock.patch.object(checkpoint_store, "read_all",
                                 side_effect=AssertionError("The parent read the checkpoint files.")),
-              mock.patch.object(subprocess, "Popen", side_effect=start),
-              stall_watch.run_checkpoint_pass({}, START, inspection_deadline=began + 3,
-                                             deadline=deadline, cleanup_seconds=1)):
-            pass
+              mock.patch.object(subprocess, "Popen", side_effect=start)):
+            stall_watch.run_checkpoint_pass(START, inspection_deadline=began + 3,
+                                            deadline=deadline, cleanup_seconds=1)
         child, = processes
         self.assertTrue(marker.exists(), errors.getvalue())
         self.assertEqual(child.returncode, -signal.SIGKILL)
@@ -1078,33 +1077,43 @@ raise SystemExit(stall_watch.main())
             self.assertEqual(attempts[2:], [order[2], order[0]])
 
         pane_deadlines: list[float] = []
-        after_panes = False
+        elapsed = 0.0
         processes = stall_watch.processes
+        send_all = stall_watch.send_all
 
         def snapshot(*, deadline: float, limits: stall_watch.SenderLimits) -> object:
             pane_deadlines.append(deadline)
             return processes(deadline=deadline, limits=limits)
 
-        def end_pane_budget(_work: object) -> list[stall_watch.PaneInspection]:
-            nonlocal after_panes
-            start.assert_called_once()
-            after_panes = True
+        def exhaust_inspection(_work: object) -> list[stall_watch.PaneInspection]:
+            nonlocal elapsed
+            start.assert_not_called()
+            elapsed = pane_deadlines[0]
             return []
 
-        def clock_now() -> float:
-            return pane_deadlines[0] if after_panes else wall_monotonic()
+        def exhaust_delivery(pending: list[stall_watch.Delivery], at: float, *,
+                             deadline: float, limits: stall_watch.SenderLimits) -> None:
+            nonlocal elapsed
+            start.assert_not_called()
+            self.assertEqual(deadline, 110)
+            send_all(pending, at, deadline=deadline, limits=limits)
+            elapsed = deadline
 
-        with (mock.patch.object(time, "monotonic", side_effect=clock_now),
+        with (mock.patch.object(time, "monotonic", side_effect=lambda: elapsed),
+              mock.patch.object(showrunners, "monotonic", side_effect=lambda: elapsed),
               mock.patch.object(stall_watch, "processes", side_effect=snapshot),
-              mock.patch.object(stall_watch, "inspection_order", side_effect=end_pane_budget),
+              mock.patch.object(stall_watch, "inspection_order", side_effect=exhaust_inspection),
+              mock.patch.object(stall_watch, "send_all", side_effect=exhaust_delivery),
               mock.patch.object(stranded_checkpoints, "known_tips", return_value=(record.commit,)),
               mock.patch.object(stranded_checkpoints, "refresh_main"),
               mock.patch.object(stranded_checkpoints, "contains", return_value=False),
               mock.patch.object(stall_watch, "start_checkpoint_pass", wraps=stall_watch.start_checkpoint_pass) as start):
             result = self.tick(START + 180)
             self.assertEqual(result.returncode, 0, result.stderr)
-        pane_deadline, = pane_deadlines
-        self.assertGreater(cast(float, start.call_args.kwargs["inspection_deadline"]), pane_deadline)
+        self.assertEqual(pane_deadlines, [100])
+        start.assert_called_once()
+        self.assertGreater(cast(float, start.call_args.kwargs["inspection_deadline"]), elapsed)
+        self.assertLess(cast(float, start.call_args.kwargs["deadline"]), 120)
         self.assertEqual(len(self.sent()), 1)
 
     def test_checkpoint_ignores_an_unreadable_foreign_batch(self) -> None:

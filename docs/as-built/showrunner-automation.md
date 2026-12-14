@@ -1598,7 +1598,8 @@ A successful void repair or a checkpoint for the same unit, phase, and commit cl
 `drop-phase` removes local checkpoint files for the phase that are no newer than the drop.
 
 Each stall-watch tick reads the checkpoint files on its machine.
-The child process starts before pane inspection and has its own share of the inspection time.
+The child process starts after pane alerts and RCA reminders.
+It has a separate deadline that leaves time before the notifier watchdog.
 It limits the time for each repository check and resumes after the last attempt on the next tick.
 A checkpoint must exceed `stall_minutes` at two consecutive ticks before it needs a fetch.
 The watcher follows the local move journal to resolve the repository path.
