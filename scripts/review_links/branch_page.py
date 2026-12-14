@@ -25,7 +25,7 @@ from scripts.direct import plan_history
 from scripts.agents import remote
 from scripts.lib import atomic_file, file_lock, origin_deletion, unit_runs
 from scripts.production import session_staff, staff
-from scripts.production.development_roles import base_kind, is_test_kind
+from scripts.production.development_roles import is_test_kind
 from scripts.production.production_doc import Refusal
 from scripts.review_links import change_page, console_theme, page_frame, review_link
 from scripts.review_links import staff_names
@@ -169,6 +169,7 @@ class LatestUnitBranch:
 class UnitBranchEvidence:
     units: dict[str, str]
     latest_by_owner: dict[staff.StaffId, LatestUnitBranch]
+    test_branches: set[str]
 
 
 class RepositoryScope:
@@ -228,6 +229,7 @@ def recorded_branches(roots: tuple[Path, ...], resolver: session_staff.RowResolv
     branches: dict[str, str] = {}
     branch_started: dict[str, float] = {}
     latest: dict[staff.StaffId, LatestUnitBranch] = {}
+    test_branches: set[str] = set()
     for root in roots:
         for path in sorted((root / "runs").glob("*.jsonl")):
             event = plan_history.run_started_event(path)
@@ -248,7 +250,7 @@ def recorded_branches(roots: tuple[Path, ...], resolver: session_staff.RowResolv
             started = float(stamp) if isinstance(stamp, (int, float)) else 0.0
             if owner.id not in latest or started > latest[owner.id].started_at:
                 latest[owner.id] = LatestUnitBranch(started, branch)
-            if base_kind(owner.kind) != "unit" or staff.worktree_machine(owner) != "natedev":
+            if owner.kind not in ("unit", "test_unit") or staff.worktree_machine(owner) != "natedev":
                 continue
             directory = event.get("working_dir", event.get("worktree", ""))
             if isinstance(directory, str) and Path(directory).is_absolute():
@@ -259,11 +261,14 @@ def recorded_branches(roots: tuple[Path, ...], resolver: session_staff.RowResolv
                 continue
             if not scope.contains(worktree):
                 continue
+            if owner.kind == "test_unit":
+                test_branches.add(branch)
+                continue
             if branch in branch_started and started <= branch_started[branch]:
                 continue
             branches[branch] = owner.name
             branch_started[branch] = started
-    for row in record.find(kind="unit"):
+    for row in (*record.find(kind="unit"), *record.find(kind="test_unit")):
         tree = resolver.unit_worktree(row)
         if not isinstance(tree, staff.RemovedWorktree) or tree.machine != "natedev":
             continue
@@ -273,8 +278,11 @@ def recorded_branches(roots: tuple[Path, ...], resolver: session_staff.RowResolv
         parent = record.parent_of(row)
         if scope.contains(tree.path) or (not tree.path.exists() and parent is not None
                                          and parent.id in repository_owners):
-            branches[branch.name] = row.name
-    return UnitBranchEvidence(branches, latest)
+            if row.kind == "test_unit":
+                test_branches.add(branch.name)
+            else:
+                branches[branch.name] = row.name
+    return UnitBranchEvidence(branches, latest, test_branches)
 
 
 @dataclass(frozen=True)
@@ -357,10 +365,11 @@ def list_branches(repository: Path, record: staff.StaffSnapshot,
     resolver = session_staff.RowResolver(record)
     protected, repository_owners = production_branches(resolver, scope)
     recorded = recorded_branches(roots, resolver, scope, repository_owners)
+    protected.update(recorded.test_branches - recorded.units.keys())
     active_branches: dict[str, ActiveUnitBranch] = {}
     for row in record.rows:
         # A producer's worktree is its launch folder; it holds no branch of this repository.
-        if base_kind(row.kind) != "producer" and isinstance(row.worktree, staff.PresentWorktree):
+        if row.kind not in ("producer", "test_producer") and isinstance(row.worktree, staff.PresentWorktree):
             tree = row.worktree
             if tree.machine == "natedev" and tree.path in scope.registered:
                 active_branch = scope.registered[tree.path]
@@ -373,7 +382,8 @@ def list_branches(repository: Path, record: staff.StaffSnapshot,
                 else:
                     active_branch = branch.name
             protected.add(active_branch)
-            active_branches[row.name] = ActiveUnitBranch(active_branch)
+            if not is_test_kind(row.kind):
+                active_branches[row.name] = ActiveUnitBranch(active_branch)
     heads = {ref.removeprefix("refs/heads/"): tip for line in
              git_text(repository, "ls-remote", "--heads", "origin").splitlines()
              for tip, ref in [line.split()]}

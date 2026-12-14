@@ -1592,9 +1592,9 @@ def _move_form_document_jobs(reading: accounts.StatusReading, record: staff.Staf
         }
         for identity, state in (observed_workers | test_states | live_states).items():
             member = record.by_current_session(identity)
-            if member is None or development_roles.base_kind(member.kind) != "worker":
+            if member is None or member.kind not in ("worker", "test_worker"):
                 continue
-            test_worker = development_roles.is_test_kind(member.kind)
+            test_worker = member.kind == "test_worker"
             if not test_worker and identity not in live_states:
                 continue
             names[folder, identity] = member.name
@@ -1608,8 +1608,9 @@ def _move_form_document_jobs(reading: accounts.StatusReading, record: staff.Staf
                 role = member.role.value.removeprefix("astra-")
                 if role == "designer" or role == "reviewer":
                     jobs[identity] = accounts.DocumentJobSession(role, member.name)
-            if test_worker and identity not in jobs:
+            if test_worker:
                 test_states[identity] = state
+                _ = worker_states.pop(identity, None)
             else:
                 worker_states[identity] = state
                 _ = test_states.pop(identity, None)

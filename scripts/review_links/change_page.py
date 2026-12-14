@@ -2437,7 +2437,8 @@ def filing_words_heading(heading: str, filing: new_item_dialog.CommandFiling | n
 
 
 def question_html(question: NoQuestion | OpenQuestion | AnsweredQuestion, *, failed: bool = False,
-                  names: staff_names.StaffNames | None = None) -> str:
+                  names: staff_names.StaffNames | None = None,
+                  showrunner: Literal["showrunner", "test_showrunner"] = "showrunner") -> str:
     if isinstance(question, NoQuestion):
         return ""
     feedback = isinstance(question, (OpenFeedback, CompletedFeedback))
@@ -2445,16 +2446,17 @@ def question_html(question: NoQuestion | OpenQuestion | AnsweredQuestion, *, fai
     if isinstance(question, AnsweredQuestion):
         if feedback:
             names = names if names is not None else staff_names.StaffNames(staff.StaffSnapshot(()))
-            label = 'Showrunner:'
+            label = 'Showrunner:' if showrunner == "showrunner" else 'test_showrunner:'
             answer = review_html(label + ' ' + question.answer)
             prefix = '<p>' + label
             if answer.startswith(prefix):
-                answer = '<p>' + names.role_label('showrunner', label) + answer[len(prefix):]
+                answer = '<p>' + names.role_label(showrunner, label) + answer[len(prefix):]
             content += answer
         else:
             content += '<h2>Answer</h2>' + review_html(question.answer)
     elif not failed:
-        content += '<p>The showrunner will act on this</p>' if feedback else '<p>The showrunner will answer this</p>'
+        action = "act on" if feedback else "answer"
+        content += f'<p>The {showrunner} will {action} this</p>'
     return content + question_failure_html(failed)
 
 
@@ -2518,7 +2520,16 @@ def list_routing(snapshots: dict[Path, change_review.ReviewListSnapshot]) -> cha
 def render(page: ReviewPage, delivery: DeliveryStatus, notice: AnswerNotice = NO_ANSWER_NOTICE, *,
            delivery_attempt: str = "", delivery_row: str = "") -> bytes:
     feedback_rows = conf.read("review_links").whole("feedback_rows")
-    names = staff_names.StaffNames(staff.StaffSnapshot(()))
+    names = staff_names.read()
+    if isinstance(page, AssignedReviewPage):
+        recipients = page.owner.showrunner_recipients
+    else:
+        machine = remote.local_machine()
+        runners = (*names.members.find(kind="showrunner"), *names.members.find(kind="test_showrunner"))
+        owner = next((row for row in runners if isinstance(row.doc, (staff.LiveDoc, staff.WrappedDoc))
+                      and row.doc.machine == machine and row.doc.path == page.production), None)
+        recipients = (owner.id,) if owner is not None else ()
+    showrunner = names.showrunner_kind(recipients)
     sections: list[str] = []
     saved = False
     for row in shown_rows(page):
@@ -2545,7 +2556,7 @@ def render(page: ReviewPage, delivery: DeliveryStatus, notice: AnswerNotice = NO
         content = f'''{alert}
 <h1>{html.escape(row["Change"])}</h1>
 <h2>{proof_title}</h2>{review_html(row[change_review.CHECK])}
-{question_html(question, failed=failed, names=names)}{answer}
+{question_html(question, failed=failed, names=names, showrunner=showrunner)}{answer}
 {change_details(row, validating=slots.validation_requested)}'''
         sections.append(f'<section id="{row_id}" data-change-card>' + change_content(row, content) + '</section>')
     if notice.reason and not notice.row:

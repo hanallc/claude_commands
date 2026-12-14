@@ -858,10 +858,10 @@ def unit_match(selector: UnitMember | ObservedUnit, record: staff.StaffSnapshot,
         reference = reference.unit
     if isinstance(reference, StoredReference):
         row = record.by_member_reference(reference.id)
-        matches = [row] if row is not None and base_kind(row.kind) == "unit" else []
+        matches = [row] if row is not None and row.kind in ("unit", "test_unit") else []
     elif isinstance(reference, LiveSession):
         row = record.by_current_session(reference.id)
-        matches = [row] if row is not None and base_kind(row.kind) == "unit" else []
+        matches = [row] if row is not None and row.kind in ("unit", "test_unit") else []
     elif isinstance(reference, UnitExclusion):
         units = record.find(kind="unit")
         matches = [row for row in units if str(row.id) == reference.value]
@@ -873,7 +873,14 @@ def unit_match(selector: UnitMember | ObservedUnit, record: staff.StaffSnapshot,
     else:
         from scripts.production import unit_names
 
-        matches = [row for row in record.rows if base_kind(row.kind) == "unit" and row.name == unit_names.name(selector.unit)]
+        name = unit_names.name(selector.unit)
+        named = [row for row in record.rows if row.name == name]
+        if isinstance(parent, RequiredParent):
+            kind = "test_unit" if parent.row.kind == "test_showrunner" else "unit"
+            matches = [row for row in named if row.kind == kind]
+        else:
+            matches = ([row for row in named if row.kind == "unit"]
+                       or [row for row in named if row.kind == "test_unit"])
     if isinstance(selector, UnitMember):
         matches = [row for row in matches if isinstance(parent, RequiredParent) and row.parent == staff.ReportsTo(parent.row.id)]
     if len(matches) > 1:
@@ -909,7 +916,8 @@ class MemberSources:
             if isinstance(parent, NoSuchMember):
                 return NoSuchMember(selector)
             return unit_match(selector, record, parent=RequiredParent(parent.row))
-        row = next((row for row in record.rows if base_kind(row.kind) == "showrunner" and row.name == selector.name), None)
+        row = next((row for kind in ("showrunner", "test_showrunner") for row in record.rows
+                    if row.kind == kind and row.name == selector.name), None)
         return MemberFound(row) if row is not None else NoSuchMember(selector)
 
 

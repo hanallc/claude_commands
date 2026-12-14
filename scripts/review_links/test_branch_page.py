@@ -377,6 +377,27 @@ class BranchPageTests(unittest.TestCase):
         self.assertEqual(body.count(prefix), 2)
         self.assertIn(prefix + ' nate — not active', body)
 
+    def test_merged_test_unit_branches_stay_out_of_the_deletion_page(self) -> None:
+        with scratch_branches() as fixture:
+            tree = fixture.root / "test-tree"
+            _ = fixture.command("worktree", "add", str(tree), "TEST-no-unit")
+            record = staff.snapshot()
+            unit = next(row for row in record.rows if row.name == "TEST-live")
+            test = replace(unit, id=staff.StaffId(str(uuid4())), kind="test_unit",
+                           current_session=staff.StaffId(str(uuid4())),
+                           worktree=staff.PresentWorktree("natedev", tree))
+            event = {"event_type": "run_started", "skill": "unit-history", "branch": "TEST-foreign-unit",
+                     "working_dir": str(tree), "owner_staff_id": test.id, "run_started_at": 100}
+            _ = (fixture.history / "runs" / f"{test.id}.jsonl").write_text(json.dumps(event) + "\n", encoding="utf-8")
+            listing = branch_page.list_branches(fixture.repository, replace(record, rows=(*record.rows, test)),
+                                                (fixture.history,))
+            page = branch_page.BranchPage(fixture.repository, listing.rows, "token", fixture.publisher, fixture.root)
+            form = BranchForm()
+            form.feed(branch_page.render(page).decode())
+            self.assertIn("TEST-merged", form.offered)
+            self.assertNotIn("TEST-no-unit", form.offered)
+            self.assertNotIn("TEST-foreign-unit", form.offered)
+
     def test_lists_only_merged_recorded_natedev_unit_branches_and_checks_each_row(self) -> None:
         for live_directory in ("present", "missing", "pruned", "newest-run", "unrecorded", "remote-main", "enrolled"):
             with self.subTest(live_directory=live_directory), scratch_branches() as fixture:

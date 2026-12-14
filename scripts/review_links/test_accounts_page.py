@@ -806,7 +806,7 @@ class AccountsPageTests(unittest.TestCase):
             self.test_dialog_posts_save_clear_and_hand_move_through_the_accounts_route.__name__,
             self.test_shared_move_form_previews_and_submits_accounts_and_profiles.__name__,
             self.test_live_astra_designer_appears_in_the_move_form_designer_column.__name__,
-            self.test_move_form_classifies_live_workers_with_an_unreadable_claude_registry.__name__,
+            self.test_move_form_separates_test_jobs_with_an_unreadable_claude_registry.__name__,
             self.test_accounts_move_form_keeps_a_test_worker_out_of_the_live_workers_line.__name__,
             self.test_document_jobs_show_local_counts_and_names_independently_of_the_peer.__name__,
             self.test_served_profile_dialog_uses_the_shared_account_frame.__name__,
@@ -7255,7 +7255,7 @@ window.fetch=async(path,options)=>{
         self.assertNotIn('id="model-count-gpt-6.2-astra-xhigh-workers"', markup)
         self.assertNotIn(stale.name, markup)
 
-    def test_move_form_classifies_live_workers_with_an_unreadable_claude_registry(self) -> None:
+    def test_move_form_separates_test_jobs_with_an_unreadable_claude_registry(self) -> None:
         director = staff.StaffRow(staff.StaffId(str(uuid4())), "unit", "fixture-director", staff.StaffRoot(),
                                   current_session=staff.StaffId(str(uuid4())), unit_type=staff.UnitDetails("direct"))
         workers = tuple(staff.StaffRow(staff.StaffId(str(uuid4())), "worker", f"fixture-{role}",
@@ -7275,13 +7275,17 @@ window.fetch=async(path,options)=>{
         with (patch.object(accounts, "read_status", return_value=reading),
               patch.object(quota_state, "no_worker_mode", return_value=False)):
             markup = accounts_page.page(document_jobs=staff.StaffSnapshot((director, *workers, test_worker)), serve_move_form=True).decode()
+        roles = re.search(r'<table\b[^>]* aria-label="Roles">.*?</table>', markup, re.S)
+        models = re.search(r'<table\b[^>]* aria-label="Models">.*?</table>', markup, re.S)
+        assert roles is not None and models is not None
+        rows = cast(list[str], re.findall(r'<tr\b[^>]*>.*?</tr>', roles[0], re.S))
+        test_row, = [line for line in rows if 'aria-label="test_worker busy sessions' in line]
+        self.assertIn('id="role-count-test_worker-busy" tabindex="0" aria-label="1: claude1: 1"', test_row)
+        self.assertNotIn(test_worker.name, models[0])
         for role in ("designer", "reviewer"):
             with self.subTest(role=role):
-                self.assertIn(f'data-model-sort="{role}"', markup)
-                count = 2 if role == "designer" else 1
-                self.assertIn(f'aria-label="{count}:', markup)
-                self.assertIn(f"fixture-astra-{role}", markup)
-        self.assertIn(f"fixture-astra-designer, {test_worker.name}", markup)
+                self.assertIn(f'data-model-sort="{role}"', models[0])
+                self.assertIn(f'aria-label="1: fixture-astra-{role}"', models[0])
 
     def test_document_jobs_show_local_counts_and_names_independently_of_the_peer(self) -> None:
         models = Path(os.environ["MODELS_CONFIG_FILE"])
@@ -7515,7 +7519,11 @@ window.fetch=async(path,options)=>{
         self.assertNotIn('<section class="card role-profiles"', live)
         self.assertIn('<section class="card role-profiles"', move_form)
         expected_move_form = render(without_peer, capacity=True, document_jobs=replace(
-            observed, counts={**observed.counts, (folder, "test_worker"): completed_states},
+            observed, counts={
+                (folder, "workers"): observed.counts[folder, "workers"],
+                (folder, "test_worker"): {designer.current_session: "busy", reviewer.current_session: "paused",
+                                           **completed_states},
+            },
             document_workers={**observed.document_workers,
                 finished.current_session: accounts.DocumentJobSession("designer", finished.name),
                 unbound.current_session: accounts.DocumentJobSession("reviewer", unbound.name),

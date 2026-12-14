@@ -1642,7 +1642,7 @@ def _current_owner_entries(entries: list[RosterEntry], membership: staff.StaffSn
             current.append(entry)
             continue
         if row.kind in TEST_KINDS:
-            entry = replace(entry, role=row.kind, name=row.name)
+            entry = replace(entry, role=row.kind, name=row.name, showrunner=NoShowrunner(), director=NoDirector())
         match staff.resolve_owner(membership, row.id):
             case staff.LegacyOwner():
                 parent = membership.parent_of(row)

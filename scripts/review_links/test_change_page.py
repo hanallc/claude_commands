@@ -52,7 +52,7 @@ from scripts.production.cli_fixture import invoke_cli, process_boundary, process
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, production_staff_record
 from scripts.feature_log import feature_log
 from scripts.review_links import change_browser, change_page, serve, image_store, page_frame, review_events, review_link
-from scripts.review_links import answer_sources, list_page
+from scripts.review_links import answer_sources, list_page, staff_names
 from scripts.review_links import new_item_dialog, question_path, question_record, reply_tokens, review_actions, review_items, review_page, review_submissions
 from scripts.review_links.server_test_support import started_review_server
 from scripts.rebuild import need
@@ -494,6 +494,30 @@ class ReviewTextTests(unittest.TestCase):
                              '<p>Steps:</p><h2>Items</h2><ol class="question-items"><li>open</li><li>close</li></ol>')
 
 class ChangePageTests(unittest.TestCase):
+    def test_change_pages_use_the_test_showrunner_kind_in_feedback(self) -> None:
+        self.set_up_review(changes=1)
+        record = staff.snapshot()
+        owner = record.by_id(self.showrunner_id)
+        assert owner is not None
+        members = replace(record, rows=tuple(replace(row, kind="test_showrunner") if row == owner else row
+                                             for row in record.rows))
+        route = change_routing.ShowrunnerOwnChange(owner.id, owner.name)
+        page = change_page.AssignedReviewPage(self.review_list, self.production, ("C1",), "test-form", route)
+        status = change_page.DeliveryStatus(self.root)
+        row = change_page.answer_row(page, "C1")
+        question = change_page.CompletedFeedback("test-feedback", "Check the result.", "Check passed.")
+        with status.locked():
+            slots = replace(status.slots(page, "C1"), question=question)
+            status.write_slots(page, "C1", slots)
+        with patch.object(staff, "snapshot", return_value=members):
+            standalone_page = change_page.ReviewPage(self.review_list, self.production, ("C1",), "test-form")
+            standalone = change_page.render(standalone_page, status).decode()
+            browser = change_browser.section(change_browser.WaitingChange("test/C1", owner.name, page, row, slots),
+                                             2, names=staff_names.StaffNames(members))
+        for body in (standalone, browser):
+            self.assertIn("test_showrunner: Check passed.", body)
+            self.assertNotIn("Showrunner: Check passed.", body)
+
     def test_legacy_question_sources_have_role_colors_and_free_names_stay_plain(self) -> None:
         key = self.file_user_question("Read this result?", asker=self.unit)
         body = self.browser("questions")[2]

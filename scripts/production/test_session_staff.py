@@ -28,6 +28,26 @@ from scripts.herdr.test_herdr import codex_foreground_cases
 
 
 class StatusDiscoveryTests(StaffTestCase):
+    def test_names_select_live_rows_before_test_rows_with_the_same_names(self) -> None:
+        showrunner = fixture_member("showrunner", name="show")
+        unit = fixture_member("unit", name="unit", parent=showrunner.id)
+        test_showrunner = replace(showrunner, id=staff.StaffId("test-show"), kind="test_showrunner",
+                                  current_session=staff.StaffId("test-show-session"))
+        test_unit = replace(unit, id=staff.StaffId("test-unit"), kind="test_unit",
+                            current_session=staff.StaffId("test-unit-session"), parent=staff.ReportsTo(test_showrunner.id))
+        members = staff.StaffSnapshot((test_showrunner, test_unit, showrunner, unit))
+        sources = labels.MemberSources(())
+        unit_name = labels.ObservedUnit(unit.name)
+        self.assertEqual(sources.member(labels.ShowrunnerMember(showrunner.name), members), labels.MemberFound(showrunner))
+        self.assertEqual(sources.member(labels.UnitMember(showrunner.name, unit.name), members), labels.MemberFound(unit))
+        self.assertEqual(labels.unit_match(unit_name, members), labels.MemberFound(unit))
+        for reference in (labels.LiveSession(test_unit.current_session), labels.StoredReference(test_unit.id)):
+            with self.subTest(reference=reference):
+                self.assertEqual(labels.unit_match(unit_name, members, reference), labels.MemberFound(test_unit))
+        test_members = staff.StaffSnapshot((test_showrunner, test_unit))
+        self.assertEqual(sources.member(labels.UnitMember(showrunner.name, unit.name), test_members),
+                         labels.MemberFound(test_unit))
+
     def test_rename_to_a_live_name_removes_pending_deliveries(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-1"
         producer = fixture_member("test_producer", name=f"{prefix}-producer")

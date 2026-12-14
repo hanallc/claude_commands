@@ -884,6 +884,16 @@ class RosterTests(unittest.TestCase):
                      if kind == "claude" and address.startswith("session:") else roster.NoClaudeSession()),
         )
 
+    def test_roster_prints_the_test_kind_for_a_test_unit(self) -> None:
+        runner = fixture_member("test_showrunner", name="i1716-roster-show")
+        unit = fixture_member("test_unit", name="i1716-roster-unit", parent=runner.id)
+        self._write_session("test-unit", "registry-unit", unit.current_session, self.home)
+        result, output, errors = self._run_main(daemon=[])
+        self.assertEqual((result, errors), (0, []))
+        lines = [line.strip() for line in output if unit.name in line]
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith(f"test_unit {unit.name} ["), lines[0])
+
     def test_durable_role_roster_uses_holder_reach_after_its_run_folder_is_gone(self) -> None:
         member = designer_fixture(unit_membership("alpha", "unit-one").id,
                                   "lasting-astra-designer", self.root / "codex-home")

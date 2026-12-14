@@ -140,6 +140,14 @@ class StaffNames:
         color = self.label_color(role)
         return _role_span_open(color) + label + "</span>" if isinstance(color, accounts.StaffRoleColor) else label
 
+    def showrunner_kind(self, recipients: tuple[staff.StaffId, ...]) -> Literal["showrunner", "test_showrunner"]:
+        """Name the role of a change's showrunner."""
+        if len(recipients) == 1:
+            row = self.members.by_id(recipients[0])
+            if row is not None and row.kind == "test_showrunner":
+                return row.kind
+        return "showrunner"
+
     def role_labels(self) -> dict[str, RoleLabel]:
         """Supply validated label colors and spans to JavaScript."""
         return {role: {"opening": _role_span_open(color), "css": color.css}

@@ -1914,11 +1914,13 @@ class RecipientOption(TypedDict):
     id: staff.StaffId
     name: str
     proposal: bool
+    label: NotRequired[str]
 
 
 class AssigneeOption(TypedDict):
     id: staff.StaffId
     name: str
+    label: NotRequired[str]
 
 
 class NewItemRoutingOptions(TypedDict):
@@ -1980,7 +1982,17 @@ def _recipient_option(row: staff.StaffRow, members: staff.StaffSnapshot) -> Reci
         can_receive_proposals = isinstance(proposal_folder(row, members), Path)
     except OSError:
         can_receive_proposals = False
-    return RecipientOption(id=row.id, name=row.name, proposal=can_receive_proposals)
+    option = RecipientOption(id=row.id, name=row.name, proposal=can_receive_proposals)
+    if is_test_kind(row.kind):
+        option["label"] = f"{row.name} ({row.kind})"
+    return option
+
+
+def _assignee_option(row: staff.StaffRow) -> AssigneeOption:
+    option = AssigneeOption(id=row.id, name=row.name)
+    if is_test_kind(row.kind):
+        option["label"] = f"{row.name} ({row.kind})"
+    return option
 
 
 def new_item_routing(page: str, settings: conf.ConfigRead, members: staff.StaffSnapshot) -> NewItemRoutingOptions:
@@ -2028,7 +2040,7 @@ def new_item_routing(page: str, settings: conf.ConfigRead, members: staff.StaffS
     ordered = sorted(assignees.values(), key=lambda row: (row != owner, row.parent != parent, row.name.casefold()))
     return NewItemRoutingOptions(
         recipients=[_recipient_option(row, members) for row in producers.values()],
-        assignees=[AssigneeOption(id=row.id, name=row.name) for row in ordered],
+        assignees=[_assignee_option(row) for row in ordered],
         page_owner=producer.id if producer is not None else staff.StaffId(""), page_owner_reason=reason,
         row_recipient_reason=row_reason,
         page_assignee=owner.id if owner is not None and page != "studio" else staff.StaffId(""))
