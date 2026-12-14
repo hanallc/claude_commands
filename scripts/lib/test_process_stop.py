@@ -210,7 +210,7 @@ class ProcessStopTests(unittest.TestCase):
                 with redirect_stderr(errors):
                     process_stop.stop_slice(identity, 0, 0)
                     process_stop.stop_slice(identity, 0, 0)
-                self.assertIn(f"{unit}: AWS cleanup is not confirmed", errors.getvalue())
+                self.assertIn(f"Its cause is in the cleanup log: {unit}.", errors.getvalue())
                 self.assertEqual(len(errors.getvalue().splitlines()), 1)
                 self.assertEqual(process_stop.GateController.read(controller.record), controller)
                 self.assertEqual(list(process_stop.GateController.pending_in(root)), [])
@@ -345,38 +345,29 @@ class GateControllerLockTests(unittest.TestCase):
         folder = Path(self.enterContext(TemporaryDirectory()))
         return process_stop.GateController(CONTROLLER_UNIT, timeout, folder / "gone.controller", folder)
 
-    def test_stop_uses_pending_booking_evidence_only_for_the_same_invocation(self) -> None:
+    def test_stop_reports_the_cleanup_log_until_it_has_a_matching_receipt(self) -> None:
         controller = self.controller(5)
         controller.record.touch()
         invocation = "a" * 32
         environment = {process_stop.GATE_CONTROLLER_ENV: str(controller.record), "INVOCATION_ID": invocation}
         gone = process_stop.UserUnitReading(process_stop.UserUnitState.GONE, "", "")
-        cause = "the cleanup deadline expired before the booking could close"
         with (patch.dict(os.environ, environment),
               patch.object(process_stop, "read_user_unit", return_value=gone)):
             self.assertTrue(process_stop.start_gate_controller())
-            with patch.dict(os.environ, {"INVOCATION_ID": "b" * 32}):
-                process_stop.record_gate_controller_booking_pending(cause)
-            with self.assertRaisesRegex(process_stop.GateControllerCleanupUnconfirmed, "AWS cleanup is not confirmed"):
-                controller.stop()
-
-            with (patch("scripts.lib.atomic_file.write_text_atomic", side_effect=OSError("fixture write failed")),
-                  redirect_stderr(StringIO()) as errors):
-                process_stop.record_gate_controller_booking_pending(cause)
-            self.assertIn("Cannot record the pending gate booking close", errors.getvalue())
-
-            process_stop.record_gate_controller_booking_pending(cause)
-            with self.assertRaises(process_stop.GateControllerCleanupUnconfirmed) as raised:
-                controller.stop()
-            self.assertEqual(str(raised.exception), f"{controller.unit}: AWS cleanup is confirmed. "
-                             + f"The booking close is pending: {cause}.")
-            self.assertTrue(controller.record.exists())
-            self.assertFalse(controller.record.with_suffix(".clean").exists())
+            for receipt in ("", "b" * 32):
+                with self.subTest(receipt=receipt):
+                    if receipt:
+                        with patch.dict(os.environ, {"INVOCATION_ID": receipt}):
+                            process_stop.record_gate_controller_cleanup()
+                    with self.assertRaises(process_stop.GateControllerCleanupUnconfirmed) as raised:
+                        controller.stop()
+                    self.assertEqual(str(raised.exception), "No cleanup receipt: the cleanup did not finish. "
+                                     + f"Its cause is in the cleanup log: {controller.unit}.")
+                    self.assertTrue(controller.record.exists())
 
             process_stop.record_gate_controller_cleanup()
             controller.stop()
             self.assertFalse(controller.record.exists())
-            self.assertFalse(controller.record.with_suffix(".booking-pending").exists())
 
     def test_a_slice_stop_waits_for_a_submission_that_stops_its_own_unit(self) -> None:
         controller = self.controller(5)

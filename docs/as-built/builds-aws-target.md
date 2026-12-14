@@ -388,9 +388,9 @@ The submission, cleanup submission, and stop use one lock in the attempt folder.
 Successful cleanup saves the invocation ID in its receipt.
 An invocation that started needs a matching receipt even after systemd collects its unit.
 An ended invocation without a receipt preserves the record.
-If AWS confirmed termination but the booking is open, the stop reports the cause of the pending close.
-The `.booking-pending` record ties this evidence to the invocation. The receipt still requires a closed booking.
-If the stop has no termination confirmation, it reports unconfirmed AWS cleanup.
+The stop reports the missing receipt and gives the journal unit name.
+The cleanup log reports when termination is unconfirmed.
+If AWS confirms termination but the booking is open, the cleanup log reports the cause of the pending close.
 The stop saves the invocation ID in the `.ended` record when it confirms the end without a receipt.
 The detached run can then finish.
 Queue Kill shows `Stop unconfirmed` and logs the unit name.
@@ -891,7 +891,8 @@ A crash can leave a provisional absence in history while the booking stays open.
 The worker tries to close an unsent booking even if the request deadline has passed.
 It retries a conflicted close within the request or cleanup deadline.
 After the deadline, the worker leaves settlement pending for reconciliation and logs the cause.
-If a lock remains busy, the worker reports its holder PID when the kernel supplies it.
+If a lock remains busy, the worker reports the wait in whole seconds from the first contention.
+The worker includes the holder PID when the kernel supplies it.
 The worker keeps the launch decline if settlement remains pending.
 Confirmed termination retries use the same termination evidence.
 `aws_target.py migrate-ledger` compares versions 2 and 3 in a temporary folder outside the live ledger folder.
