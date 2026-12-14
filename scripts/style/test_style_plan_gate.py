@@ -102,11 +102,13 @@ class StylePlanTests(StylePlanFixture):
         self.write(path, wrapped.replace("String", "Other"))
         self.assertEqual(self.reference_gate(ticket), (1, f"review: {finding.finding_id}: finding text is absent in {path}\n"))
 
-    def test_gate_proves_a_bare_inline_module_rename(self) -> None:
+    def inline_module_ticket(self, *, split: bool = False, caller_uses_module: bool = True) -> tuple[str, str, str]:
         path = "crates/alpha/src/crates_io.rs"
         reference = self.sources[0]
-        source = "#[cfg(test)]\npub(crate) mod crates_io_tests {}\n"
-        caller = "mod crates_io;\n#[cfg(test)]\nuse crate::crates_io::crates_io_tests;\n"
+        source = "#[cfg(test)]\npub(crate) mod crates_io_tests { pub fn run() {} }\n"
+        caller = "mod crates_io;\n"
+        if caller_uses_module:
+            caller += "#[cfg(test)]\nuse crate::crates_io::crates_io_tests;\n"
         self.write(path, source)
         self.write(reference, caller)
         self.commit_to_every_checkout()
@@ -121,18 +123,49 @@ class StylePlanTests(StylePlanFixture):
         finding = ledger.hold(rule, path, 2, "The inline test module is named crates_io_tests.", "rename",
                               "crates_io_tests", "tests", blob, judging)
         ledger.file_held(finding.finding_id, issue)
+        ids = [finding.finding_id]
+        if split:
+            restructure = ledger.hold(rule, path, 1, "Split this module.", "restructure", "one file",
+                                      "Create crates_io/mod.rs. Create crates_io/tests.rs.", blob, judging)
+            ledger.file_held(restructure.finding_id, issue)
+            ids.append(restructure.finding_id)
         ledger.ticket_drop(judging)
         ticket = ledger.next_ticket_id()
         ledger.ticket_add(ticket, ticket_owner_id("names"), "proposal", "modules", "crates/alpha", [path], [rule],
-                          proposal=str(issue), finding_ids=(finding.finding_id,))
+                          proposal=str(issue), finding_ids=tuple(ids))
         ledger.ticket_assign(ticket, "main")
         _ = ledger.ticket_base(ticket)
 
-        self.write(path, source.replace("crates_io_tests", "tests"))
+        if split:
+            (self.repo / path).unlink()
+            self.write("crates/alpha/src/crates_io/mod.rs", "#[cfg(test)]\npub(crate) mod tests;\n")
+            self.write("crates/alpha/src/crates_io/tests.rs", "pub fn run() {}\n")
+        else:
+            self.write(path, source.replace("crates_io_tests", "tests"))
+        return ticket, finding.finding_id, caller
+
+    def test_gate_proves_a_bare_inline_module_rename(self) -> None:
+        ticket, finding, caller = self.inline_module_ticket()
+        reference = self.sources[0]
         self.assertEqual(self.reference_gate(ticket),
-                         (1, f"review: {finding.finding_id}: crates_io_tests still occurs in {reference}\n"))
+                         (1, f"review: {finding}: crates_io_tests still occurs in {reference}\n"))
         self.write(reference, caller.replace("crates_io_tests", "tests"))
         self.assertEqual(self.reference_gate(ticket), (0, "approved proposal\n"))
+
+    def test_gate_proves_an_inline_module_rename_in_a_split_module(self) -> None:
+        ticket, _, _ = self.inline_module_ticket(split=True, caller_uses_module=False)
+        self.assertEqual(self.reference_gate(ticket), (0, "approved proposal\n"))
+
+    def test_gate_ignores_a_same_named_local_in_another_crate(self) -> None:
+        self.write(self.sources[2], "pub fn reflect(crates_io_tests: u32) -> u32 { crates_io_tests }\n")
+        ticket, _, caller = self.inline_module_ticket()
+        self.write(self.sources[0], caller.replace("crates_io_tests", "tests"))
+        self.assertEqual(self.reference_gate(ticket), (0, "approved proposal\n"))
+
+    def test_gate_refuses_an_old_module_path_after_a_split(self) -> None:
+        ticket, finding, _ = self.inline_module_ticket(split=True)
+        self.assertEqual(self.reference_gate(ticket),
+                         (1, f"review: {finding}: crates_io_tests still occurs in {self.sources[0]}\n"))
 
     def test_gate_and_checkpoint_use_only_current_parameter_blockers(self) -> None:
         from scripts.style.test_approved_renames import PARAMETER_CHANGES

@@ -272,6 +272,7 @@ class AppliedInlineModuleRename(AppliedInCode):
     """The recorded inline module and its references in the file have the new name."""
 
     pair: ApprovedRename
+    parent_modules: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1505,6 +1506,14 @@ def _inline_module_declaration(scan: _BindingScan, rename: BindingRename) -> int
     return None
 
 
+def _inline_module_result(path: str, words: tuple[str, ...], declaration: int,
+                          rename: BindingRename) -> AppliedInlineModuleRename:
+    modules = inline_modules(words, style_footprint.code_item_starts(words))
+    parents = tuple(module.name for module in enclosing(modules, declaration))
+    qualifier, parent = (parents[:-1], parents[-1]) if parents else ((), file_module(path))
+    return AppliedInlineModuleRename(ApprovedRename(qualifier, parent, rename.old, rename.new), parents)
+
+
 def _inline_module_check(path: str, before: _BindingScan, after: _BindingScan, rename: BindingRename,
                          declaration: int, edits: tuple[_BindingEdit, ...], aligned: Mapping[int, int]) -> AppliedCheck:
     current = aligned[declaration]
@@ -1525,10 +1534,64 @@ def _inline_module_check(path: str, before: _BindingScan, after: _BindingScan, r
             return NoAppliedCheck("rename")
         if any(start < index < end for start, end in before.macros):
             return NoAppliedCheck("rename")
-    modules = inline_modules(before.words, starts)
-    parents = tuple(module.name for module in enclosing(modules, declaration))
-    qualifier, parent = (parents[:-1], parents[-1]) if parents else ((), file_module(path))
-    return AppliedInlineModuleRename(ApprovedRename(qualifier, parent, rename.old, rename.new))
+    return _inline_module_result(path, before.words, declaration, rename)
+
+
+def _module_item_form(words: tuple[str, ...], scope: tuple[str, ...], name: str) -> str | None:
+    starts = style_footprint.code_item_starts(words)
+    modules = inline_modules(words, starts)
+    matches = [index for index in starts if words[index:index + 2] == ("mod", name)
+               and tuple(module.name for module in enclosing(modules, index)) == scope]
+    if not matches:
+        return None
+    if len(matches) != 1:
+        return ""
+    index = matches[0]
+    if "path" in style_footprint.decorated_items(words).get(index, ()):
+        return ""
+    return words[index + 2] if index + 2 < len(words) else ""
+
+
+def _split_child_file(folder: PurePosixPath, read: FileReader) -> bytes | MissingFile:
+    files = [source for path in (folder.with_suffix(".rs"), folder / "mod.rs")
+             if isinstance(source := read(str(path)), bytes)]
+    return files[0] if len(files) == 1 else MissingFile()
+
+
+def split_inline_module_check(path: str, before: str, rename: BindingRename, read: FileReader) -> AppliedCheck:
+    """Prove an inline module rename at the same module path after an approved split."""
+    folder = PurePosixPath(path).with_suffix("")
+    root = read(str(folder / "mod.rs"))
+    if not isinstance(root, bytes):
+        return NoAppliedCheck("rename")
+    try:
+        original = _BindingScan(before)
+    except style_footprint.UnreadableTokenSpans:
+        return NoAppliedCheck("rename")
+    declaration = _inline_module_declaration(original, rename)
+    if declaration is None:
+        return NoAppliedCheck("rename")
+    proof = _inline_module_result(path, original.words, declaration, rename)
+    if _module_item_form(original.words, proof.parent_modules, rename.new) is not None:
+        return NoAppliedCheck("rename")
+    scope: tuple[str, ...] = ()
+    words = style_footprint.plain_words(root.decode(errors="replace"))
+    for name in proof.parent_modules:
+        form = _module_item_form(words, scope, name)
+        folder /= name
+        if form == "{":
+            scope += (name,)
+        elif form == ";" and isinstance(child := _split_child_file(folder, read), bytes):
+            words = style_footprint.plain_words(child.decode(errors="replace"))
+            scope = ()
+        else:
+            return NoAppliedCheck("rename")
+    form = _module_item_form(words, scope, rename.new)
+    if form == "{" or (form == ";" and isinstance(_split_child_file(folder / rename.new, read), bytes)):
+        return proof
+    if _module_item_form(words, scope, rename.old) in {"{", ";"}:
+        return RenameNotApplied(path)
+    return NoAppliedCheck("rename")
 
 
 def binding_rename_check(path: str, before: str, after: str, renames: tuple[BindingRename, ...]) -> BindingProof:
