@@ -1678,6 +1678,10 @@ def _handle_locked(event: WorkerEvent,
             event = replace(event, thread_id=str(row.current_session))
         run = worker_panes.worker_run(row, record=record)
         passed = worker_panes.worker_pass(row, run, record=record)
+        if event.kind == EventKind.TURN_END:
+            # A turn that took a result can end with an error after the result settled (List 2840).
+            _ = after_unlock.callback(detached_runs.report_failed_turns, run, row,
+                                      pass_recorder.string(passed.get("instance_id")))
         worker.CompletionArtifacts(parent, run).validate_status(passed)
 
         raw_instance = passed.get("instance_id")

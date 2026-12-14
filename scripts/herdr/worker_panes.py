@@ -1272,6 +1272,35 @@ def transcript_turn_boundary(fields: dict[str, object]) -> bool:
     return False
 
 
+def transcript_turn_error_since(source: Path, identity: str, since: float) -> str:
+    """Read the error that ended the last turn after a time; give "" when that turn ended without one or still runs."""
+    if not source.is_absolute() or not identity:
+        return ""
+    error = ""
+    try:
+        if file_lock.device_key(source) != identity:
+            return ""
+        records = worker_admission.transcript_records(
+            source, boundary=worker_admission.TranscriptRecordBoundary.COMPLETE_LINES_WITH_TAIL)
+        for fields in records:
+            if isinstance(fields, worker_admission.TornTranscriptRecord):
+                return ""
+            at = rollouts.parse_timestamp(fields.get("timestamp"))
+            payload = fields.get("payload")
+            if at is None or at.timestamp() <= since or fields.get("type") != "event_msg" or not isinstance(payload, dict):
+                continue
+            message = cast(dict[str, object], payload)
+            if message.get("type") == "task_started":
+                error = ""
+            elif transcript_turn_boundary(fields):
+                failure = message.get("error")
+                error = (str(cast(dict[str, object], failure).get("message", "")).strip() or "no error text"
+                         if isinstance(failure, dict) else "")
+        return error if file_lock.device_key(source) == identity else ""
+    except (OSError, ValueError, OverflowError, subprocess.SubprocessError):
+        return ""
+
+
 def transcript_shows_turn_end_without_result(source: Path, identity: str, run_id: str, attempted_at: float) -> bool:
     """Check the transcript that the send recorded for a later turn end and no receipt."""
     if not source.is_absolute() or not identity:

@@ -50,8 +50,8 @@ from scripts.astra import astra_roles
 from scripts.buildlog import treekey
 from scripts.build_hold import build_hold, hold_enforcer, shared_state_defaults
 from scripts.direct import progress_history, recorder_state
-from scripts.lib import (atomic_file, conf, module_budget, process_group, process_start, process_stop, session_call, transcripts,
-                         unit_runs)
+from scripts.lib import (atomic_file, conf, file_lock, module_budget, process_group, process_start, process_stop, session_call,
+                         transcripts, unit_runs)
 from scripts.lib.unit_runs_test_support import start_new_command
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.conf_fixture import write_session_retries_fixture
@@ -10488,6 +10488,69 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
         for index, accepted in enumerate((True, False), start=8):
             with self.subTest(blocked_notice_accepted=accepted):
                 self.check_blocked_notice_after_refused_push(f"w1:p{index}", accepted=accepted)
+
+    def test_a_result_that_waits_for_the_codex_input_box_reaches_the_director_at_the_retry_limit(self) -> None:
+        row = self.fixture.worker("input-box", family="codex")
+        pane = "w1:p7"
+        self.fixture.world.add(row, pane, family="codex")
+        self.fixture.world.screens[pane] = "Update available\n\n  Press enter to continue\n"
+        record = self.record(row, "input-box")
+        record.update(status="finished", exit_code=0, pid=DEAD_PID, completion_pending=True)
+        path = Path(record["log"]).with_suffix(".json")
+        write_text_atomic(path, json.dumps(record))
+        limit = conf.read("detached_runs").whole("result_push_retries")
+        reason = "the Codex input box is not shown; screen: Update available | Press enter to continue"
+        with patch.object(send, "send", return_value=send.Result("sent", "notice accepted")) as notify:
+            for attempt in range(1, limit + 2):
+                with self.subTest(attempt=attempt):
+                    self.assertEqual(detached_runs.main(["deliver", str(path)]), 0)
+                    saved = worker_lifecycle.read_json_object(path)
+                    self.assertEqual(saved["delivery"], detached_runs.DEFERRED_WORKER_RESULT + reason)
+                    self.assertEqual(saved.get("input_box_notice_accepted", False), attempt >= limit)
+                    self.assertEqual(notify.call_count, int(attempt >= limit))
+                    # The wait count stops at the limit, so a long wait does not write the record each time.
+                    self.assertEqual(saved["input_box_waits"], min(attempt, limit))
+        notice = send.body_text(cast(send.Options, notify.call_args.args[0]))
+        self.assertIn(f"Detached run {record['run_id']}. The worker takes no input, so the result waits.", notice)
+        self.assertIn(f"Reason: {reason}", notice)
+        self.assertEqual(self.inputs, [])
+
+        self.fixture.world.screens[pane] = "› \n"
+        self.assertEqual(detached_runs.main(["deliver", str(path)]), 0)
+        (destination, text), = self.inputs
+        self.assertEqual(destination, pane)
+        self.assertIn(f"Detached run: {record['run_id']}", text)
+
+    def test_a_result_whose_turn_ended_with_an_error_reaches_the_director_once(self) -> None:
+        row = self.fixture.worker("turn-error", family="codex")
+        pane = "w1:p7"
+        self.fixture.world.add(row, pane, family="codex")
+        backend = staff.backend(row)
+        assert isinstance(backend, staff.CodexBackend)
+        source = worker_admission.transcript_source(row, backend)
+        submitted_at = time.time() - 2
+        record = self.record(row, "turn-error")
+        record.update(status="finished", exit_code=0, pid=DEAD_PID, completion_pending=True,
+                      delivery=f"already delivered: {record['run_id']}", delivered_at=submitted_at + 1,
+                      worker_result_attempt={"session": str(row.current_session), "submitted_at": submitted_at,
+                                             "transcript_path": str(source),
+                                             "transcript_identity": file_lock.device_key(source)})
+        path = Path(record["log"]).with_suffix(".json")
+        write_text_atomic(path, json.dumps(record))
+        # The error comes before delivered_at; the first submit bounds the read.
+        error_at = datetime.fromtimestamp(submitted_at + 0.5, timezone.utc).isoformat()
+        with source.open("a", encoding="utf-8") as stream:
+            _ = stream.write(json.dumps({"timestamp": error_at, "type": "event_msg", "payload": {
+                "type": "task_complete", "last_agent_message": None,
+                "error": {"message": "This content was flagged for possible cybersecurity risk."}}}) + "\n")
+        with patch.object(send, "send", return_value=send.Result("sent", "notice accepted")) as notify:
+            for _ in range(2):
+                _ = waiter_fixture.finish(path, 0)
+        notify.assert_called_once()
+        notice = send.body_text(cast(send.Options, notify.call_args.args[0]))
+        self.assertIn(f"Detached run {record['run_id']}. The worker took the result, and its turn ended with an error.", notice)
+        self.assertIn("Error: This content was flagged for possible cybersecurity risk.", notice)
+        self.assertIs(worker_lifecycle.read_json_object(path).get("turn_failed_notice_accepted"), True)
 
     def check_blocked_notice_after_refused_push(self, pane: str, *, accepted: bool) -> None:
         name = f"blocked-notice-{pane.rsplit('p', 1)[-1]}"
