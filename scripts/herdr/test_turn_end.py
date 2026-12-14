@@ -36,7 +36,7 @@ from scripts.agents import detached_wait_test_support as waiter_fixture
 from scripts.agents import detached_run_process, detached_runs, restart, shutdown, shutdown_record, stop_resume, worker_lifecycle
 from scripts.astra import astra_roles
 from scripts.direct import assign, progress_history
-from scripts.herdr import herdr, pass_notices, side_pane, turn_end, worker_panes
+from scripts.herdr import herdr, herdr_types, pass_notices, side_pane, turn_end, worker_panes
 from scripts.herdr.test_worker_panes import live_detached_run, prepare_recorder_history
 from scripts.lib import atomic_file, copy_record, process_start, scratch, unit_runs
 from scripts.message import codex_daemon, roster, send
@@ -120,6 +120,39 @@ class NativeHookEntryTests(unittest.TestCase):
             handler.assert_called_once_with(expected)
             start.assert_not_called()
             self.assertEqual(output.getvalue(), "")
+
+    def test_a_failed_separate_handler_tells_the_director(self) -> None:
+        value: dict[str, object] = {"hook_event_name": "Stop", "session_id": "native-thread",
+                                    "last_assistant_message": "The work is complete."}
+        failure = herdr_types.HerdrFailure("herdr agent get: agent_not_found")
+        with (patch.object(turn_end, "handle", side_effect=failure),
+              patch.object(turn_end, "_report_hook_failure") as report,
+              patch.object(sys, "stdin", io.StringIO(json.dumps(value))),
+              redirect_stderr(io.StringIO())):
+            self.assertEqual(turn_end.main(["--handle-hook"]), 1)
+        report.assert_called_once_with(replace(turn_end.WorkerEvent("native-thread", reply="The work is complete."),
+                                               native_stop=value), failure)
+
+    def test_a_hook_failure_notice_names_the_worker_and_the_error(self) -> None:
+        event = turn_end.WorkerEvent("native-thread", reply="The work is complete.", source_event_id="native-thread:turn-1")
+        row = SimpleNamespace(name="test211b")
+        director = SimpleNamespace(id=staff.StaffId("director-id"))
+
+        def by_current_session(thread: str) -> SimpleNamespace | None:
+            return row if thread == "native-thread" else None
+
+        def parent_of(found: SimpleNamespace) -> SimpleNamespace | None:
+            return director if found is row else None
+
+        record = SimpleNamespace(by_current_session=by_current_session, parent_of=parent_of)
+        with (patch.object(staff, "snapshot", return_value=record),
+              patch.object(turn_end, "_log_hook_event") as log,
+              patch.object(send, "send", return_value=SimpleNamespace(outcome="sent", detail="")) as sent):
+            turn_end._report_hook_failure(event, herdr_types.HerdrFailure("agent_not_found"))  # pyright: ignore[reportPrivateUsage]
+        log.assert_called_once_with(event, "turn hook failed: HerdrFailure: agent_not_found", "test211b")
+        options = cast(send.Options, sent.call_args.args[0])
+        self.assertIn("director-id", repr(options.selection))
+        self.assertEqual(options.text, "test211b: turn hook failed: HerdrFailure: agent_not_found")
 
 
 @final
@@ -1991,6 +2024,30 @@ class TurnEndTests(unittest.TestCase):
         self.assertEqual(self.case.finish(), turn_end.TurnOutcome.DONE)
         assert isinstance(active, progress_history.ActiveDispatch)
         self.assertTrue(self.case.reply.read_text().endswith(f"DONE {active.instance_id}\n"))
+
+    def test_an_agentless_pane_in_the_tab_keeps_the_no_done_notice_and_the_reply(self) -> None:
+        self.case.agent.without_done = True
+        self.assertIs(self.case.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        pane = self.case.agent.submitted[-1][0]
+        row = self.case.agent.row(pane)
+        with patch.dict(os.environ, {"HERDR_PANE_ID": pane, "CODEX_THREAD_ID": str(row.current_session)}):
+            shell = side_pane.open("shell-pane", worker_panes.launch_policy("impl"), cwd=self.case.fixture.root)
+        assert isinstance(shell, side_pane.OpenSidePane)
+        world = self.case.fixture.world
+        real_readiness = world.readiness
+
+        def readiness(pane_id: str) -> herdr.WorkerReadiness:
+            if pane_id == shell.pane:
+                raise herdr_types.HerdrFailure(f"herdr agent get: agent_not_found: agent target {pane_id} not found",
+                                               "agent_not_found")
+            return real_readiness(pane_id)
+
+        with patch.object(world, "readiness", side_effect=readiness) as probe:
+            self.assertIs(self.case.finish(), turn_end.TurnOutcome.NO_DONE)
+        probe.assert_any_call(shell.pane)
+        self.assertIn("no DONE", self.case.agent.notices[-1])
+        turn = self.case.reply.with_name(self.case.reply.stem + "_turn" + self.case.reply.suffix)
+        self.assertTrue(turn.read_text().strip())
 
     def test_a_final_diff_event_before_the_review_reply_keeps_the_same_pass(self) -> None:
         self.case.agent.finish_after = 1
