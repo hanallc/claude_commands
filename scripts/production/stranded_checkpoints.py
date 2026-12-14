@@ -18,11 +18,8 @@ from typing import NamedTuple, cast
 from urllib.parse import unquote, urlsplit
 
 from scripts.buildlog.repository import remote_identity
-from scripts.direct import pass_record, plan_history
-from scripts.lib import git_files, unit_runs
 from scripts.production import checkpoint_store, land_queue, land_runs
-from scripts.production.stall_watch_config import finite_timestamp, stall_watch_state_dir
-from scripts.worktree.worktree_records import resolve_saved_path
+from scripts.production.stall_watch_config import stall_watch_state_dir
 
 MERGE_TIP = re.compile(r"[0-9a-f]{7,64}")
 
@@ -161,73 +158,9 @@ def same_repository(left: Repository, right: Repository) -> bool:
     return left.common_dir == right.common_dir or bool(left.origin and left.origin == right.origin)
 
 
-def event_repository(event: dict[str, object], start: dict[str, object]) -> Path:
-    saved = pass_record.string(event.get("checkpoint_repository"))
-    if saved and Path(saved).is_absolute():
-        return resolve_saved_path(Path(saved))
-    folder = Path(pass_record.string(event.get("working_dir")) or pass_record.string(start.get("working_dir")))
-    if not folder.is_absolute():
-        raise ValueError("the checkpoint has no saved worktree")
-    return git_files.locate(resolve_saved_path(folder)).common_dir
-
-
-def _history_checkpoints(selection: tuple[str, str, str] | None = None
-                         ) -> tuple[list[checkpoint_store.Checkpoint], list[str]]:
-    candidates: dict[tuple[str, str, str], checkpoint_store.Checkpoint] = {}
-    drops: dict[tuple[str, str], float] = {}
-    problems: list[str] = []
-    folder = plan_history.history_root() / "runs"
-    try:
-        paths = sorted(folder.iterdir())
-    except FileNotFoundError:
-        paths = []
-    for path in paths:
-        if path.suffix != ".jsonl":
-            continue
-        history = plan_history.read_run_history(path)
-        start = (history.events[0] if history.events and history.events[0].get("event_type") == "run_started" else {})
-        unit = pass_record.string(start.get(unit_runs.OWNER_FIELD))
-        if selection is not None and unit and unit != selection[0]:
-            continue
-        if isinstance(history, plan_history.IncompleteRunHistory):
-            problems.append(f"{path}: incomplete history")
-            continue
-        if not unit:
-            continue
-        for event in history.events:
-            kind = event.get("event_type")
-            if kind not in ("checkpoint", "phase_dropped"):
-                continue
-            try:
-                phase = pass_record.string(event.get("phase_id"))
-                if selection is not None and (phase != selection[1] or
-                        kind == "checkpoint" and event.get("checkpoint_commit") != selection[2]):
-                    continue
-                if kind == "phase_dropped":
-                    when = finite_timestamp(event["timestamp_epoch"])
-                    drops[unit, phase] = max(when, drops.get((unit, phase), when))
-                    continue
-                record = checkpoint_store.from_event(unit, event, event_repository(event, start))
-                key = unit, phase, record.commit
-                previous = candidates.get(key)
-                if previous is None or (record.time, record.event_id) > (previous.time, previous.event_id):
-                    candidates[key] = record
-            except (*checkpoint_store.CHECKPOINT_ERRORS, RuntimeError) as error:
-                problems.append(f"{path}: {error}")
-    return [record for record in candidates.values()
-            if (drop := drops.get((record.unit_id, record.phase))) is None or record.time > drop], problems
-
-
-def latest_checkpoint(unit: str, phase: str, commit: str) -> checkpoint_store.Checkpoint | None:
-    checkpoints, problems = _history_checkpoints((unit, phase, commit))
-    if problems:
-        raise ValueError(". ".join(problems))
-    return next(iter(checkpoints), None)
-
-
 def seed(state_dir: Path) -> int:
     """Create missing files for checkpoints that the local histories still record."""
-    records, problems = _history_checkpoints()
+    records, problems = checkpoint_store.history_checkpoints()
     for problem in problems:
         print(f"checkpoint seed: {problem}", file=sys.stderr)
     failed = bool(problems)

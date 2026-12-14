@@ -188,3 +188,73 @@ def read_all(state_dir: Path) -> tuple[list[Checkpoint], list[str]]:
         except CHECKPOINT_ERRORS as error:
             problems.append(f"{path}: {error}")
     return checkpoints, problems
+
+
+def event_repository(event: dict[str, object], start: dict[str, object]) -> Path:
+    from scripts.direct import pass_record
+    from scripts.lib import git_files
+    from scripts.worktree.worktree_records import resolve_saved_path
+
+    saved = pass_record.string(event.get("checkpoint_repository"))
+    if saved and Path(saved).is_absolute():
+        return resolve_saved_path(Path(saved))
+    folder = Path(pass_record.string(event.get("working_dir")) or pass_record.string(start.get("working_dir")))
+    if not folder.is_absolute():
+        raise ValueError("the checkpoint has no saved worktree")
+    return git_files.locate(resolve_saved_path(folder)).common_dir
+
+
+def history_checkpoints(selection: tuple[str, str, str] | None = None) -> tuple[list[Checkpoint], list[str]]:
+    from scripts.direct import pass_record, plan_history
+    from scripts.lib import unit_runs
+
+    candidates: dict[tuple[str, str, str], Checkpoint] = {}
+    drops: dict[tuple[str, str], float] = {}
+    problems: list[str] = []
+    folder = plan_history.history_root() / "runs"
+    try:
+        paths = sorted(folder.iterdir())
+    except FileNotFoundError:
+        paths = []
+    for path in paths:
+        if path.suffix != ".jsonl":
+            continue
+        history = plan_history.read_run_history(path)
+        start = (history.events[0] if history.events and history.events[0].get("event_type") == "run_started" else {})
+        unit = pass_record.string(start.get(unit_runs.OWNER_FIELD))
+        if selection is not None and unit and unit != selection[0]:
+            continue
+        if isinstance(history, plan_history.IncompleteRunHistory):
+            problems.append(f"{path}: incomplete history")
+            continue
+        if not unit:
+            continue
+        for event in history.events:
+            kind = event.get("event_type")
+            if kind not in ("checkpoint", "phase_dropped"):
+                continue
+            try:
+                phase = pass_record.string(event.get("phase_id"))
+                if selection is not None and (phase != selection[1] or
+                        kind == "checkpoint" and event.get("checkpoint_commit") != selection[2]):
+                    continue
+                if kind == "phase_dropped":
+                    when = finite_timestamp(event["timestamp_epoch"])
+                    drops[unit, phase] = max(when, drops.get((unit, phase), when))
+                    continue
+                record = from_event(unit, event, event_repository(event, start))
+                key = unit, phase, record.commit
+                previous = candidates.get(key)
+                if previous is None or (record.time, record.event_id) > (previous.time, previous.event_id):
+                    candidates[key] = record
+            except (*CHECKPOINT_ERRORS, RuntimeError) as error:
+                problems.append(f"{path}: {error}")
+    return [record for record in candidates.values()
+            if (drop := drops.get((record.unit_id, record.phase))) is None or record.time > drop], problems
+
+
+def latest_checkpoint(unit: str, phase: str, commit: str) -> Checkpoint | None:
+    checkpoints, problems = history_checkpoints((unit, phase, commit))
+    if problems:
+        raise ValueError(". ".join(problems))
+    return next(iter(checkpoints), None)
