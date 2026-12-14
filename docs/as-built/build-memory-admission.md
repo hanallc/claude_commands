@@ -2552,6 +2552,8 @@ A detached child that keeps the descriptor makes the folder look held after Clau
 A busy lock makes the launcher select another folder.
 A launch also selects another folder when the recorded session runs or its state is unknown.
 A background worker runs without the lock, so the session registry decides.
+The launch reads the registry once for its whole walk, because the walk holds the session root names.
+When that read has an unreadable record, the launch reads the registry again for each candidate session.
 The launcher uses a member name or a working folder name as the base name.
 A folder without a lock file keeps its recorded session.
 That name is free again when the folder is gone and the session has ended.

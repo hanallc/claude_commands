@@ -213,6 +213,38 @@ with session_folder.prepare_launch(session_folder.claude_launch([]), dict(os.env
         del registry, deadline
         return self.liveness.get(session_id, session_records.SessionNotLive())
 
+    def walk(self, reading: session_records.RegistryRead) -> list[session_records.RegistryRead | None]:
+        """Launch past five folders of running sessions; return the registry that each liveness check got."""
+        self.root.mkdir()
+        cwd = Path("/proof/verify")
+        unstaffed = session_folder.FolderOwner.UNSTAFFED
+        for index in range(5):
+            with session_folder.prepare_launch(session_folder.claude_launch(["--session-id", f"s{index}"]), {}, cwd,
+                                               member=unstaffed):
+                pass
+            self.liveness[f"s{index}"] = session_records.SessionLivenessUnknown("the session runs")
+        seen: list[session_records.RegistryRead | None] = []
+
+        def liveness(session_id: str, registry: session_records.RegistryRead | None = None, *, deadline: float = math.inf
+                     ) -> session_records.LiveSessionProcess | session_records.SessionNotLive | session_records.SessionLivenessUnknown:
+            seen.append(registry)
+            return self.session_liveness(session_id, registry, deadline=deadline)
+
+        with (patch.object(session_records, "read_registry", return_value=reading) as read,
+              patch.object(session_records, "session_liveness", side_effect=liveness)):
+            launch = session_folder.claude_launch(["--session-id", "new"])
+            with session_folder.prepare_launch(launch, {}, cwd, member=unstaffed) as folder:
+                self.assertEqual(Path(folder["TMPDIR"]), self.root / "verify-6")
+        self.assertEqual(read.call_count, 1)
+        return seen
+
+    def test_a_launch_walk_reads_the_registry_once(self) -> None:
+        reading = session_records.RegistryRead((), ())
+        self.assertEqual(self.walk(reading), [reading] * 5)
+
+    def test_an_unreadable_registry_record_is_read_again_for_each_session(self) -> None:
+        self.assertEqual(self.walk(session_records.RegistryRead((), (Path("/proof/1.json"),))), [None] * 5)
+
     def test_a_launch_never_takes_the_folder_of_a_running_background_session(self) -> None:
         unknown = session_records.SessionLivenessUnknown("session registry unreadable")
         for case, state, options, expected in (
