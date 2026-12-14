@@ -29,6 +29,7 @@ class Checkpoint(NamedTuple):
     event_id: str
     seen_tick: int | None = None
     reported: float | None = None
+    unresolved: bool = False
 
 
 def _text(fields: Mapping[str, object], key: str) -> str:
@@ -77,9 +78,13 @@ def _read(path: Path) -> Checkpoint | None:
     tick, reported = fields.get("seen_tick"), fields.get("reported")
     if tick is not None and type(tick) is not int:
         raise ValueError("invalid checkpoint tick")
+    unresolved = fields.get("unresolved", False)
+    if not isinstance(unresolved, bool):
+        raise ValueError("invalid checkpoint repair state")
     if path != checkpoint_path(path.parent.parent, checkpoint.unit_id, checkpoint.phase, checkpoint.commit):
         raise ValueError("checkpoint does not match its path")
-    return checkpoint._replace(seen_tick=tick, reported=None if reported is None else finite_timestamp(reported))
+    return checkpoint._replace(seen_tick=tick, reported=None if reported is None else finite_timestamp(reported),
+                               unresolved=unresolved)
 
 
 def _encode(checkpoint: Checkpoint) -> str:
@@ -104,7 +109,10 @@ def save(state_dir: Path, checkpoint: Checkpoint, *, only_if_absent: bool = Fals
             return False if path.exists() else create_text_atomic(path, _encode(checkpoint))
         previous = _read(path)
         if previous is not None:
-            if (previous.time, previous.event_id) >= (checkpoint.time, checkpoint.event_id):
+            if previous.unresolved:
+                if previous.event_id == checkpoint.event_id:
+                    return False
+            elif (previous.time, previous.event_id) >= (checkpoint.time, checkpoint.event_id):
                 return False
             checkpoint = checkpoint._replace(reported=previous.reported)
         write_text_atomic(path, _encode(checkpoint))
@@ -118,17 +126,9 @@ def update(state_dir: Path, expected: Checkpoint, replacement: Checkpoint | None
             return False
         if replacement is None:
             path.unlink()
-        else:
+        elif replacement != expected:
             write_text_atomic(path, _encode(replacement))
         return True
-
-
-def clear_report(state_dir: Path, marked: Checkpoint) -> None:
-    path = checkpoint_path(state_dir, marked.unit_id, marked.phase, marked.commit)
-    with _locked(path.parent):
-        current = _read(path)
-        if current is not None and current.reported == marked.reported:
-            write_text_atomic(path, _encode(current._replace(reported=None)))
 
 
 def replace_void(state_dir: Path, unit_id: str, event: Mapping[str, object],
@@ -138,8 +138,13 @@ def replace_void(state_dir: Path, unit_id: str, event: Mapping[str, object],
         return
     with _locked(path.parent):
         previous = _read(path)
-        if previous is not None and previous.event_id == event.get("event_id"):
-            replacement = latest()
+        if previous is not None and (previous.unresolved or previous.event_id == event.get("event_id")):
+            try:
+                replacement = latest()
+            except (*CHECKPOINT_ERRORS, RuntimeError):
+                if not previous.unresolved:
+                    write_text_atomic(path, _encode(previous._replace(unresolved=True)))
+                raise
             if replacement is None:
                 path.unlink()
             else:

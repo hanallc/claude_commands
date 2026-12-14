@@ -3011,11 +3011,13 @@ print('two homes isolated; recorder lock retained; caller restored')
                 "--reason", "Correct the checkpoint")
         _ = self.run_command(*args, at=1050)
         self.assertIn("earlier.jsonl: incomplete history", self.last_recorder_stderr)
-        self.assertEqual([item.event_id for item in checkpoint_store.read_all(directory)[0]], [latest])
+        unresolved, = checkpoint_store.read_all(directory)[0]
+        self.assertEqual((unresolved.event_id, unresolved.unresolved), (latest, True))
 
         _ = ledger.write_text("".join(json.dumps(event) + "\n" for event in (start, earlier)))
         _ = self.run_command(*args, at=1060)
-        self.assertEqual([item.event_id for item in checkpoint_store.read_all(directory)[0]], ["earlier-checkpoint"])
+        restored, = checkpoint_store.read_all(directory)[0]
+        self.assertEqual((restored.event_id, restored.unresolved), ("earlier-checkpoint", False))
 
     def test_checkpoint_repeat_rebuilds_a_file_from_an_event_without_a_repository(self) -> None:
         run = self.covered_wait_phase("checkpoint-before-upgrade", unit_owned=True)

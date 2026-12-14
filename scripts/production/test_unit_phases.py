@@ -1315,7 +1315,8 @@ class UnitPhasesTests(unittest.TestCase):
             member.id, "acctload", "a" * 40, now - 600, self.root, "first", reported=now - 120)
         second = first._replace(commit="c" * 40, time=now - 540, event_id="second")
         unreported = first._replace(phase="release", commit="d" * 40, event_id="unreported", reported=None)
-        for record in (first, second, unreported):
+        unresolved = first._replace(commit="e" * 40, time=now - 480, event_id="voided", reported=None, unresolved=True)
+        for record in (first, second, unreported, unresolved):
             self.assertTrue(checkpoint_store.save(state, record))
         before = {path: path.read_bytes() for path in state.rglob("*.json")}
         view = land_queue.LandView({}, {}, {}, frozenset(), {})
@@ -1324,6 +1325,7 @@ class UnitPhasesTests(unittest.TestCase):
         self.assertCountEqual([row.state for row in rows if row.work == "Load the account (acctload)"], [
             "Checkpoint aaaaaaaaa at 17:50; reported 17:58",
             "Checkpoint ccccccccc at 17:51; reported 17:58",
+            "Checkpoint eeeeeeeee at 17:52; void unresolved",
         ])
         self.assertEqual([row.state for row in rows if row.work == "Release the package (release)"],
                          ["Checkpoint bbbbbbbbb at 17:55; not in sdlc's merge line"])

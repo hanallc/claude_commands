@@ -44,7 +44,7 @@ from scripts.build_targets.targets import (
 )
 from scripts.lib import conf as tunables
 from scripts.message import session_send
-from scripts.message.send_result import ConfirmedSendOutcome, send_outcome
+from scripts.message.send_result import ConfirmedSendOutcome, handoff_wait, send_outcome
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.process_failure import failure_detail
 from scripts.lib.process_group import send_process_group
@@ -1567,39 +1567,60 @@ def checkpoint_rotation(cursor: Path) -> str:
         return ""
 
 
+class CheckpointScopeUnavailable(ValueError):
+    """A merge row may affect any checkpoint repository."""
+
+
 def checkpoint_carried(repo: Path, record: checkpoint_store.Checkpoint, queue: list[stranded_checkpoints.MergeRow],
                        members: staff.StaffSnapshot, destinations: dict[str, Path | None],
-                       identities: dict[Path, stranded_checkpoints.Repository], deadline: float) -> bool:
-    def identity(path: Path) -> stranded_checkpoints.Repository:
+                       identities: dict[Path, stranded_checkpoints.Repository | None], deadline: float, *,
+                       on_main: bool) -> bool:
+    def identity(path: Path) -> stranded_checkpoints.Repository | None:
         if path not in identities:
-            identities[path] = stranded_checkpoints.repository_identity(path, deadline)
+            try:
+                identities[path] = stranded_checkpoints.repository_identity(path, deadline)
+            except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
+                identities[path] = None
+                checkpoint_diagnostic(f"{path}: {error}")
         return identities[path]
 
-    carried = False
-    owner = members.by_id(staff.StaffId(record.unit_id))
-    parent = members.parent_of(owner) if owner is not None else None
+    scoped: list[tuple[stranded_checkpoints.MergeRow, Path | None, tuple[str, ...]]] = []
     for row in queue:
-        destination = None
         if row.destination:
             if row.destination not in destinations:
                 try:
                     destinations[row.destination] = resolve_saved_path(read_production(row.destination, record=members).checkout)
-                except (ProductionRefusal, staff.StaffRefused, OSError, ValueError):
+                except (ProductionRefusal, staff.StaffRefused, OSError, ValueError,
+                        RuntimeError, subprocess.TimeoutExpired) as error:
                     destinations[row.destination] = None
-            destination = destinations[row.destination]
-            if destination is not None:
-                source = identity(repo)
-                try:
-                    target_repository = identity(destination)
-                except (OSError, ValueError, RuntimeError) as error:
-                    destinations[row.destination] = destination = None
                     checkpoint_diagnostic(f"{row.destination}: {error}")
-                else:
-                    if not stranded_checkpoints.same_repository(source, target_repository):
-                        continue
-        known = stranded_checkpoints.known_tips(repo, row.tips, deadline)
-        own_destination = bool(row.destination and (parent is None or parent.name == row.destination))
-        if row.problem and (destination is not None or own_destination or known):
+            destination = destinations[row.destination]
+            if destination is None or identity(destination) is None:
+                raise CheckpointScopeUnavailable(f"{row.destination}: the merge destination is unavailable")
+            scoped.append((row, destination, ()))
+        else:
+            try:
+                known = stranded_checkpoints.known_tips(repo, row.tips, deadline)
+            except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
+                raise CheckpointScopeUnavailable(str(error)) from error
+            if not known or len(known) != len(row.tips):
+                raise CheckpointScopeUnavailable(row.problem or "the merge row has no destination and its tips are unavailable")
+            scoped.append((row, None, known))
+    if on_main:
+        return False
+
+    carried = False
+    for row, destination, known in scoped:
+        if destination is not None:
+            source = identity(repo)
+            target_repository = identities[destination]
+            assert target_repository is not None
+            if source is None:
+                raise ValueError(f"{repo}: the repository identity is unavailable")
+            if not stranded_checkpoints.same_repository(source, target_repository):
+                continue
+            known = stranded_checkpoints.known_tips(repo, row.tips, deadline)
+        if row.problem:
             raise ValueError(row.problem)
         target = repo
         if destination is not None and len(known) != len(row.tips):
@@ -1607,8 +1628,6 @@ def checkpoint_carried(repo: Path, record: checkpoint_store.Checkpoint, queue: l
             known = stranded_checkpoints.known_tips(target, row.tips, deadline)
             if len(known) != len(row.tips) or not stranded_checkpoints.known_tips(target, (record.commit,), deadline):
                 raise ValueError(f"{row.destination}: the merge ancestry is unavailable")
-        elif own_destination and len(known) != len(row.tips):
-            raise ValueError(f"{row.destination}: the merge destination is unavailable")
         if any(stranded_checkpoints.contains(target, record.commit, tip, deadline) for tip in known):
             carried = True
     return carried
@@ -1631,6 +1650,8 @@ def checkpoint_deliveries(now: float, stall_minutes: float, *, deadline: float) 
         if time.monotonic() >= deadline:
             break
         try:
+            if record.unresolved:
+                continue
             if record.reported is not None:
                 work.append(record)
             elif now - record.time > stall_minutes * 60 and record.seen_tick != tick:
@@ -1649,15 +1670,20 @@ def checkpoint_deliveries(now: float, stall_minutes: float, *, deadline: float) 
             if line.problem:
                 checkpoint_diagnostic(line.problem)
             queue = line.rows
-            if queue and any(row.destination for row in queue):
-                members = staff.snapshot()
         except (*checkpoint_store.CHECKPOINT_ERRORS, TypeError) as error:
-            queue = None
             checkpoint_diagnostic(str(error))
+    if queue and any(row.destination for row in queue):
+        try:
+            members = staff.snapshot()
+        except (*checkpoint_store.CHECKPOINT_ERRORS, TypeError) as error:
+            checkpoint_diagnostic(str(error))
+            return []
     fetched: dict[Path, bool] = {}
     exact_tips = {tip for row in queue or () for tip in row.tips}
     destinations: dict[str, Path | None] = {}
-    identities: dict[Path, stranded_checkpoints.Repository] = {}
+    identities: dict[Path, stranded_checkpoints.Repository | None] = {}
+    closures: list[checkpoint_store.Checkpoint] = []
+    scope_unavailable = False
     per_record_seconds = (deadline - time.monotonic()) / 2
     main_ref = "refs/remotes/origin/main"
     for record in work:
@@ -1669,28 +1695,38 @@ def checkpoint_deliveries(now: float, stall_minutes: float, *, deadline: float) 
         try:
             write_text_atomic(cursor, checkpoint_cursor(record) + "\n")
             repo = resolve_saved_path(record.repository)
-            if record.reported is not None:
-                if stranded_checkpoints.contains(repo, commit, main_ref, record_deadline):
-                    if queue is not None and commit not in exact_tips:
-                        _ = checkpoint_carried(repo, record, queue, members, destinations, identities, record_deadline)
-                    _ = checkpoint_store.update(STATE_DIR, record, None)
-                continue
-            if not stranded_checkpoints.known_tips(repo, (commit,), record_deadline):
-                raise ValueError(f"{repo}: missing checkpoint {commit}")
-            carried = commit in exact_tips or (queue is not None and checkpoint_carried(
-                repo, record, queue, members, destinations, identities, record_deadline))
-            if repo not in fetched:
-                fetched[repo] = False
-                stranded_checkpoints.refresh_main(repo, record_deadline)
-                fetched[repo] = True
-            if not fetched[repo]:
-                continue
-            if stranded_checkpoints.contains(repo, commit, main_ref, record_deadline):
-                _ = checkpoint_store.update(STATE_DIR, record, None)
-            elif queue is not None and not carried:
+            if record.reported is None:
+                if not stranded_checkpoints.known_tips(repo, (commit,), record_deadline):
+                    raise ValueError(f"{repo}: missing checkpoint {commit}")
+                if repo not in fetched:
+                    fetched[repo] = False
+                    stranded_checkpoints.refresh_main(repo, record_deadline)
+                    fetched[repo] = True
+                if not fetched[repo]:
+                    continue
+            on_main = stranded_checkpoints.contains(repo, commit, main_ref, record_deadline)
+            carried = commit in exact_tips
+            # Unknown repository scope prevents closure. Main proves ancestry.
+            if queue and (on_main or record.reported is None and not carried):
+                carried = checkpoint_carried(repo, record, queue, members, destinations, identities, record_deadline,
+                                             on_main=on_main)
+            if on_main:
+                closures.append(record)
+            elif record.reported is None and queue is not None and not carried:
                 deliveries.append(record)
+        except CheckpointScopeUnavailable as error:
+            if not scope_unavailable:
+                checkpoint_diagnostic(str(error))
+            scope_unavailable = True
         except (*checkpoint_store.CHECKPOINT_ERRORS, subprocess.TimeoutExpired, RuntimeError, TypeError) as error:
             checkpoint_diagnostic(f"{record.phase} {commit}: {error}")
+    if scope_unavailable:
+        return []
+    for record in closures:
+        try:
+            _ = checkpoint_store.update(STATE_DIR, record, None)
+        except checkpoint_store.CHECKPOINT_ERRORS as error:
+            checkpoint_diagnostic(str(error))
     return deliveries
 
 
@@ -1708,23 +1744,11 @@ def checkpoint_message(lines: list[str], limit: int) -> str:
     return text if len(text.encode()) <= limit else ""
 
 
-def checkpoint_send_refused(result: subprocess.CompletedProcess[str]) -> bool:
+def checkpoint_send_confirmed(result: subprocess.CompletedProcess[str]) -> bool:
     reply = send_outcome(result.returncode, result.stdout)
     if not isinstance(reply, ConfirmedSendOutcome):
         return False
-    header = reply.header
-    return (header.outcome == "refused" or
-            header.outcome in ("failed", "held", "closed", "absent") and (
-                header.detail.startswith("delivery did not start. ") or
-                header.outcome == "held" and header.detail.startswith("repeat guard:")))
-
-
-def clear_checkpoint_reports(marked: list[checkpoint_store.Checkpoint]) -> None:
-    for checkpoint in marked:
-        try:
-            checkpoint_store.clear_report(STATE_DIR, checkpoint)
-        except checkpoint_store.CHECKPOINT_ERRORS as error:
-            checkpoint_diagnostic(str(error))
+    return reply.header.outcome == "sent" or handoff_wait(reply.header) is not None
 
 
 def send_checkpoints(pending: list[checkpoint_store.Checkpoint], recipients: dict[staff.StaffId, CheckpointRecipient],
@@ -1734,6 +1758,8 @@ def send_checkpoints(pending: list[checkpoint_store.Checkpoint], recipients: dic
     staff_rows = staff.snapshot()
     groups: dict[staff.StaffId, list[tuple[checkpoint_store.Checkpoint, str]]] = {}
     for checkpoint in pending:
+        if checkpoint.unresolved:
+            continue
         try:
             unit = staff_rows.by_id(staff.StaffId(checkpoint.unit_id))
             if unit is None or unit.kind != "unit" or (parent := staff_rows.parent_of(unit)) is None:
@@ -1770,32 +1796,25 @@ def send_checkpoints(pending: list[checkpoint_store.Checkpoint], recipients: dic
         key = f"stall-watch:checkpoint:group:{uuid4().hex}"
         command = session_send.send_argv("--to", route, "--from", "stall-watch", "--key", key,
                                          "--once-per-key", "--text", text, send_script=SEND, urgent=False)
-        marked: list[checkpoint_store.Checkpoint] = []
         try:
-            for checkpoint, _ in items:
-                updated = checkpoint._replace(reported=now)
-                if not checkpoint_store.update(STATE_DIR, checkpoint, updated):
-                    break
-                marked.append(updated)
+            if not all(checkpoint_store.update(STATE_DIR, checkpoint, checkpoint) for checkpoint, _ in items):
+                continue
             remaining = deadline - time.monotonic()
-        except checkpoint_store.CHECKPOINT_ERRORS as error:
-            checkpoint_diagnostic(str(error))
-            clear_checkpoint_reports(marked)
-            continue
-        if len(marked) != len(items) or remaining <= 0:
-            clear_checkpoint_reports(marked)
-            continue
-        try:
+            if remaining <= 0:
+                continue
             result = subprocess.run(command, capture_output=True, text=True, check=False,
                                     timeout=min(send_seconds, remaining))
-            if checkpoint_send_refused(result):
-                checkpoint_diagnostic(f"send: {failure_detail(result)}")
-                clear_checkpoint_reports(marked)
-        except (FileNotFoundError, PermissionError) as error:
+        except (*checkpoint_store.CHECKPOINT_ERRORS, subprocess.TimeoutExpired) as error:
             checkpoint_diagnostic(str(error))
-            clear_checkpoint_reports(marked)
-        except (OSError, subprocess.TimeoutExpired) as error:
-            checkpoint_diagnostic(str(error))
+            continue
+        if not checkpoint_send_confirmed(result):
+            checkpoint_diagnostic(f"send: {failure_detail(result)}")
+            continue
+        for checkpoint, _ in items:
+            try:
+                _ = checkpoint_store.update(STATE_DIR, checkpoint, checkpoint._replace(reported=now))
+            except checkpoint_store.CHECKPOINT_ERRORS as error:
+                checkpoint_diagnostic(str(error))
 
 
 def start_checkpoint_pass(recipients: dict[staff.StaffId, CheckpointRecipient], now: float, *,

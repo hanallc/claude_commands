@@ -534,7 +534,7 @@ def unit_lands(unit: str, land: land_queue.LandView, *, open_sent: dict[str, Pha
                stored: Sequence[checkpoint_store.Checkpoint] = ()) -> UnitMergeNotes:
     """Describe each merge group once and retain failed results without open rows."""
     prefix = f"{unit} "
-    stored = tuple(checkpoint for checkpoint in stored if checkpoint.reported is not None)
+    stored = tuple(checkpoint for checkpoint in stored if checkpoint.unresolved or checkpoint.reported is not None)
     stored_phases = {checkpoint.phase for checkpoint in stored}
     hidden = set(merged_ids) | set(dropped_ids) | stored_phases
     titles = dict(phase_titles)
@@ -672,12 +672,13 @@ def unit_lands(unit: str, land: land_queue.LandView, *, open_sent: dict[str, Pha
             pending = True
     reported_rows: list[WorkItem] = []
     for checkpoint in stored:
-        if checkpoint.reported is None:
-            continue
         when = event_time({"timestamp_epoch": checkpoint.time}, now=now, zone=zone)
-        reported = event_time({"timestamp_epoch": checkpoint.reported}, now=now, zone=zone)
-        reported_rows.append(WorkItem(named(checkpoint.phase),
-                                      f"Checkpoint {checkpoint.commit[:9]} at {when}; reported {reported}"))
+        if checkpoint.unresolved:
+            detail = "void unresolved"
+        else:
+            reported = event_time({"timestamp_epoch": checkpoint.reported}, now=now, zone=zone)
+            detail = f"reported {reported}"
+        reported_rows.append(WorkItem(named(checkpoint.phase), f"Checkpoint {checkpoint.commit[:9]} at {when}; {detail}"))
         pending = True
     return UnitMergeNotes(frozenset(grouped), tuple(parts), pending, frozenset(wait_targets), tuple(reported_rows))
 
@@ -1635,7 +1636,7 @@ def table(units: list[live_units.LiveUnit], records: dict[str, object], *,
     for problem in problems:
         print(f"unit_phases: checkpoint file: {problem}", file=sys.stderr)
     for checkpoint in checkpoints:
-        if checkpoint.reported is not None:
+        if checkpoint.unresolved or checkpoint.reported is not None:
             stored_checkpoints.setdefault(checkpoint.unit_id, []).append(checkpoint)
 
     machines = display_cells.machine_column([unit.machine for unit in units])
