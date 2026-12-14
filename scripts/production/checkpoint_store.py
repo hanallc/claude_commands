@@ -11,6 +11,7 @@ import re
 import shlex
 import stat
 import subprocess
+import sys
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -545,7 +546,7 @@ def history_committed(item: PendingChange) -> bool:
 
 
 def drain_pending(state_dir: Path | None = None, *, deadline: float = math.inf, wait: bool = True) -> bool:
-    """Deliver changes in order. Leave a failed change and all later changes in the file."""
+    """Deliver changes in order within each slot. Retain changes for failed slots."""
     state_dir = stall_watch_state_dir() if state_dir is None else state_dir
     sent = False
     if not pending_changes(state_dir):
@@ -554,12 +555,25 @@ def drain_pending(state_dir: Path | None = None, *, deadline: float = math.inf, 
         if lock is file_lock.LockResult.BUSY:
             return sent
         pending = pending_changes(state_dir)
+        blocked: set[tuple[staff.StaffId, str]] = set()
+        retained: list[PendingChange] = []
         for index, item in enumerate(pending):
             if time.monotonic() >= deadline:
                 break
-            if history_committed(item):
-                sent = record_change(item.change, state_dir=state_dir) or sent
-            write_pending(state_dir, pending[index + 1:])
+            slot = item.unit_id, item.phase
+            if slot in blocked:
+                retained.append(item)
+                continue
+            try:
+                if history_committed(item):
+                    sent = record_change(item.change, state_dir=state_dir) or sent
+            except (OSError, ValueError, KeyError, OverflowError, RuntimeError, subprocess.TimeoutExpired) as error:
+                blocked.add(slot)
+                retained.append(item)
+                reason = " ".join(str(error).split())
+                print(f"checkpoint store: {item.unit} phase {item.phase}: {reason}", file=sys.stderr)
+                continue
+            write_pending(state_dir, (*retained, *pending[index + 1:]))
     return sent
 
 

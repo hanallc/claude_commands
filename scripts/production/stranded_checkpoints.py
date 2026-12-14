@@ -17,10 +17,13 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import NamedTuple, cast
+from urllib.parse import urlsplit
 
 from scripts.direct import pass_record, plan_history
 from scripts.lib import unit_runs
+from scripts.lib.proc_text import read_proc_text
 from scripts.lib.process_start import Started, Unreadable, process_start
+from scripts.lib.process_stat import PROC_ROOT
 from scripts.production import checkpoint_store, land_queue, land_runs, production_doc, staff, waits_on
 from scripts.production.stall_watch_config import finite_timestamp, stall_watch_state_dir
 
@@ -43,18 +46,25 @@ def commits(raw: object) -> tuple[str, ...]:
     return tuple(hashes)
 
 
-class QueueTip(NamedTuple):
-    commit: str
-    added: float
+class MergeSource(NamedTuple):
     repository: Path | None = None
     remote: str = ""
+    destination: str = ""
+    problem: str = ""
+
+
+class MergeRow(NamedTuple):
+    commits: tuple[str, ...]
+    source: MergeSource
+    added: float | None = None
 
 
 class MergeEvidence(NamedTuple):
     queued: tuple[str, ...]
     running: tuple[str, ...]
     landed: tuple[str, ...]
-    queue_rows: tuple[QueueTip, ...] = ()
+    queue_rows: tuple[MergeRow, ...] = ()
+    running_rows: tuple[MergeRow, ...] = ()
 
 
 class CheckpointLanded(NamedTuple):
@@ -73,6 +83,61 @@ class CheckpointOutsideMerge(NamedTuple):
     """The commit is outside main and the merge line."""
 
 
+def merge_source(row: dict[str, object], destinations: dict[str, MergeSource], *, destination: str = "") -> MergeSource:
+    repository, remote, recorded = (row.get(name, "") for name in ("repository", "remote", "destination"))
+    if not isinstance(repository, str) or not isinstance(remote, str) or not isinstance(recorded, str):
+        raise ValueError("invalid merge row repository")
+    destination = recorded or destination
+    if repository:
+        path = Path(repository)
+        if not path.is_absolute():
+            raise ValueError("merge row repository must be an absolute path")
+        return MergeSource(path, remote, destination)
+    if not destination:
+        return MergeSource(remote=remote)
+    if destination not in destinations:
+        try:
+            path = production_doc.read_production(destination).checkout
+            destinations[destination] = MergeSource(path, destination=destination)
+        except (OSError, ValueError, production_doc.Refusal, staff.StaffRefused) as error:
+            # The staff document path can identify the repository even if its contents are unavailable.
+            path = None
+            reference = destination
+            try:
+                owner = staff.showrunner_owner(destination)
+                reference = owner.id
+                doc, tree = owner.doc, owner.worktree
+                if (isinstance(doc, (staff.LiveDoc, staff.WrappedDoc))
+                        and staff.same_worktree_host(doc.machine, staff.OWNER_MACHINE)):
+                    path = doc.path.parent
+                elif isinstance(tree, staff.PresentWorktree) and staff.same_worktree_host(tree.machine, staff.OWNER_MACHINE):
+                    path = tree.path
+            except (OSError, ValueError, staff.StaffRefused):
+                pass
+            destinations[destination] = MergeSource(path, destination=reference, problem=str(error))
+    return destinations[destination]._replace(remote=remote)
+
+
+def running_destination(pid: int, start: str) -> str:
+    arguments = read_proc_text(PROC_ROOT / str(pid) / "cmdline").rstrip("\0").split("\0")
+    if process_start(pid) != Started(start):
+        return ""
+    if len(arguments) > 1 and Path(arguments[1]).name == "merge_checkpoint.py":
+        words = arguments[2:]
+    elif arguments[1:3] == ["-m", "scripts.production.merge_checkpoint"]:
+        words = arguments[3:]
+    else:
+        return ""
+    for index, word in enumerate(words):
+        if word == "--":
+            break
+        if word == "--production" and index + 1 < len(words):
+            return words[index + 1]
+        if word.startswith("--production="):
+            return word.removeprefix("--production=")
+    return ""
+
+
 def lands() -> MergeEvidence | checkpoint_store.EvidenceUnavailable:
     """Read each land input strictly. Keep all records in place."""
     source = land_queue.line_path()
@@ -81,8 +146,9 @@ def lands() -> MergeEvidence | checkpoint_store.EvidenceUnavailable:
         if not isinstance(line, list):
             raise ValueError("expected a list of merge rows")
         queued: list[str] = []
-        queue_rows: list[QueueTip] = []
-        destinations: dict[str, Path] = {}
+        queue_rows: list[MergeRow] = []
+        destinations: dict[str, MergeSource] = {}
+        claimed_sources: dict[str, MergeSource] = {}
         for item in cast(list[object], line):
             row = checkpoint_store.fields(item)
             _ = checkpoint_store.string(row, "label")
@@ -103,18 +169,12 @@ def lands() -> MergeEvidence | checkpoint_store.EvidenceUnavailable:
                     raise ValueError("merge batch is unreadable or empty")
                 hashes += tuple(entry.row.commit.lower() for entry in entries)
                 source = land_queue.line_path()
-            repository, remote, destination = (row.get(name, "") for name in ("repository", "remote", "destination"))
-            if not isinstance(repository, str) or not isinstance(remote, str) or not isinstance(destination, str):
-                raise ValueError("invalid merge row repository")
-            path = Path(repository) if repository else None
-            if path is not None and not path.is_absolute():
-                raise ValueError("merge row repository must be an absolute path")
-            if path is None and destination:
-                if destination not in destinations:
-                    destinations[destination] = production_doc.read_production(destination).checkout
-                path = destinations[destination]
+            facts = merge_source(row, destinations)
+            group = row.get("claimed_by")
+            if isinstance(group, str) and group:
+                _ = claimed_sources.setdefault(group, facts)
             queued.extend(hashes)
-            queue_rows.extend(QueueTip(commit, added.timestamp(), path, remote) for commit in hashes)
+            queue_rows.append(MergeRow(hashes, facts, added.timestamp()))
 
         source = land_runs.lands_dir()
         try:
@@ -122,6 +182,7 @@ def lands() -> MergeEvidence | checkpoint_store.EvidenceUnavailable:
         except FileNotFoundError:
             paths = ()
         running: list[str] = []
+        running_rows: list[MergeRow] = []
         for path in paths:
             if path.suffix != ".json" or path.name.startswith("."):
                 continue
@@ -136,14 +197,32 @@ def lands() -> MergeEvidence | checkpoint_store.EvidenceUnavailable:
             started = checkpoint_store.string(row, "start")
             hashes = commits(row["commits"])
             owners = row.get("owners", [])
+            group = row.get("group_id", "")
             if (not isinstance(owners, list) or not all(isinstance(owner, str) for owner in cast(list[object], owners))
-                    or not isinstance(row.get("group_id", ""), str)):
+                    or not isinstance(group, str)):
                 raise ValueError("invalid running merge owners or group")
             owner = process_start(pid)
             if isinstance(owner, Unreadable):
                 return checkpoint_store.EvidenceUnavailable(f"{source}: {owner.reason}")
             if isinstance(owner, Started) and owner.start == started:
                 running.extend(hashes)
+                facts = merge_source(row, destinations)
+                if facts == MergeSource():
+                    facts = claimed_sources.get(group, facts)
+                if facts == MergeSource() and group:
+                    from scripts.production import merge_group_record
+
+                    try:
+                        destination = merge_group_record.load(group).pinned.production
+                        facts = merge_source(row, destinations, destination=destination)
+                    except (OSError, ValueError, KeyError) as error:
+                        facts = MergeSource(problem=str(error))
+                elif facts == MergeSource():
+                    try:
+                        facts = merge_source(row, destinations, destination=running_destination(pid, started))
+                    except OSError as error:
+                        facts = MergeSource(problem=str(error))
+                running_rows.append(MergeRow(hashes, facts))
 
         source = land_runs.results_path()
         try:
@@ -165,7 +244,7 @@ def lands() -> MergeEvidence | checkpoint_store.EvidenceUnavailable:
                     landed.append(commit)
             except (ValueError, KeyError, RecursionError) as error:
                 return checkpoint_store.EvidenceUnavailable(f"{source} line {number}: {error}")
-        return MergeEvidence(tuple(queued), tuple(running), tuple(landed), tuple(queue_rows))
+        return MergeEvidence(tuple(queued), tuple(running), tuple(landed), tuple(queue_rows), tuple(running_rows))
     except (OSError, ValueError, KeyError, RecursionError, OverflowError, production_doc.Refusal,
             staff.StaffRefused) as error:
         return checkpoint_store.EvidenceUnavailable(f"{source}: {error}")
@@ -209,45 +288,80 @@ def git_output(record: checkpoint_store.OpenCheckpoint, args: list[str], deadlin
     return result.stdout.strip()
 
 
-def queue_carry(record: checkpoint_store.OpenCheckpoint, rows: tuple[QueueTip, ...],
-                local: set[str], deadline: float) -> CheckpointQueued | None:
-    # Resolve each row's repository before using the row as evidence.
-    grouped: dict[tuple[Path | None, str], list[QueueTip]] = {}
+def repository_identity(remote: str) -> tuple[str, str]:
+    if "://" in remote:
+        url = urlsplit(remote)
+        host, path = url.hostname or "", url.path
+    else:
+        host, colon, path = remote.partition(":")
+        if not colon or "/" in host:
+            return "", remote.rstrip("/")
+        host = host.rsplit("@", 1)[-1]
+    return host.lower(), path.strip("/").removesuffix(".git") if host else path.rstrip("/")
+
+
+def merge_carry(record: checkpoint_store.OpenCheckpoint, rows: tuple[MergeRow, ...],
+                local: set[str], deadline: float) -> CheckpointInMerge | CheckpointQueued | None:
+    grouped: dict[MergeSource, list[MergeRow]] = {}
     for row in rows:
-        grouped.setdefault((row.repository, row.remote), []).append(row)
-    candidates: list[tuple[QueueTip, checkpoint_store.OpenCheckpoint]] = []
-    origin: str | None = None
+        grouped.setdefault(row.source, []).append(row)
+    candidates: list[tuple[float | None, str, checkpoint_store.OpenCheckpoint]] = []
+    origin: tuple[str, str] | None = None
     common: str | None = None
-    for (repository, remote), tips in grouped.items():
-        if repository is None and not remote:
-            candidates.extend((row, record) for row in tips if row.commit in local)
-            continue
-        source = record._replace(repository=repository, repository_host="") if repository is not None else record
-        same = False
-        if repository is not None and record.repository_host in ("", staff.OWNER_MACHINE):
-            if common is None:
-                common = git_output(record, ["rev-parse", "--path-format=absolute", "--git-common-dir"], deadline)
-            same = git_output(source, ["rev-parse", "--path-format=absolute", "--git-common-dir"], deadline) == common
-        if not same:
-            if origin is None:
-                origin = git_output(record, ["remote", "get-url", "origin"], deadline, missing_remote=True)
-            if not remote and repository is not None:
-                remote = git_output(source, ["remote", "get-url", "origin"], deadline, missing_remote=True)
-            if not origin or not remote or origin != remote:
-                continue
-        commits = tuple(dict.fromkeys(row.commit for row in tips))
-        known = known_tips(source, commits, deadline)
-        for commit in commits:
-            if commit not in known:
-                raise ValueError(f"{source.repository}: cannot verify queued tip {commit}")
-        candidates.extend((row, source) for row in tips)
-    for row, source in sorted(candidates, key=lambda item: item[0].added):
-        result = checkpoint_git(source, ["merge-base", "--is-ancestor", record.commit, row.commit], deadline)
+    for facts, tips in grouped.items():
+        repository, remote, destination, problem = facts
+        source = record
+        commits = tuple(dict.fromkeys(commit for row in tips for commit in row.commits))
+        known = local
+        if repository is not None or remote:
+            source = record._replace(repository=repository, repository_host="") if repository is not None else record
+            same = False
+            try:
+                if repository is not None and not remote and record.repository_host in ("", staff.OWNER_MACHINE):
+                    args = ["rev-parse", "--path-format=absolute", "--git-common-dir"]
+                    if common is None:
+                        common = git_output(record, args, deadline)
+                    same = git_output(source, args, deadline) == common
+                if not same:
+                    args = ["remote", "get-url", "origin"]
+                    if origin is None:
+                        origin = repository_identity(git_output(record, args, deadline, missing_remote=True))
+                    if not remote:
+                        remote = git_output(source, args, deadline, missing_remote=True)
+                    same = bool(remote and origin == repository_identity(remote))
+                if not same and (not problem or (origin is not None and origin[1] and remote)):
+                    continue
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                if not problem:
+                    raise
+            if same:
+                known = known_tips(source, commits, deadline)
+                missing = next((commit for commit in commits if commit not in known), None)
+                if missing is not None:
+                    raise ValueError(f"{source.repository}: cannot verify merge tip {missing}")
+            else:
+                source = record
+        if (problem and destination == record.parent and source is record
+                and any(commit not in known for commit in commits)):
+            raise ValueError(problem)
+        for row in tips:
+            candidates.extend((row.added, commit, source) for commit in row.commits if commit in known)
+    for added, commit, source in sorted(candidates, key=lambda item: item[0] if item[0] is not None else -math.inf):
+        if land_runs.holds((commit,), record.commit):
+            return CheckpointInMerge() if added is None else CheckpointQueued(added)
+        result = checkpoint_git(source, ["merge-base", "--is-ancestor", record.commit, commit], deadline)
         if result.returncode == 0:
-            return CheckpointQueued(row.added)
+            return CheckpointInMerge() if added is None else CheckpointQueued(added)
         if result.returncode != 1:
             raise ValueError(result.stderr.strip() or f"Git exit {result.returncode}")
     return None
+
+
+def local_tips(rows: tuple[MergeRow, ...], legacy: tuple[str, ...]) -> tuple[str, ...]:
+    if not rows:
+        return legacy
+    return tuple(commit for row in rows for commit in row.commits
+                 if row.source.problem or (row.source.repository is None and not row.source.remote))
 
 
 def checkpoint_state(record: checkpoint_store.OpenCheckpoint, evidence: MergeEvidence, *, deadline: float = math.inf) -> (
@@ -271,30 +385,36 @@ def checkpoint_state(record: checkpoint_store.OpenCheckpoint, evidence: MergeEvi
                 raise ValueError(carried.reason)
             return land_runs.holds(carried, record.commit)
 
-        local = (tuple(row.commit for row in evidence.queue_rows if row.repository is None and not row.remote)
-                 if evidence.queue_rows else evidence.queued)
-        known = known_tips(record, tuple(dict.fromkeys((*evidence.running, *local))), deadline)
-        if carries(tuple(tip for tip in evidence.running if tip in known)):
+        queued = local_tips(evidence.queue_rows, evidence.queued)
+        running = local_tips(evidence.running_rows, evidence.running)
+        known = known_tips(record, tuple(dict.fromkeys((*running, *queued))), deadline)
+        if evidence.running_rows:
+            if merge_carry(record, evidence.running_rows, known, deadline) is not None:
+                return CheckpointInMerge()
+        elif carries(tuple(tip for tip in running if tip in known)):
             return CheckpointInMerge()
         if evidence.queue_rows:
-            queued = queue_carry(record, evidence.queue_rows, known, deadline)
-            return queued if queued is not None else CheckpointOutsideMerge()
-        return CheckpointInMerge() if carries(tuple(tip for tip in local if tip in known)) else CheckpointOutsideMerge()
+            queued_state = merge_carry(record, evidence.queue_rows, known, deadline)
+            return queued_state if queued_state is not None else CheckpointOutsideMerge()
+        return CheckpointInMerge() if carries(tuple(tip for tip in queued if tip in known)) else CheckpointOutsideMerge()
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
         return checkpoint_store.EvidenceUnavailable(f"{record.repository}: {error}")
 
 
-def previous_sightings(path: Path, tick: int) -> dict[str, float]:
-    """Take the previous tick's sightings. A failed tick clears the sequence."""
+def previous_sightings(path: Path, tick: int) -> tuple[dict[str, float], str]:
+    """Take the previous sightings and the next record in rotation."""
     try:
         text = checkpoint_store.read_text(path)
     except FileNotFoundError:
-        return {}
+        return {}, ""
     path.unlink()
     state = checkpoint_store.fields(cast(object, json.loads(text)))
-    if state["tick"] != tick - 1:
-        return {}
-    return {key: finite_timestamp(value) for key, value in checkpoint_store.fields(state["first_seen"]).items()}
+    cursor = state.get("next", "")
+    if not isinstance(cursor, str):
+        raise ValueError(f"{path}: invalid checkpoint cursor")
+    sightings = ({key: finite_timestamp(value) for key, value in checkpoint_store.fields(state["first_seen"]).items()}
+                 if state["tick"] == tick - 1 else {})
+    return sightings, cursor
 
 
 def seed_outside_merge(record: checkpoint_store.OpenCheckpoint) -> bool:

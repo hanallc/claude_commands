@@ -1591,9 +1591,10 @@ The store is under `stall_watch_state_dir()/checkpoints` and has one slot per un
 If the local queue write fails, the command exits with an error before it saves the history event.
 The recorder sends a queued change only after its history event exists.
 It removes an intent if the history shows that the recorder stopped before it saved the event.
-The recorder retries pending changes in event order on the next checkpoint command.
+The recorder retries pending changes in event order within each slot.
 Each stall-watch tick also retries pending changes on its own machine.
 A store failure leaves the change pending and the checkpoint command exits successfully.
+A history read failure leaves that slot pending. Other slots continue.
 A later checkpoint closes older checkpoints that Git proves it contains.
 An independent checkpoint stays open even if its save arrives after a later save.
 `void-checkpoint` closes the named checkpoint by its save identity.
@@ -1609,12 +1610,16 @@ Stall-watch stops the child and its process group at the pass deadline.
 A successful merge result closes the slot without a Git check.
 The watcher allocates time per repository to fetch `origin/main` once per tick.
 A failed fetch skips that repository for the tick.
-The watcher uses the queue row's repository or remote to identify the repository for the ancestry check.
+The watcher checks queued and running commits in their source repositories.
+It compares the remote host and path across SSH and HTTPS URLs.
+An unreadable production document affects only checkpoints that the row could carry.
 It ignores rows from other repositories.
 If the tip of a row from the same repository is missing, the watcher skips the checkpoint for the tick.
 For older rows with no repository identity, it checks tips present in the checkpoint repository.
 For a checkpoint from another machine, the watcher runs Git over SSH.
-Each record gets a share of the time that remains after the fetches. The first record changes on each tick.
+Each selected record gets a minimum share of the remaining time after the fetches.
+The next tick resumes the rotation at the first unchecked record.
+If the previous tick leaves records unchecked, the watcher gives priority to records that need a second observation.
 A checkpoint on main closes the slot.
 The checkpoint age must exceed `stall_minutes` on two consecutive ticks.
 The age starts at the recorded checkpoint time.
@@ -1626,11 +1631,11 @@ A missed timer tick also breaks the sequence.
 
 Before it starts Send, stall-watch verifies each checkpoint and reads the unit's current parent showrunner.
 Each tick groups the due checkpoints for a showrunner in one notice.
-A pending store change joins the notice when its age exceeds `stall_minutes`.
+A pending store change joins the notice when its age exceeds `stall_minutes` and its history confirms the event.
 Each checkpoint retains its own receipt and gets one accepted notice.
 The watcher records the report time after Send confirms delivery or durable queueing.
 An unconfirmed group keeps its original key for retry or receipt recovery.
-After a confirmed failure, the watcher checks for a receipt before it groups the remaining checkpoints again.
+The watcher regroups a notice locally when Send proves that it did not submit the message.
 
 After the change merges, run this command once on each machine that holds unit run histories.
 

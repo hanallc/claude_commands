@@ -11,12 +11,13 @@ import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
 from unittest.mock import ANY, patch
 
 from scripts.agents import remote, shutdown
 from scripts.lib.git_test_support import commit_repository
-from scripts.production import checkpoint_store, land_runs, staff, stranded_checkpoints
+from scripts.production import checkpoint_store, land_runs, production_doc, staff, stranded_checkpoints
 from scripts.production.cli_fixture import invoke_cli
 from scripts.production.staff_test_support import StaffTestCase, fixture_member
 
@@ -83,7 +84,8 @@ class StrandedCheckpointTests(StaffTestCase):
         checkpoint = commit_repository(repo, "Checkpoint", allow_empty=True)
         checkout = self.root / "showrunner-checkout"
         _ = self.git(repo, "clone", "--quiet", str(repo), str(checkout))
-        _ = self.git(repo, "remote", "add", "origin", str(repo))
+        _ = self.git(repo, "remote", "add", "origin", "git@code.example:team/repo.git")
+        _ = self.git(checkout, "remote", "set-url", "origin", "https://code.example/team/repo")
         carrier = commit_repository(checkout, "Carrier", allow_empty=True)
         record = checkpoint_store.OpenCheckpoint(
             "unit", staff.StaffId("unit"), staff.StaffId("parent"), "1", checkpoint, 10, repo)
@@ -109,6 +111,51 @@ class StrandedCheckpointTests(StaffTestCase):
             _ = self.git(checkout, "remote", "set-url", "origin", str(self.root / "another-repository"))
             self.assertIsInstance(stranded_checkpoints.checkpoint_state(record, evidence),
                                   stranded_checkpoints.CheckpointOutsideMerge)
+
+    def test_running_merge_uses_its_production_checkout(self) -> None:
+        repo, _ = self.checkpoint_repository()
+        checkpoint = commit_repository(repo, "Checkpoint", allow_empty=True)
+        checkout = self.root / "showrunner-checkout"
+        _ = self.git(repo, "clone", "--quiet", str(repo), str(checkout))
+        _ = self.git(repo, "remote", "add", "origin", "ssh://git@code.example/team/repo.git")
+        _ = self.git(checkout, "remote", "set-url", "origin", "https://code.example/team/repo")
+        carrier = commit_repository(checkout, "Running carrier", allow_empty=True)
+        gate = self.root / "gate"
+        gate.mkdir()
+        _ = (gate / "land_queue.json").write_text("[]")
+        record = checkpoint_store.OpenCheckpoint(
+            "unit", staff.StaffId("unit"), staff.StaffId("parent"), "1", checkpoint, 10, repo)
+        command = "\0".join(("python", "/tool/scripts/production/merge_checkpoint.py", "--production", "runner"))
+        with (patch.dict(os.environ, {"GATE_STATE_DIR": str(gate)}),
+              patch.object(stranded_checkpoints, "read_proc_text", return_value=command),
+              patch.object(production_doc, "read_production", return_value=SimpleNamespace(checkout=checkout)) as production,
+              land_runs.landing((carrier,))):
+            evidence = stranded_checkpoints.lands()
+            production.assert_called_once_with("runner")
+        assert isinstance(evidence, stranded_checkpoints.MergeEvidence), evidence
+        self.assertIsInstance(stranded_checkpoints.checkpoint_state(record, evidence),
+                              stranded_checkpoints.CheckpointInMerge)
+
+    def test_unreadable_queue_destination_defers_only_its_matching_checkpoint(self) -> None:
+        repo, _ = self.checkpoint_repository()
+        checkpoint = commit_repository(repo, "Checkpoint", allow_empty=True)
+        failed = fixture_member("showrunner", name="stale-destination")
+        active = fixture_member("showrunner", name="other-destination")
+        gate = self.root / "gate"
+        gate.mkdir()
+        _ = (gate / "land_queue.json").write_text(json.dumps([
+            {"label": "Stale queue row", "destination": failed.name, "commits": ["1" * 40], "batch": "",
+             "added": "2026-11-15T17:55:00+00:00"}]))
+        record = checkpoint_store.OpenCheckpoint(
+            "unit", staff.StaffId("unit"), failed.id, "1", checkpoint, 10, repo)
+        with patch.dict(os.environ, {"GATE_STATE_DIR": str(gate)}):
+            evidence = stranded_checkpoints.lands()
+        assert isinstance(evidence, stranded_checkpoints.MergeEvidence), evidence
+        unknown = stranded_checkpoints.checkpoint_state(record, evidence)
+        assert isinstance(unknown, checkpoint_store.EvidenceUnavailable), unknown
+        self.assertIn(failed.name, unknown.reason)
+        self.assertIsInstance(stranded_checkpoints.checkpoint_state(record._replace(parent=active.id), evidence),
+                              stranded_checkpoints.CheckpointOutsideMerge)
 
     def test_delayed_writes_reconcile_the_checkpoint_and_phase_drop(self) -> None:
         repo, main = self.checkpoint_repository()

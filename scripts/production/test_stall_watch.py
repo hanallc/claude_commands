@@ -675,11 +675,13 @@ with socket.socket(socket.AF_UNIX) as sock:
             fake_unit_host.place_process(self.environment, pid, unit.pane, exec_shell=True)
         self.hosted = hosted
 
-    def tick(self, at: float, *, real_ps: bool = False, subprocess_cli: bool = False) -> subprocess.CompletedProcess[str]:
+    def tick(self, at: float, *, real_ps: bool = False, subprocess_cli: bool = False,
+             checkpoint_peer_error: OSError | None = None) -> subprocess.CompletedProcess[str]:
         _ = self.ps_file.write_text("\n".join(self.process_rows) + "\n")
         self.write_panes()
         self.write_run_records()
-        return self.run_tick(at, real_ps=real_ps, subprocess_cli=subprocess_cli)
+        return self.run_tick(at, real_ps=real_ps, subprocess_cli=subprocess_cli,
+                             checkpoint_peer_error=checkpoint_peer_error)
 
     def write_run_records(self) -> None:
         """Publish the staff and history evidence for this pass."""
@@ -731,7 +733,8 @@ with socket.socket(socket.AF_UNIX) as sock:
                 elif owner.run != staff.OpenRun(folder):
                     _ = staff.set_run(owner.id, staff.OpenRun(folder))
 
-    def run_tick(self, at: float, *, real_ps: bool, subprocess_cli: bool) -> subprocess.CompletedProcess[str]:
+    def run_tick(self, at: float, *, real_ps: bool, subprocess_cli: bool,
+                 checkpoint_peer_error: OSError | None = None) -> subprocess.CompletedProcess[str]:
         environment = {**self.environment, "STALL_WATCH_NOW_EPOCH": str(at)}
         if subprocess_cli:
             checkout = SCRIPT.resolve().parents[2]
@@ -804,7 +807,8 @@ runpy.run_path(str(script), run_name='__main__')
 
         with (mock.patch.object(subprocess, "run", run),
               mock.patch.object(subprocess, "Popen", start),
-              mock.patch.object(stall_watch, "checkpoint_peer_receipt", return_value=False),
+              mock.patch.object(stall_watch, "checkpoint_peer_receipt", return_value=False,
+                                side_effect=checkpoint_peer_error),
               mock.patch.object(account, "process_config_dir",
                                 return_value=account.ConfiguredClaudeFolder(self.root / ".claude")),
               mock.patch.object(usage_store, "store_file", return_value=self.root / "usage.json"),
@@ -1019,27 +1023,74 @@ runpy.run_path(str(script), run_name='__main__')
             checkout, "Independent checkpoint", allow_empty=True, env=fixture_git_environment(self.root)))
         self.assertTrue(stranded_checkpoints.save_checkpoint(self.state, other))
         self.assertEqual(self.tick(START).returncode, 0)
-        self.environment["STALL_TEST_CHECKPOINT_SEND_REPLY"] = "FAILED: fixture rejected the notice"
-        self.environment["STALL_TEST_CHECKPOINT_SEND_STATUS"] = "3"
+        self.environment["STALL_TEST_CHECKPOINT_SEND_REPLY"] = "REFUSED: fixture rejected the notice"
+        self.environment["STALL_TEST_CHECKPOINT_SEND_STATUS"] = "2"
         failed = self.tick(START + 60)
         self.assertEqual(failed.returncode, 0, failed.stderr)
         group, = self.sent()
         self.assertIn(f"phase {first.phase}:", group["text"])
         self.assertIn(f"phase {other.phase}:", group["text"])
         saved = stall_watch.read_checkpoint_receipts(self.state / "checkpoints" / "notice_receipts.json")
-        self.assertTrue(saved[first.key.notice_key].failed)
-        self.assertTrue(saved[other.key.notice_key].failed)
+        self.assertTrue(saved[first.key.notice_key].not_submitted)
+        self.assertTrue(saved[other.key.notice_key].not_submitted)
 
         self.checkpoint_main(checkout, other.commit)
         del self.environment["STALL_TEST_CHECKPOINT_SEND_REPLY"]
         del self.environment["STALL_TEST_CHECKPOINT_SEND_STATUS"]
-        result = self.tick(START + 120)
+        result = self.tick(START + 120, checkpoint_peer_error=OSError("The peer is offline."))
         self.assertEqual(result.returncode, 0, result.stderr)
         _, retried = self.sent()
         self.assertEqual(retried["key"], first.key.notice_key)
         self.assertNotIn(f"phase {other.phase}:", retried["text"])
         self.assertEqual(self.checkpoint_records(), (
             first._replace(report=checkpoint_store.ReportedCheckpoint(START + 120)),))
+
+    def test_checkpoint_refused_retry_keeps_the_earlier_attempt_uncertain(self) -> None:
+        self.configure({"showrunner": ["unit-one"]}, stall_minutes=10)
+        record = self.open_checkpoint()
+        self.assertEqual(self.tick(START).returncode, 0)
+        path = self.state / "checkpoints" / "notice_receipts.json"
+        for tick, status, reply in ((START + 60, "3", "FAILED: acceptance is unknown"),
+                                    (START + 120, "2", "REFUSED: fixture rejected the retry")):
+            self.environment["STALL_TEST_CHECKPOINT_SEND_REPLY"] = reply
+            self.environment["STALL_TEST_CHECKPOINT_SEND_STATUS"] = status
+            result = self.tick(tick)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(stall_watch.read_checkpoint_receipts(path)[record.key.notice_key].not_submitted)
+        self.assertEqual(len(self.sent()), 2)
+
+    def test_checkpoint_history_failure_leaves_other_slots_and_notices_active(self) -> None:
+        self.configure({"showrunner": ["unit-one"]}, stall_minutes=10)
+        record = self.open_checkpoint()
+        self.assertEqual(self.tick(START).returncode, 0)
+        unit = unit_membership("showrunner", "unit-one")
+        history = self.root / "missing-history.jsonl"
+        with mock.patch.dict(os.environ, self.environment):
+            for phase, event, at in (("broken", "missing", START - 900), ("broken", "later", START - 60),
+                                     ("ready", "ready", START - 800)):
+                change: dict[str, object] = {
+                    "action": "save", "event_id": event, "event_time": at,
+                    "record": checkpoint_store.encode_record(record._replace(phase=phase, checkpoint_time=at)),
+                }
+                if event == "missing":
+                    checkpoint_store.queue_change(change, unit, phase, history=(history, lambda: None))
+                else:
+                    checkpoint_store.queue_change(change, unit, phase)
+        result = self.tick(START + 60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(str(history), result.stderr)
+        self.assertEqual([item.event.id for item in checkpoint_store.pending_changes(self.state)], ["missing", "later"])
+        self.assertEqual({item.phase for item in self.checkpoint_records()}, {"delivery", "ready"})
+        sent, = self.sent()
+        self.assertIn("phase delivery:", sent["text"])
+        self.assertNotIn("phase broken:", sent["text"])
+
+        _ = history.write_text('{"event_id":')
+        result = self.tick(START + 120)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("cannot verify pending event missing", result.stderr)
+        self.assertEqual([item.event.id for item in checkpoint_store.pending_changes(self.state)], ["missing", "later"])
+        self.assertIn("phase ready:", self.sent()[-1]["text"])
 
     def test_checkpoint_watch_fetches_main_once_for_a_shared_repository(self) -> None:
         record = self.open_checkpoint()
@@ -1055,6 +1106,7 @@ runpy.run_path(str(script), run_name='__main__')
         first = self.open_checkpoint()
         records = tuple(first._replace(phase=str(phase)) for phase in range(30))
         clock = [100.0]
+        observed: set[str] = set()
 
         def fetch(record: checkpoint_store.OpenCheckpoint, deadline: float) -> None:
             self.assertEqual(record.repository, first.repository)
@@ -1062,18 +1114,29 @@ runpy.run_path(str(script), run_name='__main__')
             if clock[0] >= deadline:
                 raise TimeoutError("The repository fetch ran past its deadline.")
 
+        def observe(record: checkpoint_store.OpenCheckpoint, _evidence: stranded_checkpoints.MergeEvidence, *,
+                    deadline: float) -> stranded_checkpoints.CheckpointOutsideMerge:
+            clock[0] += 1.1
+            self.assertLess(clock[0], deadline)
+            observed.add(record.phase)
+            return stranded_checkpoints.CheckpointOutsideMerge()
+
         with (mock.patch.dict(os.environ, self.environment),
               mock.patch.object(stall_watch, "STATE_DIR", self.state),
               mock.patch.object(time, "monotonic", side_effect=lambda: clock[0]),
               mock.patch.object(checkpoint_store, "open_checkpoints",
                                 return_value=checkpoint_store.OpenCheckpoints(records, ())),
               mock.patch.object(stranded_checkpoints, "refresh_main", side_effect=fetch) as refresh,
-              mock.patch.object(stranded_checkpoints, "checkpoint_state",
-                                return_value=stranded_checkpoints.CheckpointOutsideMerge()) as check):
+              mock.patch.object(stranded_checkpoints, "checkpoint_state", side_effect=observe)):
             _ = stall_watch.checkpoint_deliveries({}, START, 5, deadline=130.0)
-        self.assertEqual(refresh.call_count, 1)
-        self.assertEqual(check.call_count, len(records))
-        self.assertGreater(cast(float, check.call_args_list[0].kwargs["deadline"]), clock[0])
+            self.assertLess(len(observed), len(records))
+            for tick in range(1, 5):
+                clock[0] = 100.0
+                notices = stall_watch.checkpoint_deliveries({}, START + tick * 60, 5, deadline=130.0)
+                if tick == 1:
+                    self.assertTrue(notices)
+        self.assertEqual(refresh.call_count, 5)
+        self.assertEqual(observed, {record.phase for record in records})
 
     def test_checkpoint_notice_names_a_queue_row_that_has_not_started(self) -> None:
         self.configure({"showrunner": ["unit-one"]}, stall_minutes=10)
