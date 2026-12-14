@@ -1,6 +1,7 @@
 """The shared owner/Mac staff fixture, source builders and real fake-SSH transport."""
 from __future__ import annotations
 
+import atexit
 import fcntl
 import io
 import json
@@ -45,7 +46,10 @@ from scripts.lint.memory_test_support import config_environment, write_config_fi
 from scripts.production.development_roles import base_kind, staff_kind
 
 _LOGIN_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
-_FIXTURE_ACCOUNTS = tempfile.TemporaryDirectory(prefix="staff-test-accounts-")
+# A TemporaryDirectory that is collected during a test writes a ResourceWarning into the
+# stderr that the test reads, so the folder is removed at exit instead (List 2840).
+_FIXTURE_ACCOUNTS = Path(tempfile.mkdtemp(prefix="staff-test-accounts-"))
+_ = atexit.register(shutil.rmtree, _FIXTURE_ACCOUNTS, ignore_errors=True)
 _PRIVATE_STAFF_FILE: ContextVar[Path | None] = ContextVar("private_staff_file", default=None)
 
 
@@ -71,7 +75,7 @@ def fixture_account_home(home: Path) -> Path:
     """Keep fixture sessions outside the login user's real account folders."""
     for candidate, login in ((Path(os.path.abspath(home)), _LOGIN_HOME), (home.resolve(), _LOGIN_HOME.resolve())):
         if candidate.parent == login and candidate.name.startswith((".claude", ".codex")):
-            return Path(_FIXTURE_ACCOUNTS.name) / candidate.name
+            return _FIXTURE_ACCOUNTS / candidate.name
     return home
 
 

@@ -37,6 +37,7 @@ import unittest
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
+from weakref import ReferenceType, ref
 
 from scripts.aws_target import aws_trial, cloud_gate, cloud_gate_run, gate_availability, gate_box, gate_dispatch, gate_source, ledger, run_cost, s3_presign
 from scripts.aws_target.aws_target import USAGE_ONLY, AwsCli, AwsUnavailable, fetch_account_charges
@@ -883,6 +884,40 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             self.assertIsInstance(gate_availability.availability(pin=gate_pin('m7a.4xlarge', region)), gate_availability.Available)
             self.assertEqual(gate_availability.availability(pin=gate_pin('', 'us-west-2')),
                              gate_availability.Unavailable('No deployed gate subnet matches --region us-west-2'))
+
+    def test_availability_reuses_a_large_unindexed_journal_tail(self) -> None:
+        directory = self.state
+        region = 'us-east-2'
+        regional = {**ledger.rows(self.deployment, 'regions')[0], 'region': region, 'image': 'fixture-image'}
+        cloud_gate.save(directory / 'gate-deployment.json', {**self.deployment, 'regions': [regional]})
+        cloud_gate.save(directory / 'spot-prices.json', {'regions': [
+            {'region': region, 'read_at': int(self.now), 'standard_vcpus': '16', 'gpu_vcpus': '0'}]})
+        index = self.book.launch_history_path.with_suffix('.index.sqlite')
+        seen: list[ReferenceType[ledger.GateLaunchHistory]] = []
+        read_timing = run_cost.read_gate_timing
+        with self.book.launch_history_path.open('a') as stream:
+            for number in range(8000):
+                row = {'time': self.now - 365 * 86400, 'result': 'finished', 'attempt': f'{number}-' + 'x' * 256}
+                _ = stream.write(json.dumps(row) + '\n')
+
+        def remember(journal: ledger.GateLaunchHistory, now: float, policy: conf.ConfigRead) -> run_cost.GateTiming:
+            seen.append(ref(journal))
+            return read_timing(journal, now, policy)
+
+        with (mock.patch.object(target_config, 'ssh_target_state_directory', return_value=directory),
+              mock.patch.object(cloud_gate, 'account_settings_path', return_value=self.settings),
+              mock.patch.object(time, 'time', return_value=self.now),
+              mock.patch.object(run_cost, 'read_gate_timing', remember)):
+            self.assertIsInstance(gate_availability.availability(), gate_availability.Available)
+            first = seen[0]()
+            assert first is not None
+            with closing(first.records.store.copied_memory()) as tail:
+                pages = cast(int, tail.execute('PRAGMA page_count').fetchone()[0])
+                page_size = cast(int, tail.execute('PRAGMA page_size').fetchone()[0])
+                self.assertGreater(page_size * pages, 4 * 1024**2)
+            self.assertIsInstance(gate_availability.availability(), gate_availability.Available)
+            self.assertIs(seen[1](), first)
+        self.assertFalse(index.exists())
 
     def test_availability_gives_no_answer_while_a_cost_file_changes_during_the_check(self) -> None:
         directory = self.state

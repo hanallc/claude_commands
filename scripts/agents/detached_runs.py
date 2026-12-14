@@ -2211,28 +2211,54 @@ def _alerted_result_not_taken(record: RunRecord, worker: staff.StaffRow) -> bool
             and worker_panes.transcript_quiet_since(Path(source), identity, submitted_at))
 
 
-def _delivered_result_turn_failed(record: RunRecord, worker: staff.StaffRow) -> bool:
+class _TurnErrors:
+    """Read each transcript one time, and give the turn error after the first submit of each result (List 2840)."""
+
+    def __init__(self) -> None:
+        self._events: dict[tuple[Path, str], tuple[worker_panes.TranscriptTurnEvent, ...] | None] = {}
+
+    def after(self, attempt: _DeliveredResultAttempt) -> str:
+        from scripts.herdr import worker_panes
+
+        key = (attempt.source, attempt.identity)
+        if key not in self._events:
+            # The read cost is the same for any start time, so one read serves every result.
+            self._events[key] = worker_panes.transcript_turn_events(attempt.source, attempt.identity, 0)
+        events = self._events[key]
+        return worker_panes.turn_error_after(events, attempt.submitted_at) if events is not None else ""
+
+
+def _delivered_result_turn_failed(record: RunRecord, worker: staff.StaffRow, errors: _TurnErrors) -> bool:
     """A delivered result needs no DONE when the turn that took it ended with an error, because no DONE follows."""
-    return bool(_delivered_result_turn_error(record, worker))
+    return bool(_delivered_result_turn_error(record, worker, errors))
 
 
-def _delivered_result_turn_error(record: RunRecord, worker: staff.StaffRow) -> str:
-    """Read the error that ended the turn after the first submit of a delivered result; "" for none."""
+@dataclass(frozen=True)
+class _DeliveredResultAttempt:
+    source: Path
+    identity: str
+    submitted_at: float
+
+
+def _delivered_result_attempt(record: RunRecord, worker: staff.StaffRow) -> _DeliveredResultAttempt | None:
+    """Give the transcript and first submit time of a result the worker's current session took."""
     if record["status"] != "finished" or not record.get("delivery", "").startswith("already delivered: "):
-        return ""
+        return None
     attempt: object = record.get("worker_result_attempt")
     match attempt:
         case {"session": str(session), "submitted_at": int() | float() as submitted_at, "transcript_path": str(source),
               "transcript_identity": str(identity)}:
-            if isinstance(submitted_at, bool) or not 0 < submitted_at < math.inf:
-                return ""
+            if isinstance(submitted_at, bool) or not 0 < submitted_at < math.inf or session != worker.current_session:
+                return None
+            return _DeliveredResultAttempt(Path(source), identity, float(submitted_at))
         case _:
-            return ""
-    if session != worker.current_session:
-        return ""
-    from scripts.herdr import worker_panes
+            return None
 
-    return worker_panes.transcript_turn_error_since(Path(source), identity, submitted_at)
+
+def _delivered_result_turn_error(record: RunRecord, worker: staff.StaffRow, errors: _TurnErrors) -> str:
+    """Read the error that ended the turn after the first submit of a delivered result; "" for none."""
+    attempt = _delivered_result_attempt(record, worker)
+    return errors.after(attempt) if attempt is not None else ""
 
 
 def recover_stop_canceled_worker_pass(run: Path, worker: staff.StaffRow, instance: str) -> None:
@@ -2586,6 +2612,7 @@ def worker_results(runs: Path, worker: staff.StaffRow, *, since: float, pane_dis
     """Find results and pending recoveries for this pass."""
     results: dict[str, WorkerRunReceipt] = {}
     other_passes: set[str] = set()
+    errors = _TurnErrors()
     for record in _registered_runs(runs, worker.id):
         if record.get("staff_id") != worker.id:
             continue
@@ -2613,7 +2640,7 @@ def worker_results(runs: Path, worker: staff.StaffRow, *, since: float, pane_dis
             results[record["run_id"]] = WorkerRunReceipt(record, finished, WorkerResultDeliverySuppressed.STOP_CANCELED)
         elif _alerted_result_not_taken(record, worker):
             results[record["run_id"]] = WorkerRunReceipt(record, finished, WorkerResultDeliverySuppressed.ALERTED_NOT_TAKEN)
-        elif _delivered_result_turn_failed(record, worker):
+        elif _delivered_result_turn_failed(record, worker, errors):
             results[record["run_id"]] = WorkerRunReceipt(record, finished, WorkerResultDeliverySuppressed.TURN_FAILED)
         elif not delivery or _worker_result_pending(delivery):
             results[record["run_id"]] = WorkerRunReceipt(record, finished, WorkerResultDeferred.PENDING)
@@ -4077,12 +4104,13 @@ def report_failed_turns(run: Path, worker: staff.StaffRow, instance: str) -> Non
     if not instance:
         return
     runs = run / DETACHED_RUNS_DIR
+    errors = _TurnErrors()
     try:
         with cancellation.deferred_stops():
             for record in _registered_runs(runs, worker.id):
                 cancellation.check()
                 if record.get("pane_dispatch_id") == instance:
-                    _report_failed_turn(runs / f"{record['run_id']}.json", record, worker)
+                    _report_failed_turn(runs / f"{record['run_id']}.json", record, worker, errors)
     except conf.Unusable:
         raise
     except Exception as error:
@@ -4097,17 +4125,19 @@ def _send_turn_failed_notice(path: Path, record: RunRecord) -> None:
     except staff.StaffUnreadable:
         return
     if worker is not None:
-        _report_failed_turn(path, record, worker)
+        _report_failed_turn(path, record, worker, _TurnErrors())
 
 
-def _report_failed_turn(path: Path, record: RunRecord, worker: staff.StaffRow) -> None:
+def _report_failed_turn(path: Path, record: RunRecord, worker: staff.StaffRow, errors: _TurnErrors) -> None:
+    if record.get("turn_failed_notice_accepted"):
+        return
+    if error := _delivered_result_turn_error(record, worker, errors):
+        _send_turn_failed(path, record, error)
+
+
+def _send_turn_failed(path: Path, record: RunRecord, error: str) -> None:
     from scripts.message import send
 
-    if record.get("turn_failed_notice_accepted") or not record.get("delivery", "").startswith("already delivered: "):
-        return
-    error = _delivered_result_turn_error(record, worker)
-    if not error:
-        return
     # The error text can carry a long body, so the notice keeps one cut line.
     text = (f"Detached run {record['run_id']}. The worker took the result, and its turn ended with an error. "
             "No DONE follows.\n"

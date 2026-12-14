@@ -1272,33 +1272,51 @@ def transcript_turn_boundary(fields: dict[str, object]) -> bool:
     return False
 
 
-def transcript_turn_error_since(source: Path, identity: str, since: float) -> str:
-    """Read the error that ended the last turn after a time; give "" when that turn ended without one or still runs."""
+@dataclass(frozen=True)
+class TranscriptTurnEvent:
+    """A Codex turn start (error None) or turn end (error "" when the turn ended without one)."""
+
+    at: float
+    error: str | None
+
+
+def transcript_turn_events(source: Path, identity: str, since: float) -> tuple[TranscriptTurnEvent, ...] | None:
+    """Read the turn starts and ends after a time in one pass; give None when the transcript is unreadable."""
     if not source.is_absolute() or not identity:
-        return ""
-    error = ""
+        return None
+    events: list[TranscriptTurnEvent] = []
     try:
         if file_lock.device_key(source) != identity:
-            return ""
+            return None
         records = worker_admission.transcript_records(
             source, boundary=worker_admission.TranscriptRecordBoundary.COMPLETE_LINES_WITH_TAIL)
         for fields in records:
             if isinstance(fields, worker_admission.TornTranscriptRecord):
-                return ""
+                return None
             at = rollouts.parse_timestamp(fields.get("timestamp"))
             payload = fields.get("payload")
             if at is None or at.timestamp() <= since or fields.get("type") != "event_msg" or not isinstance(payload, dict):
                 continue
             message = cast(dict[str, object], payload)
             if message.get("type") == "task_started":
-                error = ""
+                events.append(TranscriptTurnEvent(at.timestamp(), None))
             elif transcript_turn_boundary(fields):
                 failure = message.get("error")
-                error = (str(cast(dict[str, object], failure).get("message", "")).strip() or "no error text"
-                         if isinstance(failure, dict) else "")
-        return error if file_lock.device_key(source) == identity else ""
+                events.append(TranscriptTurnEvent(at.timestamp(), (
+                    str(cast(dict[str, object], failure).get("message", "")).strip() or "no error text"
+                    if isinstance(failure, dict) else "")))
+        return tuple(events) if file_lock.device_key(source) == identity else None
     except (OSError, ValueError, OverflowError, subprocess.SubprocessError):
-        return ""
+        return None
+
+
+def turn_error_after(events: tuple[TranscriptTurnEvent, ...], since: float) -> str:
+    """Give the error that ended the last turn after a time; "" when that turn ended without one or still runs."""
+    error = ""
+    for event in events:
+        if event.at > since:
+            error = event.error or ""
+    return error
 
 
 def transcript_shows_turn_end_without_result(source: Path, identity: str, run_id: str, attempted_at: float) -> bool:

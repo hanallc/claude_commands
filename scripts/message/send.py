@@ -4957,6 +4957,11 @@ def one_line(text: str, limit: int = 300) -> str:
     return " ".join(text.split())[:limit]
 
 
+def last_line_text(text: str, limit: int = 300) -> str:
+    """Give one line that keeps the end of the text."""
+    return " ".join(text.split())[-limit:]
+
+
 def result_text(content: object) -> str:
     if isinstance(content, str):
         return content
@@ -8050,10 +8055,10 @@ def _require_empty_codex_input(client: herdr.Herdr, pane: str) -> None:
         composer = client.composer(pane, codex=True)
     except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
         raise _WorkerResultReadinessFailure(f"the Codex input box is unreadable: {error}") from error
+    # The screen can show a draft with private text, so the reason gives no screen text.
     if isinstance(composer, herdr.NoComposer):
-        raise _CodexInputBoxFailure(_with_visible_screen(client, pane, "the Codex input box is not shown"))
+        raise _CodexInputBoxFailure("the Codex input box is not shown")
     if composer.text.strip():
-        # The box can hold a draft with private text, so the reason does not show the screen.
         raise _CodexInputBoxFailure("the Codex input box holds other text")
 
 
@@ -8081,7 +8086,8 @@ def _with_visible_screen(client: herdr.Herdr, pane: str, reason: str) -> str:
     except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
         return f"{reason}; the screen is unreadable: {str(error) or type(error).__name__}"
     lines = [line.strip() for line in screen.splitlines() if line.strip()]
-    return f"{reason}; screen: {one_line(' | '.join(lines)) or 'empty'}"
+    # A dialog shows at the bottom of the screen, so the cut keeps the last lines.
+    return f"{reason}; screen: {last_line_text(' | '.join(lines)) or 'empty'}"
 
 
 def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot, text: str, *,
