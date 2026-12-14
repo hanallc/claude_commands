@@ -3892,6 +3892,16 @@ send.deliver_worker_text = fake_sender
         self.assertNotIn("Stage 2: go", message)
         self.assertEqual(record.get("exit_code"), 76)
 
+    def test_a_gate_with_no_test_is_not_shown_as_a_pass(self) -> None:
+        record = cast(detached_runs.RunRecord, json.loads(self.record(["true"]).read_text()))
+        log = Path(record["log"])
+        _ = log.write_text("affected: 0 of 9 modules\nNO TESTS: no test ran. This is not a pass.\n\n", encoding="utf-8")
+        message = detached_runs.result_text(record, detached_runs.CompletedCommand(0))
+        self.assertIn("Result: NO TESTS (exit 0; no test ran, not a pass)", message)
+        self.assertNotIn("PASS (exit 0)", message)
+        _ = log.write_text("NO TESTS: an earlier line\nGate passed\n", encoding="utf-8")
+        self.assertIn("Result: PASS (exit 0)", detached_runs.result_text(record, detached_runs.CompletedCommand(0)))
+
     def test_stopped_results_keep_the_exit_instructions(self) -> None:
         record = cast(detached_runs.RunRecord, json.loads(self.record(["true"]).read_text()))
         record["stop_reason"] = "Build hold."
@@ -4722,6 +4732,31 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 self.check_acknowledgement_reads_evidence_once(
                     agent, fallback=case == "acknowledge_prompt_fallback_once",
                     check_record_retention=case == "acknowledge_releases_unrelated_records")
+
+    def test_a_result_that_ended_before_done_without_delivery_reaches_the_reply(self) -> None:
+        """A run can fail before the DONE while its delivery waits; the saved reply carries its result (List 2792)."""
+        agent = test_worker.DispatchAgent(self.fixture)
+        row = self.fixture.worker("unread-result", family="codex")
+        pane = "w1:p1"
+        self.fixture.world.add(row, pane, family="codex")
+        dispatch, reply = self.begin_pane_pass(row)
+        record = self.record(row, "unread-result")
+        record.update(pid=DEAD_PID, status="finished", exit_code=2, pane_dispatch_id=dispatch,
+                      finished_at=datetime.now(timezone.utc).isoformat(timespec="microseconds"),
+                      delivery=detached_runs.DEFERRED_WORKER_RESULT + "the worker is busy")
+        write_text_atomic(Path(record["log"]).with_suffix(".json"), json.dumps(record))
+        stage = progress_history.dispatch_delivery(worker_panes.worker_pass(row, self.run_dir))
+        agent.append(pane, "user", stage.line)
+        done = f"DONE {dispatch}"
+        agent.append(pane, "assistant", done)
+        self.fixture.world.locations[pane]["agent_status"] = "done"
+        with patch.object(detached_run_process, "supervises", return_value=False):
+            self.assertEqual(self.native_stop(row, done), 0)
+        self.assertEqual(worker_panes.worker_pass(row, self.run_dir)["status"], "completed")
+        saved_reply = reply.read_text()
+        self.assertIn("Detached run: unread-result\n", saved_reply)
+        self.assertIn("Result: FAIL (exit 2)", saved_reply)
+        self.assertTrue(saved_reply.endswith(f"{done}\n"))
 
     def check_result_after_done(
             self, agent: test_worker.DispatchAgent, row: staff.StaffRow, pane: str, *, fallback: bool) -> None:

@@ -8,12 +8,13 @@ except FileNotFoundError:
     pass
 
 import argparse
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 import fcntl
 import fnmatch
+from functools import partial
 import hashlib
 import json
 import locale
@@ -24,20 +25,21 @@ import shlex
 import signal
 import subprocess
 import sys
-import tempfile
+import threading
 import time
 from typing import Literal, TypedDict, cast
 from uuid import uuid4
 
-from scripts.lib import process_group
-
-from scripts.lib import build_folders, conf
+from scripts.lib import build_folders, cancellation, conf, process_group
 from scripts.lib.copy_record import CopyError
 from scripts.lib.command_locks import COMMAND_LOCKS
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.process_failure import failure_detail
+from scripts.production.gate_modules import FAST_TRACK_IMPORTS, read_import_paths
 
 
+CHECK_ENV_EXCLUSIONS = ("PYTHONUNBUFFERED", "REFUSAL_WATCH_INVENTORY", "STAFF_OPERATION_FD")
+CHECK_LIMIT_REFUSAL = "over the fast-track time limit; use the normal path"
 GATE_CLEANUP_SECONDS = 10
 
 
@@ -366,80 +368,107 @@ def mark_reviewed(unit: str, commits: list[str], review_pass: str) -> None:
                 save_attempt(path, attempt)
 
 
-def check_command(command: list[str], repo: Path, environment: dict[str, str], deadline: float,
-                  *, gate: bool = False) -> None:
-    recovery_directory: Path | None = None
-    if gate:
-        from scripts.production import land_runs
-
-        selected = environment.get("GATE_STATE_DIR")
-        state = (land_runs.default_state_dir() if selected is None else Path(selected).expanduser()).resolve()
-        environment = {**environment, "GATE_STATE_DIR": str(state)}
-        identity = hashlib.sha256(os.fsencode(repo.resolve())).hexdigest()
-        recovery_directory = state / "active-runs" / identity
-
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise Refused("over the fast-track time limit; use the normal path")
-    with tempfile.TemporaryFile() as output:
-        process = subprocess.Popen(command, cwd=repo, env=environment, stdout=output,
-                                   stderr=subprocess.STDOUT, start_new_session=True, pass_fds=COMMAND_LOCKS.get())
-        try:
-            _ = process.wait(timeout=remaining)
-        except subprocess.TimeoutExpired as error:
-            if gate:
-                # The gate stops its module groups when it gets SIGTERM.
-                with suppress(ProcessLookupError):
-                    process.terminate()
-                try:
-                    _ = process.wait(timeout=GATE_CLEANUP_SECONDS)
-                except subprocess.TimeoutExpired:
-                    pass
-            if process.returncode is None:
+def wait_for_check_gate(process: subprocess.Popen[str], tree: Path, terminate: Callable[[], None], *,
+                        deadline: float, state: Path) -> int:
+    try:
+        status = process.wait(timeout=max(0, deadline - time.monotonic()))
+    except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
+        with cancellation.defer_cleanup_signals():
+            terminate()
+            try:
+                _ = process.wait(timeout=GATE_CLEANUP_SECONDS)
+            except subprocess.TimeoutExpired:
                 with suppress(ProcessLookupError):
                     process_group.send_process_group(process.pid, signal.SIGKILL)
                 _ = process.wait()
-            if recovery_directory is not None and recovery_directory.is_dir():
-                from scripts.production import gate as gate_runner
-                from scripts.production.gate_modules import GateRefused
-
-                try:
-                    gate_runner.recover_gate_directory(recovery_directory, own_directory=recovery_directory)
-                except (OSError, GateRefused) as recovery_error:
-                    raise Refused(f"fast-track time limit; gate cleanup failed: {recovery_error}") from recovery_error
-            raise Refused("over the fast-track time limit; use the normal path") from error
-        _ = output.seek(0)
-        text = output.read().decode(errors="replace")
-    print(text, end="" if text.endswith("\n") else "\n")
-    if process.returncode != 0:
-        raise Refused(f"fast check failed: {' '.join(command)}")
+            recover_check_gate(tree, state)
+        if isinstance(error, KeyboardInterrupt):
+            raise
+        raise Refused(CHECK_LIMIT_REFUSAL) from error
+    if time.monotonic() >= deadline:
+        recover_check_gate(tree, state)
+        raise Refused(CHECK_LIMIT_REFUSAL)
+    return status
 
 
-def fast_check(repo: Path, paths: list[str], config: FastTrackLimits) -> None:
+def recover_check_gate(tree: Path, state: Path) -> None:
+    identity = hashlib.sha256(os.fsencode(tree.resolve())).hexdigest()
+    recovery_directory = state / "active-runs" / identity
+    if recovery_directory.is_dir():
+        from scripts.production import gate as gate_runner
+        from scripts.production.gate_modules import GateRefused
+
+        try:
+            gate_runner.recover_gate_directory(recovery_directory, own_directory=recovery_directory)
+        except (OSError, GateRefused) as error:
+            raise Refused(f"fast-track time limit; gate cleanup failed: {error}") from error
+
+
+def check_modules(repo: Path, commit: str, owner: str, modules: set[Path], imports: tuple[str, ...],
+                  deadline: float) -> None:
+    from scripts.build_queue.first_step import FirstStepRefused
+    from scripts.copies import copies
+    from scripts.production import land_runs
+
+    command = ["./scripts/lib/py", "scripts/production/gate.py", "--tests-only"]
+    for module in sorted(modules):
+        if not module.is_relative_to("scripts") or len(module.parts) < 3:
+            raise Refused(f"test module must be in a suite folder under scripts/: {module}")
+        command.extend(("--module", module.relative_to("scripts").as_posix()))
+    args = copies.CopyArguments(repo=str(repo), owner=owner)
+    state = land_runs.state_dir().resolve()
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise Refused(CHECK_LIMIT_REFUSAL)
+    timer = threading.Timer(min(remaining, threading.TIMEOUT_MAX), signal.pthread_kill,
+                            (threading.get_ident(), signal.SIGTERM))
+    excluded = {key: os.environ.pop(key) for key in CHECK_ENV_EXCLUSIONS if key in os.environ}
+    try:
+        assignments = {"GATE_STATE_DIR": str(state)}
+        if imports:
+            assignments[FAST_TRACK_IMPORTS] = json.dumps(imports)
+        # Install the handler before the timer can stop copy preparation.
+        with copies.term_ends_run():
+            try:
+                cancellation.start_masked_thread(timer)
+                status = copies.run_copy(args, command, copies.CommittedSource(commit), copies.NO_MERGE,
+                                         assignments=assignments,
+                                         wait_for_gate=partial(wait_for_check_gate, deadline=deadline, state=state))
+            finally:
+                with cancellation.defer_cleanup_signals():
+                    timer.cancel()
+                    if timer.ident is not None:
+                        timer.join()
+    except copies.RunTerminated as error:
+        if time.monotonic() >= deadline:
+            raise Refused(CHECK_LIMIT_REFUSAL) from error
+        raise Refused("the queued fast check was stopped") from error
+    except FirstStepRefused as error:
+        raise Refused(" ".join(str(error).splitlines())) from error
+    finally:
+        os.environ.update(excluded)
+    if time.monotonic() >= deadline:
+        raise Refused(CHECK_LIMIT_REFUSAL)
+    if status:
+        raise Refused(f"fast check failed (exit {status}): {' '.join(command)}")
+
+
+def fast_check(repo: Path, commit: str, owner: str, paths: list[str], config: FastTrackLimits) -> None:
     deadline = time.monotonic() + config.check_time_limit_seconds
     check_paths(paths, config)
     python_paths = [Path(p) for p in paths if p.endswith(".py")]
-    python_files = [p for p in python_paths if (repo / p).is_file()]
+    try:
+        imports = read_import_paths([p.as_posix() for p in python_paths if (repo / p).is_file()])
+    except ValueError as error:
+        raise Refused(str(error)) from error
     modules: set[Path] = set()
     for path in python_paths:
         if path.name.startswith("test_") and (repo / path).is_file():
             modules.add(path)
         for pattern in (f"test_{path.stem}.py", f"test_{path.stem}_*.py"):
             modules.update(p.relative_to(repo) for p in (repo / path.parent).glob(pattern))
-    environment = {key: value for key, value in os.environ.items()
-                   if key not in ("PYTHONUNBUFFERED", "REFUSAL_WATCH_INVENTORY", "STAFF_OPERATION_FD")}
-    if modules:
-        command = [str(repo / "scripts/lib/py"), str(repo / "scripts/production/gate.py"), "--tests-only"]
-        for module in sorted(modules):
-            if not module.is_relative_to("scripts") or len(module.parts) < 3:
-                raise Refused(f"test module must be in a suite folder under scripts/: {module}")
-            command.extend(("--module", module.relative_to("scripts").as_posix()))
-        check_command(command, repo, environment, deadline, gate=True)
-    for path in python_files:
-        module = ".".join(path.with_suffix("").parts)
-        if not all(part.isidentifier() for part in module.split(".")):
-            raise Refused(f"not a Python package module: {path}")
-        check_command([sys.executable, "-c", f"import {module}"], repo, environment, deadline)
+    if modules or imports:
+        check_modules(repo, commit, owner, modules, imports, deadline)
 
 
 def drop_recovery_refs(runner: GitRunner, repo: Path, prefix: str) -> None:
@@ -773,8 +802,8 @@ def push_patch(runner: GitRunner, repo: Path, production: str, unit: str, why: s
     digest = hashlib.sha256(patch).hexdigest()
     with build_folders.tool_folder("fast-track") as temporary:
         fetch_main(runner, repo, settings_read)
-        # Apply the patch and check it before publication.
-        with copies.standing(copies.source_owner(repo), repo, copies.CommittedSource("origin/main"), step="fast-track") as copy:
+        owner = copies.source_owner(repo)
+        with copies.standing(owner, repo, copies.CommittedSource("origin/main"), step="fast-track") as copy:
             _ = runner.git(copy, "remote", "set-url", "origin", runner.git(repo, "remote", "get-url", "origin").strip())
             identity = commit_identity(runner, repo)
             patch_file = temporary / "fix.patch"
@@ -786,9 +815,9 @@ def push_patch(runner: GitRunner, repo: Path, production: str, unit: str, why: s
                 _ = runner.git(copy, "checkout", "--detach", "--force", base)
                 _ = runner.git(copy, "clean", "-ffdq")
                 _ = runner.git(copy, "apply", "--3way", str(patch_file))
-                fast_check(copy, paths, config)
                 _ = runner.git(copy, *identity, "commit", "-m", message)
                 commit = runner.git(copy, "rev-parse", "HEAD").strip()
+                fast_check(copy, commit, owner, paths, config)
                 try:
                     _ = merge_records.record_delivery(copy, merge_records.DeliveryKind.FAST_TRACK, commit, base, commit,
                                                       "main", subject=message)

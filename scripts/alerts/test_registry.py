@@ -46,7 +46,7 @@ class RegistryTests(unittest.TestCase):
         configs = registry.Configs()
         self.assertEqual(alert.name, "CPU gate images unavailable")
         self.assertEqual(alert.starts, "A gate region has no current CPU gate image, or an AWS read fails")
-        self.assertEqual(alert.goes_to, "bob")
+        self.assertEqual(alert.goes_to, "aws-gate-faults duty")
         self.assertEqual(alert.clears, "All gate regions have current images")
         self.assertIs(alert.switch, registry.Switch.ON)
         self.assertEqual(registry.parts_source(alert.threshold), "aws_target.conf cpu_gate_image_check_interval_s")
@@ -58,6 +58,21 @@ class RegistryTests(unittest.TestCase):
         configs = registry.Configs()
         self.assertEqual(registry.setting_text(registry.Setting("holds", "absent_key", registry.Unit.COUNT), configs), "—")
         self.assertEqual(registry.setting_text(registry.Setting("absent_file", "key", registry.Unit.COUNT), configs), "—")
+
+    def test_cost_read_rows_show_their_threshold_and_repeat(self) -> None:
+        config = Path(os.environ["CONF_DIR"])
+        _ = write_config_fixture(config / "aws_target.conf",
+                                 "cost_explorer_interval_seconds=60\naccount_refresh_interval_seconds=45\n")
+        configs = registry.Configs()
+        cases = ((74, "1 min + 90 s", "aws_target.conf cost_explorer_interval_seconds + 2 × aws_target.conf account_refresh_interval_seconds"),
+                 (73, "—", ""))
+        for number, threshold, source in cases:
+            with self.subTest(alert=number):
+                alert = next(alert for alert in registry.alerts() if alert.number == number)
+                self.assertEqual(registry.parts_text(alert.threshold, configs), threshold)
+                self.assertEqual(registry.parts_source(alert.threshold), source)
+                self.assertEqual(registry.parts_text(alert.repeats, configs), "Per streak")
+                self.assertEqual(alert.goes_to, registry.DutyRoute("aws_target", "notification_recipient"))
 
     def test_a_value_shows_in_its_largest_whole_unit(self) -> None:
         cases = ((registry.Unit.SECONDS, 90, "90 s"), (registry.Unit.SECONDS, 600, "10 min"),

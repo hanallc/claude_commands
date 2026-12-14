@@ -383,6 +383,22 @@ print("still waiting for memory: src/alpha.txt", file=sys.stderr, flush=True)
                     self.assertIn(f"{beta_review} has no `## To review` section", result.stdout)
                     self.assertEqual(result.stdout.count("main did not move"), 2, result.stdout)
                     continue
+                if outcome == "second directory sync fails":
+                    # List 2467 rule 1 (astra P1-6): rows of an unconfirmed list write can lack their item links,
+                    # so the run fails. The merges are on main, and the next merge run binds the rows.
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    _ = self.assert_landed(start, [first, second])
+                    self.assertIn(f"change review: failed — {beta_review}: durability unconfirmed", result.stdout)
+                    self.assertIn("fixture directory sync failed", result.stdout)
+                    self.assertNotIn(f"{beta_review} not written", result.stdout)
+                    lines = [line for line in result.stdout.splitlines() if "row(s) added to" in line]
+                    self.assertEqual(len(lines), 2, result.stdout)
+                    for path, change in ((review, "Alpha changes"), (beta_review, "Beta changes")):
+                        self.assertTrue(any(f"1 row(s) added to {path}; | C1 | {change} |" in line for line in lines), lines)
+                    for unit in ("alpha", "beta"):
+                        self.assertIn(f"send {unit}: phase 2 (", result.stdout)
+                    self.assertEqual(result.stdout.count("nothing to resend: the merge is on main"), 2, result.stdout)
+                    continue
                 if push_failed:
                     self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                     self.assertEqual(self.showrunner_state(), showrunner)
@@ -434,11 +450,7 @@ print("still waiting for memory: src/alpha.txt", file=sys.stderr, flush=True)
                         self.assertIn(f" · {merges[1][:9]} |", beta_review.read_text(), result.stdout + result.stderr)
                     self.assertIn("alpha phase 2", self.log.read_text())
                     self.assertIn("beta phase 2", beta_log.read_text())
-                    if outcome == "second directory sync fails":
-                        self.assertIn(f"change review: warning — {beta_review}: durability unconfirmed", result.stdout)
-                        self.assertIn("fixture directory sync failed", result.stdout)
-                        self.assertNotIn(f"{beta_review} not written", result.stdout)
-                    if outcome in ("separate lists", "second directory sync fails"):
+                    if outcome == "separate lists":
                         lines = [line for line in result.stdout.splitlines() if "row(s) added to" in line]
                         self.assertEqual(len(lines), 2, result.stdout)
                         for path, change in ((review, "Alpha changes"), (beta_review, "Beta changes")):
@@ -3530,6 +3542,62 @@ if not changed.exists():
         self.assertEqual(self.gates[0].present, frozenset({"alpha", "beta", "delta"}))
         self.assertTrue(all(call.present == frozenset({"alpha", "delta"}) for call in self.gates[1:]))
 
+    def fail_validation_while(self, marker: str, *, span: str) -> None:
+        """Fail the push validation with a cargo-mend warning while the tested tree holds the marker file."""
+        self.push = "validate_and_push"
+        self.production_doc(merge_tests_line=f"- **Merge tests:** `{GROUP_GATE}`", change_review=self.review)
+        write_stdlib_tool(self.bin / "validate_and_push.sh", VALIDATION_STUB + f"""
+if Path({marker!r}).is_file() and not (state / "validation-green").exists():
+    print("=== STEP: cargo-mend (in-repo build) ===", flush=True)
+    print("warning: `pub` is broader than this nested module boundary", flush=True)
+    print(" --> {span}:5:1", flush=True)
+    print("summary: 1 mend warning", flush=True)
+    print("!!! VALIDATION FAILED at step: cargo-mend (in-repo build) !!!", flush=True)
+    raise SystemExit(1)
+""")
+
+    def test_a_push_validation_failure_in_one_row_returns_that_row_and_the_rest_merge(self) -> None:
+        # Group 52 (Dec 13): a cargo-mend warning in the row's own file stopped the group at adding_entries.
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2)
+        self.fail_validation_while(beta.path, span=beta.path)
+
+        with self.gate(lambda _: self.red()):
+            _ = self.batch(alpha, beta)
+
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.SENT_BACK)
+        self.assert_group_entries(alpha)
+        group = self.group()
+        self.assertIs(group.step, merge_group_record.Step.DONE)
+        returned, = group.returns
+        self.assertEqual((returned.row.commit, returned.receipt, returned.requested), (beta.commit, beta.commit, False))
+        self.assertIn("The push validation failed in the files of this row: ", returned.detail)
+        self.assertIn(f"send beta: phase 2 ({beta.commit[:12]})", self.last_batch_output)
+        with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+            self.assertEqual(land_runs.last_results()[beta.commit]["state"], "returned")
+            self.assertEqual(land_queue.read_items(), [])
+
+    def test_a_requested_return_at_adding_entries_takes_the_row_out(self) -> None:
+        # Group 52 (Dec 13): a failure in no row's own files stops the group at adding_entries.
+        # The line then asks it to return beta; the next run returns beta there and merges alpha.
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2)
+        self.fail_validation_while(beta.path, span="src/shared.txt")
+
+        with self.gate(lambda _: self.red()):
+            stopped = self.batch(alpha, beta)
+            self.assertEqual(stopped.returncode, 1, self.last_batch_output)
+            self.assertIs(self.group().step, merge_group_record.Step.ADDING_ENTRIES)
+            with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+                _ = land_queue.return_member("beta 2")
+            _ = (self.state / "validation-green").write_text("", encoding="utf-8")
+            _ = self.batch(alpha, beta, approve=False)
+
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.SENT_BACK)
+        self.assert_group_entries(alpha)
+        returned, = self.group().returns
+        self.assertEqual((returned.row.commit, returned.requested), (beta.commit, True))
+
     def test_refused_merge_record_returns_one_row_and_merges_the_rest(self) -> None:
         alpha = self.row("alpha", 1)
         beta = self.row("beta", 2, names_item=False)
@@ -3866,6 +3934,50 @@ if not changed.exists():
         fixture_list_items(self.env, 1)
         self.assert_carried_entry(self.row(
             "gamma", 3, review_text="Change-Review: Change gamma | Open the change | It appears | after deploy | image {image}"))
+
+    def test_two_carried_commits_on_one_item_each_get_an_entry(self) -> None:
+        # astra round 4 P1-2 (List 2467 rule 1): an entry answers one (commit, item) pair, not the item.
+        fixture_list_items(self.env, 1)
+        gamma = self.row("gamma", 3, review_text="Change-Review: none — first repair")
+        delta = self.row("delta", 3, ancestor=gamma, path="src/delta-part.txt",
+                         review_text="Change-Review: none — second repair")
+        alpha = self.row("alpha", 1, ancestor=delta, subject="checkpoint(alpha): phase l1")
+        with self.gate(lambda _: self.red()):
+            result = self.batch(alpha, phase="l1")
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        text = self.review.read_text(encoding="utf-8")
+        self.assertIn("No visible change: first repair", text, self.last_batch_output)
+        self.assertIn("No visible change: second repair", text, self.last_batch_output)
+
+    def test_a_carried_commit_with_the_title_of_its_checkpoint_keeps_its_item(self) -> None:
+        # astra round 4 P1-3 (List 2467 rule 1): the checkpoint replaces only the items it names itself.
+        fixture_list_items(self.env, 1)
+        line = "Change-Review: Same change | Open the change | It appears | image {image}"
+        gamma = self.row("gamma", 3, review_text=line)
+        alpha = self.row("alpha", 1, ancestor=gamma, subject="checkpoint(alpha): phase l1", review_text=line)
+        with self.gate(lambda _: self.red()):
+            result = self.batch(alpha, phase="l1")
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        self.assertEqual(sorted(item for item, _ in self.entries()), ["L1", "L3"], self.last_batch_output)
+
+    def test_a_carried_merge_commit_trailer_gets_an_entry(self) -> None:
+        # astra round 4 P1-4 (List 2467 rule 1): a merge commit that the row carries names L3 in its trailer.
+        fixture_list_items(self.env, 1, 3)
+        gamma = self.row("gamma", 3, names_item=False, review_text="Change-Review: none — gamma part")
+        _ = self.git("merge", "--no-ff", gamma.commit, "-m",
+                     "Merge gamma\n\nChange-Review-Item: L3\nChange-Review: none — carried merge",
+                     cwd=self.unit, fixture_trailer=False)
+        alpha = self.row("alpha", 1, subject="checkpoint(alpha): phase l1")
+        with self.gate(lambda _: self.red()):
+            result = self.batch(alpha, phase="l1")
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        self.assertEqual(sorted(item for item, _ in self.entries()), ["L1", "L3"], self.last_batch_output)
+
+    def test_a_carried_line_whose_image_fails_still_gets_an_entry(self) -> None:
+        # astra round 4 P1-5 (List 2467 rule 1): a ready line counts only when its row is written.
+        fixture_list_items(self.env, 1)
+        self.assert_carried_entry(self.row(
+            "gamma", 3, review_text="Change-Review: Change gamma | Open the change | It appears | image fedcba987654"))
 
     def test_two_changes_on_one_list_item_get_distinct_entries(self) -> None:
         alpha = self.row("alpha", 1)

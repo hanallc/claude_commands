@@ -20,7 +20,7 @@ from pathlib import Path
 import re
 import socket
 import sys
-from threading import Lock
+from threading import Lock, RLock
 from typing import TYPE_CHECKING, Literal, Protocol, TypeVar, cast
 
 from scripts.lib import conf_reads
@@ -113,6 +113,21 @@ def report_key_changes() -> Generator[None]:
         yield
     finally:
         _report_changes.reset(token)
+
+
+_one_read: ContextVar[dict[tuple[str | Path, Path, bool], ConfigRead] | None] = ContextVar("one_read_per_file", default=None)
+# Threads that copy the scope share its reads.
+_one_read_lock = RLock()
+
+
+@contextmanager
+def one_read_per_file() -> Generator[None]:
+    """Read each live file once in the scope. An edit in the scope applies to the next scope."""
+    token = _one_read.set({})
+    try:
+        yield
+    finally:
+        _one_read.reset(token)
 
 
 def _key_warning(source: Path, key: str, reason: str, bad: str,
@@ -457,6 +472,19 @@ def read(file: str | Path, *, load: Callable[[Path], ConfigurationBytes] | None 
 
 def _read_file(file: str | Path, source: Path, *, load: Callable[[Path], ConfigurationBytes] | None = None,
                fixture_stem: str | None = None) -> ConfigRead:
+    reads = _one_read.get()
+    if reads is None or load is not None or fixture_stem is not None:
+        return _read_now(file, source, load=load, fixture_stem=fixture_stem)
+    key = (file, source, _report_changes.get())
+    with _one_read_lock:
+        config = reads.get(key)
+        if config is None:
+            config = reads[key] = _read_now(file, source)
+    return config
+
+
+def _read_now(file: str | Path, source: Path, *, load: Callable[[Path], ConfigurationBytes] | None = None,
+              fixture_stem: str | None = None) -> ConfigRead:
     repository_allowed = not _uses_directory_override()
     stamp: ConfigurationStamp | UnstampedConfiguration = UnstampedConfiguration.UNSTAMPED
     recording = conf_reads.input_enabled()

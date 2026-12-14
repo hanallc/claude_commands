@@ -288,7 +288,7 @@ The hook never sends a message. Successes, socket misses, and unrelated failures
 
 Every ssh send runs `"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/message/send.py" --here ...` with the text on stdin. `remote()` reads the outcome word from the last stdout line there, prefixing the detail `on <host>: `; a run that prints no outcome line (usage errors, `cannot take messages`, ambiguity, `no roster session has address`, which go to stderr) returns `FAILED: ssh <host>: <reason>`. Action flags are forwarded only for `--to user`.
 
-Outcomes print as one line and log with the full text to `$XDG_STATE_HOME/message/log.jsonl` (default `~/.local/state/message`):
+Outcomes print as one line and log with the full text to `$XDG_STATE_HOME/message/log.jsonl` (default `~/.local/state/message`). Once Review has made `message/review-asks.jsonl`, a Review Ask entry also goes to that file under the same lock (see [review-links.md](review-links.md)):
 
 | Line | Exit | Meaning |
 |---|---|---|
@@ -307,7 +307,7 @@ Usage errors, the stderr-only refusals above, an unreadable `--file` and an empt
 `send.py` uses the checked relay for every Claude socket delivery on both hosts while postmaster is off.
 `_postmaster_recipient` returns `RecipientNotInRegistry` for all recipients.
 The direct relay receives the original timeout and logs `unresolved`.
-When Herdr reports one foreground Claude PID with unavailable argv, the relay can use the registry for the exact conversation.
+When the pane has one foreground Claude PID with unavailable argv, the relay can use the registry for the exact conversation.
 This route requires one registry record with the same live PID, process start, and a socket path.
 The conversation ID must be a canonical UUID.
 A pane report that names a different conversation or is unreadable prevents this route.

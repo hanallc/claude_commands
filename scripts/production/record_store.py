@@ -15,11 +15,12 @@ from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import StrEnum
+from hashlib import sha256
 from io import StringIO
 from itertools import chain
 from pathlib import Path
 from threading import Lock, local
-from typing import Literal, NamedTuple, cast
+from typing import Literal, NamedTuple, TextIO, cast
 
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, existing_writer_lock, prepared_replacement, sync_folder, write_bytes_atomic, write_text_atomic
 from scripts.lib.file_lock import LockResult, exclusive
@@ -157,15 +158,14 @@ PROPOSALS_FIELD = "Proposals"
 
 def issues_folder(doc: Path, *, lines: list[str] | None = None) -> Path | None:
     """Return the configured folder, or None when the document has no proposals field."""
-    if lines is None:
-        try:
-            lines = doc.read_text(encoding="utf-8").splitlines()
-        except UnicodeError as error:
-            raise OSError(f"{doc}: {error}") from error
     try:
-        folder = Path(production_field(lines, PROPOSALS_FIELD)).expanduser()
+        lines = doc.read_text(encoding="utf-8").splitlines() if lines is None else lines
+        field = production_field(lines, PROPOSALS_FIELD)
     except Refusal:
         return None
+    except UnicodeError as error:
+        raise OSError(f"{doc}: {error}") from error
+    folder = Path(field).expanduser()
     if folder.is_absolute():
         return folder
     try:
@@ -181,14 +181,54 @@ FileStamp = tuple[int, int, int, int, int, int]
 MISSING_STAMP: FileStamp = (0, 0, 0, 0, 0, 0)
 
 
+class ReviewSourceRevisionChanged(OSError):
+    """A prepared source changed before Review could publish it."""
+
+
 def file_stamp(path: Path) -> FileStamp:
     """Stamp a file without its access time."""
     try:
         status = path.stat()
     except (FileNotFoundError, NotADirectoryError):
         return MISSING_STAMP
+    return stat_stamp(status)
+
+
+def stat_stamp(status: os.stat_result) -> FileStamp:
+    """Give the same revision for a path and its open file."""
     return (status.st_mode, status.st_dev, status.st_ino, status.st_size,
             status.st_mtime_ns, status.st_ctime_ns)
+
+
+class ReviewSourceIndex(StrEnum):
+    ABSENT = 'missing, stale or damaged index'
+
+
+def _review_source_index(path: Path, kind: str) -> Path:
+    name = sha256(os.fsencode(path.absolute())).hexdigest()
+    return state_root() / 'counts' / kind / (name + '.json')
+
+
+def load_review_source_index(path: Path, kind: str, revision: FileStamp) -> list[object] | ReviewSourceIndex:
+    try:
+        data = cast(object, json.loads(_review_source_index(path, kind).read_bytes()))
+    except (OSError, ValueError, RecursionError):
+        return ReviewSourceIndex.ABSENT
+    if not isinstance(data, list):
+        return ReviewSourceIndex.ABSENT
+    fields = cast(list[object], data)
+    if len(fields) != 2 or list(revision) != fields[0] or not isinstance(fields[1], list):
+        return ReviewSourceIndex.ABSENT
+    return cast(list[object], fields[1])
+
+
+def save_review_source_index(path: Path, kind: str, revision: FileStamp, rows: Iterable[object]) -> None:
+    try:
+        if file_stamp(path) == revision:
+            write_bytes_atomic(_review_source_index(path, kind), json.dumps((revision, list(rows))).encode(), mode=0o600)
+    except OSError:
+        # A read-only checkout can still use the index for this read.
+        pass
 
 
 FolderEntries = frozenset[tuple[str, int]]
@@ -1115,6 +1155,104 @@ def number_fields(path: Path, keys: frozenset[str]) -> Issue:
     except (OSError, UnicodeError) as error:
         raise OSError(f"Cannot read record {path}: {error}") from error
     return record_text_fields(path, text, keys)
+
+
+class RecordEncoding(StrEnum):
+    VALID_UTF8 = 'valid UTF-8'
+    INVALID_UTF8 = 'invalid UTF-8'
+
+
+QUESTION_ENCODING_INDEX = 'question-encoding-v1'
+
+
+_question_encoding: OrderedDict[tuple[Path, FileStamp], RecordEncoding] = OrderedDict()
+_question_encoding_lock = Lock()
+
+
+def _verify_question_encoding(path: Path, revision: FileStamp, stream: TextIO, block_size: int) -> None:
+    """Check selected Question text on the same open file as its header."""
+    key = path, revision
+    with _question_encoding_lock:
+        result = _question_encoding.get(key)
+    if result is None and revision[3] > block_size:
+        saved = load_review_source_index(path, QUESTION_ENCODING_INDEX, revision)
+        if saved == [RecordEncoding.VALID_UTF8.value]:
+            result = RecordEncoding.VALID_UTF8
+    if result is None:
+        result = RecordEncoding.VALID_UTF8
+        while chunk := stream.read(65536):
+            try:
+                _ = chunk.encode('utf-8')
+            except UnicodeError:
+                result = RecordEncoding.INVALID_UTF8
+                break
+        _verify_source_revision(path, revision, stream)
+        with _question_encoding_lock:
+            _question_encoding[key] = result
+            if len(_question_encoding) > 32768:
+                _ = _question_encoding.popitem(last=False)
+    if result is RecordEncoding.INVALID_UTF8:
+        raise OSError(f'Cannot read record {path}: invalid UTF-8')
+
+
+def prepare_question_encoding(path: Path) -> None:
+    """Publish encoding validation for Questions larger than one I/O block."""
+    try:
+        status = path.stat()
+        if status.st_size <= status.st_blksize:
+            return
+        revision = stat_stamp(status)
+        with path.open(encoding='utf-8', errors='surrogateescape', newline='') as stream:
+            if stat_stamp(os.fstat(stream.fileno())) != revision:
+                return
+            _verify_question_encoding(path, revision, stream, status.st_blksize)
+        save_review_source_index(path, QUESTION_ENCODING_INDEX, revision, (RecordEncoding.VALID_UTF8.value,))
+    except OSError:
+        # A later read can validate the revision if the proof is unavailable.
+        pass
+
+
+def _verify_source_revision(path: Path, revision: FileStamp, stream: TextIO) -> None:
+    if stat_stamp(os.fstat(stream.fileno())) != revision or file_stamp(path) != revision:
+        raise ReviewSourceRevisionChanged(f'The Question changed during indexing: {path}')
+
+
+def read_question_index_header(path: Path, sources: list[Path] | None, *, keys: frozenset[str] = ALL_FIELDS,
+                               select: Callable[[Issue], bool] | None = None) -> dict[str, list[str]]:
+    """Select a Question by its header before validating the selected revision."""
+    if sources is not None:
+        sources.append(path)
+    try:
+        with path.open(encoding='utf-8', errors='surrogateescape', newline='') as stream:
+            status = os.fstat(stream.fileno())
+            revision = stat_stamp(status)
+            header = issues.read_issue_header(stream)
+            for line in header.lines:
+                _ = line.encode('utf-8')
+            fields = header.decoded_fields(keys)
+            if select is not None and not select(Issue(path, fields)):
+                return {}
+            _verify_question_encoding(path, revision, stream, status.st_blksize)
+            _verify_source_revision(path, revision, stream)
+            return fields if select is None else header.decoded_fields()
+    except UnicodeError as error:
+        raise OSError(f'Cannot read record {path}: {error}') from error
+
+
+def read_index_header(path: Path, sources: list[Path] | None, *, keys: frozenset[str] = ALL_FIELDS,
+                      select: Callable[[Issue], bool] | None = None) -> dict[str, list[str]]:
+    """Select records from frontmatter without reading their bodies."""
+    if sources is not None:
+        sources.append(path)
+    try:
+        with path.open(encoding='utf-8', newline='') as stream:
+            header = issues.read_issue_header(stream)
+    except (OSError, UnicodeError) as error:
+        raise OSError(f"Cannot read record {path}: {error}") from error
+    fields = header.decoded_fields(keys)
+    if select is None:
+        return fields
+    return header.decoded_fields() if select(Issue(path, fields)) else {}
 
 
 def record_text_fields(path: Path, text: str, keys: frozenset[str] = ALL_FIELDS) -> Issue:

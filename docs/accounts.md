@@ -295,7 +295,7 @@ An unavailable local staff record supplies no group membership.
 Each problem below the table uses this form: `<home or account>: <what is wrong>; <cause>; <step to fix it>`.
 Accounts Problems hides pane launch warnings.
 The record at `~/.local/state/accounts/launch_warnings.json` shows the first time, last time, and number of reads for each warning kind that day.
-A detached sender files one report per warning kind per UTC day.
+A detached sender reports each warning kind to the `account-launch-warnings` duty holder once per UTC day.
 The sender formats the time in the user's configured zone.
 Each status read retries pending reports, including reports from earlier days.
 An MCP server difference uses one line for each account, server, and direction.

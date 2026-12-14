@@ -215,7 +215,9 @@ An earlier pending group delays a later group.
 The timer stops when the batch has no waiting group, reserved group, or pause transfer that needs recovery.
 A busy lock, a pending receipt or an unreadable receipt keeps the timer active.
 After a failed try, the timer tries again after `director_batch_retry_seconds`.
-A busy lock prints one `director group timer:` line to stderr.
+The first try that finds a busy lock prints one line to stderr. Later busy tries print nothing.
+The delivery after the wait prints one line with the wait time.
+The staff recovery timer (`shutdown.py _recover-director-groups`) prints the same two lines.
 A timer start failure reports an error and keeps the saved groups.
 A normal send checks for a due group before it saves the new message.
 
@@ -530,8 +532,9 @@ Legacy failure records remain readable by the existing tools.
   - On failure, the far side prints `send.py: failed push JSON: {…, reviewed, need, held}` to stderr. The calling side reads that record first, so `reviewed` and `need` survive even when ssh drops stdout. It then writes the marker with `held_machine=<host>`.
   - The header is the first line starting with `SENT|HELD|SKIPPED|QUEUED|FAILED|REFUSED|REPLACED: `. Every later line is kept, and the detail is prefixed `on <host>: `.
 - Template-fix requests:
-  - `send.py template-fix <json>` stamps `template-fixes/<user-zone date>-<sha256(text_id)>` under a per-id lock, so each text id gets at most one notice per day.
-  - It then starts a detached `template-fix-deliver`. That sends `Fix push template <id>` with `--from "push template review"` to `TEMPLATE_FIX_SESSION` from `config/notify.conf`, or to `natedev` when that key is unset.
+  - `send.py template-fix <json>` starts the delivery child before it saves `template-fixes/<user-zone date>-<sha256(text_id)>` under a per-ID lock.
+  - The stamp limits each text ID to one notice per day.
+  - The detached `template-fix-deliver` sends `Fix push template <id>` to the `template-fix-notices` duty holder. The sender is `push template review`.
   - Errors go to `template-fix-errors.jsonl`. There is no retry.
 
 `escalate.py close` keeps a sent blocked hold until `send.py retire` succeeds; a failed cancellation still reports its error, and the next close retries it. A review refusal saves `review_held` with a pending `review_reason`. `due` retries forwarding that result until the relay succeeds, then clears the reason; it never resubmits the refused user push.
@@ -605,6 +608,9 @@ New escalate holds retain their registered template and values.
   The text gives the assignment window, the type result, and the tests result.
   The tests result says `not part of this check`.
   Each failed result has its own key, `nightly-result:<id>`.
+  Silence can still deliver saved `nightly.result` pushes.
+  Successful checks and assigned failures send no result push.
+  The gate reports failed or incomplete full nightly results to the production owner.
 - `nightly.not_run` shows `Nightly check did not run`, the reason, and the next scheduled run in the user's time zone.
   It uses the key `nightly-result`. Silence keeps the newest push for each key.
   The gate omits the action line. The timer sends its own push with the `github-warmup` action when GitHub credentials are cold.
@@ -826,7 +832,7 @@ The `start` and `fixed` commands send no follow-up push.
 | `questions/<digest>.json` | Held registration questions |
 | `template-fixes/`, `template-fix-errors.jsonl` | Daily template-fix stamps and errors |
 
-- `config/notify.conf` holds `review_timeout_seconds=60` and an optional `TEMPLATE_FIX_SESSION`. `review.NOTIFY_CONFIG` is a module constant, and tests patch it.
+- `config/notify.conf` holds `review_timeout_seconds=60`. Tests patch `review.NOTIFY_CONFIG`.
 - Worker agents are called "workers", not "seats". Worker naming and its migration are in `docs/as-built/long-lived-workers.md` and `docs/accounts.md`, not here.
 
 ## Invariants

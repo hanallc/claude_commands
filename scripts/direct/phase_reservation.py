@@ -74,6 +74,7 @@ from uuid import UUID, uuid4
 
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, create_text_atomic, write_bytes_atomic, write_text_atomic
 from scripts.lib import berth_board, build_folders, copy_record, unit_runs
+from scripts.lib.berth_bound import BOUND_PHASE_ENVIRONMENT
 from scripts.production import staff
 from scripts.production.development_roles import is_test_role
 from scripts.agents import worker_lifecycle
@@ -117,7 +118,6 @@ LEDGER_UNREADABLE = "ledger_unreadable"
 # repository, and a ledger it cannot read (a scratch clone has none), since ledger loss fails open.
 FAILS_OPEN = frozenset({UNCONFIGURED, LEDGER_UNREADABLE})
 SESSION_ENVIRONMENT = "CARGO_BERTH_SESSION_ID"
-BOUND_PHASE_ENVIRONMENT = "UNIT_BERTH_BOUND"
 PHASE_BINDINGS = "berth-owner-bindings"
 # The engine leaves the phase unmapped when another session holds every checked path.
 LEFT_UNMAPPED = "left_unmapped"

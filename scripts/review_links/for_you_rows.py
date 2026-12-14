@@ -11,6 +11,7 @@ from scripts.rebuild import need
 
 if TYPE_CHECKING:
     from scripts.production.update_registration import RefusalCard, StudioFilingReason
+    from scripts.review_links.refusal_answer_index import RefusalAnswerDelivery
 
 
 @dataclass(frozen=True)
@@ -59,10 +60,8 @@ class ActionRequesterName:
 
 
 @dataclass(frozen=True)
-class RefusalAnswerDelivery:
-    """A saved answer with an active Studio delivery."""
-
-    error: str | None = None
+class NoRefusalAnswerDelivery:
+    """The card has no active Studio answer delivery."""
 
 
 @dataclass(frozen=True)
@@ -97,7 +96,8 @@ class ForYouRow:
     filing_failures: int = 0
     studio_filing_error: StudioFilingReason | None = field(default=None, kw_only=True)
     refusal: RefusalCard | None = field(default=None, kw_only=True)
-    refusal_delivery: RefusalAnswerDelivery | None = field(default=None, kw_only=True)
+    refusal_delivery: RefusalAnswerDelivery | NoRefusalAnswerDelivery = field(
+        default=NoRefusalAnswerDelivery(), kw_only=True)
 
     @property
     def is_question_card(self) -> bool:

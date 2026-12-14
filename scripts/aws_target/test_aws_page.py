@@ -1,7 +1,8 @@
 """Check the published AWS table and quota case instructions."""
 
-from collections.abc import Mapping, Sequence
-from contextlib import redirect_stderr, redirect_stdout
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -12,22 +13,24 @@ from pathlib import Path
 import re
 import os
 import shutil
+import sqlite3
 import subprocess
 import time
-from typing import cast, override
+from typing import BinaryIO, cast, override
 import unittest
 from unittest import mock
 
 from scripts.alerts import aws_reads
 from scripts.aws_target import (
-    aws_page, aws_target, cloud_gate, console_help, ledger, ledger_test_support, machines, quota_requests, run_cost, spot_table,
-    teardown,
+    aws_page, aws_target, cloud_gate, config as aws_config, console_help, ledger, ledger_test_support, machines,
+    quota_requests, run_cost, spot_table, teardown,
 )
 from scripts.aws_target import spend as aws_spend
 from scripts.aws_target.test_machines import machine_entries
 from scripts.aws_target.aws_cli import AwsCli, AwsUnavailable
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, StepJob
 from scripts.lib import conf, conf_reads
+from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.file_lock import LockResult, exclusive
 from scripts.review_links.browser_test_support import Chrome, chrome_page_dom
 
@@ -149,6 +152,184 @@ lifetime_minutes=30
 # whole: 1..
 gpu_spot_quota_request_vcpus=32
 """)
+
+
+PUBLISH_AT = ledger_test_support.instant('2026-01-15T12:00:00Z')
+
+
+def seed_publish_history(root: Path, settings: Path) -> Path:
+    """Create a compact ledger and a launch index with old and recent rows."""
+    old = PUBLISH_AT - 120 * 86400
+    recent = PUBLISH_AT - 1800
+    size, region = 'c7a.8xlarge', 'us-east-2'
+    book = ledger.CostLedger(root / 'source')
+    with book.transaction() as evidence:
+        evidence.inventories.append(ledger.ResourceInventory(old, (), 'fixture', builder_removed=True))
+        for attempt, at in (('old', old), ('recent', recent)):
+            evidence.gate_reservations.append(ledger.GateReservation(attempt, at, at + 600, Decimal(1), Decimal(0),
+                ledger.GateTerminated(at + 600, f'i-{attempt}'), instance_type=size, region=region))
+    directory = root / 'compact'
+    book.stage_gate_start(directory, settings, PUBLISH_AT)
+    events = (
+        {'time': old, 'attempt': 'old', 'result': 'launched'},
+        {'time': recent, 'attempt': 'recent', 'result': 'launched'},
+        {'time': recent + 600, 'attempt': 'recent', 'result': 'finished', 'gate_s': 540},
+        {'time': recent + 900, 'attempt': 'refusal', 'result': 'refused', 'error_code': 'AuthFailure'},
+        {'time': recent + 960, 'attempt': 'old', 'result': 'fallback', 'error_code': 'Blocked'},
+    )
+    for event in events:
+        cloud_gate.append_launch(directory, {'mode': 'gate', 'region': region, 'instance_type': size, **event},
+                                 gate_job=StepJob('test-all'))
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        _ = worker.submit(ledger.GateSpendingReader(directory).read_pricing_launch_history).result()
+    cloud_gate.save(directory / 'gate-deployment.json', {'regions': [
+        {'region': region, 'subnets': [{'id': 'subnet-fixture', 'zone': region + 'a'}]},
+    ]})
+    ledger.write_spot_prices(directory, [ledger.RegionalSpotPrice(region, region + 'a', size, Decimal(1), PUBLISH_AT)])
+    return directory
+
+
+@contextmanager
+def require_bounded_publish() -> Generator[None]:
+    """Fail if a publisher scans the launch journal, launch index, or confirmed bookings."""
+    with (mock.patch.object(ledger._GateBookingHistory, 'read',  # pyright: ignore[reportPrivateUsage]
+                            side_effect=AssertionError('full confirmed booking history')),
+          mock.patch.object(ledger._GateJournalIndex, 'history',  # pyright: ignore[reportPrivateUsage]
+                            side_effect=AssertionError('full launch index')),
+          mock.patch.object(ledger._JournalAppend, 'rows',  # pyright: ignore[reportPrivateUsage]
+                            side_effect=AssertionError('full launch journal')),
+          mock.patch.object(ledger._JournalRows, 'spans_from',  # pyright: ignore[reportPrivateUsage]
+                            side_effect=AssertionError('all journal spans'))):
+        yield
+
+
+class AwsPageHistoryTests(PageCostFixture):
+    def publish_data(self, directory: Path) -> aws_page.PageData:
+        page = aws_page.publish(directory, PUBLISH_AT, self.root / 'page', settings_path=self.settings)
+        raw = page.read_text().split('<script id="aws-prices-data" type="application/json">', 1)[1]
+        return cast(aws_page.PageData, json.loads(raw.split('</script>', 1)[0]))
+
+    def test_publish_reads_only_the_history_needed_by_the_page(self) -> None:
+        self.configure_gate('spot_candidate_regions=us-east-2\n')
+        directory = seed_publish_history(self.root, self.settings)
+        with (require_bounded_publish(),
+              mock.patch.object(aws_config, 'cloud_gate_launch_switch', return_value=aws_page.GATE_SWITCH_ON)):
+            data = self.publish_data(directory)
+        state = data['launch_state']
+        assert state['kind'] == 'refused'
+        self.assertEqual((state['code'], state['count']), ('AuthFailure', 1))
+        self.assertEqual(data['spend']['unavailable'], '')
+
+    def append_finished_run(self, directory: Path) -> None:
+        for at, result in ((PUBLISH_AT - 3600, 'launched'), (PUBLISH_AT - 3000, 'finished')):
+            cloud_gate.append_launch(directory, {'time': at, 'attempt': 'extra', 'result': result, 'mode': 'gate',
+                                     'instance_type': 'c7a.8xlarge', 'region': 'us-east-2', 'gate_s': 540},
+                                     gate_job=StepJob('test-all'))
+
+    def test_publish_uses_saved_outcomes_and_opens_gate_configuration_once(self) -> None:
+        self.configure_gate('spot_candidate_regions=us-east-2\n')
+        directory = seed_publish_history(self.root, self.settings)
+        self.append_finished_run(directory)
+        opens: list[Path] = []
+        outcome_opens: list[int] = []
+        journal_path = ledger.CostLedger(directory).launch_history_path
+        original_open = Path.open
+        read_outcomes = ledger.GateLaunchHistory.page_run_rows
+
+        def counted_open(path: Path, *args: object, **kwargs: object) -> object:
+            opens.append(path)
+            return cast(Callable[..., object], original_open)(path, *args, **kwargs)
+
+        def counted_outcomes(history: ledger.GateLaunchHistory, since: float, end: float
+                             ) -> tuple[list[tuple[float, Mapping[str, object]]], dict[str, Mapping[str, object]]]:
+            before = opens.count(journal_path)
+            rows = read_outcomes(history, since, end)
+            outcome_opens.append(opens.count(journal_path) - before)
+            return rows
+
+        with (mock.patch.object(Path, 'open', autospec=True, side_effect=counted_open),
+              mock.patch.object(ledger.GateLaunchHistory, 'page_run_rows', counted_outcomes),
+              mock.patch.object(ledger.GateSpendingReader, 'read_page_launch_history', autospec=True,
+                                side_effect=ledger.GateSpendingReader.read_page_launch_history) as read_journal,
+              mock.patch.object(aws_config, 'cloud_gate_launch_switch', return_value=aws_page.GATE_SWITCH_ON)):
+            data = self.publish_data(directory)
+        read_journal.assert_called_once()
+        self.assertEqual(outcome_opens, [0])
+        self.assertEqual([path for path in opens if path.name == 'cloud_gate.conf'], [self.root / 'cloud_gate.conf'])
+        self.assertEqual(data['spend']['unavailable'], '')
+        sizes = data['spend'].get('machine_sizes')
+        assert sizes is not None
+        [size] = [row for row in sizes['rows'] if row['size'] == 'c7a.8xlarge']
+        self.assertEqual(size['groups'][0]['runs'], 2)
+
+    def test_next_publish_reads_new_outcomes_and_machine_settings(self) -> None:
+        self.configure_gate('spot_candidate_regions=us-east-2\n')
+        directory = seed_publish_history(self.root, self.settings)
+        before = self.publish_data(directory)
+        self.append_finished_run(directory)
+        self.configure_gate('machines=m7a.8xlarge cpu 32, c7a.8xlarge cpu 16\n')
+        after = self.publish_data(directory)
+        for data, vcpus, runs in ((before, 32, 1), (after, 16, 2)):
+            self.assertIn(f'c7a.8xlarge ({vcpus} vCPUs)', data['quotas'][0]['headers'])
+            sizes = data['spend'].get('machine_sizes')
+            assert sizes is not None
+            [size] = [row for row in sizes['rows'] if row['size'] == 'c7a.8xlarge']
+            self.assertEqual(size['groups'][0]['runs'], runs)
+
+    @contextmanager
+    def journal_offsets(self) -> Generator[list[int]]:
+        offsets: list[int] = []
+        journal_lines = ledger._journal_lines  # pyright: ignore[reportPrivateUsage]
+
+        def record(stream: BinaryIO, start: int, end: int) -> Iterator[tuple[int, bytes]]:
+            offsets.append(start)
+            yield from journal_lines(stream, start, end)
+
+        with mock.patch.object(ledger, '_journal_lines', record):
+            yield offsets
+
+    def finished_runs(self, data: aws_page.PageData) -> int:
+        sizes = data['spend'].get('machine_sizes')
+        assert sizes is not None
+        [size] = [row for row in sizes['rows'] if row['size'] == 'c7a.8xlarge']
+        return size['groups'][0]['runs']
+
+    def test_publish_reads_only_the_appended_journal_rows(self) -> None:
+        directory = seed_publish_history(self.root, self.settings)
+        journal = ledger.CostLedger(directory).launch_history_path
+        self.assertEqual(self.finished_runs(self.publish_data(directory)), 1)
+        offset = journal.stat().st_size
+        self.append_finished_run(directory)
+        with self.journal_offsets() as offsets:
+            self.assertEqual(self.finished_runs(self.publish_data(directory)), 2)
+        self.assertEqual(offsets, [offset])
+        with self.journal_offsets() as offsets, ThreadPoolExecutor(max_workers=1) as worker:
+            data = worker.submit(self.publish_data, directory).result()
+        self.assertEqual(self.finished_runs(data), 2)
+        self.assertEqual(offsets, [])
+
+    def test_publish_rebuilds_the_outcomes_after_a_journal_or_mark_change(self) -> None:
+        for change in ('shorter', 'replacement', 'saved tail', 'index mark'):
+            with self.subTest(change=change):
+                directory = seed_publish_history(self.root / change, self.settings)
+                journal = ledger.CostLedger(directory).launch_history_path
+                self.assertEqual(self.finished_runs(self.publish_data(directory)), 1)
+                original = journal.read_text()
+                rewritten = original.replace('test-all', 'no-step!')
+                if change == 'shorter':
+                    _ = journal.write_text(rewritten.splitlines(keepends=True)[0])
+                elif change == 'replacement':
+                    write_text_atomic(journal, rewritten)
+                elif change == 'saved tail':
+                    _ = journal.write_text(rewritten.replace('Blocked', 'Changed'))
+                    self.append_finished_run(directory)
+                else:
+                    with closing(sqlite3.connect(journal.with_suffix('.index.sqlite'))) as db, db:
+                        db.execute('DELETE FROM report_outcomes WHERE position = -1').close()
+                expected = int(change in ('saved tail', 'index mark'))
+                with self.journal_offsets() as offsets:
+                    self.assertEqual(self.finished_runs(self.publish_data(directory)), expected)
+                self.assertEqual(offsets, [0])
 
 
 class AwsImageStorageTests(PageCostFixture):
@@ -1257,7 +1438,7 @@ class AwsCombinedTableTests(PageCostFixture):
             bill_so_far=ledger.BillSoFar(Decimal('3.62'), Decimal(3)))
         spend = aws_spend.Spend((today, yesterday), Decimal(20), Decimal(400))
         limit_changes = (aws_spend.LimitChange(start - 3600, Decimal(70), Decimal(20)),)
-        with (mock.patch.object(aws_spend, 'read_spend', return_value=spend),
+        with (mock.patch.object(aws_page, '_read_spend', return_value=spend),
               mock.patch.object(aws_spend, 'daily_limit_changes', return_value=limit_changes)):
             self.run_browser_checks('', """
     const [today, yesterday, month] = document.querySelectorAll("#spend-tiles .tile");
@@ -2254,8 +2435,9 @@ class AwsPageGateTimePriceTests(ledger_test_support.CostFixture):
         for recovery in (False, True):
             with self.subTest(regions='configuration changes during publication', recovery=recovery):
                 def read_before_config_change(directory: Path, stamp: int, values: conf.ConfigRead,
-                                              policy: conf.ConfigRead) -> run_cost.GatePricingInputs:
-                    inputs = read_inputs(directory, stamp, values, policy)
+                                              policy: conf.ConfigRead, *, journal: ledger.GateLaunchHistory
+                                              ) -> run_cost.GatePricingInputs:
+                    inputs = read_inputs(directory, stamp, values, policy, journal=journal)
                     self.configure_gate(f'spot_candidate_regions={north}')
                     if recovery:
                         record_gate_config('Record the changed regions')

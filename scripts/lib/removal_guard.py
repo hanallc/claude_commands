@@ -966,6 +966,7 @@ class Tool(Enum):
     DOC = "sweep:rustdoc"
     CARGO = "scratch:cargo"
     RETIRED_GATE = "gate_folders_delete"
+    PASS_END = "pass_end"
 
 
 LIST_DIRECTORY = Path(".local/state/removal-lists")

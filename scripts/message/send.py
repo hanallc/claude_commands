@@ -164,7 +164,7 @@ from scripts.lib import process_group, transcripts
 from scripts.message.address import CODEX_PREFIX, SESSION_PREFIX, SOCKET_PREFIX, STAFF_PREFIX, USER as USER, WORKER_PREFIX
 from scripts.production import session_staff, staff, unit_lookup, unit_names
 from scripts.production.development_roles import is_test_role
-from scripts.lib import agent_program, conf, file_lock, machines, operation_deadline, process_start, session_folder
+from scripts.lib import agent_program, conf, file_lock, machines, operation_deadline, peer_reach, process_start, session_folder
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, AtomicPublicationFailed, sync_folder, write_bytes_atomic
 from scripts.lib.atomic_file import write_text_atomic as write_atomic
 from scripts.notify import decision_priority
@@ -2003,8 +2003,8 @@ def retire_record(identity: PushIdentity, host: str) -> tuple[int, str]:
     # This host holds the key's window (remote() sends --repeat-minutes 0); the posting host holds the keys.
     forget_sent(identity)
     forwarded = shlex.join(["retire", "--to", USER, "--from", identity.sender, "--key", identity.key, "--exact-tag-key"])
-    command = ["ssh", "-o", "BatchMode=yes", host, f"{REMOTE} {forwarded}"]
-    code, out, err = run(command, "", user_cancel_timeout() + conf.read("send").number("remote_transport_seconds"))
+    budget = user_cancel_timeout() + conf.read("send").number("remote_transport_seconds")
+    code, out, err = peer_reach.run(host, [f"{REMOTE} {forwarded}"], lambda command: run(command, "", budget))
     lines = out.strip().splitlines()
     last = next((line for line in lines if line.startswith("FAILED:")), lines[-1] if lines else "")
     if code == 0:
@@ -2111,9 +2111,14 @@ def log(message: Message, result: Result, at: datetime, route: Route = NO_CLAUDE
         entry["via"] = route.via
         entry["postmaster"] = route.postmaster
         entry["seconds"] = round(route.seconds, 3)
+    asks = STATE / review_hold.REVIEW_ASK_LOG
     try:
-        append_record(STATE / "log.jsonl", entry,
-                      durable=message.key is not None and message.key.startswith("socket-recovery:"))
+        with locked():
+            repeat_guard.append_jsonl(STATE / "log.jsonl", entry,
+                                      durable=message.key is not None and message.key.startswith("socket-recovery:"))
+            # Before its first read, the Ask log does not exist; that read takes this entry from the message log.
+            if review_hold.is_review_ask(message.text) and asks.exists():
+                repeat_guard.append_jsonl(asks, entry)
     except Exception as error:
         repeat_guard.warn(f"message accounting: {error}")
 
@@ -4688,6 +4693,11 @@ def matching_recipients(
     if observed.problems and not addressed:
         return LocalRosterIncomplete(observed.diagnostics)
     peer = roster.peer_roster(os.environ, roster.peer_authority(membership))
+    if (isinstance(member, staff.StaffRow) and isinstance(thread, roster.NoCodexThread)
+            and any(isinstance(problem, roster.PeerNotReachedProblem) for problem in peer.problems)
+            and _on_this_machine(member, membership)):
+        # The peer did not answer and the staff record puts this member here, so this machine's roster answers.
+        return resolved(local, LocalOnly(), observed)
     problems = [*observed.diagnostics, *peer.diagnostics]
     member = NoStaffRecipient() if native else _staff_recipient_match(to, membership, observed=[*observed.entries, *peer.entries])
     if isinstance(member, RecipientLookupFailed):
@@ -4700,6 +4710,13 @@ def matching_recipients(
     if not matches and not local and peer.problems:
         return RecipientSearchFailed("; ".join(peer.problems), problems)
     return resolved(matches or local, NamedMachine(roster.remote.other_machine()), observed, peer)
+
+
+def _on_this_machine(member: staff.StaffRow, membership: staff.StaffSnapshot) -> bool:
+    machine = staff.member_machine(member)
+    if machine:
+        return staff.worktree_host(machine) == staff.worktree_host(machine_routes.local_machine())
+    return _local_worker(member, membership)
 
 
 def _local_worker(member: staff.StaffRow, membership: staff.StaffSnapshot) -> bool:
@@ -6432,16 +6449,8 @@ def template_fix_notice(record: dict[str, object]) -> None:
                 return
             if stamp.exists():
                 return
-            recipient = "natedev"
-            try:
-                for line in review.NOTIFY_CONFIG.read_text(encoding="utf-8").splitlines():
-                    name, separator, value = line.partition("#")[0].partition("=")
-                    if separator and name.strip() == "TEMPLATE_FIX_SESSION" and value.strip():
-                        recipient = value.strip()
-            except OSError:
-                pass
             text = "Fix registry push " + text_id + " today: it was sent despite failed review.\n" + json.dumps(record, ensure_ascii=False)
-            command = [str(Path(__file__).resolve().parents[1] / "lib/py"), str(Path(__file__).resolve()), "template-fix-deliver", text_id, recipient, text]
+            command = [str(Path(__file__).resolve().parents[1] / "lib/py"), str(Path(__file__).resolve()), "template-fix-deliver", text_id, text]
             # Delivery and its error record run in the detached child.
             _ = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL, start_new_session=True)
@@ -6462,15 +6471,18 @@ def log_template_fix_error(text_id: str, error: str) -> None:
         pass
 
 
-def deliver_template_fix(text_id: str, recipient: str, text: str) -> None:
+def deliver_template_fix(text_id: str, text: str) -> None:
     """Record recipient refusals as well as transport failures, with no retry."""
-    command = [sys.executable, str(Path(__file__).resolve()), "--to", recipient, "--from", "push template review",
-               "--summary", "Fix push template " + text_id, "--text", text]
+    from scripts.production import duty_alert
+
     try:
+        recipient = duty_alert.recipient(staff.Duty.TEMPLATE_FIX_NOTICES)
+        command = [sys.executable, str(Path(__file__).resolve()), "--to", recipient.address, "--from", "push template review",
+                   "--summary", "Fix push template " + text_id, "--text", recipient.message(text)]
         code, out, err = run(command, "", send_budget.seconds())
         if code != 0:
             log_template_fix_error(text_id, (err or out).strip() or ("timed out" if code is None else f"exit {code}"))
-    except OSError as error:
+    except (OSError, ValueError) as error:
         log_template_fix_error(text_id, str(error))
 
 
@@ -6551,7 +6563,7 @@ def remote(message: Message, host: str, options: Options) -> Result:
     elif message.to == USER and options.need == "blocked" and message.key is not None:
         # This host's claim holds the emergency's lifetime window; the run on host must not apply it again.
         forwarded += ["--repeat-minutes", "0"]
-    command = ["ssh", "-o", "BatchMode=yes", host, f"{'CLAUDE_PID= ' if message.to == USER else ''}{REMOTE} {shlex.join(forwarded)}"]
+    remote_command = f"{'CLAUDE_PID= ' if message.to == USER else ''}{REMOTE} {shlex.join(forwarded)}"
     once_key = message.key if options.once_per_key else None
     first_attempt = False
     if once_key is not None:
@@ -6563,7 +6575,8 @@ def remote(message: Message, host: str, options: Options) -> Result:
                 return Result("pending", ONCE_REMOTE_UNCONFIRMED)
             first_attempt = previous is None
             state["once_remote"] = destination
-    code, out, err = run(command, message.text, send_budget.remote_seconds(options.timeout))
+    budget = send_budget.remote_seconds(options.timeout)
+    code, out, err = peer_reach.run(host, [remote_command], lambda command: run(command, message.text, budget))
     receiver, err = recipient_report(err)
     error_lines = err.splitlines()
     repeat_guard_held = REPEAT_GUARD_REPORT in error_lines
@@ -8534,10 +8547,43 @@ def release_batch_from_timer(key: review_hold.BatchRecipientKey, unit: str) -> R
         result = DirectorBatchLockBusy("failed", str(error))
     else:
         result = release_producer_batch(key, report_limit_stdout=True)
-    if isinstance(result, DirectorBatchLockBusy):
-        print(f"director group timer: {result.detail}. Retry after {review_hold.batch_retry_seconds()} seconds.",
-              file=sys.stderr, flush=True)
+    report_group_wait(f"director group timer for {key.value}", result,
+                      f"Retry every {review_hold.batch_retry_seconds()} seconds.")
     return result
+
+
+def _group_wait_note(subject: str) -> Path:
+    return STATE / "director-group-waits" / (hashlib.sha256(subject.encode()).hexdigest() + ".txt")
+
+
+def report_group_wait(subject: str, result: Result, retry: str = "") -> None:
+    """Write one line when a director group starts to wait for a busy lock, and one line when the wait ends.
+
+    The timer tries again at each retry time. One line for each try filled the journal (List 2785).
+    """
+    note = _group_wait_note(subject)
+    if isinstance(result, DirectorBatchLockBusy):
+        note.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            descriptor = os.open(note, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            return
+        with os.fdopen(descriptor, "w") as handle:
+            _ = handle.write(now().isoformat())
+        line = (f"{subject}: {one_line(result.detail)}.", retry, "The next line comes when the wait ends.")
+        print(" ".join(part for part in line if part), file=sys.stderr, flush=True)
+        return
+    if result.outcome not in ("sent", "queued", "kept", "skipped"):
+        return
+    try:
+        started = datetime.fromisoformat(note.read_text())
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError):
+        started = None
+    note.unlink(missing_ok=True)
+    waited = "an unknown time" if started is None else f"{round((now() - started).total_seconds())} seconds"
+    print(f"{subject}: the wait for the busy lock ended after {waited}: {result.outcome}.", file=sys.stderr, flush=True)
 
 
 def is_director_queue_entry(row: QueueRow, receipt: str) -> bool:
@@ -10401,8 +10447,8 @@ def main(argv: list[str]) -> int:
             print(deliver_repeat_notice(state, notice, limits))
         case ["template-fix", failure_json]:
             template_fix_notice(as_dict(loads(failure_json)))
-        case ["template-fix-deliver", text_id, recipient, text]:
-            deliver_template_fix(text_id, recipient, text)
+        case ["template-fix-deliver", text_id, text] | ["template-fix-deliver", text_id, _, text]:
+            deliver_template_fix(text_id, text)
         case ["retire", *arguments]:
             request = parse_retire(arguments)
             if request.to == USER:

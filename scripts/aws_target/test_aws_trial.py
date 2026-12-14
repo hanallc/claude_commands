@@ -32,11 +32,11 @@ import unittest
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
-from scripts.aws_target import admin_secrets, aws_trial as trial, cloud_gate, gate_box, gate_source, ledger
+from scripts.aws_target import admin_secrets, aws_trial as trial, cloud_gate, cloud_gate_run, gate_box, gate_source, ledger
 from scripts.aws_target.ledger_test_support import CostFixture, install_aws_fixture_settings, override_fixture_settings, text_setting
 from scripts.aws_target.aws_target import AwsCli
 from scripts.build_queue.admission_jobs import StepJob
-from scripts.build_queue import admission_records, cloud_progress
+from scripts.build_queue import admission_records, cloud_progress, queue_place
 from scripts.build_queue.admission_wire import CloudGroup, Owner
 from scripts.agents import remote
 from scripts.lib import conf, file_lock, origin_deletion, process_stop
@@ -93,9 +93,7 @@ class GuestTests(unittest.TestCase):
         write_guest_config(root)
         _ = write_config_fixture(root / 'gate.conf', 'gate_time_limit_factor=1.5\n')
         _ = (root / 'buildlog.conf').write_text(
-            '# range: 0..\nindex_unused_days=2\n'
-            + '# range: 0..\nindex_touch_minutes=60\n'
-            + '# whole: 1..\nindex_spill_pages=65536\n')
+            '# whole: 1..\nindex_spill_pages=65536\n')
         _ = (root / 'build_folders.conf').write_text(
             f'roots.system={root}\nroots.build={root / "build"}\nroots.gate={root / "gate"}\n'
             + '# whole: 1..\nnames.suffix_length=8\n'
@@ -340,7 +338,7 @@ class GuestTests(unittest.TestCase):
                   mock.patch.object(gate, 'BuildHoldWait', side_effect=AssertionError('hold read')),
                   mock.patch.object(gate, 'gate_reservation', side_effect=AssertionError('admission')),
                   mock.patch.object(gate, 'shared_cpu_pool', side_effect=AssertionError('CPU pool')),
-                  mock.patch.object(gate, 'suite_scope_prefix', side_effect=AssertionError('scope')),
+                  mock.patch.object(queue_place, 'suite_scope_prefix', side_effect=AssertionError('scope')),
                   mock.patch.object(gate, 'gate_memory_limit_gib', side_effect=AssertionError('memory limit')),
                   mock.patch.object(gate, 'gate_state_dir', side_effect=AssertionError('test ledger')),
                   mock.patch.object(gate, 'typecheck_python', side_effect=AssertionError('type preparation during tests-only trial'))):
@@ -1124,7 +1122,7 @@ else:
 
     def guest(self, *, limit: float | None = None, private: bool = False, missing_package: bool = False
               ) -> tuple[dict[str, object], list[dict[str, object]]]:
-        from scripts.aws_target import gate_box, cloud_gate
+        from scripts.aws_target import cloud_gate, gate_box
         box = self.root / 'box'
         box.mkdir()
         guest_deadline_s = 600
@@ -1679,12 +1677,12 @@ printf '%s\\n' "$TRIAL_SERVICE_STATE"
         trial_group = CloudGroup('trial', 3, now, Owner(1, 'fixture'))
         worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-1', 1), ledger.CostLedger(self.state),
             self.settings, sidecar, clock=lambda: now)
-        slot = cloud_gate.CloudReservation(sidecar)
+        slot = cloud_gate_run.CloudReservation(sidecar)
         events: list[object] = []
 
         @contextmanager
         def reserve(repo: Path, path: Path, job: gate.SuiteMode | StepJob, *,
-                    group: CloudGroup) -> Generator[cloud_gate.CloudReservation]:
+                    group: CloudGroup) -> Generator[cloud_gate_run.CloudReservation]:
             self.assertEqual((repo, path, job, group),
                 (folder, sidecar, trial.PAIRED_TRIAL_JOB, trial_group))
             yield slot
@@ -1709,7 +1707,7 @@ printf '%s\\n' "$TRIAL_SERVICE_STATE"
             return {'status': 'complete'}
 
         with (mock.patch.object(cloud_gate, 'GateWorker', return_value=worker),
-              mock.patch.object(cloud_gate, 'cloud_reservation', side_effect=reserve),
+              mock.patch.object(cloud_gate_run, 'cloud_reservation', side_effect=reserve),
               mock.patch.object(worker, 'execute', side_effect=execute),
               mock.patch.object(trial, 'cleanup_trial', return_value=True)):
             trial.paired_module(folder, self.state, self.settings, Barrier(), group=trial_group)

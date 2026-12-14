@@ -3515,6 +3515,9 @@ def recover_director_groups(identity: staff.StaffId) -> int:
         row = record.by_id(identity)
         if row is not None:
             result = send.recover_director_groups(row)
+            send.report_group_wait(f"director group for {identity}", result)
+            if isinstance(result, send.DirectorBatchLockBusy):
+                return 1
             if result.outcome not in ("sent", "queued", "kept", "skipped"):
                 raise OSError(result.detail)
         else:

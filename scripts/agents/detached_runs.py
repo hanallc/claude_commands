@@ -102,10 +102,10 @@ _ENTRY_MODULES: Final = frozenset({
     "scripts.direct.pass_record", "scripts.direct.phase_reservation", "scripts.direct.phase_table",
     "scripts.direct.plan_history", "scripts.direct.progress_history", "scripts.direct.recorder_state",
     "scripts.direct.turn_wait", "scripts.herdr", "scripts.herdr.herdr", "scripts.herdr.herdr_types",
-    "scripts.herdr.launch_records", "scripts.herdr.message_proof", "scripts.herdr.pane_launch",
-    "scripts.herdr.pass_notices", "scripts.herdr.place", "scripts.herdr.turn_end", "scripts.herdr.worker_panes",
-    "scripts.lib", "scripts.lib.agent_program", "scripts.lib.agent_scope", "scripts.lib.atomic_file",
-    "scripts.lib.autocompact", "scripts.lib.berth_board", "scripts.lib.boot_identity",
+    "scripts.herdr.launch_records", "scripts.herdr.message_proof", "scripts.herdr.pane_env",
+    "scripts.herdr.pane_launch", "scripts.herdr.pass_notices", "scripts.herdr.place", "scripts.herdr.turn_end",
+    "scripts.herdr.worker_panes", "scripts.lib", "scripts.lib.agent_program", "scripts.lib.agent_scope", "scripts.lib.atomic_file",
+    "scripts.lib.autocompact", "scripts.lib.berth_board", "scripts.lib.berth_bound", "scripts.lib.boot_identity",
     "scripts.lib.build_folder_lock", "scripts.lib.build_folder_names", "scripts.lib.build_folders",
     "scripts.lib.build_steps", "scripts.lib.cancellation", "scripts.lib.cargo_output",
     "scripts.lib.cargo_target_config", "scripts.lib.claude_flags", "scripts.lib.codex_models_cache",
@@ -114,7 +114,7 @@ _ENTRY_MODULES: Final = frozenset({
     "scripts.lib.git_exclude", "scripts.lib.git_files", "scripts.lib.installed_tools", "scripts.lib.intervals",
     "scripts.lib.legacy_identity", "scripts.lib.limit_stops", "scripts.lib.lock_holder", "scripts.lib.machines",
     "scripts.lib.models_registry", "scripts.lib.nix_env", "scripts.lib.operation_deadline",
-    "scripts.lib.operation_environment", "scripts.lib.path_within", "scripts.lib.probe_session",
+    "scripts.lib.operation_environment", "scripts.lib.path_within", "scripts.lib.peer_reach", "scripts.lib.probe_session",
     "scripts.lib.proc_text", "scripts.lib.process_failure", "scripts.lib.process_group",
     "scripts.lib.process_start", "scripts.lib.process_stop", "scripts.lib.python_startup",
     "scripts.lib.python_startup.runtime_test_proof", "scripts.lib.python_startup.sitecustomize",
@@ -163,9 +163,10 @@ START_MODULES: Final = (_ENTRY_MODULES - {"scripts.direct.progress_history"}) | 
 })
 FINISH_MODULES: Final = _ENTRY_MODULES | {
     "scripts.astra.astra_roles", "scripts.build_hold.override_guard", "scripts.build_hold.shared_state_defaults",
-    "scripts.lint.style_review",
+    "scripts.lint.style_review", "scripts.lib.process_stat", "scripts.lib.run_result",
 }
-DELIVER_MODULES: Final = _ENTRY_MODULES
+# result_text reads the no-tests prefix from run_result.
+DELIVER_MODULES: Final = _ENTRY_MODULES | {"scripts.lib.process_stat", "scripts.lib.run_result"}
 
 
 # Exit status of `start` when no worker or director owns the run: run the command attached.
@@ -2222,6 +2223,11 @@ def _worker_result_pending(delivery: str) -> bool:
                                 FAILED_RESULT_PUSH))
 
 
+def result_not_sent(delivery: str) -> bool:
+    """Read whether the result delivery is still waiting and typed nothing into the worker's conversation."""
+    return delivery.startswith((DEFERRED_WORKER_RESULT, FAILED_WORKER_SUBMISSION))
+
+
 def _result_delivery_accepted(delivery: str) -> bool:
     return delivery.startswith(("sent: ", "queued: ", "skipped: ", "kept: ", "already delivered: "))
 
@@ -3321,7 +3327,19 @@ def _success_only_delivery(result: CommandResult) -> str:
     return f"nothing delivered: {_exit_words(result)} with a done message"
 
 
+def _last_log_line(log: str) -> str:
+    """Read the last line with text in the run log, or '' when the log is unreadable."""
+    try:
+        text = Path(log).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    lines = [line for line in text.splitlines() if line.strip()]
+    return lines[-1] if lines else ""
+
+
 def result_text(record: CommandRunRecord, result: CommandResult) -> str:
+    from scripts.lib import run_result
+
     exit_code = result.code if isinstance(result, CompletedCommand) else result
     stop_reason = record.get("stop_reason", "")
     if record.get("scope_error"):
@@ -3330,6 +3348,8 @@ def result_text(record: CommandRunRecord, result: CommandResult) -> str:
         verdict = f"STOPPED ({_exit_words(result)})"
     elif isinstance(exit_code, SupervisorLost):
         verdict = ORPHAN_VERDICT
+    elif exit_code == 0 and _last_log_line(record['log']).startswith(run_result.NO_TESTS_PREFIX):
+        verdict = "NO TESTS (exit 0; no test ran, not a pass)"
     elif exit_code == 0:
         verdict = "PASS (exit 0)"
     elif exit_code == SUPERSEDED_STATUS:

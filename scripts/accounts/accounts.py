@@ -68,7 +68,7 @@ from scripts.accounts.refusals import (  # noqa: E402
 )
 
 from scripts.accounts import next_moves
-from scripts.agents import member_launch, remote, stop_results
+from scripts.agents import member_launch, remote, stop_results, worker_lifecycle
 from scripts.message import send_result, session_send
 from scripts.accounts.role_map import (  # noqa: E402
     RoleMap as RoleMap, RoleMapChange as RoleMapChange,
@@ -3745,8 +3745,8 @@ class LiveGroupMember:
 
 
 def live_group_members() -> dict[ClaudeGroup, list[LiveGroupMember]]:
-    """Share the board's staff membership and live process accounts."""
-    return _read_local_role_sessions(GroupAccounts(), include_workers=False).members
+    """Read group membership and live accounts without board activity."""
+    return _read_local_role_sessions(GroupAccounts(), include_workers=False, include_activity=False).members
 
 
 @dataclass(frozen=True)
@@ -3866,7 +3866,7 @@ def group_move_members(group: ClaudeGroup) -> GroupMoveMembers:
     # Read the row locks before the registry can observe a stopped member.
     busy = frozenset(row.id for row in candidates.values()
                      if not isinstance(staff.row_activity(row.id), staff.RowAvailable))
-    observed = _read_local_role_sessions(GroupAccounts(), include_workers=False)
+    observed = _read_local_role_sessions(GroupAccounts(), include_workers=False, include_activity=False)
     live = tuple(LiveStaffMoveMember(owner, replace(member, name=owner.name)) for member in observed.members[group]
                  if (owner := candidates.get(member.session_id)) is not None)
     running = observed.running_claude_sessions.union(member.session_id for member in observed.members[group])
@@ -4708,6 +4708,7 @@ def move_sessions(ids: tuple[str, ...], target: str, *, why: str, cause: moves.M
     By the placeholder (x) default, a newer user command also wins over an older one.
     check_target is False for a session already on the target, which skips the quota check.
     """
+    preparation = moves.current_move_preparation.get() or moves.MovePreparation(time.monotonic())
 
     account_config = read_account_settings(account_config)
     if TYPE_CHECKING:
@@ -4725,9 +4726,10 @@ def move_sessions(ids: tuple[str, ...], target: str, *, why: str, cause: moves.M
     if isinstance(intent, moves.ExplicitMoveTarget) and check_target:
         checked = check_move_target(target, datetime.now(timezone.utc), account_config=account_config)
         if isinstance(checked, MoveRefused):
-            _ = batch(selected, target, why=why, cause=cause, source_accounts={}, intent=intent,
-                      staff_members=staff_ids, user_command=user_command,
-                      refused_members=dict.fromkeys(selected, checked.reason))
+            with moves.use_move_preparation(preparation):
+                _ = batch(selected, target, why=why, cause=cause, source_accounts={}, intent=intent,
+                          staff_members=staff_ids, user_command=user_command,
+                          refused_members=dict.fromkeys(selected, checked.reason))
             return tuple(SessionMoveRefused(identity, checked.reason) for identity in selected)
         target = checked.destination.label
     live = inventory.listing() if live is None else live
@@ -4745,18 +4747,19 @@ def move_sessions(ids: tuple[str, ...], target: str, *, why: str, cause: moves.M
             if matches:
                 sources[identity] = claude_config_label(matches[0].config_dir)
     outcomes: dict[str, SessionMoveOutcome] = dict(refused)
-    if refused:
-        results = batch(selected, target, why=why, cause=cause, source_accounts=sources, intent=intent,
-                        staff_members=staff_ids, user_command=user_command,
-                        refused_members={identity: result.reason for identity, result in refused.items()})
-    elif staff_members:
-        results = batch(eligible, target, why=why, cause=cause, source_accounts=sources,
-                        intent=intent, staff_members=staff_ids, user_command=user_command)
-    elif isinstance(intent, moves.FollowGroupAccount):
-        results = batch(eligible, target, why=why, cause=cause, source_accounts=sources, intent=intent,
-                        user_command=user_command)
-    else:
-        results = batch(eligible, target, why=why, cause=cause, source_accounts=sources, user_command=user_command)
+    with moves.use_move_preparation(preparation):
+        if refused:
+            results = batch(selected, target, why=why, cause=cause, source_accounts=sources, intent=intent,
+                            staff_members=staff_ids, user_command=user_command,
+                            refused_members={identity: result.reason for identity, result in refused.items()})
+        elif staff_members:
+            results = batch(eligible, target, why=why, cause=cause, source_accounts=sources,
+                            intent=intent, staff_members=staff_ids, user_command=user_command)
+        elif isinstance(intent, moves.FollowGroupAccount):
+            results = batch(eligible, target, why=why, cause=cause, source_accounts=sources, intent=intent,
+                            user_command=user_command)
+        else:
+            results = batch(eligible, target, why=why, cause=cause, source_accounts=sources, user_command=user_command)
     for identity, result in zip(selected if refused else eligible, results):
         if identity in refused:
             continue
@@ -5295,6 +5298,7 @@ def move_group(group: ClaudeGroup, target: str, *, dry_run: bool = False, why: s
                initiator: moves.MoveInitiator = moves.MoveInitiator.HAND
                ) -> GroupMoveStarted | GroupMoveStartFailed | GroupMoveDryRun | MoveRefused:
     """Select the group after target checks, then stop and resume each owner."""
+    preparation = moves.MovePreparation(time.monotonic())
     account_config = read_account_settings(account_config)
     del alerts
     target = note_file.canonical_label(target)
@@ -5323,6 +5327,7 @@ def move_group(group: ClaudeGroup, target: str, *, dry_run: bool = False, why: s
             else:
                 transition = set_group_account(group, target, why=reason, keep_claim=claim, reuse_current=True,
                     move_id=batch_id, prepare=prepare_target, hand_wait=startup)
+                preparation = preparation.admitted()
                 selection_id = cast(object, transition.move_id)
                 if isinstance(selection_id, str) and selection_id:
                     intent = moves.SelectedGroupMove(group, selection_id, batch_id)
@@ -5338,8 +5343,9 @@ def move_group(group: ClaudeGroup, target: str, *, dry_run: bool = False, why: s
                 raise
             refusal = MoveRefused(f"Could not confirm the {group} move to {target} on {role_map.ROLE_MAP_HOST}.")
             return _record_hand_refusal(group, target, refusal, dry_run=dry_run, group=group, initiator=initiator)
-        result = _run_group_move(group, target, reason, intent, account_config, initiator, target_notices,
-                                 dry_run=dry_run)
+        with moves.use_move_preparation(preparation):
+            result = _run_group_move(group, target, reason, intent, account_config, initiator, target_notices,
+                                     dry_run=dry_run)
     if isinstance(intent, moves.SelectedGroupMove) and isinstance(result, GroupMoveExecution):
         cleanup = _group_move_pin_cleanup(intent, result.test_members, now)
         if cleanup:
@@ -5373,7 +5379,11 @@ def _run_group_move(
 ) -> GroupMoveExecution | GroupMoveDryRun:
     from scripts.production import development_roles, staff
 
+    preparation = moves.current_move_preparation.get() or moves.MovePreparation(time.monotonic())
+    discovery_started = time.monotonic()
     members = group_move_members(group)
+    preparation = replace(preparation, step_times={
+        **preparation.step_times, moves.MoveStep.MEMBER_DISCOVERY: time.monotonic() - discovery_started})
     stopped = members.without_live_account
     selected = [member for member in members.live if not session_on_account(member.session, target)
                 or (not dry_run and member.row.id in members.busy)]
@@ -5410,8 +5420,9 @@ def _run_group_move(
         ids = tuple(row.current_session for row in rows)
     if before_move is not None:
         before_move(tuple(row.id for row in rows) if pending is None else pending, discovery_pending)
-    outcomes = move_sessions(tuple(row.id for row in rows), target, why=reason, account_config=account_config,
-                             intent=intent, staff_members=rows, user_command=True, initiator=initiator) if rows else ()
+    with moves.use_move_preparation(preparation):
+        outcomes = move_sessions(tuple(row.id for row in rows), target, why=reason, account_config=account_config,
+                                 intent=intent, staff_members=rows, user_command=True, initiator=initiator) if rows else ()
     reported = [(row, result) for row, result in zip(rows, outcomes)
                 if not isinstance(result, stop_results.ClaudeUp)
                 or result.start_state != stop_results.ClaudeStartState.ALREADY_RUNNING]
@@ -5801,7 +5812,8 @@ def _settle_role_swap_leg(leg: RoleSwapLeg) -> RoleSwapLeg:
 
 
 def _run_role_swap(path: Path, plan: RoleSwap, now: datetime, notices: dict[ClaudeGroup, tuple[str, ...]],
-                   account_config: conf.ConfigRead, initiator: moves.MoveInitiator, claims: Mapping[ClaudeGroup, ExitStack]) -> int:
+                   account_config: conf.ConfigRead, initiator: moves.MoveInitiator, claims: Mapping[ClaudeGroup, ExitStack],
+                   preparation: moves.MovePreparation) -> int:
     from scripts.production import staff
 
     progress = list(plan)
@@ -5843,8 +5855,9 @@ def _run_role_swap(path: Path, plan: RoleSwap, now: datetime, notices: dict[Clau
                          else SwapDiscoveryPending())
                 save_state(index, replace(leg, state=state))
 
-            result = _run_group_move(leg.group, leg.target, leg.reason, intent, account_config, initiator, (),
-                                     pending=pending, before_move=remember)
+            with moves.use_move_preparation(preparation):
+                result = _run_group_move(leg.group, leg.target, leg.reason, intent, account_config, initiator, (),
+                                         pending=pending, before_move=remember)
             assert isinstance(result, GroupMoveExecution)
             _finish_group_startup(startup)
             if result.discovery_pending and pending is None:
@@ -5925,6 +5938,7 @@ def _run_role_swap(path: Path, plan: RoleSwap, now: datetime, notices: dict[Clau
 
 def _swap_roles(first: ClaudeGroup, second: ClaudeGroup, *, dry_run: bool, why: str,
                 account_config: conf.ConfigRead, initiator: moves.MoveInitiator) -> int:
+    preparation = moves.MovePreparation(time.monotonic())
     ordered = sorted((first, second))
     path = moves.store_file().parent / ("swap-" + "-".join(ordered) + ".json")
     local = role_map.is_role_map_host()
@@ -5949,7 +5963,8 @@ def _swap_roles(first: ClaudeGroup, second: ClaudeGroup, *, dry_run: bool, why: 
                         selected = _select_role_swap(settled, now, claims, local=local, initiator=initiator,
                                                      account_config=account_config, resume=True)
                         if selected is not None:
-                            return _run_role_swap(path, selected, now, {}, account_config, initiator, claims)
+                            return _run_role_swap(path, selected, now, {}, account_config, initiator, claims,
+                                                  preparation.admitted())
                         groups = role_map.read_authoritative_role_map().groups
                     attempted = None
             while True:
@@ -5972,7 +5987,8 @@ def _swap_roles(first: ClaudeGroup, second: ClaudeGroup, *, dry_run: bool, why: 
                 attempted = plan
                 selected = _select_role_swap(plan, now, claims, local=local, initiator=initiator, account_config=account_config)
                 if selected is not None:
-                    return _run_role_swap(path, selected, now, notices, account_config, initiator, claims)
+                    return _run_role_swap(path, selected, now, notices, account_config, initiator, claims,
+                                          preparation.admitted())
                 attempted = None
                 groups = role_map.read_authoritative_role_map().groups
     except (AccountsError, OSError, ValueError, subprocess.SubprocessError) as error:
@@ -6741,8 +6757,30 @@ def claude_status_labels() -> frozenset[str]:
     return frozenset(_noted_labels() | {named.label for named in _existing_named_accounts()})
 
 
+def _peer_claude_labels_copy() -> Path:
+    return _accounts_state_dir() / "peer_claude_labels.json"
+
+
+def _stored_peer_claude_labels(peer: str, error: Exception) -> frozenset[str]:
+    """Read the last good copy of the peer's Claude labels and name its age; refuse with no copy."""
+    path = _peer_claude_labels_copy()
+    try:
+        value = cast(object, json.loads(path.read_text(encoding="utf-8")))
+        saved = os.stat(path).st_mtime
+    except (OSError, ValueError):
+        raise conf.Unusable(f"Cannot read the Claude account inventory on {peer}: {error}") from error
+    if not isinstance(value, list) or not all(isinstance(label, str) for label in cast(list[object], value)):
+        raise conf.Unusable(f"Cannot read the Claude account inventory on {peer}: {error}") from error
+    age = max(0, int((time.time() - saved) // 60))
+    print(f"accounts: {peer} not reached ({error}); its Claude labels come from a copy {age} min old", file=sys.stderr)
+    return frozenset(cast(list[str], value))
+
+
 def claude_status_labels_on_both_machines() -> frozenset[str]:
-    """Combine this machine's labels with the peer's stored Accounts inventory."""
+    """Combine this machine's labels with the peer's stored Accounts inventory.
+
+    A peer that does not answer gives the last good copy of its labels, with its age on stderr.
+    """
     local = claude_status_labels()
     peer = remote.other_machine()
     try:
@@ -6764,7 +6802,12 @@ def claude_status_labels_on_both_machines() -> frozenset[str]:
                 raise ValueError("Invalid Claude account label.")
             labels.add(label)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
-        raise conf.Unusable(f"Cannot read the Claude account inventory on {peer}: {error}") from error
+        return local | _stored_peer_claude_labels(peer, error)
+    try:
+        _peer_claude_labels_copy().parent.mkdir(parents=True, exist_ok=True)
+        atomic_file.write_text_atomic(_peer_claude_labels_copy(), json.dumps(sorted(labels)))
+    except OSError:
+        pass
     return local | labels
 
 
@@ -7548,9 +7591,15 @@ class ReadStoredAccountUsageRates:
 READ_STORED_ACCOUNT_USAGE_RATES = ReadStoredAccountUsageRates()
 
 
+class RateHistorySource(Enum):
+    FULL = auto()
+    PAGE = auto()
+
+
 def read_account_usage_rate_inputs(rows: Sequence[StatusRow], now: datetime, *,
                                    account_config: conf.ConfigRead,
-                                   role_arrivals: Sequence[run_out.RoleArrival]) -> AccountUsageRateInputs:
+                                   role_arrivals: Sequence[run_out.RoleArrival],
+                                   history_source: RateHistorySource = RateHistorySource.FULL) -> AccountUsageRateInputs:
     latest: dict[str, run_out.RoleArrival] = {}
     for arrival in role_arrivals:
         if arrival.at <= now and (arrival.role not in latest or latest[arrival.role].at <= arrival.at):
@@ -7560,10 +7609,13 @@ def read_account_usage_rate_inputs(rows: Sequence[StatusRow], now: datetime, *,
                          and arrival.destination.label == row.label)
         for row in rows
     }
-    return AccountUsageRateInputs(now, timedelta(minutes=account_config.whole("rate.lookback_minutes")),
-                                  timedelta(minutes=account_config.whole("rate.last_rise_reach_minutes")),
-                                  {row.label: row for row in rows}, run_out.read_account_history(run_out.READINGS_LOG),
-                                  arrivals)
+    lookback = timedelta(minutes=account_config.whole("rate.lookback_minutes"))
+    reach = timedelta(minutes=account_config.whole("rate.last_rise_reach_minutes"))
+    if history_source is RateHistorySource.PAGE:
+        history = run_out.read_page_history(run_out.READINGS_LOG, run_out.page_history_start(now, lookback, reach))
+    else:
+        history = run_out.read_account_history(run_out.READINGS_LOG)
+    return AccountUsageRateInputs(now, lookback, reach, {row.label: row for row in rows}, history, arrivals)
 
 
 def _stored_claude_rate_rows(now: datetime, account_config: conf.ConfigRead,
@@ -8028,16 +8080,55 @@ def _count_cells(count: RoleSessionCounts | NoRoleCount | UnknownRoleCounts | No
             "exited": str(count.exited), "total": str(count.total)}
 
 
-def weekly_left_tone(left: float) -> BoardTone:
+QUOTA_GREEN_PERCENT = 25
+
+
+class InvalidQuotaThresholds(ValueError):
+    """The warning threshold must exceed the urgent threshold."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class QuotaThresholds:
+    warning: int
+    urgent: int
+
+    @property
+    def green_at(self) -> int:
+        return min(100, max(QUOTA_GREEN_PERCENT, self.warning + 1))
+
+
+def quota_thresholds(review_config: conf.ConfigRead) -> QuotaThresholds:
+    warning = review_config.whole("accounts_quota_warning_percent")
+    urgent = review_config.whole("accounts_quota_urgent_percent")
+    if warning <= urgent:
+        raise InvalidQuotaThresholds("accounts_quota_warning_percent must be greater than accounts_quota_urgent_percent.")
+    return QuotaThresholds(warning=warning, urgent=urgent)
+
+
+def quota_tone_thresholds(review_config: conf.ConfigRead) -> QuotaThresholds | conf.UnavailableValue:
+    """Keep the readings visible if the thresholds are unavailable."""
+    try:
+        return quota_thresholds(review_config)
+    except (InvalidQuotaThresholds, conf.Unusable) as error:
+        return conf.UnavailableValue(str(error))
+
+
+def weekly_left_tone(left: float, thresholds: QuotaThresholds | conf.UnavailableValue) -> BoardTone:
     """Color a known weekly percent left."""
-    return "error" if left < 10 else "warning" if left < 25 else "success"
+    if isinstance(thresholds, conf.UnavailableValue):
+        return "default"
+    if left < thresholds.urgent:
+        return "error"
+    if left <= thresholds.warning or left < thresholds.green_at:
+        return "warning"
+    return "success"
 
 
 def _account_board_rows(row: StatusRow, reading: StatusReading, *, account_config: conf.ConfigRead,
-                        colors: dict[str, str]) -> list[BoardRow]:
+                        colors: dict[str, str], thresholds: QuotaThresholds | conf.UnavailableValue) -> list[BoardRow]:
     weekly = row.weekly_left_percent
     known = not isinstance(weekly, (StatusUnavailable, WeeklyNotReadSince))
-    tone: BoardTone = weekly_left_tone(weekly) if known else "default"
+    tone: BoardTone = weekly_left_tone(weekly, thresholds) if known else "default"
     left = f"{round(weekly)}%" if known else "—"
     reset = (compact_account_time(next_moves.reset_minute(row.resets_at), reading.zone, reading.checked_at)
              if isinstance(row.resets_at, datetime) else "")
@@ -8176,11 +8267,12 @@ def account_board_sort_orders(reading: StatusReading, board: Board) -> dict[str,
 
 
 def status_board(reading: StatusReading, *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS,
-                 include_empty_total: bool = False, colors: dict[str, str] | None = None) -> Board:
+                 include_empty_total: bool = False, colors: dict[str, str] | None = None,
+                 thresholds: QuotaThresholds | conf.UnavailableValue | None = None) -> Board:
     """The accounts board: one line per role of each account, then the total line."""
     account_config = read_account_settings(account_config)
     return _status_board(reading, account_config=account_config, colors=role_colors() if colors is None else colors,
-                         include_empty_total=include_empty_total)
+                         include_empty_total=include_empty_total, thresholds=thresholds)
 
 
 MODEL_COUNT_COLUMNS = (*MODEL_ROLES, "total")
@@ -8301,15 +8393,19 @@ def models_board(reading: StatusReading, colors: dict[str, str]) -> ModelsBoard:
 
 
 def _status_board(reading: StatusReading, *, account_config: conf.ConfigRead, colors: dict[str, str],
-                  include_empty_total: bool = False) -> Board:
+                  include_empty_total: bool = False,
+                  thresholds: QuotaThresholds | conf.UnavailableValue | None = None) -> Board:
     rows = sorted(reading.rows, key=lambda row: row.label.casefold())
     # The reset text changes at the next local midnight.
     today = reading.checked_at.astimezone(reading.zone).date()
     stale_at = datetime.combine(today + timedelta(days=1), datetime.min.time(), reading.zone).astimezone(timezone.utc).isoformat()
     if not rows and not include_empty_total:
         return Board(columns=list(BOARD_COLUMNS), rows=[], stale_at=stale_at)
+    if thresholds is None:
+        thresholds = quota_tone_thresholds(conf.read_or_repository("review_links"))
     lines = account_details_in_row_order([
-        line for row in rows for line in _account_board_rows(row, reading, account_config=account_config, colors=colors)])
+        line for row in rows for line in _account_board_rows(row, reading, account_config=account_config, colors=colors,
+                                                             thresholds=thresholds)])
     role_counts = [count for row in rows for count in row.role_counts]
     known = [count for count in role_counts if isinstance(count, RoleSessionCounts)]
     unknown = reading.claude_registry_unreadable or any(isinstance(count, UnknownRoleCounts) for count in role_counts)
@@ -9196,6 +9292,34 @@ class DiagnosticStream(io.StringIO):
         return self.terminal.isatty()
 
 
+_QUERY_LIMIT_SECONDS = r"[0-9]+(?:\.[0-9]+)?(?:e[+-][0-9]+)?"
+_PANE_QUERY_LIMIT = re.compile(rf"herdr pane (list|process-info): no answer after ({_QUERY_LIMIT_SECONDS}) s")
+_PANE_SCAN_TIMEOUT_REASON = re.compile(
+    r"(?:The Herdr pane scan|The Herdr pane list query|A Herdr pane process query) reached its time limit of"
+    + r" [0-9]+\.[0-9]{3} s\. Elapsed scan time was [0-9]+\.[0-9]{3} s\."
+)
+
+
+@dataclass(frozen=True)
+class _PaneScanTiming:
+    started: float
+    deadline: float
+
+    def timeout_reason(self, reason: str) -> str:
+        if reason == "deadline passed" and math.isfinite(self.deadline):
+            limit = max(0.0, self.deadline - self.started)
+            step = "The Herdr pane scan"
+        elif (match := _PANE_QUERY_LIMIT.fullmatch(reason)) is not None:
+            limit = float(match[2])
+            if not math.isfinite(limit):
+                return ""
+            step = "The Herdr pane list query" if match[1] == "list" else "A Herdr pane process query"
+        else:
+            return ""
+        elapsed = time.monotonic() - self.started
+        return f"{step} reached its time limit of {limit:.3f} s. Elapsed scan time was {elapsed:.3f} s."
+
+
 class LaunchWarningKind(Enum):
     ROW_PANE_STARTING = (r"herdr (?P<location>[^:\s]+:\S+): pane is starting", "pane is starting")
     ROW_PANE_EVIDENCE_UNKNOWN = (
@@ -9203,7 +9327,9 @@ class LaunchWarningKind(Enum):
         "pane evidence is unknown; row placement retained",
     )
     WORKER_PANE_EVIDENCE_INCOMPLETE = (
-        r"anomaly: [^:\r\n]+: pane evidence is incomplete; absence is unproved; correct the evidence and retry",
+        r"anomaly: [^:\r\n]+: (?:pane evidence is incomplete; absence is unproved"
+        + rf"|(?P<reason>deadline passed|herdr pane list: no answer after {_QUERY_LIMIT_SECONDS} s))"
+        + r"; correct the evidence and retry",
         "pane evidence is incomplete; absence is unproved; correct the evidence and retry",
     )
 
@@ -9223,9 +9349,13 @@ class LaunchWarningKind(Enum):
         return self.example(location)
 
     def local_reason(self, value: object) -> str:
-        if self is not LaunchWarningKind.ROW_PANE_EVIDENCE_UNKNOWN or not isinstance(value, str):
+        if not isinstance(value, str):
             return ""
         # Error text can contain local data. Keep only fixed reasons from the pane scan.
+        if self is not LaunchWarningKind.ROW_PANE_STARTING and _PANE_SCAN_TIMEOUT_REASON.fullmatch(value):
+            return value
+        if self is not LaunchWarningKind.ROW_PANE_EVIDENCE_UNKNOWN:
+            return ""
         reason = value.partition(". Foreground programs are ")[0]
         if reason in {
             "agent argv is unavailable",
@@ -9260,8 +9390,11 @@ class DailyLaunchWarning:
     reason: str = ""
 
     def include_capture(self, example: str, reason: str, seen_at: datetime, *, first_in_read: bool) -> DailyLaunchWarning:
+        prior_timeout = _PANE_SCAN_TIMEOUT_REASON.fullmatch(self.reason) is not None
+        timeout = _PANE_SCAN_TIMEOUT_REASON.fullmatch(reason) is not None
+        use_reason = bool(reason) and (timeout if prior_timeout != timeout else not self.reason or seen_at < self.first_seen)
         return replace(self, first_line=example if seen_at < self.first_seen else self.first_line,
-                       reason=reason if reason and (not self.reason or seen_at < self.first_seen) else self.reason,
+                       reason=reason if use_reason else self.reason,
                        first_seen=min(self.first_seen, seen_at), last_seen=max(self.last_seen, seen_at),
                        read_count=self.read_count + int(first_in_read))
 
@@ -9292,6 +9425,16 @@ class LaunchWarningStream(DiagnosticStream):
         self._counted: set[LaunchWarningReportKey] = set()
         self._record_errors: list[OSError] = []
         self._partial: str = ""
+        self._pane_scan: _PaneScanTiming | None = None
+
+    @contextmanager
+    def pane_scan(self) -> Generator[None]:
+        previous = self._pane_scan
+        self._pane_scan = _PaneScanTiming(time.monotonic(), worker_lifecycle.effective_deadline())
+        try:
+            yield
+        finally:
+            self._pane_scan = previous
 
     @override
     def write(self, text: str) -> int:
@@ -9313,10 +9456,15 @@ class LaunchWarningStream(DiagnosticStream):
             match = kind.pattern.fullmatch(line)
             if match is None:
                 continue
-            seen_at = _launch_warning_now()
-            self.launch_lines.add(line)
             fields = match.groupdict()
-            reason = kind.local_reason(fields.get("reason"))
+            raw_reason = fields.get("reason") or ""
+            timing = self._pane_scan.timeout_reason(raw_reason) if self._pane_scan is not None and raw_reason else ""
+            if kind is LaunchWarningKind.WORKER_PANE_EVIDENCE_INCOMPLETE and raw_reason and not timing:
+                continue
+            seen_at = _launch_warning_now()
+            if kind is not LaunchWarningKind.WORKER_PANE_EVIDENCE_INCOMPLETE or not raw_reason:
+                self.launch_lines.add(line)
+            reason = timing or kind.local_reason(raw_reason)
             example = kind.example(fields.get("location", ""))
             try:
                 _record_launch_warning(self._record_path, kind, example, reason, seen_at, self._counted)
@@ -9416,9 +9564,12 @@ def _launch_warning_error(action: str, error: Exception) -> None:
 
 
 def _send_launch_warning(report: LaunchWarningReport) -> None:
-    result = subprocess.run(session_send.send_argv("--to", "brain", "--from", "accounts",
+    from scripts.production import duty_alert, staff
+
+    recipient = duty_alert.recipient(staff.Duty.ACCOUNT_LAUNCH_WARNINGS)
+    result = subprocess.run(session_send.send_argv("--to", recipient.address, "--from", "accounts",
                                                    "--key", report.key.delivery_key(), "--once-per-key",
-                                                   "--text", report.text,
+                                                   "--text", recipient.message(report.text),
                                                    urgent=False, send_script=SCRIPTS / "message/send.py"),
                             stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
     outcome = send_result.send_outcome(result.returncode, result.stdout)
@@ -9434,9 +9585,11 @@ def _launch_warning_report(key: LaunchWarningReportKey, item: DailyLaunchWarning
     name = key.kind.name.lower().replace("_", " ")
     stamp = item.first_seen.astimezone(user_zone()).strftime("%Y-%m-%d %H:%M:%S %Z")
     reads = "read" if item.read_count == 1 else "reads"
+    timing = f"{item.reason} " if _PANE_SCAN_TIMEOUT_REASON.fullmatch(item.reason) else ""
     return LaunchWarningReport(key,
-        "accounts to brain: bug to track (Accounts page launch warning, item 483): "
+        "Track this Accounts page launch warning (item 483): "
         + f"{name} seen; example: {item.first_line}; first seen {stamp}. "
+        + timing
         + f"Observed in {item.read_count} status {reads}. The page shows no launch warning. "
         + "The record ~/.local/state/accounts/launch_warnings.json has the first time and the count for each kind.")
 
@@ -9458,8 +9611,8 @@ def _deliver_launch_warnings(path: Path) -> int:
                     continue
             try:
                 _send_launch_warning(_launch_warning_report(key, item))
-            except (OSError, OverflowError, subprocess.SubprocessError) as error:
-                _launch_warning_error("could not report to brain", error)
+            except (OSError, OverflowError, ValueError, subprocess.SubprocessError) as error:
+                _launch_warning_error("could not send report", error)
                 failed = True
                 continue
             with file_lock.exclusive(lock):
@@ -9471,7 +9624,7 @@ def _deliver_launch_warnings(path: Path) -> int:
                         del record.warnings[key]
                     _save_launch_warning_record(path, record)
     except (OSError, ValueError, KeyError) as error:
-        _launch_warning_error("could not report to brain", error)
+        _launch_warning_error("could not send report", error)
         failed = True
     return int(failed)
 
@@ -9534,7 +9687,7 @@ def _retry_launch_warning_reports(path: Path) -> None:
         try:
             _start_launch_warning_report(path)
         except OSError as error:
-            _launch_warning_error("could not start report to brain", error)
+            _launch_warning_error("could not start report", error)
 
 
 @role_map.role_map_command
@@ -10371,6 +10524,7 @@ def _moving_role_suffix(role: str, label: str, groups: GroupAccounts) -> str:
 @settings_report_scope()
 def _read_local_role_sessions(groups: GroupAccounts, *, include_workers: bool = True,
                               include_models: bool = False, include_session_starts: bool = False,
+                              include_activity: bool = True,
                               worker_models: WorkerModelRecorder | None = None) -> LocalRoleSessions:
     """Read local membership, processes, and activity for counts and moves."""
     from scripts.herdr import herdr
@@ -10378,7 +10532,7 @@ def _read_local_role_sessions(groups: GroupAccounts, *, include_workers: bool = 
     # One pane and process read serves every member in this read.
     with herdr.observation_snapshot():
         return _observed_role_sessions(groups, include_workers=include_workers, include_models=include_models,
-                                       include_session_starts=include_session_starts,
+                                       include_session_starts=include_session_starts, include_activity=include_activity,
                                        model_reader=SessionModelReader(worker_models))
 
 
@@ -10440,8 +10594,16 @@ def record_accounts_page_observation() -> None:
         warnings.finish()
 
 
+def _observe_worker_panes(reader: AccountPaneReader, parents: Sequence[staff.StaffRow],
+                          membership: staff.StaffSnapshot) -> dict[staff.StaffId, list[AccountWorkerActivity]]:
+    warnings = sys.stderr
+    with warnings.pane_scan() if isinstance(warnings, LaunchWarningStream) else nullcontext():
+        return reader.observe_parents(parents, membership)
+
+
 def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, include_models: bool,
-                            model_reader: SessionModelReader, include_session_starts: bool = False) -> LocalRoleSessions:
+                            model_reader: SessionModelReader, include_session_starts: bool = False,
+                            include_activity: bool = True) -> LocalRoleSessions:
     from scripts.agents import code_mode
     from scripts.message import sessions
     from scripts.herdr import herdr, pane_launch
@@ -10467,7 +10629,7 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
         if not isinstance(error.__cause__, FileNotFoundError):
             print(f"accounts: unit counts are incomplete: {error}", file=sys.stderr)
         membership = staff.StaffSnapshot(())
-    detached = session_state.running_detached_work(membership)
+    detached = session_state.running_detached_work(membership) if include_activity else session_state.NO_DETACHED_WORK
     inputs.update(detached.inputs)
     for path in pane_launch.record_directory().glob("*.json"):
         inputs.add(path)
@@ -10641,7 +10803,7 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
         session_lines.append(f"session {identity} ({session['name']}): {label}{suffix}")
         if role in CLAUDE_GROUPS and directory is not None:
             members[role].append(LiveGroupMember(identity, session["name"], role, directory))
-        if role and directory is not None:
+        if include_activity and role and directory is not None:
             member_row = member.row if isinstance(member, session_staff.MemberFound) else owner
             if role == "workers":
                 state = session_state.classify(owner if owner is not None else session_state.UnrecordedStaff(),
@@ -10665,6 +10827,9 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
                 claude_workers[identity] = directory
             else:
                 record_claude_model(directory, identity)
+    if not include_activity:
+        return LocalRoleSessions({}, members, (), tuple(session_lines), (), bool(registry.unreadable), frozenset(live),
+                                 native_account_problems=tuple(native_account_problems), staff_unreadable=staff_unreadable)
     stopped_producers = [member for member in producers.values()
                          if member.id not in test_producers and legacy_producer_family() == "claude"]
     for member in (*directors, *stopped_producers):
@@ -10735,7 +10900,7 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
     if include_workers and (parents := session_staff.pane_parents(membership)):
         worker_panes = cast(AccountPaneReader, cast(object, import_module("scripts.herdr.worker_panes")))
 
-        for states in worker_panes.observe_parents(parents, membership).values():
+        for states in _observe_worker_panes(worker_panes, parents, membership).values():
             for state in states:
                 if isinstance(state, worker_panes.OpenWorker):
                     worker_pane_ids[state.row.current_session] = state.pane

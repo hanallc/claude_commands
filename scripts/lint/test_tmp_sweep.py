@@ -157,7 +157,7 @@ class TmpSweepCase(unittest.TestCase):
             "BUILDLOG_DIR": str(base / "buildlog"),
             **environment,
         })))
-        self.addCleanup(self.pane_world.process_directory.cleanup)
+        self.pane_world.bind_process_root(self)
         pane_patches = [
             cast(object, self.enterContext(mock.patch.object(worker_panes, "_client", return_value=self.pane_world))),
             cast(object, self.enterContext(mock.patch.object(herdr, "native_process", side_effect=self.pane_world.native_process))),

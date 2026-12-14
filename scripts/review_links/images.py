@@ -37,6 +37,7 @@ from scripts.production.development_roles import is_test_role
 from scripts.production import new_item_answer, record_store, staff, the_list
 from scripts.review_links import pasted_image, picture_links, staff_names
 from scripts.review_links import question_record
+from scripts.review_links.image_store import AnswerDraft as _AnswerDraft, feedback_round as feedback_round
 from scripts.review_links.image_store import images_root as images_root, records as records
 from scripts.review_links import change_browser, change_page, console, image_store, page_frame, page_question, page_version
 from scripts.review_links import review_link, send_hold
@@ -50,7 +51,7 @@ MOCKUPS_RECOVERY_INITIAL_SECONDS = 5.0
 MOCKUPS_RECOVERY_MAX_SECONDS = 300.0
 # Each answer button and the first line of the message that it sends to the owner.
 # Feedback always means the image is not approved.
-ANSWERS = {"approved": image_store.APPROVED_ANSWER, "feedback": "your image is not approved. The feedback follows."}
+ANSWERS = image_store.ANSWERS
 # A page loaded before the answer buttons existed can still post delete.
 ACTIONS = frozenset(("delete", "question", "retry", "check", *ANSWERS))
 ANSWER_PREFIX = image_store.ANSWER_PREFIX
@@ -93,19 +94,6 @@ class ImageRecipientReading(Enum):
     CURRENT = "resolve the recipients for an older form"
 
 
-@dataclass(frozen=True)
-class _AnswerDraft:
-    action: str
-    words: str
-    round_id: str | None
-
-    def key(self, folder: Path, registered_at: str) -> str:
-        parts = [registered_at, self.action, self.words]
-        if self.round_id is not None:
-            parts.append(self.round_id)
-        return change_page.review_delivery_key(folder / image_store.RECORD, folder.name, json.dumps(parts))
-
-
 def page_url() -> str:
     """Return the fixed Mockups page path; the console's browser token signs its deletes."""
     _ = change_page.console_folder(review_link.review_root().resolve())
@@ -131,7 +119,7 @@ def shown_files(record: image_store.ImageRecord) -> tuple[tuple[str, str], ...]:
 def list_link_picture(root: Path, identity: str) -> image_store.ImageRecord | image_store.PictureUnavailable:
     """Read the picture a List link opens if it still belongs in the Links box."""
     directory = images_root(root)
-    destination = image_store.picture_link_destination(directory, identity)
+    destination = image_store.page_picture_link_destination(directory, identity)
     if isinstance(destination, image_store.PictureUnavailable):
         return destination
     folder = directory / destination.identity
@@ -208,7 +196,8 @@ def _prepare_caption_rewrite(draft: ConsoleDraft, limit: int) -> ConsoleDraft:
 def register(image: Path, title: str, owner: staff.StaffId, subject: str,
              *, look_for: tuple[str, ...] = (), before: Path | None = None,
              list_item: str | None = None, two_halves: bool = False,
-             sequence: tuple[tuple[Path, str], ...] = ()) -> image_store.ImageRecord:
+             sequence: tuple[tuple[Path, str], ...] = (),
+             review_brief: image_store.ImageReviewBrief | None = None) -> image_store.ImageRecord:
     """Register one image, a before and after pair, or a named sequence for its staff owner.
 
     A sequence names every image in order, and image is its first image.
@@ -243,7 +232,7 @@ def register(image: Path, title: str, owner: staff.StaffId, subject: str,
     with record_store.list_destination_lock() if list_item is not None else nullcontext():
         keeper = the_list.image_list_keeper(list_item) if list_item is not None else None
         record = image_store.register_file(image, directory, caption.title, str(owner), subject, look_for=caption.look_for, before=before,
-                                           list_item=list_item, list_keeper=keeper, sequence=sequence)
+                                           list_item=list_item, list_keeper=keeper, sequence=sequence, review_brief=review_brief)
     console_text.clear_refusal(key)
     return record
 
@@ -502,11 +491,30 @@ def _answer_form(identity: str, token: str, round_id: str, feedback_rows: int, *
             + routes + '<span role="status" data-image-status hidden></span></form>')
 
 
-def _card_heading(record: image_store.ImageHeading) -> str:
+def _card_heading(record: image_store.ImageHeading, brief: str = "") -> str:
     title = html.escape(record["title"])
     lines = "".join(f"<li>{html.escape(line)}</li>" for line in record["look_for"])
     look_for = f'<ul class="image-look-for">{lines}</ul>' if lines else ""
-    return f'<h2 class="image-title">{title}</h2>{look_for}'
+    style = " image-title-with-brief" if brief else ""
+    return f'<h2 class="image-title{style}">{title}</h2>{brief}{look_for}'
+
+
+def _card_brief(record: image_store.ImageRecord, item: ImageListEntry) -> str:
+    brief = record.get("review_brief", {})
+    answers = "".join(
+        f"<div><dt>{label}</dt><dd>{html.escape(answer)}</dd></div>"
+        for label, answer in (("What is this for?", brief.get("purpose")),
+                              ("What changes?", brief.get("changes")),
+                              ("What do you decide?", brief.get("decision")))
+        if answer
+    )
+    if not answers:
+        return ""
+    item_line = ""
+    if "list_item" in record:
+        title = f" · {html.escape(item.title)}" if isinstance(item, the_list.ListItem) else ""
+        item_line = f'<p class="image-list-item">List {html.escape(record["list_item"][1:])}{title}</p>'
+    return f'{item_line}<dl class="image-review-brief">{answers}</dl>'
 
 
 def card(record: image_store.ImageRecord, token: str, members: staff.StaffSnapshot, feedback_rows: int,
@@ -526,10 +534,14 @@ def card(record: image_store.ImageRecord, token: str, members: staff.StaffSnapsh
     member = members.by_id(staff.StaffId(record["owner"]))
     shown_owner = (names.html(record["owner"], name) + f" ({names.role_label(member.kind, member.kind)})"
                    if member is not None else html.escape(owner))
+    show_answer_form = editable and not linked_picture
+    item: ImageListEntry = ImageListReading.UNLINKED
+    if "list_item" in record and (show_answer_form or record.get("review_brief")):
+        item = (list_records or ImageListRecords()).read(record, record["list_item"])
     actions = saved_attempts
-    if editable and not linked_picture:
+    if show_answer_form:
         image_token = request_token(token, record["id"])
-        answer_receiver, routes = image_answer_controls(record, members, directory, list_records)
+        answer_receiver, routes = image_answer_controls(record, members, directory, item)
         receiver = change_browser.receiver_names(members, (staff.StaffId(record["owner"]),))
         actions = _answer_form(
             record["id"], image_token, feedback_round(answered_question_ids(record)), feedback_rows,
@@ -548,7 +560,8 @@ def card(record: image_store.ImageRecord, token: str, members: staff.StaffSnapsh
         details = '<div data-linked-picture-details>' + details + '</div>'
     return (f'<article id="image-{record["id"]}"{' class="pair"' if pair else ''} data-image="{record["id"]}" '
             + f'data-owner="{html.escape(record["owner"], quote=True)}" data-owner-name="{html.escape(name, quote=True)}"'
-            + f'{linked}{removed}>' + _card_heading(record) + details + actions + removed_attempts + '</article>')
+            + f'{linked}{removed}>' + _card_heading(record, _card_brief(record, item))
+            + details + actions + removed_attempts + '</article>')
 
 
 def _linked_image_keeper(record: image_store.ImageReference, identity: str) -> staff.StaffId:
@@ -558,6 +571,9 @@ def _linked_image_keeper(record: image_store.ImageReference, identity: str) -> s
 class ImageListReading(Enum):
     UNLINKED = "the picture has no List link"
     UNAVAILABLE = "the linked List record is unreadable"
+
+
+type ImageListEntry = the_list.ListItem | ImageListReading
 
 
 class ImageListRecords:
@@ -595,7 +611,7 @@ def answer_recipients(owner: staff.StaffId, producer: staff.StaffId) -> tuple[st
     return tuple(dict.fromkeys((owner, producer)))
 
 
-def pending_answer_recipients(answer: image_store.ImageAnswer, *,
+def pending_answer_recipients(answer: image_store.AnswerDeliveryProgress, *,
                               expected: tuple[staff.StaffId, ...] = ()) -> tuple[staff.StaffId, ...]:
     """Return the recipients who still need the words."""
     return tuple(staff.StaffId(identity) for identity in (answer["recipients"] or expected)
@@ -621,12 +637,10 @@ class ImageAnswerRoute:
 
 
 def image_answer_controls(record: image_store.ImageRecord, members: staff.StaffSnapshot,
-                          directory: Path | None, list_records: ImageListRecords | None
+                          directory: Path | None, item: ImageListEntry
                           ) -> tuple[page_frame.SendReceiver, str]:
     """Render the routes for new feedback and restored drafts."""
     owner = staff.StaffId(record["owner"])
-    item = ((list_records or ImageListRecords()).read(record, record["list_item"]) if "list_item" in record
-            else ImageListReading.UNLINKED)
     producer = item.producer if isinstance(item, the_list.ListItem) else owner
     if directory is None and item is ImageListReading.UNLINKED:
         return change_browser.receiver_names(members, (owner,)), ""
@@ -642,71 +656,48 @@ def image_answer_controls(record: image_store.ImageRecord, members: staff.StaffS
     if directory is None:
         return receiver, current
     try:
-        saved = _image_answers(directory, record, page=True)
+        saved = image_store.read_page_answers(directory, record["id"])
+        if saved["registered_at"]:
+            _check_answer_registration(saved, record)
+    except FileNotFoundError:
+        return receiver, current
     except (ValueError, OSError) as error:
         print(f"review-links image {record['id']}: {error}", file=sys.stderr)
         return receiver, current
-    folder = directory / record["id"]
     routes = [current]
     for key, attempt in saved["attempts"].items():
+        if "draft" not in attempt or (not saved["registered_at"] and not attempt.get("owner_feedback")
+                                     and record["registered_at"]):
+            continue
         recipients = attempt["recipients"]
         delivery_key = key.partition("/")[0]
         saved_producer = (staff.StaffId(recipients[-1]) if recipients else
                           the_list.image_answer_producer(item, delivery_key) if isinstance(item, the_list.ListItem) else producer)
         pending = pending_answer_recipients(attempt, expected=answer_recipients(owner, saved_producer))
-        draft = saved_answer_draft(folder, saved, key, attempt)
-        if draft is not None:
-            match = (f' data-answer-action="{draft.action}" data-answer-round="{draft.round_id}"'
-                     + f' data-answer-words="{html.escape(draft.words, quote=True)}"')
-            routes.append(route(saved_producer, pending, match)[1])
+        draft = attempt["draft"]
+        round_id = html.escape(str(draft.round_id), quote=True)
+        match = (f' data-answer-action="{draft.action}" data-answer-round="{round_id}"'
+                 + f' data-answer-digest="{draft.words_digest}"')
+        routes.append(route(saved_producer, pending, match)[1])
     return receiver, ''.join(routes)
-
-
-def saved_answer_draft(folder: Path, saved: image_store.ImageAnswers, key: str,
-                       attempt: image_store.ImageAnswer) -> _AnswerDraft | None:
-    heading, _, words = attempt.get("words", "").partition("\n")
-    delivery_key, separator, submitted_round = key.partition("/")
-    for action, label in ANSWERS.items():
-        if heading == f"Image {saved['id']}: {label}":
-            rounds = (submitted_round,) if separator else (feedback_round(set(attempt["answered"])), None)
-            for round_id in rounds:
-                draft = _AnswerDraft(action, words, round_id)
-                if _matches_answer_key(draft, folder, saved, attempt, delivery_key):
-                    return draft
-    return None
-
-
-def _matches_answer_key(draft: _AnswerDraft, folder: Path, saved: image_store.ImageAnswers,
-                        attempt: image_store.ImageAnswer, key: str) -> bool:
-    return (draft.key(folder, saved["registered_at"]) == key
-            or bool(attempt.get("owner_feedback") and draft.key(folder, "") == key))
 
 
 @dataclass
 class AnswerPageStatus:
-    confirmed: dict[str, list[tuple[str, str | None, str]]] = field(default_factory=dict)
+    confirmed: dict[str, list[image_store.DraftMatch]] = field(default_factory=dict)
     waits: dict[str, tuple[tuple[str, send_result.HandoffWait], ...]] = field(default_factory=dict)
 
-    def include(self, identity: str, token: str, attempt: image_store.ImageAnswer, draft: _AnswerDraft | None) -> None:
+    def include(self, identity: str, token: str, attempt: image_store.MockupsFeedbackAttempt) -> None:
         if waits := attempt.get("waits"):
             self.waits[identity] = tuple(dict.fromkeys((*self.waits.get(identity, ()), *waits.items())))
-        if draft is not None and attempt["recipients"] and not pending_answer_recipients(attempt):
-            self.confirmed.setdefault(token, []).append((draft.action, draft.round_id, draft.words))
-
-    def include_picture(self, directory: Path, token: str, saved: image_store.ImageAnswers) -> None:
-        identity = saved["id"]
-        for key, attempt in saved["attempts"].items():
-            draft = None
-            if attempt["recipients"] and not pending_answer_recipients(attempt):
-                draft = saved_answer_draft(directory / identity, saved, key, attempt)
-            self.include(identity, token, attempt, draft)
+        if "draft" in attempt and not image_store.answer_needs_delivery(attempt):
+            self.confirmed.setdefault(token, []).append(attempt["draft"])
 
 
 @dataclass(frozen=True)
 class PendingFeedbackIndex:
-    pending: dict[str, image_store.ImageAnswers]
+    pending: dict[str, image_store.MockupsFeedback]
     status: AnswerPageStatus
-    waiting: dict[str, tuple[str, ...]] = field(default_factory=dict)
     unread: tuple[str, ...] = ()
 
     @cached_property
@@ -715,8 +706,7 @@ class PendingFeedbackIndex:
 
 
 def _index_feedback(directory: Path, token: str, identities: Iterable[str],
-                    pending: dict[str, image_store.ImageAnswers], status: AnswerPageStatus,
-                    waiting: dict[str, tuple[str, ...]]) -> dict[str, str]:
+                    pending: dict[str, image_store.MockupsFeedback], status: AnswerPageStatus) -> dict[str, str]:
     errors: dict[str, str] = {}
     for identity in identities:
         try:
@@ -726,41 +716,34 @@ def _index_feedback(directory: Path, token: str, identities: Iterable[str],
         except (OSError, ValueError, RecursionError) as error:
             errors[identity] = str(error)
             continue
-        status.include_picture(directory, request_token(token, identity), saved)
+        image_token = request_token(token, identity)
+        for attempt in saved["attempts"].values():
+            status.include(identity, image_token, attempt)
         attempts = {key: answer for key, answer in saved["attempts"].items()
-                    if not answer["recipients"] or pending_answer_recipients(answer)}
+                    if image_store.answer_needs_delivery(answer)}
         if attempts:
             pending[identity] = {**saved, "attempts": attempts}
-        keys = tuple(key for key, answer in saved["attempts"].items() if key in attempts or answer.get("waits"))
-        if keys:
-            waiting[identity] = keys
     return errors
 
 
 @lru_cache(maxsize=4)
-def _saved_feedback(directory: Path, token: str, _stamp: tuple[int, ...]) -> PendingFeedbackIndex:
-    pending: dict[str, image_store.ImageAnswers] = {}
+def _saved_feedback(directory: Path, token: str,
+                    revisions: tuple[image_store.MockupsFeedbackRevision, ...]) -> PendingFeedbackIndex:
+    pending: dict[str, image_store.MockupsFeedback] = {}
     status = AnswerPageStatus()
-    waiting: dict[str, tuple[str, ...]] = {}
-    unread = _index_feedback(directory, token, image_store.saved_answer_ids(directory), pending, status, waiting)
-    return PendingFeedbackIndex(pending, status, waiting, tuple(unread))
+    unread = _index_feedback(directory, token, (revision.identity for revision in revisions), pending, status)
+    return PendingFeedbackIndex(pending, status, tuple(unread))
 
 
 def page_feedback(directory: Path, token: str) -> tuple[PendingFeedbackIndex, dict[str, str]]:
-    try:
-        info = directory.stat()
-    except FileNotFoundError:
-        return PendingFeedbackIndex({}, AnswerPageStatus()), {}
-    # An atomic answer write changes the directory stamp.
-    saved = _saved_feedback(directory, token, (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns))
+    saved = _saved_feedback(directory, token, image_store.mockups_feedback_revisions(directory))
     if not saved.unread:
         return saved, {}
     # A file can become readable while the directory stamp stays the same.
     pending = saved.pending.copy()
     status = AnswerPageStatus(saved.status.confirmed.copy(), saved.status.waits.copy())
-    waiting = saved.waiting.copy()
-    errors = _index_feedback(directory, token, saved.unread, pending, status, waiting)
-    return PendingFeedbackIndex(pending, status, waiting), errors
+    errors = _index_feedback(directory, token, saved.unread, pending, status)
+    return PendingFeedbackIndex(pending, status), errors
 
 
 WAIT_WORDS: Mapping[send_result.HandoffWait, str] = MappingProxyType({
@@ -775,8 +758,10 @@ def _wait_text(members: staff.StaffSnapshot, waits: Iterable[tuple[str, send_res
     return "\n".join(f"{members.page_name(recipient)} · {WAIT_WORDS[wait]}" for recipient, wait in waits)
 
 
-def _saved_attempt_html(identity: str, answer: image_store.ImageAnswer, members: staff.StaffSnapshot) -> str:
-    words = html.escape(answer.get("words", answer["message"]))
+def _saved_attempt_html(identity: str, answer: image_store.MockupsFeedbackAttempt, members: staff.StaffSnapshot) -> str:
+    if "display" not in answer:
+        raise ValueError(f"{identity}: missing Mockups answer words")
+    words = html.escape(answer["display"].read())
     waits = _wait_text(members, answer.get("waits", {}).items())
     status = html.escape("\n".join(filter(None, (waits, ANSWER_PENDING))))
     return (f'<section data-saved-image-answer><p class="image-answer-words">{words}</p>'
@@ -791,7 +776,7 @@ class PendingRemovedAnswers:
 
 def _pending_answer_sections(index: PendingFeedbackIndex, members: staff.StaffSnapshot,
                              registered: set[str], held: frozenset[str],
-                             unreadable: set[str], linked: str,
+                             unreadable: set[str], linked: str, unavailable: set[str],
                              ) -> dict[str, PendingRemovedAnswers]:
     sections: dict[str, PendingRemovedAnswers] = {}
     for identity, saved in index.pending.items():
@@ -802,7 +787,7 @@ def _pending_answer_sections(index: PendingFeedbackIndex, members: staff.StaffSn
         heading = saved.get("heading")
         details = (_card_heading(heading) + f'<p>{picture_status}</p>' if heading is not None
                    else _card_heading({"title": picture_status, "look_for": []}))
-        attempts = _saved_attempts_html(saved, members)
+        attempts = _saved_attempts_html(saved, members, unavailable)
         if attempts or identity == linked and identity in unreadable:
             sections[identity] = PendingRemovedAnswers(details, attempts)
     if linked in unreadable and linked not in registered and linked not in held and linked not in sections:
@@ -811,8 +796,15 @@ def _pending_answer_sections(index: PendingFeedbackIndex, members: staff.StaffSn
     return sections
 
 
-def _saved_attempts_html(saved: image_store.ImageAnswers, members: staff.StaffSnapshot) -> str:
-    return "".join(_saved_attempt_html(saved["id"], answer, members) for answer in saved["attempts"].values())
+def _saved_attempts_html(saved: image_store.MockupsFeedback, members: staff.StaffSnapshot, unavailable: set[str]) -> str:
+    identity = saved["id"]
+    sections: list[str] = []
+    for answer in saved["attempts"].values():
+        try:
+            sections.append(_saved_attempt_html(identity, answer, members))
+        except (OSError, ValueError):
+            unavailable.add(f'answers for image {identity}')
+    return "".join(sections)
 
 
 def held_images(token: str, bodies: tuple[bytes, ...]) -> frozenset[str]:
@@ -850,7 +842,7 @@ def render(status: change_page.DeliveryStatus, *, held_bodies: Callable[[], tupl
     linked_destination = ""
     if linked_request:
         try:
-            destination = image_store.picture_link_destination(directory, linked_request)
+            destination = image_store.page_picture_link_destination(directory, linked_request)
         except image_store.PictureRecordReadError as error:
             linked_destination = error.identity
             unreadable.add(error.identity)
@@ -858,6 +850,8 @@ def render(status: change_page.DeliveryStatus, *, held_bodies: Callable[[], tupl
         else:
             if isinstance(destination, image_store.LivePicture):
                 linked_destination = destination.identity
+            elif destination is image_store.PictureUnavailable.REPLACEMENT_UNAVAILABLE:
+                unavailable.add(f'replacement for image {linked_request}')
     answer_index, answer_errors = page_feedback(directory, token)
     for identity, error in answer_errors.items():
         if identity not in held:
@@ -873,7 +867,7 @@ def render(status: change_page.DeliveryStatus, *, held_bodies: Callable[[], tupl
             review = image_review(status, record)
             visible = review.visible()
             saved = answer_index.pending.get(identity)
-            attempts = _saved_attempts_html(saved, members) if saved is not None else ""
+            attempts = _saved_attempts_html(saved, members, unavailable) if saved is not None else ""
             if not visible and review.open_questions:
                 suppress_drafts.add(image_token)
             if visible or review.open_questions and attempts:
@@ -884,21 +878,22 @@ def render(status: change_page.DeliveryStatus, *, held_bodies: Callable[[], tupl
                 waiting.append(identity)
             elif identity == linked_destination:
                 cards.append(card(record, token, members, rows, names, linked_picture=True,
-                                  removed_attempts=attempts))
+                                  list_records=list_records, removed_attempts=attempts))
             elif attempts:
                 cards.append(f'<article data-removed-image="{identity}">'
                              + _card_heading(record) + attempts + '</article>')
         except (OSError, ValueError, TypeError, KeyError, RecursionError):
             unavailable.add(f'image {identity}')
     registered_ids = {record["id"] for record in registered}
-    pending_answers = _pending_answer_sections(answer_index, members, registered_ids, held, unreadable, linked_destination)
+    pending_answers = _pending_answer_sections(answer_index, members, registered_ids, held, unreadable,
+                                              linked_destination, unavailable)
     if linked_destination and linked_destination not in registered_ids and linked_destination not in unreadable:
         folder = directory / linked_destination
         try:
             if image_store.is_removed(folder):
                 record = image_store.read_record(folder)
                 pending = pending_answers.get(linked_destination)
-                cards.append(card(record, token, members, rows, names, linked_picture=True,
+                cards.append(card(record, token, members, rows, names, linked_picture=True, list_records=list_records,
                                   removed_attempts=pending.attempts if pending is not None else ""))
                 _ = pending_answers.pop(linked_destination, None)
         except (OSError, ValueError, TypeError, KeyError, RecursionError):
@@ -1067,14 +1062,9 @@ def answered_question_ids(record: image_store.ImageRecord) -> set[str]:
     return {question["question_id"] for question in record.get("questions", []) if question["answer"] is not None}
 
 
-def feedback_round(answered: set[str]) -> str:
-    return hashlib.sha256("\n".join(sorted(answered)).encode()).hexdigest()
-
-
-def _image_answers(directory: Path, record: image_store.ImageRecord, *, page: bool = False) -> image_store.ImageAnswers:
+def _image_answers(directory: Path, record: image_store.ImageRecord) -> image_store.ImageAnswers:
     try:
-        read_answers = image_store.read_page_answers if page else image_store.read_answers
-        answers = read_answers(directory, record["id"]).copy()
+        answers = image_store.read_answers(directory, record["id"])
     except FileNotFoundError:
         return image_store.new_answers(record)
     return _answers_for_record(answers, record)
@@ -1083,10 +1073,14 @@ def _image_answers(directory: Path, record: image_store.ImageRecord, *, page: bo
 def _answers_for_record(answers: image_store.ImageAnswers, record: image_store.ImageRecord) -> image_store.ImageAnswers:
     if not answers["registered_at"]:
         return {**answers, **image_store.new_answers(record), "attempts": answers["attempts"]}
-    if answers["registered_at"] != record["registered_at"] or answers["owner"] != record["owner"]:
-        raise ValueError("This picture has a different registration.")
+    _check_answer_registration(answers, record)
     answers["heading"] = {"title": record["title"], "look_for": record["look_for"]}
     return answers
+
+
+def _check_answer_registration(saved: image_store.ImageReference, record: image_store.ImageRecord) -> None:
+    if saved["registered_at"] != record["registered_at"] or saved["owner"] != record["owner"]:
+        raise ValueError("This picture has a different registration.")
 
 
 class _PictureRouteChanged(Exception):
@@ -1477,7 +1471,7 @@ def send_answer(root: Path, identity: str, answer: str, feedback: str, *, round_
                 image_store.write_record(folder, record)
                 keep_picture = False
             return ImageAnswerSent(
-                draft_confirmed=draft is not None and _matches_answer_key(draft, folder, saved, delivery, delivery_key),
+                draft_confirmed=draft is not None and draft.matches(folder, saved, delivery, delivery_key),
                 keep_picture=keep_picture, waits=notices, accepted=accepted)
     members = staff.snapshot()
     reasons = [f"{_recipient_name(members, failure.recipient)} did not get the message ({failure.error})."
@@ -1491,16 +1485,24 @@ class FeedbackRetry:
     delay: float
 
 
-def recover_answers(root: Path, retries: dict[tuple[str, str], FeedbackRetry]) -> None:
+def recover_answers(root: Path, retries: dict[tuple[str, str], FeedbackRetry],
+                    maintenance: image_store.AnswerMaintenance | None = None, *,
+                    stopping: Callable[[], bool] = lambda: False) -> None:
     """Send saved feedback through the same delivery path as a form."""
     directory = images_root(root)
-    if not directory.is_dir():
+    if stopping() or not directory.is_dir():
         return
-    index, _ = page_feedback(directory, console_token(root))
-    attempts = {(identity, key) for identity, keys in index.waiting.items() for key in keys}
+    scan = (maintenance if maintenance is not None else image_store.AnswerMaintenance()).refresh(
+        directory, stopping=stopping)
+    if stopping():
+        return
+    attempts = {(identity, key) for identity, keys in scan.retry_keys.items() for key in keys}
     for address in retries.keys() - attempts:
-        del retries[address]
+        if address[0] not in scan.saved_ids or address[0] in scan.retry_keys:
+            del retries[address]
     for identity, key in sorted(attempts):
+        if stopping():
+            return
         address = (identity, key)
         previous = retries.get(address)
         if previous is not None and monotonic() < previous.due:
@@ -1530,6 +1532,14 @@ STYLE = "<style>" + page_frame.COUNTED_FOLD_STYLE + """[hidden]{display:none!imp
 .image-pair figure{margin:0}.image-pair figcaption{margin:0 0 6px;font-weight:600}
 @container (max-width:599px){.image-pair{grid-template-columns:minmax(0,1fr)}}
 .image-title{margin:0 0 8px;font:inherit;white-space:pre-line;overflow-wrap:anywhere}
+.image-title-with-brief{font-size:20px;line-height:1.3;font-weight:650}
+.image-list-item{margin:0 0 11px;color:var(--ink-2);font-size:14px;overflow-wrap:anywhere}
+.image-review-brief{display:grid;gap:5px;margin:0 0 14px;padding:10px 12px;border:1px solid var(--line);
+border-radius:6px;background:var(--card);font-size:14px;line-height:1.4;overflow-wrap:anywhere}
+.image-review-brief>div{display:grid;grid-template-columns:152px minmax(0,1fr);gap:8px}
+.image-review-brief dt{font-weight:600}
+.image-review-brief dd{margin:0;color:var(--ink-2);white-space:pre-line}
+@container (max-width:525px){.image-review-brief>div{grid-template-columns:1fr;gap:0}}
 .image-look-for{margin:0 0 12px;padding-inline-start:1.4em;color:var(--ink-2);font-size:.9rem}
 .image-details{display:grid;grid-template-columns:max-content 1fr;column-gap:1ch;margin:0 0 12px;font:14px/1.45 ui-monospace,monospace;opacity:.8}
 .image-details dt{white-space:pre}.image-details dd{margin:0}
@@ -1730,6 +1740,51 @@ function readEdit(form, state, edited = false) {
   state.draft = {...(changed ? null : state.draft), words: feedback.value, token: token.value,
     ownerReference: form.dataset.ownerReference || state.draft?.ownerReference, round: savedRound ?? round.value, title};
 }
+// SHA-256 over UTF-16LE works on the HTTP console as well as HTTPS.
+const draftHashConstants = [
+  0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+  0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+  0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+  0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+  0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+  0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+  0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+  0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2,
+];
+function draftWordsDigest(words) {
+  const length = words.length * 2;
+  const padded = new DataView(new ArrayBuffer(Math.ceil((length + 9) / 64) * 64));
+  for (let i = 0; i < words.length; i++) padded.setUint16(i * 2, words.charCodeAt(i), true);
+  padded.setUint8(length, 0x80);
+  padded.setUint32(padded.byteLength - 8, Math.floor(length / 0x20000000));
+  padded.setUint32(padded.byteLength - 4, length * 8);
+  const hash = new Uint32Array([
+    0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19,
+  ]);
+  const rotate = (word, count) => (word >>> count) | (word << (32 - count));
+  const schedule = new Int32Array(64);
+  for (let offset = 0; offset < padded.byteLength; offset += 64) {
+    for (let i = 0; i < 16; i++) schedule[i] = padded.getInt32(offset + i * 4);
+    for (let i = 16; i < 64; i++) {
+      const left = schedule[i - 15], right = schedule[i - 2];
+      const low = rotate(left, 7) ^ rotate(left, 18) ^ (left >>> 3);
+      const high = rotate(right, 17) ^ rotate(right, 19) ^ (right >>> 10);
+      schedule[i] = schedule[i - 16] + low + schedule[i - 7] + high;
+    }
+    let [a,b,c,d,e,f,g,h] = hash;
+    for (let i = 0; i < 64; i++) {
+      const upper = rotate(e, 6) ^ rotate(e, 11) ^ rotate(e, 25);
+      const lower = rotate(a, 2) ^ rotate(a, 13) ^ rotate(a, 22);
+      const next = h + upper + ((e & f) ^ (~e & g)) + draftHashConstants[i] + schedule[i];
+      const other = lower + ((a & b) ^ (a & c) ^ (b & c));
+      h = g; g = f; f = e; e = (d + next) | 0;
+      d = c; c = b; b = a; a = (next + other) | 0;
+    }
+    const block = [a,b,c,d,e,f,g,h];
+    for (let i = 0; i < hash.length; i++) hash[i] += block[i];
+  }
+  return Array.from(hash, word => word.toString(16).padStart(8, '0')).join('');
+}
 function restoreForms(root, previous = []) {
   const editable = new Map();
   const removed = new Map([...root.querySelectorAll('[data-removed-image]')].map(card => [card.dataset.removedImage, card]));
@@ -1750,8 +1805,9 @@ function restoreForms(root, previous = []) {
     if (state.answer) continue;
     if (state.draft) {
       const {words, token, retryAction, retryRound} = state.draft;
-      if (confirmed[token]?.some(([action, round, sent]) =>
-        retryAction === action && (retryRound ?? null) === round && words.trim() === sent)) {
+      let digest;
+      if (confirmed[token]?.some(([action, round, sent]) => retryAction === action &&
+        (retryRound ?? null) === round && (digest ??= draftWordsDigest(words.trim())) === sent)) {
         state.draft = null;
         state.draftError = '';
         cleared = true;
@@ -1813,11 +1869,12 @@ function syncAnswerRoutes(form, draft) {
   const [current, ...saved] = form.querySelectorAll('[data-image-answer-route]');
   if (!current) return;
   const words = form.elements.feedback.value.trim();
+  let digest;
   for (const button of form.querySelectorAll('button[value="feedback"],button[value="approved"]')) {
     const round = (draft?.retryAction === button.value ? draft.retryRound : undefined)
       ?? form.elements.feedback_round.value;
     const route = saved.find(({dataset}) => dataset.answerAction === button.value &&
-      dataset.answerRound === round && dataset.answerWords === words) ?? current;
+      dataset.answerRound === round && dataset.answerDigest === (digest ??= draftWordsDigest(words))) ?? current;
     button.dataset.imageAnswerProducer = route.dataset.imageAnswerRoute;
     button.dataset.imageAnswerRecipients = route.dataset.imageAnswerRecipients;
     const receiver = sendReceiver(route);
@@ -2144,7 +2201,10 @@ def main(arguments: list[str]) -> int:
     _ = add.add_argument("--two-halves", action="store_true", help="the image shows two halves in one file")
     _ = add.add_argument("--before", type=Path, help="the before image of a pair; give --after with it")
     _ = add.add_argument("--after", type=Path, help="the after image of a pair; give --before with it")
-    _ = add.add_argument("--title", required=True, help="a short title on one line")
+    _ = add.add_argument("--title", required=True, help="the action and its result on one line")
+    _ = add.add_argument("--purpose", default="", help="answer to What is this for?")
+    _ = add.add_argument("--changes", default="", help="answer to What changes?")
+    _ = add.add_argument("--decision", default="", help="answer to What do you decide?")
     _ = add.add_argument("--look-for", action="append", default=[], help="one point to check; repeat for each point")
     _ = add.add_argument("--owner", required=True, help="the staff id that owns the image")
     subject = add.add_mutually_exclusive_group(required=True)
@@ -2179,7 +2239,9 @@ def main(arguments: list[str]) -> int:
                               f"Change {change}" if change is not None else f"Phase {phase}",
                               look_for=tuple(cast(list[str], args.look_for)), before=before,
                               list_item=cast(str | None, args.list_item), two_halves=cast(bool, args.two_halves),
-                              sequence=sequence)
+                              sequence=sequence, review_brief={"purpose": cast(str, args.purpose),
+                                                               "changes": cast(str, args.changes),
+                                                               "decision": cast(str, args.decision)})
             replaced = replace_older_copies(review_link.review_root().resolve(), record)
             origin = f"http://{review_link.link_host()}:{conf.read('review_links').whole('server_port')}"
             print(f"registered {record['id']}: "

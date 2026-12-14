@@ -17,6 +17,7 @@ from scripts.lib.user_zone import shown_time, user_zone
 from scripts.production import producer_map, refused_actions, staff, the_list, update_registration
 from scripts.review_links import change_browser, change_page, for_you, item_links, page_frame, page_version, staff_names
 from scripts.review_links.for_you_rows import ForYouRow, machine_location
+from scripts.review_links.refusal_answer_index import RefusalAnswerFailed, RefusalAnswerSending
 
 PAGE_PATH = "/console/for-you.html"
 CLEAR_PATH = "/console/for-you-clear"
@@ -167,11 +168,15 @@ def card(row: ForYouRow, *,
     requested = _requested_time(row, zone)
     delivery_attr = ''
     delivery_status = ''
-    if row.refusal_delivery is not None:
+    delivery = row.refusal_delivery
+    if isinstance(delivery, (RefusalAnswerSending, RefusalAnswerFailed)):
         delivery_attr = ' data-refusal-delivery'
-        error = row.refusal_delivery.error
-        message = 'Sending answer.' if error is None else 'Answer saved. Delivery failed: ' + error
-        delivery_status = f'<p data-refusal-status role="status">{html.escape(message)}</p>'
+        if isinstance(delivery, RefusalAnswerFailed):
+            reference = html.escape(delivery.reference, quote=True)
+            delivery_status = (f'<p data-refusal-status data-refusal-failure="{reference}" role="status">'
+                               'Answer saved. Delivery failed.</p>')
+        else:
+            delivery_status = '<p data-refusal-status role="status">Sending answer.</p>'
     if row.refusal is not None:
         if row.question_href:
             tools = ('<div class="refusal-tools">' + question_link(row, label='Ask question', control='ask')
@@ -391,6 +396,28 @@ SCRIPT = page_frame.DETAIL_END_SCRIPT + r'''(() => {
  const notice=document.querySelector('[data-for-you-notice]');
  const sent=document.querySelector('[data-for-you-answer-sent]');
  const pending=new Set(),cleared=new Set();
+ const loadingFailures=new WeakSet();
+ async function readFailure(status){
+  if(loadingFailures.has(status)) return;
+  loadingFailures.add(status);
+  const query=new URLSearchParams({'answer-failure':status.dataset.refusalFailure});
+  try{
+   const response=await fetch(location.pathname+'?'+query,{cache:'no-store',signal:pageRequestSignal()});
+   if(!response.ok) return;
+   const {error}=await response.json();
+   if(status.isConnected && typeof error==='string'){
+    status.textContent='Answer saved. Delivery failed: '+error;
+    status.removeAttribute('data-refusal-failure');
+   }
+  }catch{
+   // Keep the failure notice visible. Try the detail again after the next refresh.
+  }finally{
+   loadingFailures.delete(status);
+  }
+ }
+ function readFailures(){
+  for(const status of cards.querySelectorAll('[data-refusal-failure]')) void readFailure(status);
+ }
  function drawCards(){
   let hidden=0;
   for(const card of cards.querySelectorAll('[data-clear-id]')){
@@ -404,22 +431,22 @@ SCRIPT = page_frame.DETAIL_END_SCRIPT + r'''(() => {
   frame?.dispatchEvent(new Event('for-you-snapshot',{bubbles:true}));
  }
  function apply(fresh){
-  const keepRefusal=card=>pending.has(card.dataset.action) ||
-   (!fresh && card.hasAttribute('data-refusal-delivery'));
+  const refusalsComplete=fresh?.hasAttribute('data-refusal-read-complete');
   const button=document.activeElement;
   const focused=button?.matches('[data-copy-code]') && button.closest('[data-action]')?.dataset.action;
   const old=new Map([...cards.querySelectorAll('[data-action]')].map(node=>[node.dataset.action,node]));
   const next=[...(fresh?.querySelectorAll('[data-action]') ?? [])].map(node=>{
    const previous=old.get(node.dataset.action);
    old.delete(node.dataset.action);
-   if(previous && (keepRefusal(previous) || previous.dataset.cardRevision===node.dataset.cardRevision)) return previous;
+   if(previous && (pending.has(previous.dataset.action) || previous.dataset.cardRevision===node.dataset.cardRevision)) return previous;
    previous?.replaceWith(node);
    return node;
   });
   for(const node of old.values()){
-   if(keepRefusal(node)) next.push(node);
+   const hasDelivery=node.hasAttribute('data-refusal-delivery');
+   if(pending.has(node.dataset.action) || (hasDelivery && !refusalsComplete)) next.push(node);
    else{
-    if(fresh?.hasAttribute('data-refusal-read-complete') && node.hasAttribute('data-refusal-delivery')) sent.hidden=false;
+    if(hasDelivery) sent.hidden=false;
     node.remove();
    }
   }
@@ -443,6 +470,7 @@ SCRIPT = page_frame.DETAIL_END_SCRIPT + r'''(() => {
    cards.querySelector('[data-action="'+CSS.escape(focused)+'"] [data-copy-code]')?.focus({preventScroll:true});
   }
   drawCards();
+  if(fresh) readFailures();
  }
  async function clearCard(button){
   const card=button.closest('[data-clear-id]'),id=card.dataset.clearId;
@@ -577,6 +605,7 @@ SCRIPT = page_frame.DETAIL_END_SCRIPT + r'''(() => {
      (event.source===parent || event.source===bugFrame.contentWindow)) live.refresh(true);
  });
  drawCards();
+ readFailures();
 })();'''
 
 SCRIPT_VERSION = page_version.script_version(change_page.DOCUMENT_ASSETS, STYLE, READ_ERROR, PARTIAL_READ,

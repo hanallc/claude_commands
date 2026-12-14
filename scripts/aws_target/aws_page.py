@@ -8,7 +8,7 @@ except FileNotFoundError:
 import argparse
 from calendar import monthrange
 from collections import defaultdict
-from collections.abc import Mapping, Sequence, Set
+from collections.abc import Sequence, Set
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 import json
@@ -24,17 +24,21 @@ from enum import Enum, StrEnum
 from fractions import Fraction
 from functools import partial
 from html import escape
+from math import inf
 from pathlib import Path
 from statistics import median
 from typing import Literal, NotRequired, TypedDict
 
 from scripts.alerts import aws_reads
 from scripts.aws_target import (
-    admin_secrets, aws_target, cloud_gate, config as aws_config, console_help, hana_image, ledger,
+    admin_secrets, aws_target, cloud_gate, config as aws_config, console_help, hana_image, ledger, machines, measurement,
     quota_amounts, quota_requests, remote, run_cost, spend as aws_spend, spot_table, teardown,
 )
 from scripts.aws_target.aws_cli import AwsCli, AwsUnavailable, execute_command
 from scripts.aws_target.aws_target import PLACEMENT_SCORE_ACTION, QUOTA_HISTORY_ACTION, ReadFailure, read_failure
+from scripts.aws_target.launch_evidence import (
+    LAUNCH_REQUEST_RESULTS, LaunchesRefused, LaunchesWorking, NoLaunchEvidence, launch_evidence,
+)
 from scripts.lib import conf, user_zone
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.build_steps import read_step_names
@@ -201,80 +205,6 @@ class SpendData(TypedDict):
     machine_sizes: NotRequired[MachineSizesData]
 
 
-class NormalLaunchRefusal(StrEnum):
-    PRICE = 'SpotMaxPriceTooLow'
-    SPOT_QUOTA = 'MaxSpotInstanceCountExceeded'
-    VCPU_QUOTA = 'VcpuLimitExceeded'
-    INSTANCE_CAPACITY = 'InsufficientInstanceCapacity'
-    SPOT_CAPACITY = 'InsufficientSpotCapacity'
-
-
-class OtherLaunchRefusal(StrEnum):
-    UNKNOWN = 'unknown code'
-    BLOCKED = 'Blocked'
-    AUTH_FAILURE = 'AuthFailure'
-    INVALID_CLIENT_TOKEN = 'InvalidClientTokenId'
-    UNRECOGNIZED_CLIENT = 'UnrecognizedClientException'
-    BAD_SIGNATURE = 'SignatureDoesNotMatch'
-    EXPIRED_TOKEN = 'ExpiredToken'
-    EXPIRED_TOKEN_EXCEPTION = 'ExpiredTokenException'
-    UNAUTHORIZED_OPERATION = 'UnauthorizedOperation'
-    ACCESS_DENIED = 'AccessDenied'
-    ACCESS_DENIED_EXCEPTION = 'AccessDeniedException'
-    UNSUPPORTED = 'Unsupported'
-    INVALID_INSTANCE_TYPE = 'InvalidInstanceType'
-    INSTANCE_TYPE_NOT_FOUND = 'InvalidInstanceType.NotFound'
-    REQUEST_LIMIT = 'RequestLimitExceeded'
-    REQUEST_TIMEOUT = 'RequestTimeout'
-    SERVICE_UNAVAILABLE = 'ServiceUnavailable'
-    INTERNAL_ERROR = 'InternalError'
-    INTERNAL_FAILURE = 'InternalFailure'
-    SERVER_INTERNAL = 'ServerInternal'
-    UNAVAILABLE = 'Unavailable'
-
-
-LAUNCH_REFUSAL_REASONS = {
-    OtherLaunchRefusal.BLOCKED: 'The account is blocked.',
-    OtherLaunchRefusal.AUTH_FAILURE: 'AWS could not authenticate the launch credentials.',
-    OtherLaunchRefusal.INVALID_CLIENT_TOKEN: 'AWS rejected the launch credentials.',
-    OtherLaunchRefusal.UNRECOGNIZED_CLIENT: 'AWS rejected the launch credentials.',
-    OtherLaunchRefusal.BAD_SIGNATURE: 'AWS rejected the request signature.',
-    OtherLaunchRefusal.EXPIRED_TOKEN: 'The launch credentials expired.',
-    OtherLaunchRefusal.EXPIRED_TOKEN_EXCEPTION: 'The launch credentials expired.',
-}
-
-
-class LaunchRowEvidence(Enum):
-    LAUNCHED = 'launched'
-    NO_ATTEMPT = 'no attempt'
-
-
-def classify_launch_row(
-    row: Mapping[str, object], requested_attempts: Set[str],
-) -> LaunchRowEvidence | NormalLaunchRefusal | OtherLaunchRefusal:
-    """A fallback counts only when its ID identifies an attempt without a launch request."""
-    result = row.get('result')
-    match result:
-        case 'launched':
-            return LaunchRowEvidence.LAUNCHED
-        case 'refused' | 'fallback':
-            if result == 'fallback':
-                attempt = row.get('attempt')
-                if not isinstance(attempt, str) or not attempt or attempt in requested_attempts:
-                    return LaunchRowEvidence.NO_ATTEMPT
-            code = row.get('error_code')
-            if code in NormalLaunchRefusal:
-                return NormalLaunchRefusal(code)
-            if code in OtherLaunchRefusal:
-                return OtherLaunchRefusal(code)
-            # A fallback can contain a local reason, such as the end of a capacity search.
-            return OtherLaunchRefusal.UNKNOWN if result == 'refused' else LaunchRowEvidence.NO_ATTEMPT
-        case 'finished':
-            return LaunchRowEvidence.NO_ATTEMPT
-        case _:
-            return LaunchRowEvidence.NO_ATTEMPT
-
-
 class CloudGatesOff(TypedDict):
     kind: Literal['off']
     reason: str
@@ -282,26 +212,6 @@ class CloudGatesOff(TypedDict):
 
 class InvalidCloudGateSetting(TypedDict):
     kind: Literal['invalid']
-
-
-class NoLaunchEvidence(TypedDict):
-    kind: Literal['no-evidence']
-
-
-class LaunchesWorking(TypedDict):
-    kind: Literal['working']
-    last_good_at: float
-    latest_attempt_at: float
-
-
-class LaunchesRefused(TypedDict):
-    kind: Literal['refused']
-    code: OtherLaunchRefusal
-    reason: str
-    first_at: float
-    latest_attempt_at: float
-    count: int
-    last_good_at: NotRequired[float]
 
 
 type LaunchState = CloudGatesOff | InvalidCloudGateSetting | NoLaunchEvidence | LaunchesWorking | LaunchesRefused
@@ -754,7 +664,7 @@ def spend_data(spend: aws_spend.Spend | aws_config.MeasurementUnavailable, now: 
     return {'unavailable': '', 'tiles': tiles, 'forecast': forecast}
 
 
-def launch_state(records: Sequence[Mapping[str, object]], gate_switch: aws_config.CloudGateSwitch) -> LaunchState:
+def launch_state(journal: ledger.GateLaunchHistory | None, gate_switch: aws_config.CloudGateSwitch) -> LaunchState:
     """Show the switch state or the latest launch evidence."""
     if isinstance(gate_switch, aws_config.CloudGateDisabled):
         return {'kind': 'off', 'reason': f'{gate_switch.setting} in build_targets.conf'}
@@ -762,49 +672,14 @@ def launch_state(records: Sequence[Mapping[str, object]], gate_switch: aws_confi
         return {'kind': 'off', 'reason': f'no lane set for {gate_switch.key} in build_targets.conf'}
     if isinstance(gate_switch, aws_config.AwsSwitchUnusable):
         return {'kind': 'invalid'}
-    return launch_evidence(records)
-
-
-def launch_evidence(records: Sequence[Mapping[str, object]]) -> NoLaunchEvidence | LaunchesWorking | LaunchesRefused:
-    """Read the rows newest first. The newest good launch ends the read; the refusals after it are the current run.
-
-    A capacity or price refusal does not end the run. The run starts at its oldest refusal and shows the newest code.
-    """
-    requested_attempts = {attempt for row in records if row.get('result') in ('launched', 'refused')
-                          and isinstance(attempt := row.get('attempt'), str) and attempt}
-    latest_attempt_at: float | None = None
-    last_good_at: float | None = None
-    refusals: list[tuple[float, OtherLaunchRefusal, object]] = []
-    for row in reversed(sorted(records, key=lambda row: float(str(row['time'])))):
-        evidence = classify_launch_row(row, requested_attempts)
-        if evidence is LaunchRowEvidence.NO_ATTEMPT:
-            continue
-        at = float(str(row['time']))
-        if latest_attempt_at is None:
-            latest_attempt_at = at
-        if evidence is LaunchRowEvidence.LAUNCHED:
-            last_good_at = at
-            break
-        if isinstance(evidence, OtherLaunchRefusal):
-            refusals.append((at, evidence, row.get('attempt')))
-    if latest_attempt_at is None:
+    if journal is None:
         return {'kind': 'no-evidence'}
-    if not refusals:
-        if last_good_at is None:
-            return {'kind': 'no-evidence'}
-        return {'kind': 'working', 'last_good_at': last_good_at, 'latest_attempt_at': latest_attempt_at}
-    # One attempt with several refusal rows counts once. A row without an attempt ID counts by itself.
-    named = {attempt for _, _, attempt in refusals if isinstance(attempt, str) and attempt}
-    count = len(named) + sum(not (isinstance(attempt, str) and attempt) for _, _, attempt in refusals)
-    code = refusals[0][1]
-    refused: LaunchesRefused = {
-        'kind': 'refused', 'code': code, 'latest_attempt_at': latest_attempt_at,
-        'reason': LAUNCH_REFUSAL_REASONS.get(code, 'The launch could not proceed.'),
-        'first_at': refusals[-1][0], 'count': count,
-    }
-    if last_good_at is not None:
-        refused['last_good_at'] = last_good_at
-    return refused
+    newest = journal.newest_launch_at()
+    records = [row for _, row in journal.time_window(-inf if newest is None else newest, inf,
+                                                      results=(*LAUNCH_REQUEST_RESULTS, 'fallback'))]
+    fallbacks = {attempt for row in records if row.get('result') == 'fallback'
+                 and isinstance(attempt := row.get('attempt'), str) and attempt}
+    return launch_evidence(records, journal.attempts_with_results(fallbacks, LAUNCH_REQUEST_RESULTS))
 
 
 class QuotaRequestOutcome(StrEnum):
@@ -961,7 +836,7 @@ def snapshot_notices(tables: spot_table.SpotTables, regions: Set[str],
 def page_data(tables: spot_table.SpotTables, spend: SpendData, now: int,
               placement_readings: Sequence[ledger.SpotPlacementReading] = (), *,
               configured_regions: Set[str],
-              launch_records: Sequence[Mapping[str, object]] = (), limit_notes: Sequence[str] = (),
+              launch_history: ledger.GateLaunchHistory | None = None, limit_notes: Sequence[str] = (),
               late_bill: LateBillData = NO_LATE_BILL,
               gate_switch: aws_config.CloudGateSwitch = GATE_SWITCH_ON,
               saved_amounts: quota_amounts.Amounts | None = None,
@@ -982,7 +857,7 @@ def page_data(tables: spot_table.SpotTables, spend: SpendData, now: int,
     return {
         'read_at': now,
         'render_seconds': 0.0,
-        'launch_state': launch_state(launch_records, gate_switch),
+        'launch_state': launch_state(launch_history, gate_switch),
         'spend': spend,
         'limit_notes': list(limit_notes),
         'late_bill': late_bill,
@@ -1103,35 +978,31 @@ def next_gate_size(directory: Path, inputs: run_cost.GatePricingInputs, now: int
     """Use saved prices to estimate the first offer for the next gate."""
     if not inputs.prices:
         return None
-    timing = run_cost.read_gate_timing(inputs.journal, now, policy)
-    eligibility = run_cost.gate_variant_eligibility(inputs.deployed, timing.evidence, 'gate',
-                                                   max_gate_minutes=values.whole('max_gate_minutes'))
-    placement = run_cost.read_placement_run_history(inputs.journal, now, values, policy, policy.text('region'))
+    placement = run_cost.gate_placement(inputs.placement, inputs.timing, inputs.deployed, 'gate',
+                                       max_gate_minutes=values.whole('max_gate_minutes'))
     try:
-        snapshot = ledger.CostLedger(directory).read_snapshot()
+        snapshot = ledger.CostLedger(directory).read_open_gate_evidence()
     except ledger.LedgerUnavailable:
         snapshot = ledger.LedgerEvidence()
     quotas = cloud_gate.gate_quota_capacity(directory, snapshot, now, max_age=policy.whole('price_max_age_seconds'),
                                           pause_seconds=values.whole('capacity_pause.maximum_seconds'))
     ranked = cloud_gate.rank_live_gate_offers(inputs.deployed, inputs.prices, aws_config.gate_spot_policy(values),
-                                             eligibility, placement, quotas, values)
+                                             placement, placement.capacity_pauses, quotas, values)
     return ranked[0].instance_type if ranked else None
 
 
-def machine_sizes_data(journal: ledger.GateLaunchHistory, prices: Mapping[run_cost.GateLaunchVariant, Decimal],
-                       now: int, values: conf.ConfigRead, policy: conf.ConfigRead,
+def machine_sizes_data(inputs: run_cost.GatePricingInputs, values: conf.ConfigRead, policy: conf.ConfigRead,
                        next_size: str | None) -> MachineSizesData:
     """Summarize finished runs across regions at the cheapest deployed Spot price for each size."""
     days = policy.whole('run_cost_days')
-    start = now - days * 86400
-    sizes = sorted(aws_config.default_gate_types(values), key=lambda size: (ledger.gate_vcpus(size), size))
+    sizes = sorted(aws_config.default_gate_types(values), key=lambda size: (ledger.gate_vcpus(size, values), size))
     step_order = ('test-all', 'test-affected', 'test-modules')
     by_size: dict[tuple[str, str], list[Decimal]] = defaultdict(list)
-    for run in run_cost.recorded_gate_outcomes(journal, start, now, policy.text('region')):
+    for run in inputs.outcomes:
         if run.finished and isinstance(run.box_s, Decimal):
             by_size[run.instance_type, run.step].append(run.box_s)
     cheapest: dict[str, Decimal] = {}
-    for variant, price in prices.items():
+    for variant, price in inputs.prices.items():
         size = variant.instance_type
         cheapest[size] = min(cheapest.get(size, price), price)
     rows: list[MachineSizeRow] = []
@@ -1321,7 +1192,7 @@ def _image_storage_data(directory: Path, at: int, now: int, scopes: Sequence[Ima
                         readings: Sequence[RegionalImageRead]) -> ImageStorageData:
     prices: dict[str, Decimal] = {}
     with suppress(ledger.LedgerUnavailable):
-        inventories = ledger.CostLedger(directory).read_snapshot().inventories
+        inventories = ledger.CostLedger(directory).read_account_evidence().inventories
         if inventories:
             prices = {row.name: row.usd_per_month for row in inventories[-1].resources}
     today = datetime.fromtimestamp(now, UTC).date()
@@ -1399,52 +1270,66 @@ def publish(directory: Path, now: int | None, folder: Path, *, settings_path: Pa
     folder.mkdir(parents=True, exist_ok=True)
     with exclusive(folder / '.aws-page.lock'):
         at = int(time.time()) if now is None else now
-        page_path = _publish(directory, at, folder, configuration, settings_path, image_api, force_image_read)
+        gate_configuration = cloud_gate.settings()
+        journal = ledger.GateSpendingReader(directory).read_page_launch_history()
+        with machines.use_configuration(gate_configuration), ledger.page_ledger_reads(directory):
+            page_path = _publish(directory, at, folder, configuration, gate_configuration, journal,
+                                 settings_path, image_api, force_image_read)
     if image_api is not None and not force_image_read:
         aws_reads.deliver(directory, configuration)
     return page_path
 
 
-def _publish(directory: Path, now: int, folder: Path, configuration: conf.ConfigRead, settings_path: Path | None,
-             image_api: AwsCli | None, force_image_read: bool) -> Path:
+def _read_spend(settings_path: Path, directory: Path, now: int, today: str, journal: ledger.GateLaunchHistory
+                ) -> aws_spend.Spend | aws_config.MeasurementUnavailable:
+    try:
+        inputs = measurement.read_inputs(aws_config.account_settings_path(), directory, spend_at=now)
+        snapshot = measurement.read_measurement(settings_path, directory, now, inputs=inputs)
+        return aws_spend.spend_from(inputs, snapshot, directory, now, today, journal=journal)
+    except (OSError, ValueError, ArithmeticError) as error:
+        return aws_config.MeasurementUnavailable(str(error))
+
+
+def _publish(directory: Path, now: int, folder: Path, configuration: conf.ConfigRead, gate_configuration: conf.ConfigRead,
+             journal: ledger.GateLaunchHistory, settings_path: Path | None, image_api: AwsCli | None,
+             force_image_read: bool) -> Path:
     started = time.perf_counter()
     today = datetime.fromtimestamp(now, UTC).date().isoformat()
     source = settings_path or conf.path('aws_target')
-    read = aws_spend.read_spend(source, directory, now, today)
-    # One git log read of the settings file, about 50 ms: the daily limits of Yesterday (List 1042).
-    spend = spend_data(read, now, configuration.whole('spend_pace_days'), aws_spend.daily_limit_changes(source))
-    try:
-        spending = aws_config.read_settings(configuration)
-        watched = ledger.CostLedger(directory).read_charge_watch(spending, now)
-        limit_notes = late_limit_notes(watched, spending.daily_limit_usd)
-    except (OSError, ValueError):
-        watched, limit_notes = (), []
-    try:
-        placement = ledger.read_spot_placement_scores(directory)
-    except (OSError, ValueError, KeyError) as error:
-        print(f'aws_page: Spot placement scores unavailable: {type(error).__name__}', file=sys.stderr)
-        placement = ()
-    gate_configuration = cloud_gate.settings()
-    region_list = tuple(dict.fromkeys(gate_configuration.words('spot_candidate_regions')))
-    configured_regions = frozenset(region_list)
-    gate_pricing = run_cost.read_gate_pricing_inputs(directory, now, gate_configuration, configuration)
-    gate_switch = aws_config.cloud_gate_launch_switch()
-    next_size = (next_gate_size(directory, gate_pricing, now, gate_configuration, configuration)
-                 if isinstance(gate_switch, aws_config.AwsOn) else None)
-    spend['machine_sizes'] = machine_sizes_data(gate_pricing.journal, gate_pricing.prices,
-                                               now, gate_configuration, configuration, next_size)
-    tables = spot_table.spot_tables(directory, now, gate_configuration, configured_regions=region_list,
-                                   settings_path=settings_path, gate_pricing=gate_pricing)
-    try:
-        saved_amounts = quota_amounts.read(directory)
-    except (OSError, ValueError) as error:
-        print(f'aws_page: saved quota request amounts unavailable: {error}', file=sys.stderr)
-        saved_amounts = None
-    observed_reads: dict[str, str | None] | None = {} if image_api is not None else None
-    data = page_data(tables, spend, now, placement, configured_regions=configured_regions,
-                     launch_records=gate_pricing.journal.records,
-                     limit_notes=limit_notes, late_bill=late_bill_data(watched),
-                     gate_switch=gate_switch, saved_amounts=saved_amounts, observed_reads=observed_reads)
+    with journal.report_queries():
+        read = _read_spend(source, directory, now, today, journal)
+        # One git log read of the settings file, about 50 ms: the daily limits of Yesterday (List 1042).
+        spend = spend_data(read, now, configuration.whole('spend_pace_days'), aws_spend.daily_limit_changes(source))
+        try:
+            spending = aws_config.read_settings(configuration)
+            watched = ledger.CostLedger(directory).read_charge_watch(spending, now)
+            limit_notes = late_limit_notes(watched, spending.daily_limit_usd)
+        except (OSError, ValueError):
+            watched, limit_notes = (), []
+        try:
+            placement = ledger.read_spot_placement_scores(directory)
+        except (OSError, ValueError, KeyError) as error:
+            print(f'aws_page: Spot placement scores unavailable: {type(error).__name__}', file=sys.stderr)
+            placement = ()
+        region_list = tuple(dict.fromkeys(gate_configuration.words('spot_candidate_regions')))
+        configured_regions = frozenset(region_list)
+        gate_pricing = run_cost.read_gate_pricing_inputs(directory, now, gate_configuration, configuration, journal=journal)
+        gate_switch = aws_config.cloud_gate_launch_switch()
+        next_size = (next_gate_size(directory, gate_pricing, now, gate_configuration, configuration)
+                     if isinstance(gate_switch, aws_config.AwsOn) else None)
+        spend['machine_sizes'] = machine_sizes_data(gate_pricing, gate_configuration, configuration, next_size)
+        tables = spot_table.spot_tables(directory, now, gate_configuration, configured_regions=region_list,
+                                       settings_path=settings_path, gate_pricing=gate_pricing)
+        try:
+            saved_amounts = quota_amounts.read(directory)
+        except (OSError, ValueError) as error:
+            print(f'aws_page: saved quota request amounts unavailable: {error}', file=sys.stderr)
+            saved_amounts = None
+        observed_reads: dict[str, str | None] | None = {} if image_api is not None else None
+        data = page_data(tables, spend, now, placement, configured_regions=configured_regions,
+                         launch_history=journal,
+                         limit_notes=limit_notes, late_bill=late_bill_data(watched),
+                         gate_switch=gate_switch, saved_amounts=saved_amounts, observed_reads=observed_reads)
     if image_api is not None:
         data['image_storage'] = image_storage(directory, now, region_list, configuration, image_api,
                                               force=force_image_read, observed_reads=observed_reads)

@@ -442,6 +442,26 @@ A member without a saved name appears as "unnamed session".
 The timer records its rule's account and threshold apart from its initiator.
 Each batch file has one writer. The parent can record a launch failure only after a confirmed refusal.
 The child adopts the same file and keeps the roster and earlier results.
+The batch stores elapsed seconds for trigger to admission, member discovery, and refusal owner lookup in `step_times`.
+Trigger to admission starts when the command starts or when the watcher checks the trigger.
+It ends when the group selection succeeds or the session move accepts its members.
+Discovery includes both membership reads when the watcher needs a fresh read.
+Each member stores elapsed seconds for the row operation, move request claim, and source read in its own `step_times`.
+The member keeps the first result for each step when the batch checks the row again.
+The first signal time measures the stop attempt through successful SIGTERM.
+The confirmed exit time measures from SIGTERM until the stop confirms exit.
+A local scheduled group move also records the elapsed time from its trigger to each SIGTERM and confirmed exit.
+Each member checks its latest move request again after source preparation.
+Each member records the elapsed time for this check.
+The batch records the time to read its saved progress and shutdown configuration.
+The scheduled stops share one read of the shutdown configuration.
+The next member can proceed when the wait for a signal ends.
+A stop that exceeds this wait can still send its signal and restart its member.
+A preparation failure affects only its member. The batch still restarts the members that it stopped.
+The same monotonic clock measures these times across the batch handoff.
+The writer uses its next progress write to save these times.
+The clock is monotonic. A record can omit any step that the writer did not reach or measure.
+The reader accepts records without `step_times`.
 Each write replaces the file atomically. A failed write logs one line and the move continues.
 No age or count limit removes an ended batch. It stays until nate clears it on the Accounts page.
 `moves.clear_moves()` removes one ended batch, or every ended batch. It refuses a running batch with `ActiveMoveNotCleared`.
@@ -555,10 +575,23 @@ The [producer launch contract](shutdown-and-restart.md#producer-launch-and-admis
 An empty group can still select its account.
 The preview and move report an incomplete member list when the Claude registry is unreadable.
 The move saves the group selection and limits session moves to members with live evidence.
+Group discovery uses the staff and session records and skips board activity.
+Source preparation reads the Herdr pane list once per preparation pass.
+Each preparation pass reads the launch files once and indexes them by staff and session ID.
+The pass shares a registry scan and checks the PID and start time for each source.
+An incomplete scan still uses the targeted registry read.
+Backend detection and the full pane scan share the pane list and socket replies.
+A socket request has 0.5 seconds before the command-line fallback.
+They reuse each Claude registry proof while the PID and start time match.
+Pane matching refuses multiple proved panes for a single member.
+The stop checks the current process, its start time, and its source again.
 Each member has an independent result.
 The group command prints moved, pending, and failed members by staff name.
 A retry of the selected destination reuses the group transition ID.
 The refusal watcher skips members whose staff rows are busy.
+The watcher resolves refusing owners from the staff authority and live registry records.
+The watcher reads the staff authority only if a refusing session has an account and stops if that read fails.
+The owner lookup checks the PID and start time and skips the account inventory.
 An automatic move does not wait for a busy row; that member's move fails at once.
 The next refusal pass after the row is free moves that member to the group account.
 The watcher uses one read of the move journal for all members.
@@ -694,8 +727,8 @@ The refusal handler sets this flag independently of the first `NoRoomMove` entry
 On the refusal path, a failed move does not start no-worker mode while another account has allowance or permitted credits. On the credits-off zero path, a failed move counts as no room and can start the mode.
 The saved flag triggers one broadcast to showrunners and unit directors on both machines.
 `config/accounts.conf` supplies `no_worker_mode_on` and `no_worker_mode_off`; `quota-alert` identifies the sender.
-Each producer that `no_worker_mode_fyi` names (`morty dwight`) gets one copy of each notice through `send.py`.
-The copy begins `FYI, no action:`; producers direct no workers.
+The `no_worker_mode_fyi` setting selects the `no-worker-mode-notices` duty. Its holder gets one copy of each notice through `send.py`.
+The copy begins `FYI, no action:`. The holder gets the copy for information only.
 The ON notice directs directors to write code, run tests, and do reviews without assigning workers.
 Codex recovery clears the flag after the workers account can accept work.
 The state context saves each flag change and releases the lock before it starts a separate broadcast unit.
@@ -940,6 +973,10 @@ The helper preserves the complete input rows for later sorts.
 The Accounts page shows a Lucide warning triangle or urgent octagon beside the weekly percentage.
 `accounts_quota_warning_percent` and `accounts_quota_urgent_percent` in `config/review_links.conf` start at 10 and 5.
 The warning value must be greater than the urgent value.
+The **left** and **Fable left** columns use the same two settings for their colors.
+The urgent boundary counts as yellow in these columns.
+The status board and the **empty at** forecast use the same bands for the stored weekly percentage.
+They show the blend range in yellow.
 The Accounts entry shows the most urgent active icon during the console count refresh.
 The row, the sidebar and Clear use stored weekly readings for accounts that are currently signed in.
 Select a row icon to read the alert and clear it for that account.
@@ -1012,6 +1049,11 @@ When rows for one account are next to each other, the first row shows the accoun
 When sorting separates those rows, the account details appear at the start of each group.
 An account without a role has an empty role cell.
 The page uses the remaining quota from the displayed weekly reading.
+The readings writer saves `readings.page-history-v1` for the Accounts page.
+The snapshot keeps the forecast windows and the readings needed at their boundaries.
+The page checks the log metadata and uses only the snapshot when it matches and covers the requested window.
+If the snapshot is missing, stale, or unreadable, the page uses its current readings without saved history.
+The next readings write rebuilds the snapshot.
 The key `rate.lookback_minutes` in `config/accounts.conf` sets the lookback to 60 minutes by default.
 The page measures from the start of the lookback or the latest role move in the lookback.
 The rate includes valid spans before and after a weekly reset.
@@ -1172,6 +1214,14 @@ After it, the target must have more than 0% left of all models; a group with Fab
 The watcher reads the target again after a passed reset, as for a percent entry.
 A blocked reset entry stays queued, and each pass tries it again with no limit.
 The move gives `<target> reset` as its reason.
+When Claude reports "hit your weekly limit" on the current group account, the watcher starts the head percent rule.
+The trigger does not require a fresh source reading or a completed hold.
+The watcher uses the same target checks and fallbacks, and writes no wait for the triggering session.
+The watcher starts the weekly-limit move before it refreshes usage for other work in the same pass.
+It uses the stored target reading when the reading passes the age and quota checks.
+During target selection, the watcher requests usage for that target only if its reading is missing or stale.
+At admission, the watcher checks target sign-in and applies the quota check to any fresh stored reading.
+A reset rule at the head retains its queue position and trigger.
 For a Fable threshold, the watcher checks the Fable weekly percent left on both accounts.
 If the source reading is unavailable, it reports `cannot read the Fable weekly window` and leaves the entry queued.
 The **now** choice starts the hand group move and leaves the next-move log unchanged.
@@ -1307,16 +1357,23 @@ When Codex still has no session identity at the limit, the scan reports unknown 
 Accounts records unknown row pane evidence and incomplete worker pane evidence from status diagnostics.
 It also recognizes the earlier row startup message.
 
-These warnings do not appear in Accounts Problems.
+These pane placement warnings do not appear in Accounts Problems.
+A failed pane list still appears as a read warning.
 `~/.local/state/accounts/launch_warnings.json` records the first example, first and last capture times, and read count for each warning kind.
 An example includes the fixed warning text and a validated pane or process identifier when one is available.
 The local record also keeps a fixed reason for unknown pane evidence when the reason is recognized.
+For a pane scan timeout, the record keeps the step, its time limit, and the elapsed scan time.
+It uses the time available when the scan starts for an inherited deadline.
+It uses the query limit when a pane list or process query times out.
+A captured timeout takes priority over other reasons for the same kind and UTC day.
 Each read counts each kind at most once.
 The first read of a new UTC day starts a new count.
 Existing reports keep their saved dates and delivery keys.
 The stream saves each warning under an fcntl lock as it captures it.
-A detached sender reports the first example of each kind to brain once per UTC day.
+A detached sender reports the first example of each kind to the `account-launch-warnings` duty holder once per UTC day.
 Each report includes the kind's read count at send time.
+The report includes the saved timeout reason when available.
+The Accounts page does not show the timing.
 The report shows the first capture time in the user's configured zone with its zone label.
 Delivery or durable acceptance clears a pending report.
 The sender writes failures to `launch_warnings.log` next to the record.

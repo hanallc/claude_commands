@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from io import StringIO
 import re
 from pathlib import Path
-from typing import NamedTuple, cast
+from typing import NamedTuple, TextIO, cast
 
 ALL_FIELDS: frozenset[str] = frozenset()
 FENCE = "---"
@@ -238,9 +238,14 @@ def located_numbered_note(text: str) -> LocatedNumberedNote:
     """Read a numbered record without changing its line endings."""
     stream = StringIO(text, newline="\n")
     fields = numbered_header_fields(read_numbered_header(stream))
+    return LocatedNumberedNote(fields, read_numbered_body(stream))
+
+
+def read_numbered_body(stream: TextIO) -> str:
+    """Read the body after the closing fence."""
     if stream.readline() not in ("\n", "\r\n"):
         raise ValueError("missing blank line after frontmatter")
-    return LocatedNumberedNote(fields, stream.read())
+    return stream.read()
 
 
 def frontmatter(path: Path, *, sources: list[Path] | None = None,

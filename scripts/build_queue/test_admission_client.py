@@ -36,11 +36,13 @@ from scripts.lib.socket_test_support import OUTAGE_DAEMON_SOCKET_LEAF, short_soc
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.production import staff
+from scripts.build_queue.admission_test_support import BUILD_QUEUE_ADDRESS
 from scripts.production.staff_test_support import fixture_member, fixture_worker, fixture_runtime_id, isolated_staff_file
 from typing import cast, override
 from scripts.lib import conf, limit_stops
 from scripts.build_queue import admission_client as client, admission_protocol as wire
 from scripts.build_queue import queue_place as shell_place
+from scripts.build_queue.admission_wire import PRODUCER_RESOURCE
 from scripts.build_targets import target_config
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.mac_test import mac_test, claim_state
@@ -133,6 +135,15 @@ class ClientTests(unittest.TestCase):
             "waiting for natedev: blocked; AWS claude_commands: 9 of 8",
             "waiting for natedev: blocked",
         ])
+
+    def test_a_machine_ask_shows_its_line(self) -> None:
+        # List 2760: the run waits for its producer and shows who it waits for.
+        line = "verify asks for a machine: mac. Waits for producer bob."
+        with redirect_stderr(io.StringIO()) as terminal, mock.patch.object(terminal, "isatty", return_value=False):
+            output = client.WaitOutput(local_reason="")
+            output.resource_wait(wire.PlacementResourceWait(PRODUCER_RESOURCE, line))
+            output.resource_wait(wire.PlacementResourceWait(PRODUCER_RESOURCE, line))
+        self.assertEqual(terminal.getvalue(), line + "\n")
 
     def test_a_finished_mac_busy_wait_closes_its_terminal_line(self) -> None:
         for left in (False, True):
@@ -515,7 +526,7 @@ print("placement image", flush=True)
             destination = placement.PlacementDestination("local", "natedev", fixture.server.host, WHOLE_MAC)
             constraints = placement.PlacementConstraints(execution_identity.SourceKeyKnown("private-source"),
                 ("cargo", "check"), str(fixture.root), "sample", NoOwningSession(),
-                (placement.PlacementCandidate(destination),))
+                (placement.PlacementCandidate(destination),), command_kind="check")
             request = wire.PlacementRequest(local.episode, owner, local.since, local.profile, constraints,
                 identity=local.identity,
                 local=wire.LocalAdmissionContext(local.argv, local.cwd, local.sidecar, local.call,
@@ -835,7 +846,8 @@ print("placement image", flush=True)
                 parent = fixture_member("unit", name="pane-parent", parent=runner.id,
                     worktree=staff.PresentWorktree(roster.remote.local_machine(), root))
                 _ = fixture_worker("reader", parent.id)
-                command = session_send_argv(client.BUILDS_SESSION, sender="build-admission",
+                _ = staff.move_duty(staff.Duty.BUILD_QUEUE_ALERTS, runner.id)
+                command = session_send_argv(f"staff:{runner.id}", sender="build-admission",
                     lint_settings=conf.read("lint"), urgent=False)
                 child_environment = dict(os.environ)
                 _ = child_environment.pop("TEST_SENDER_GUARD", None)
@@ -1432,9 +1444,9 @@ print("placement image", flush=True)
                     (placement.PlacementCandidate(mac, eligibility), placement.PlacementCandidate(local)))
                 expected = (target_config.LocalRequired(eligibility.reason)
                     if isinstance(eligibility, placement.FixedExclusion) else target_config.ANY_ELIGIBLE_TARGET)
-                self.assertEqual(client.constrained_step_route(target_config.ANY_ELIGIBLE_TARGET, constraints), expected)
+                self.assertEqual(placement.constrained_step_route(target_config.ANY_ELIGIBLE_TARGET, constraints), expected)
                 for pinned in (target_config.MAC_ONLY, target_config.PinnedTarget("mac"), target_config.LOCAL_CALLER):
-                    self.assertEqual(client.constrained_step_route(pinned, constraints), pinned)
+                    self.assertEqual(placement.constrained_step_route(pinned, constraints), pinned)
 
     def test_final_waiter_records_its_fixed_local_route(self) -> None:
         from scripts.build_queue import placement
@@ -2521,7 +2533,7 @@ print("placement image", flush=True)
                 self.assertEqual(client.down_alert(), 0)
                 self.assertEqual(sender.call_count, 2)
             command, message = commands[0]
-            self.assertEqual(command[command.index("--to") + 1], "builds")
+            self.assertEqual(command[command.index("--to") + 1], BUILD_QUEUE_ADDRESS)
             self.assertEqual(command[command.index("--from") + 1], "build-admission")
             self.assertEqual(message,
                 "The build queue service has not answered for 10 seconds. Builds wait.\n"
@@ -2554,7 +2566,7 @@ print("placement image", flush=True)
                     values = [command[index + 1] for index, part in enumerate(command) if part == "--value"]
                     self.assertEqual(values, [
                         "action=On natedev, run: systemctl reset-failed build-admission.socket build-admission.service && systemctl start build-admission.socket build-admission.service",
-                        "body=The builds session did not take the message. Builds wait until the service answers.",
+                        "body=The duty holder did not take the message. Builds wait until the service answers.",
                         "sender=build-admission", "title=Build queue service is down"])
                     scripts = Path(client.__file__).resolve().parents[1]
                     self.assertEqual(shlex.split(command[command.index("--clears-when") + 1]),

@@ -359,10 +359,11 @@ Only one unused-folder sweep runs at a time. Each run except `--dry-run` holds `
 A push to main starts the sweep and `tips.py landed` by `systemd-run --user`. In a test run, this start needs a `systemd-run` stub in the test folders. With the real `systemd-run`, `output_sweep_request` starts nothing and prints `lint sweep: submission failed: … a test run starts no real detached sweep`.
 The nightly sweep uses both hosts and all managed repositories. When the Mac is off by its switch (`enabled.mac=off`), the sweep prints one line and skips it. That is not a failure, so no alert goes out.
 With `removal.mode=report`, the sweep publishes the list and keeps every folder.
-The sweep sends bob one keyed notice per folder that needs a person. It sends notices in report mode too.
+The sweep sends the `build-folder-sweep-alerts` duty holder one keyed notice per folder that needs a person. It sends notices in report mode too.
+The duty holder also receives nightly sweep failures.
 A finished worktree with uncommitted work needs a person.
 An expired numbered copy needs a person when it has uncommitted work, commits outside `origin/main`, or ignored files that no tool makes again.
-bob gets one notice for each such copy; the sweep prints its "kept" line on each run.
+The duty holder gets one notice for each such copy; the sweep prints its "kept" line on each run.
 A guard refusal or an incomplete removal needs a person when the next sweep finds the same failure for the folder.
 Report mode runs the claim checks for expired numbered copies and records guard refusals such as protected mounts.
 In remove mode, the sweep also records guard refusals that occur during removal. A held lock is a normal wait.
@@ -372,6 +373,8 @@ Dry-run prints the assessment without publishing a list or sending a notice.
 The sweep lists worktree output `<build root>/<repo>/<unit>/<short name>` at once, with no cutoff, when `~/worktrees/<repo>` exists and `~/worktrees/<repo>/<unit>/<short name>` does not.
 A worktree that exists keeps its output, because the next phase of the unit builds there.
 The sweep uses `finished_output.assess_whole_folder` to check finished folders and folders selected with `--target-dir`.
+`sweep.py hand-check <path>` runs the same checks on one path before a removal by hand, and removes nothing.
+For a kept target folder, it also lists the parts that no later build reads, from `target_leftovers` (`docs/as-built/removal-by-hand.md`, check 5).
 The removal guard, the worktree maker and the phase reservation read the approved repository names from `build_folders.verified_main_checkouts()`.
 The main checkouts are `~/.claude`, each Git checkout in `~/rust`, and each `main_checkout.<repo>` setting; a setting replaces the `~/rust` path.
 A checkout gives its name only when it is the main worktree of its repository and its origin gives the same repo word, with the configured alias.
@@ -385,6 +388,7 @@ The removal guard must accept the path. The sweep takes the folder locks without
 2. A process holds a Cargo lock of a build tree in the folder. `/proc/locks` hides a holder in another process namespace, so the sweep tries each lock.
 3. A process runs from, works in or maps a file in the folder. One `/proc` scan serves all finished folders.
 4. A build hold, a Mac claim or a live temporary entry uses the folder.
+5. A waiting build step in the published queue view builds in the folder, in a child or in a parent. An unreadable view keeps every folder. No view means that nothing waits.
 
 Without `--dry-run`, the sweep writes each free finished folder to a removal list with the reason `finished build folder` and a fingerprint.
 `removal.mode` in `config/build_folders.conf` sets what happens next. The default `report` removes nothing.

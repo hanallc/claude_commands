@@ -332,10 +332,16 @@ def review_owner(path: Path) -> staff.StaffId:
     return staff.StaffId(parts[0])
 
 
-def read_review_record(path: Path) -> Investigation:
+class InvestigationRead(Enum):
+    FROM_DISK = 'Read the Investigation from disk.'
+
+
+def read_review_record(path: Path, *, content: record_store.RecordText | InvestigationRead = InvestigationRead.FROM_DISK
+                       ) -> Investigation:
     store = _store(review_owner(path))
-    identity = store.field(path.stem, "id", path=path)
-    return _load(store, identity, path)
+    identity = (content.fields['id'] if isinstance(content, record_store.RecordText)
+                else store.field(path.stem, 'id', path=path))
+    return _load(store, identity, path, content=content)
 
 
 def open_review_investigations(owner: staff.StaffId) -> Iterator[tuple[Path, Investigation]]:
@@ -359,10 +365,12 @@ def find_review_submission(owner: staff.StaffId, kind: InvestigationKind, reques
     return None
 
 
-def _load(store: Investigations, identity: str, path: Path, *, sources: list[Path] | None = None) -> Investigation:
+def _load(store: Investigations, identity: str, path: Path, *, sources: list[Path] | None = None,
+          content: record_store.RecordText | InvestigationRead = InvestigationRead.FROM_DISK) -> Investigation:
     if not store.valid_id(identity):
         raise InvestigationError(f"{identity}: invalid investigation ID")
-    fields, body = store.read(identity, sources=sources, path=path)
+    fields, body = (content if isinstance(content, record_store.RecordText)
+                    else store.read(identity, sources=sources, path=path))
     try:
         submission = new_item_dialog.decode_submission(fields.get("review_submission", ""))
         kind = InvestigationKind(fields.get("kind", "investigation"))
@@ -535,11 +543,20 @@ def _filing_title(title: str) -> str:
     return normalized
 
 
-def file(owner: staff.StaffId, title: str, question: str, *, waiting_why: str = "",
+def file(owner: staff.StaffId, title: str, question: str, *, waiting_why: str = "") -> Investigation:
+    """File an Investigation and its List row."""
+    file_report = cast(Callable[[staff.StaffId, str, str, str, staff.StaffSnapshot], AbstractContextManager[str]],
+                       import_module("scripts.production.the_list").file_cli_investigation)
+    with file_report(owner, title, question, waiting_why, staff.snapshot()) as identity:
+        filed = identity
+    return load(owner, filed)
+
+
+def write_record(owner: staff.StaffId, title: str, question: str, *, waiting_why: str = "",
          kind: InvestigationKind = InvestigationKind.INVESTIGATION,
          submission: new_item_dialog.SubmissionOrigin = _NO_REVIEW_SUBMISSION,
          before_write: Callable[[str, Path], None] = lambda _id, _path: None) -> Investigation:
-    """File an Investigation with the next number on this machine."""
+    """Save the native record for a filing that manages its List row."""
     _ = _filing_title(title)
     if not question.strip():
         raise InvestigationError("question must not be empty")
@@ -612,7 +629,7 @@ def cli_filing(owner: staff.StaffId, title: str, question: str, reason: str, *, 
         else:
             check_title(requested.title)
             with file_for_list(InvestigationPurpose.LIST_INVESTIGATION):
-                report = file(owner, title, question, waiting_why=reason)
+                report = write_record(owner, title, question, waiting_why=reason)
             path = _record_path(store, report.id)
         yield path, report
         current = read_review_record(path)

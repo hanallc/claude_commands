@@ -193,7 +193,7 @@ stop_tree_watch() { :; }
 mktemp() { : > "$PACKAGE_ROOT/mend.log"; printf '%s\n' "$PACKAGE_ROOT/mend.log"; }
 invoke_mend() {
     printf 'mend %s\n' "$*" >> "$PACKAGE_ROOT/held-calls"
-    if [[ "$*" == *--fail-on-warn* ]]; then return 0; fi
+    if [[ "$*" == "--workspace --fail-on-warn" ]]; then return 0; fi
     if [[ "$LINT_MEND_WAIT" == 1 ]]; then
         LINT_MEMORY_JUDGMENT=$TEST_LINT_MEMORY_JUDGMENT
         touch "$HOLD_WAIT_DIR/lint-held"
@@ -214,7 +214,7 @@ invoke_mend() {
         touch "$HOLD_WAIT_DIR/lint-held"
         return "$LINT_LEFT_QUEUE_STATUS"
     fi
-    if [[ "$*" == *--fail-on-warn* ]]; then return 1; fi
+    if [[ "$*" == "--workspace --fail-on-warn" ]]; then return 1; fi
     return 0
 }
 # natedev compiles the Linux-only code that fails; the Mac does not compile it.
@@ -243,7 +243,7 @@ invoke_clippy() {
                 result = self.invoke_lint_functions(held_clippy_failure=True, memory_judgment=memory_judgment)
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertEqual((self.root / "held-calls").read_text().splitlines(), [
-                    "mend --workspace --fix",
+                    "mend --workspace --fix --fail-on-warn",
                     "mend --workspace --fail-on-warn",
                     "clippy",
                 ])
@@ -255,10 +255,10 @@ invoke_clippy() {
         result = self.invoke_lint_functions(held_clippy_failure=True, natedev_clippy_failure=True)
         self.assertEqual(result.returncode, 101, result.stdout + result.stderr)
         self.assertEqual((self.root / "held-calls").read_text().splitlines(), [
-            "mend --workspace --fix",
+            "mend --workspace --fix --fail-on-warn",
             "mend --workspace --fail-on-warn",
             "clippy natedev",
-            "mend --workspace --fix",
+            "mend --workspace --fix --fail-on-warn",
             "clippy natedev",
         ])
 

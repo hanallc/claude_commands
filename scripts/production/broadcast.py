@@ -36,7 +36,7 @@ from uuid import uuid4
 MESSAGE = Path(__file__).resolve().parent.parent / "message"
 from scripts.message import roster  # noqa: E402
 from scripts.herdr.place import HerdrPlace
-from scripts.lib import atomic_file, names as display_names  # noqa: E402
+from scripts.lib import atomic_file, names as display_names, peer_reach  # noqa: E402
 from scripts.message import send_result, session_send, sessions, unit_labels
 from scripts.message.review_hold import SessionMessageKind
 from scripts.production import staff
@@ -842,6 +842,28 @@ def _unit_group(target: str, entries: Sequence[roster.RosterEntry]) -> WorkersOf
                          director.machine, roster.native_session_address(director) if director.staff_address else "")
 
 
+def _unit_with_partial_roster(
+    target: str, entries: Sequence[roster.RosterEntry], membership: staff.StaffSnapshot | staff.StaffUnreadable | None,
+) -> WorkersOfUnit:
+    """Resolve the unit from the staff record when a machine was not reached; the staff record refuses duplicate names."""
+    by_address = target.startswith(("session:", "staff:"))
+    if not isinstance(membership, staff.StaffSnapshot) or membership.completeness is not staff.StaffCompleteness.COMPLETE:
+        raise ValueError(f"cannot prove unit {target} without staff membership")
+    matches = [row for row in membership.find(kind="unit")
+               if target in (f"session:{row.current_session}", f"staff:{row.id}")
+               or (not by_address and row.name == target)]
+    if len(matches) != 1:
+        raise ValueError(f"cannot prove a unique unit for {target}")
+    unit = matches[0]
+    addresses = (f"session:{unit.current_session}", f"staff:{unit.id}")
+    visible = [entry for entry in entries if entry.role == "unit director" and roster.hierarchy_address(entry) in addresses]
+    if visible:
+        return _unit_group(roster.hierarchy_address(visible[0]), visible)
+    owner = staff.resolve_owner(membership, unit.id)
+    return WorkersOfUnit(addresses[1] if isinstance(owner, staff.StaffOwner) else addresses[0], unit.name,
+                         staff.member_machine(unit))
+
+
 def _production_group(target: str, entries: Sequence[roster.RosterEntry]) -> UnitsOfProduction:
     showrunners = [(entry, address) for entry in entries if entry.role == "showrunner"
                    and (address := roster.hierarchy_address(entry))]
@@ -981,17 +1003,21 @@ def _remote_broadcast(sender: str, texts: Mapping[BroadcastGroup, str], message_
     arguments = shlex.join(_remote_arguments(sender, texts, message_kind))
     command = shlex.join(environment) + script + arguments
 
+    def call(command: list[str]) -> peer_reach.Reply:
+        done = subprocess.run(command, capture_output=True, text=True, timeout=120, check=False)
+        return done.returncode, done.stdout, done.stderr
+
     def lost_reply(why: str) -> list[Delivery]:
         failed = _machine_not_sent(host, why, message_kind)
         if not delivery_id:
             return [failed]
         probe = shlex.join([*environment, "BROADCAST_RECOVER_PROOF=1"]) + script + arguments
         try:
-            answer = subprocess.run(["ssh", "-o", "BatchMode=yes", host, probe],
-                                    capture_output=True, text=True, timeout=120, check=False)
-            if answer.returncode or not answer.stdout:
+            # After a recorded connect failure, run answers at once and starts no second SSH.
+            code, answer, _ = peer_reach.run(host, [probe], call)
+            if code or not answer:
                 return [failed]
-            fields = cast(dict[str, object], json.loads(answer.stdout))
+            fields = cast(dict[str, object], json.loads(answer))
             if fields["id"] != delivery_id:
                 return [failed]
             legacy = cast(list[str], fields["dispositions"])
@@ -1002,17 +1028,16 @@ def _remote_broadcast(sender: str, texts: Mapping[BroadcastGroup, str], message_
         return [failed._replace(recipient=replace(failed.recipient, delivery_id=delivery_id, recovered_proof=True)), *warnings]
 
     try:
-        done = subprocess.run(["ssh", "-o", "BatchMode=yes", host, command],
-                              capture_output=True, text=True, timeout=120, check=False)
+        returncode, stdout, stderr = peer_reach.run(host, [command], call)
     except (OSError, subprocess.TimeoutExpired) as error:
         why = "timed out" if isinstance(error, subprocess.TimeoutExpired) else str(error).splitlines()[0]
         return lost_reply(why)
-    if done.returncode == 255:
-        why = (done.stderr or done.stdout or "not reached").strip().splitlines()[0]
+    if returncode == 255:
+        why = (stderr or stdout or "not reached").strip().splitlines()[0]
         return lost_reply(why)
     deliveries: list[Delivery] = []
     peer_ids = [
-        line.removeprefix(PEER_RETRY_PROOF) for line in done.stderr.splitlines() if line.startswith(PEER_RETRY_PROOF)
+        line.removeprefix(PEER_RETRY_PROOF) for line in stderr.splitlines() if line.startswith(PEER_RETRY_PROOF)
     ]
     peer_id = ""
     if len(peer_ids) == 1:
@@ -1021,7 +1046,7 @@ def _remote_broadcast(sender: str, texts: Mapping[BroadcastGroup, str], message_
             peer_id = candidate
     announcement = message_kind is SessionMessageKind.USER_ANNOUNCEMENT
     sent = 0
-    for line in done.stdout.splitlines():
+    for line in stdout.splitlines():
         origin = host
         receipt = peer_id
         if (initiator_staff_failure and line.startswith(f"{here}: ")
@@ -1066,11 +1091,11 @@ def _remote_broadcast(sender: str, texts: Mapping[BroadcastGroup, str], message_
         deliveries.append(Delivery(PeerOutput(origin, line, receipt), outcome, ""))
     if announcement:
         deliveries.append(Delivery(PeerAnnouncementSent(host, sent), "no live session", ""))
-    for line in done.stderr.splitlines():
+    for line in stderr.splitlines():
         if not peer_id or line != PEER_RETRY_PROOF + peer_id:
             deliveries.append(Delivery(PeerOutput(host, line), "no live session", ""))
-    if done.returncode != 0 and not any(delivery.outcome in ("NOT sent", "not reached") for delivery in deliveries):
-        deliveries.append(_machine_not_sent(host, f"exit {done.returncode}", message_kind))
+    if returncode != 0 and not any(delivery.outcome in ("NOT sent", "not reached") for delivery in deliveries):
+        deliveries.append(_machine_not_sent(host, f"exit {returncode}", message_kind))
     return deliveries
 
 
@@ -1252,19 +1277,21 @@ def main(arguments: list[str]) -> int:
         host = roster.remote.other_machine()
         not_reached = "not reached:"
         failures: list[str] = []
+        unreached: set[str] = set()
         for problem in result.problems:
             peer_problem = problem.removeprefix(f"{host}: ")
             if report_staff_failures and problem.startswith(STAFF_PROBLEM):
                 _ = machine_failures.setdefault(here, problem)
-            elif peer_problem != problem and (
-                (report_staff_failures and peer_problem.startswith(STAFF_PROBLEM))
-                or (announcement and production_scope and peer_problem.startswith(not_reached))
-            ):
+            elif isinstance(problem, roster.PeerNotReachedProblem):
+                # A machine that is off does not stop the send to this machine's members.
                 _ = machine_failures.setdefault(host, peer_problem.removeprefix(not_reached).lstrip())
+                unreached.add(host)
+            elif peer_problem != problem and report_staff_failures and peer_problem.startswith(STAFF_PROBLEM):
+                _ = machine_failures.setdefault(host, peer_problem)
             elif production_scope or problem.startswith(f"{host}: {not_reached}"):
                 failures.append(problem)
         if production_scope and unit_scope:
-            failures.extend(machine_failures.values())
+            failures.extend(reason for machine, reason in machine_failures.items() if machine not in unreached)
         if failures:
             # Other roster problems prevent proof of group membership.
             failed = [_machine_not_sent(machine, reason, message_kind) for machine, reason in machine_failures.items()]
@@ -1294,8 +1321,13 @@ def main(arguments: list[str]) -> int:
     try:
         for flag, text in pairs:
             if flag in ("--of", "--resolved-unit"):
-                workers = (_unit_group(text, unit_entries) if flag == "--of"
-                           else WorkersOfUnit(*cast(tuple[str, str, str, str], json.loads(text))))
+                if flag == "--resolved-unit":
+                    workers = WorkersOfUnit(*cast(tuple[str, str, str, str], json.loads(text)))
+                elif machine_failures:
+                    workers = _unit_with_partial_roster(text, unit_entries,
+                                                        membership if membership is not None else _broadcast_membership(True))
+                else:
+                    workers = _unit_group(text, unit_entries)
                 scope_pending = True
                 continue
             if flag in ("--production", "--resolved-production"):

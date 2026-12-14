@@ -440,6 +440,25 @@ class StyleSyncTests(unittest.TestCase):
             self.assertEqual(ledger.synced_commit(), self.tip)
             self.assertIsInstance(ledger.tip_seen(tip), style_ledger.UnseenTip)
 
+    def test_own_handoff_merges_a_diverged_unit_with_ff_only_config(self) -> None:
+        self.direct_production()
+        worktree = self.root / "direct-names"
+        _ = lint_dir.git(worktree, "config", "--local", "merge.ff", "only")
+        _ = (worktree / "src/unit.rs").write_text("fn unit() {}\n")
+        _ = lint_dir.git(worktree, "add", "src/unit.rs")
+        _ = lint_dir.git(worktree, "commit", "-qm", "Add unit code")
+        unit_tip = lint_dir.git(worktree, "rev-parse", "HEAD")
+        _ = (self.repo / "src/lib.rs").write_text("fn changed() {}\n")
+        _ = self.git("commit", "-qam", "Change main")
+        tip = self.git("rev-parse", "HEAD")
+
+        self.assertEqual(style_sync.main([
+            "own-handoff", "--repo", str(self.repo), "--tip", tip,
+            "--style-branch", "main", "--unit", "names",
+        ]), 1)
+        self.assertEqual(lint_dir.git(worktree, "merge-base", "HEAD", tip), tip)
+        self.assertEqual(lint_dir.git(worktree, "merge-base", "HEAD", unit_tip), unit_tip)
+
     def test_direct_own_tree_comparison_uses_the_unit_branch_and_records_main(self) -> None:
         self.direct_production()
         _ = self.enterContext(unqueued_style_children())
@@ -884,7 +903,7 @@ class StyleSyncTests(unittest.TestCase):
         self.assertEqual(fixture.calls("clippy"), [
             ["--workspace", "--all-targets", "--all-features", "--keep-going", "--", "-D", "warnings"],
         ])
-        self.assertEqual(fixture.calls("mend"), [["--all-targets", "--workspace", "--fix"]])
+        self.assertEqual(fixture.calls("mend"), [["--all-targets", "--workspace", "--fix", "--fail-on-warn"]])
         self.assertTrue(all(record.passed for record in style_sync.lint_records(result.stdout, fixture.root)))
 
     def test_workspace_check_reports_without_fixing_and_continues_after_a_tool_fails(self) -> None:

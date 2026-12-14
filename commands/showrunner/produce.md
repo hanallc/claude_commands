@@ -539,7 +539,7 @@ Unit directors' messages and user input start turns. Use the table to handle eac
 | Arrival | Action |
 | --- | --- |
 | a checkpoint notice | <MergeCheckpoint/> |
-| a nightly red notice or unassigned alert | Assign the fix to the owning unit director of any production. Record the assignment with `gate.py nightly-assigned --result ID --unit UNIT` to stop a pending user push. |
+| a nightly red notice or unassigned alert | Assign the fix to the owning unit director of any production. Record the assignment with `gate.py nightly-assigned --result ID --unit UNIT` to stop a pending user push. The gate sends a user push when the nightly service finds a type failure with no assignment by the deadline. |
 | the user's words for a unit director | relay them (<Throughout/>) |
 | a unit waiting on another unit | <Dependencies/> |
 | a unit blocked on the showrunner | <LandingCall/> or answer it |
@@ -856,7 +856,7 @@ files for a small fix checkpoint. Log each point and its result. Pass
 **Mac run.** After every green CI on the merge branch, run its sha on the Mac
 in the background: `HANA_TEST_PURPOSE="CI promotion smoke" zsh ~/.claude/scripts/production/mac_run.sh <CHECKOUT> <sha> 60`.
 Each Mac run needs a producer's permission for the Mac first. Ask the producer to run
-`admission_client.py allow-machine <your staff name> mac --until <time> "<reason>"`. Without it, the queue refuses the run.
+`admission_client.py allow-machine <your staff name> mac --until <time> "<reason>"`. Without it, the run waits and the queue asks the producer.
 The run builds in a numbered copy under `~/build/hana/<unit>/<n>` on the Mac.
 It runs Hana for 60 s and each configured demo example for 20 s.
 The run returns the copy after SSH input closes and the checkout passes its process check.

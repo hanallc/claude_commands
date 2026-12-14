@@ -14,6 +14,7 @@ from typing import cast, override
 from unittest import mock
 
 
+from scripts.herdr import foreground_test_support
 from scripts.direct import workers
 from scripts.lib import unit_runs
 from scripts.lib.atomic_file import write_text_atomic
@@ -812,6 +813,7 @@ print(observed.row.id)
         place = herdr.HerdrPlace("native", "w1:p1")
         self.hosts({"pane": labeled(place.session, place.pane, row.name,
                                     CLAUDE_CODE_SESSION_ID=row.current_session)})
+        foreground_test_support.write_argv(herdr.proc_root(), 991002, ["sleep", "1"], parent=991001)
         with (mock.patch.object(herdr, "herdr_processes", return_value=[]),
               mock.patch.object(herdr, "live_sessions", return_value=[{"name": place.session}]),
               mock.patch.object(herdr.Herdr, "listed", return_value=[{

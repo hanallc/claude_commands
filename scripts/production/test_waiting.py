@@ -235,7 +235,7 @@ class WaitingTests(unittest.TestCase):
         (self.root / "sessions").mkdir()
         configuration = copies_environment(self.root)
         _ = write_config_fixture(Path(configuration["CONF_DIR"]) / "showrunners.conf",
-                                 "threshold_percent=2\nstall_minutes=5\nfaults_to=showrunner-faults\nalways=\n")
+                                 "threshold_percent=2\nstall_minutes=5\nfaults_to=showrunner-faults\nalways=quota-notices\n")
         self.write(self.root / "herdr-responses.json", json.dumps({
             "default": CommandResponse(stdout="", code=1),
         }))

@@ -44,7 +44,7 @@ from scripts.statusline import rebuild_row
 
 
 MORTY = staff.StaffRow(staff.StaffId("536997b5-4415-4cb1-b683-d777e02e9a22"), "producer", "morty", staff.StaffRoot(),
-                        current_session=staff.StaffId("536997b5-4415-4cb1-b683-d777e02e9a22"))
+                        current_session=staff.StaffId("536997b5-4415-4cb1-b683-d777e02e9a22"), duties=(staff.Duty.GO_COPIES,))
 OWNER = staff.StaffRow(staff.StaffId("a0882376-677b-4da5-adbb-f11db9146021"), "showrunner", "sdlc", staff.StaffRoot(),
                         current_session=staff.StaffId("a0882376-677b-4da5-adbb-f11db9146021"),
                         showrunner_log=staff.ShowrunnerLog(Path("progress.log")))
@@ -92,7 +92,7 @@ def rows_with_fixture_cards[**P](
     def render_row(entry: list_page.ListRecord, names: staff_names.StaffNames, today: datetime, index: int,
                    secret: str, reviews: list_page.ReviewDisplay, /, *args: P.args, **kwargs: P.kwargs) -> str:
         row = render(entry, names, today, index, secret, reviews, *args, **kwargs)
-        # Use the same row data for the card, including deferred review links.
+        # The browser fixture includes the detail that Studio reads when the row opens.
         fields = cast(FixtureCardFields, cast(object, kwargs))
         item = entry.item
         links = fields["links"]
@@ -2321,6 +2321,7 @@ window.fixtureRefreshList=async()=>{
         # Item 753: only a record from before the type field has no type.
         path = the_list.folder(MORTY.id) / f"{item.id}.md"
         _ = path.write_text(re.sub(r"^item_type: .*\n", "", path.read_text(), count=1, flags=re.MULTILINE))
+        the_list.publish_list_replacements((path,))
         return the_list.load(MORTY.id, item.id)
 
     def fixture_items(self) -> list[the_list.ListItem]:
@@ -2574,7 +2575,7 @@ window.fixtureRefreshList=async()=>{
 
     def file_repaired_report(self, title: str, instructions: str = "Open the menu.", *,
                              kind: the_list.ReportKind = the_list.ReportKind.BUG) -> the_list.ListItem:
-        native = investigation.file(OWNER.id, title, "The menu hides choices.", waiting_why="sdlc checks the menu.")
+        native = investigation.write_record(OWNER.id, title, "The menu hides choices.", waiting_why="sdlc checks the menu.")
         report = the_list.ListReport(kind, review_items.investigation_record_key(native), native.question)
         destination = the_list.file_report(MORTY.id, report, native.title, owner=OWNER.id, producer=DWIGHT.id,
                                            unit="", source="nate")

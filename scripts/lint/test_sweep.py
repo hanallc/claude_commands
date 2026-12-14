@@ -46,7 +46,8 @@ from scripts.lib import cargo_target_config
 from scripts.lib import file_lock
 from scripts.message import send_budget, session_send
 from scripts.message.session_send_test_support import forbid_real_sender
-from scripts.lib import atomic_file, build_folders, conf, copy_record, finished_output, process_group, removal_guard, waits
+from scripts.lib import (atomic_file, build_folders, conf, copy_record, finished_output, process_group, removal_guard,
+                         target_leftovers, waits)
 from scripts.lib.cargo_output import CargoOutputRoots
 from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
 from scripts.lib.process_start import Gone, ProcessStart, Started, proc_table_start
@@ -62,6 +63,7 @@ from scripts.buildlog import index as build_index
 from scripts.buildlog import repository
 from scripts.copies.copies_test_support import copies_environment
 from scripts.production import staff
+from scripts.production.staff_test_support import duty_holder_fixture
 from scripts.worktree import finished_worktrees, worktree_records, worktrees
 if TYPE_CHECKING:
     from scripts.copies import copies
@@ -96,6 +98,10 @@ fixture_target_dirs = sweep.target_dirs
 fixture_send_floor_alert = sweep.send_floor_alert
 fixture_send_phone_push = sweep.send_phone_push
 fixture_send_holder_message = sweep.send_holder_message
+FLOOR_HOLDER = duty_holder_fixture(staff.Duty.DISK_FLOOR_ALERTS)
+FLOOR_ADDRESS = f"staff:{FLOOR_HOLDER.id}"
+OUTAGE_HOLDER = duty_holder_fixture(staff.Duty.MACHINE_OUTAGE_ALERTS, "outage-holder")
+OUTAGE_ADDRESS = f"staff:{OUTAGE_HOLDER.id}"
 DELIVERED_NATEDEV_ALERT = sweep.FloorChannelOutcome.DELIVERED
 FAILED_NATEDEV_ALERT = sweep.FloorChannelOutcome.FAILED
 
@@ -294,6 +300,8 @@ class SweepCase(unittest.TestCase):
         })))
         # A run inside a build slot carries that slot's Cargo cache; a test gate must lease its own.
         _ = os.environ.pop("CARGO_BUILD_BUILD_DIR", None)
+        _ = self.enterContext(mock.patch.object(staff, "snapshot",
+            return_value=staff.StaffSnapshot((FLOOR_HOLDER, OUTAGE_HOLDER))))
         skip_host_ci_targets(state)
         self.declare_output_root(self.output_root)
 
@@ -507,12 +515,46 @@ class DepInfoTests(SweepCase):
 
 
 class AllMachineSweepTests(unittest.TestCase):
+    alert_holder: ClassVar[staff.StaffRow] = duty_holder_fixture(staff.Duty.BUILD_FOLDER_SWEEP_ALERTS)
+
     @override
     def setUp(self) -> None:
         # The live Mac switch must not decide a test. A test that needs it off patches it again.
         _ = self.enterContext(mock.patch.object(sweep, "_mac_switched_off", return_value=False))
+        _ = self.enterContext(mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((self.alert_holder,))))
         # The daily scratch sweep must not read or write live state.
         _ = self.enterContext(mock.patch.object(sweep, "sweep_scratch_folders", return_value=0))
+
+    def test_kept_folder_sends_to_the_duty_holder(self) -> None:
+        with (mock.patch.object(send_budget, "seconds", return_value=5),
+              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as sender):
+            sweep.send_sweep_keep(Path("/fixture/kept"), "fixture-key", "Folder kept.")
+        sender.assert_called_once_with(session_send.send_argv(
+            "--to", f"staff:{self.alert_holder.id}", "--from", "sweep", "--text",
+            "/fixture/kept kept: Folder kept. It needs a person before removal.", "--key", "fixture-key", "--once-per-key", urgent=False),
+            check=False, capture_output=True, text=True, timeout=5)
+
+    def test_sweep_alerts_name_the_missing_duty_to_the_console_owner(self) -> None:
+        owner = replace(self.alert_holder, duties=())
+        with tempfile.TemporaryDirectory() as directory:
+            _ = write_config_fixture(Path(directory) / "console.conf", f"owner.default={owner.id}\n")
+            with (mock.patch.dict(os.environ, {"CONF_DIR": directory}),
+                  mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((owner,))),
+                  mock.patch.object(sweep, "main", return_value=1),
+                  mock.patch.object(sweep, "_mac_switched_off", return_value=True),
+                  mock.patch.object(switch, "allowed", return_value=True),
+                  mock.patch.object(send_budget, "seconds", return_value=5),
+                  mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as sender,
+                  redirect_stdout(io.StringIO())):
+                sweep.send_sweep_keep(Path("/fixture/kept"), "fixture-key", "Folder kept.")
+                self.assertEqual(sweep.sweep_unused_folders_all_machines(), 1)
+        kept, nightly = sender.call_args_list
+        for call in (kept, nightly):
+            self.assertEqual(call.args[0][2:4], ["--to", f"staff:{owner.id}"])
+        kept_command = cast(list[str], kept.args[0])
+        lead = "No staff row holds build-folder-sweep-alerts;"
+        self.assertTrue(kept_command[kept_command.index("--text") + 1].startswith(lead))
+        self.assertTrue(cast(str, nightly.kwargs["input"]).startswith(lead))
 
     def process(self, status: int = 0, stdout: str = "", stderr: str = "") -> mock.MagicMock:
         process = mock.MagicMock()
@@ -649,7 +691,7 @@ class AllMachineSweepTests(unittest.TestCase):
         local.assert_called_once()
         allowed.assert_called_once_with(sweep.NIGHTLY_SWEEP_ALERT)
         self.assertEqual(output.getvalue().strip(), detail)
-        sender.assert_called_once_with(session_send.send_argv("--to", "builds", "--from", "nightly", urgent=False),
+        sender.assert_called_once_with(session_send.send_argv("--to", f"staff:{self.alert_holder.id}", "--from", "nightly", urgent=False),
                                        input=detail, check=True, capture_output=True, text=True, timeout=5)
         command.assert_called_once()
         assert command.call_args is not None
@@ -684,7 +726,7 @@ class AllMachineSweepTests(unittest.TestCase):
         detail = output.getvalue().strip()
         self.assertTrue(detail.startswith("Nightly build folder sweep on Mac failed:"))
         self.assertTrue(detail.endswith("Mac queue queue refused"))
-        sender.assert_called_once_with(session_send.send_argv("--to", "builds", "--from", "nightly", urgent=False),
+        sender.assert_called_once_with(session_send.send_argv("--to", f"staff:{self.alert_holder.id}", "--from", "nightly", urgent=False),
                                        input=detail, check=True, capture_output=True, text=True, timeout=5)
 
     def test_large_mac_failure_report_goes_to_the_sender_on_stdin(self) -> None:
@@ -699,7 +741,7 @@ class AllMachineSweepTests(unittest.TestCase):
               redirect_stdout(io.StringIO()) as output):
             self.assertEqual(sweep.sweep_unused_folders_all_machines(), 1)
         self.assertEqual(start.call_count, 2)
-        self.assertEqual(start.call_args_list[1].args[0], session_send.send_argv("--to", "builds", "--from", "nightly", urgent=False))
+        self.assertEqual(start.call_args_list[1].args[0], session_send.send_argv("--to", f"staff:{self.alert_holder.id}", "--from", "nightly", urgent=False))
         detail = output.getvalue().strip()
         self.assertTrue(detail.endswith(queue_output.strip()))
         cast(mock.Mock, sender.communicate).assert_called_once_with(detail, timeout=5)
@@ -727,7 +769,8 @@ class SweepTests(SweepCase):
     def sweep_staff(self, home: Path, showrunner: str) -> staff.StaffSnapshot:
         parent_id = staff.StaffId("retirement-showrunner")
         unit_id = staff.StaffId("retirement-unit")
-        parent = staff.StaffRow(parent_id, "showrunner", showrunner, staff.STAFF_ROOT, current_session=parent_id)
+        parent = staff.StaffRow(parent_id, "showrunner", showrunner, staff.STAFF_ROOT, current_session=parent_id,
+                                duties=(staff.Duty.BUILD_FOLDER_SWEEP_ALERTS,))
         unit = staff.StaffRow(unit_id, "unit", home.parent.name, staff.ReportsTo(parent_id), current_session=unit_id,
                               worktree=staff.PresentWorktree(local_machine(), home))
         return staff.StaffSnapshot((parent, unit))
@@ -783,7 +826,7 @@ class SweepTests(SweepCase):
         self.assertEqual(commands[0], commands[1])
         command = commands[0]
         row = rows[0]
-        self.assertEqual(command[command.index("--to") + 1], "bob")
+        self.assertEqual(command[command.index("--to") + 1], "staff:retirement-showrunner")
         self.assertIn("--once-per-key", command)
         self.assertEqual(command[command.index("--text") + 1],
                          f"{row.path} kept: {row.reason.value}. It needs a person before removal.")
@@ -2215,6 +2258,16 @@ class FloorTests(SweepCase):
         super().setUp()
         _ = write_config_fixture(conf.path("lint"),
             FLOOR_TEST_SETTINGS + "sweep_floor_roots=~/rust ~/.local/state ~/.cache /tmp\n")
+
+    def test_missing_disk_floor_duty_names_the_duty_for_the_console_owner(self) -> None:
+        owner = replace(FLOOR_HOLDER, duties=())
+        _ = write_config_fixture(conf.path("console"), f"owner.default={owner.id}\n")
+        with (mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((owner,))),
+              mock.patch.object(sweep, "send_holder_message", return_value=DELIVERED_NATEDEV_ALERT) as send):
+            self.assertEqual(sweep.send_floor_alert("Disk notice."), DELIVERED_NATEDEV_ALERT)
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[0], f"staff:{owner.id}")
+        self.assertTrue(cast(str, send.call_args.args[1]).startswith("No staff row holds disk-floor-alerts;"))
 
     def root_row(self, workspace: str | Path, target: str | Path, build: str | Path, *,
                  cwd: str | Path = "", step: str = "build", call_id: str = "attempt", host: str = "",
@@ -5025,7 +5078,7 @@ class FloorTests(SweepCase):
                 remote = command[host_position + 1:]
                 command = shlex.split(remote[0]) if len(remote) == 1 else remote
             recipient = command[command.index("--to") + 1]
-            self.assertIn(recipient, ("natedev", "user", *replies))
+            self.assertIn(recipient, (FLOOR_ADDRESS, "user", *replies))
             delivery.commands.append(list(command))
             if "retire" in command:
                 delivery.retire_hosts.append(retire_host)
@@ -5096,8 +5149,8 @@ class FloorTests(SweepCase):
                     self.finalize_crossing(free)
                     self.assertEqual(len(delivery.attempts), expected)
             self.assertEqual([attempt.recipient for attempt in delivery.attempts],
-                             ["natedev", "user", "natedev", "user"])
-            for recipient in ("natedev", "user"):
+                             [FLOOR_ADDRESS, "user", FLOOR_ADDRESS, "user"])
+            for recipient in (FLOOR_ADDRESS, "user"):
                 keys = [attempt.key for attempt in delivery.attempts if attempt.recipient == recipient]
                 self.assertNotEqual(keys[0], keys[1])
 
@@ -5211,26 +5264,26 @@ class FloorTests(SweepCase):
                 self.assertEqual(delivery.attempts, [])
                 self.assertEqual(delivery.retire_hosts, [] if retired else ["local"])
                 self.finalize_crossing(140)
-                self.assertEqual([attempt.recipient for attempt in delivery.attempts], ["natedev", "user"])
+                self.assertEqual([attempt.recipient for attempt in delivery.attempts], [FLOOR_ADDRESS, "user"])
                 self.assertIn("sweep.disk_floor", delivery.attempts[1].command)
                 self.assertNotEqual(delivery.attempts[1].key, "phone:old-crossing")
 
     def test_crossing_retries_only_the_channel_without_a_receipt(self) -> None:
-        for failed in ("user", "natedev"):
+        for failed in ("user", FLOOR_ADDRESS):
             for margin_readings, retry_free in (((), 130), ((151, 150, 155), 140)):
                 with (self.subTest(failed=failed, margin_readings=margin_readings),
                       self.crossing_delivery({failed: [3, 0]}) as delivery):
                     _ = write_config_fixture(conf.path("lint"), "sweep_phone_rearm_gib=5\n")
                     self.finalize_crossing(140)
-                    self.assertEqual([attempt.recipient for attempt in delivery.attempts], ["natedev", "user"])
+                    self.assertEqual([attempt.recipient for attempt in delivery.attempts], [FLOOR_ADDRESS, "user"])
                     receipts = self.saved_receipts()
                     for free in margin_readings:
                         with self.subTest(free=free):
                             self.finalize_crossing(free)
-                            self.assertEqual([attempt.recipient for attempt in delivery.attempts], ["natedev", "user"])
+                            self.assertEqual([attempt.recipient for attempt in delivery.attempts], [FLOOR_ADDRESS, "user"])
                             self.assertEqual(self.saved_receipts(), receipts)
                     self.finalize_crossing(retry_free)
-                    self.assertEqual([attempt.recipient for attempt in delivery.attempts], ["natedev", "user", failed])
+                    self.assertEqual([attempt.recipient for attempt in delivery.attempts], [FLOOR_ADDRESS, "user", failed])
                     self.assertIn(f"{retry_free:.1f} GiB", delivery.attempts[-1].text)
                     self.finalize_crossing(120)
                     self.assertEqual(len(delivery.attempts), 3)
@@ -5251,7 +5304,7 @@ class FloorTests(SweepCase):
                     with mock.patch.object(sweep, "free_bytes", return_value=140 * GIB):
                         sweep.notify_floor_problem(sweep.FloorOutcome(tmp_sweep.CompletedSweepAssessment(1)),
                             lint_settings=conf.read("lint"), policy=policy, detail="private search failure")
-                    self.assertEqual([attempt.recipient for attempt in delivery.attempts], ["natedev"])
+                    self.assertEqual([attempt.recipient for attempt in delivery.attempts], [FLOOR_ADDRESS])
                     self.assertIn("private search failure", delivery.attempts[0].text)
                     self.assertNotIn("Free disk space fell", delivery.attempts[0].text)
                 pending = self.saved_record().phone_crossing
@@ -5261,7 +5314,7 @@ class FloorTests(SweepCase):
                 with (mock.patch.object(tmp_sweep, "lsof_paths", return_value=tmp_sweep.ProcessUsesKnown([])),
                       mock.patch.object(floor_claims, "read_claims", return_value=policy.claims)):
                     self.assertEqual(self.hold(base, 300 * GIB, [140 * GIB], recorded=True, policy=policy)[0], 0)
-                self.assertEqual([attempt.recipient for attempt in delivery.attempts], ["natedev", "user"])
+                self.assertEqual([attempt.recipient for attempt in delivery.attempts], [FLOOR_ADDRESS, "user"])
                 self.assertIn(str(tree.parent), delivery.attempts[0].text)
                 completed = self.saved_record().phone_crossing
                 assert isinstance(completed, sweep.OpenPhoneCrossing)
@@ -5273,7 +5326,7 @@ class FloorTests(SweepCase):
         run = subprocess.run
         with self.crossing_delivery({}) as attempts:
             self.finalize_crossing(140)
-            self.assertEqual([attempt.recipient for attempt in attempts], ["natedev", "user"])
+            self.assertEqual([attempt.recipient for attempt in attempts], [FLOOR_ADDRESS, "user"])
             script = """from unittest import mock
 from scripts.lint import sweep, tmp_sweep
 from scripts.lib import conf
@@ -5288,7 +5341,7 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
             self.assertEqual(len(attempts), 2)
 
     def test_crossing_keys_prevent_duplicate_delivery_after_an_interrupted_receipt_save(self) -> None:
-        for interrupted_channel in ("natedev", "user"):
+        for interrupted_channel in (FLOOR_ADDRESS, "user"):
             with self.subTest(channel=interrupted_channel), self.crossing_delivery({}) as delivery:
                 save = sweep.write_floor_record
                 interrupted = False
@@ -5306,8 +5359,8 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
                 self.assertTrue(interrupted)
                 self.finalize_crossing(130)
                 self.finalize_crossing(120)
-                self.assertEqual([attempt.recipient for attempt in delivery.attempts if attempt.accepted], ["natedev", "user"])
-                for recipient in ("natedev", "user"):
+                self.assertEqual([attempt.recipient for attempt in delivery.attempts if attempt.accepted], [FLOOR_ADDRESS, "user"])
+                for recipient in (FLOOR_ADDRESS, "user"):
                     selected = [attempt for attempt in delivery.attempts if attempt.recipient == recipient]
                     self.assertTrue(selected)
                     keys = [attempt.key for attempt in selected]
@@ -5328,7 +5381,7 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
         with self.crossing_delivery({}) as delivery:
             with mock.patch.object(sweep, "write_floor_record", side_effect=OSError(errno.ENOSPC, "fixture full")):
                 self.finalize_crossing(140)
-            self.assertEqual([attempt.recipient for attempt in delivery.attempts], ["natedev"])
+            self.assertEqual([attempt.recipient for attempt in delivery.attempts], [FLOOR_ADDRESS])
 
     def test_old_open_crossing_sends_its_first_phone_push_without_another_natedev_alert(self) -> None:
         with self.crossing_delivery({}) as delivery:
@@ -5351,7 +5404,7 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
                 for scope in scopes:
                     sweep.notify_floor_problem(tmp_sweep.CompletedSweepAssessment(1),
                                                detail="private failure", scope=scope, lint_settings=conf.read("lint"))
-            self.assertEqual([attempt.recipient for attempt in delivery.attempts], ["natedev"] * 3)
+            self.assertEqual([attempt.recipient for attempt in delivery.attempts], [FLOOR_ADDRESS] * 3)
             self.assertTrue(all("private failure" in attempt.text for attempt in delivery.attempts))
 
     def test_failed_low_space_assessment_defers_phone_until_a_successful_assessment(self) -> None:
@@ -5360,12 +5413,12 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
                 for status in (1, 1):
                     sweep.notify_floor_problem(tmp_sweep.CompletedSweepAssessment(status),
                                                detail="private failed pass", lint_settings=conf.read("lint"))
-            self.assertEqual([attempt.recipient for attempt in delivery.attempts], ["natedev"])
+            self.assertEqual([attempt.recipient for attempt in delivery.attempts], [FLOOR_ADDRESS])
             self.assertIn("private failed pass", delivery.attempts[0].text)
             self.assertEqual(self.saved_receipts(), (sweep.CrossingReceipt.ACCEPTED, sweep.CrossingReceipt.PENDING))
             self.finalize_crossing(140)
             self.finalize_crossing(130)
-            self.assertEqual([attempt.recipient for attempt in delivery.attempts], ["natedev", "user"])
+            self.assertEqual([attempt.recipient for attempt in delivery.attempts], [FLOOR_ADDRESS, "user"])
             self.assertNotIn("private failed pass", delivery.attempts[1].text)
 
     def test_disk_floor_push_body_has_one_recommendation_without_folder_lines(self) -> None:
@@ -5387,7 +5440,7 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
             ("insufficient", sweep.InsufficientFolderChoices((
                 sweep.FolderChoice("/private/largest", 6 * GIB, kind.OTHER),
                 sweep.FolderChoice("/private/second", 2 * GIB, kind.OTHER),
-            )), "The largest folder is /private/largest at 6.0 GiB. Deleting it frees only part of the 10.0 GiB shortfall; the natedev session lists every folder."),
+            )), "The largest folder is /private/largest at 6.0 GiB. Deleting it frees only part of the 10.0 GiB shortfall; the disk-floor-alerts duty notice lists every folder."),
             ("unavailable", sweep.UNAVAILABLE_FOLDER_CHOICES,
              "Folder sizes are unknown. Measure (recommended): natedev lists folder sizes, then you choose. Delete nothing: free space stays low."),
         ):
@@ -5476,6 +5529,25 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
                     "natedev checks your choice before it deletes anything.",
                 ]
                 self.assertEqual(message.splitlines(), lines)
+
+    def test_floor_check_sends_one_outage_notice_per_low_disk_episode(self) -> None:
+        with self.crossing_delivery({OUTAGE_ADDRESS: []}) as delivery:
+            _ = write_config_fixture(conf.path("lint"), "sweep_phone_rearm_gib=5\nsweep_phone_rearm_minutes=0\n")
+            # Six passes 600 s apart stay low, one pass rises above the rearm line, then the disk falls again.
+            for free, expected in ((140, 1), (130, 1), (120, 1), (100, 1), (149, 1), (152, 1), (160, 1), (140, 2)):
+                with self.subTest(free=free), mock.patch.object(sweep, "free_bytes", return_value=free * GIB):
+                    sweep.check_floor(lint_settings=conf.read("lint"))
+                    self.assertEqual(len(delivery.attempts), expected)
+        self.assertEqual({attempt.recipient for attempt in delivery.attempts}, {OUTAGE_ADDRESS})
+        lines = delivery.attempts[0].text.splitlines()
+        self.assertIn("Free disk space fell below the 150.0 GiB alert line. 140.0 GiB remains.", lines[0])
+        self.assertNotIn("The cleanup run freed nothing.", lines)
+
+    def test_floor_check_above_the_line_sends_nothing(self) -> None:
+        with (self.crossing_delivery({}) as delivery,
+              mock.patch.object(sweep, "free_bytes", return_value=200 * GIB)):
+            sweep.check_floor(lint_settings=conf.read("lint"))
+        self.assertEqual(delivery.attempts, [])
 
     def test_crossing_recommends_one_measured_choice_that_frees_the_shortfall(self) -> None:
         for machine, links in (("natedev", "none"), ("Mac", "none"),
@@ -5616,7 +5688,7 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
                     self.assertNotIn(str(large.parent / "cargo-liner"), delivery.attempts[0].text)
                 if links in ("external", "held-insufficient"):
                     self.assertNotIn("which covers", text)
-                    self.assertIn(recommendation[:-1] + "; the natedev session lists every folder.", text)
+                    self.assertIn(recommendation[:-1] + "; the disk-floor-alerts duty notice lists every folder.", text)
                 else:
                     self.assertIn(recommendation, text)
                 if links.startswith("held-"):
@@ -5663,7 +5735,7 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
                   mock.patch.object(sweep, "read_disk_measurement", return_value=measurement)):
                 self.finalize_crossing(0)
             recommendation = ("The largest folder is /tmp/claude/largest at 60.0 GiB. "
-                              "Deleting it frees only part of the 150.0 GiB shortfall; the natedev session lists every folder.")
+                              "Deleting it frees only part of the 150.0 GiB shortfall; the disk-floor-alerts duty notice lists every folder.")
             text = phone_text(delivery.attempts)
             self.assertIn(recommendation, text)
             self.assertIn("In the natedev Claude session, say which natedev folders to delete.", text)
@@ -5799,7 +5871,7 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
 
     def test_failure_after_an_interrupted_crossing_receipt_uses_no_crossing_key(self) -> None:
         for crossing_start, failure_free in (("interrupted receipt", 140), ("failed delivery", 151)):
-            replies: dict[str, list[int]] = {} if crossing_start == "interrupted receipt" else {"natedev": [3]}
+            replies: dict[str, list[int]] = {} if crossing_start == "interrupted receipt" else {FLOOR_ADDRESS: [3]}
             with self.subTest(crossing_start=crossing_start), self.crossing_delivery(replies) as delivery:
                 _ = write_config_fixture(conf.path("lint"), "sweep_phone_rearm_gib=5\n")
                 if crossing_start == "interrupted receipt":
@@ -5813,13 +5885,13 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
                     with mock.patch.object(sweep, "write_floor_record", side_effect=stop_after_send):
                         with self.assertRaisesRegex(RuntimeError, "before receipt save"):
                             self.finalize_crossing(140)
-                    self.assertEqual([attempt.recipient for attempt in delivery.attempts], ["natedev"])
+                    self.assertEqual([attempt.recipient for attempt in delivery.attempts], [FLOOR_ADDRESS])
                     self.assertTrue(delivery.attempts[0].accepted)
                 else:
                     self.finalize_crossing(140)
-                    self.assertEqual([attempt.recipient for attempt in delivery.attempts], ["natedev", "user"])
+                    self.assertEqual([attempt.recipient for attempt in delivery.attempts], [FLOOR_ADDRESS, "user"])
                     self.assertEqual(self.saved_receipts(), (sweep.CrossingReceipt.PENDING, sweep.CrossingReceipt.ACCEPTED))
-                replies["natedev"] = [3, 0]
+                replies[FLOOR_ADDRESS] = [3, 0]
                 with mock.patch.object(sweep, "free_bytes", return_value=failure_free * GIB):
                     for expected in (sweep.FailurePending, sweep.FailureReported):
                         sweep.notify_floor_problem(tmp_sweep.CompletedSweepAssessment(1),
@@ -5833,16 +5905,16 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
                             self.assertEqual(self.saved_receipts(),
                                              (sweep.CrossingReceipt.PENDING, sweep.CrossingReceipt.ACCEPTED))
                 if crossing_start == "interrupted receipt":
-                    self.assertEqual([attempt.recipient for attempt in delivery.attempts], ["natedev"] * 3)
+                    self.assertEqual([attempt.recipient for attempt in delivery.attempts], [FLOOR_ADDRESS] * 3)
                     self.assertEqual([attempt.accepted for attempt in delivery.attempts], [True, False, True])
                 else:
                     self.assertEqual([attempt.recipient for attempt in delivery.attempts],
-                                     ["natedev", "user", "natedev", "natedev"])
+                                     [FLOOR_ADDRESS, "user", FLOOR_ADDRESS, FLOOR_ADDRESS])
                     self.assertEqual([attempt.accepted for attempt in delivery.attempts], [False, True, False, True])
                     before_retry = len(delivery.attempts)
                     self.finalize_crossing(140)
                     self.finalize_crossing(130)
-                    self.assertEqual([attempt.recipient for attempt in delivery.attempts[before_retry:]], ["natedev"])
+                    self.assertEqual([attempt.recipient for attempt in delivery.attempts[before_retry:]], [FLOOR_ADDRESS])
                     retry = delivery.attempts[before_retry]
                     self.assertTrue(retry.accepted)
                     self.assertIn("Free disk space fell", retry.text)
@@ -5854,7 +5926,7 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
             with mock.patch.object(sweep, "write_floor_record", side_effect=OSError(errno.ENOSPC, "fixture full")):
                 self.finalize_crossing(140)
                 self.finalize_crossing(130)
-            self.assertEqual([attempt.recipient for attempt in delivery.attempts], ["natedev", "natedev"])
+            self.assertEqual([attempt.recipient for attempt in delivery.attempts], [FLOOR_ADDRESS, FLOOR_ADDRESS])
             self.assertEqual([attempt.key for attempt in delivery.attempts], ["natedev:unsaved-crossing"] * 2)
             self.assertEqual(sum(attempt.accepted for attempt in delivery.attempts), 1)
             interval = conf.read("lint").number("sweep_alert_interval_seconds") / 60
@@ -5930,7 +6002,7 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
                         self.assertIn("This is the Mac disk.", phone_calls(send)[-1])
 
     def test_phone_floor_crossing_retries_a_failed_delivery(self) -> None:
-        with self.crossing_delivery({"natedev": [3, 0], "user": [3, 0]}) as delivery:
+        with self.crossing_delivery({FLOOR_ADDRESS: [3, 0], "user": [3, 0]}) as delivery:
             base = delivery.base
             send = cast(mock.Mock, sweep.send_floor_alert)
             self.prior(200 * GIB, 0, push_at=time.time())
@@ -5939,7 +6011,7 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
             self.assertEqual(self.saved_receipts(), (sweep.CrossingReceipt.PENDING, sweep.CrossingReceipt.PENDING))
             self.assertEqual(self.hold(base, 300 * GIB, [130 * GIB, 130 * GIB], recorded=True)[0], 0)
             self.assertEqual(send.call_count, 2)
-            self.assertEqual([attempt.recipient for attempt in delivery.attempts], ["natedev", "user"] * 2)
+            self.assertEqual([attempt.recipient for attempt in delivery.attempts], [FLOOR_ADDRESS, "user"] * 2)
 
     def test_workspace_failure_episodes_survive_contention_and_recover_independently(self) -> None:
         base = self.base()
@@ -6123,7 +6195,7 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
                                                lint_settings=conf.read("lint"))
             send = cast(mock.Mock, sweep.send_floor_alert)
             self.assertEqual(send.call_count, 1)
-            self.assertEqual([attempt.recipient for attempt in delivery.attempts], ["natedev", "user"])
+            self.assertEqual([attempt.recipient for attempt in delivery.attempts], [FLOOR_ADDRESS, "user"])
         self.assertEqual(self.saved_receipts(), (sweep.CrossingReceipt.ACCEPTED, sweep.CrossingReceipt.ACCEPTED))
 
     def test_above_cleanup_floor_rearms_the_phone_crossing(self) -> None:
@@ -6471,12 +6543,12 @@ raise SystemExit(int(os.environ[variable]))
                              sweep.FloorChannelOutcome.DELIVERED)
         self.assertEqual(run.call_count, 2)
         commands = [cast(list[str], call.args[0]) for call in run.call_args_list]
-        self.assertEqual([command[command.index("--to") + 1] for command in commands], ["natedev", "user"])
+        self.assertEqual([command[command.index("--to") + 1] for command in commands], [FLOOR_ADDRESS, "user"])
         self.assertEqual(commands[1][commands[1].index("--text-id") + 1], "nixos.disk_low")
         self.assertIn("shortfall=1", commands[1])
         self.assertEqual(run.call_args_list[0].kwargs["input"], "disk notice")
         self.assertIsNone(cast(object, run.call_args_list[1].kwargs["input"]))
-        self.assertIn("message to natedev queued", output.getvalue())
+        self.assertIn(f"message to {FLOOR_ADDRESS} queued", output.getvalue())
         self.assertIn("phone alert delivered", output.getvalue())
 
         with (mock.patch.object(session_send, "SEND_SCRIPT", sender),
@@ -9858,6 +9930,104 @@ class RunnerTargetDirTests(SweepCase):
             status = sweep.main([sweep.TARGET_DIR_FLAG, str(target.root), sweep.FLOOR_ONLY_FLAG])
         self.assertEqual(status, 2)
         self.assertIn("does not go with", errors.getvalue())
+
+
+class WaitingStepUseTests(unittest.TestCase):
+    """Item 2795: a waiting build step keeps its output out of each removal."""
+
+    @staticmethod
+    def step(folder: str) -> admission_records.WaitingStep:
+        return admission_records.WaitingStep(4242, "fixture", "unit", "nextest", folder, 0, admission_records.GIB,
+                                             admission_records.ReadyForAdmission(), unit="unit")
+
+    def test_a_waiting_step_keeps_its_output_and_the_folders_around_it(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary).resolve() / "assembly" / "f022before"
+            (output / "debug").mkdir(parents=True)
+            steps = (self.step("/fixture/worktrees/hana/assembly/f022before"),)
+            with mock.patch.object(finished_output, "recorded_output_names", return_value=(output,)):
+                for folder in (output, output / "debug", output.parent):
+                    with self.subTest(folder=folder):
+                        self.assertIn("waiting step pid 4242", finished_output.waiting_step_use(folder, steps))
+                self.assertEqual(finished_output.waiting_step_use(output.parent.parent / "other", steps), "")
+
+    def test_an_unread_queue_view_keeps_the_folder(self) -> None:
+        unread = finished_output.WaitingStepsUnread("the build queue view is unreadable: fixture")
+        self.assertEqual(finished_output.waiting_step_use(Path("/fixture"), unread), unread.reason)
+
+    def test_no_published_view_means_that_nothing_waits(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.dict(os.environ, {"BUILDLOG_DIR": temporary}):
+            self.assertEqual(finished_output.waiting_steps(), ())
+
+    def test_the_folder_use_check_names_the_waiting_step(self) -> None:
+        guard = cast(removal_guard.RemovalGuard, object())
+        with mock.patch.object(finished_output, "waiting_step_use", return_value="waiting step pid 4242 builds x"):
+            reason = finished_output.form_folder_use(Path("/fixture/output"), guard, platform="linux",
+                                                     check_hold=lambda _: False, read_waiting=lambda: ())
+        self.assertEqual(reason, "waiting step pid 4242 builds x")
+
+
+class HandCheckTests(unittest.TestCase):
+    """Item 2795: sweep.py hand-check runs the sweep's checks before a removal by hand."""
+
+    def test_an_output_whose_worktree_exists_stays(self) -> None:
+        guard = mock.Mock(root=Path("/build"))
+        form = build_folders.WorktreeOutput("hana", "assembly", "f022before")
+        with (mock.patch.object(removal_guard, "read", return_value=guard),
+              mock.patch.object(build_folders, "parse_resolved_form", return_value=form),
+              mock.patch.object(build_folders, "worktree_removed", return_value=False)):
+            reason = finished_output.hand_removal_use(Path("/build/hana/assembly/f022before"))
+        self.assertEqual(reason, "the worktree still exists, so its next phase builds here")
+
+    def test_the_command_prints_the_reason_and_exits_1(self) -> None:
+        printed = io.StringIO()
+        with (mock.patch.object(finished_output, "hand_removal_use", return_value="waiting step pid 1 builds x"),
+              mock.patch.object(os.path, "realpath", side_effect=str), redirect_stdout(printed)):
+            status = sweep.main(["hand-check", "/build/hana/assembly/f022before"])
+        self.assertEqual(status, 1)
+        self.assertEqual(printed.getvalue(), "keep /build/hana/assembly/f022before: waiting step pid 1 builds x\n")
+
+    def test_the_command_lets_a_free_path_go(self) -> None:
+        printed = io.StringIO()
+        with (mock.patch.object(finished_output, "hand_removal_use", return_value=""),
+              mock.patch.object(os.path, "realpath", side_effect=str), redirect_stdout(printed)):
+            status = sweep.main(["hand-check", "/build/hana/assembly/f022before"])
+        self.assertEqual(status, 0)
+        self.assertIn("may remove", printed.getvalue())
+
+    def test_a_relative_path_is_refused(self) -> None:
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(sweep.main(["hand-check", "build/hana"]), 2)
+
+    def test_a_kept_target_lists_its_leftover_parts(self) -> None:
+        part = target_leftovers.Leftover(Path("/build/hana/x/y/debug/deps"), target_leftovers.Kind.OLD_LAYOUT, 2 * GIB)
+        printed = io.StringIO()
+        with (mock.patch.object(finished_output, "hand_removal_use", return_value="the worktree still exists"),
+              mock.patch.object(target_leftovers, "leftovers", return_value=(part,)),
+              mock.patch.object(os.path, "realpath", side_effect=str), redirect_stdout(printed)):
+            status = sweep.main(["hand-check", "/build/hana/x/y"])
+        self.assertEqual(status, 1)
+        self.assertIn(f"part /build/hana/x/y/debug/deps: {part.kind.value}, 2.0 GiB\n", printed.getvalue())
+
+    def test_a_listed_part_of_a_live_worktree_may_go(self) -> None:
+        path = Path("/build/hana/x/y/debug/deps")
+        part = target_leftovers.Leftover(path, target_leftovers.Kind.OLD_LAYOUT, GIB)
+        printed = io.StringIO()
+        with (mock.patch.object(finished_output, "output_folder_use", return_value=""),
+              mock.patch.object(target_leftovers, "typed_leftover", return_value=part),
+              mock.patch.object(os.path, "realpath", side_effect=str), redirect_stdout(printed)):
+            status = sweep.main(["hand-check", str(path)])
+        self.assertEqual(status, 0)
+        self.assertTrue(printed.getvalue().startswith(f"may remove {path}: kind 1"))
+
+    def test_a_part_in_a_busy_folder_stays(self) -> None:
+        printed = io.StringIO()
+        with (mock.patch.object(finished_output, "output_folder_use", return_value="pid 7 works in /build/hana/x/y"),
+              mock.patch.object(os.path, "realpath", side_effect=str), redirect_stdout(printed)):
+            status = sweep.main(["hand-check", "/build/hana/x/y/debug/.fingerprint"])
+        self.assertEqual(status, 1)
+        self.assertEqual(printed.getvalue(),
+                         "keep /build/hana/x/y/debug/.fingerprint: pid 7 works in /build/hana/x/y\n")
 
 
 if __name__ == "__main__":

@@ -37,7 +37,7 @@ from unittest.mock import Mock, call, patch
 
 
 from scripts.agents import member_launch
-from scripts.herdr import herdr, message_proof
+from scripts.herdr import foreground_test_support, herdr, message_proof
 from scripts.herdr import pane_launch
 from scripts.herdr import fake_herdr
 from scripts.message import codex_daemon
@@ -129,6 +129,15 @@ class ClaudeForegroundSocket(NamedTuple):
     pane: str
     pid: int
 
+    @contextmanager
+    def installed(self, root: Path) -> Generator[None]:
+        """Install the socket and its Linux process files."""
+        arguments = {"pane_id": self.pane}
+        reply = self.request(self.session, "pane.process_info", **arguments)
+        with (foreground_test_support.process_table(root, reply),
+              patch.object(herdr, "session_socket_request", side_effect=self.request)):
+            yield
+
     def request(self, session: str, method: str, *, pane_id: str) -> dict[str, object]:
         if (session, method, pane_id) != (self.session, "pane.process_info", self.pane):
             raise AssertionError(f"unexpected session socket request: {(session, method, pane_id)}")
@@ -143,7 +152,7 @@ class CodexForegroundCase(NamedTuple):
 
 @contextmanager
 def codex_foreground_cases(
-    folder: Path, *, proc_has_codex_arguments: bool = False,
+    folder: Path, *, proc: Path | None = None,
 ) -> Generator[tuple[CodexForegroundCase, ...]]:
     """Supply foreground observations and private parent reads."""
     codex = {"pid": 456, "name": "codex", "argv": ["codex"], "cwd": str(folder)}
@@ -153,23 +162,26 @@ def codex_foreground_cases(
                   for name, processes, proved in (
         ("Codex first", [codex, claude], True),
         ("Claude first", [claude, codex], True),
-        ("Herdr omits Codex arguments", [claude, {"pid": 456, "name": "codex"}], proc_has_codex_arguments),
+        ("Linux Codex argv is absent", [claude, {"pid": 459, "name": "codex", "argv": ["codex"]}], False),
         ("unrelated foreground process", [codex, claude, {"pid": 458, "name": "editor", "argv": ["editor"]}], False),
-        ("two Codex processes", [codex, claude, {**codex, "pid": 458}], False),
+        ("two Codex processes", [codex, claude, {**codex, "pid": 460}], False),
     ))
     read_stat = herdr._linux_process_stat  # pyright: ignore[reportPrivateUsage]
 
     def process_stat(pid: int) -> list[str]:
         if pid in (457, 458):
             return ["S", "456" if pid == 457 else "1"]
-        if pid == 456 and not proc_has_codex_arguments:
-            # A live pid 456 in the test host must not supply the omitted Codex arguments.
-            raise FileNotFoundError(errno.ENOENT, "fixture Codex process is absent")
         return read_stat(pid)
 
-    with (patch.dict(os.environ, {"HERDR_PLATFORM": "linux"}),
-          patch.object(herdr, "_linux_process_stat", side_effect=process_stat)):
-        yield cases
+    with tempfile.TemporaryDirectory() as directory:
+        proc = proc if proc is not None else Path(directory)
+        for pid, argv in ((456, ["codex"]), (457, ["claude"]), (458, ["editor"])):
+            foreground_test_support.write_argv(proc, pid, argv, only_missing=True)
+        # This case uses two distinct Codex processes.
+        foreground_test_support.write_argv(proc, 460, ["codex"])
+        with (patch.dict(os.environ, {"HERDR_PLATFORM": "linux", "HERDR_PROC": str(proc)}),
+              patch.object(herdr, "_linux_process_stat", side_effect=process_stat)):
+            yield cases
 
 
 @contextmanager
@@ -180,6 +192,7 @@ def codex_launch_evidence(root: Path, argv: list[str], *, pane_id: str = "w1:p1"
     proc = root / "codex-launch-proc"
     (proc / str(pid) / "fd").mkdir(parents=True, exist_ok=True)
     _ = (proc / str(pid) / "cmdline").write_bytes("\0".join(argv).encode())
+    _ = (proc / str(pid) / "stat").write_text(f"{pid} (codex) S 1 0 0 " + "0 " * 15 + "1\n")
     reported = argv[argv.index("resume") + 1] if "resume" in argv else identity
     pane: herdr.PaneIdentity = {"pane_id": pane_id, "session_id": reported, "workspace_id": "w1"}
     info: dict[str, object] = {"process_info": {"foreground_processes": [
@@ -222,6 +235,7 @@ class NativePaneSessionTests(StaffTestCase):
         super().setUp()
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "HERDR_BIN": str(Path(herdr.__file__).with_name("fake_herdr.py")),
+            "HERDR_PROC": str(self.root / "proc"),
         })))
 
     def test_message_recipient_lookup_skips_a_candidate_with_an_unreadable_environment(self) -> None:
@@ -235,6 +249,7 @@ class NativePaneSessionTests(StaffTestCase):
         readable_path.touch()
         foreground = [{"pid": pid, "argv": ["claude"]} for pid in (denied_pid, recipient_pid)]
         info: dict[str, object] = {"foreground_processes": foreground}
+        foreground_test_support.write_reply_argv(proc, info)
         read_bytes = Path.read_bytes
         denied_environments = {denied_path}
 
@@ -281,6 +296,7 @@ class NativePaneSessionTests(StaffTestCase):
         row = {"pane_id": pane, "terminal_id": "terminal-one"}
         info = {"shell_pid": 998069, "foreground_process_group_id": first,
                 "foreground_processes": [{"pid": pid, "argv": ["claude"]} for pid in (first, second)]}
+        foreground_test_support.write_reply_argv(self.root / "proc", info)
         for denied_pid in (first, second):
             with self.subTest(denied_pid=denied_pid):
                 readable_pid = second if denied_pid == first else first
@@ -477,7 +493,7 @@ class NativePaneSessionTests(StaffTestCase):
                 raise FileNotFoundError(errno.ENOENT, "fixture stat is missing")
             return {998071: ["S", "998070"], 998072: ["S", "1"]}[pid]
 
-        with codex_foreground_cases(self.root, proc_has_codex_arguments=False) as cases:
+        with codex_foreground_cases(self.root) as cases:
             for case in cases:
                 with (self.subTest(case=case.name),
                       codex_launch_evidence(self.root, ["codex", "resume", identity]) as evidence,
@@ -490,6 +506,8 @@ class NativePaneSessionTests(StaffTestCase):
                         process = herdr.json_object(value, "fixture foreground process")
                         processes.append({**process, "pid": cast(int, process["pid"]) + 997614})
                     evidence["process_info"] = {"foreground_processes": processes}
+                    for pid, argv in ((998071, ["claude"]), (998072, ["editor"]), (998074, ["codex"])):
+                        foreground_test_support.write_argv(self.root / "codex-launch-proc", pid, argv)
                     if case.owner_proved:
                         entry = client.codex_launch("w1:p1")
                         self.assertEqual((entry["session_id"], entry.get("pid")), (identity, 998070))
@@ -503,6 +521,7 @@ class NativePaneSessionTests(StaffTestCase):
         info: dict[str, object] = {"foreground_processes": [
             {"pid": 456, "argv": ["codex"]}, {"pid": 457, "argv": ["sleep"]},
         ]}
+        foreground_test_support.write_reply_argv(self.root / "proc", info)
         with (herdr.observation_snapshot(), patch.object(herdr, "_PLATFORM", "linux"),
               patch.object(herdr, "_linux_process_stat", side_effect=PermissionError("state denied")) as read):
             with self.assertRaises(PermissionError):
@@ -521,6 +540,8 @@ class NativePaneSessionTests(StaffTestCase):
         native = herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), "fixture-start", {})
         codex = {"pid": 456, "argv": ["codex"]}
         child = {"pid": 457, "argv": ["exe"]}
+        for pid, program in ((456, "codex"), (457, "exe"), (458, "editor")):
+            foreground_test_support.write_argv(self.root / "proc", pid, [program])
         request = ("pane", "process-info", "--pane", place.pane)
         for refreshed, outcome, reason in (
             ([codex], True, ""),
@@ -562,6 +583,8 @@ class NativePaneSessionTests(StaffTestCase):
                                   "workspace_id": "w1", "session_id": identity}
         reply = json.dumps({"result": {"process_info": {"shell_pid": 455, "foreground_process_group_id": 456,
             "foreground_processes": [{"pid": 456, "argv": ["codex"]}, {"pid": 457, "argv": ["exe"]}]}}})
+        foreground_test_support.write_argv(self.root / "proc", 456, ["codex"])
+        foreground_test_support.write_argv(self.root / "proc", 457, ["exe"])
         with (patch.object(client, "run", return_value=reply) as read,
               patch.object(herdr, "_PLATFORM", "linux"),
               patch.object(herdr, "_linux_process_stat", return_value=["S", "1"]) as stat_read,
@@ -579,6 +602,7 @@ class NativePaneSessionTests(StaffTestCase):
               herdr.observation_snapshot(), patch.object(herdr, "_PLATFORM", "linux"),
               patch.object(client, "result", return_value=evidence),
               patch.object(herdr, "_linux_process_stat", side_effect=[["S", "998070"], ["S", "1"]]) as read):
+            foreground_test_support.write_argv(self.root / "codex-launch-proc", 998071, ["exe"])
             info = herdr.json_object(evidence["process_info"], "fixture process info")
             info["foreground_processes"] = [
                 {"pid": 998070, "argv": ["codex", "resume", identity], "cwd": str(self.root)},
@@ -627,7 +651,7 @@ class NativePaneSessionTests(StaffTestCase):
         start = herdr._ForegroundStart(1, 0)  # pyright: ignore[reportPrivateUsage]
         for source, report, failure in (("fresh", True, ""), ("fresh", False, ""),
                                         ("fresh-worker", False, ""),
-                                        ("wrapper", False, ""), ("wrapper-without-identity", False, ""),
+                                        ("wrapper", False, "no unique foreground process"),
                                         ("two-fresh", False, "Codex launch has no unique foreground process"),
                                         ("invalid-resume", False, "Codex launch identity is unavailable"),
                                         ("herdr-failure", True, "Codex launch process info"),
@@ -647,7 +671,7 @@ class NativePaneSessionTests(StaffTestCase):
                     if source in {"fresh", "fresh-worker"}:
                         processes = herdr.json_object(process_info["process_info"], "fixture process info")
                         processes.update(shell_pid=998069, foreground_process_group_id=998070)
-                    if source in {"wrapper", "wrapper-without-identity"}:
+                    if source == "wrapper":
                         write_text_atomic(Path(folder) / "codex-launch-proc" / "998070" / "cmdline",
                                           "/bin/sh\0fixture-wrapper\0")
                     if source == "two-fresh":
@@ -655,23 +679,13 @@ class NativePaneSessionTests(StaffTestCase):
                         foreground = herdr.json_items(processes["foreground_processes"], "fixture foreground processes")
                         processes["foreground_processes"] = [*foreground,
                             {"pid": 998071, "argv": ["codex"], "cwd": folder}]
+                        foreground_test_support.write_argv(Path(folder) / "codex-launch-proc", 998071, ["codex"])
                     if source == "herdr-failure":
                         process_info["process_info"] = "unreadable"
                     if source == "write-failure":
                         (pane_launch.record_directory() / f"{client.session}.json").mkdir(parents=True)
                     outcome = client.start_agent("codex-worker", "w1:p1", "codex", arguments,
                                                  herdr.NoOpeningPrompt(), 1_000)
-                    if source == "wrapper-without-identity":
-                        processes = herdr.json_object(process_info["process_info"], "fixture process info")
-                        processes.update(shell_pid=998069, foreground_process_group_id=998070)
-                        pane = herdr.json_object(process_info["pane"], "fixture pane")
-                        pane["tab_id"] = "w1:t1"
-                        with redirect_stderr(io.StringIO()) as later_errors:
-                            scan = client.scan_row_panes(staff.StaffSnapshot((owner,)), [pane])
-                        reason = "pid 998070: Codex launch identity is unavailable. Foreground programs are codex"
-                        self.assertEqual(scan, herdr.RowPaneScan({}, [herdr.UnknownPane("w1:p1", "w1:t1", reason)]))
-                        self.assertEqual(later_errors.getvalue(),
-                            f"herdr agents:w1:p1 tab w1:t1: pane evidence is unknown: {reason}; row placement retained\n")
                 self.assertIsInstance(outcome, herdr.PromptSubmissionNotRequired)
                 if failure:
                     self.assertEqual(len(errors.getvalue().splitlines()), 1)
@@ -741,12 +755,19 @@ class NativePaneSessionTests(StaffTestCase):
         shell = 998070
         info = {"shell_pid": shell, "foreground_process_group_id": shell}
         process = {"pid": shell, "argv": ["zsh"]}
-        self.assertEqual(herdr.pane_foreground(place, {**info, "foreground_processes": [process]}),
-                         herdr.ObservedEmpty(place, shell))
-        for processes in ([], [{**process, "argv": ["vim"]}], [{**process, "pid": shell + 1}]):
-            with self.subTest(processes=processes):
+        named_shell: dict[str, object] = {**info, "foreground_processes": [{**process, "name": "zsh"}]}
+        proc = self.root / "proc"
+        with patch.dict(os.environ, {"HERDR_PLATFORM": "linux"}):
+            foreground_test_support.write_argv(proc, shell, ["zsh"])
+            self.assertEqual(herdr.pane_foreground(place, {**info, "foreground_processes": [process]}),
+                             herdr.ObservedEmpty(place, shell))
+            foreground_test_support.write_argv(proc, shell, ["vim"])
+            for processes in ([], [process], [{**process, "pid": shell + 1}]):
                 evidence = herdr.pane_foreground(place, {**info, "foreground_processes": processes})
                 self.assertIsInstance(evidence, herdr.UnknownPaneOwner)
+            self.assertEqual(herdr.pane_foreground(place, named_shell), herdr.ObservedEmpty(place, shell))
+            (proc / str(shell) / "cmdline").unlink()
+            self.assertEqual(herdr.pane_foreground(place, named_shell), herdr.ObservedEmpty(place, shell))
 
     def test_foreground_process_without_argv_does_not_hide_the_agent(self) -> None:
         identity = fixture_runtime_id("foreground-agent")
@@ -754,6 +775,7 @@ class NativePaneSessionTests(StaffTestCase):
         info: dict[str, object] = {"shell_pid": 998070, "foreground_process_group_id": 998075,
                 "foreground_processes": [{"pid": 998074},
                     {"pid": 998075, "name": "codex", "argv": ["codex"], "cwd": str(self.root)}]}
+        foreground_test_support.write_reply_argv(self.root / "proc", info)
         completed = subprocess.CompletedProcess[str]([], 0, json.dumps({"result": {"process_info": info}}), "")
         client = herdr.Herdr("agents")
         with (patch.object(herdr, "run_program", return_value=completed),
@@ -771,52 +793,73 @@ class NativePaneSessionTests(StaffTestCase):
             self.assertEqual(launch["session_id"], identity)
         self.assertEqual(native.call_args_list, [call(998075, "codex", identity)] * 2)
 
-    def test_linux_foreground_uses_proc_when_herdr_omits_arguments(self) -> None:
+    def test_linux_foreground_reads_current_proc_arguments_even_with_a_herdr_answer(self) -> None:
         pid = 998075
         proc = {"HERDR_PROC": str(self.root / "proc"), "HERDR_PLATFORM": "linux"}
-        foreground = {"pid": pid, "name": "claude", "cwd": str(self.root)}
+        foreground = {"pid": pid, "name": "claude", "cwd": str(self.root), "argv": ["zsh"]}
         info: dict[str, object] = {
             "shell_pid": pid - 1, "foreground_process_group_id": pid, "foreground_processes": [foreground]}
         completed = subprocess.CompletedProcess[str]([], 0, json.dumps({"result": {"process_info": info}}), "")
         arguments = ["claude", "--resume", fixture_runtime_id("proc-foreground"), "", "two words"]
         fake_unit_host.process(proc, pid, pid - 1, arguments, {})
-        with (patch.dict(os.environ, proc), patch.object(herdr, "run_program", return_value=completed)):
+        with (patch.dict(os.environ, proc), patch.object(herdr, "run_program", return_value=completed),
+              herdr.observation_snapshot()):
             owner = herdr.foreground_pane_owner(info)
             self.assertEqual(owner, herdr.ProvedClaudeForeground(pid, arguments, str(self.root)))
             startup = herdr.Herdr("agents").startup_processes("w1:p1", "claude", 1)
             self.assertIsInstance(startup.activity, herdr.AgentProcessPresent)
+            other_arguments = ["claude", "--resume", fixture_runtime_id("proc-exec")]
+            _ = (Path(proc["HERDR_PROC"]) / str(pid) / "cmdline").write_bytes(
+                b"\0".join(map(os.fsencode, other_arguments)) + b"\0")
+            self.assertEqual(herdr.foreground_pane_owner(info),
+                             herdr.ProvedClaudeForeground(pid, other_arguments, str(self.root)))
+
+    def test_mac_foreground_uses_herdr_arguments(self) -> None:
+        pid = 998075
+        arguments = ["claude", "--resume", fixture_runtime_id("mac-foreground")]
+        info: dict[str, object] = {"foreground_processes": [{"pid": pid, "argv": arguments}]}
+        with (patch.dict(os.environ, {"HERDR_PLATFORM": "darwin"}),
+              patch.object(herdr, "proc_root", side_effect=AssertionError("unexpected /proc read"))):
+            self.assertEqual(herdr.foreground_pane_owner(info), herdr.ProvedClaudeForeground(pid, arguments, None))
 
     def test_linux_foreground_rejects_arguments_when_the_process_start_changes(self) -> None:
         pid = 998075
         root = self.root / "proc"
         proc = {"HERDR_PROC": str(root), "HERDR_PLATFORM": "linux"}
-        info: dict[str, object] = {"foreground_processes": [{"pid": pid, "name": "claude"}]}
+        info: dict[str, object] = {"foreground_processes": [{"pid": pid, "name": "claude", "argv": ["claude"]}]}
         fake_unit_host.process(proc, pid, pid - 1, ["claude"], {}, started="1")
         read_bytes = Path.read_bytes
 
         def replace_process_after_read(path: Path) -> bytes:
             raw = read_bytes(path)
-            self.assertEqual(path, root / str(pid) / "cmdline")
-            fake_unit_host.process(proc, pid, pid - 1, ["claude"], {}, started="2")
+            self.assertIn(path.name, ("stat", "cmdline"))
+            if path.name == "cmdline":
+                fake_unit_host.process(proc, pid, pid - 1, ["claude"], {}, started="2")
             return raw
 
         with (patch.dict(os.environ, proc), patch.object(Path, "read_bytes", new=replace_process_after_read)):
             owner = herdr.foreground_pane_owner(info)
         self.assertEqual(owner, herdr.ClaudeForegroundWithoutArgv(
-            "claude", "agent argv is unavailable: herdr omitted it; /proc start time changed", pid))
+            "claude", "agent argv is unavailable: /proc start time changed", pid))
 
     def test_linux_foreground_reports_the_errno_when_proc_arguments_are_unreadable(self) -> None:
         pid = 998075
         proc = {"HERDR_PROC": str(self.root / "proc"), "HERDR_PLATFORM": "linux"}
-        info: dict[str, object] = {"foreground_processes": [{"pid": pid, "name": "codex"}]}
+        info: dict[str, object] = {"foreground_processes": [{"pid": pid, "name": "codex", "argv": ["codex"]}]}
         fake_unit_host.process(proc, pid, pid - 1, ["codex"], {})
+        read_bytes = Path.read_bytes
+
+        def deny_cmdline(path: Path) -> bytes:
+            if path.name == "cmdline":
+                raise PermissionError(errno.EACCES, "fixture private detail")
+            return read_bytes(path)
+
         with (patch.dict(os.environ, proc),
-              patch.object(Path, "read_bytes", side_effect=PermissionError(errno.EACCES, "fixture private detail")) as read):
+              patch.object(Path, "read_bytes", new=deny_cmdline)):
             owner = herdr.foreground_pane_owner(info)
         self.assertEqual(owner, herdr.ForegroundWithoutArgv("codex",
-            "agent argv is unavailable: herdr omitted it; /proc read EACCES. Foreground programs are codex",
+            "agent argv is unavailable: /proc read EACCES. Foreground programs are codex",
             pid, agent_named=True))
-        read.assert_called_once_with()
 
     def test_codex_report_accepts_its_hook_in_the_foreground_group(self) -> None:
         identity = fixture_runtime_id("codex-with-hook")
@@ -824,6 +867,7 @@ class NativePaneSessionTests(StaffTestCase):
         info: dict[str, object] = {"foreground_processes": [
             {"pid": 998076, "argv": ["python3", str(Path(herdr.__file__).with_name("turn_end.py"))]},
             {"pid": 998075, "argv": ["codex"]}]}
+        foreground_test_support.write_reply_argv(self.root / "proc", info)
         observation = herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), "same-start", {})
         result = subprocess.CompletedProcess[str]([], 0, json.dumps({"result": {"process_info": info}}), "")
         client = herdr.Herdr("agents")
@@ -905,6 +949,7 @@ class NativePaneSessionTests(StaffTestCase):
     def test_placement_and_owner_proof_share_process_state_until_input(self) -> None:
         info: dict[str, object] = {"shell_pid": 455, "foreground_process_group_id": 456,
             "foreground_processes": [{"pid": 456, "argv": ["codex"]}, {"pid": 457, "argv": ["hook"]}]}
+        foreground_test_support.write_reply_argv(self.root / "proc", info)
         with (patch.object(herdr, "_PLATFORM", "linux"),
               patch.object(herdr, "_linux_process_stat", return_value=["S", "456"]) as read,
               patch.object(herdr, "_stdin_device", return_value=herdr.NonTerminalStdin.PROVED),
@@ -918,6 +963,7 @@ class NativePaneSessionTests(StaffTestCase):
     def test_foreground_evidence_when_argv_is_unavailable(self) -> None:
         node = {"pid": 457, "name": "node"}
         codex = {"pid": 456, "argv": ["codex"]}
+        foreground_test_support.write_argv(self.root / "proc", 456, ["codex"])
         with (patch.object(herdr, "_PLATFORM", "linux"),
               patch.object(herdr, "_linux_process_stat", return_value=["S", "456"])):
             for processes in ([codex, node], [node, codex]):
@@ -948,6 +994,8 @@ class NativePaneSessionTests(StaffTestCase):
     def test_foreground_input_reads_each_ancestor_and_descendant_once(self) -> None:
         codex, ancestor, child = 456, 457, 458
         processes = [{"pid": ancestor, "argv": ["claude"]}, {"pid": child, "argv": ["hook"]}]
+        for pid, program in ((codex, "codex"), (ancestor, "claude"), (child, "hook")):
+            foreground_test_support.write_argv(self.root / "proc", pid, [program])
         stats = {ancestor: ["Z", str(codex)], child: ["S", str(ancestor)]}
         for descendants in (processes, processes[::-1]):
             with (self.subTest(descendants=descendants), patch.object(herdr, "_PLATFORM", "linux"),
@@ -970,6 +1018,7 @@ class NativePaneSessionTests(StaffTestCase):
             "CODEX_THREAD_ID": launch, "CODEX_HOME": str(self.root / ".codex2")})
         payload = {"result": {"process_info": {"foreground_processes": [
             {"pid": 998074, "argv": ["zsh"]}, {"pid": 998075, "argv": ["codex", "resume", launch]}]}}}
+        foreground_test_support.write_reply_argv(self.root / "proc", payload["result"])
         completed = subprocess.CompletedProcess[str]([], 0, json.dumps(payload), "")
         with (patch.object(herdr, "run_program", return_value=completed),
               patch.object(herdr, "_linux_process_stat", return_value=["S", "998075"]),
@@ -986,6 +1035,7 @@ class NativePaneSessionTests(StaffTestCase):
                                                {"UNIT_RUN_DIR": str(self.root)})
         payload = {"result": {"process_info": {"foreground_processes": [
             {"pid": 998075, "argv": ["codex"]}]}}}
+        foreground_test_support.write_reply_argv(self.root / "proc", payload["result"])
         result = subprocess.CompletedProcess[str]([], 0, json.dumps(payload), "")
         client = herdr.Herdr("agents")
         with (patch.object(herdr, "run_program", return_value=result),
@@ -1015,7 +1065,7 @@ class NativePaneSessionTests(StaffTestCase):
                 process = proc / "998072"
                 descriptors = process / "fd"
                 descriptors.mkdir(parents=True)
-                _ = (process / "cmdline").write_bytes("\0".join(arguments).encode())
+                foreground_test_support.write_argv(proc, 998072, arguments)
                 rollout = proc / "rollout-current.jsonl"
                 descriptor = descriptors / "7"
                 if rollout_id:
@@ -1156,7 +1206,7 @@ class NativePaneSessionTests(StaffTestCase):
         launch = fixture_runtime_id("native-fallback-launch")
         proc = self.root / "fallback-proc"
         (proc / "998076" / "fd").mkdir(parents=True)
-        _ = (proc / "998076" / "cmdline").write_bytes(f"codex\0resume\0{launch}\0".encode())
+        foreground_test_support.write_argv(proc, 998076, ["codex", "resume", launch])
         environment = {"CODEX_THREAD_ID": launch, "CODEX_HOME": str(self.root / ".codex2")}
         payload = {"result": {"process_info": {"foreground_processes": [
             {"pid": 998076, "argv": ["codex", "resume", launch]}]}}}
@@ -1184,6 +1234,7 @@ class NativePaneSessionTests(StaffTestCase):
         self.write_json(registry, observation)
         payload = {"result": {"process_info": {"foreground_processes": [
             {"pid": os.getpid(), "argv": ["claude", "-n", "same-name"]}]}}}
+        foreground_test_support.write_reply_argv(self.root / "proc", payload["result"])
         result = subprocess.CompletedProcess[str]([], 0, json.dumps(payload), "")
         with (patch.object(herdr, "run_program", return_value=result),
               native_process_commands(os.getpid()),
@@ -1257,8 +1308,10 @@ class CodexAnomalyNameTests(StaffTestCase):
             self.assertEqual(len(output.getvalue().splitlines()), 5)
             self.assertTrue(all("Codex thread unknown" in line for line in output.getvalue().splitlines()))
             reports["pane"] = live
+            foreground_test_support.write_argv(proc, 43, ["codex"])
             self.assertEqual(herdr.running_codex_threads(thread_host=herdr.codex_managed_daemon), {live})
             reports.clear()
+            (proc / "43/stat").unlink()
             self.assertEqual(herdr.running_codex_threads(thread_host=herdr.codex_managed_daemon), set())
             self.assertEqual(len(output.getvalue().splitlines()), 14)
             self.assertTrue(all("Codex thread unknown" in line for line in output.getvalue().splitlines()))
@@ -1403,7 +1456,10 @@ class PromptSubmissionTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        _ = cast(object, self.enterContext(patch.dict(os.environ, {"HOME": str(self.root), "HERDR_BIN": MISSING_HERDR_BIN}, clear=True)))
+        proc = self.root / "proc"
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"HOME": str(self.root),
+            "HERDR_BIN": MISSING_HERDR_BIN, "HERDR_PROC": str(proc)}, clear=True)))
+        foreground_test_support.write_argv(proc, 23456, ["claude"])
         self.transcript = herdr.SessionTranscript(self.root / ".claude3", "moved-session")
         self.path = self.transcript.config_dir / "projects/project/moved-session.jsonl"
         self.path.parent.mkdir(parents=True)
@@ -1614,8 +1670,10 @@ class PromptSubmissionTests(unittest.TestCase):
 
                 def process_info(*arguments: str) -> dict[str, object]:
                     if missing == "argv" and self.ready_panes and self.elapsed < 0.3:
+                        foreground_test_support.write_argv(self.root / "proc", 23456, [])
                         return {"process_info": {"shell_pid": 23455, "foreground_process_group_id": 23456,
                                                 "foreground_processes": [{"pid": 23456, "name": "claude"}]}}
+                    foreground_test_support.write_argv(self.root / "proc", 23456, ["claude"])
                     return result(*arguments)
 
                 def registry(pid: int, kind: str) -> herdr.NativeAgentProcess:
@@ -1895,6 +1953,8 @@ class PromptSubmissionTests(unittest.TestCase):
     def test_prompt_selects_the_registered_claude_among_foreground_candidates(self) -> None:
         agent = {"pid": 1466578, "name": "claude", "argv": ["claude"]}
         helper = {"pid": 1471981, "name": "claude", "argv": ["claude"]}
+        for pid in (1466578, 1471981):
+            foreground_test_support.write_argv(self.root / "proc", pid, ["claude"])
         native_process = herdr.native_process
         self.submit_on_type = True
 
@@ -1926,7 +1986,7 @@ class PromptSubmissionTests(unittest.TestCase):
         other_script.touch()
         proc = self.root / "proc"
         child_process = proc / str(agent)
-        child_process.mkdir(parents=True)
+        child_process.mkdir(parents=True, exist_ok=True)
         parent_process = proc / str(leader)
         parent_process.mkdir()
         parent_exe = parent_process / "exe"
@@ -1993,7 +2053,7 @@ class PromptSubmissionTests(unittest.TestCase):
                       redirect_stderr(io.StringIO())):
                     outcome = self.submit(timeout_ms=6000 if accepted else 1000)
                 if accepted:
-                    self.assertEqual(command_reads, 4)
+                    self.assertEqual(command_reads, 6)
                     self.assertIsInstance(outcome, herdr.PromptSubmitted)
                     self.assertEqual(len(self.typed), 1)
                     self.assertEqual(self.enters, [("destination:p1", ("Enter",))])
@@ -2003,6 +2063,8 @@ class PromptSubmissionTests(unittest.TestCase):
                     self.assertEqual((self.typed, self.enters), ([], []))
 
     def test_opening_prompt_reports_each_retained_reason_once_across_polls(self) -> None:
+        (self.root / "proc/23456/cmdline").unlink()
+
         def retained_process_info(*_arguments: str) -> dict[str, object]:
             foreground = [] if self.elapsed < 0.3 else [{"pid": 23456, "name": "claude"}]
             return {"process_info": {"shell_pid": 23455, "foreground_process_group_id": 23456,
@@ -2017,7 +2079,7 @@ class PromptSubmissionTests(unittest.TestCase):
         self.assertEqual(errors.getvalue().splitlines(), [
             "herdr agents:destination:p1: native session is unknown; target retained",
             "herdr agents:destination:p1: target evidence is unknown: agent argv is unavailable: "
-            + "herdr omitted it; /proc read ENOENT; target retained",
+            + "/proc read ENOENT; target retained",
         ])
         self.assertEqual(outcome, herdr.PromptNotSubmitted(
             "prompt target is unknown; session retained", self.screen, state="not_sent"))
@@ -2177,6 +2239,7 @@ class PromptSubmissionTests(unittest.TestCase):
     def test_opening_prompt_refuses_an_unregistered_foreground_group_leader(self) -> None:
         expected = herdr.native_process
         self.submit_on_type = True
+        foreground_test_support.write_argv(self.root / "proc", 23457, ["claude"])
 
         def registry(pid: int, kind: str) -> herdr.NativeAgentProcess:
             if pid != 23456:
@@ -2195,6 +2258,7 @@ class PromptSubmissionTests(unittest.TestCase):
     def test_opening_prompt_accepts_a_registered_leader_with_an_unregistered_helper(self) -> None:
         self.submit_on_type = True
         expected = herdr.native_process
+        foreground_test_support.write_argv(self.root / "proc", 23457, ["claude"])
 
         def registry(pid: int, kind: str) -> herdr.NativeAgentProcess:
             if pid != 23456:
@@ -2216,6 +2280,7 @@ class PromptSubmissionTests(unittest.TestCase):
                                      {"pid": 23456, "argv": ["codex"]},
                                      {"pid": 23457, "argv": ["hook"]},
                                  ]}}
+        foreground_test_support.write_reply_argv(self.root / "proc", info)
         native = herdr.NativeAgentProcess(herdr.PaneSessionReport(self.transcript.session_id), "fixture-start", {})
         for holds_terminal in (True, False):
             with self.subTest(holds_terminal=holds_terminal):
@@ -2240,6 +2305,7 @@ class PromptSubmissionTests(unittest.TestCase):
     def test_opening_prompt_refuses_two_registered_candidates(self) -> None:
         self.submit_on_type = True
         candidates = [{"pid": pid, "name": "claude", "argv": ["claude"]} for pid in (23456, 23457)]
+        foreground_test_support.write_argv(self.root / "proc", 23457, ["claude"])
         records = [{"pid": pid, "procStart": str(pid), "sessionId": self.transcript.session_id}
                    for pid in (23456, 23457)]
         for ambiguous_registry in (False, True):
@@ -4543,6 +4609,8 @@ class TargetCatastropheTests(StaffTestCase):
     def setUp(self) -> None:
         super().setUp()
         _ = unit_membership("production", "worker")
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"HERDR_PROC": str(self.root / "proc")})))
+        foreground_test_support.write_argv(self.root / "proc", 998043, ["claude"])
         cast(Mock, self.client.panes).return_value = [
             {"pane_id": "w1:p1", "terminal_id": "terminal-one", "session_id": self.row.current_session}]
         cast(Mock, self.client.pane_activity).return_value = herdr.PaneRunning(("claude",))
@@ -4630,6 +4698,45 @@ class TargetCatastropheTests(StaffTestCase):
             _ = herdr.check_target(self.row.id, action="close", place=herdr.HerdrPlace("fixture", "w1:p1"))
 
 class HerdrTests(unittest.TestCase):
+    def test_move_pane_proof_tracks_the_process_generation(self) -> None:
+        first = fixture_runtime_id("move-first-generation")
+        second = fixture_runtime_id("move-second-generation")
+        pid = 123
+        identities: herdr.RuntimeIdentities = {}
+        with (patch.object(herdr, "_platform", return_value="linux"),
+              patch.object(sessions, "process_start", return_value="first") as started,
+              patch.object(herdr, "process_environment", return_value={}),
+              patch.object(staff, "runtime_id", side_effect=[first, second, second]) as proof):
+            with herdr.observe_runtime_identities(identities):
+                self.assertEqual(herdr.native_process(pid, "claude").current_identity, first)
+                self.assertEqual(herdr.native_process(pid, "claude").current_identity, first)
+                started.return_value = "second"
+                self.assertEqual(herdr.native_process(pid, "claude").current_identity, second)
+                self.assertEqual(herdr.native_process(pid, "claude").current_identity, second)
+                self.assertEqual(proof.call_args_list, [call(pid), call(pid)])
+            self.assertEqual(herdr.native_process(pid, "claude").current_identity, second)
+        self.assertEqual(proof.call_args_list, [call(pid), call(pid), call(pid)])
+
+    def test_move_pane_socket_timeout_falls_back_to_one_cli_read(self) -> None:
+        client = herdr.Herdr("fixture")
+        info: dict[str, object] = {"shell_pid": 12, "foreground_process_group_id": 12, "foreground_processes": []}
+        limits: list[float] = []
+
+        def socket_timeout(_method: str, **_params: object) -> dict[str, object]:
+            limits.append(operation_deadline.remaining())
+            raise TimeoutError("fixture socket timeout")
+
+        with (patch.dict(os.environ, {"HERDR_BIN": ""}),
+              patch.object(time, "monotonic", return_value=2.0),
+              patch.object(client, "socket_request", side_effect=socket_timeout) as request,
+              patch.object(client, "run", return_value=json.dumps({"result": {"process_info": info}})) as command,
+              herdr.observed_move_panes(herdr.MovePaneReads())):
+            for _index in range(2):
+                self.assertEqual(client.result("pane", "process-info", "--pane", "p1"), {"process_info": info})
+        self.assertEqual(limits, [0.5])
+        request.assert_called_once_with("pane.process_info", pane_id="p1")
+        command.assert_called_once_with("pane", "process-info", "--pane", "p1")
+
     root: Path = Path()
     fake: Path = Path()
     log: Path = Path()
@@ -4645,6 +4752,7 @@ class HerdrTests(unittest.TestCase):
     def prompt_target(self, client: herdr.Herdr, pane: str, session: str, *, read_composer: bool = False
                       ) -> Generator[None]:
         result = client.result
+        foreground_test_support.write_argv(herdr.proc_root(), 998041, ["claude"])
         def process_info(*arguments: str, deadline: float = math.inf) -> dict[str, object]:
             if arguments[:2] == ("pane", "process-info"):
                 return {"process_info": {"shell_pid": 998040, "foreground_process_group_id": 998041,
@@ -5279,15 +5387,24 @@ class HerdrTests(unittest.TestCase):
                 fake_unit_host.process(os.environ, leader, shell, command, {})
                 (self.proc / str(leader) / "exe").symlink_to(self.fake)
                 _ = (self.proc / str(leader) / "status").write_text(f"Tgid:\t{leader}\n")
-                if change != "gone":
-                    argv = ["git", "status"] if change == "exec" else command
-                    fake_unit_host.process(os.environ, other, leader, argv, {})
-                    (self.proc / str(other) / "exe").symlink_to(self.fake)
-                    _ = (self.proc / str(other) / "status").write_text(f"Tgid:\t{other}\n")
-                    if change == "zombie":
-                        stat = self.proc / str(other) / "stat"
-                        _ = stat.write_text(stat.read_text().replace(" S ", " Z ", 1))
+                fake_unit_host.process(os.environ, other, leader, command, {})
+                child = self.proc / str(other)
+                (child / "exe").symlink_to(self.fake)
+                _ = (child / "status").write_text(f"Tgid:\t{other}\n")
+                if change == "zombie":
+                    stat = child / "stat"
+                    _ = stat.write_text(stat.read_text().replace(" S ", " Z ", 1))
                 reads: list[int] = []
+                read_bytes = Path.read_bytes
+
+                def read_process_file(path: Path) -> bytes:
+                    raw = read_bytes(path)
+                    if path == child / "cmdline" and raw.startswith(b"codex\0"):
+                        if change == "exec":
+                            _ = path.write_bytes(b"git\0status\0")
+                        elif change == "gone":
+                            (child / "stat").unlink(missing_ok=True)
+                    return raw
 
                 def again(processes: list[dict[str, object]] | None = fresh) -> dict[str, object]:
                     reads.append(1)
@@ -5297,7 +5414,7 @@ class HerdrTests(unittest.TestCase):
                 info = herdr._PaneProcessInfo(  # pyright: ignore[reportPrivateUsage]
                     {"shell_pid": shell, "foreground_process_group_id": leader, "foreground_processes": reported},
                     again)
-                with patch.object(herdr, "_PLATFORM", "linux"):
+                with (patch.object(herdr, "_PLATFORM", "linux"), patch.object(Path, "read_bytes", read_process_file)):
                     self.assertEqual(herdr.foreground_pane_owner(info),
                                      herdr.ProvedCodexForeground(leader, command, None, descendants))
                 self.assertEqual(len(reads), 1 if read_again else 0)
@@ -5379,6 +5496,7 @@ class HerdrTests(unittest.TestCase):
                  f"herdr fixture:w1:p1 tab w1:t1: pane evidence is unknown: {unavailable}; row placement retained\n")):
             info = {"process_info": {"shell_pid": 992000, "foreground_process_group_id": 992001,
                                     "foreground_processes": [{"pid": 992001, "argv": [agent]}]}}
+            foreground_test_support.write_reply_argv(self.proc, info)
             with (self.subTest(agent=agent, case=case),
                   patch.dict(os.environ, {"NOTIFIER_SESSIONS_DIR": str(registry)}),
                   patch.object(client, "result", return_value=info),
@@ -5490,6 +5608,13 @@ class HerdrTests(unittest.TestCase):
 
 
     def configure(self, arguments: list[str], stdout: str = "", code: int = 0, stderr: str = "") -> None:
+        if arguments[2:4] == ["pane", "process-info"] and stdout and code == 0:
+            try:
+                result = herdr.decode_object(stdout, "fixture reply").get("result")
+            except herdr_types.HerdrFailure:
+                result = None
+            if isinstance(result, dict):
+                foreground_test_support.write_reply_argv(self.proc, cast(dict[str, object], result), only_missing=True)
         self.responses[" ".join(arguments)] = {"stdout": stdout, "code": code, "stderr": stderr}
         _ = self.responses_path.write_text(json.dumps(self.responses))
 
@@ -5541,8 +5666,8 @@ class HerdrTests(unittest.TestCase):
 
     def process(self, pid: int, parent: int, arguments: list[str], environment: dict[str, str]) -> Path:
         process = self.proc / str(pid)
-        process.mkdir()
-        _ = process.joinpath("stat").write_text(f"{pid} (fixture with ) parenthesis) S {parent} 0 0\n")
+        process.mkdir(exist_ok=True)
+        _ = process.joinpath("stat").write_text(f"{pid} (fixture with ) parenthesis) S {parent} " + "0 " * 17 + "1\n")
         _ = process.joinpath("cmdline").write_bytes("\0".join([*arguments, ""]).encode())
         _ = process.joinpath("environ").write_bytes("\0".join([*(f"{key}={value}" for key, value in environment.items()), ""]).encode())
         process.joinpath("cwd").symlink_to(self.root)
@@ -5890,6 +6015,7 @@ class HerdrTests(unittest.TestCase):
         _ = shutil.copy2(Path(herdr.__file__).with_name("place.py"), isolated / "place.py")
         _ = shutil.copy2(Path(herdr.__file__).with_name("herdr_types.py"), isolated / "herdr_types.py")
         _ = shutil.copy2(Path(herdr.__file__).with_name("pane_launch.py"), isolated / "pane_launch.py")
+        _ = shutil.copy2(Path(herdr.__file__).with_name("pane_env.py"), isolated / "pane_env.py")
         _ = shutil.copy2(Path(herdr.__file__).with_name("launch_records.py"), isolated / "launch_records.py")
         _ = shutil.copy2(Path(herdr.__file__).with_name("message_proof.py"), isolated / "message_proof.py")
         message = isolated.parent / "message"
@@ -7304,10 +7430,11 @@ class HerdrTests(unittest.TestCase):
         _ = (task / "children").write_text("")
 
     def startup_observation(self, arguments: list[str]) -> str:
+        pid = 10 if arguments == ["zsh"] else 11
+        foreground_test_support.write_argv(self.proc, pid, arguments)
         return json.dumps({"result": {"process_info": {
-            "shell_pid": 10, "foreground_process_group_id": 10 if arguments == ["zsh"] else 11,
-            "foreground_processes": [{"pid": 10 if arguments == ["zsh"] else 11,
-                                      "name": arguments[0], "argv": arguments}],
+            "shell_pid": 10, "foreground_process_group_id": pid,
+            "foreground_processes": [{"pid": pid, "name": arguments[0], "argv": arguments}],
         }}})
 
     def startup_watch(self, clock: StartupClock, ready_after: float, on_wait: Callable[[], None],
@@ -8640,6 +8767,8 @@ class HerdrTests(unittest.TestCase):
 
     def test_read_sources_formats_keys_and_close(self) -> None:
         client = self.herdr
+        foreground_test_support.write_argv(self.proc, 998042, ["bash"])
+        foreground_test_support.write_argv(self.proc, 998043, ["claude"])
         with (patch.object(client, "panes", return_value=[{
                   "pane_id": "pane-1", "workspace_id": "w1", "session_id": None, "terminal_id": "terminal-1"}]),
               patch.object(client, "result", side_effect=[{"process_info": {
@@ -8988,8 +9117,9 @@ class RowTabsHerdr(LayoutHerdr):
 
     @override
     def scan_row_panes(self, record: staff.StaffSnapshot,
-                       panes: list[dict[str, object]]) -> herdr.RowPaneScan:
-        scan = super().scan_row_panes(record, panes)
+                       panes: list[dict[str, object]], *,
+                       launches: Mapping[str, pane_launch.PaneLaunch] | None = None) -> herdr.RowPaneScan:
+        scan = super().scan_row_panes(record, panes, launches=launches)
         self.scans.append(scan)
         return scan
 
@@ -9039,6 +9169,7 @@ class RowTabsHerdr(LayoutHerdr):
             process: dict[str, object] = {"pid": pid, "name": "claude"}
             if pane["pane_id"] not in self.missing_argv:
                 process["argv"] = ["claude"]
+                foreground_test_support.write_argv(herdr.proc_root(), pid, ["claude"], only_missing=True)
             return {"process_info": {"shell_pid": 990000 + self.tabs.index(pane),
                 "foreground_process_group_id": pid, "foreground_processes": [process]}}
         if arguments[:2] == ("pane", "move") and "--tab" in arguments:
@@ -9289,6 +9420,7 @@ class RowTabTests(StaffTestCase):
                   patch.object(self.client, "result", side_effect=supervised) as reads,
                   herdr.pane_evidence_run(), redirect_stderr(io.StringIO()) as errors):
                 self.client.missing_argv = {"p0"}
+                (process / "cmdline").unlink(missing_ok=True)
                 _ = uptime.write_text("101.0 0.0\n")
                 starting = self.client.scan_row_panes(record, [pane])
                 self.assertEqual(starting.found, {})
@@ -9299,7 +9431,8 @@ class RowTabTests(StaffTestCase):
                 if arguments_arrive:
                     def current(*arguments: str, deadline: float = math.inf) -> dict[str, object]:
                         reply = supervised(*arguments, deadline=deadline)
-                        self.client.missing_argv.clear()
+                        if reads.call_count == 4:
+                            foreground_test_support.write_argv(proc, 991000, ["claude"])
                         return reply
 
                     reads.side_effect = current
@@ -9313,7 +9446,7 @@ class RowTabTests(StaffTestCase):
                     self.assertEqual(errors.getvalue(), "")
                 else:
                     self.assertEqual(observed.found, {})
-                    reason = "agent argv is unavailable: herdr omitted it; /proc read ENOENT"
+                    reason = "agent argv is unavailable: /proc read ENOENT"
                     self.assertEqual(observed.unknown, [
                         herdr.UnknownPane("p0", "t0", reason)])
                     self.assertEqual(errors.getvalue(),
@@ -9355,11 +9488,14 @@ class RowTabTests(StaffTestCase):
         native = herdr.NativeAgentProcess(herdr.PaneSessionReport(current), "fixture-start", {})
         for program, script in (("node", "/opt/@openai/codex/bin/codex.js"), ("nodejs", "")):
             with self.subTest(program=program):
-                first: dict[str, object] = {"pid": pid, "name": program}
-                second = {**first, "argv": [program, script]} if script else first
-                replies = [{"process_info": {"shell_pid": 990002, "foreground_process_group_id": pid,
-                            "foreground_processes": [process]}} for process in (first, second)]
-                with (patch.object(self.client, "result", side_effect=replies) as reads,
+                (self.root / "proc" / str(pid) / "cmdline").unlink(missing_ok=True)
+                def reply(*_arguments: str) -> dict[str, object]:
+                    if script and reads.call_count == 2:
+                        foreground_test_support.write_argv(self.root / "proc", pid, [program, script])
+                    return {"process_info": {"shell_pid": 990002, "foreground_process_group_id": pid,
+                                             "foreground_processes": [{"pid": pid, "name": program}]}}
+
+                with (patch.object(self.client, "result", side_effect=reply) as reads,
                       patch.object(herdr, "native_process", return_value=native) as read_native,
                       redirect_stderr(io.StringIO()) as errors):
                     scan = self.client.scan_row_panes(staff.snapshot(), [pane])
@@ -9391,6 +9527,7 @@ class RowTabTests(StaffTestCase):
         owner = {"pid": leader, "name": "codex", "argv": ["codex"]}
         proc = self.root / "proc"
         fake_unit_host.process(os.environ, child, leader, [], {})
+        foreground_test_support.write_argv(proc, leader, ["codex"])
         state = proc / str(child) / "stat"
         _ = (proc / "uptime").write_text("101.0 0.0\n")
 
@@ -9403,10 +9540,13 @@ class RowTabTests(StaffTestCase):
         for fresh, start in ((second, 100), (second, 101), (first, 100)):
             with self.subTest(fresh=fresh, start=start):
                 _ = state.write_text(before + str(100 * ticks))
+                foreground_test_support.write_argv(proc, child, [])
                 def reads(*_arguments: str) -> dict[str, object]:
                     if queries.call_count == 1:
                         return reply(first)
                     _ = state.write_text(before + str(start * ticks))
+                    if fresh is second:
+                        foreground_test_support.write_argv(proc, child, ["tool"])
                     return reply(fresh)
                 with (patch.object(self.client, "result", side_effect=reads) as queries,
                       patch.object(herdr, "native_process", return_value=native) as read_native,
@@ -9723,6 +9863,8 @@ class RowTabTests(StaffTestCase):
                 self.client.tabs[0]["session_id"] = self.rows["parent" if foreign else "unit"].current_session
                 self.client.unknown = set() if missing_argv else {"p0"}
                 self.client.missing_argv = {"p0"} if missing_argv else set()
+                if missing_argv:
+                    (self.root / "proc/991000/cmdline").unlink(missing_ok=True)
                 for _attempt in range(2):
                     with redirect_stderr(io.StringIO()) as errors:
                         self.assertTrue(self.client.move_row_tabs(self.rows["unit"].id))
@@ -10501,8 +10643,11 @@ class PaneSessionsTests(unittest.TestCase):
 
     def session(self, *processes: dict[str, object]) -> herdr.ClaudePaneSession:
         observed = herdr.NativeAgentProcess(herdr.EnvironmentThread("recorded-id"), "fixture-start", {})
-        with patch.object(herdr, "native_process", return_value=observed):
-            session = herdr._pane_session({"foreground_processes": list(processes)}, {"pane_id": "w1:p1"})  # pyright: ignore[reportPrivateUsage]
+        info: dict[str, object] = {"foreground_processes": list(processes)}
+        with (tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"HERDR_PROC": directory}),
+              patch.object(herdr, "native_process", return_value=observed)):
+            foreground_test_support.write_reply_argv(Path(directory), info)
+            session = herdr._pane_session(info, {"pane_id": "w1:p1"})  # pyright: ignore[reportPrivateUsage]
         assert isinstance(session, herdr.ClaudePaneSession)
         return session
 

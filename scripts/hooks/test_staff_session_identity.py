@@ -21,7 +21,7 @@ from scripts.message import review_hold, sessions
 from scripts.production import staff
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
 from scripts.statusline import adhoc_items
-from scripts.herdr import herdr, pane_launch
+from scripts.herdr import pane_launch
 from scripts.herdr.test_herdr import ClaudeForegroundSocket
 from scripts.agents import pane_record, remote
 
@@ -82,7 +82,7 @@ class StaffSessionIdentityTests(StaffTestCase):
         proof = ClaudeForegroundSocket(self.fixture.environment["HERDR_SESSION"],
                                       self.fixture.environment["HERDR_PANE_ID"], pid)
         with (mock.patch.dict(os.environ, self.fixture.environment),
-              mock.patch.object(herdr, "session_socket_request", side_effect=proof.request),
+              proof.installed(self.root / "clear-processes"),
               mock.patch("sys.stdin", io.StringIO(json.dumps(self.fixture.payload))),
               mock.patch.object(pane_record, "process_arguments", return_value=["claude"]),
               mock.patch.object(os, "getppid", return_value=pid),

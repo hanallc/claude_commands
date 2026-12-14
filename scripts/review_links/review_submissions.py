@@ -1640,9 +1640,11 @@ class PendingInitialDelivery:
     evidence_origin: str
 
 
-def pending_initial_deliveries(root: Path) -> Iterator[PendingInitialDelivery]:
+def pending_initial_deliveries(root: Path, *, stopping: Callable[[], bool] = lambda: False) -> Iterator[PendingInitialDelivery]:
     """Read the first messages that have no durable claim yet."""
     for path in _attachment_root(root).glob("*/first-message.json"):
+        if stopping():
+            return
         try:
             fields = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
             kind = read_kind(fields["kind"])
@@ -2061,7 +2063,7 @@ def _file(kind: SubmissionKind, recipient: staff.StaffRow, title: str, words: st
             return proposal_issue.file_review_proposal(folder, recipient.id, title, words, why, details,
                                                        before_write=before_write)
         case SubmissionKind.BUG | SubmissionKind.INVESTIGATION:
-            return investigation.file(recipient.id, title, words, waiting_why=why,
+            return investigation.write_record(recipient.id, title, words, waiting_why=why,
                                       kind=investigation.InvestigationKind(kind.value), submission=details,
                                       before_write=before_write)
 
@@ -2310,9 +2312,12 @@ def deliver_list_notices(root: Path, draft_id: new_item_dialog.ScheduledDraftId,
                 still_unrouted=lambda: True, instruction=f"Pass the notice on to {notice.recipient}.")
 
 
-def pending_scheduled_notices(root: Path) -> Iterator[new_item_dialog.ScheduledDraftId]:
+def pending_scheduled_notices(root: Path, *,
+                              stopping: Callable[[], bool] = lambda: False) -> Iterator[new_item_dialog.ScheduledDraftId]:
     """Find published Scheduled receipts after a restart."""
     for receipt in _attachment_root(root).glob("s1-*/receipt.json"):
+        if stopping():
+            return
         draft = receipt.parent.name
         if new_item_dialog.SCHEDULED_DRAFT_ID.fullmatch(draft) is not None:
             try:
@@ -2929,11 +2934,13 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
                     author = initial_delivery.author
                     route = _plan_producer_filing(PendingProducerFiling(
                         member.id, recipient.id, unit, source, author.id if isinstance(author, staff.StaffRow) else author), current)
-            elif list_page_request and isinstance(initial_delivery, InitialDelivery):
+            elif isinstance(initial_delivery, InitialDelivery) and (list_page_request or kind is SubmissionKind.PROPOSAL):
                 author = initial_delivery.author
                 route = _plan_list_filing(PendingSelectedFiling(
                     initial_delivery.list_assignee, author.id if isinstance(author, staff.StaffRow) else author),
                     recipient, current, notice)
+            if kind is SubmissionKind.PROPOSAL and isinstance(route, ListFilingUnavailable):
+                raise SubmissionError(f"Cannot file the Proposal on the List: {route.reason}")
             pending_file = folder / "pending.json"
             images = tuple(upload.reference for upload in uploads)
             proof = reply_tokens.mint()
@@ -3050,9 +3057,12 @@ def scoped_submission(scoped: ScopedSubmissionKey, *, members: staff.StaffSnapsh
         yield located
 
 
-def committed_page_captures() -> Iterator[tuple[ScopedSubmissionKey, new_item_dialog.DeferredCaptureIntent, bool]]:
+def committed_page_captures(*, stopping: Callable[[], bool] = lambda: False
+                            ) -> Iterator[tuple[ScopedSubmissionKey, new_item_dialog.DeferredCaptureIntent, bool]]:
     """Read capture intents from the native items named by receipt hints."""
     for folder in _attachment_root().glob("*"):
+        if stopping():
+            return
         if not folder.name.startswith(("r2-", "r4-", "r5-", "r6-")) or not folder.is_dir():
             continue
         try:

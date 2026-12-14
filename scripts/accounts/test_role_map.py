@@ -27,7 +27,7 @@ from scripts.accounts import accounts, moves, next_moves, refusal_watch, role_ma
 from scripts.accounts.nix_env_fake import fake_nix_loader, imports_with_nix_loader
 from scripts.agents import member_account
 from scripts.agents.test_support import write_machine_config
-from scripts.lib import atomic_file, conf, limit_stops
+from scripts.lib import atomic_file, conf, limit_stops, peer_reach
 from scripts.lib.file_lock import LockAvailability, probe_existing_exclusive
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
@@ -231,7 +231,7 @@ class RoleMapTests(unittest.TestCase):
         cast(Mock, process.__enter__).return_value = process
 
         def launch(command: tuple[str, ...], *, stdin: int, **_options: object) -> MagicMock:
-            self.assertEqual(command[:7], ("ssh", "-o", "BatchMode=yes", "-T", "-S", "none", "mac"))
+            self.assertEqual(list(command[:9]), ["ssh", *peer_reach.ssh_options(), "-T", "-S", "none", "mac"])
             descriptors.append(stdin)
             os.set_blocking(stdin, False)
             return process

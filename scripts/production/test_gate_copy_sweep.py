@@ -15,7 +15,7 @@ from typing import NoReturn, cast, override
 import unittest
 from unittest import mock
 
-from scripts.build_queue import admission_records
+from scripts.build_queue import admission_records, placement
 from scripts.copies import copies
 from scripts.lib import scratch, waits
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
@@ -89,7 +89,7 @@ class NightlyCopySweepTests(unittest.TestCase):
                     self.assertEqual(gate.main(arguments), expected_status)
                     if expected_status == 0:
                         take.assert_called_once_with(expected_unit, Path(checkout).resolve(),
-                            copies.CommittedSource("fixture-commit"), step="test-nightly")
+                            copies.CommittedSource("fixture-commit"), step="test-nightly", hold_command=True)
                     else:
                         git.assert_not_called()
                         take.assert_not_called()
@@ -190,18 +190,22 @@ class NightlyCopySweepTests(unittest.TestCase):
 
     @contextmanager
     def sweep_alerts(self) -> Generator[list[str]]:
+        from scripts.production.staff_test_support import duty_holder_fixture
+
+        holder = duty_holder_fixture(staff.Duty.BUILD_FOLDER_SWEEP_ALERTS)
         notices: list[str] = []
 
         def send(argv: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
             self.assertTrue(argv[1].endswith("send.py"))
-            self.assertEqual(list(argv[2:]), ["--to", "builds", "--from", "nightly"])
+            self.assertEqual(list(argv[2:]), ["--to", f"staff:{holder.id}", "--from", "nightly"])
             self.assertIs(options["check"], True)
             detail = options["input"]
             assert isinstance(detail, str)
             notices.append(detail)
             return subprocess.CompletedProcess(argv, 0, "", "")
 
-        with mock.patch.object(subprocess, "run", side_effect=send):
+        with (mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((holder,))),
+              mock.patch.object(subprocess, "run", side_effect=send)):
             yield notices
 
     def test_local_sweep_failure_reports_once_and_keeps_the_nightly_result(self) -> None:
@@ -302,6 +306,7 @@ class NightlyCopySweepTests(unittest.TestCase):
                                         side_effect=GateRefused("gate failed") if stage == "copy" else None),
                       start_child,
                       mock.patch.object(gate, "nightly_owner", return_value="fixture"),
+                      mock.patch.object(gate, "gate_placement_targets", return_value=placement.GateTargets((), ())),
                       mock.patch.object(gate, "gate_suite_target", side_effect=place),
                       mock.patch.object(nightly_run, "tell_not_run", side_effect=notice) as sent,
                       mock.patch.object(folder_sweep, "main", side_effect=local),

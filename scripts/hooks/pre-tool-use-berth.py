@@ -30,6 +30,9 @@ engine's own edit hook lets those edits through, because ledger loss fails open.
 answer, a missing engine or a timeout refuses the edit with the engine's reason: an unchecked
 edit can collide with a foreign reservation, where a refused one only costs the worker a retry.
 
+The check itself is `berth_edit_check.check_edit`, which `post-tool-use-berth.py` also calls for the
+files that a shell command changed.
+
 Codex accepts only a refusal from a PreToolUse hook: an allow is an exit 0 with no output.
 """
 from __future__ import annotations
@@ -41,28 +44,11 @@ except FileNotFoundError:
 import json
 import os
 import sys
-from pathlib import Path
 from typing import cast
 
 from scripts.direct import phase_reservation  # noqa: E402
-from scripts.lib import unit_runs  # noqa: E402
-
-
-def _seat_session_dir() -> Path | None:
-    """Read the worker's run from its environment, then the director's staff row."""
-    session_id = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
-    if not session_id and os.environ.get(phase_reservation.BOUND_PHASE_ENVIRONMENT) != "1":
-        return None
-    board = unit_runs.environ("RUN_DIR")
-    if board and Path(board).is_dir():
-        return Path(board)
-    if not session_id:
-        return None
-    try:
-        run = unit_runs.open_run(session_id)
-    except (OSError, UnicodeError):
-        return None
-    return run if run is not None and run.is_dir() else None
+from scripts.hooks import berth_edit_check  # noqa: E402
+from scripts.lib.berth_bound import BOUND_PHASE_ENVIRONMENT  # noqa: E402
 
 
 def _refuse(reason: str) -> int:
@@ -95,77 +81,20 @@ def decide(raw: str) -> int:
     tool_input = fields.get("tool_input")
     inputs = cast(dict[str, object], tool_input) if isinstance(tool_input, dict) else {}
     cwd = fields.get("cwd")
-    bound = os.environ.get(phase_reservation.BOUND_PHASE_ENVIRONMENT) == "1"
     tool = fields.get("tool_name")
     if not isinstance(cwd, str):
         return 0
     if tool == "apply_patch" and isinstance(patch := inputs.get("command"), str):
         paths = phase_reservation.patch_paths(patch)
-    elif bound and tool in ("Edit", "Write", "NotebookEdit"):
+    elif os.environ.get(BOUND_PHASE_ENVIRONMENT) == "1" and tool in ("Edit", "Write", "NotebookEdit"):
         path = inputs.get("notebook_path" if tool == "NotebookEdit" else "file_path")
         if not isinstance(path, str) or not path:
             return _refuse("the edit has no path")
         paths = [path]
     else:
         return 0
-    session_dir = _seat_session_dir()
-    held = os.environ.get("HELD_DESIGN_ID", "")
-    if held:
-        # Only a held design needs this import, and it is the largest one of the hook.
-        from scripts.astra import design_roles
-        try:
-            binding = design_roles.check_patch(held, int(os.environ.get("DESIGN_BINDING_GENERATION", "0")), Path(cwd), paths)
-            session_dir = Path(binding.run_directory)
-        except (OSError, ValueError) as error:
-            return _refuse(str(error))
-    if session_dir is None:
-        return _refuse("the Berth run is missing") if bound else 0
-    if not paths:
-        return 0
-    root = phase_reservation.repository_root(Path(cwd))
-    scopes = phase_reservation.repository_paths(root, Path(cwd), paths) if root is not None else []
-    if root is None or not scopes:
-        return 0
-    session_id = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
-    if bound:
-        payload_session = fields.get("session_id")
-        session_id = payload_session if isinstance(payload_session, str) else os.environ.get("CODEX_THREAD_ID", session_id)
-    try:
-        phases = phase_reservation.open_phases(session_dir)
-    except ValueError:
-        # An unreadable recorder state gives no recorder list; check as before the recorder listed phases.
-        phases = phase_reservation.held_phases(session_dir)
-    try:
-        phases = phase_reservation.enrolled_phases(phases, root, session_id)
-    except phase_reservation.StateRefused as error:
-        return _refuse(str(error))
-    missing = phase_reservation.missing_record_phases(phases, scopes, root)
-    if missing:
-        commands = "; ".join(phase_reservation.repair_command(session_dir, phase.phase, root) for phase in missing)
-        return _refuse(f"phase reservation record missing; restore it from berth's ledger: {commands}.")
-    attribution = phase_reservation.attribute(phases, scopes, root)
-    if isinstance(attribution, phase_reservation.Attribution) and attribution.refused:
-        return _refuse(phase_reservation.refusal_reason(phases, attribution.refused))
-    groups = list(attribution.by_phase.items()) if isinstance(attribution, phase_reservation.Attribution) else [(None, scopes)]
-    for phase, phase_scopes in groups:
-        if phase is None and not bound:
-            answer = phase_reservation.check(root, phase_scopes, session_id)
-        else:
-            try:
-                if phase is None:
-                    key = phase_reservation.phase_berth_session(session_dir, session_id)
-                    answer = phase_reservation.check(root, phase_scopes, key)
-                else:
-                    answer = phase_reservation.check_phase_edit(root, phase_scopes, session_id, phase, phases)
-            except (OSError, phase_reservation.StateRefused) as error:
-                return _refuse(str(error))
-        if bound and not held and answer.status == phase_reservation.UNCONFIGURED:
-            continue
-        if answer.status in phase_reservation.FAILS_OPEN:
-            return _refuse("binding reservation ledger is unreadable") if held or bound else 0
-        if answer.status != phase_reservation.CLEAR:
-            return _refuse(f"{answer.status}: {answer.message or 'no detail'}.")
-    return 0
+    reason = berth_edit_check.check_edit(fields, cwd, paths).reason
+    return _refuse(reason) if reason else 0
 
 
 def main() -> int:

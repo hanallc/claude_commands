@@ -10,12 +10,13 @@ except FileNotFoundError:
     pass
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
-from typing import Literal, cast
+from typing import cast
 
 from scripts.alerts import switch
 from scripts.build_queue import admission_records as records
@@ -25,6 +26,7 @@ from scripts.buildlog import store
 from scripts.lib import conf
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lint import memory_admit as gate
+from scripts.production import duty_alert, staff
 
 SENDER = "head-stall watch"
 # The Queue head stall, /build space low and /build space clear rows on the Alerts page (scripts/alerts/registry.py).
@@ -33,8 +35,7 @@ SPACE_LOW_ALERT = 56
 SPACE_CLEAR_ALERT = 57
 PROC = gate.PROC
 
-type AlertRecipient = Literal["builds", "bob"]
-ALERT_RECIPIENTS: tuple[AlertRecipient, ...] = ("builds", "bob")
+ALERT_DUTY = staff.Duty.BUILD_QUEUE_ALERTS
 
 
 @dataclass(frozen=True)
@@ -113,8 +114,8 @@ class SpaceAlert:
     """One low space period: when it began, its floor, and who got its alert and its clear line."""
     since: float
     floor_gib: int
-    alerted: dict[AlertRecipient, float]
-    cleared: dict[AlertRecipient, float]
+    alerted: dict[str, float]
+    cleared: dict[str, float]
 
 
 @dataclass(frozen=True)
@@ -132,23 +133,26 @@ def default_paths() -> StallPaths:
     return StallPaths(store.root() / "admission", store.root() / "head_stall.json")
 
 
-def last_admission(times: Path, settings: conf.ConfigRead) -> float:
-    """The newest admitted time of a step with memory need in the tail of queue_times.jsonl; 0 when none.
+@dataclass(frozen=True)
+class _TimesScan:
+    """How far the last pass read queue_times.jsonl, and the newest admission with memory need it found."""
+    inode: int
+    end: int
+    tail: int
+    admitted: float
+    admitted_line: int
 
-    The service admits gate jobs with zero need. These admissions free no memory for the head.
-    """
-    try:
-        with times.open("rb") as stream:
-            size = stream.seek(0, 2)
-            _ = stream.seek(max(0, size - settings.whole("head_stall.times_tail_bytes")))
-            lines = stream.read().decode(errors="replace").splitlines()
-    except OSError:
-        return 0.0
-    for line in reversed(lines):
-        if '"kind":"admitted"' not in line:
+
+def _newest_admission(data: bytes, start: int) -> tuple[float, int] | None:
+    position = len(data)
+    for line in reversed(data.split(b"\n")):
+        position -= len(line)
+        line_start = start + position
+        position -= 1
+        if b'"kind":"admitted"' not in line:
             continue
         try:
-            row = cast(object, json.loads(line))
+            row = cast(object, json.loads(line.decode(errors="replace")))
         except ValueError:
             continue
         if not isinstance(row, dict):
@@ -158,8 +162,65 @@ def last_admission(times: Path, settings: conf.ConfigRead) -> float:
             continue
         value, need = fields.get("admitted_at"), fields.get("need")
         if isinstance(value, (int, float)) and isinstance(need, int) and need > 0:
-            return float(value)
-    return 0.0
+            return float(value), line_start
+    return None
+
+
+def _saved_scan(path: Path) -> _TimesScan | None:
+    try:
+        row = cast(object, json.loads(path.read_text()))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(row, dict):
+        return None
+    fields = cast(dict[str, object], row)
+    inode, end, tail, admitted, line = (fields.get(key) for key in ("inode", "end", "tail", "admitted", "admitted_line"))
+    if not (type(inode) is int and type(end) is int and type(tail) is int and type(line) is int
+            and isinstance(admitted, (int, float))):
+        return None
+    return _TimesScan(inode, end, tail, float(admitted), line)
+
+
+def _times_scan_path(paths: StallPaths) -> Path:
+    return paths.state.with_name(paths.state.stem + "_times.json")
+
+
+def last_admission(times: Path, settings: conf.ConfigRead, saved: Path | None = None) -> float:
+    """The newest admitted time of a step with memory need in the tail of queue_times.jsonl; 0 when none.
+
+    The service admits gate jobs with zero need. These admissions free no memory for the head.
+    With a saved scan, read only the bytes added since the last pass. A new file or a shorter file is read again.
+    """
+    tail = settings.whole("head_stall.times_tail_bytes")
+    before = _saved_scan(saved) if saved is not None else None
+    try:
+        with times.open("rb") as stream:
+            info = os.fstat(stream.fileno())
+            size = info.st_size
+            window = max(0, size - tail)
+            if before is not None and (before.inode, before.tail) == (info.st_ino, tail) and before.end <= size:
+                start = max(before.end, window)
+            else:
+                before = None
+                start = window
+            _ = stream.seek(start)
+            data = stream.read(size - start)
+    except OSError:
+        return 0.0
+    found = _newest_admission(data, start)
+    if found is None and before is not None and before.admitted_line >= window:
+        found = (before.admitted, before.admitted_line)
+    admitted, line = found if found is not None else (0.0, 0)
+    if saved is not None:
+        # A cut last row is read again in the next pass.
+        end = start + data.rfind(b"\n") + 1 if b"\n" in data else start
+        after = _TimesScan(info.st_ino, end, tail, admitted, line)
+        if after != before:
+            try:
+                write_text_atomic(saved, json.dumps(asdict(after), separators=(",", ":")))
+            except OSError as error:
+                print(f"head-stall watch: queue times scan not saved: {error}", file=sys.stderr)
+    return admitted
 
 
 def _compiler_scan(running: tuple[records.RunningStep, ...]) -> CompilerScan:
@@ -251,7 +312,7 @@ def fresh_snapshot(paths: StallPaths, now: float, settings: conf.ConfigRead) -> 
 def stall_in(paths: StallPaths, snapshot: QueueSnapshot | None, now: float, settings: conf.ConfigRead) -> HeadStall | NoStall:
     if snapshot is None:
         return NoStall()
-    admitted = last_admission(paths.admission / "queue_times.jsonl", settings)
+    admitted = last_admission(paths.admission / "queue_times.jsonl", settings, _times_scan_path(paths))
     agents = gate.agents_memory() if not any(step.promise > 0 for step in snapshot.inputs.running) else None
     return find_stall(snapshot, admitted, now, settings.number("head_stall_alert_minutes") * 60, agents)
 
@@ -329,63 +390,39 @@ def _state_record(state: Path) -> dict[str, object]:
     return cast(dict[str, object], raw) if isinstance(raw, dict) else {}
 
 
-def _delivered_stalls(state: Path) -> dict[AlertRecipient, float | str]:
-    record = _state_record(state)
-    saved = record.get("alerted") if record else None
-    # An old key covers builds only. It cannot confirm delivery to bob.
-    values = cast(dict[str, object], saved) if isinstance(saved, dict) else {"builds": saved}
-    delivered: dict[AlertRecipient, float | str] = {}
-    for recipient in ALERT_RECIPIENTS:
-        value = values.get(recipient)
-        if isinstance(value, (int, float, str)) and not isinstance(value, bool):
-            delivered[recipient] = value
-    return delivered
-
-
-def _already_alerted(value: float | str, last_start: float) -> bool:
-    if isinstance(value, str):
-        # The previous key ended with the last start in whole seconds.
-        _, separator, second = value.rpartition(":")
-        return bool(separator) and second.isdecimal() and int(last_start) <= int(second)
-    return last_start <= value
-
-
 def send_alert(stall: HeadStall, state: Path, now: float, run: Callable[[list[str], str], bool]) -> None:
-    """Record each accepted alert before sending to the next recipient. A switched-off alert sends nothing."""
+    """Record the accepted alert for this stall."""
     if not switch.allowed(STALL_ALERT):
         return
-    delivered = _delivered_stalls(state)
     record = _state_record(state)
-    text = builds_text(stall)
-    write_errors: list[OSError] = []
-    for recipient in ALERT_RECIPIENTS:
-        if recipient in delivered and _already_alerted(delivered[recipient], stall.last_start):
-            continue
-        if run(_send_command(recipient, f"head-stall-{stall.last_start}"), text):
-            delivered[recipient] = stall.last_start
-            try:
-                record.update(alerted=delivered, at=now)
-                write_text_atomic(state, json.dumps(record) + "\n")
-            except OSError as error:
-                write_errors.append(error)
-    if write_errors:
-        raise write_errors[0]
+    delivered = _recipient_times(record.get("alerted"))
+    previous = delivered.get(ALERT_DUTY)
+    if previous is not None and stall.last_start <= previous:
+        return
+    if _send_alert(f"head-stall-{stall.last_start}", builds_text(stall), run):
+        record.update(alerted={ALERT_DUTY.value: stall.last_start}, at=now)
+        write_text_atomic(state, json.dumps(record) + "\n")
 
 
-def _send_command(recipient: AlertRecipient, key: str) -> list[str]:
+def _send_alert(key: str, text: str, run: Callable[[list[str], str], bool]) -> bool:
     from scripts.message.session_send import session_send_argv
 
-    command = session_send_argv(recipient, sender=SENDER, urgent=False)
+    try:
+        recipient = duty_alert.recipient(ALERT_DUTY)
+    except (OSError, ValueError) as error:
+        print(f"head-stall watch: cannot route the alert: {error}", file=sys.stderr)
+        return False
+    command = session_send_argv(recipient.address, sender=SENDER, urgent=False)
     command.extend(["--key", key])
-    return command
+    return run(command, recipient.message(text))
 
 
-def _recipient_times(value: object) -> dict[AlertRecipient, float]:
+def _recipient_times(value: object) -> dict[str, float]:
     if not isinstance(value, dict):
         return {}
     times = cast(dict[str, object], value)
-    return {recipient: float(time) for recipient in ALERT_RECIPIENTS
-            if isinstance(time := times.get(recipient), (int, float)) and not isinstance(time, bool)}
+    return {recipient: float(time) for recipient, time in times.items()
+            if isinstance(time, (int, float)) and not isinstance(time, bool)}
 
 
 def read_space_alert(record: dict[str, object]) -> SpaceAlert | NoSpaceAlert:
@@ -411,13 +448,9 @@ def _write_space_alert(state: Path, record: dict[str, object], saved: SpaceAlert
 
 def watch_space(hold: SpaceHold | NoSpaceHold, state: Path, now: float,
                 run: Callable[[list[str], str], bool]) -> None:
-    """Alert each recipient once when a low space period begins, and send one line when it ends.
-
-    Each accepted line is saved before the next send.
-    """
+    """Send one alert when a low space period begins and one line when it ends."""
     record = _state_record(state)
     before = read_space_alert(record)
-    due: list[AlertRecipient]
     if isinstance(hold, SpaceHold):
         # A clear line already sent ends that period, so a new hold starts a new one.
         if isinstance(before, SpaceAlert) and not before.cleared:
@@ -425,35 +458,17 @@ def watch_space(hold: SpaceHold | NoSpaceHold, state: Path, now: float,
         else:
             saved = SpaceAlert(now, hold.floor_gib, {}, {})
             _write_space_alert(state, record, saved)
-        due = [recipient for recipient in ALERT_RECIPIENTS if recipient not in saved.alerted]
-        text, key, sent = space_alert_text(hold), f"build-space-low-{saved.since}", saved.alerted
-    elif isinstance(before, SpaceAlert):
-        saved = before
-        due = [recipient for recipient in ALERT_RECIPIENTS if recipient in saved.alerted and recipient not in saved.cleared]
-        if not due:
-            # No recipient got the alert, so the period ends with no clear line.
-            _write_space_alert(state, record, NoSpaceAlert())
+        if ALERT_DUTY in saved.alerted or not switch.allowed(SPACE_LOW_ALERT):
             return
-        text, key, sent = space_clear_text(saved.floor_gib), f"build-space-clear-{saved.since}", saved.cleared
-    else:
-        return
-    if not switch.allowed(SPACE_LOW_ALERT if isinstance(hold, SpaceHold) else SPACE_CLEAR_ALERT):
-        # A low alert that is off records no recipient, so no clear line follows it.
-        # A clear line that is off ends the period now.
-        if isinstance(hold, NoSpaceHold):
+        if _send_alert(f"build-space-low-{saved.since}", space_alert_text(hold), run):
+            saved.alerted[ALERT_DUTY.value] = now
+            _write_space_alert(state, record, saved)
+    elif isinstance(before, SpaceAlert):
+        # Legacy records can have receipts for the previous recipients.
+        if (not before.alerted or set(before.cleared) >= set(before.alerted)
+                or not switch.allowed(SPACE_CLEAR_ALERT)
+                or _send_alert(f"build-space-clear-{before.since}", space_clear_text(before.floor_gib), run)):
             _write_space_alert(state, record, NoSpaceAlert())
-        return
-    write_errors: list[OSError] = []
-    for recipient in due:
-        if run(_send_command(recipient, key), text):
-            sent[recipient] = now
-            done = isinstance(hold, NoSpaceHold) and set(saved.cleared) >= set(saved.alerted)
-            try:
-                _write_space_alert(state, record, NoSpaceAlert() if done else saved)
-            except OSError as error:
-                write_errors.append(error)
-    if write_errors:
-        raise write_errors[0]
 
 
 def watch_once(paths: StallPaths, now: float, run: Callable[[list[str], str], bool] = _run) -> HeadStall | NoStall:

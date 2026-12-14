@@ -26,7 +26,7 @@ from typing import Literal, TextIO, cast, override
 from scripts.alerts import switch as alert_switch
 from scripts.build_queue import execution_identity
 from scripts.build_queue.placement import MAC_LINUX_NO_ANSWER
-from scripts.aws_target import cloud_gate, gate_dispatch, ledger as aws_ledger
+from scripts.aws_target import cloud_gate, cloud_gate_run, gate_dispatch, ledger as aws_ledger
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT_FLAG, DailyLimitScope
 from scripts.aws_target.gate_pin import NO_PIN, UNPINNED, Pinned, gate_pin
 from scripts.aws_target.ledger_test_support import account_fixture_path
@@ -41,10 +41,11 @@ from scripts.build_queue import snapshot_codec as codec
 from scripts.build_queue import cloud_progress, limits_view, memory_feed, progress_profile
 from scripts.build_queue.admission_jobs import StepJob
 from scripts.build_queue.admission_test_support import (
-    AdmissionFixture, FixedSystemReader, GIB, only_admitted,
+    AdmissionFixture, BUILD_QUEUE_ADDRESS, FixedSystemReader, GIB, only_admitted,
 )
 from scripts.buildlog import store
 from scripts.build_targets import build_targets, mac_linux, target_config
+from scripts.build_targets.gate_targets import AWS_FIRST_REASON
 from scripts.mac_test.claim_state import RepositoryScope, WholeMacScope
 from scripts.mac_test import claim_state, eligibility, mac_test, offload
 from scripts.agents import worker_lifecycle
@@ -58,7 +59,7 @@ from scripts.message.unit_labels import UnitLabels
 from scripts.lib import atomic_file, conf, free_space, process_start
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.build_queue.queue_fixture import write_memory_config, write_process
-from scripts.build_queue.placement_test_support import adopt_assignment, ALLOWED_HOST, assignment_for, authorize_mac, aws_gate_request, confirm_scaler_absent, consume_guest_permission, consume_permission, coordinator_holder, dispatch_probe_pending, FIXTURE_GUEST_ROUTE, FIXTURE_MAC_SCOPE, guest_gate, HANA_REPOSITORY, local_candidate, local_cargo_request, mac_claim_request, mac_linux_and_natedev_request, mac_linux_candidate, mac_linux_fixture, mac_outage_report, ManualEvidenceWorker, placement_request, PlacementFixture, publish_candidate, read_aws_gate_evidence, register_scaler, scaler_gate_request, scaler_launch, scoped_cargo_request, SUBMITTING_SESSION, with_cargo_folder, write_guest_launch, write_guest_no_start_proof, write_guest_proof
+from scripts.build_queue.placement_test_support import adopt_assignment, ALLOWED_HOST, assignment_for, authorize_mac, aws_gate_request, confirm_scaler_absent, consume_guest_permission, consume_permission, coordinator_holder, dispatch_probe_pending, FIXTURE_GUEST_ROUTE, FIXTURE_MAC_SCOPE, guest_gate, HANA_REPOSITORY, local_candidate, local_cargo_request, mac_claim_request, mac_linux_and_natedev_request, mac_linux_candidate, mac_linux_fixture, mac_outage_report, ManualEvidenceWorker, placement_request, PlacementFixture, publish_candidate, read_aws_gate_evidence, register_scaler, scaler_gate_request, scaler_launch, scoped_cargo_request, SUBMITTING_SESSION, with_cargo_folder, with_route_fields, write_guest_launch, write_guest_no_start_proof, write_guest_proof
 from scripts.build_queue.test_snapshot_codec import OLDER_CLIENTS, pinned_snapshot_reader
 from scripts.build_targets.target_config import ANY_ELIGIBLE_TARGET, LOCAL_CALLER, PinnedTarget, mac_linux_end_proof_journal
 from scripts.message.session_send_test_support import forbid_real_sender
@@ -670,52 +671,112 @@ class AwsGatePlacementTests(unittest.TestCase):
                 assert isinstance(held.eligibility, placement.TemporaryExclusion), held
                 self.assertIn("daily_limit", held.eligibility.reason)
 
-    def test_natedev_waits_for_the_first_aws_answer_up_to_the_aws_call_limit(self) -> None:
-        """claude-aws comes before natedev, so a free natedev waits while the AWS reading or spending answer is due."""
+    def test_gate_without_target_metadata_gets_the_aws_first_hold(self) -> None:
         for pending in ("reading", "spending"):
-            for answer in ("aws", "limit"):
-                with self.subTest(pending=pending, answer=answer), PlacementFixture() as fixture, mock.patch.dict(
-                        os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")}):
-                    fixture.configure_cloud_lanes(2)
-                    reader = ManualSpendingReader()
-                    fixture.server.scaler_reader = reader
-                    request = aws_gate_request(fixture)
-                    _ = write_config_fixture(fixture.root / "cloud_gate.conf", "# range: 1..\napi_timeout_s=30\n")
-                    scaler, = request.constraints.candidates
-                    local = local_candidate(fixture)
-                    request = replace(request, route=ANY_ELIGIBLE_TARGET,
-                                      constraints=replace(request.constraints, candidates=(scaler, local)))
-                    if pending == "spending":
-                        _ = read_aws_gate_evidence(fixture, request)
+            with (self.subTest(pending=pending), PlacementFixture() as fixture, mock.patch.dict(
+                    os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")})):
+                fixture.configure_cloud_lanes(2)
+                fixture.server.scaler_reader = ManualSpendingReader()
+                request = aws_gate_request(fixture)
+                local = local_candidate(fixture)
+                request = replace(request, route=ANY_ELIGIBLE_TARGET, constraints=replace(
+                    request.constraints, candidates=(*request.constraints.candidates, local)))
+                if pending == "spending":
+                    _ = read_aws_gate_evidence(fixture, request)
+                reply, = fixture.server.handle_request(request)
+                assert isinstance(reply, wire.PlacementWait), reply
+                self.assertIn(placement.CandidateEligibility(local.destination,
+                    placement.TemporaryExclusion(AWS_FIRST_REASON)), reply.eligibility)
 
-                    waiting, = fixture.server.handle_request(request)
-                    self.assertIsInstance(waiting, wire.PlacementWait)
-                    fixture.clock.advance(29)
-                    _ = fixture.run_pass()
-                    self.assertEqual(fixture.server.current_assignments, {})
-                    self.assertNotIn(request.episode, fixture.server.reservations)
-                    view, = fixture.server.handle_request(wire.ViewRequest())
-                    assert isinstance(view, wire.ViewReply), view
-                    row = next(row for row in view.reading.view.waiting if row.pid == request.owner.pid)
-                    self.assertIn("natedev: waiting for the claude-aws answer",
-                                  memory_feed.waiting_candidate_reasons(row))
+    def test_aws_first_holds_only_the_gate_without_asked_machines(self) -> None:
+        for named in (False, True):
+            with (self.subTest(named=named), PlacementFixture() as fixture,
+                  mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")})):
+                request = aws_gate_request(fixture)
+                local = local_candidate(fixture)
+                names = (local.destination.target,)
+                selection = placement.GateTargets(names, (), caller_supplied=True) if named else None
+                request = replace(request, route=PinnedTarget(local.destination.target),
+                    profile=replace(request.profile, repo="claude_commands"),
+                    identity=replace(request.identity, gate_targets=selection,
+                                     asked=wire.AskedMachines(names) if named else wire.NO_ASKED_MACHINE),
+                    constraints=replace(request.constraints, candidates=(local,)))
+                reply, = fixture.server.handle_request(request)
+                if not named:
+                    assert isinstance(reply, wire.PlacementWait), reply
+                    self.assertEqual(reply.eligibility, (placement.CandidateEligibility(local.destination,
+                        placement.TemporaryExclusion(AWS_FIRST_REASON)),))
+                    _ = write_config_fixture(fixture.root / "build_targets.conf", "enabled.claude-aws=off\n")
+                    reply, = fixture.server.handle_request(request)
+                assert isinstance(reply, wire.LocalPlacementGranted), reply
+                self.assertEqual(reply.assignment.destination, local.destination)
 
-                    if answer == "aws":
-                        if pending == "reading":
-                            _ = read_aws_gate_evidence(fixture, request)
-                            _ = fixture.run_pass()
-                        _, check = reader.checks[-1]
-                        check.set_result(ALLOWED_HOST)
-                        expected = scaler.destination
-                    else:
-                        fixture.clock.advance(1)
-                        expected = local.destination
-                    _ = fixture.run_pass()
-                    key = fixture.server.current_assignments[request.episode]
-                    self.assertEqual(fixture.server.assignments[key].assignment.destination, expected)
+    def test_an_aws_grant_records_aws_first_when_natedev_is_low_on_memory(self) -> None:
+        with (PlacementFixture() as fixture,
+              mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")})):
+            _ = only_admitted(fixture.server.handle_request(fixture.request(need=GIB)))
+            fixture.allow_next_start()
+            fixture.free(2 * GIB)
+            request = aws_gate_request(fixture)
+            local = local_candidate(fixture)
+            targets = placement.GateTargets(("claude-aws", "natedev"), ())
+            request = replace(request, route=ANY_ELIGIBLE_TARGET,
+                identity=replace(request.identity, gate_targets=targets),
+                constraints=replace(request.constraints, candidates=(*request.constraints.candidates, local)))
+            _ = read_aws_gate_evidence(fixture, request)
+            assignment = assignment_for(fixture, request)
+            self.assertEqual(assignment.destination.target, "claude-aws")
+            fixture.restart()
+            saved = fixture.server.assignments[fixture.server.current_assignments[request.episode]]
+            reasons = memory_feed.gate_target_reasons(targets, saved.placement_candidates, targets.names,
+                                                      running=assignment.destination.target)
+            self.assertIn(f"natedev: {AWS_FIRST_REASON}", reasons)
+
+    def test_an_aws_grant_records_aws_first_when_the_guest_is_busy(self) -> None:
+        with (PlacementFixture() as fixture,
+              mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")})):
+            _ = mac_linux_fixture(fixture)
+            request = aws_gate_request(fixture)
+            _ = write_config_fixture(fixture.root / "build_targets.conf", "targets=claude-aws,mac-linux,natedev\n")
+            guest = mac_linux_candidate()
+            first = placement_request(fixture)
+            first = replace(first, constraints=replace(first.constraints, candidates=(guest,)))
+            targets = placement.GateTargets(("claude-aws", "mac-linux"), ())
+            request = replace(request, route=ANY_ELIGIBLE_TARGET, since=first.since + 0.01,
+                identity=replace(request.identity, gate_targets=targets),
+                constraints=replace(request.constraints, candidates=(*request.constraints.candidates, guest)))
+            for step in (first, request):
+                waiting, = fixture.server.handle_request(step)
+                self.assertIsInstance(waiting, wire.PlacementWait)
+            _ = publish_candidate(fixture, first)
+            _ = publish_candidate(fixture, replace(request, constraints=replace(request.constraints, candidates=(guest,))))
+            _ = read_aws_gate_evidence(fixture, request)
+            _ = fixture.run_pass()
+            first_saved = fixture.server.assignments[fixture.server.current_assignments[first.episode]]
+            saved = fixture.server.assignments[fixture.server.current_assignments[request.episode]]
+            self.assertEqual(first_saved.assignment.destination, guest.destination)
+            self.assertEqual(saved.assignment.destination.target, "claude-aws")
+            reasons = memory_feed.gate_target_reasons(targets, saved.placement_candidates, targets.names,
+                                                       running=saved.assignment.destination.target)
+            self.assertIn(f"mac-linux: {AWS_FIRST_REASON}", reasons)
+
+    def test_the_aws_daily_limit_keeps_a_default_gate_waiting(self) -> None:
+        with (PlacementFixture() as fixture,
+              mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")})):
+            request = aws_gate_request(fixture, daily_room=False)
+            _ = read_aws_gate_evidence(fixture, request)
+            targets = placement.GateTargets(("natedev", "claude-aws"), ())
+            request = replace(request, route=ANY_ELIGIBLE_TARGET,
+                identity=replace(request.identity, gate_targets=targets),
+                constraints=replace(request.constraints, candidates=(local_candidate(fixture), *request.constraints.candidates)))
+            reply, = fixture.server.handle_request(request)
+            assert isinstance(reply, wire.PlacementWait), reply
+            reasons = memory_feed.gate_target_reasons(targets, reply.eligibility, targets.names)
+            self.assertIn("aws: the daily spending limit is reached", reasons)
+            self.assertIn(f"natedev: {AWS_FIRST_REASON}", reasons)
 
     def test_a_cost_file_change_waits_for_a_new_check_and_never_excludes_aws(self) -> None:
-        """A changed cost file gives no answer: one new check each waiting pass; natedev waits to the AWS call limit."""
+        """A changed cost file gives no answer. The queue starts one new check each waiting pass."""
         changed = placement.EvidenceNeeded("Cost files changed during the spending check")
         for files in ("still", "always changing"):
             with self.subTest(files=files), PlacementFixture() as fixture, mock.patch.dict(
@@ -726,9 +787,6 @@ class AwsGatePlacementTests(unittest.TestCase):
                 request = aws_gate_request(fixture)
                 _ = write_config_fixture(fixture.root / "cloud_gate.conf", "# range: 1..\napi_timeout_s=30\n")
                 scaler, = request.constraints.candidates
-                local = local_candidate(fixture)
-                request = replace(request, route=ANY_ELIGIBLE_TARGET,
-                                  constraints=replace(request.constraints, candidates=(scaler, local)))
                 _ = read_aws_gate_evidence(fixture, request)
                 interval = fixture.server._waiting_pass_interval()  # pyright: ignore[reportPrivateUsage]
                 self.assertGreater(interval, 0)
@@ -757,16 +815,18 @@ class AwsGatePlacementTests(unittest.TestCase):
                     self.assertEqual(len(reader.checks), 2)
                     _, check = reader.checks[-1]
                     check.set_result(ALLOWED_HOST)
-                    expected = scaler.destination
                 else:
                     self.assertEqual(len(reader.checks), int(waited / interval) + 1)
                     _, check = reader.checks[-1]
                     check.set_result(changed)
                     fixture.clock.advance(30 - waited)
-                    expected = local.destination
+                    _ = fixture.run_pass()
+                    waiting, = fixture.server.handle_request(request)
+                    self.assertIsInstance(waiting, wire.PlacementWait)
+                    return
                 _ = fixture.run_pass()
                 key = fixture.server.current_assignments[request.episode]
-                self.assertEqual(fixture.server.assignments[key].assignment.destination, expected)
+                self.assertEqual(fixture.server.assignments[key].assignment.destination, scaler.destination)
 
     def test_the_spending_child_gives_the_answer_of_the_service_process(self) -> None:
         from scripts.build_queue.scaler_reading import SPENDING_UNAVAILABLE, ScalerChild, aws_gate_spending
@@ -836,13 +896,23 @@ class AwsGatePlacementTests(unittest.TestCase):
             self.assertEqual(fixture.server.host_evidence(key), evidence)
 
     def assigned_gate(self, fixture: PlacementFixture, arguments: tuple[str, ...] = ("--tests-only",), *,
-                      natedev: bool = False
+                      natedev: bool = False, closed_mac_lane: bool = False, automatic: bool = False,
                       ) -> tuple[wire.PlacementRequest, placement.PlacementAssignment, gate_dispatch.GateDispatchBinding]:
         request = aws_gate_request(fixture)
         request = replace(request, constraints=replace(request.constraints, command=("scripts/production/gate.py", *arguments)))
         if natedev:
             request = replace(request, route=placement_request(fixture).route, constraints=replace(request.constraints,
                 candidates=(*request.constraints.candidates, local_candidate(fixture))))
+        if closed_mac_lane:
+            registry = fixture.root / "build_targets.conf"
+            _ = write_config_fixture(registry, "targets=claude-aws,mac-linux,natedev\nlanes.mac-linux.claude_commands=0\n")
+            scaler, local = request.constraints.candidates
+            request = replace(request, constraints=replace(request.constraints, candidates=(scaler, mac_linux_candidate(), local)),
+                profile=replace(request.profile, repo="claude_commands"))
+        if automatic or closed_mac_lane:
+            request = replace(request,
+                identity=replace(request.identity, gate_targets=placement.GateTargets(
+                    tuple(candidate.destination.target for candidate in request.constraints.candidates), ())))
         evidence = read_aws_gate_evidence(fixture, request)
         self.assertEqual(evidence.eligibility, ALLOWED_HOST)
         assignment = assignment_for(fixture, request)
@@ -954,7 +1024,7 @@ class AwsGatePlacementTests(unittest.TestCase):
                     self.assertNotEqual(replacement.attempt, assignment.attempt)
                     assignment = replacement
                     binding = gate_dispatch.GateDispatchBinding.read(binding_path)
-            # The old tree sends only text; the worker status closes AWS to the run for good.
+            # Older workers save the decline kind with the result. A stack refusal ends this attempt.
             reason = "The stack allows no configured gate type; run deploy.py up"
             reply = decline(assignment, binding, reason, "temporary", gate_dispatch.AWS_CLOSED)
             self.assertEqual(reply.retry, placement.DoNotRetry(reason))
@@ -965,7 +1035,23 @@ class AwsGatePlacementTests(unittest.TestCase):
             self.assertEqual((ended.reason, ended.retry), (reason, placement.DoNotRetry(reason)))
             self.assertNotIn(request.episode, fixture.server.current_assignments)
 
-    def test_an_aws_decline_sends_the_run_to_natedev_unless_the_run_ends(self) -> None:
+    def test_aws_settings_refusal_ends_the_attempt(self) -> None:
+        with (PlacementFixture() as fixture,
+              mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")})):
+            _, assignment, binding = self.assigned_gate(fixture)
+            holder = coordinator_holder(assignment)
+            gate_dispatch.GateDispatchJournal(binding.journal).begin(binding, holder)
+            authorized, = fixture.server.handle_request(
+                wire.ConsumePermission("consume", assignment, binding.claim, holder))
+            self.assertEqual(authorized, wire.FirstAuthorization(assignment, binding.claim, item=records.MISSING_ITEM))
+            reason = "AWS gate took no run. The stack allows no configured gate type; run deploy.py up"
+            report = wire.ExecutionReport("settings", assignment, binding.claim, execution_identity.ExecutionNotStarted(),
+                placement.PrelaunchRefused(reason, "aws_closed"), placement.DispatchPathSettled())
+            reply, = fixture.server.handle_request(report)
+            assert isinstance(reply, wire.DispatchStatus), reply
+            self.assertIsInstance(reply.retry, placement.DoNotRetry)
+
+    def test_an_aws_decline_holds_natedev_until_aws_is_off_or_the_run_ends(self) -> None:
         kinds: tuple[placement.DeclineKind, ...] = ("temporary", "aws_closed", "run_ends")
         for kind in kinds:
             with (self.subTest(kind=kind), PlacementFixture() as fixture,
@@ -988,8 +1074,112 @@ class AwsGatePlacementTests(unittest.TestCase):
                     assert isinstance(reply, wire.DispatchStatus), reply
                     self.assertEqual((reply.reason, reply.retry), (reason, placement.DoNotRetry(reason)))
                     continue
+                assert isinstance(reply, wire.PlacementWait), reply
+                local = local_candidate(fixture).destination
+                self.assertIn(placement.CandidateEligibility(local,
+                    placement.TemporaryExclusion(AWS_FIRST_REASON)), reply.eligibility)
+                _ = write_config_fixture(fixture.root / "build_targets.conf", "enabled.claude-aws=off\n")
+                granted, = fixture.server.handle_request(request)
+                assert isinstance(granted, wire.LocalPlacementGranted), granted
+                self.assertEqual(granted.assignment.destination, local)
+
+    def test_switch_off_at_launch_keeps_the_run_waiting(self) -> None:
+        for saved_worker_status in (False, True):
+            with (self.subTest(saved_worker_status=saved_worker_status), PlacementFixture() as fixture,
+                  mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")})):
+                request, assignment, binding = self.assigned_gate(fixture, automatic=True)
+                holder = coordinator_holder(assignment)
+                journal = gate_dispatch.GateDispatchJournal(binding.journal)
+                journal.begin(binding, holder)
+                authorized, = fixture.server.handle_request(
+                    wire.ConsumePermission("consume", assignment, binding.claim, holder))
+                self.assertEqual(authorized, wire.FirstAuthorization(assignment, binding.claim, item=records.MISSING_ITEM))
+                registry = fixture.root / "build_targets.conf"
+                _ = write_config_fixture(registry, "enabled.claude-aws=off\n")
+                reason = placement.CLOUD_GATE_OFF_REASON
+                kind: placement.DeclineKind = "aws_closed"
+                if saved_worker_status:
+                    kind = "temporary"
+                    worker = fixture.root / "worker-switch-off"
+                    worker.mkdir()
+                    journal.register(binding.claim, holder, worker)
+                    cloud_gate.save(worker / "outcome.json", {"status": gate_dispatch.AWS_CLOSED, "reason": reason})
+                report = wire.ExecutionReport("switch-off", assignment, binding.claim,
+                    execution_identity.ExecutionNotStarted(), placement.PrelaunchRefused(reason, kind),
+                    placement.DispatchPathSettled())
+                reply, = fixture.server.handle_request(report)
+                assert isinstance(reply, wire.DispatchStatus), reply
+                self.assertEqual(reply.retry, placement.RetryAt(fixture.clock.now()
+                    + records.read_memory_config().remote_decline_wait_seconds))
+                _ = write_config_fixture(registry, "enabled.claude-aws=on\n")
+                again, = fixture.server.handle_request(request)
+                assert isinstance(again, wire.PlacementWait), again
+                self.assertEqual(again.since, request.since)
+
+    def test_aws_declines_keep_the_place_until_aws_is_off_and_a_lane_opens(self) -> None:
+        cases: tuple[tuple[placement.DeclineKind, str], ...] = (
+            ("aws_closed", "The AWS scaler is off"),
+            ("aws_closed", "The Spot interruption retry limit is reached"),
+            ("temporary", "Spot capacity is unavailable in every configured region"),
+            ("temporary", "AWS daily limit reached"),
+        )
+        for kind, reason in cases:
+            with (self.subTest(reason=reason), PlacementFixture() as fixture, mock.patch.dict(
+                    os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")})):
+                request, assignment, binding = self.assigned_gate(fixture, natedev=True, closed_mac_lane=True)
+                registry = fixture.root / "build_targets.conf"
+                _ = write_config_fixture(registry, "lanes.natedev.claude_commands=0\n")
+                holder = coordinator_holder(assignment)
+                gate_dispatch.GateDispatchJournal(binding.journal).begin(binding, holder)
+                authorized, = fixture.server.handle_request(
+                    wire.ConsumePermission("consume", assignment, binding.claim, holder))
+                self.assertEqual(authorized, wire.FirstAuthorization(assignment, binding.claim, item=records.MISSING_ITEM))
+                declined_at = fixture.clock.now()
+                report = wire.ExecutionReport("decline", assignment, binding.claim, execution_identity.ExecutionNotStarted(),
+                    placement.PrelaunchRefused(reason, kind), placement.DispatchPathSettled())
+                settled, = fixture.server.handle_request(report)
+                assert isinstance(settled, wire.DispatchStatus), settled
+                self.assertEqual(settled.retry, placement.RetryAt(declined_at
+                    + records.read_memory_config().remote_decline_wait_seconds))
+                waiting, = fixture.server.handle_request(request)
+                assert isinstance(waiting, wire.PlacementWait), waiting
+                self.assertEqual(waiting.since, request.since)
+                view, = fixture.server.handle_request(wire.ViewRequest())
+                assert isinstance(view, wire.ViewReply), view
+                row = next(row for row in view.reading.view.waiting if row.pid == request.owner.pid)
+                reasons = memory_feed.waiting_candidate_reasons(row)
+                self.assertIn(reason, reasons)
+                self.assertIn(f"mac-linux: {AWS_FIRST_REASON}", reasons)
+                self.assertIn(f"natedev: {AWS_FIRST_REASON}", reasons)
+
+                with self.subTest(scaler_switch="off"):
+                    _ = write_config_fixture(registry, "enabled.claude-aws=off\n")
+                    switched_off, = fixture.server.handle_request(request)
+                    assert isinstance(switched_off, wire.PlacementWait), switched_off
+                    view, = fixture.server.handle_request(wire.ViewRequest())
+                    assert isinstance(view, wire.ViewReply), view
+                    row = next(row for row in view.reading.view.waiting if row.pid == request.owner.pid)
+                    reasons = memory_feed.waiting_candidate_reasons(row)
+                    self.assertIn("claude-aws: the target is off", reasons)
+                    self.assertIn("mac-linux: the guest is off", reasons)
+                    self.assertIn("natedev: repository lane is closed", reasons)
+                    self.assertNotIn(reason, reasons)
+                _ = write_config_fixture(registry, "enabled.claude-aws=on\n")
+                _ = write_config_fixture(registry, "lanes.natedev.claude_commands=1\n")
+                waiting, = fixture.server.handle_request(request)
+                assert isinstance(waiting, wire.PlacementWait), waiting
+                self.assertEqual(waiting.since, request.since)
+
+                _ = write_config_fixture(registry, "enabled.claude-aws=off\n")
+                reply, = fixture.server.handle_request(request)
                 assert isinstance(reply, wire.LocalPlacementGranted), reply
                 self.assertEqual(reply.assignment.destination, local_candidate(fixture).destination)
+                self.assertEqual(reply.assignment.since, request.since)
+                fixture.restart()
+                saved = fixture.server.assignments[fixture.server.current_assignments[request.episode]]
+                scaler = next(candidate for candidate in saved.placement_candidates
+                              if candidate.destination == assignment.destination)
+                self.assertEqual(scaler.eligibility, placement.TemporaryExclusion("the target is off"))
 
     def test_the_gate_process_sends_the_decline_kind(self) -> None:
         kinds: tuple[placement.DeclineKind, ...] = ("temporary", "aws_closed", "run_ends")
@@ -997,7 +1187,7 @@ class AwsGatePlacementTests(unittest.TestCase):
             with (self.subTest(kind=kind), PlacementFixture() as fixture,
                   mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")})):
                 _, assignment, binding = self.assigned_gate(fixture)
-                dispatch = cloud_gate.AssignedCloudGate(binding, coordinator_holder(assignment),
+                dispatch = cloud_gate_run.AssignedCloudGate(binding, coordinator_holder(assignment),
                                                         cloud_gate.CloudDeclined("fixture decline", kind))
                 sent: list[wire.ExecutionReport] = []
 
@@ -1006,7 +1196,7 @@ class AwsGatePlacementTests(unittest.TestCase):
 
                 with (mock.patch.object(gate_dispatch.GateDispatchJournal, "settle", return_value="no launch"),
                       mock.patch.object(client, "report_execution", side_effect=report_execution)):
-                    self.assertEqual(cloud_gate.report_assigned_gate(assignment, dispatch), "no launch")
+                    self.assertEqual(cloud_gate_run.report_assigned_gate(assignment, dispatch), "no launch")
                 report, = sent
                 if kind == "run_ends":
                     expected = (placement.AttemptCancelled("fixture decline"), True)
@@ -1092,9 +1282,9 @@ class AwsGatePlacementTests(unittest.TestCase):
             journal.begin(binding, holder)
             authorized, = fixture.server.handle_request(wire.ConsumePermission("consume", assignment, binding.claim, holder))
             self.assertEqual(authorized, wire.FirstAuthorization(assignment, binding.claim, item=records.MISSING_ITEM))
-            reason = cloud_gate.old_candidate_reason(SuiteMode.GATE)
+            reason = cloud_gate_run.old_candidate_reason(SuiteMode.GATE)
             path = placement.DispatchPathPending("launch settlement is pending")
-            dispatch = cloud_gate.AssignedCloudGate(binding, holder, cloud_gate.CloudDeclined(reason, "run_ends"))
+            dispatch = cloud_gate_run.AssignedCloudGate(binding, holder, cloud_gate.CloudDeclined(reason, "run_ends"))
 
             def report_execution(report: wire.ExecutionReport) -> wire.DispatchStatus:
                 decoded = wire.parse_request(wire.encode_request(report).encode())
@@ -1107,7 +1297,7 @@ class AwsGatePlacementTests(unittest.TestCase):
             with (mock.patch.object(gate_dispatch.GateDispatchJournal, "settle", return_value=path),
                   mock.patch.object(service.HostEvidenceWorker, "dispatch_pending", return_value=True),
                   mock.patch.object(client, "report_execution", side_effect=report_execution)):
-                self.assertEqual(cloud_gate.report_assigned_gate(assignment, dispatch), path)
+                self.assertEqual(cloud_gate_run.report_assigned_gate(assignment, dispatch), path)
                 pending, = fixture.server.handle_request(request)
                 assert isinstance(pending, wire.DispatchStatus), pending
                 self.assertEqual((pending.state, pending.reason, pending.retry),
@@ -1290,7 +1480,7 @@ class AwsGatePlacementTests(unittest.TestCase):
             journal.begin(binding, holder)
             authorized, = fixture.server.handle_request(wire.ConsumePermission("consume", assignment, binding.claim, holder))
             self.assertEqual(authorized, wire.FirstAuthorization(assignment, binding.claim, item=records.MISSING_ITEM))
-            reason = cloud_gate.old_candidate_reason(SuiteMode.GATE)
+            reason = cloud_gate_run.old_candidate_reason(SuiteMode.GATE)
             ended, = fixture.server.handle_request(wire.ExecutionReport("report", assignment, binding.claim,
                 execution_identity.ExecutionNotStarted(), placement.AttemptCancelled(reason), placement.DispatchPathSettled()))
             assert isinstance(ended, wire.DispatchStatus), ended
@@ -1361,18 +1551,27 @@ class AwsGatePlacementTests(unittest.TestCase):
                 self.assertIn("The AWS scaler is off", reply.reason)
 
     def test_unused_grant_checks_the_registry_on_replay(self) -> None:
-        for change in ("disabled", "removed"):
-            with self.subTest(change=change), PlacementFixture() as fixture:
+        for change, automatic in (("disabled", False), ("removed", False), ("disabled", True)):
+            with self.subTest(change=change, automatic=automatic), PlacementFixture() as fixture:
                 with mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")}):
-                    request, assignment, binding = self.assigned_gate(fixture)
+                    request, assignment, binding = self.assigned_gate(fixture, automatic=automatic)
                     _ = write_config_fixture(binding.registry,
                         "enabled.claude-aws=off\n" if change == "disabled" else "targets=natedev\n")
                     reply, = fixture.server.handle_request(request)
                     self.assertNotIsInstance(reply, wire.Assignment)
                     self.assertNotIn(assignment.episode, fixture.server.current_assignments)
+                    if automatic:
+                        assert isinstance(reply, wire.PlacementWait), reply
+                        self.assertEqual(reply.since, assignment.since)
+                        _ = write_config_fixture(binding.registry, "enabled.claude-aws=on\n")
+                        fixture.clock.advance(1)
+                        _ = read_aws_gate_evidence(fixture, request)
+                        replacement = assignment_for(fixture, request)
+                        self.assertEqual(replacement.since, assignment.since)
+                        self.assertNotEqual(replacement.attempt, assignment.attempt)
 
     def test_caller_uses_the_queue_journal_with_a_different_aws_state_root(self) -> None:
-        from scripts.aws_target import cloud_gate
+        from scripts.aws_target import cloud_gate_run
 
         with PlacementFixture() as fixture:
             with mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")}):
@@ -1382,7 +1581,7 @@ class AwsGatePlacementTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(caller_root),
                                              "HOME": str(caller_root),
                                              "BUILDLOG_PLACEMENT_SIDECAR": request.local.sidecar}):
-                dispatch = cloud_gate.begin_assigned_gate(assignment)
+                dispatch = cloud_gate_run.begin_assigned_gate(assignment)
             self.assertEqual(dispatch.binding, binding)
             self.assertEqual(dispatch.journal.read().binding.directory, binding.directory)
             self.assertEqual(dispatch.binding.account_settings, account_fixture_path(fixture.root))
@@ -1435,7 +1634,7 @@ class PlacementTests(unittest.TestCase):
             self.assertIn(scaler_key, startup)
             command = f"-m scripts.build_targets.mac_linux --reconcile-end {shlex.quote(guest.episode)} {int(guest.attempt, 16)}"
             self.assertIn(f"{command})", startup)
-            self.assertEqual(messages, [("builds", startup)])
+            self.assertEqual(messages, [(BUILD_QUEUE_ADDRESS, startup)])
 
     def test_guest_recovery_command_names_the_service_state_root(self) -> None:
         with (PlacementFixture(private_child_starts=True) as fixture,
@@ -1509,7 +1708,7 @@ class PlacementTests(unittest.TestCase):
             assert isinstance(reply, wire.PlacementWait), reply
             self.assertEqual(reply.eligibility[0].eligibility, placement.TemporaryExclusion("busy"))
 
-    def test_unindexed_scaler_alerts_builds_and_keeps_its_settlement_probe(self) -> None:
+    def test_unindexed_scaler_alerts_the_duty_holder_and_keeps_its_settlement_probe(self) -> None:
         reconcile = mock.Mock()
         provider = mock.Mock(spec=service.CloudGateProvider, reconcile_dispatch=reconcile)
         sent = threading.Event()
@@ -1545,7 +1744,7 @@ class PlacementTests(unittest.TestCase):
                                       "--directory", str(fixture.root / ".local/state/build-targets/aws")))
                 self.assertIn(f"{attempt!r} (ledger-wide cleanup, queue unit: run {command})", startup)
                 LauncherHangGuard("Send startup alert").event(sent)
-                alert.assert_called_once_with("builds", startup)
+                alert.assert_called_once_with(BUILD_QUEUE_ADDRESS, startup)
 
             with self.subTest(check="settlement probe"):
                 worker = fixture.server.host_targets.get(("scaler", assignment.destination.target))
@@ -1700,7 +1899,7 @@ class PlacementTests(unittest.TestCase):
                 with self.subTest(pin="--box-type"):
                     # List 931: a pinned run reads only its own rows, so it never shares the reading of an unpinned run.
                     availability.reset_mock()
-                    _ = fixture.read_host_evidence(replace(first, command=(*first.command, "--box-type", "c7a.8xlarge")))
+                    _ = fixture.read_host_evidence(replace(first, aws_only=gate_pin("c7a.8xlarge", "")))
                     availability.assert_called_once_with(mode=SuiteMode.GATE, daily_limit=COUNTED_IN_DAILY_LIMIT,
                                                          pin=gate_pin("c7a.8xlarge", ""))
 
@@ -1858,7 +2057,7 @@ class PlacementTests(unittest.TestCase):
 
                 def reconcile_scaler(binding: gate_dispatch.GateDispatchBinding) -> None:
                     record_reconcile(binding)
-                    cloud_gate.reconcile_dispatch(binding)
+                    cloud_gate_run.reconcile_dispatch(binding)
 
                 def read_settlement(_episode: str, _attempt: int, *,
                                     legacy_holder_ended: bool = False) -> placement.Pending | placement.Settled:
@@ -1895,6 +2094,7 @@ class PlacementTests(unittest.TestCase):
                 with (mock.patch.object(service, provider_name, return_value=provider),
                       mock.patch.object(gate_dispatch.GateDispatchJournal, "settle", settle_scaler),
                       mock.patch.object(cloud_gate, "time", mock.Mock(wraps=time, time=fixture.clock.now)),
+                      mock.patch.object(cloud_gate_run, "time", mock.Mock(wraps=time, time=fixture.clock.now)),
                       mock.patch.object(cloud_gate, "start_reconcile_service") as start_reconcile,
                       mock.patch.object(service, "HostEvidenceWorker", SingleReadWorker)):
                     self.assertIsInstance(fixture.server.handle_request(wire.SettlementRequest(assignment))[0], wire.Ok)
@@ -2239,7 +2439,7 @@ class PlacementTests(unittest.TestCase):
                         persist.assert_called_once()
                 self.assertEqual(assignment.episode in server.current_assignments, guest)
 
-    def test_gate_uses_guest_when_local_waits_and_aws_has_no_quota(self) -> None:
+    def test_gate_keeps_backups_waiting_when_aws_has_no_quota(self) -> None:
         for mode in ("allowed", "fixed exclusion", "Mac block"):
             with self.subTest(mode=mode), PlacementFixture() as fixture:
                 request = scaler_gate_request(fixture)
@@ -2278,14 +2478,10 @@ class PlacementTests(unittest.TestCase):
                 assert isinstance(other_host, placement.FreshHostEvidence)
                 self.assertEqual(other_host.eligibility, placement.AllowedHost())
                 reply, = fixture.server.handle_request(request)
-                if mode == "allowed":
-                    assert isinstance(reply, wire.Assignment), reply
-                    self.assertEqual(reply.assignment.destination, guest.destination)
-                else:
-                    assert isinstance(reply, wire.PlacementWait), reply
-                    self.assertEqual(tuple(item.eligibility for item in reply.eligibility),
-                        (no_quota, guest.eligibility if mode == "fixed exclusion" else guest_state,
-                         placement.TemporaryExclusion("blocked")))
+                assert isinstance(reply, wire.PlacementWait), reply
+                aws_first = placement.TemporaryExclusion(AWS_FIRST_REASON)
+                self.assertEqual(tuple(item.eligibility for item in reply.eligibility),
+                    (no_quota, guest.eligibility if mode == "fixed exclusion" else aws_first, aws_first))
 
     def test_aws_skip_for_slots_taken_in_the_same_pass_names_the_full_slots(self) -> None:
         with PlacementFixture() as fixture:
@@ -2367,6 +2563,13 @@ class PlacementTests(unittest.TestCase):
             _ = publish_candidate(fixture, local_only, placement.TemporaryExclusion("blocked"))
             fixture.restart()
             _ = publish_candidate(fixture, request, placement.TemporaryExclusion("no quota"))
+            _ = publish_candidate(fixture, guest_only)
+            waiting, = fixture.server.handle_request(request)
+            assert isinstance(waiting, wire.PlacementWait), waiting
+            self.assertEqual((waiting.episode, waiting.since), (original.episode, original.since))
+            self.assertIn(placement.CandidateEligibility(guest_only.constraints.candidates[0].destination,
+                placement.TemporaryExclusion(AWS_FIRST_REASON)), waiting.eligibility)
+            _ = write_config_fixture(fixture.root / "build_targets.conf", "enabled.claude-aws=off\n")
             _ = publish_candidate(fixture, guest_only)
             replacement = assignment_for(fixture, request)
             self.assertEqual(replacement.destination.target, "mac-linux")
@@ -2722,13 +2925,13 @@ class PlacementTests(unittest.TestCase):
                 with (mock.patch.object(mac_linux, "new_run_settings", return_value=mac_linux.GuestSettings(
                           ("fixture-mac", "fixture-guest"), "fixture", 1, 60, 5, connect_attempt_limit=3)),
                       mock.patch.object(mac_linux, "candidate_source", return_value=source),
-                      mock.patch.object(cloud_gate, "accepts_suite_mode", return_value=True),
+                      mock.patch.object(cloud_gate_run, "accepts_suite_mode", return_value=True),
                       mock.patch.object(mac_linux, "read_guest_checkout", return_value=checkout),
                       mock.patch.object(mac_linux, "mac_linux_reservation", return_value=nullcontext(claim)),
                       mock.patch.object(mac_linux, "consume_launch_permission", return_value=granted.claim),
                       mock.patch.object(mac_linux, "transfer_source", side_effect=transfer),
                       mock.patch.object(production_gate, "checked_git", return_value=head),
-                      mock.patch.object(cloud_gate, "working_tree", return_value=(tree, set[str]())),
+                      mock.patch.object(cloud_gate_run, "working_tree", return_value=(tree, set[str]())),
                       mock.patch.object(mac_linux, "_guest_queue_query", side_effect=send) as sent,
                       redirect_stderr(io.StringIO()) as errors):
                     verdict = mac_linux.route(fixture.root, mode=SuiteMode.GATE, full=True, module_time_limit_s=3,
@@ -2924,11 +3127,11 @@ class PlacementTests(unittest.TestCase):
             local = placement_request(fixture, since=fixture.clock.now() - 60)
             mac = local.constraints.candidates[0]
             local = replace(local, prerequisite=placement.TokenNotRequired(), route=LOCAL_CALLER,
+                identity=replace(local.identity, asked=wire.AskedMachines(("natedev",))),
                 constraints=replace(local.constraints, candidates=(local_candidate(fixture),
                     replace(mac, eligibility=placement.FixedExclusion(LOCAL_CALLER.reason)))))
             pinned = placement_request(fixture, since=fixture.clock.now() - 30)
-            pinned = replace(pinned, route=PinnedTarget("natedev"),
-                constraints=replace(pinned.constraints, candidates=(local_candidate(fixture),)))
+            pinned = with_route_fields(pinned, PinnedTarget("mac"))
             routed = placement_request(fixture, since=fixture.clock.now() - 10)
             routed = replace(routed, constraints=replace(routed.constraints,
                 candidates=(local_candidate(fixture), replace(mac, eligibility=placement.FixedExclusion("linux_only")))))
@@ -2937,8 +3140,8 @@ class PlacementTests(unittest.TestCase):
             view, = fixture.connect(wire.ViewRequest()).replies()
             assert isinstance(view, wire.ViewReply)
             self.assertEqual([(row.pid, row.route) for row in view.reading.view.waiting],
-                             [(local.owner.pid, LOCAL_CALLER), (pinned.owner.pid, PinnedTarget("natedev")),
-                              (routed.owner.pid, ANY_ELIGIBLE_TARGET)])
+                             [(local.owner.pid, LOCAL_CALLER), (pinned.owner.pid, PinnedTarget("mac")),
+                              (routed.owner.pid, target_config.LocalRequired("linux_only"))])
             fixture.free(60 * GIB)
             write_pressure_reading(fixture.root / "pressure")
             _ = fixture.run_pass()
@@ -4718,7 +4921,7 @@ class PlacementTests(unittest.TestCase):
             with (mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(gate_state)}),
                   mock.patch.object(mac_linux, "new_run_settings", return_value=settings),
                   mock.patch.object(mac_linux, "candidate_source", return_value=source),
-                  mock.patch.object(cloud_gate, "accepts_suite_mode", return_value=True),
+                  mock.patch.object(cloud_gate_run, "accepts_suite_mode", return_value=True),
                   mock.patch.object(mac_linux, "read_guest_checkout", return_value=checkout),
                   mock.patch.object(mac_linux, "mac_linux_reservation", return_value=nullcontext(guest_claim)),
                   mock.patch.object(mac_linux, "transfer_source",
@@ -5387,8 +5590,11 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
                 request = placement_request(fixture)
                 assert isinstance(request.profile, records.StepProfile)
                 destination = placement.PlacementDestination("mac", "box", "fixture-box", RepositoryScope("hana"))
+                # Only a saved record has no command kind; the reader then reads the kind from the step name.
+                kind = placement.CommandKindNotSent() if step == "unknown" else request.constraints.command_kind
                 request = replace(request, profile=replace(request.profile, step=step), constraints=replace(
-                    request.constraints, repository=str(repository), candidates=(placement.PlacementCandidate(destination),)))
+                    request.constraints, repository=str(repository), candidates=(placement.PlacementCandidate(destination),),
+                    command_kind=kind))
                 key = fixture.server.host_evidence_key(request, destination)
                 fixture.server.host_requests[key] = request
 
@@ -5645,6 +5851,50 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
             with self.subTest(neighbor="invalid registry entry"):
                 check_healthy()
 
+    def test_a_probe_that_never_returns_ends_at_its_limit_as_unreachable(self) -> None:
+        # builds Dec 13: a reader whose probe never returns held its steps with no end.
+        with PlacementFixture() as fixture:
+            _, request, destination = self.target_settings_fixture(fixture, platform="macos")
+            key = fixture.server.host_evidence_key(request, destination)
+            answer = placement.FreshHostEvidence(key, fixture.clock.now(), "host-generation-a", ALLOWED_HOST)
+            release = threading.Event()
+            calls: list[threading.Thread] = []
+
+            def probe(asked: placement.HostEvidenceKey) -> placement.HostEvidence:
+                self.assertEqual(asked, key)
+                calls.append(threading.current_thread())
+                if len(calls) == 1:
+                    _ = release.wait()
+                return answer
+
+            worker = ManualEvidenceWorker(key, probe, fixture.clock, fixture.server.reading_events, 0.05, timeout=0.05)
+            try:
+                worker.probe_key(key)
+                unreachable = worker.evidence(key)
+                assert isinstance(unreachable, placement.HostEvidenceUnavailable), unreachable
+                self.assertEqual(unreachable.reason, service.PROBE_UNREACHABLE)
+                # The late call holds no worker lock.
+                self.assertTrue(worker.lock.acquire(timeout=1))
+                worker.lock.release()
+                # No second call starts beside the late call.
+                worker.probe_key(key)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(cast(placement.HostEvidenceUnavailable, worker.evidence(key)).reason,
+                                 service.PROBE_UNREACHABLE)
+                # The late answer writes nothing.
+                held = worker.evidence(key)
+                release.set()
+                calls[0].join(5)
+                self.assertFalse(calls[0].is_alive())
+                self.assertEqual(worker.evidence(key), held)
+                # The next pass reads again.
+                worker.probe_key(key)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(worker.evidence(key), answer)
+            finally:
+                release.set()
+                worker.close()
+
     def probe_mac_steps(self, mirror_root: str, packages: tuple[str, ...] = ("hana",)
                         ) -> tuple[list[placement.FreshHostEvidence], str]:
         with PlacementFixture() as fixture:
@@ -5660,11 +5910,12 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
                 key = server.host_evidence_key(step, destination)
                 server.host_requests[key] = step
                 keys.append(key)
-            worker = ManualEvidenceWorker(keys[0], fixture.read_host_evidence, fixture.clock, server.reading_events, 1)
+            worker = ManualEvidenceWorker(keys[0], fixture.read_host_evidence, fixture.clock, server.reading_events, 1,
+                                          timeout=5)
             readings: list[placement.FreshHostEvidence] = []
             try:
                 for key in keys[1:]:
-                    worker.request(key)
+                    worker.request(key, 5)
                 with mock.patch.object(offload.ProcessController, "capture", return_value=reply) as capture:
                     worker.probe_mac_cycle()
                 for key in keys:
@@ -6151,6 +6402,15 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
             evidence_key = fixture.server.host_evidence_key(request, assignment.destination)
 
             class FirstProbeWorker(service.HostEvidenceWorker):
+                # A probe call past its limit ends as unreachable. The hang guard limit keeps this probe blocked until finish.
+                def __init__(self, key: placement.HostEvidenceKey,
+                             probe: Callable[[placement.HostEvidenceKey], placement.HostEvidence],
+                             clock: service.Clock, wake: int, interval: float, *, timeout: float,
+                             launch_gate: offload.CaptureLaunchGate | None = None) -> None:
+                    del timeout
+                    super().__init__(key, probe, clock, wake, interval, timeout=TEST_HANG_GUARD_SECS,
+                                     launch_gate=launch_gate)
+
                 @override
                 def _probe(self, key: placement.HostEvidenceKey, subscription: object) -> bool:
                     if key == evidence_key and entered.is_set():
@@ -7210,7 +7470,7 @@ class MacOrderTests(unittest.TestCase):
                            answer: MacProbeAnswer, selection: placement.HostSelection,
                            route: target_config.StepRoute) -> wire.PlacementRequest:
         request = placement_request(fixture, session=OwningSession(name), since=fixture.clock.now() - age)
-        request = replace(request, route=route, constraints=replace(request.constraints, selection=selection))
+        request = replace(with_route_fields(request, route), constraints=replace(request.constraints, selection=selection))
         fixture.answers[request.constraints.session] = answer
         self.assertIsInstance(fixture.connect(request).replies()[-1], wire.PlacementWait)
         _ = fixture.run_pass()

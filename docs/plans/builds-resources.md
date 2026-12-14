@@ -929,7 +929,7 @@ The phase stopped at Spec 2. The builds showrunner ruled the `ANON_SHARE` share 
 - `record_before_delete` saves `target-deletes.json` before normal or doc-budget deletion; a failed write keeps the folder, prints its cause, counts a failure and continues to later targets.
 - `DiscoveredTargetRoots` and `Scan` share one discovery inventory, including nested roots, without rediscovery in `walk`; `target_last_use` excludes entries containing a nested target from its no-stamp fallback.
 - `process_use` rechecks one target per take through `TargetOwnerIndex`, comparing `exe`/`cwd` prefixes and filtering raw `maps` bytes before decoding matching processes; `nextest_targets` and deepest-owner attribution protect nextest runs and nested targets. The initial full `process_uses` scan remains the inventory source.
-- Real `floor.lock` holders record pid and `started_at`; `floor_lock_holder` returns `KnownFloorLockHolder`, `UnreadableFloorLockHolder` or `NoFloorLockHolder`. A real sweep unable to acquire the lock alerts natedev only for a known overdue hold below the floor with pid, command and free space, using `[sweep]` `floor_lock_alert_minutes` from `config/lint.conf` at use (configured as 15); invalid configuration prints its cause and sends nothing.
+- A `floor.lock` holder records its PID and `started_at`. `floor_lock_holder` returns `KnownFloorLockHolder`, `UnreadableFloorLockHolder`, or `NoFloorLockHolder`. Below the floor, a sweep sends overdue lock alerts to the `disk-floor-alerts` duty holder. A known hold alert gives the PID, command, and free space. `floor_lock_alert_minutes` sets the wait to 15 minutes. Invalid configuration prints the cause and prevents the alert.
 - `FloorRecord` represents receipts with `DeliveredFloorLockAlert(pid, started_at)` and `NoFloorLockAlert`; `locked_floor_record` holds the separate stable `floor-alert.lock` across receipt read/check/send/save and every measurement write, rereading inside the lock. Receipts persist only after `send_floor_alert` succeeds, so concurrent waiters deliver once per hold, failed sends retry, and another hold by the same pid can alert again.
 
 **Files:** `scripts/lint/sweep.py` — estimates, discovery, deletion, ownership and alert state; `scripts/lint/test_sweep.py` — filesystem, process and concurrency contracts; `scripts/buildlog/record.py` and `scripts/buildlog/test_record.py` — optional row fields and persistence; `config/lint.conf` — alert delay; `docs/as-built/build-targets.md` — behavior contracts.
@@ -1278,7 +1278,7 @@ A measurement script in the unit run folder splits Cargo memory waits by recorde
 - `alert_floor_lock()` (`scripts/lint/sweep.py`) sends nothing while the `floor.lock` holder is a live `sweep.py` process. An unreadable holder gets the alert after `floor_lock_alert_minutes`; `ObservedUnreadableFloorHold` keeps the first-observed time and resets when the holder pid changes or the lock is free.
 - One notification finalizer, `notify_floor_problem`, runs inside the floor lock for every pass outcome. It sends first, then writes the floor record, so a failed send is sent again on the next pass. A contended pass (`SkippedFloorAssessment`) changes no state.
 - Crossing states `AbovePhoneFloor`, `UnderPhoneFloorPending`, `UnderPhoneFloorPushed` (line `sweep_phone_floor_gib`, 150 GiB) and failure states per scope `NoFailure`, `FailurePending`, `FailureReported` (scopes: root, discovery) give one alert per episode.
-- Every floor alert goes to `FloorAlertChannels.NATEDEV` only. The phone gets no disk push; `sweep.disk_floor` and `sweep.disk_cleanup_failed` are not in the push catalog.
+- Floor alerts go to the `disk-floor-alerts` duty holder. The `sweep.disk_floor` phone push requires current text approval.
 - Output discovery runs Cargo metadata in parallel, the floor scan shares one listing per folder, and `newest_times(entry, observations)` gives fingerprint ages that include the directory mtime. A floor-only dry run on natedev takes 23 to 46 s, by load and by whether a sweep ran in the last few minutes.
 
 **Files:**
@@ -1334,15 +1334,15 @@ A measurement script in the unit run folder splits Cargo memory waits by recorde
 
 **Ruled out:** named availability states for `StepEvidence.arguments` — `history_selection` reads an empty argv and a missing one the same way.
 
-### Phase 61 — Workspace and temporary-sweep failures reach natedev once, and the Phase 58 floor code has one copy of each rule  · status: done
+### Phase 61 — Workspace and temporary sweeps report each failure episode once · status: done
 
 #### As-built
 
-- Workspace and temporary-sweep failures go through the floor failure-episode finalizer, and each failure episode sends one natedev alert. A sweep failure sends no phone push. A clean pass ends the episode.
+- The floor finalizer sends one message to the `disk-floor-alerts` duty holder per workspace or temporary-sweep failure episode. A sweep failure sends no phone push. A clean pass ends the episode.
 - Each scope has its own record beside `floor.json`: `workspace-<sha256 of the sorted output roots>.json` for each workspace, and `temporary-sweep.json`. A run from the workspace root and a run from a member folder share one record. A clean workspace sweep with no saved record writes no state file.
 - `tmp_sweep.SweepAssessment = CompletedSweepAssessment | SkippedSweepAssessment`. `run_if_due` returns a skip when the sweep is not due. A workspace pass with lock contention or with no output root is also a skip. A skip changes no state, so it keeps an open episode. `report_assessment(run, scope, ...)` runs a sweep and reports its assessment.
 - `FloorOutcome.assessment` holds a `tmp_sweep.SweepAssessment`. `notify_floor_problem` accepts `FloorOutcome | tmp_sweep.SweepAssessment`.
-- `send_floor_alert` returns `FloorAlertDelivery(natedev, phone)`, with one `FloorChannelOutcome` per channel (not attempted, delivered, queued or failed). `send_holder_message` is the natedev leg; it returns `FloorChannelOutcome` and logs "message to natedev ...".
+- `send_floor_alert` uses `send_holder_message` to send to the `disk-floor-alerts` duty holder. It returns a `FloorChannelOutcome`.
 - The lock alert has one pure transition, `next_lock_alert(previous, holder, process, now)`, also used at lock acquisition. The record is written only when the state changes. An unreadable hold is `ObservedUnreadableFloorHold` or `ReportedUnreadableFloorHold`; an old `alert_delivered` true decodes as reported, false as observed. A pass that sees no holder keeps `DeliveredFloorLockAlert`, so the same holder does not alert again.
 - One copy of each floor rule: `class PhoneCrossing(Enum)`, `floor_record_or_new(previous, free)`, one pid check, `_command_text(bytes)`, and one `pair_roots_for` or `connected_roots_for` lookup per distinct root. `target_dirs` is one loop over a named 3-level depth.
 - `config/lint.conf` sets `sweep_scan_workers.natedev=1` and `sweep_discovery_workers=4` (the directory-search pool). The code no longer forces one scan worker.
@@ -1355,7 +1355,7 @@ A measurement script in the unit run folder splits Cargo memory waits by recorde
 - `scripts/lint/test_sweep.py`, `scripts/lint/test_tmp_sweep.py` — tests.
 - `docs/as-built/build-targets.md` — the failure records and the lock-alert rules.
 
-**Binds later work:** The phone low-space push keeps the natedev leg `send_holder_message` and the phone leg of `send_floor_alert` apart, and keeps `notify_floor_problem` accepting `FloorOutcome | tmp_sweep.SweepAssessment`. A no-holder pass keeps `DeliveredFloorLockAlert`; `test_missing_lock_observation_preserves_the_delivered_holder_receipt` stays unchanged. Workspace and temporary-sweep failures keep their own records and never send a phone push.
+**Binds later work:** `send_floor_alert` sends the duty notice. `send_phone_push` sends the phone push. `notify_floor_problem` accepts `FloorOutcome | tmp_sweep.SweepAssessment`. A pass with no holder keeps `DeliveredFloorLockAlert`. Workspace and temporary-sweep failures keep their own records and send no phone push.
 
 **Gotchas:**
 - A test that calls `sweep_workspace` with `dry_run` false writes the real `~/.local/state/lint-sweep` folder unless it sets `tmp_sweep.STATE_ENV` to a temporary folder.
@@ -1372,7 +1372,7 @@ A measurement script in the unit run folder splits Cargo memory waits by recorde
 - `sweep.discover_cargo_outputs` maps targets from the recorded pairs, then from the saved cache (workspaces and history). It runs no Cargo metadata and has no worker pool. A target with neither is `NoRecordedEvidence`: it is protected, counts in the left-alone total and is never a floor holder. `target_dirs` also searches the recorded and cached output roots outside the configured roots, so a nested unrecorded target there is found and protected.
 - A real pass saves the merged pairs to `cargo-output-roots.json`; history keeps extra pairs. `folder_audit` and `disk.py` read that cache.
 - With the index unavailable, the saved cache alone applies, and each pass prints `lint sweep: recorded output roots unavailable: <reason>` to stderr.
-- The natedev low-space alert lists the largest protected folders with sizes (`protected_folder_lines`, limited by `sweep_measurement_paths`, sized once per pass, without the recorded targets inside them).
+- The `disk-floor-alerts` duty notice lists the largest protected folders with their sizes. `protected_folder_lines` uses `sweep_measurement_paths` as its limit and excludes recorded target sizes.
 - A floor-only dry run on natedev takes 6.8-8.5 s at load 64-66.
 
 **Files:**
@@ -1394,14 +1394,14 @@ A measurement script in the unit run folder splits Cargo memory waits by recorde
 
 #### As-built
 
-- When free space falls under `sweep_phone_floor_gib`, the floor finalizer sends one natedev message (`send_floor_alert`, key `natedev:<crossing identity>`) and, with a current text approval, one phone push (`send_phone_push`, key `phone:<crossing identity>`). Each channel keeps its own receipt in the floor record and retries alone. Both return `FloorChannelOutcome`.
+- When free space falls below `sweep_phone_floor_gib`, `send_floor_alert` sends one message to the `disk-floor-alerts` duty holder. It uses the key `natedev:<crossing identity>`. With current text approval, `send_phone_push` sends one push with the key `phone:<crossing identity>`. Each channel keeps its own receipt in the floor record and retries independently. Both return `FloorChannelOutcome`.
 - The crossing identity is saved in the record before the first send. A crossing whose identity cannot be saved uses the key `natedev:unsaved-crossing` (`UNSAVED_CROSSING_KEY`) with the `sweep_alert_interval_seconds` window and sends no phone push. A failure message carries no crossing key; its acceptance stores `FailureReported`.
-- An old record with `PhoneCrossing.UNDER_PUSHED` gets its first phone push once, with no second natedev alert.
+- An old record with `PhoneCrossing.UNDER_PUSHED` gets its first phone push once. The duty notice keeps its recorded receipt.
 - The `sweep.disk_floor` catalog text (`scripts/notify/push_catalog.py`) has four forms: available (recommends one choice), insufficient (says what the largest choice frees), protected (folders the floor never deletes, labelled as protected, with their sizes) and unavailable (names no folder). Each form ends with a do-nothing choice. Folder labels are full home-relative paths. `fit_disk_floor_push` trims the smallest choice to `sweep_push_text_limit` with the real values, then falls back to the unavailable form.
 - `disk_floor_channels()` keeps the phone off until `push_texts.approval_date("sweep.disk_floor")` exists. Until the user approves the text, `scripts/notify/test_push_texts.py` fails only on that missing approval.
 
 **Files:**
-- `scripts/lint/sweep.py` — crossing receipts, `send_floor_alert` (natedev only), `send_phone_push`, `run_send`, the folder choices and `fit_disk_floor_push`.
+- `scripts/lint/sweep.py` — crossing receipts, `send_floor_alert` (duty notice), `send_phone_push`, `run_send`, the folder choices and `fit_disk_floor_push`.
 - `scripts/notify/push_catalog.py` — the `sweep.disk_floor` template and its four examples.
 - `config/lint.conf`, `config/README.md` — `sweep_crossing_repeat_minutes`, `sweep_push_text_limit`, `sweep_page_paths`.
 - `scripts/lint/test_sweep.py` — crossing, receipt, key and text tests.
@@ -1540,13 +1540,13 @@ One function finds the Cargo target folder that holds a path, and both parent wa
 
 ### Phase 71 — The phone low-disk push carries only the free space, the alert line and one folder  · status: done
 #### As-built
-The `sweep.disk_floor` push body is `natedev has {free} free, below the {floor} alert line, so builds can fail. {recommendation}`. Its title and action lines did not change. The natedev session message carries the cleanup line, every measured folder and the choices. The phone stays off until the user approves the text (Phase 63).
+The `sweep.disk_floor` push body names the machine, free space, alert line, and recommendation. The `disk-floor-alerts` duty notice gives the cleanup action, measured folders, and choices. The phone push requires current text approval.
 - `sweep.folder_recommendation(choices: FolderChoices, shortfall: int) -> str` writes the one folder fact both channels use. Trash: `Delete <folder> (recommended): this frees <size>, which covers the <shortfall> shortfall.` Protected, scratch or other: `Review <folder> first (recommended): deleting it frees …`. Insufficient: `The largest folder is <folder> at <size>. Deleting it frees only part of the <shortfall> shortfall.` Unavailable: `Folder sizes are unknown.`
-- `sweep.disk_floor_push(free: int, floor: int, choices: FolderChoices) -> RenderedPush` adds the push-only words: the measure and delete-nothing choices for the unavailable state, and `; the natedev session lists every folder.` for the insufficient state. The unavailable action is `In the natedev Claude session, reply measure or delete nothing.`
+- `sweep.disk_floor_push` adds the measure and delete-nothing choices when folder sizes are unavailable. When the largest folder cannot cover the shortfall, the push points to the `disk-floor-alerts` duty notice.
 - `sweep.fit_disk_floor_push(free, floor, choices, *, lint_settings) -> RenderedPush | NoPhoneAlert` renders the measured choices, then the unavailable form, and returns `NO_PHONE_ALERT` with a stderr line when both reach `sweep_push_text_limit`.
 - `sweep.folder_choice_lines(choices, shortfall, *, path_limit) -> list[str]` writes the session lines: one line per folder with its size and effect, the folder fact, `Delete nothing: builds can fail when the disk is full.` and `natedev checks your choice before it deletes anything.` The unavailable state has the fact, `Measure first (recommended): …` and `Delete nothing: the disk stays low and builds can fail.` `notify_floor_problem` computes the shortfall once and runs `folder_choices` once per crossing for both channels.
 - `folder_choices` returns every measured choice. The folder audit lists directories at depth 1 or 2. Each listed directory meets `disk.min_outside_directory_bytes` in `config/buildlog.conf`.
-- `page_paths` and `classified_folder_choices` are deleted. The out-of-reach floor sends no phone page; holder sessions and natedev get their messages.
+- If the sweep cannot reach the floor, the sessions that hold targets and the `disk-floor-alerts` duty holder get messages. This alert sends no phone push.
 - Catalog examples (longest message 285 characters): available 248, unavailable 283, insufficient 285, protected 253. Purpose: `A low-disk alert recommends one folder for natedev review.`
 
 **Files:**
@@ -1810,12 +1810,12 @@ Every nextest run that lint starts prints one line after admission: `nextest: <g
 
 #### As-built
 - The Mac floor pass (`sweep.py --floor-only --host mac`, launchd `org.nixos.disk-floor`) and natedev use one phone-floor crossing path. A non-dry pass under `MacFloor` calls `notify_floor_problem` with `FloorMachine.MAC`; before, only `NatedevFloor` reached it. Each machine keeps its crossing state and receipts in its own `floor.json`.
-- `FloorMachine` (`NATEDEV = "natedev"`, `MAC = "Mac"`) fills `{machine}` in the one `sweep.disk_floor` text: title "{machine} disk is low; {machine} tests can fail". `disk_floor_push` and `fit_disk_floor_push` take `machine`. The natedev session message adds "This is the Mac disk." for the Mac.
+- `FloorMachine` (`NATEDEV = "natedev"`, `MAC = "Mac"`) supplies `{machine}` for the `sweep.disk_floor` text. `disk_floor_push` and `fit_disk_floor_push` take `machine`. The `disk-floor-alerts` duty notice identifies the Mac when its disk is low.
 - `send_floor_alert()` sends the session message (exit 0 or 1 accepted); `send_phone_push()` sends the phone push (only exit 0 accepted). Each channel keeps its own receipt. A reading above the alert line rearms both; equality does not.
 - natedev cache size, growth and removal reports stay outside the Mac path.
 - Rows: `test_sweep.py` Mac crossing row. `push_texts_reviewed.json` holds the user's approval of the changed text. `docs/as-built/build-memory-admission.md` states the shared path.
 
-**Gotchas:** a changed push text needs a new approval record before a phone push sends. While approval is stale, the natedev message still sends and the phone receipt stays pending.
+**Gotchas:** A changed push text needs a new approval record before the phone push can go out. While approval is stale, the duty notice still goes out and the phone receipt stays pending.
 
 ### Phase 88 — The hana CI margin key goes after the runner activation  · status: done
 
@@ -1880,8 +1880,8 @@ Every nextest run that lint starts prints one line after admission: `nextest: <g
 
 #### As-built
 - `notify_floor_problem` (`scripts/lint/sweep.py`) rearms the phone-floor crossing (`AbovePhoneFloor`) only when free space is above the alert line plus `sweep_phone_rearm_gib`; a reading at that line or inside the margin does not rearm. The rule is the same for natedev and the Mac. Readings 200,140,130,151,140 send one alert; 200,140,160,140 send two.
-- Crossing deliveries (natedev message and phone push) go only while free space is below the alert line. A pending receipt above the line stays pending and sends at the next reading below it.
-- `save_delivery` accepts the natedev crossing receipt only when the delivered message held crossing text; a failure-only message leaves the receipt pending.
+- The duty notice and phone push go out only while free space is below the alert line. A pending delivery above the line retries at the next reading below it.
+- `save_delivery` records the crossing receipt for the duty notice only when the delivered message includes crossing text.
 - `config/lint.conf` holds `sweep_phone_rearm_gib=5` (range `0..`). `docs/as-built/build-memory-admission.md` states the rearm rule.
 - Rows in `scripts/lint/test_sweep.py`: `test_crossing_sends_both_channels_once_and_rearms_only_above_the_line`, `test_phone_floor_crossing_sends_once_until_free_space_rises`, `test_crossing_retries_only_the_channel_without_a_receipt`, `test_failure_after_an_interrupted_crossing_receipt_uses_no_crossing_key`.
 
@@ -2127,7 +2127,7 @@ Each Mac run without `--target-dir` trims the mirror target to `mac_budget_gib.<
 - When the Mac disk falls below the alert line, the alert lists each Mac cargo target with its size in GiB, marks held ones, and recommends the largest target that is not held.
 - `mac_folder_measurement(policy: MacFloor, targets: Sequence[str])` measures each root's direct children and each target in `targets` with `mac_folder_reclaimable_bytes`. It skips targets that no longer exist and symlinked targets. It does not scan the roots again.
 - `FloorOutcome.targets` holds `SearchedFloorTargets` (the target list `_hold_floor_pass` found, filtered by `policy.allows`; a search with no targets gives an empty one) or `FloorTargetsNotSearched`.
-- A Mac crossing alert sends only after a pass that searched for targets. Failure alerts and natedev alerts do not wait for a search.
+- A Mac crossing alert goes out only after a pass that searched for targets. Sweep failures and crossings on natedev need no search.
 - `folder_choice_lines` lists no choice that is inside, or holds, an earlier listed choice.
 - `folder_choices` keeps the Phase 99 rule: a folder with a `Cargo.toml` or `.git` is not a choice.
 

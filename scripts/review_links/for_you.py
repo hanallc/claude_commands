@@ -28,14 +28,13 @@ from scripts.direct import recorder_state
 from scripts.lib import atomic_file, conf, file_lock, tailscale
 from scripts.lib.user_zone import user_zone
 from scripts.production import (
-    change_routing, delivery_state, list_exchange, record_store, refused_actions, staff, update_registration,
+    change_routing, list_exchange, record_store, refused_actions, staff, update_registration,
 )
-from scripts.production.issues import source_paths as issue_source_paths
 from scripts.rebuild import need
-from scripts.review_links import page_frame, review_items
+from scripts.review_links import page_frame, refusal_answer_index, review_items
 from scripts.review_links.for_you_rows import (
     AWS_PRICE_CARD, GITHUB_ACCESS_CARD as GITHUB_ACCESS_CARD, MANUAL_CARD, REBUILD_CARD,
-    ActionRequesterName, CardKind, ForYouRow as ForYouRow, RebuildRequest, RefusalAnswerDelivery,
+    ActionRequesterName, CardKind, ForYouRow as ForYouRow, RebuildRequest,
 )
 from scripts.statusline import rebuild_row
 from scripts.whoami import github_unlock
@@ -423,7 +422,7 @@ def _refusal_question_paths(sources: list[Path], unavailable: list[UnavailableSo
                 continue
             folder = owner / "questions"
             sources.append(folder)
-            paths.extend(sorted(path for path in folder.iterdir() if path.match("question-*-refusal-*.md")))
+            paths.extend(sorted(path for path in folder.iterdir() if path.match(refusal_answer_index.SOURCE_PATTERN)))
         except FileNotFoundError:
             continue
         except OSError as error:
@@ -434,47 +433,44 @@ def _refusal_question_paths(sources: list[Path], unavailable: list[UnavailableSo
 
 def _refusal_answer_deliveries(questions: Mapping[Path, update_registration.QuestionRecord],
                                sources: list[Path], unavailable: list[UnavailableSource],
-                               status: DeliveryStatus | None) -> dict[Path, RefusalAnswerDelivery]:
-    """Read the active attempts and failure records that Studio uses for retries."""
+                               status: DeliveryStatus | None) -> dict[Path, refusal_answer_index.RefusalAnswerDelivery]:
+    """Read the indexed status of active Studio deliveries."""
     from scripts.review_links import change_page
 
     try:
         if status is None:
             status = change_page.DeliveryStatus(change_routing.review_root(sources=sources))
-        paths = issue_source_paths(status.root, change_page.DELIVERY_PREFIX + "*", sources=sources)
     except (OSError, ValueError) as error:
         unavailable.append(UnavailableSource("refusal answer delivery", str(error), partial=True))
         return {}
-    deliveries: dict[Path, RefusalAnswerDelivery] = {}
-    for path in paths:
+    try:
+        if not refusal_answer_index.complete(status.root, sources):
+            unavailable.append(UnavailableSource("refusal answer delivery", "The index needs repair.", partial=True))
+    except OSError as error:
+        unavailable.append(UnavailableSource("refusal answer delivery", str(error), partial=True))
+    entries: list[tuple[Path, Path]] = []
+    for question_path in questions:
         try:
-            fields = delivery_state.read_fields(path)
-            match fields.get("user_answer"):
-                case {"kind": "answer", "source": str(source), "studio_delivery_row": str(row)}:
-                    question_path = Path(source)
-                case _:
-                    continue
-            question_path = question_path.resolve()
-            if question_path not in questions:
-                continue
-            intent = delivery_state.decode_slot(fields.get("verdict"), "verdict")
-            if not isinstance(intent, delivery_state.DeliveryIntent):
-                continue
-            page = change_page.ReviewPage(question_path, question_path.parent, (row,), "")
-            sources.append(status.closeout_path(page, row))
-            failure = status.failed_delivery(page, row)
-            detail = failure.last_error if isinstance(failure, change_page.FailedDelivery) and failure.attempt == intent.attempt else None
-            if detail is not None or question_path not in deliveries:
-                deliveries[question_path] = RefusalAnswerDelivery(detail)
+            entries.extend((entry, question_path)
+                           for entry in refusal_answer_index.entries(status.root, question_path, sources))
+        except OSError as error:
+            unavailable.append(UnavailableSource("refusal answer delivery", str(error), partial=True))
+    deliveries: dict[Path, refusal_answer_index.RefusalAnswerDelivery] = {}
+    for entry, question_path in sorted(entries, key=lambda pair: pair[0].name):
+        try:
+            answer = refusal_answer_index.read_pending(status.root, entry, sources)
+            if isinstance(answer, refusal_answer_index.RefusalAnswerFailed) or question_path not in deliveries:
+                deliveries[question_path] = answer
         except FileNotFoundError:
             continue
-        except (OSError, ValueError, KeyError, TypeError) as error:
+        except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
             unavailable.append(UnavailableSource("refusal answer delivery", str(error), partial=True))
     return deliveries
 
 
 def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
-                           unavailable: list[UnavailableSource], status: DeliveryStatus | None) -> list[ForYouRow]:
+                           unavailable: list[UnavailableSource], status: DeliveryStatus | None, *,
+                           question_headers_only: bool = False) -> list[ForYouRow]:
     from scripts.production import the_list
 
     rows: list[ForYouRow] = []
@@ -482,7 +478,9 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
     now = the_list.now()
     for path in _refusal_question_paths(sources, unavailable):
         try:
-            question = update_registration.read_question_record(path, path.parent.parent.name)
+            owner = path.parent.parent.name
+            question = (update_registration.read_question_record(path, owner, index_only=True)
+                        if question_headers_only else update_registration.read_question_record(path, owner))
         except (OSError, ValueError, update_registration.RegistrationFailure) as error:
             unavailable.append(UnavailableSource(f"refusal question {path.name}", str(error), partial=True))
             continue
@@ -737,6 +735,7 @@ def read(config: Path | None = None, *,
          skipped_action: Callable[[Path, Exception], None] | None = None, for_console: bool = False,
          delivery_status: DeliveryStatus | None = None,
          read_only: bool = False,
+         question_headers_only: bool = False,
          ) -> ForYouSnapshot:
     """Read both stores and the comparison cache."""
     config = conf.path(rebuild_row.DEFAULT_CONFIG) if config is None else config
@@ -784,7 +783,8 @@ def read(config: Path | None = None, *,
     rows = [action_row(record, names.get(record.requested_by, record.requested_by)) for record in records]
     sources: list[Path] = []
     refusal_failures: list[UnavailableSource] = []
-    refusal_rows = _refusal_question_rows(names, sources, refusal_failures, delivery_status)
+    refusal_rows = _refusal_question_rows(names, sources, refusal_failures, delivery_status,
+                                         question_headers_only=question_headers_only)
     unavailable.extend(refusal_failures)
     if watch is not None:
         for path in sources:

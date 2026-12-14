@@ -46,11 +46,17 @@ A held target admits only work that its hold rules permit.
 
 ### Gate placement
 
-A gate from the claude repository reads the targets in registry order.
-It omits targets with `enabled.<target>=off` and applies the fixed placement rules to the rest.
-Standalone named module tests use the same default targets as full gates.
-Hand gate runs use the prepared copy handoff.
-The queue can place the prepared gate on natedev, `mac-linux` or AWS.
+A Claude gate keeps its configured targets in registry order, including targets with a closed switch or lane.
+The queue reads each switch and lane on each pass.
+An automatic gate that can use AWS waits for AWS while it is on.
+A request with caller-chosen targets skips the AWS-first hold after the queue confirms producer authority.
+A unit request waits for its producer to grant permission.
+An automatic gate can use a ready target while another target needs a reading.
+Hand test and type-check commands submit their commit through the prepared copy wrapper.
+The queue can place a prepared gate on the local target, Mac Linux, or AWS.
+A gate without a prepared handoff sends the `no-handoff` fact when it requests placement.
+The queue uses the registry to select only the local target or a Mac Linux guest for this request.
+The queue refuses the request if all direct targets are off.
 Named module tests on `mac-linux` use `run.time_limit_seconds` for each module and the full run.
 The controller writes a gate record for a full or `--affected` guest run in the `mac-linux` folder of Buildlog.
 The record selection is `full` or `affected`, as on natedev. A named run writes no record.
@@ -61,9 +67,13 @@ In a guest, it checks the parent gate process proof.
 Promotion without tests uses natedev.
 A hand test or type check uses the configured targets even when `BUILDLOG_GATE_TARGETS` is set.
 For a copy command that accepts named targets, explicit targets take precedence over `BUILDLOG_GATE_TARGETS`.
-Only a producer session can ask for named machines (List 845, List 2602). A unit asks its producer to run the command.
-A named-machine request is a `--targets` list or `BUILDLOG_GATE_TARGETS`. `verify.sh` has no flag that names a machine.
-A gate whose configuration leaves one target is sent with that target as its route. The configuration chose it, so it names no machine.
+The queue grants named machines to a producer or to a run with the producer's permission (List 2760).
+A request carries the machines of the caller's own word in one field, `asked` (List 2760): a `--targets` list, `BUILDLOG_GATE_TARGETS`, a `place-step --target`, `--local-only` (natedev) or `--mac-only` (the Mac). A route never names a machine. `verify.sh` has no flag that names a machine.
+A request carries what the step needs in the `facts` field: `macos` and `linux-only` (`--needs`), `tree-write` (`--writes-tree`), `gpu` (`--gpu-targets`) and `local-only` (the `gate.py` flags that keep a gate on the local machine).
+The queue builds the route from `asked` and `facts` and keeps no route that the caller sent. A gate's route is any eligible target; its candidates hold its targets.
+When the configuration excludes every machine but the local one, the route shows the local machine with the exclusion reasons (`placement.constrained_step_route`).
+Each placement request sends its command kind. A request with no command kind is refused for every caller with one line.
+A gate request sends the `gate.py --box-type` and `--region` pin (List 931) in `aws_only`, and a named module under its parent's reservation sends that reservation in `reservation`. The queue reads no argv for either.
 The admission service reads the peer process from the socket and walks its parent chain to the first Claude session.
 The staff record of that session must have the kind `producer`.
 A detached run has no session on its chain. Its run record (`UNIT_DETACHED_RECORD`) names the staff row, and its supervisor must be on the chain.
@@ -71,6 +81,15 @@ The record must be in the `detached_runs` folder of that staff row's open run. A
 A Codex process on the chain, a unit or showrunner session, no session, or an unreadable staff record or session registry gets one refusal line.
 A failed read refuses only that request; the service keeps serving.
 The refusal starts with "You may not ask for a machine; only a producer can authorize a named machine." and then names the machines and the caller.
+A placement request from a caller with a staff row gets no refusal: the run waits for the producer of that row (List 2760).
+- The client and the service log show the wait line "<member> asks for a machine: <machine>. Waits for producer <name>.".
+- The producer gets one `--urgent` message with the member, the machines, the command, the run and two answers.
+- `allow-machine` gives the permission. The next send of the waiting run takes it.
+- `admission_client.py refuse-machine <member> "<reason>"` ends each waiting run of that member with the producer's reason.
+- One ask covers all the machines of the run. A resend of the run sends no second message.
+- A run that ends takes its ask away. The asks and the refusals stay in the service state across a restart.
+- A caller with no staff row, or with no producer, keeps the refusal. The second refusal adds "The queue finds no producer to ask.".
+- The wait has no time limit.
 A producer can pin the next run of one staff member to one machine: `admission_client.py allow-machine <member> <machine> --until <time> "<reason>"` (List 2602).
 `<member>` is a staff name, staff id or session id.
 `--until` is `HH:MM` today or `YYYY-MM-DD HH:MM`, in the user's zone. A past time is refused. The reply prints the date.
@@ -90,21 +109,16 @@ A Mac pin makes a Mac-only run. A natedev pin makes a local run with the reason 
 A pin to another machine pins the movable steps to that machine.
 `verify.sh` refuses `--mac`, `--local` and `--target` with one line: "You may not ask for a machine; only a producer can authorize a named machine."
 The configured default needs no proof.
-The client reads the configuration for the candidates and for a local route that the configuration made. A caller's `CONF_DIR` can change that reading.
-The queue reads the step's fixed eligibility again from its own configuration, the same reading that each pass uses.
-A step on the configured order whose candidates leave out a machine that the queue allows names the machines it kept.
-A local route claimed from the configuration names natedev when the queue's reading allows another machine.
-A step whose candidates are only Hana GPU targets (`--gpu-targets`) is outside that reading and is the code's choice.
-A step with no command kind, or with a repository path that is not an absolute folder, is refused with one line: the queue cannot read its configuration.
-A reading that keeps a step on natedev holds only when the caller cannot write its inputs. The repository must be a configured repository.
-The command kind must be the kind of the command words (`cargo nextest`, `test`, `clippy`, `mend`, `check`, `doc`, `build`), a verb of the `verify.sh` call on the caller's process chain, or a hand made run (`hand_made.py` on the chain).
-Otherwise the step gets the same one-line refusal. A `--repo-root` of an unknown folder or a kind in `offload_exclude` from another caller proves nothing.
-A read error of the queue's own configuration files gives an empty reading or a read-failure exclusion (`state unreadable`, `mac_linux_settings_unreadable`). Neither proves a local claim, so that claim names natedev.
-A pin selection names its machine on any route (`offload.py --target`, a direct `offload.py` run). A Mac-only selection claims the `macos` fact on any route.
-A candidate with the caller's own settings file names its machine. A gate's AWS candidate keeps its settings file.
-The queue proves a pin selection itself in two cases. A Mac restart sends the episode again to the target of the queue's own assignment.
-A Mac copy (`copy_watch.py`) runs on the Mac target the same `cargo nextest run` words as a `cargo nextest` step of the caller's own run. The parent's profile words are left out. Another target or other words name the machine.
-`--kind final` keeps a step on natedev only when the `verify.sh` call on the caller's process chain has the verb `final`. Any other `--kind final` is the caller's claim and is refused.
+The queue builds the candidates and the selection of each step from the request fields and its own configuration (List 2760).
+The client's candidates, its selection and its settings files name no machine and are not read. A caller's `CONF_DIR` changes nothing.
+The `asked` field alone names a machine: one asked machine that is not natedev becomes the pin, and more asked machines keep only those candidates.
+The `facts` field gives the route: `macos` without a tree write makes a Mac-only selection and no pin, and a `LocalRequired` fact keeps the step on natedev. `--mac-only` sends the `macos` fact with its asked machine.
+A step whose candidates are only Hana GPU targets (`--gpu-targets`) keeps the configured `gpu_test_targets`.
+A step with a repository path that is not an absolute folder is refused with one line: the queue cannot read its configuration. The command kind is required.
+A read error of the queue's configuration files refuses the step with one line: "The queue cannot read its configuration for this step".
+A Mac copy (`copy_watch.py`) runs on the Mac target the same `cargo nextest run` words as a live `cargo nextest` step of the caller's own run. The parent's profile words are left out.
+The queue pins that copy to the Mac and drops its local candidates. Any other copy of a caller that is not a producer is refused: "The queue cannot prove this copy".
+`offload.py --target` and a direct `offload.py` run send the machine in `asked`.
 The rule and its configuration reading run at the first send of an episode. A repeat send of the same bytes passes as the first send did.
 It keeps the route and candidates that the rule gave the first send, and it takes no permission again. The service saves the digest of the first send, so a reload keeps the check.
 A later configuration change cannot refuse a waiting step. A send with changed bytes is a new ask.
@@ -138,7 +152,8 @@ A held natedev sends the lint judgment to the Mac. The Mac fix pass judges the f
 `--gpu-targets` keeps the configured `gpu_test_targets`; a caller cannot name the GPU targets.
 Checkpoint gates and batch probes pass no target names; `copies.py gate-step` selects the configured default.
 A gate that does not request placement uses natedev.
-The gate uses `ANY_ELIGIBLE_TARGET` with the candidates in its requested list.
+The queue makes the gate's targets (`gate_targets.queue_gate_request`). `asked` gives the caller's targets; with none, the queue reads the enabled targets.
+The `aws_only` pin keeps only AWS. A `local-only` gate keeps natedev. A gate under its parent's reservation keeps no target.
 `GateTargets` records candidate names in registry order and reasons for excluded machines.
 The Builds page shows these reasons in the Because field.
 The AWS gate scaler uses its scaler registry entry.
@@ -334,16 +349,16 @@ It saves no pass because a saved pass describes this machine.
 - After routing, every command checks the hold before taking the cargo token. A test gives this wait the same Mac retry hook, so a hold that starts just after routing still permits a Mac run. Per step, `scripts/lint/invoke.sh` checks it again after memory admission. A new hold returns the memory reservation, waits, then repeats memory admission. Mac runs answer to Mac claims, not natedev holds.
 - `verify.sh` and `invoke.sh` create a missing, nonempty `$TMPDIR` before they make temp files. The lint CLI sources `invoke.sh` before it runs a command, so it uses the same setup.
 - `buildlog-sample.timer` checks once per minute on natedev. `/build:page` and `/build:status` show the saved Mac idle alert. Three minutes without a natedev build or test on the Mac gives `MAC IDLE` when eligible steps wait. A block and an idle claim count as idle. A parked app does not count as build or test work. An active backoff or a failed probe mark shows `MAC UNREACHABLE` while eligible steps wait. Unreadable or stale state shows `MAC IDLE WATCH`.
-- Every pass atomically saves `~/.local/state/mac-idle/alert.json`. The views read that file and shared timing config without subprocesses or locks. Before a view shows a Mac condition line, it checks the local block, claim, backoff and failed probe files. The line shows only when the saved condition agrees with the live state. The watch message uses the reading from the current pass. After three minutes by default, the watch sends one message to the builds showrunner. It uses `scripts/production/showrunners.py address builds` to find the recipient. The machine watch sends the phone push. The idle interval and its send keys reset after an active job. The idle line requires waiting steps.
+- Every pass atomically saves `~/.local/state/mac-idle/alert.json`. The views read that file and shared timing config without subprocesses or locks. Before a view shows a Mac condition line, it checks the local block, claim, backoff and failed probe files. The line shows only when the saved condition agrees with the live state. The watch message uses the reading from the current pass. After three minutes by default, the watch sends one message to the `build-queue-alerts` duty holder. The machine watch sends the phone push. The idle interval and its send keys reset after an active job. The idle line requires waiting steps.
 - The machine watch, `scripts/buildlog/machine_watch.py`, is the one watch for every registered and pinned target: natedev, mac, mac-linux and hana-gpu. `buildlog sample` runs it each pass on natedev. It runs the Mac idle watch first, then one rule for each machine. A machine whose switch `enabled.<machine>` is on sends one notice when, for longer than its notice time, it is unusable or steps wait for it and it runs none.
 - The notice time is `excluded_notice_seconds.<machine>` in `config/build_targets.conf`, else `excluded_notice_seconds`. The Mac uses 600 seconds; every other machine uses 3600 seconds.
 - `mac_test.machine_switched_off` reads the machine switch `enabled.<target>=off` for every target (List 2531). It is the one switch for machine messages. A block or a `/build:hold` hold stops work, not messages, so a machine that does not answer while its switch is on is reported. An unreadable record or a bad value counts as on.
   If both the live and committed settings lack the switch, the settings check counts the target as on without a warning.
-- The unusable test follows the target kind. The Mac uses the saved Mac idle reading: unreachable while steps wait. A Hana control target is unusable when its image is stale. A Hana GPU target is unusable when GPU setup is refused, or when the AWS page shows a credential refusal. The watch uses `aws_page.launch_evidence`, the same read as the AWS page. That read takes the refusals after the newest good launch as the current run, and a capacity or price refusal stays in the run. The outage starts at the first refusal of the run, with no time window. Only a credential code or `BLOCKED` as the newest refusal makes the target unusable. A plain SSH target is unusable when its target state is `Unreachable` (failed probe or retry backoff). A busy, starting or unprovisioned Hana box does not count. The work test counts live step records that wait for the target while no step runs on it. A `waiting_hold` step waits for the local target, a `waiting_mac` step for an eligible macOS target, and a `waiting_ssh` step for the target that its state names; `verify.sh` writes that target with each `waiting_ssh` state. The Mac takes this count from its saved reading: a free Mac, an idle claim or a disk exclusion while steps wait.
+- The unusable test follows the target kind. The Mac uses the saved Mac idle reading: unreachable while steps wait. A Hana control target is unusable when its image is stale. A Hana GPU target is unusable when GPU setup is refused, or when the AWS page shows a credential refusal. The watch uses `launch_evidence.launch_evidence`, the same read as the AWS page. That module imports no page code, so a watch pass stays small. That read takes the refusals after the newest good launch as the current run, and a capacity or price refusal stays in the run. The outage starts at the first refusal of the run, with no time window. The watch saves the evidence in `machine-watch/launch_evidence.json` with the journal stamp (device, inode, size, mtime, ctime). When the journal has not changed, the next pass reads no journal or index byte. A journal changed less than 2 s before the read is read again in the next pass. Only a credential code or `BLOCKED` as the newest refusal makes the target unusable. A plain SSH target is unusable when its target state is `Unreachable` (failed probe or retry backoff). A busy, starting or unprovisioned Hana box does not count. The work test counts live step records that wait for the target while no step runs on it. A `waiting_hold` step waits for the local target, a `waiting_mac` step for an eligible macOS target, and a `waiting_ssh` step for the target that its state names; `verify.sh` writes that target with each `waiting_ssh` state. The Mac takes this count from its saved reading: a free Mac, an idle claim or a disk exclusion while steps wait.
 - A phone push goes to nate only when natedev, the Mac or mac-linux is unusable: only nate can repair a machine that does not answer. The Mac push keeps `mac_idle.unreachable` and its `mac-idle-<since>` key. Another machine uses `machine_watch.unreachable`, with the key `machine-watch-<machine>-<since>` and the clear check `machine_watch.py cleared --machine <machine> --since <since>`.
-- Every other notice is a session message to bob and to the builds showrunner, with the key `machine-watch-<machine>-<since>`: a machine that steps wait for and that runs none, and an unusable Hana target. A machine that takes no work is ours to repair, so it sends no phone push. The notice counts as sent only when both messages are confirmed; a retry sends both again, and the key stops a second delivery.
+- The `machine-outage-alerts` duty holder gets a message when a machine runs no waiting steps or a Hana target is unusable. The key `machine-watch-<machine>-<since>` prevents duplicate deliveries. The watch retries until it confirms the send. These cases send no phone push.
 - One outage sends one notice. The saved file `~/.local/state/machine-watch/<machine>.json` records `since`, `sent` and the notice kind, `push` or `message`. The `sent` mark clears only when the outage ends, the notice kind changes, or the machine switch is off. A change of kind starts a new outage, so its receivers get their own notice. The clear check `machine_watch.py cleared` exits 0 when the saved kind is no longer `push`. A lost or unreadable state file can send one more notice.
-- A unit block that holds the Mac with no Mac work for longer than the Mac notice time sends one session message to bob and one to the holder's showrunner (the block's showrunner, else the holder's unit labels). A block whose reason names nate, or a Mac with `enabled.mac=off`, sends none.
+- The `build-queue-alerts` duty holder gets one message when a unit block keeps the Mac idle past the Mac notice time. The block holder's showrunner also gets a message. The watch uses the showrunner on the block or finds it from the holder's unit labels. A block whose reason names nate sends no message. `enabled.mac=off` also stops the message.
 - Repairs still run only when no block or live claim exists. Buildlog schema 21 includes `mac_idle`, one row per cause per call; `message_showrunner` names its message action and failed sends stay pending without more rows. State lives under `~/.local/state/mac-idle/`. See the idle Mac watch in [mac-test-offload.md](mac-test-offload.md).
 - Exports for the build log: `BUILDLOG_TARGET` is `mac` from the start of a Mac attempt and for a call that ends there, empty after a decline or a lost run, `natedev` once tests start locally (a Mac pass confirmed on natedev is `natedev` with `BUILDLOG_MAC=passed`). `BUILDLOG_HOLD_WAIT_S` sums every wait a hold caused: routing sleeps, each declined Mac retry's seconds, and `wait-local`'s; memory waits are not counted. `BUILDLOG_MAC_HOLDER` carries a `busy` decline's `holder=` value and is passed on the `record.py call` line, never exported.
 
@@ -483,7 +498,7 @@ Target discovery uses `floor-discovery.json`.
 A workspace sweep uses `workspace-<sha256>.json`, named from its sorted output roots.
 A run from the workspace root and a run from a member folder share that record.
 The temporary sweep uses `temporary-sweep.json`.
-A failure tells natedev once per failure episode, and a clean pass ends the episode.
+A failure sends one message to the `disk-floor-alerts` duty holder per episode. A clean pass ends the episode.
 A workspace pass that finds no output root is skipped, so it keeps the episode open.
 A workspace sweep reads its working folder once, at start, for its output roots and budget.
 A gate can remove that checkout during the sweep, and the sweep continues.
@@ -545,9 +560,9 @@ A dry run takes no `floor.lock`, so it can plan while a real floor pass holds
 that lock and cannot block a real pass. Real passes still take it without waiting and save their pid and hold start
 in the lock file. If a known holder keeps a real pass below the floor from
 running longer than `floor_lock_alert_minutes=15` in `[sweep]`, the waiting pass
-tells natedev its pid, command and the free space. The start time, rather than
-the file's mtime, sets the age. A successful send is saved in the floor record
-once per pid and start time; failed sends are tried on the next pass. A pass
+sends the holder's PID, command, and free space to the `disk-floor-alerts` duty holder.
+The start time sets the age. The pass saves one receipt per PID and start time in the floor record.
+A failed send retries on the next pass. A pass
 that sees no holder keeps that receipt, so the same holder does not alert again.
 A hold whose start time is unreadable alerts once per pid, from the time a pass
 first saw it. Waiting passes serialize the receipt

@@ -161,6 +161,8 @@ class NoResultDeliveryProof(Enum):
 class DispatchComplete:
     reply: str
     anomalies: tuple[str, ...] = ()
+    # The worker's own final reply when reply adds run results above the DONE line; empty otherwise.
+    worker_reply: str = ""
     result_delivery: ResultDeliveryProof | NoResultDeliveryProof = field(
         default=NoResultDeliveryProof.UNVERIFIED, compare=False)
 
@@ -869,17 +871,20 @@ def dispatch_receipt(row: staff.StaffRow, line: str, dispatch_id: str, *,
         if (not stopped and isinstance(verify, VerifyPassDone) and verify.instance == instance
                 and pass_recorder.dispatch_delivery(passed).completion_id == dispatch_id):
             reply = replace(reply, result_delivery=_prove_result_delivery(directory, row, passed, transcript, verified))
+        # The reply carries each covered result that the worker did not read: a run that finished after
+        # the DONE, or a run that finished before it while its delivery to the worker waited (List 2792).
         finished_after_done = [
             deliveries[run_id].run for run_id in sorted(covered_by_reply)
             if run_id not in verified.results_before_done
-            and not _done_covers_finish(verified.done_at, deliveries[run_id].finished_at)]
+            and (not _done_covers_finish(verified.done_at, deliveries[run_id].finished_at)
+                 or detached_runs.result_not_sent(deliveries[run_id].run.get("delivery", "")))]
         if finished_after_done:
             body, _, done_line = reply.reply.rstrip().rpartition("\n")
             sections = [f"Detached run: {record['run_id']}\n"
                         + detached_runs.result_message(record, detached_runs.command_result(record))
                         for record in finished_after_done]
             text = "\n\n".join(part for part in (body.rstrip(), *sections, done_line) if part)
-            return replace(reply, reply=text)
+            return replace(reply, reply=text, worker_reply=reply.reply)
     return reply
 
 
@@ -3790,6 +3795,8 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
     outcome = ExitCode.OK
     launch_account = ((worker_panes.DestinationWorkerAccount(account) if account else
                        worker_panes.ConfiguredWorkerAccount.CURRENT) if isinstance(account, str) else account)
+    # The result list at the end shows only the selected workers.
+    listed = only
     observed = _read_workers(holder, record, only=only, scanned=runs)
     states = observed.states
     workers_held = quota_state.no_worker_mode()
@@ -4110,7 +4117,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
     if report is None:
         if outcome == ExitCode.OK:
             print(f"{holder.name}: workers {'restored' if changed else 'unchanged'}")
-        for result in _finished_worker_results(holder, record, held_runs):
+        for result in _finished_worker_results(holder, record, held_runs, only=listed):
             print(f"{result.worker}: phase {result.phase}; dispatch {result.dispatch_id}; reply {result.reply_path or 'unavailable'}")
     return outcome
 
@@ -4154,10 +4161,14 @@ class FinishedWorkerResult:
     finished_at: float
 
 
-def _finished_worker_results(holder: staff.StaffRow, record: staff.StaffSnapshot,
-                             runs: Iterable[Path]) -> list[FinishedWorkerResult]:
-    """List completed passes in open phases without changing the recorder."""
-    wanted = {str(row.id).encode(): row for row in record.find(kind="worker", parent=holder.id)}
+def _finished_worker_results(holder: staff.StaffRow, record: staff.StaffSnapshot, runs: Iterable[Path], *,
+                             only: frozenset[StaffId] | Literal["all"] = "all") -> list[FinishedWorkerResult]:
+    """List completed passes in open phases without changing the recorder.
+
+    A restore of selected workers lists only their passes (List 2730).
+    """
+    wanted = {str(row.id).encode(): row for row in record.find(kind="worker", parent=holder.id)
+              if only == "all" or row.id in only}
     results: dict[tuple[Path, str], FinishedWorkerResult] = {}
     for run in runs:
         try:

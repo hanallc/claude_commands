@@ -398,7 +398,7 @@ class QualifiedRecoveryTests(StaffTestCase):
         forwarded: list[tuple[str, int]] = []
         daemon = codex_daemon.CodexDaemon(self.root / "daemon", self.root / "codex.sock")
         world = PaneWorld()
-        self.addCleanup(world.process_directory.cleanup)
+        world.bind_process_root(self)
         pane_notice = "Fixture notice while the first pane lock is busy"
         config_dir = Path(os.environ["CONF_DIR"])
         _ = write_config_fixture(config_dir / "script_prompts.conf")

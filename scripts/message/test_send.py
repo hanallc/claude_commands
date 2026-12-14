@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from scripts.herdr import foreground_test_support
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.message.test_send_budget import write_configs
 from scripts.lint.memory_test_support import commit_config_fixture, write_config_fixture
@@ -54,14 +55,14 @@ from scripts.lib.script_envelope import script_prompt
 from scripts.hooks import conversation_pause
 from scripts.lib.stop_injection_test_support import InjectedStop, stop_once, stop_in_child
 from scripts.lib.socket_test_support import ShortUnixSocket, short_socket_directory
-from scripts.message import escalate, review_hold, send, send_later
+from scripts.message import escalate, review_hold, send, send_budget, send_later
 from scripts.message import failed_lookup
 from scripts.message.send_result import SEND_ABSENT_EXIT, SEND_CLOSED_EXIT
 from scripts.message.roster import roster as read_roster
 from scripts.message import repeat_guard
 from scripts.message.relay_identity import publish_relay_identity, relay_session_name
 from scripts.message.relay_test_support import write_relay_record
-from scripts.lib import conf, names, operation_deadline, process_start, models_registry, transcripts
+from scripts.lib import conf, names, operation_deadline, process_start, models_registry, peer_reach, transcripts
 from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.production import fake_unit_host, session_staff, staff, stall_watch, the_list, unit_lookup
 from scripts.message import send_result
@@ -82,7 +83,7 @@ from scripts.message.codex_test_support import FakeDaemon, daemon_session_row, r
 from scripts.message import roster
 from scripts.message import sessions, session_records
 from scripts.accounts import accounts, role_map
-from scripts.agents import shutdown, staff_record
+from scripts.agents import remote, shutdown, staff_record
 from scripts.agents.test_support import ShutdownTestCase, write_machine_config
 from scripts.lib.user_zone import user_zone
 from scripts.notify.user_action import REFUSED_BEFORE_SENDING, ActionRequired, NoActionRequired
@@ -105,6 +106,14 @@ def setUpModule() -> None:
     notice_sender = mock.patch.object(failed_lookup, "send_notice")
     _ = notice_sender.start()
     unittest.addModuleCleanup(notice_sender.stop)
+
+
+def _ssh_host(arguments: list[str]) -> str:
+    """Return the host of an SSH call: the first argument after the "-o" options."""
+    index = 0
+    while arguments[index] == "-o":
+        index += 2
+    return arguments[index]
 
 
 def stream(*events: dict[str, object]) -> str:
@@ -498,6 +507,10 @@ send._bound_relay(message, 2, [], {}, attempt)
                     ("pane report has null kind after connection", pid, (observation,), conversation, "failed"),
                     ("registry changed during pane read", pid, (observation,), conversation, "failed")):
                 process = {"name": "claude", "pid": foreground, "argv": ["claude"] if case == "another owner" else []}
+                if case == "another owner":
+                    foreground_test_support.write_argv(proc, pid, ["claude"])
+                else:
+                    (proc / str(pid) / "cmdline").unlink(missing_ok=True)
                 info = {"process_info": {"foreground_processes": [process]}}
                 pane: dict[str, object] = {"pane_id": place.pane}
                 if pane_report:
@@ -2245,6 +2258,20 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 self.assertIn("\n> Sender native id: session:forged", replay)
                 self.assertNotIn(separator, replay)
 
+    def test_a_review_ask_goes_to_the_ask_log_after_its_first_read(self) -> None:
+        asks = send.STATE / review_hold.REVIEW_ASK_LOG
+        ask = send.Message("session:absent", "change_page", "Ask", review_hold.REVIEW_ASK_LEAD + "Which layout?",
+                           "review:fixture/C1/1")
+        other = send.Message("session:absent", "change_page", "Answer", "The answer is saved.", "review:fixture/C1/2")
+        send.log(ask, send.Result("sent", ""), send.now())
+        self.assertFalse(asks.exists())
+        self.assertEqual(len(review_hold.review_ask_lines(send.STATE)), 1)
+        send.log(other, send.Result("sent", ""), send.now())
+        send.log(ask, send.Result("queued", "fixture offline"), send.now())
+        logged = [cast(dict[str, object], json.loads(line)) for line in review_hold.review_ask_lines(send.STATE)]
+        self.assertEqual([(entry["key"], entry["outcome"]) for entry in logged],
+                         [("review:fixture/C1/1", "sent"), ("review:fixture/C1/1", "queued")])
+
     def test_sender_and_forwarded_display_line_separators_are_quoted(self) -> None:
         self.session("absent", "Absent")
         for separator, space in (("\n\r", "  "), ("\u2028", " ")):
@@ -3562,7 +3589,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 with file_lock.exclusive(path), redirect_stderr(io.StringIO()) as error:
                     expected = send.EXIT["retry"] if lock == "delivery" else send.EXIT["failed"]
                     self.assertEqual(send.main(callback.callback), expected, lock)
-                    self.assertIn("Retry after 43 seconds.", error.getvalue(), lock)
+                    self.assertEqual("Retry every 43 seconds." in error.getvalue(), lock == "message", lock)
                     self.assertEqual(timers.active_callbacks(), [callback])
                     self.assertEqual(self.relayed, [])
 
@@ -3573,7 +3600,9 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             self.assertIn("--on-unit-inactive=43s", callback.arguments)
             with send.key_states() as states:
                 del states[batch.receipt]
-            self.assertEqual(send.main(callback.callback), send.EXIT["sent"])
+            with redirect_stderr(io.StringIO()) as error:
+                self.assertEqual(send.main(callback.callback), send.EXIT["sent"])
+            self.assertIn("the wait for the busy lock ended after 0 seconds: sent.", error.getvalue())
         self.assertEqual(timers.active_callbacks(), [])
         self.assertEqual(len(self.relayed), 1)
 
@@ -9528,6 +9557,8 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         process = herdr.HerdrProcess(old_pid, place, {"CLAUDE_CODE_SESSION_ID": "recipient"}, "claude", "")
         successor = replace(process, pid=new_pid, place=new_place)
         read_liveness = sessions.process_liveness
+        proc = self.root / "restart-processes"
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"HERDR_PROC": str(proc)})))
 
         def read_native(pid: int, *_arguments: object) -> herdr.NativeAgentProcess:
             if pid == old_pid:
@@ -9574,6 +9605,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                                                        "pane_not_found")
                     if change == "shell":
                         old_file.unlink()
+                        foreground_test_support.write_argv(proc, new_pid, ["bash"])
                         return {"process_info": {"shell_pid": new_pid, "foreground_process_group_id": new_pid,
                                                  "foreground_processes": [{"pid": new_pid, "argv": ["bash"]}]}}
                     pid = old_pid
@@ -9581,6 +9613,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                         old_file.unlink()
                     if change in ("new process", "new pane"):
                         pid = new_pid
+                    foreground_test_support.write_argv(proc, pid, ["claude"])
                     return {"process_info": {"foreground_processes": [{"pid": pid, "argv": ["claude"]}]}}
 
                 with (mock.patch.object(unit_lookup, "checked_conversation", REAL_CHECKED_CONVERSATION),
@@ -12304,7 +12337,7 @@ with open(sys.argv[1], "a") as lock:
              mock.patch.object(send, "machine", return_value="macbook"):
             code, lines = self.clear_check()
         command = cast(list[str], channel.call_args.args[0])
-        self.assertEqual(command[:-1], ["ssh", "-o", "BatchMode=yes", "natedev"])
+        self.assertEqual(command[:-1], ["ssh", *peer_reach.ssh_options(), "natedev"])
         self.assertEqual(command[-1], f"{send.REMOTE} retire --to user --from hana --key github-cold --exact-tag-key")
         self.assertEqual((code, lines), (0, ["retired: github-cold from hana: its check passed; on natedev:"
                                              + " cancelled: the emergency push for github-cold stopped"]))
@@ -13551,6 +13584,21 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertIn("roster problems omitted: 1", errors.getvalue())
         self.assertEqual(self.relayed, [])
 
+    def test_a_member_of_this_machine_is_answered_here_when_the_peer_is_not_reached(self) -> None:
+        here = remote.local_machine()
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        down = roster.Roster([], [roster.PeerNotReachedProblem(f"{remote.other_machine()}: not reached: fixture")])
+        for machine, answered_here in ((here, True), (remote.other_machine(), False)):
+            with self.subTest(machine=machine):
+                row = staff.StaffRow(staff.StaffId("closed-member-id"), "producer", "closed-member", staff.StaffRoot(),
+                                     current_session=staff.StaffId("closed-session"),
+                                     doc=staff.LiveDoc(machine, folder), worktree=staff.PresentWorktree(machine, folder))
+                with mock.patch.object(roster, "peer_roster", return_value=down):
+                    found = send.matching_recipients("closed-member", send.LocalThenPeer(), roster.Roster([], []),
+                                                     membership=staff.StaffSnapshot((row,)))
+                here_answer = isinstance(found, send.RecipientMatches) and isinstance(found.destination, send.LocalOnly)
+                self.assertEqual(here_answer, answered_here, found)
+
     def test_peer_read_supplies_this_machines_staff_document(self) -> None:
         membership = staff.snapshot()
         known = role_map.RoleMap.__new__(role_map.RoleMap)
@@ -14193,7 +14241,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             send.template_fix_notice(dict(record, text_id="disk"))
             self.assertEqual(launch.call_count, 2)
             command = cast(list[str], launch.call_args.args[0])
-            self.assertEqual(command[2:5], ["template-fix-deliver", "disk", "natedev"])
+            self.assertEqual(command[2:4], ["template-fix-deliver", "disk"])
             self.assertIn("reader-starts-cold", command[-1])
             self.assertIn("The work stopped.", command[-1])
         tomorrow = send.now() + timedelta(days=1)
@@ -14267,17 +14315,43 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             send.template_fix_notice({"text_id": "disk"})
             send.template_fix_notice({"text_id": "quota"})
             commands = [cast(list[str], call.args[0]) for call in launch.call_args_list]
-            self.assertEqual([command[2:5] for command in commands], [
-                ["template-fix-deliver", "disk", "natedev"],
-                ["template-fix-deliver", "quota", "natedev"],
+            self.assertEqual([command[2:4] for command in commands], [
+                ["template-fix-deliver", "disk"],
+                ["template-fix-deliver", "quota"],
             ])
         stamps = [path.read_text() for path in directory.iterdir() if path.suffix != ".lock"]
         self.assertCountEqual(stamps, ["disk", "quota"])
 
+    def template_notice_holder(self) -> staff.StaffRow:
+        holder = duty_holder_fixture(staff.Duty.TEMPLATE_FIX_NOTICES, "template notice holder")
+        _ = self.enterContext(mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((holder,))))
+        return holder
+
+    def test_template_notice_holder_and_console_fallback(self) -> None:
+        holder = self.template_notice_holder()
+        fallback = replace(duty_holder_fixture(staff.Duty.TEMPLATE_FIX_NOTICES, "console owner"), duties=())
+        configuration = self.root / "template notice config"
+        _ = write_config_fixture(configuration / "console.conf", f"owner.default={fallback.id}\n")
+        with (mock.patch.dict(os.environ, {"CONF_DIR": str(configuration)}),
+              mock.patch.object(send_budget, "seconds", return_value=5)):
+            with mock.patch.object(send, "run", return_value=(0, "SENT: fixture\n", "")) as transport:
+                send.deliver_template_fix("quota", "Fix the quota push today.")
+            argv = cast(list[str], transport.call_args.args[0])
+            self.assertEqual(argv[argv.index("--to") + 1], f"staff:{holder.id}")
+            self.assertEqual(argv[-1], "Fix the quota push today.")
+            record = staff.StaffSnapshot((replace(holder, duties=()), fallback))
+            with (mock.patch.object(staff, "snapshot", return_value=record),
+                  mock.patch.object(send, "run", return_value=(0, "SENT: fixture\n", "")) as transport):
+                send.deliver_template_fix("quota", "Fix the quota push today.")
+            argv = cast(list[str], transport.call_args.args[0])
+            self.assertEqual(argv[argv.index("--to") + 1], f"staff:{fallback.id}")
+            self.assertIn("No staff row holds template-fix-notices;", argv[-1])
+
     def test_notice_recipient_refusals_are_recorded_with_the_template_id_once(self) -> None:
+        _ = self.template_notice_holder()
         for reason in ("send.py: no roster session has address session:old", "send.py: natedev matches 2 sessions:"):
             with self.subTest(reason=reason), mock.patch.object(send, "run", return_value=(2, "", reason)) as deliver:
-                self.assertEqual(send.main(["template-fix-deliver", "quota", "natedev", "Fix the quota push today."]), 0)
+                self.assertEqual(send.main(["template-fix-deliver", "quota", "Fix the quota push today."]), 0)
                 deliver.assert_called_once()
         entries = [cast(send.TemplateFixErrorRecord, json.loads(line)) for line in (self.root / "notify/template-fix-errors.jsonl").read_text().splitlines()]
         self.assertEqual([entry["text_id"] for entry in entries], ["quota", "quota"])
@@ -14285,8 +14359,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertIn("matches 2 sessions", entries[1]["error"])
 
     def test_notice_worker_records_transport_timeout_without_a_retry(self) -> None:
+        _ = self.template_notice_holder()
         with mock.patch.object(send, "run", return_value=(None, "", "")) as deliver:
-            send.deliver_template_fix("quota", "natedev", "Fix the quota push today.")
+            send.deliver_template_fix("quota", "Fix the quota push today.")
             deliver.assert_called_once()
         entry = cast(send.TemplateFixErrorRecord, json.loads((self.root / "notify/template-fix-errors.jsonl").read_text()))
         self.assertEqual((entry["text_id"], entry["error"]), ("quota", "timed out"))
@@ -15668,7 +15743,7 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual((status, errors), (0, ""), output)
         forwarded = self.forwarded()[-1]
         self.assertEqual(forwarded[forwarded.index("--to") + 1], "session:registry-peer")
-        self.assertTrue(all(cast(list[str], call["args"])[2] == "mac" for call in self.ssh_calls()))
+        self.assertTrue(all(_ssh_host(cast(list[str], call["args"])) == "mac" for call in self.ssh_calls()))
         self.assertEqual(self.relayed + self.daemon_calls, [])
         status, output, errors = self.run_main("mac", "--machine", "mac", text="Explicit machine")
         self.assertEqual((status, errors), (0, ""), output)
@@ -15706,7 +15781,7 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
                 forwarded = self.forwarded()[-1]
                 self.assertEqual(forwarded[forwarded.index("--to") + 1], address)
                 self.assertIn("--here", forwarded)
-                self.assertTrue(all(cast(list[str], call["args"])[2] == host
+                self.assertTrue(all(_ssh_host(cast(list[str], call["args"])) == host
                                     for call in self.ssh_calls()))
         self.assertEqual(len(self.forwarded()), 4)
         self.assertEqual(self.relayed, [])
@@ -15758,14 +15833,14 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
         status, output, errors = self.run_main("bare name", "--machine", "mac")
         self.assertEqual((status, errors), (0, ""), output)
         self.assertEqual(len(self.ssh_calls()), 1)
-        self.assertEqual(cast(list[str], self.ssh_calls()[0]["args"])[2], "mac")
+        self.assertEqual(_ssh_host(cast(list[str], self.ssh_calls()[0]["args"])), "mac")
         self.assertEqual(self.forwarded()[0][self.forwarded()[0].index("--to") + 1], "staff:remote")
         self.assertIn("--here", self.forwarded()[0])
         for host in ("Nates-MacBook-Pro-2023", "MAC", "nates-MACBOOK-pro-2023"):
             with self.subTest(host=host):
                 status, output, errors = self.run_main("bare name", "--machine", host)
                 self.assertEqual((status, errors), (0, ""), output)
-                self.assertEqual(cast(list[str], self.ssh_calls()[-1]["args"])[2], "mac")
+                self.assertEqual(_ssh_host(cast(list[str], self.ssh_calls()[-1]["args"])), "mac")
         before = len(self.ssh_calls())
         status, output, errors = self.run_main("bare name", "--machine", "other-host")
         self.assertEqual(status, 2)

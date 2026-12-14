@@ -868,6 +868,14 @@ class _BindingScan:
             begin = finish + 1
         return sites
 
+    def wrapped_parameter_comma(self, index: int) -> bool:
+        """Identify a comma before the closing parenthesis of a wrapped function signature."""
+        if self.words[index:index + 2] != (",", ")") or self.tokenized.lines[index] == self.tokenized.lines[index + 1]:
+            return False
+        opening = self.parents.get(index)
+        return opening is not None and self.ends[opening] == index + 1 and any(
+            site.kind == "fn parameter" and self.parents.get(site.start) == opening for site in self.sites)
+
     def _pattern_sites(self) -> tuple[PatternSite, ...]:
         sites: list[PatternSite] = []
         words, size = self.words, len(self.words)
@@ -1443,6 +1451,12 @@ def _binding_alignment(before: _BindingScan, after: _BindingScan,
     old, new = before.words, after.words
     a, b = 0, 0
     while a < len(old) and b < len(new):
+        if old[a] == ")" and after.wrapped_parameter_comma(b):
+            b += 1
+            continue
+        if new[b] == ")" and before.wrapped_parameter_comma(a):
+            a += 1
+            continue
         aligned[a] = b
         if (b + 2 < len(new) and new[b:b + 2] == (old[a], ":") and (old[a], new[b + 2]) in pairs
                 and before.shorthand(a)):

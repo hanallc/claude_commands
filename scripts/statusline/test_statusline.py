@@ -29,7 +29,7 @@ from zoneinfo import ZoneInfo
 from scripts.accounts import accounts, new_account
 from scripts.direct import recorder_state
 from scripts.for_you.action import ActionStore
-from scripts.lib import conf, conf_reads, file_lock
+from scripts.lib import conf, conf_reads, file_lock, peer_reach
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
 from scripts.lib.shell_test_support import fixture_zsh_environment
 from scripts.production import session_labels, staff
@@ -1866,6 +1866,19 @@ class RebuildRowTests(unittest.TestCase):
 
     def test_unreachable_mac_does_not_hide_the_local_item(self) -> None:
         self.assertEqual(self.answer("/nix/store/old-linux", ""), "rebuild natedev")
+
+    def test_a_recent_mac_connect_failure_skips_the_mac_probe(self) -> None:
+        commands: list[list[str]] = []
+
+        def run(command: list[str]) -> str:
+            commands.append(command)
+            return "/nix/store/old-linux"
+
+        down = peer_reach.NotReached("mac", "ssh: connect to host mac port 22: Connection timed out")
+        paths = rebuild_row.ExpectedSystems("a" * 40, (), "/nix/store/main-system", "/nix/store/main-system")
+        with patch.object(peer_reach, "recent_not_reached", return_value=down):
+            self.assertEqual(rebuild_row.row(self.settings(), paths, run), "rebuild natedev")
+        self.assertEqual([command[0] for command in commands], ["realpath"])
 
     def test_comment_only_commit_has_the_same_outpath(self) -> None:
         self.assertEqual(self.answer("/nix/store/unchanged", "/nix/store/unchanged", "/nix/store/unchanged"), "")

@@ -9,7 +9,7 @@ from collections import Counter, deque
 from collections.abc import Collection, Generator, Iterable, Mapping, Sequence
 from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager, nullcontext
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 import errno
 import hashlib
 import heapq
@@ -206,7 +206,7 @@ class CloudGateProvider(Protocol):
 
 def scaler_provider() -> CloudGateProvider:
     """Load the scaler adapter on the provider evidence worker."""
-    return cast(CloudGateProvider, cast(object, import_module("scripts.aws_target.cloud_gate")))
+    return cast(CloudGateProvider, cast(object, import_module("scripts.aws_target.cloud_gate_run")))
 
 
 # The scaler gives no answer yet when a cost file changes during its spending check.
@@ -240,17 +240,24 @@ class InProcessScalerReader:
 
     def read(self, mode: SuiteMode, daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT,
              pin: GatePin = NO_PIN) -> ScalerEligibility:
-        return scaler_availability(mode, daily_limit, pin)
+        from scripts.build_queue.scaler_reading import start_limit_notice_delivery
+
+        answer = scaler_availability(mode, daily_limit, pin)
+        start_limit_notice_delivery(answer, time.time())
+        return answer
 
     def spending(self, bindings: tuple[gate_dispatch.GateDispatchBinding, ...], now: int, wake: Callable[[], None],
                  daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> Future[ScalerEligibility]:
         """Give the answer at once, so the pass that asks uses it and no wake is necessary."""
-        from scripts.build_queue.scaler_reading import aws_gate_spending
+        from scripts.build_queue.scaler_reading import aws_gate_spending, start_limit_notice_delivery
 
         _ = wake
 
         answer: Future[ScalerEligibility] = Future()
-        answer.set_result(aws_gate_spending(bindings, now, daily_limit=daily_limit))
+        started = time.monotonic()
+        eligibility = aws_gate_spending(bindings, now, daily_limit=daily_limit)
+        start_limit_notice_delivery(eligibility, now + (time.monotonic() - started))
+        answer.set_result(eligibility)
         return answer
 
     def close(self) -> None:
@@ -376,6 +383,10 @@ MAC_GRANTS_FILE = "mac_grants.jsonl"
 PlacementEvidenceKeys = dict[tuple[str, placement.PlacementDestination], placement.HostEvidenceKey | placement.EvidenceNeeded]
 
 
+class ScalerSwitchedOff(ValueError):
+    """The scaler switch or lane closed after placement."""
+
+
 @dataclass(frozen=True)
 class RetryAfterAvailability:
     """The target needs an available reading taken after the decline."""
@@ -387,8 +398,8 @@ def confirms_guest_run(assignment: placement.PlacementAssignment,
                        evidence: execution_identity.ExecutionEvidence) -> bool:
     """Use execution evidence that matches the assigned guest and attempt."""
     destination = assignment.destination
-    if (destination.target != "mac-linux" or destination.provider != "ssh"
-            or not assignment.attempt or not isinstance(evidence, execution_identity.ObservedExecution)):
+    if (not is_mac_linux_guest(destination) or not assignment.attempt
+            or not isinstance(evidence, execution_identity.ObservedExecution)):
         return False
     identity = evidence.identity
     return (identity.host == destination.host and identity.pid > 0 and bool(identity.start_time)
@@ -401,38 +412,48 @@ class MacLinuxReadyForProbe:
     """The guest is enabled and its backoff permits a reading."""
 
     registry: conf.ConfigRead
+    target: target_config.SshTarget
     failed_at: float
 
 
-def mac_linux_backoff(now: float) -> MacLinuxReadyForProbe | placement.TemporaryExclusion:
+def mac_linux_backoff(now: float, *, key: placement.HostEvidenceKey | None = None
+                      ) -> MacLinuxReadyForProbe | placement.TemporaryExclusion:
     from scripts.mac_test import eligibility
 
     try:
-        registry = _provider_configuration().read("build_targets")
-        target = records.effective_target(eligibility.MAC_LINUX_TARGET,
-            placement.ConfiguredProviderSettings(), configuration=registry)
+        configuration = _provider_configuration()
+        registry = configuration.read("build_targets")
+        if key is None:
+            registered = target_config.read_targets(purpose=target_config.RegistryRead.PLACEMENT, configuration=registry)
+            guests = tuple(target for target in registered if target_config.is_gate_guest(target))
+            target = guests[0] if len(guests) == 1 else None
+        else:
+            target = configuration.target(key.destination.target, key.settings)
         if not isinstance(target, target_config.SshTarget):
             return placement.TemporaryExclusion("mac_linux_unregistered")
         if target.platform != "linux":
             return placement.TemporaryExclusion("mac_linux_settings_unreadable")
-        if not eligibility.mac_linux_enabled(registry):
+        if isinstance(target_config.enabled_lane_limit(registry, target.name, "claude_commands"),
+                      target_config.ClosedLane):
             return placement.TemporaryExclusion("mac_linux_off")
     except (OSError, ValueError):
         return placement.TemporaryExclusion("mac_linux_settings_unreadable")
+    # The SSH adapter keeps guest backoff in its original state directory.
+    state_target = eligibility.MAC_LINUX_TARGET
     try:
-        backoff = eligibility.read_backoff(now, eligibility.MAC_LINUX_TARGET, strict=True)
+        backoff = eligibility.read_backoff(now, state_target, strict=True)
         if isinstance(backoff, eligibility.ActiveBackoff):
             return placement.TemporaryExclusion("mac_linux_backoff")
         if isinstance(backoff, eligibility.UnreadableBackoff):
             return placement.TemporaryExclusion("mac_linux_backoff_unreadable")
-        failed_at = eligibility.backoff_path(eligibility.MAC_LINUX_TARGET).stat().st_mtime
+        failed_at = eligibility.backoff_path(state_target).stat().st_mtime
     except target_config.ConfigError:
         return placement.TemporaryExclusion("mac_linux_unregistered")
     except FileNotFoundError:
         failed_at = float("-inf")
     except OSError:
         return placement.TemporaryExclusion("mac_linux_backoff_unreadable")
-    return MacLinuxReadyForProbe(registry, failed_at)
+    return MacLinuxReadyForProbe(registry, target, failed_at)
 
 
 @dataclass(frozen=True)
@@ -482,18 +503,30 @@ class SourceAlertJob:
 class AdmissionAlertSend:
     """Track the bounded sender without waiting for the ledger update."""
 
-    def __init__(self, launch_gate: offload.CaptureLaunchGate) -> None:
+    def __init__(self, launch_gate: offload.CaptureLaunchGate, *, urgent: bool = False) -> None:
         self.launch_gate: offload.CaptureLaunchGate = launch_gate
         self.active: threading.Lock = threading.Lock()
+        self.urgent: bool = urgent
 
     def send(self, recipient: str, message: str, once_key: str = "") -> bool:
         token = _ALERT_SEND.set(self)
         try:
+            if self.urgent:
+                return send_admission_alert(recipient, message, once_key=once_key, urgent=True)
+            # A plain alert keeps the calls that the alert tests patch.
             if once_key:
                 return send_admission_alert(recipient, message, once_key=once_key)
             return send_admission_alert(recipient, message)
         finally:
             _ALERT_SEND.reset(token)
+
+    def send_build_queue_alert(self, message: str, once_key: str = "") -> bool:
+        try:
+            recipient = duty_alert.recipient(staff.Duty.BUILD_QUEUE_ALERTS)
+        except (OSError, ValueError) as error:
+            print(f"memory admission: cannot route the build queue alert: {error}", file=sys.stderr)
+            return False
+        return self.send(recipient.address, recipient.message(message), once_key=once_key)
 
     def finish(self) -> None:
         """Wait for a sender that has started."""
@@ -537,14 +570,14 @@ NO_CLIENT_ALERT = 67
 NO_CLIENT_REFRESH_TIMES = 2
 
 
-def send_admission_alert(recipient: str, message: str, *, once_key: str = "") -> bool:
-    """Send an alert outside the admission pass."""
+def send_admission_alert(recipient: str, message: str, *, once_key: str = "", urgent: bool = False) -> bool:
+    """Send an alert outside the admission pass; an urgent alert is a due-time send (List 2760)."""
     from scripts.message import send_budget, send_result
     from scripts.message.session_send import session_send_argv
 
     try:
         settings = conf.read("lint")
-        command = session_send_argv(recipient, sender="build-admission", lint_settings=settings, once_key=once_key, urgent=False)
+        command = session_send_argv(recipient, sender="build-admission", lint_settings=settings, once_key=once_key, urgent=urgent)
         result = run_admission_sender(command, message=message,
                                       timeout=send_budget.seconds(settings.number("sweep_sender_timeout_seconds")))
         if result.returncode in (send_result.EXIT["sent"], send_result.EXIT["queued"]):
@@ -591,7 +624,8 @@ def deliver_source_refusal(alert: SourceAlert, *, send: Callable[[str, str], boo
         claimed = outage_alerts.claim(alert.key)
         if isinstance(claimed, outage_alerts.AlertClaim):
             try:
-                if not send("bob", source_refusal_delivery_message(alert.message)):
+                recipient = duty_alert.recipient(staff.Duty.BUILD_QUEUE_ALERTS)
+                if not send(recipient.address, recipient.message(source_refusal_delivery_message(alert.message))):
                     return False
                 outage_alerts.delivered(claimed, sent_at=now())
                 return True
@@ -1556,6 +1590,9 @@ class ServiceState:
     planned_slots: dict[str, records.BetweenStepsSlot] = field(default_factory=dict, kw_only=True)
     ended_step_plans: dict[str, wire.RunIdentity] = field(default_factory=dict, kw_only=True)
     machine_permissions: dict[str, wire.MachinePermission] = field(default_factory=dict, kw_only=True)
+    # The runs that ask for a machine and wait for the producer, and the producer refusals that they have not read (List 2760).
+    machine_asks: dict[str, wire.MachineAsk] = field(default_factory=dict, kw_only=True)
+    machine_refusals: dict[str, str] = field(default_factory=dict, kw_only=True)
     run_steps: dict[str, wire.RunSteps] = field(default_factory=dict, kw_only=True)
     # The hex digest of the bytes of each episode's first send; a reload keeps the repeat-send check (bob 00:54, point 3).
     placement_request_digests: dict[str, str] = field(default_factory=dict, kw_only=True)
@@ -2106,12 +2143,23 @@ class MacDiskShortage:
     reading: MacDiskReading | NoMacDiskReading = NoMacDiskReading()
 
 
+PROBE_UNREACHABLE = "unreachable"
+
+
+@dataclass
+class ProbeCall:
+    """One probe call on its own thread. Only that thread writes the answer."""
+
+    done: threading.Event = field(default_factory=threading.Event)
+    answer: placement.HostEvidence | Exception | None = None
+
+
 class HostEvidenceWorker:
     """One target reader publishes evidence without blocking the service loop."""
 
     def __init__(self, key: placement.HostEvidenceKey,
                  probe: Callable[[placement.HostEvidenceKey], placement.HostEvidence],
-                 clock: Clock, wake: int, interval: float, *,
+                 clock: Clock, wake: int, interval: float, *, timeout: float,
                  launch_gate: offload.CaptureLaunchGate | None = None) -> None:
         self.key: placement.HostEvidenceKey = key
         self.probe: Callable[[placement.HostEvidenceKey], placement.HostEvidence] = probe
@@ -2126,6 +2174,9 @@ class HostEvidenceWorker:
         self.dispatch_observations: dict[str, DispatchEvidence] = {}
         self.due: dict[placement.HostEvidenceKey, float] = {key: 0.0}
         self.subscriptions: dict[placement.HostEvidenceKey, object] = {key: object()}
+        # The probe time limit of each key; a call that passes it plus one pass gives an unreachable reading.
+        self.timeouts: dict[placement.HostEvidenceKey, float] = {key: timeout}
+        self.probe_call: ProbeCall | None = None
         self.refresh_generation: int = 0
         self.stopped: threading.Event = threading.Event()
         self.requested: threading.Event = threading.Event()
@@ -2231,8 +2282,9 @@ class HostEvidenceWorker:
             _ = self.dispatch_probes.pop(attempt_key, None)
             _ = self.dispatch_observations.pop(attempt_key, None)
 
-    def request(self, key: placement.HostEvidenceKey) -> None:
+    def request(self, key: placement.HostEvidenceKey, timeout: float) -> None:
         with self.lock:
+            self.timeouts[key] = timeout
             if key in self.due:
                 return
             self.due[key] = 0.0
@@ -2261,6 +2313,7 @@ class HostEvidenceWorker:
         with self.lock:
             _ = self.due.pop(key, None)
             _ = self.subscriptions.pop(key, None)
+            _ = self.timeouts.pop(key, None)
             _ = self.observations.pop(key, None)
             for attempt, probe in tuple(self.dispatch_probes.items()):
                 if probe.key == key:
@@ -2328,8 +2381,7 @@ class HostEvidenceWorker:
         observed_at = self.clock.now()
         observed_monotonic = self.clock.monotonic()
         try:
-            with self.probe_controller.own_captures() if self.probe_controller is not None else nullcontext():
-                evidence = self.probe(key)
+            evidence = self._call_probe(key)
             if evidence.key != key:
                 raise ValueError("provider evidence has a different policy key")
             if isinstance(evidence, placement.FreshHostEvidence):
@@ -2399,6 +2451,43 @@ class HostEvidenceWorker:
         self.requested.set()
         if self.probe_controller is not None:
             self.probe_controller.close_captures()
+
+    def _call_probe(self, key: placement.HostEvidenceKey) -> placement.HostEvidence:
+        """End each probe call at its time limit plus one pass with an unreachable reading.
+
+        The call runs on its own thread, which holds no worker lock and writes only its own ProbeCall.
+        A late answer is dropped. No second call starts while a late call still runs.
+        """
+        late = self.probe_call
+        if late is not None and not late.done.is_set():
+            return placement.HostEvidenceUnavailable(key, self.clock.now(), PROBE_UNREACHABLE)
+        with self.lock:
+            limit = self.interval + self.timeouts.get(key, 0.0)
+        call = ProbeCall()
+        self.probe_call = call
+        context = copy_context()
+        threading.Thread(target=context.run, args=(self._answer_probe, call, key),
+                         name="placement-evidence-call-" + key.destination.target, daemon=True).start()
+        if not call.done.wait(limit):
+            if self.probe_controller is not None:
+                # Stop the command that the late call waits on, so its thread can end.
+                self.probe_controller.stop()
+            return placement.HostEvidenceUnavailable(key, self.clock.now(), PROBE_UNREACHABLE)
+        answer = call.answer
+        if isinstance(answer, Exception):
+            raise answer
+        if answer is None:
+            raise ValueError("the probe call ended without an answer")
+        return answer
+
+    def _answer_probe(self, call: ProbeCall, key: placement.HostEvidenceKey) -> None:
+        try:
+            with self.probe_controller.own_captures() if self.probe_controller is not None else nullcontext():
+                call.answer = self.probe(key)
+        except Exception as error:
+            call.answer = error
+        finally:
+            call.done.set()
 
 
 def repeated_refusal(previous: placement.HostEvidence | None, evidence: placement.HostEvidence) -> bool:
@@ -2740,6 +2829,7 @@ class LocalPlacementPreview:
     inputs: records.QueueInputs
     deferred_owners: set[str]
     starting_owners: set[str]
+    waits: dict[str, records.WaitReason]
 
 
 QueueChange = wire.PrioritySetRequest | wire.PriorityClearRequest
@@ -2825,7 +2915,7 @@ CLOUD_SLOTS_FULL = placement.TemporaryExclusion("cloud slots full")
 
 
 def is_mac_linux_guest(destination: placement.PlacementDestination) -> bool:
-    return destination.provider == "ssh" and destination.target == "mac-linux"
+    return placement.is_saved_gate_guest_destination(destination)
 
 
 @dataclass(frozen=True)
@@ -2861,6 +2951,12 @@ def _matches_retained_claim(destination: placement.PlacementDestination, claim: 
 
 
 GUEST_CLEANUP_UNCONFIRMED = "cleanup unconfirmed"
+
+
+def uses_automatic_gate_targets(request: wire.PlacementRequest) -> bool:
+    targets = request.identity.gate_targets
+    return (targets is not None and isinstance(request.identity.asked, wire.NoAskedMachine)
+            and not request.constraints.aws_only.pinned and "local-only" not in request.identity.facts)
 
 
 def _placement_history_applies(saved: records.SavedPlacementAssignment, request: wire.PlacementRequest) -> bool:
@@ -3266,6 +3362,51 @@ def row_line_name(row: records.Waiter) -> str:
     return codec.wait_line_name(row.get("unit", ""), row.get("session_name", ""), row.get("folder", ""), what)
 
 
+type StepCandidates = Callable[[wire.PlacementRequest, str], tuple[placement.PlacementCandidate, ...] | str]
+type GateRequestMaker = Callable[[wire.PlacementRequest], wire.PlacementRequest | str]
+
+
+def _configured_candidates(request: wire.PlacementRequest, pin: str) -> tuple[placement.PlacementCandidate, ...] | str:
+    """The step's candidates from the queue's own configuration, or why the queue cannot read them (List 2760).
+
+    pin names the one machine that the step is pinned to, or is empty. A local route keeps the step's local reason.
+    """
+    from scripts.build_targets import build_targets
+    from scripts.direct import step_selection
+
+    constraints, route = request.constraints, request.route
+    kind = constraints.command_kind
+    if isinstance(kind, placement.CommandKindNotSent):
+        return "the request sends no command kind"
+    routing = (route if isinstance(route, target_config.LocalRequired) and route != target_config.WRITES_TREE
+               else target_config.ANY_ELIGIBLE_TARGET)
+    try:
+        gpu = target_config.gpu_test_targets(conf.read("build_targets")) if "gpu" in request.identity.facts else ()
+        built = build_targets.fixed_placement_constraints(Path(constraints.repository), constraints.package, kind,
+            constraints.command, constraints.session, constraints.source_key, routing,
+            step_selection.Pinned(pin) if pin else step_selection.ROUTED,
+            writes_tree=named_machines.writes_tree(request), gpu_test_targets=gpu)
+    except (OSError, conf.Unusable, target_config.ConfigError, ValueError) as error:
+        return str(error)
+    if gpu and not built.candidates:
+        return "no configured candidate matches gpu_test_targets"
+    return built.candidates
+
+
+def _configured_gate_request(request: wire.PlacementRequest) -> wire.PlacementRequest | str:
+    from scripts.build_targets.gate_targets import queue_gate_request
+
+    return queue_gate_request(request)
+
+
+def _member_producer(member_id: str) -> staff.StaffRow | None:
+    """The producer of a staff row's production: the producer map row or the producer on its owner chain (List 2760)."""
+    from scripts.production import producer_map
+
+    found = producer_map.producer_for(staff.StaffId(member_id), staff.local_snapshot())
+    return found.producer if isinstance(found, producer_map.MappedProducer) else None
+
+
 def _staff_member(reference: str) -> staff.StaffRow | None:
     """The staff row that a staff id, a current session id or one exact name gives (List 2602)."""
     row = staff.local_snapshot().resolve_member_reference(reference)
@@ -3348,7 +3489,9 @@ class AdmissionServer:
                  scaler_reader: ScalerReader | None = None,
                  caller_role: Callable[[int], named_machines.CallerRole] | None = None,
                  member_row: Callable[[str], staff.StaffRow | None] | None = None,
-                 linux_only_after_mac: Callable[[str, placement.PlacementConstraints], bool] | None = None) -> None:
+                 member_producer: Callable[[str], staff.StaffRow | None] | None = None,
+                 linux_only_after_mac: Callable[[str, placement.PlacementConstraints], bool] | None = None,
+                 step_candidates: StepCandidates | None = None, gate_request: GateRequestMaker | None = None) -> None:
         from scripts.mac_test import offload
 
         state_dir = state_dir.resolve()
@@ -3368,6 +3511,12 @@ class AdmissionServer:
         # List 2602: the staff row that a producer names to hold a machine permission.
         self.member_row: Callable[[str], staff.StaffRow | None] = (member_row if member_row is not None
             else _staff_member)
+        # List 2760: the producer that a staff row's machine ask goes to.
+        self.member_producer: Callable[[str], staff.StaffRow | None] = (member_producer if member_producer is not None
+            else _member_producer)
+        # List 2760: the queue builds each step's candidates and each gate's targets from its own configuration.
+        self.step_candidates: StepCandidates = step_candidates if step_candidates is not None else _configured_candidates
+        self.gate_request: GateRequestMaker = gate_request if gate_request is not None else _configured_gate_request
         # List 2602: the queue's own natedev-coverage check, which proves a Linux-only step after a Mac step.
         self.linux_only_after_mac: Callable[[str, placement.PlacementConstraints], bool] = (
             linux_only_after_mac if linux_only_after_mac is not None else _linux_only_after_mac)
@@ -3408,7 +3557,6 @@ class AdmissionServer:
         self.pending_guest_cleanup_actions: set[str] = set()
         self.guest_cleanup_action_jobs: dict[str, Future[bool]] = {}
         self.mac_linux_read_deadlines: dict[tuple[str, placement.PlacementDestination], float] = {}
-        self.aws_answer_deadlines: dict[tuple[str, placement.PlacementDestination], float] = {}
         self.execution_evidence: dict[str, execution_identity.ExecutionEvidence] = {}
         self.prerequisites: dict[str, placement.LocalExecutionPrerequisite] = {}
         self.placement_eligibility: dict[str, tuple[placement.CandidateEligibility, ...]] = {}
@@ -3459,6 +3607,8 @@ class AdmissionServer:
         self.no_client_alert_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate)
         # List 2602: the producer hears when a pinned run stops at the permission's end.
         self.pin_end_alert_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate)
+        # List 2760: the producer hears each machine ask at once.
+        self.machine_ask_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate, urgent=True)
         # The notices sent for runs whose clients are still stopped; send.py keeps each key across restarts.
         self.no_client_notices: set[str] = set()
         self.reading_alert_needs_clear: bool = True
@@ -3474,6 +3624,9 @@ class AdmissionServer:
         self.ended_step_plans: dict[str, wire.RunIdentity] = {}
         # List 2602: producer permissions to name machines, by the staff id that holds each one.
         self.machine_permissions: dict[str, wire.MachinePermission] = {}
+        # List 2760: the runs that ask for a machine, and the producer refusals that the runs have not read.
+        self.machine_asks: dict[str, wire.MachineAsk] = {}
+        self.machine_refusals: dict[str, str] = {}
         # List 2602: the completed steps of each live run, which prove a step fact.
         self.run_steps: dict[str, wire.RunSteps] = {}
         self.progress_history: progress.ProfileHistory = progress.ProfileHistory(state_dir / "progress_profiles")
@@ -3497,6 +3650,8 @@ class AdmissionServer:
         self._persisted_state_prefix: str = ""
         self._guest_reconcile_starts_pending: bool = False
         self.durable_encodings: dict[tuple[str, str], DurableRecordEncoding] = {}
+        # Each replay ledger keeps the encoding of each entry, so a new reply encodes one entry, not the whole ledger.
+        self.replay_entry_encodings: dict[str, dict[str, tuple[ReplayEntry, str]]] = {}
         self.published: PublishedReplies | NoPass = NoPass()
         self.system_reader: SystemReader | NoSystemReader = NoSystemReader()
         self.trace_policy: memory_trace.MemoryTracePolicy | memory_trace.TracesOff = trace_policy
@@ -3547,6 +3702,7 @@ class AdmissionServer:
         self.epoll.register(self.config_events, select.EPOLLIN)
 
         self._restore()
+        self._remove_unheld_aws_gate_files()
         _ = self.run_pass()
 
     def _settle_priority(self) -> bool:
@@ -3611,6 +3767,8 @@ class AdmissionServer:
             self.ended_step_plans = {key: run for key, run in state.ended_step_plans.items() if self._run_alive(run)}
             self.machine_permissions = {key: permission for key, permission in state.machine_permissions.items()
                                         if not isinstance(permission.run, wire.RunIdentity) or self._run_alive(permission.run)}
+            self.machine_asks = dict(state.machine_asks)
+            self.machine_refusals = dict(state.machine_refusals)
             self.run_steps = {key: steps for key, steps in state.run_steps.items() if self._run_alive(steps.run)}
             self.held_places = state.held_places
             self.verify_run_slots = saved_verify_run_slots(state)
@@ -3624,8 +3782,7 @@ class AdmissionServer:
                     self.lifecycle_outbox = (*self.lifecycle_outbox, pending)
             self.caller_versions = state.caller_versions
             self.placement_requests = {
-                key: self._current_gate_targets(replace(request,
-                    identity=self._named_identity(self._placement_identity(request), members=members)))
+                key: replace(request, identity=self._named_identity(self._placement_identity(request), members=members))
                 for key, request in state.placement_requests.items()}
             self.placement_request_digests = {episode: digest for episode, digest in state.placement_request_digests.items()
                                               if episode in self.placement_requests}
@@ -3693,7 +3850,7 @@ class AdmissionServer:
         if not switch.allowed(PLACEMENT_ALERT):
             return
         try:
-            thread = threading.Thread(target=self.settlement_alert_send.send, args=("builds", message),
+            thread = threading.Thread(target=self.settlement_alert_send.send_build_queue_alert, args=(message,),
                                       name="admission-settlement-alert", daemon=True)
             thread.start()
         except RuntimeError as error:
@@ -3826,7 +3983,8 @@ class AdmissionServer:
             mac_outages=self.mac_outages, pending_guest_cleanup_actions=tuple(sorted(self.pending_guest_cleanup_actions)),
             remote_verify_slots=self.remote_verify_slots,
             planned_slots=self.planned_slots, ended_step_plans=self.ended_step_plans,
-            machine_permissions=self.machine_permissions, run_steps=self.run_steps,
+            machine_permissions=self.machine_permissions, machine_asks=self.machine_asks,
+            machine_refusals=self.machine_refusals, run_steps=self.run_steps,
             placement_request_digests=self.placement_request_digests)
         encodings: dict[tuple[str, str], DurableRecordEncoding] = {}
         changed = False
@@ -3850,7 +4008,7 @@ class AdmissionServer:
                 previous = self.durable_encodings.get((member.name, ""))
                 if previous is None or previous.value != value.revision:
                     changed = True
-                    previous = DurableRecordEncoding(value.revision, wire.encode_record(dict(value)), "")
+                    previous = DurableRecordEncoding(value.revision, self._encoded_replay_ledger(member.name, value), "")
                 encodings[member.name, ""] = previous
                 encoded_value = previous.encoded
             elif isinstance(value, dict):
@@ -3873,6 +4031,17 @@ class AdmissionServer:
         self.durable_encodings = encodings
         self._submit_source_alert_jobs()
         self._drain_lifecycle()
+
+    def _encoded_replay_ledger(self, name: str, ledger: ReplayLedger) -> str:
+        """Encode a replay ledger as wire.encode_record does, and encode again only the entries that changed."""
+        saved = self.replay_entry_encodings.get(name, {})
+        current: dict[str, tuple[ReplayEntry, str]] = {}
+        for key, entry in ledger.items():
+            kept = saved.get(key)
+            current[key] = (kept if kept is not None and kept[0] is entry
+                            else (entry, json.dumps(key, ensure_ascii=False) + ":" + wire.encode_record(entry)))
+        self.replay_entry_encodings[name] = current
+        return "{" + ",".join(text for _, text in current.values()) + "}"
 
     def _write_service_state(self, prefix: str) -> bool:
         """Write the queue snapshot and reconcile times under the state write lock."""
@@ -4218,7 +4387,7 @@ class AdmissionServer:
         running = self._scaler_fallback_waits()
         return [(path, row) for path, row in ordered if row.get("move_id") not in running
                 and (row.get("move_id") not in hidden
-                     or any(candidate.destination.target == "mac-linux"
+                     or any(is_mac_linux_guest(candidate.destination)
                             for candidate in candidates.get(records.waiter_owner(row), ())))]
 
     @property
@@ -5732,7 +5901,8 @@ class AdmissionServer:
         eligible = {item.destination.target for item in candidates
                     if not isinstance(item.eligibility, placement.FixedExclusion) or item.eligibility.reason in off}
         # A saved refusal explains the original route. Report the current lane state.
-        omitted = not candidates and targets is not None and dict(targets.exclusions).get("aws") in off
+        omitted = (not candidates and targets is not None
+                   and dict(targets.exclusions).get(placement.SCALER_GATE_REASON_LABEL) in off)
         if not eligible and not omitted:
             return records.NoAwsGateRefusal()
         lanes = {name: open_lane for name, open_lane in providers.scaler_lanes_open.items() if omitted or name in eligible}
@@ -5940,7 +6110,9 @@ class AdmissionServer:
                 remote.append(records.RunningStep("", "", "gate", "", 0,
                     records.RemoteMemoryUnavailable("remote memory is unavailable"), pid=records.PidNotRecorded(),
                     started_at=saved.permission.consumed_at, assignment_host=assignment.destination.host,
-                    assignment_target="mac-linux",
+                    assignment_target=assignment.destination.target,
+                    placement_candidates=(placement.CandidateEligibility(assignment.destination,
+                        placement.TemporaryExclusion(GUEST_CLEANUP_UNCONFIRMED)),),
                     execution=execution_identity.ExecutionEvidenceUnavailable(GUEST_CLEANUP_UNCONFIRMED, now),
                     mac_placement=f"{assignment.episode}/{assignment.attempt}",
                     what=_guest_slot_name(assignment, request), item=saved.item))
@@ -5963,7 +6135,7 @@ class AdmissionServer:
             current = isinstance(saved.state, placement.CurrentAssignment)
             if not current and not retained:
                 continue
-            guest = assignment.destination.target == "mac-linux"
+            guest = is_mac_linux_guest(assignment.destination)
             holder = saved.holder
             identity = self._placement_identity(request)
             job = identity.job
@@ -6127,8 +6299,8 @@ class AdmissionServer:
             return False
         if isinstance(notice, EndProofSaved):
             return True
-        return self.settlement_alert_send.send(
-            "builds", f"{message}{notice.detail} Hand step: {link}", once_key=f"guest-cleanup-{key}")
+        return self.settlement_alert_send.send_build_queue_alert(
+            f"{message}{notice.detail} Hand step: {link}", once_key=f"guest-cleanup-{key}")
 
     def _retry_guest_cleanup_actions(self) -> None:
         """Complete actions only after the pass saves each slot closure."""
@@ -6740,7 +6912,7 @@ class AdmissionServer:
             request.constraints.command, generation, request.constraints.repository,
             request.constraints.package, request.profile.step, settings,
             request.owner if destination.provider == "local" else placement.NoLocalHoldOwner(),
-            request.constraints.command_kind, mac_switch_check=switch_check)
+            request.constraints.command_kind, mac_switch_check=switch_check, aws_only=request.constraints.aws_only)
 
     def _host_probe_timeout(self, key: placement.HostEvidenceKey) -> float:
         if key.destination.provider == "local":
@@ -6748,7 +6920,7 @@ class AdmissionServer:
         if key.destination.provider == "scaler":
             # The AWS reading reads the spend ledger and can call AWS, so it lives for the AWS call limit.
             return _aws_call_limit()
-        if key.destination.provider == "ssh" and key.destination.target == "mac-linux":
+        if is_mac_linux_guest(key.destination):
             from scripts.build_targets.mac_linux import GUEST_REF_TIMEOUT_SECONDS
 
             return GUEST_REF_TIMEOUT_SECONDS
@@ -6874,14 +7046,14 @@ class AdmissionServer:
     def _request_mac_linux_evidence(self, request: wire.PlacementRequest,
                                     key: placement.HostEvidenceKey) -> placement.HostEvidence:
         from scripts.build_targets import mac_linux
-        from scripts.mac_test import claim_state, eligibility, mac_test
+        from scripts.mac_test import claim_state, mac_test
 
         now = self.clock.now()
         if (any(_holds_consumed_guest_slot(saved) for saved in self.assignments.values())
                 or any(is_mac_linux_guest(self.assignments[attempt].assignment.destination)
                        for episode, attempt in self.current_assignments.items() if episode != request.episode)):
             return placement.FreshHostEvidence(key, now, "", placement.TemporaryExclusion("busy"))
-        backoff = mac_linux_backoff(now)
+        backoff = mac_linux_backoff(now, key=key)
         if isinstance(backoff, placement.TemporaryExclusion):
             return placement.FreshHostEvidence(key, now, "", backoff)
         try:
@@ -6912,7 +7084,7 @@ class AdmissionServer:
         if isinstance(self.last_usable_configuration, records.MemoryConfig):
             reader = self._host_evidence_reader(key, self.last_usable_configuration.waiting_pass_seconds)
             try:
-                guest = mac_linux.read_ssh_identity(conf.read(eligibility.mac_linux_target(backoff.registry).settings))
+                guest = mac_linux.read_ssh_identity(conf.read(backoff.target.settings))
             except (mac_linux.GuestUnavailable, OSError, ValueError):
                 return current
             latest, result = reader.worker.guest_evidence(key, guest, check)
@@ -6946,10 +7118,10 @@ class AdmissionServer:
                 reader = self.host_targets.get(target)
                 if reader is None:
                     reader = HostEvidenceWorker(key, lambda current: self.host_probe(current), self.clock,
-                        self.reading_events, interval, launch_gate=self.capture_launch_gate)
+                        self.reading_events, interval, timeout=timeout, launch_gate=self.capture_launch_gate)
                     self.host_targets[target] = reader
                 else:
-                    reader.request(key)
+                    reader.request(key, timeout)
             self.host_readers[key] = HostEvidenceReader(key, reader, timeout)
             if previous is not None:
                 reader.seed_cached_evidence(previous)
@@ -7275,7 +7447,7 @@ class AdmissionServer:
             observed_at = self.clock.now()
             if isinstance(eligibility, placement.AllowedHost):
                 mode = SuiteMode.TARGETED if key.step == SuiteMode.TARGETED.value else SuiteMode.GATE
-                reading = self._scaler_reading(destination.target, mode, command_daily_limit(key.command), command_pin(key.command))
+                reading = self._scaler_reading(destination.target, mode, command_daily_limit(key.command), key.aws_only)
                 eligibility, observed_at = reading.eligibility, reading.started_at
             return placement.FreshHostEvidence(key, observed_at, key.configuration_generation, eligibility)
         if is_mac_linux_guest(destination):
@@ -7431,11 +7603,11 @@ class AdmissionServer:
         return placement.FreshHostEvidence(*evidence, probe_answered=probe_answered)
 
     def _read_mac_linux_guest(self, key: placement.HostEvidenceKey) -> placement.HostEvidence:
-        from scripts.build_targets import mac_linux
+        from scripts.build_targets import build_targets, mac_linux
         from scripts.mac_test import mac_test, offload
 
         started_at = self.clock.now()
-        backoff = mac_linux_backoff(started_at)
+        backoff = mac_linux_backoff(started_at, key=key)
         if isinstance(backoff, placement.TemporaryExclusion):
             return placement.FreshHostEvidence(key, started_at, "", backoff)
         block = mac_test.blocking_claim_block(mac_test.state_paths(), key.session)
@@ -7443,7 +7615,11 @@ class AdmissionServer:
             return placement.FreshHostEvidence(key, started_at, "", placement.TemporaryExclusion("blocked"))
         declined = placement.TemporaryExclusion(MAC_LINUX_NO_ANSWER)
         try:
-            settings = mac_linux.read_settings(backoff.registry)
+            if (placement.is_legacy_gate_guest_target(backoff.target.name)
+                    and isinstance(key.settings, placement.ConfiguredProviderSettings)):
+                settings = mac_linux.read_settings(backoff.registry)
+            else:
+                settings = build_targets.read_gate_guest_settings(backoff.target, backoff.registry)
         except (mac_linux.GuestUnavailable, OSError, ValueError) as error:
             return placement.HostEvidenceUnavailable(key, started_at, str(error))
         if settings.ssh_hops[1] != key.destination.host:
@@ -7525,6 +7701,24 @@ done
         self._write_probe_backoff(destination.target, config)
         return execution_identity.ExecutionEvidenceUnavailable("remote execution remains unresolved", self.clock.now())
 
+    def _remove_unheld_aws_gate_files(self) -> None:
+        """Remove the AWS gate files of each claim no saved assignment holds (List 2718).
+
+        Every atomic write in the state folder reads the whole folder, so each file left there slows each pass.
+        """
+        from scripts.aws_target import gate_dispatch
+
+        held = {placement.assigned_claim_reference(saved.assignment).claim_id for saved in self.assignments.values()
+                if saved.assignment.destination.provider == "scaler"}
+        try:
+            removed = gate_dispatch.remove_unheld_files(self.state_dir, held)
+        except OSError as error:
+            print(f"memory admission: AWS gate file removal failed: {error}", file=sys.stderr, flush=True)
+            return
+        if removed:
+            print(f"memory admission: removed the AWS gate files of {removed} claims with no saved assignment",
+                  file=sys.stderr, flush=True)
+
     def _prune_ended_placements(self, cutoff: float) -> None:
         """Remove the request and closed attempts of an episode whose owner ended before the cutoff."""
         last: dict[str, float] = {episode: request.since for episode, request in self.placement_requests.items()}
@@ -7544,23 +7738,20 @@ done
         if not ended:
             return
         self.input_event_count += 1
-        from scripts.aws_target import gate_dispatch
-
+        ended_scaler = False
         for saved in self.assignments.values():
             if saved.assignment.episode not in ended:
                 continue
             if saved.assignment.destination.provider == "scaler":
-                # No reader needs the journal of a forgotten episode (List 2718).
-                try:
-                    _ = gate_dispatch.GateDispatchJournal(self._aws_gate_journal(saved.assignment)).remove()
-                except OSError as error:
-                    print(f"AWS gate journal removal failed: {error}", file=sys.stderr, flush=True)
+                ended_scaler = True
             # A lint step whose owner ended with no report can leave its unit; the queue removes it (List 2681).
             elif (isinstance(saved.terminal_report, placement.NoTerminalReport)
                     and (unit := self._lint_step_unit(saved.assignment)) is not None):
                 step_unit.remove(unit.name)
         self.assignments = {key: saved for key, saved in self.assignments.items()
                             if saved.assignment.episode not in ended}
+        if ended_scaler:
+            self._remove_unheld_aws_gate_files()
         for episode in ended:
             if (request := self.placement_requests.get(episode)) is not None:
                 self._end_placement_rank(request)
@@ -7936,7 +8127,7 @@ done
 
     def _target_retry(self, request: wire.PlacementRequest,
                       destination: placement.PlacementDestination, keys: PlacementEvidenceKeys
-                      ) -> placement.RetryDecision | placement.EvidenceNeeded | RetryAfterAvailability:
+                      ) -> placement.RetryDecision | placement.EvidenceNeeded | RetryAfterAvailability | placement.TemporaryExclusion:
         guest = is_mac_linux_guest(destination)
         if guest and any(_guest_retry_applies(saved, request) for saved in self.assignments.values()):
             return placement.DoNotRetry(MAC_LINUX_START_UNCONFIRMED)
@@ -7957,6 +8148,8 @@ done
                 and not (guest and report.outcome == GUEST_SETTLED_WITHOUT_START)):
             # The decline wait closes the target first; after it, the target needs a reading taken after the decline.
             if retry.deadline > self.clock.now():
+                if destination.provider == "scaler":
+                    return placement.TemporaryExclusion(report.outcome.reason)
                 return retry
             return RetryAfterAvailability(report.received_at, report.outcome.reason)
         if (isinstance(retry, placement.DoNotRetry) and retry.reason in placement.SETTINGS_REFUSAL_REASONS
@@ -8027,9 +8220,14 @@ done
         local_holder: placement.ResourceHolder = placement.ResourceHolderUnknown()
         provider_holders: dict[placement.PlacementDestination, placement.ResourceHolder] = {}
         current = self._current_fixed_eligibility(request)
+        automatic_gate = uses_automatic_gate_targets(request)
         for candidate in request.constraints.candidates:
             destination = candidate.destination
             permitted: placement.HostEligibility = candidate.eligibility
+            # An automatic gate keeps its switched-off scaler in the request so it can take a later grant.
+            if (automatic_gate and destination.provider == "scaler" and isinstance(permitted, placement.FixedExclusion)
+                    and permitted.reason in ("off", placement.CLOUD_GATE_OFF_REASON)):
+                permitted = placement.AllowedHost()
             # A waiting step keeps the set of places; their fixed eligibility comes from the live configuration.
             if (destination.provider != "scaler" and isinstance(candidate.settings, placement.ConfiguredProviderSettings)
                     and (live := current.get(destination.target)) is not None):
@@ -8044,6 +8242,8 @@ done
                 permitted = retry
             elif isinstance(retry, placement.DoNotRetry):
                 permitted = placement.FixedExclusion(retry.reason)
+            elif isinstance(retry, placement.TemporaryExclusion):
+                permitted = retry
             elif isinstance(retry, placement.RetryAt) and retry.deadline > self.clock.now():
                 permitted = placement.TemporaryExclusion("retry deadline has not passed")
             if (isinstance(permitted, placement.AllowedHost) and is_mac_linux_guest(destination)
@@ -8054,7 +8254,15 @@ done
                 if not isinstance(hold, placement.AllowedHost):
                     permitted = hold
                     provider_holders[destination] = holder
-            if isinstance(permitted, placement.AllowedHost):
+            lane: placement.HostEligibility = placement.AllowedHost()
+            scaler_backoff = automatic_gate and destination.provider == "scaler" and (
+                isinstance(retry, placement.TemporaryExclusion) and permitted is retry)
+            if isinstance(permitted, placement.AllowedHost) or scaler_backoff:
+                try:
+                    lane = self._lane_eligibility(request, destination)
+                except conf.Unusable as error:
+                    lane = placement.EvidenceNeeded(str(error))
+            if isinstance(permitted, placement.AllowedHost) and (not automatic_gate or isinstance(lane, placement.AllowedHost)):
                 evidence = self._request_host_evidence(request, destination, keys)
                 if isinstance(evidence, placement.FreshHostEvidence):
                     if destination.provider == "local":
@@ -8063,6 +8271,10 @@ done
                         provider_holders[destination] = evidence.holder
                 permitted = (evidence.eligibility if isinstance(evidence, placement.FreshHostEvidence)
                              else placement.EvidenceNeeded(evidence.reason))
+                if (automatic_gate and destination.provider == "scaler"
+                        and isinstance(permitted, placement.FixedExclusion)
+                        and permitted.reason in ("off", placement.CLOUD_GATE_OFF_REASON)):
+                    permitted = placement.TemporaryExclusion(permitted.reason)
                 if (isinstance(retry, RetryAfterAvailability) and isinstance(evidence, placement.FreshHostEvidence)
                         and isinstance(permitted, placement.AllowedHost) and evidence.observed_at <= retry.declined_at):
                     permitted = self._wait_for_new_host_evidence(evidence.key, "provider availability predates the decline")
@@ -8100,12 +8312,9 @@ done
                           and evidence.key.mac_switch_check is target_config.MacSwitchCheck.AT_LAUNCH_PERMISSION
                           and not evidence.probe_answered):
                         permitted = placement.TemporaryExclusion(placement.MAC_OUTAGE_WAIT)
-                try:
-                    lane = self._lane_eligibility(request, destination)
-                    if not isinstance(lane, placement.AllowedHost):
-                        permitted = lane
-                except conf.Unusable as error:
-                    permitted = placement.EvidenceNeeded(str(error))
+            if not isinstance(lane, placement.AllowedHost) and (not scaler_backoff or lane in (
+                    placement.TemporaryExclusion("off"), placement.TemporaryExclusion(placement.LANE_CLOSED))):
+                permitted = lane
             if is_mac_linux_guest(destination):
                 pair = (request.episode, destination)
                 if isinstance(permitted, placement.EvidenceNeeded):
@@ -8125,38 +8334,44 @@ done
                                    ) -> dict[str, placement.AllowedHost | placement.FixedExclusion]:
         """Read each target's fixed eligibility from the live configuration once per pass (List 2602)."""
         if request.identity.gate_targets is not None:
-            # A gate builds each candidate pinned and reads its own switches each pass (with_current_gate_targets).
+            # A gate builds each candidate pinned and reads its own switches each pass (_aws_first).
             return {}
         cache = _provider_configuration().fixed_eligibility
         if (current := cache.get(request.episode)) is None:
             from scripts.build_targets.build_targets import current_fixed_eligibility
 
-            current = cache[request.episode] = current_fixed_eligibility(
-                request.constraints, request.route, local_from_configuration=request.local_from_configuration)
+            current = cache[request.episode] = current_fixed_eligibility(request.constraints, request.route)
         return current
-
-    @staticmethod
-    def _current_gate_targets(request: wire.PlacementRequest) -> wire.PlacementRequest:
-        from scripts.build_targets.gate_targets import with_current_gate_targets
-
-        return with_current_gate_targets(request)
 
     @staticmethod
     def _aws_first(request: wire.PlacementRequest, candidates: tuple[placement.CandidateEligibility, ...]
                    ) -> tuple[placement.CandidateEligibility, ...]:
-        """A Claude gate goes to AWS while AWS is on, and to natedev or Mac Linux only while AWS is off (List 2521).
+        """Hold backup targets while the registry permits new AWS gates."""
+        from scripts.build_targets.gate_targets import AWS_FIRST_REASON, gate_scalers, local_only_flag, scaler_gate_exclusion
 
-        The queue reads the live switch at each pass, so a waiting gate moves at the next pass after a switch change.
-        """
-        from scripts.build_targets.gate_targets import AWS_FIRST_REASON, aws_first_holds
-
+        command = request.constraints.command
         targets = request.identity.gate_targets
-        scalers = [candidate.destination.target for candidate in candidates if candidate.destination.provider == "scaler"]
-        if (targets is None or not scalers or len(scalers) == len(candidates)
-                or not aws_first_holds(conf.read("build_targets"), targets, scalers)):
+        if isinstance(request.identity.asked, wire.AskedMachines) or "no-handoff" in request.identity.facts:
+            return candidates
+        automatic = uses_automatic_gate_targets(request)
+        if (not automatic and command_program(command) not in GATE_SCRIPTS) or local_only_flag(command) is not None:
+            return candidates
+        registry = _provider_configuration().read("build_targets")
+        try:
+            scalers = gate_scalers(registry)
+        except conf.Unusable:
+            return candidates
+        names = {target.name for target in scalers}
+        if (targets is None and profile_repository_name(request.profile) != records.CLOUD_GATE_REPOSITORY
+                and not any(candidate.destination.provider == "scaler" and candidate.destination.target in names
+                            for candidate in candidates)):
+            return candidates
+        open_scalers = {target.name for target in scalers if not scaler_gate_exclusion(registry, target)}
+        if not open_scalers:
             return candidates
         waits = placement.TemporaryExclusion(AWS_FIRST_REASON)
-        return tuple(candidate if candidate.destination.provider == "scaler"
+        return tuple(candidate if (candidate.destination.provider == "scaler"
+                                   and candidate.destination.target in open_scalers)
                      or isinstance(candidate.eligibility, placement.FixedExclusion)
                      else replace(candidate, eligibility=waits) for candidate in candidates)
 
@@ -8198,7 +8413,8 @@ done
         registry = _provider_configuration().read("build_targets")
         guest = is_mac_linux_guest(destination)
         off = "mac_linux_off" if guest else "off"
-        recover_switch = guest and command_program(request.constraints.command) not in GATE_SCRIPTS
+        # Only a gate request carries gate targets; the queue reads no program name (List 2760).
+        recover_switch = guest and request.identity.gate_targets is None
         if destination.provider == "local":
             name = profile_repository_name(request.profile)
         elif destination.provider == "scaler" or guest:
@@ -8224,8 +8440,9 @@ done
             try:
                 if isinstance(target_config.lane_limit(registry, destination.target, name, required=True),
                               target_config.ClosedLane):
-                    if destination.provider == "local" and self._has_other_place(request, destination):
-                        # A local lane of 0 is not an available place, so the step does not stand in its line (nate, Dec 6).
+                    if (destination.provider == "local" and request.identity.gate_targets is None
+                            and self._has_other_place(request, destination)):
+                        # A closed local lane keeps ordinary steps out of its line (List 2760).
                         return placement.FixedExclusion(
                             f"the {target_config.lane_repository_name(name)} lane on {destination.target} is 0")
                     return placement.TemporaryExclusion(closed)
@@ -8330,10 +8547,9 @@ done
                                     and (pair[1].provider != "local" or pair[0] in self.waiters
                                          or pair[0] not in self.current_assignments)}
         needed = set(self.placement_host_keys.values()) | set(self.settlement_host_keys.values())
-        for deadlines in (self.mac_linux_read_deadlines, self.aws_answer_deadlines):
-            for pair in tuple(deadlines):
-                if pair[0] not in active:
-                    del deadlines[pair]
+        for pair in tuple(self.mac_linux_read_deadlines):
+            if pair[0] not in active:
+                del self.mac_linux_read_deadlines[pair]
         for key in set(self.host_readers) - needed:
             reader = self.host_readers.pop(key)
             reader.worker.remove(key)
@@ -8421,9 +8637,12 @@ done
                 else records.RemoteStartHoldUnrecorded())
         claim = (placement.assigned_claim_reference(assignment) if destination.provider == "scaler"
                  else placement.NoProviderClaim())
+        candidates = self._placement_candidate_reading(request)
+        if request.identity.gate_targets is not None:
+            candidates = self._with_placement_candidate_waits(request.episode, candidates, for_queue_row=True)
         self.assignments[key] = records.SavedPlacementAssignment(assignment, provider=claim,
             assigned_settings_generation=placement.AssignedSettingsGeneration(evidence_key.configuration_generation),
-            remote_start_hold=hold, placement_candidates=self._placement_candidate_reading(request),
+            remote_start_hold=hold, placement_candidates=candidates,
             item=request.identity.item or records.MISSING_ITEM)
         if self.lost_move_ids:
             place_key = _place_key(request.owner, request.since)
@@ -8523,7 +8742,9 @@ done
         candidate = configured_scaler_gate(conf.read(registry), destination.target)
         if not isinstance(candidate.eligibility, placement.AllowedHost):
             reason = candidate.eligibility.reason
-            raise ValueError("The AWS scaler is off" if reason == "off" else reason)
+            if reason in ("off", placement.CLOUD_GATE_OFF_REASON):
+                raise ScalerSwitchedOff("The AWS scaler is off" if reason == "off" else reason)
+            raise ValueError(reason)
         if (candidate.destination, candidate.settings) != (destination, self._placement_settings(request, destination)):
             raise ValueError("The AWS scaler differs from the assigned target")
 
@@ -8643,6 +8864,18 @@ done
                 try:
                     self._publish_aws_gate_binding(request, saved.assignment)
                 except (OSError, ValueError) as error:
+                    if isinstance(error, ScalerSwitchedOff) and uses_automatic_gate_targets(request):
+                        reason = placement.CLOUD_GATE_OFF_REASON
+                        report = placement.TerminalAttemptReport(placement.PrelaunchRefused(reason, "aws_closed"),
+                            placement.DispatchPathPending(reason), self.clock.now())
+                        saved = replace(saved, terminal_report=report, retry=placement.RetryAt(0))
+                        self.assignments[execution_identity.attempt_key(saved.assignment.episode, saved.assignment.attempt)] = saved
+                        if not self._settle_aws_dispatch(saved):
+                            self.persist()
+                        reading = tuple(replace(candidate, eligibility=placement.TemporaryExclusion(reason))
+                            if candidate.destination == saved.assignment.destination else candidate
+                            for candidate in self._placement_candidate_reading(request))
+                        return wire.PlacementWait(request.episode, request.since, position, reading)
                     reason = f"The AWS placement binding is unavailable. {error}"
                     self._close_placement(saved, "cancelled", placement.DoNotRetry(reason))
                     return self._placement_status(saved.assignment, reason, check_lifetime=False)
@@ -8829,34 +9062,16 @@ done
                 free[destination] = max(free.get(destination, evidence.observed_at), evidence.observed_at)
         return shared
 
-    def _placement_choices(self, request: wire.PlacementRequest, slots_used: int
-                           ) -> tuple[placement.CandidateEligibility, ...]:
-        """Stop the list of choices at a guest that needs a reading, or at AWS while its answer is due."""
+    def _placement_choices(self, request: wire.PlacementRequest) -> tuple[placement.CandidateEligibility, ...]:
+        """Use the full registry order for an automatic gate."""
         candidates = self.placement_eligibility.get(request.episode, ())
+        if uses_automatic_gate_targets(request):
+            return candidates
+        # Other placements keep the guest's existing chance to answer before the local fallback.
         for index, candidate in enumerate(candidates):
             if is_mac_linux_guest(candidate.destination) and isinstance(candidate.eligibility, placement.EvidenceNeeded):
                 return candidates[:index + 1]
-            if (candidate.destination.provider == "scaler" and index + 1 < len(candidates)
-                    and self._aws_answer_due(request, candidate, slots_used)):
-                return candidates[:index + 1]
         return candidates
-
-    def _aws_answer_due(self, request: wire.PlacementRequest, candidate: placement.CandidateEligibility,
-                        slots_used: int) -> bool:
-        """Report whether a later target waits for the AWS reading or spending answer.
-
-        The registry order puts AWS first, so a later target waits for the answer up to the AWS call limit.
-        """
-        pair = (request.episode, candidate.destination)
-        eligibility = candidate.eligibility
-        due = (not self._cloud_slots_full(slots_used) and (isinstance(eligibility, placement.EvidenceNeeded)
-               or isinstance(eligibility, placement.AllowedHost)
-               and self._aws_gate_spending(command_daily_limit(request.constraints.command)) is None))
-        if not due:
-            _ = self.aws_answer_deadlines.pop(pair, None)
-            return False
-        now = self.clock.monotonic()
-        return now < self.aws_answer_deadlines.setdefault(pair, now + _aws_call_limit())
 
     def _placement_preview_inputs(self, inputs: records.QueueInputs, owners: dict[str, wire.PlacementRequest],
                                   choices: dict[str, tuple[placement.CandidateEligibility, ...]]
@@ -8904,17 +9119,20 @@ done
                           ) -> LocalPlacementPreview:
             preview_inputs, deferred = self._placement_preview_inputs(current, owners, choices)
             starts: set[str] = set()
+            waits: dict[str, records.WaitReason] = {}
             self.placement_run_limited.clear()
             if preview_inputs.ordered:
                 with_returns, _ = with_guest_claim_returns(preview_inputs, ordered, deferred, policy)
                 result = gate.admission_pass(with_returns, with_returns.now, policy)
                 starts = {row.owner for row in result.rows if isinstance(row.admission, gate.ProposedAdmission)}
+                waits = {row.owner: row.reason for row in result.rows if isinstance(row.admission, gate.NotAdmitted)}
                 self.placement_run_limited.update(
                     row.owner for row in result.rows if isinstance(row.decision.run_limit, records.RunLimitWait))
-            return LocalPlacementPreview(inputs=preview_inputs, deferred_owners=deferred, starting_owners=starts)
+            return LocalPlacementPreview(inputs=preview_inputs, deferred_owners=deferred,
+                                         starting_owners=starts, waits=waits)
 
         choices: dict[str, tuple[placement.CandidateEligibility, ...]] = {
-            owner: self._placement_choices(request, slots_used) for owner, request in owners.items()}
+            owner: self._placement_choices(request) for owner, request in owners.items()}
         preview = preview_local(inputs, choices)
         copies = tuple(request for request in owners.values() if isinstance(request.purpose, placement.SpeculativeCopy))
         held_copies = [saved.assignment
@@ -8953,7 +9171,7 @@ done
             nonlocal inputs, choices, preview, preview_stale
             inputs = replace(inputs, pending_remote_starts=frozenset(pending_remote_starts),
                              cargo_folders=cargo_folders, slots=tuple(self.slots.values()))
-            choices = {owner: self._placement_choices(request, slots_used) for owner, request in owners.items()
+            choices = {owner: self._placement_choices(request) for owner, request in owners.items()
                        if owner not in removed}
             preview = preview_local(without_owners(inputs, removed), choices)
             preview_stale = False
@@ -8991,126 +9209,147 @@ done
                         # The caller still needs the local candidate's eligibility in PlacementWait.
                         candidate_waits[candidate.destination] = PlacementPassWait(
                             f"waiting for the {preferred} answer", row_only=candidate.destination.provider == "local")
+            # Save the local preview before a remote grant can end the search.
+            if (request.identity.gate_targets is not None and owner in preview.waits
+                    and (reason := records.reason_phrase(preview.waits[owner], ()))):
+                for candidate in considered:
+                    if (candidate.destination.provider == "local"
+                            and isinstance(candidate.eligibility, placement.AllowedHost)):
+                        candidate_waits[candidate.destination] = PlacementPassWait(reason)
             prerequisite = self.prerequisites.get(request.episode)
             initial_readiness_unchecked = (isinstance(prerequisite, placement.TokenRequired)
                 and isinstance(prerequisite.readiness, placement.TokenReadinessUnchecked))
             waiting_for: list[PlacementHold] = []
             waiting_for_mac_busy: list[MacBusyHold] = []
-            for index, candidate in enumerate(considered):
-                destination = candidate.destination
-                if destination.provider == "local" and (
-                        owner in self.placement_run_limited or request.constraints.cargo_folder in local_occupied):
-                    continue
-                if (initial_readiness_unchecked and destination.provider == "local"
-                        and isinstance(inputs.build_space, records.NoBuildSpaceHold)
-                        and isinstance(candidate.eligibility, placement.EvidenceNeeded)):
-                    for later in considered[index + 1:]:
-                        if later.destination.provider != "local" and isinstance(later.eligibility, placement.AllowedHost):
-                            candidate_waits[later.destination] = PlacementPassWait("waiting for the natedev reading")
-                    break
-                shared_at = shared_free_at.get((request.episode, destination))
-                if shared_at is None and not isinstance(candidate.eligibility, placement.AllowedHost):
-                    hold = self._placement_hold(request, candidate, answers)
-                    if hold is not None:
-                        waiting_for.append(hold)
-                    mac_busy_hold = self._mac_busy_hold(request, candidate)
-                    if mac_busy_hold is not None:
-                        waiting_for_mac_busy.append(mac_busy_hold)
-                    continue
-                if isinstance(request.purpose, placement.SpeculativeCopy):
-                    copy_holder = next((saved for saved in held_copies if saved.destination == destination), None)
-                    if copy_holder is not None:
-                        candidate_waits[destination] = PlacementAssignmentWait(copy_holder)
+            record_alternatives = request.identity.gate_targets is not None
+
+            def ready_destinations(request: wire.PlacementRequest) -> Generator[placement.PlacementDestination]:
+                for index, candidate in enumerate(considered):
+                    destination = candidate.destination
+                    if destination.provider == "local" and (
+                            owner in self.placement_run_limited or request.constraints.cargo_folder in local_occupied):
                         continue
-                    competing = [copy for copy in copies if any(
-                        choice.destination == destination and (isinstance(choice.eligibility, placement.AllowedHost)
-                            or (copy.episode, destination) in shared_free_at)
-                        for choice in self.placement_eligibility.get(copy.episode, ()))]
-                    newest = max(competing, key=lambda copy: placement.copy_order(
-                        cast(placement.SpeculativeCopy, copy.purpose), copy.episode))
-                    if newest.episode != request.episode:
-                        candidate_waits[destination] = PlacementPassWait("a newer copy has priority")
-                        continue
-                if destination.provider == "local":
-                    if owner in preview.starting_owners:
+                    if (initial_readiness_unchecked and destination.provider == "local"
+                            and isinstance(inputs.build_space, records.NoBuildSpaceHold)
+                            and isinstance(candidate.eligibility, placement.EvidenceNeeded)
+                            and not uses_automatic_gate_targets(request)):
+                        for later in considered[index + 1:]:
+                            if later.destination.provider != "local" and isinstance(later.eligibility, placement.AllowedHost):
+                                candidate_waits[later.destination] = PlacementPassWait("waiting for the natedev reading")
                         break
-                    continue
-                if destination.provider == "scaler":
-                    spending = (CLOUD_SLOTS_FULL if self._cloud_slots_full(slots_used)
-                                else self._aws_gate_spending(command_daily_limit(request.constraints.command)))
-                    if spending is None:
-                        # The check for the current AWS grants runs; its answer wakes the loop.
-                        candidate_waits[destination] = PlacementPassWait("waiting for the AWS spending check")
+                    shared_at = shared_free_at.get((request.episode, destination))
+                    if shared_at is None and not isinstance(candidate.eligibility, placement.AllowedHost):
+                        hold = self._placement_hold(request, candidate, answers)
+                        if hold is not None:
+                            waiting_for.append(hold)
+                        mac_busy_hold = self._mac_busy_hold(request, candidate)
+                        if mac_busy_hold is not None:
+                            waiting_for_mac_busy.append(mac_busy_hold)
                         continue
-                    if isinstance(spending, placement.TemporaryExclusion):
-                        self.placement_eligibility[request.episode] = tuple(
-                            replace(item, eligibility=spending) if item.destination == destination else item
-                            for item in self.placement_eligibility[request.episode])
-                        continue
-                else:
-                    earlier_grant = next((other for other in taken
-                                          if same_remote_resource(other.destination, destination)), None)
-                    if earlier_grant is not None:
-                        candidate_waits[destination] = PlacementAssignmentWait(earlier_grant)
-                        continue
-                    mac_busy_holds = held_mac_busy.get(destination)
-                    busy = False
-                    if held or mac_busy_holds:
-                        key = self.placement_host_keys.get((request.episode, destination))
-                        observed_at = (shared_at if shared_at is not None else
-                            self.host_evidence(key).observed_at if key is not None else self.clock.now())
-                        # Keep the shared hold starts for later candidates with overlapping scopes.
-                        held_for_older = self._held_for_older(destination, observed_at, held, holds)
-                        if mac_busy_holds and isinstance(request.purpose, placement.NormalStep):
-                            has_other_hold = held_for_older and self._held_for_other_reason(
-                                destination, observed_at, held, holds, mac_busy_holds)
-                            if not has_other_hold:
-                                busy = held_for_older = self._held_for_mac_busy(
-                                    observed_at, mac_busy_holds, expedite=not held_for_older)
-                        if held_for_older:
-                            candidate_waits[destination] = PlacementPassWait(
-                                placement.PLACEMENT_REASON_TEXT["busy"] if busy else "waiting for an earlier request")
+                    if isinstance(request.purpose, placement.SpeculativeCopy):
+                        copy_holder = next((saved for saved in held_copies if saved.destination == destination), None)
+                        if copy_holder is not None:
+                            candidate_waits[destination] = PlacementAssignmentWait(copy_holder)
                             continue
+                        competing = [copy for copy in copies if any(
+                            choice.destination == destination and (isinstance(choice.eligibility, placement.AllowedHost)
+                                or (copy.episode, destination) in shared_free_at)
+                            for choice in self.placement_eligibility.get(copy.episode, ()))]
+                        newest = max(competing, key=lambda copy: placement.copy_order(
+                            cast(placement.SpeculativeCopy, copy.purpose), copy.episode))
+                        if newest.episode != request.episode:
+                            candidate_waits[destination] = PlacementPassWait("a newer copy has priority")
+                            continue
+                    if destination.provider == "local":
+                        if owner in preview.starting_owners:
+                            yield destination
+                        continue
+                    if destination.provider == "scaler":
+                        spending = (CLOUD_SLOTS_FULL if self._cloud_slots_full(slots_used)
+                                    else self._aws_gate_spending(command_daily_limit(request.constraints.command)))
+                        if spending is None:
+                            # The check for the current AWS grants runs; its answer wakes the loop.
+                            candidate_waits[destination] = PlacementPassWait("waiting for the AWS spending check")
+                            continue
+                        if isinstance(spending, placement.TemporaryExclusion):
+                            self.placement_eligibility[request.episode] = tuple(
+                                replace(item, eligibility=spending) if item.destination == destination else item
+                                for item in self.placement_eligibility[request.episode])
+                            continue
+                    else:
+                        earlier_grant = next((other for other in taken
+                                              if same_remote_resource(other.destination, destination)), None)
+                        if earlier_grant is not None:
+                            candidate_waits[destination] = PlacementAssignmentWait(earlier_grant)
+                            continue
+                        mac_busy_holds = held_mac_busy.get(destination)
+                        busy = False
+                        if held or mac_busy_holds:
+                            key = self.placement_host_keys.get((request.episode, destination))
+                            observed_at = (shared_at if shared_at is not None else
+                                self.host_evidence(key).observed_at if key is not None else self.clock.now())
+                            # Keep the shared hold starts for later candidates with overlapping scopes.
+                            held_for_older = self._held_for_older(destination, observed_at, held, holds)
+                            if mac_busy_holds and isinstance(request.purpose, placement.NormalStep):
+                                has_other_hold = held_for_older and self._held_for_other_reason(
+                                    destination, observed_at, held, holds, mac_busy_holds)
+                                if not has_other_hold:
+                                    busy = held_for_older = self._held_for_mac_busy(
+                                        observed_at, mac_busy_holds, expedite=not held_for_older)
+                            if held_for_older:
+                                candidate_waits[destination] = PlacementPassWait(
+                                    placement.PLACEMENT_REASON_TEXT["busy"] if busy else "waiting for an earlier request")
+                                continue
+                    mac = destination.provider == "mac"
+                    if mac and (blocker := next((saved for saved in open_mac_assignments
+                            if same_remote_resource(saved.assignment.destination, destination)
+                            and not self._mac_assignment_allows_handoff(saved, destination.scope, request.purpose, keys)),
+                            None)) is not None:
+                        candidate_waits[destination] = PlacementAssignmentWait(blocker.assignment)
+                        continue
+                    hana_gpu = is_hana_gpu_destination(destination)
+                    hana_cpu = hana_gpu and hana_cpu_request(request)
+                    if hana_gpu:
+                        gpu_key = self.placement_host_keys.get((request.episode, destination))
+                        evidence = (self.host_evidence(gpu_key) if gpu_key is not None else
+                            placement.EvidenceNeeded(placement.TARGET_READING_UNAVAILABLE))
+                        slots = self.configuration.hana_gpu_lane_count if isinstance(
+                            self.configuration, gate.UsableAdmissionConfiguration) else 0
+                        try:
+                            test_slots = (None if hana_cpu else target_config.lane_count(target_config.lane_limit(
+                                _provider_configuration().read('build_targets'), 'hana-gpu', 'hana', gpu_tests=True,
+                                required=True)))
+                        except conf.Unusable as error:
+                            capacity = placement.FixedExclusion(str(error))
+                        else:
+                            capacity = hana_gpu_capacity(request.constraints.hana_gpu_region, gpu_grants, slots, evidence,
+                                earlier_grant_ids=self._earlier_hana_gpu_grant_ids(request, evidence), test_slots=test_slots,
+                                cpu_grants=hana_cpu_grants)
+                        if not isinstance(capacity, placement.AllowedHost):
+                            self.placement_eligibility[request.episode] = tuple(
+                                replace(item, eligibility=capacity) if item.destination == destination else item
+                                for item in self.placement_eligibility[request.episode])
+                            continue
+                    if record_alternatives and mac:
+                        with self.mac_recovery_lock:
+                            if self._placement_disk_excluded(request, destination):
+                                continue
+                    yield destination
+
+            ready = ready_destinations(request)
+            # Record all gate candidates before the first grant changes the available resources.
+            for destination in tuple(ready) if record_alternatives else ready:
+                if destination.provider == "local":
+                    break
                 mac = destination.provider == "mac"
-                if mac and (blocker := next((saved for saved in open_mac_assignments
-                        if same_remote_resource(saved.assignment.destination, destination)
-                        and not self._mac_assignment_allows_handoff(saved, destination.scope, request.purpose, keys)),
-                        None)) is not None:
-                    candidate_waits[destination] = PlacementAssignmentWait(blocker.assignment)
-                    continue
                 hana_gpu = is_hana_gpu_destination(destination)
                 hana_cpu = hana_gpu and hana_cpu_request(request)
-                if hana_gpu:
-                    gpu_key = self.placement_host_keys.get((request.episode, destination))
-                    evidence = (self.host_evidence(gpu_key) if gpu_key is not None else
-                        placement.EvidenceNeeded(placement.TARGET_READING_UNAVAILABLE))
-                    slots = self.configuration.hana_gpu_lane_count if isinstance(
-                        self.configuration, gate.UsableAdmissionConfiguration) else 0
-                    try:
-                        test_slots = (None if hana_cpu else target_config.lane_count(target_config.lane_limit(
-                            _provider_configuration().read('build_targets'), 'hana-gpu', 'hana', gpu_tests=True,
-                            required=True)))
-                    except conf.Unusable as error:
-                        capacity = placement.FixedExclusion(str(error))
-                    else:
-                        capacity = hana_gpu_capacity(request.constraints.hana_gpu_region, gpu_grants, slots, evidence,
-                            earlier_grant_ids=self._earlier_hana_gpu_grant_ids(request, evidence), test_slots=test_slots,
-                            cpu_grants=hana_cpu_grants)
-                    if not isinstance(capacity, placement.AllowedHost):
-                        self.placement_eligibility[request.episode] = tuple(
-                            replace(item, eligibility=capacity) if item.destination == destination else item
-                            for item in self.placement_eligibility[request.episode])
-                        continue
-                key = self.placement_host_keys.get((request.episode, destination)) if mac else None
-                floor = self._mac_key_floor(key) if key is not None else None
                 with self.mac_recovery_lock if mac else nullcontext():
-                    # A sweep can start after candidate selection.
-                    if mac and self._mac_disk_excluded(destination.host, floor):
-                        self.placement_eligibility[request.episode] = tuple(
-                            replace(item, eligibility=placement.TemporaryExclusion("disk"))
-                            if item.destination == destination else item
-                            for item in self.placement_eligibility[request.episode])
+                    # A sweep can start after the eligibility check.
+                    if mac and self._placement_disk_excluded(request, destination):
                         continue
+                    if candidate_waits:
+                        self.placement_candidate_waits[request.episode] = candidate_waits
                     assignment = self._new_assignment(request, destination, configuration.remote_start_hold_seconds)
                 if hana_gpu:
                     claim_id = placement.assigned_claim_reference(assignment).claim_id
@@ -9157,6 +9396,17 @@ done
         return replace(inputs, ordered=[(path, row) for path, row in ordered
             if records.waiter_owner(row) in local_order], slots=tuple(self.slots.values()), cargo_folders=cargo_folders,
             pending_remote_starts=frozenset(pending_remote_starts), placement_candidates=named), preview.deferred_owners, slots_used
+
+    def _placement_disk_excluded(self, request: wire.PlacementRequest,
+                                 destination: placement.PlacementDestination) -> bool:
+        key = self.placement_host_keys.get((request.episode, destination))
+        floor = self._mac_key_floor(key) if key is not None else None
+        if not self._mac_disk_excluded(destination.host, floor):
+            return False
+        self.placement_eligibility[request.episode] = tuple(
+            replace(item, eligibility=placement.TemporaryExclusion("disk"))
+            if item.destination == destination else item for item in self.placement_eligibility[request.episode])
+        return True
 
     def _mac_assignment_wait_reason(self, saved: records.SavedPlacementAssignment) -> str:
         """Name the run whose Mac assignment holds the candidate."""
@@ -9944,6 +10194,15 @@ done
         reader = self._host_evidence_reader(key, self.last_usable_configuration.waiting_pass_seconds)
         return reader.worker, DispatchEvidenceProbe(key, saved, read)
 
+    def _retry_declined_placement(self, assignment: placement.PlacementAssignment, reason: str, received_at: float,
+                                  wait: float, kind: placement.DeclineKind) -> placement.RetryDecision:
+        request = self.placement_requests.get(assignment.episode)
+        pin = NO_PIN
+        if assignment.destination.provider == "scaler" and request is not None:
+            pin = (request.constraints.aws_only if request.identity.gate_targets is not None
+                   else command_pin(request.constraints.command))
+        return placement.retry_decision(assignment.destination, reason, received_at, wait, kind, gate_pin=pin)
+
     def _close_for_report(self, saved: records.SavedPlacementAssignment, report: placement.TerminalAttemptReport, *,
                           persist_change: bool = True) -> None:
         outcome = report.outcome
@@ -9977,7 +10236,7 @@ done
             wait = 0.0 if outcome.reason == SCALER_SETTLEMENT_REQUESTED.reason else self._decline_wait_seconds()
             self._close_placement(saved, outcome.reason,
                 saved.retry if isinstance(saved.retry, placement.RetryAt) else
-                placement.retry_decision(saved.assignment.destination, outcome.reason, report.received_at,
+                self._retry_declined_placement(assignment, outcome.reason, report.received_at,
                     wait, outcome.decline_kind if isinstance(outcome, placement.PrelaunchRefused) else "temporary"),
                 persist_change=persist_change)
 
@@ -10148,7 +10407,6 @@ done
                 except ValueError as error:
                     return [wire.Refused(str(error))]
                 request = replace(request, constraints=replace(request.constraints, cargo_folder=canonical))
-            request = self._current_gate_targets(request)
             if previous is None:
                 self._retire_previous_verify_wait(request)
             self._recover_abandoned_attempt(request)
@@ -10281,10 +10539,10 @@ done
                     and isinstance(evidence.identity, execution_identity.GuestExecution)):
                 if confirmed:
                     saved = replace(saved, guest_start=evidence.identity, guest_execution_observed=True)
-            elif (assignment.destination.target != "mac-linux" or isinstance(saved.permission, placement.PermissionConsumed)
+            elif (not is_mac_linux_guest(assignment.destination) or isinstance(saved.permission, placement.PermissionConsumed)
                     or not isinstance(evidence, execution_identity.ObservedExecution)):
                 self.execution_evidence[key] = evidence
-                if assignment.destination.target == "mac-linux" and isinstance(evidence, execution_identity.ObservedExecution):
+                if is_mac_linux_guest(assignment.destination) and isinstance(evidence, execution_identity.ObservedExecution):
                     saved = replace(saved, guest_execution_observed=True)
             if confirmed and isinstance(saved.confirmed_guest_start, records.GuestStartNotRecorded):
                 saved = replace(saved, confirmed_guest_start=records.ConfirmedGuestStart(self.clock.now()))
@@ -10311,8 +10569,8 @@ done
                         retry = placement.DoNotRetry(outcome.reason)
                         aws_refusal = "caller"
                     elif isinstance(outcome, placement.PrelaunchRefused) and not isinstance(retry, placement.RetryAt):
-                        retry = placement.retry_decision(assignment.destination, outcome.reason, terminal.received_at,
-                                                         self._decline_wait_seconds(), outcome.decline_kind)
+                        retry = self._retry_declined_placement(assignment, outcome.reason, terminal.received_at,
+                                                               self._decline_wait_seconds(), outcome.decline_kind)
                     self.assignments[key] = replace(saved, terminal_report=terminal, provider=request.claim,
                                                     retry=retry, aws_refusal=aws_refusal)
                     unit = self._lint_step_unit(assignment)
@@ -10347,11 +10605,12 @@ done
             self._publish_replies(self._project_replies(self._full_queue_order(self._ranked_waiters())))
         return [self._placement_status(assignment, check_lifetime=False)]
 
-    def _machine_rule(self, request: wire.Request, connection: Connection | NoConnection) -> wire.Request | wire.Refused:
+    def _machine_rule(self, request: wire.Request, connection: Connection | NoConnection
+                      ) -> wire.Request | wire.Refused | wire.PlacementWait:
         """Only a producer, or a producer's permission, puts a run on one machine (List 2602).
 
-        A run that asks for a machine is refused unless the peer's process chain proves a producer session,
-        or the caller's run holds a permission for that machine. A permitted run is pinned even when it asks for nothing.
+        A run that asks for a machine waits for its producer unless the peer's process chain proves a producer session,
+        or the caller's run holds a permission for that machine (List 2760). A permitted run is pinned even when it asks for nothing.
         """
         if isinstance(connection, NoConnection) or not isinstance(request, (wire.PlacementRequest, wire.AdmitRequest)):
             return request
@@ -10365,16 +10624,20 @@ done
             kept = self.placement_requests[placing.episode]
             return replace(placing, route=kept.route, constraints=replace(
                 placing.constraints, candidates=kept.constraints.candidates, selection=kept.constraints.selection))
+        if placing is not None:
+            if isinstance(placing.constraints.command_kind, placement.CommandKindNotSent):
+                # Each request sends its command kind; the queue reads no kind from the step name (List 2760).
+                return wire.Refused(named_machines.NO_COMMAND_KIND)
+            # The asked and facts fields give the route; the queue keeps no route that the caller sent (List 2760).
+            made = self._queue_made(replace(placing, route=named_machines.field_route(placing)), peer)
+            if isinstance(made, wire.Refused):
+                return made
+            # The page shows the fixed local reason when the configuration excludes every other machine.
+            placing = request = replace(made, route=named_machines.field_route(made))
         stepwise = placing is not None and placing.identity.gate_targets is None
-        # The queue's own configuration reading for the step (bob 15:01, point 3).
-        reading = self._current_fixed_eligibility(placing) if placing is not None and stepwise else None
-        pins = self._proved_pins(placing, peer) if placing is not None and stepwise else named_machines.NO_PINS
-        machines = named_machines.requested_machines(request, reading, pins)
+        machines = named_machines.requested_machines(request)
         fact = named_machines.request_fact(placing) if placing is not None else None
         unreadable = named_machines.unreadable_step(placing) if placing is not None and stepwise else ""
-        if placing is not None and not unreadable and reading and named_machines.only_local(reading):
-            # A reading that keeps the step on natedev must come from fields the caller cannot write (bob 00:54, point 1).
-            unreadable = named_machines.unproved_fields(placing, peer, proc=self.proc.path)
         if not machines and fact is None and not unreadable and not self.machine_permissions:
             return request
         role = self.caller_role(peer)
@@ -10384,7 +10647,12 @@ done
         permitted = (permission is not None and set(machines) <= {permission.machine}
                      and (fact is None or named_machines.fact_machine(fact) == permission.machine))
         if machines and not permitted:
+            if isinstance(request, wire.PlacementRequest):
+                return self._ask_producer(request, machines, role)
             return wire.Refused(named_machines.refusal(machines, role))
+        if placing is not None and self.machine_asks.pop(placing.episode, None) is not None:
+            # The producer's permission answers the ask.
+            self.persist()
         if unreadable and permission is None:
             return wire.Refused(named_machines.unreadable_refusal(unreadable, role))
         if fact is not None and not permitted and isinstance(request, wire.PlacementRequest):
@@ -10404,6 +10672,89 @@ done
             self._take_permission(role.member_id, request.run, permission)
         return ruled
 
+    def _ask_producer(self, request: wire.PlacementRequest, machines: tuple[str, ...],
+                      role: named_machines.NotProducer) -> wire.PlacementWait | wire.Refused:
+        """The run waits for its producer's answer; the producer gets one urgent message per ask (List 2760).
+
+        allow-machine lets the next send of the run through. refuse-machine ends the run with the producer's reason.
+        """
+        self._prune_machine_asks()
+        refusal = self.machine_refusals.pop(request.episode, None)
+        if refusal is not None:
+            _ = self.machine_asks.pop(request.episode, None)
+            self.persist()
+            return wire.Refused(refusal)
+        ask = self.machine_asks.get(request.episode)
+        if ask is None or ask.machines != machines:
+            if not role.member_id:
+                # No staff row is proved for the caller, so the queue has no producer to ask.
+                return wire.Refused(named_machines.refusal(machines, role))
+            member, producer = self.member_row(role.member_id), self.member_producer(role.member_id)
+            if member is None or producer is None:
+                return wire.Refused(named_machines.refusal(machines, role) + " The queue finds no producer to ask.")
+            ask = wire.MachineAsk(request.episode, role.member_id, member.name, producer.name, machines,
+                                  request.constraints.command, wire.RunIdentity(request.owner.pid, request.owner.start_time),
+                                  self.clock.now())
+            self.machine_asks[request.episode] = ask
+            self.persist()
+            print(f"memory admission: {ask.line()}", file=sys.stderr, flush=True)
+            self._send_machine_ask(ask, request.run)
+        return wire.PlacementWait(request.episode, request.since, 0, (),
+                                  wait=wire.PlacementResourceWait(status_wire.PRODUCER_RESOURCE, ask.line()))
+
+    def _send_machine_ask(self, ask: wire.MachineAsk, run: wire.RunIdentity | wire.NoRun) -> None:
+        """One urgent message to the producer, outside the request; send.py keeps the once key across restarts."""
+        run_words = f"run {run.pid}" if isinstance(run, wire.RunIdentity) else "a step outside a run"
+        message = (f"Build queue: {ask.line()}\n"
+                   + f"Command: {shlex.join(ask.command)} ({run_words}).\n"
+                   + f"Allow: admission_client.py allow-machine {ask.member} {ask.machines[0]} --until <time> \"<reason>\"\n"
+                   + f"Refuse: admission_client.py refuse-machine {ask.member} \"<reason>\"")
+        try:
+            thread = threading.Thread(target=self.machine_ask_send.send,
+                                      args=(ask.producer, message, f"machine-ask-{ask.episode}"),
+                                      name="admission-machine-ask", daemon=True)
+            thread.start()
+        except RuntimeError as error:
+            print(f"memory admission: cannot send the machine ask: {error}", file=sys.stderr)
+
+    def _prune_machine_asks(self) -> None:
+        """A run that ends takes its ask and its unread refusal away."""
+        ended = [episode for episode, ask in self.machine_asks.items() if not self._run_alive(ask.owner)]
+        for episode in ended:
+            del self.machine_asks[episode]
+            _ = self.machine_refusals.pop(episode, None)
+        if ended:
+            self.persist()
+
+    def _refuse_machine(self, request: wire.MachineRefusalRequest,
+                        connection: Connection | NoConnection) -> wire.MachineRefused | wire.Refused:
+        """A producer ends the waiting asks of one staff member with its reason (List 2760)."""
+        words = request.words.strip()
+        if not words:
+            return wire.Refused("a machine refusal needs the staff member and the reason in words")
+        if isinstance(connection, NoConnection):
+            return wire.Refused("a machine refusal needs a local connection")
+        role = self.caller_role(_peer_pid(connection))
+        if isinstance(role, named_machines.NotProducer):
+            return wire.Refused(f"only a producer can refuse a machine; the caller is {role.reason}")
+        try:
+            row = self.member_row(request.member)
+        except staff.StaffUnreadable as error:
+            return wire.Refused(f"the staff record cannot be read, so nothing was refused: {error}")
+        if row is None:
+            return wire.Refused(f"no one staff member is named {request.member}")
+        self._prune_machine_asks()
+        holder = named_machines.permission_holder(row)
+        asks = [ask for ask in self.machine_asks.values() if ask.member_id == holder]
+        if not asks:
+            return wire.Refused(f"no waiting run of {row.name} asks for a machine")
+        for ask in asks:
+            self.machine_refusals[ask.episode] = f"producer {role.name} refused the machine for {ask.member}: {words}"
+        print(f"memory admission: producer {role.name} refuses the machine for {row.name}: {words}",
+              file=sys.stderr, flush=True)
+        self.persist()
+        return wire.MachineRefused(row.name, len(asks))
+
     def _repeat_send(self, request: wire.PlacementRequest, connection: Connection | NoConnection) -> bool:
         """True when the caller sends again the same bytes that the service kept at the episode's first send."""
         previous = self.placement_requests.get(request.episode)
@@ -10411,29 +10762,62 @@ done
                 and previous is not None and previous.owner == request.owner
                 and self.placement_request_digests.get(request.episode) == connection.placement_request_digest.hex())
 
-    def _proved_pins(self, request: wire.PlacementRequest, peer: int) -> frozenset[str]:
-        """The selection pin that the queue proves from its own records, or none (bob 22:29, K3).
+    def _queue_made(self, request: wire.PlacementRequest, peer: int) -> wire.PlacementRequest | wire.Refused:
+        """The queue makes the step's candidates and selection from its fields and its own configuration (List 2760).
 
-        A Mac restart sends the episode again to the target of the queue's own assignment (offload.py).
-        A Mac copy (copy_watch.py) runs on the Mac the same nextest command as a nextest step of the caller's own run.
-        The target and the command words are bound, so a copy cannot name another machine or run other tests (bob 00:54, point 5).
+        One asked machine other than the local one, or a pin from the queue's own records, pins the step.
+        Several asked machines keep only their candidates. A macOS fact selects the Mac.
+        The queue reads no candidate, selection or settings file of the caller. A gate gets its targets the same way.
         """
-        selection = request.constraints.selection
-        if not isinstance(selection, placement.PinnedHost):
-            return frozenset()
-        target = selection.target
-        if any(saved.assignment.episode == request.episode and saved.assignment.destination.target == target
-               for saved in self.assignments.values()):
-            return frozenset({target})
+        if request.identity.gate_targets is not None:
+            gate = self.gate_request(request)
+            return wire.Refused(gate) if isinstance(gate, str) else gate
+        if named_machines.unreadable_step(request):
+            return request
+        pin = self._queue_pin(request, peer)
+        if isinstance(pin, wire.Refused):
+            return pin
+        asked = request.identity.asked.names if isinstance(request.identity.asked, wire.AskedMachines) else ()
+        macos = False
+        try:
+            macos_step = (named_machines.request_fact(request) == target_config.StepFact.MACOS
+                          and not named_machines.writes_tree(request))
+            # A macOS step selects the Mac: a blocked Mac refuses it at once, as --mac-only did before (List 2760).
+            if not pin and not macos_step and len(asked) == 1 and asked[0] not in named_machines.local_machines():
+                pin = asked[0]
+            macos = not pin and macos_step
+            built = self.step_candidates(request, pin or (target_config.macos_target(target_config.read_registry())
+                                                          if macos else ""))
+        except (OSError, conf.Unusable, target_config.ConfigError) as error:
+            built = str(error)
+        if isinstance(built, str):
+            return wire.Refused(f"The queue cannot read its configuration for this step: {built}")
+        if len(asked) > 1:
+            built = tuple(candidate for candidate in built if candidate.destination.target in asked)
+        if isinstance(request.purpose, placement.SpeculativeCopy):
+            built = tuple(candidate for candidate in built if candidate.destination.provider != "local")
+        selection = placement.PinnedHost(pin) if pin else placement.MacOnlyHost() if macos else placement.ConfiguredOrder()
+        return replace(request, constraints=replace(request.constraints, candidates=built, selection=selection))
+
+    def _queue_pin(self, request: wire.PlacementRequest, peer: int) -> str | wire.Refused:
+        """The machine that the queue's own records pin a Mac copy to, or empty for another step (List 2760).
+
+        A Mac copy (copy_watch.py) runs on the Mac the same nextest command as a nextest step of the caller's own run.
+        The queue binds the target and the command words, so a copy cannot name another machine or run other tests
+        (bob 00:54, point 5). The queue refuses a copy that it cannot prove, unless a producer sent it.
+        """
         purpose, run = request.purpose, request.run
-        parent = (self.placement_requests.get(purpose.parent_episode)
-                  if isinstance(purpose, placement.SpeculativeCopy) else None)
+        if not isinstance(purpose, placement.SpeculativeCopy):
+            return ""
+        parent = self.placement_requests.get(purpose.parent_episode)
         if (parent is not None and isinstance(run, wire.RunIdentity) and parent.run == run
-                and target == named_machines.fact_machine(target_config.StepFact.MACOS)
                 and named_machines.copy_of(request.constraints.command, parent.constraints.command)
                 and named_machines.run_on_chain(run, peer, proc=self.proc.path)):
-            return frozenset({target})
-        return frozenset()
+            return named_machines.fact_machine(target_config.StepFact.MACOS)
+        # A producer's word is its permission, so its copy needs no proof.
+        if isinstance(self.caller_role(peer), named_machines.NotProducer):
+            return wire.Refused(named_machines.COPY_REFUSAL)
+        return named_machines.fact_machine(target_config.StepFact.MACOS)
 
     def _unproved_fact(self, fact: target_config.StepFact, request: wire.PlacementRequest,
                        role: named_machines.NotProducer, peer: int) -> str:
@@ -10657,7 +11041,7 @@ done
             return "ending a kept place requires the service account"
         if isinstance(request, wire.ServiceReloadRequest):
             return "a service reload requires the service account"
-        if isinstance(request, wire.MachinePermissionRequest):
+        if isinstance(request, (wire.MachinePermissionRequest, wire.MachineRefusalRequest)):
             return "a machine permission requires the service account"
         if isinstance(request, wire.RunWithdrawRequest):
             return "a run withdraw requires the service account"
@@ -10880,7 +11264,7 @@ done
         if refusal:
             return [wire.Refused(refusal)]
         ruled = self._machine_rule(request, connection)
-        if isinstance(ruled, wire.Refused):
+        if isinstance(ruled, (wire.Refused, wire.PlacementWait)):
             return [ruled]
         request = ruled
         if isinstance(request, wire.MachinePinRequest):
@@ -10971,6 +11355,8 @@ done
             return [self._request_reload(request, connection)]
         if isinstance(request, wire.MachinePermissionRequest):
             return [self._grant_machine_permission(request, connection)]
+        if isinstance(request, wire.MachineRefusalRequest):
+            return [self._refuse_machine(request, connection)]
         if isinstance(request, wire.RunWithdrawRequest):
             return self._withdraw_run(request)
         if isinstance(request, wire.EndStepPlanRequest):
@@ -11697,6 +12083,16 @@ done
             self._refuse_connection(connection, str(error))
         except (BrokenPipeError, ConnectionResetError):
             self._disconnect(connection)
+        except OSError as error:
+            self._refuse_failed_request(connection, error)
+
+    def _refuse_failed_request(self, connection: Connection, error: OSError) -> None:
+        """Refuse one request that a failed write (a full disk) stopped. The service keeps serving the others.
+
+        The state stays in memory. The saved encodings did not change, so the next pass writes it again.
+        """
+        print(f"memory admission: request refused: {error}", file=sys.stderr)
+        self._refuse_connection(connection, f"admission could not finish the request: {error}")
 
     def _source_paths(self) -> set[Path]:
         paths: set[Path] = set()
@@ -11900,7 +12296,12 @@ done
                             and self.system_reader.latest.started_monotonic < pending.arrived_monotonic):
                         self.deferred_requests.append(pending)
                         continue
-                    for reply in self.handle_request(pending.request, connection):
+                    try:
+                        replies = self.handle_request(pending.request, connection)
+                    except OSError as error:
+                        self._refuse_failed_request(connection, error)
+                        replies = []
+                    for reply in replies:
                         if not connection.sending:
                             self._send(connection, reply)
                     if self.stopped:
@@ -11956,7 +12357,12 @@ done
                 self._schedule_pass()
         self._finish_priority_roster()
         if not self.stopped and self.clock.monotonic() >= self.next_pass and self._pass_gap_open():
-            _ = self.run_pass()
+            try:
+                _ = self.run_pass()
+            except OSError as error:
+                # The state stays in memory. The saved encodings did not change, so the next pass writes it again.
+                print(f"memory admission: pass did not finish; the state stays in memory: {error}", file=sys.stderr)
+                self._schedule_pass()
         if self.stopped:
             return
         if self.clock.monotonic() >= self.next_source_check:
@@ -12036,9 +12442,9 @@ done
         # A hung Mac or local worker must not block the reload past the systemd watchdog (List 1066).
         # The threads are daemon threads, so the exec or the exit ends a thread that is still alive.
         joins = [recovery.thread for recovery in recoveries]
-        joins.extend(worker.thread for (provider, target), worker in self.host_targets.items()
+        joins.extend(worker.thread for worker in self.host_targets.values()
                      # Other SSH and scaler workers can wait on locks outside this service.
-                     if provider == "local" or provider == "mac" or target == "mac-linux")
+                     if worker.key.destination.provider in ("local", "mac") or is_mac_linux_guest(worker.key.destination))
         _join_within_watchdog(joins)
         if not isinstance(self.system_reader, NoSystemReader):
             self.system_reader.close()

@@ -505,6 +505,23 @@ def _clear_pending_done(run: Path, row: staff.StaffRow, instance: str,
         path.unlink(missing_ok=True)
 
 
+def start_pass_end_list(unit: str, run: Path) -> None:
+    """Write the pass-end removal list in a separate process, so a pass close loads no copy modules.
+
+    The list is advice for removal by hand. A failure never changes the pass result. A test run starts no process.
+    """
+    from scripts.lib import testing_marker
+
+    if testing_marker.active_test_run_folder() is not None:
+        return
+    try:
+        _ = subprocess.Popen([sys.executable, str(Path(scratch.__file__).resolve()), "pass-end", "--unit", unit,
+                              "--session-dir", str(run)], start_new_session=True, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as error:
+        print(f"pass end removal list did not start for {unit}: {error}", file=sys.stderr)
+
+
 def _finish_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path, passed: dict[str, object],
                        instance: str, delivery: pass_recorder.DispatchDelivery,
                        completion: progress_history.HookCompletion,
@@ -536,6 +553,7 @@ def _finish_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path, p
         if diagnostic not in completion.details:
             completion = replace(completion, details=(*completion.details, diagnostic))
             progress_history.save_hook_completion(run, instance, completion)
+    start_pass_end_list(parent.name, run)
     reply = _completion_reply(completion)
 
     decision = _prepare_notice(row.name, parent, run, {**passed, "hook_completion": asdict(completion)},
@@ -1546,7 +1564,8 @@ def _recover_pass(event: WorkerEvent, row: staff.StaffRow, parent: staff.StaffRo
                                       require_transcript=require_transcript, verify=verify)
     if (not isinstance(receipt, worker.DispatchComplete) or stage_one
             or (event.kind == EventKind.TURN_END and not isinstance(event.native_stop, dict)
-                and receipt.reply != event.reply and not _result_proves_done(event, receipt))):
+                and (receipt.worker_reply or receipt.reply) != event.reply
+                and not _result_proves_done(event, receipt))):
         return receipt
     path = Path(delivery.reply_file)
     artifacts.reply(path, receipt.reply)
@@ -1871,7 +1890,8 @@ def _handle_locked(event: WorkerEvent,
                 return TurnOutcome.SUBMITTED
             return ignore_turn("the submitted dispatch has no final reply", close_pane=False)
         anomalies = receipt.anomalies if isinstance(receipt, worker.DispatchComplete) else ()
-        if (event.kind == EventKind.TURN_END and (not reply or reply != event.reply)
+        own_reply = (turn_reply.worker_reply or reply) if isinstance(turn_reply, worker.DispatchComplete) else reply
+        if (event.kind == EventKind.TURN_END and (not reply or own_reply != event.reply)
                 and not isinstance(event.native_stop, dict)
                 and not isinstance(turn_cursor, worker.TranscriptCursor)
                 and not _result_proves_done(event, receipt)
