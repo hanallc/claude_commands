@@ -5,7 +5,7 @@ import fcntl
 import json
 import os
 import sys
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -275,16 +275,65 @@ def launch_reference(entry: Mapping[str, object], record: staff.StaffSnapshot) -
     return StaffLaunchReference(owner.id) if owner is not None else NativeLaunchReference(str(entry.get("session_id", "")))
 
 
+def _native_reference_names(record: staff.StaffSnapshot, entries: Mapping[str, PaneLaunch]
+                            ) -> Iterator[tuple[str, NativeLaunchReference]]:
+    for entry in entries.values():
+        native = launch_reference(entry, record)
+        if isinstance(native, NativeLaunchReference):
+            yield native.session, native
+            if isinstance(name := entry.get("name"), str):
+                yield name, native
+
+
 def named_references(name: str, record: staff.StaffSnapshot,
                      entries: Mapping[str, PaneLaunch]) -> set[StaffLaunchReference | NativeLaunchReference]:
     """Resolve a staff name or a retained native name without reading display labels."""
     references: set[StaffLaunchReference | NativeLaunchReference] = {
         StaffLaunchReference(row.id) for row in record.rows
         if name in (row.name, row.id, row.current_session)}
-    references.update(reference for entry in entries.values()
-        if isinstance(reference := launch_reference(entry, record), NativeLaunchReference)
-        and name in (reference.session, entry.get("name")))
+    references.update(reference for alias, reference in _native_reference_names(record, entries) if alias == name)
     return references
+
+
+def index_reference_names(record: staff.StaffSnapshot, entries: Mapping[str, PaneLaunch]
+                          ) -> dict[str, set[StaffLaunchReference | NativeLaunchReference]]:
+    """Index the names and IDs used to resolve panes."""
+    references: dict[str, set[StaffLaunchReference | NativeLaunchReference]] = {}
+    for row in record.rows:
+        staffed = StaffLaunchReference(row.id)
+        for name in (row.name, row.id, row.current_session):
+            references.setdefault(name, set()).add(staffed)
+    for name, native in _native_reference_names(record, entries):
+        references.setdefault(name, set()).add(native)
+    return references
+
+
+@dataclass(frozen=True)
+class LaunchPublications:
+    entries: Mapping[Path, dict[str, PaneLaunch]]
+    by_reference: Mapping[str, tuple[int, LaunchPublication]]
+
+    @classmethod
+    def read(cls, directory: Path) -> LaunchPublications:
+        """Read and validate the launch files within one publication lock."""
+        if not directory.exists():
+            return cls({}, {})
+        with pane_publication_lock(directory):
+            entries = {path: read_strict(path) for path in sorted(directory.glob("*.json"))}
+        by_reference: dict[str, tuple[int, LaunchPublication]] = {}
+        publications = (LaunchPublication(path, entry) for path, panes in entries.items() for entry in panes.values())
+        for position, publication in enumerate(publications):
+            identity = reference_id(publication.entry)
+            previous = by_reference.get(identity)
+            if previous is None or publication.entry["written_at"] > previous[1].entry["written_at"]:
+                by_reference[identity] = (position, publication)
+        return cls(entries, by_reference)
+
+    def newest(self, references: Sequence[str]) -> LaunchPublication | None:
+        """Use file and entry order to break ties between matching launches."""
+        matches = (match for identity in references if (match := self.by_reference.get(identity)) is not None)
+        newest = max(matches, key=lambda match: (match[1].entry["written_at"], -match[0]), default=None)
+        return newest[1] if newest is not None else None
 
 
 class UnknownNativePane(Protocol):
@@ -397,6 +446,26 @@ class NativePaneReader(Protocol):
     def codex_resume_thread(self, pid: int) -> str: ...
 
 
+class NativeKindPanes(Protocol):
+    def reported_panes(self, identity: str) -> Sequence[Mapping[str, object]]: ...
+    def process_info(self, pane: str) -> object: ...
+    def session_liveness(self, identity: str
+                         ) -> sessions.LiveSessionProcess | sessions.SessionNotLive | sessions.SessionLivenessUnknown: ...
+
+
+_native_kind_panes: ContextVar[NativeKindPanes | None] = ContextVar("native_kind_panes", default=None)
+
+
+@contextmanager
+def observed_kind_panes(panes: NativeKindPanes) -> Generator[None]:
+    """Use the move's pane reports for backend detection."""
+    token = _native_kind_panes.set(panes)
+    try:
+        yield
+    finally:
+        _native_kind_panes.reset(token)
+
+
 def native_sessions(client: NativePaneServer, pane: Mapping[str, object]) -> set[str]:
     return _native_sessions(_process_info(client, pane), pane)
 
@@ -479,23 +548,34 @@ def retained_launch(entry: PaneLaunch, record: staff.StaffSnapshot) -> PaneLaunc
 def native_kind(row: staff.StaffRow) -> str:
     """Read the current backend from its proved pane owner or process registry."""
     reader = cast(NativePaneReader, cast(object, import_module("scripts.herdr.herdr")))
+    observed = _native_kind_panes.get()
     try:
-        client = reader.Herdr(reader.shared_session())
-        for pane in client.panes():
+        if observed is None:
+            client = reader.Herdr(reader.shared_session())
+            panes = client.panes()
+
+            def process_info(pane: str) -> object:
+                return client.result("pane", "process-info", "--pane", pane).get("process_info")
+
+            read_process = process_info
+        else:
+            panes = observed.reported_panes(row.current_session)
+            read_process = observed.process_info
+        for pane in panes:
             report = pane.get("agent_session")
             identity = pane.get("session_id", cast(dict[str, object], report).get("value") if isinstance(report, dict) else "")
             if identity != row.current_session:
                 continue
-            reply = client.result("pane", "process-info", "--pane", str(pane["pane_id"]))
-            conversation = reader.foreground_pane_conversation(reply.get("process_info"), pane)
+            conversation = reader.foreground_pane_conversation(read_process(str(pane["pane_id"])), pane)
             if isinstance(conversation, ProvedPaneConversation) and conversation.identity == row.current_session:
                 return conversation.kind
     except (OSError, ValueError, herdr_types.HerdrFailure):
         pass
-    observed = sessions.session_liveness(row.current_session)
-    if isinstance(observed, sessions.LiveSessionProcess):
+    live = (sessions.session_liveness(row.current_session) if observed is None
+            else observed.session_liveness(row.current_session))
+    if isinstance(live, sessions.LiveSessionProcess):
         try:
-            if reader.codex_resume_thread(observed.pid) == row.current_session:
+            if reader.codex_resume_thread(live.pid) == row.current_session:
                 return "codex"
         except (OSError, ValueError):
             pass

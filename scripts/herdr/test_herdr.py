@@ -4630,6 +4630,45 @@ class TargetCatastropheTests(StaffTestCase):
             _ = herdr.check_target(self.row.id, action="close", place=herdr.HerdrPlace("fixture", "w1:p1"))
 
 class HerdrTests(unittest.TestCase):
+    def test_move_pane_proof_tracks_the_process_generation(self) -> None:
+        first = fixture_runtime_id("move-first-generation")
+        second = fixture_runtime_id("move-second-generation")
+        pid = 123
+        identities: herdr.RuntimeIdentities = {}
+        with (patch.object(herdr, "_platform", return_value="linux"),
+              patch.object(sessions, "process_start", return_value="first") as started,
+              patch.object(herdr, "process_environment", return_value={}),
+              patch.object(staff, "runtime_id", side_effect=[first, second, second]) as proof):
+            with herdr.observe_runtime_identities(identities):
+                self.assertEqual(herdr.native_process(pid, "claude").current_identity, first)
+                self.assertEqual(herdr.native_process(pid, "claude").current_identity, first)
+                started.return_value = "second"
+                self.assertEqual(herdr.native_process(pid, "claude").current_identity, second)
+                self.assertEqual(herdr.native_process(pid, "claude").current_identity, second)
+                self.assertEqual(proof.call_args_list, [call(pid), call(pid)])
+            self.assertEqual(herdr.native_process(pid, "claude").current_identity, second)
+        self.assertEqual(proof.call_args_list, [call(pid), call(pid), call(pid)])
+
+    def test_move_pane_socket_timeout_falls_back_to_one_cli_read(self) -> None:
+        client = herdr.Herdr("fixture")
+        info: dict[str, object] = {"shell_pid": 12, "foreground_process_group_id": 12, "foreground_processes": []}
+        limits: list[float] = []
+
+        def socket_timeout(_method: str, **_params: object) -> dict[str, object]:
+            limits.append(operation_deadline.remaining())
+            raise TimeoutError("fixture socket timeout")
+
+        with (patch.dict(os.environ, {"HERDR_BIN": ""}),
+              patch.object(time, "monotonic", return_value=2.0),
+              patch.object(client, "socket_request", side_effect=socket_timeout) as request,
+              patch.object(client, "run", return_value=json.dumps({"result": {"process_info": info}})) as command,
+              herdr.observed_move_panes(herdr.MovePaneReads())):
+            for _index in range(2):
+                self.assertEqual(client.result("pane", "process-info", "--pane", "p1"), {"process_info": info})
+        self.assertEqual(limits, [0.5])
+        request.assert_called_once_with("pane.process_info", pane_id="p1")
+        command.assert_called_once_with("pane", "process-info", "--pane", "p1")
+
     root: Path = Path()
     fake: Path = Path()
     log: Path = Path()
@@ -8989,8 +9028,9 @@ class RowTabsHerdr(LayoutHerdr):
 
     @override
     def scan_row_panes(self, record: staff.StaffSnapshot,
-                       panes: list[dict[str, object]]) -> herdr.RowPaneScan:
-        scan = super().scan_row_panes(record, panes)
+                       panes: list[dict[str, object]], *,
+                       launches: Mapping[str, pane_launch.PaneLaunch] | None = None) -> herdr.RowPaneScan:
+        scan = super().scan_row_panes(record, panes, launches=launches)
         self.scans.append(scan)
         return scan
 

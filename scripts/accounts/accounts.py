@@ -3745,8 +3745,8 @@ class LiveGroupMember:
 
 
 def live_group_members() -> dict[ClaudeGroup, list[LiveGroupMember]]:
-    """Share the board's staff membership and live process accounts."""
-    return _read_local_role_sessions(GroupAccounts(), include_workers=False).members
+    """Read group membership and live accounts without board activity."""
+    return _read_local_role_sessions(GroupAccounts(), include_workers=False, include_activity=False).members
 
 
 @dataclass(frozen=True)
@@ -3866,7 +3866,7 @@ def group_move_members(group: ClaudeGroup) -> GroupMoveMembers:
     # Read the row locks before the registry can observe a stopped member.
     busy = frozenset(row.id for row in candidates.values()
                      if not isinstance(staff.row_activity(row.id), staff.RowAvailable))
-    observed = _read_local_role_sessions(GroupAccounts(), include_workers=False)
+    observed = _read_local_role_sessions(GroupAccounts(), include_workers=False, include_activity=False)
     live = tuple(LiveStaffMoveMember(owner, replace(member, name=owner.name)) for member in observed.members[group]
                  if (owner := candidates.get(member.session_id)) is not None)
     running = observed.running_claude_sessions.union(member.session_id for member in observed.members[group])
@@ -4708,6 +4708,7 @@ def move_sessions(ids: tuple[str, ...], target: str, *, why: str, cause: moves.M
     By the placeholder (x) default, a newer user command also wins over an older one.
     check_target is False for a session already on the target, which skips the quota check.
     """
+    preparation = moves.current_move_preparation.get() or moves.MovePreparation(time.monotonic())
 
     account_config = read_account_settings(account_config)
     if TYPE_CHECKING:
@@ -4725,9 +4726,10 @@ def move_sessions(ids: tuple[str, ...], target: str, *, why: str, cause: moves.M
     if isinstance(intent, moves.ExplicitMoveTarget) and check_target:
         checked = check_move_target(target, datetime.now(timezone.utc), account_config=account_config)
         if isinstance(checked, MoveRefused):
-            _ = batch(selected, target, why=why, cause=cause, source_accounts={}, intent=intent,
-                      staff_members=staff_ids, user_command=user_command,
-                      refused_members=dict.fromkeys(selected, checked.reason))
+            with moves.use_move_preparation(preparation):
+                _ = batch(selected, target, why=why, cause=cause, source_accounts={}, intent=intent,
+                          staff_members=staff_ids, user_command=user_command,
+                          refused_members=dict.fromkeys(selected, checked.reason))
             return tuple(SessionMoveRefused(identity, checked.reason) for identity in selected)
         target = checked.destination.label
     live = inventory.listing() if live is None else live
@@ -4745,18 +4747,19 @@ def move_sessions(ids: tuple[str, ...], target: str, *, why: str, cause: moves.M
             if matches:
                 sources[identity] = claude_config_label(matches[0].config_dir)
     outcomes: dict[str, SessionMoveOutcome] = dict(refused)
-    if refused:
-        results = batch(selected, target, why=why, cause=cause, source_accounts=sources, intent=intent,
-                        staff_members=staff_ids, user_command=user_command,
-                        refused_members={identity: result.reason for identity, result in refused.items()})
-    elif staff_members:
-        results = batch(eligible, target, why=why, cause=cause, source_accounts=sources,
-                        intent=intent, staff_members=staff_ids, user_command=user_command)
-    elif isinstance(intent, moves.FollowGroupAccount):
-        results = batch(eligible, target, why=why, cause=cause, source_accounts=sources, intent=intent,
-                        user_command=user_command)
-    else:
-        results = batch(eligible, target, why=why, cause=cause, source_accounts=sources, user_command=user_command)
+    with moves.use_move_preparation(preparation):
+        if refused:
+            results = batch(selected, target, why=why, cause=cause, source_accounts=sources, intent=intent,
+                            staff_members=staff_ids, user_command=user_command,
+                            refused_members={identity: result.reason for identity, result in refused.items()})
+        elif staff_members:
+            results = batch(eligible, target, why=why, cause=cause, source_accounts=sources,
+                            intent=intent, staff_members=staff_ids, user_command=user_command)
+        elif isinstance(intent, moves.FollowGroupAccount):
+            results = batch(eligible, target, why=why, cause=cause, source_accounts=sources, intent=intent,
+                            user_command=user_command)
+        else:
+            results = batch(eligible, target, why=why, cause=cause, source_accounts=sources, user_command=user_command)
     for identity, result in zip(selected if refused else eligible, results):
         if identity in refused:
             continue
@@ -5295,6 +5298,7 @@ def move_group(group: ClaudeGroup, target: str, *, dry_run: bool = False, why: s
                initiator: moves.MoveInitiator = moves.MoveInitiator.HAND
                ) -> GroupMoveStarted | GroupMoveStartFailed | GroupMoveDryRun | MoveRefused:
     """Select the group after target checks, then stop and resume each owner."""
+    preparation = moves.MovePreparation(time.monotonic())
     account_config = read_account_settings(account_config)
     del alerts
     target = note_file.canonical_label(target)
@@ -5323,6 +5327,7 @@ def move_group(group: ClaudeGroup, target: str, *, dry_run: bool = False, why: s
             else:
                 transition = set_group_account(group, target, why=reason, keep_claim=claim, reuse_current=True,
                     move_id=batch_id, prepare=prepare_target, hand_wait=startup)
+                preparation = preparation.admitted()
                 selection_id = cast(object, transition.move_id)
                 if isinstance(selection_id, str) and selection_id:
                     intent = moves.SelectedGroupMove(group, selection_id, batch_id)
@@ -5338,8 +5343,9 @@ def move_group(group: ClaudeGroup, target: str, *, dry_run: bool = False, why: s
                 raise
             refusal = MoveRefused(f"Could not confirm the {group} move to {target} on {role_map.ROLE_MAP_HOST}.")
             return _record_hand_refusal(group, target, refusal, dry_run=dry_run, group=group, initiator=initiator)
-        result = _run_group_move(group, target, reason, intent, account_config, initiator, target_notices,
-                                 dry_run=dry_run)
+        with moves.use_move_preparation(preparation):
+            result = _run_group_move(group, target, reason, intent, account_config, initiator, target_notices,
+                                     dry_run=dry_run)
     if isinstance(intent, moves.SelectedGroupMove) and isinstance(result, GroupMoveExecution):
         cleanup = _group_move_pin_cleanup(intent, result.test_members, now)
         if cleanup:
@@ -5373,7 +5379,11 @@ def _run_group_move(
 ) -> GroupMoveExecution | GroupMoveDryRun:
     from scripts.production import development_roles, staff
 
+    preparation = moves.current_move_preparation.get() or moves.MovePreparation(time.monotonic())
+    discovery_started = time.monotonic()
     members = group_move_members(group)
+    preparation = replace(preparation, step_times={
+        **preparation.step_times, moves.MoveStep.MEMBER_DISCOVERY: time.monotonic() - discovery_started})
     stopped = members.without_live_account
     selected = [member for member in members.live if not session_on_account(member.session, target)
                 or (not dry_run and member.row.id in members.busy)]
@@ -5410,8 +5420,9 @@ def _run_group_move(
         ids = tuple(row.current_session for row in rows)
     if before_move is not None:
         before_move(tuple(row.id for row in rows) if pending is None else pending, discovery_pending)
-    outcomes = move_sessions(tuple(row.id for row in rows), target, why=reason, account_config=account_config,
-                             intent=intent, staff_members=rows, user_command=True, initiator=initiator) if rows else ()
+    with moves.use_move_preparation(preparation):
+        outcomes = move_sessions(tuple(row.id for row in rows), target, why=reason, account_config=account_config,
+                                 intent=intent, staff_members=rows, user_command=True, initiator=initiator) if rows else ()
     reported = [(row, result) for row, result in zip(rows, outcomes)
                 if not isinstance(result, stop_results.ClaudeUp)
                 or result.start_state != stop_results.ClaudeStartState.ALREADY_RUNNING]
@@ -5801,7 +5812,8 @@ def _settle_role_swap_leg(leg: RoleSwapLeg) -> RoleSwapLeg:
 
 
 def _run_role_swap(path: Path, plan: RoleSwap, now: datetime, notices: dict[ClaudeGroup, tuple[str, ...]],
-                   account_config: conf.ConfigRead, initiator: moves.MoveInitiator, claims: Mapping[ClaudeGroup, ExitStack]) -> int:
+                   account_config: conf.ConfigRead, initiator: moves.MoveInitiator, claims: Mapping[ClaudeGroup, ExitStack],
+                   preparation: moves.MovePreparation) -> int:
     from scripts.production import staff
 
     progress = list(plan)
@@ -5843,8 +5855,9 @@ def _run_role_swap(path: Path, plan: RoleSwap, now: datetime, notices: dict[Clau
                          else SwapDiscoveryPending())
                 save_state(index, replace(leg, state=state))
 
-            result = _run_group_move(leg.group, leg.target, leg.reason, intent, account_config, initiator, (),
-                                     pending=pending, before_move=remember)
+            with moves.use_move_preparation(preparation):
+                result = _run_group_move(leg.group, leg.target, leg.reason, intent, account_config, initiator, (),
+                                         pending=pending, before_move=remember)
             assert isinstance(result, GroupMoveExecution)
             _finish_group_startup(startup)
             if result.discovery_pending and pending is None:
@@ -5925,6 +5938,7 @@ def _run_role_swap(path: Path, plan: RoleSwap, now: datetime, notices: dict[Clau
 
 def _swap_roles(first: ClaudeGroup, second: ClaudeGroup, *, dry_run: bool, why: str,
                 account_config: conf.ConfigRead, initiator: moves.MoveInitiator) -> int:
+    preparation = moves.MovePreparation(time.monotonic())
     ordered = sorted((first, second))
     path = moves.store_file().parent / ("swap-" + "-".join(ordered) + ".json")
     local = role_map.is_role_map_host()
@@ -5949,7 +5963,8 @@ def _swap_roles(first: ClaudeGroup, second: ClaudeGroup, *, dry_run: bool, why: 
                         selected = _select_role_swap(settled, now, claims, local=local, initiator=initiator,
                                                      account_config=account_config, resume=True)
                         if selected is not None:
-                            return _run_role_swap(path, selected, now, {}, account_config, initiator, claims)
+                            return _run_role_swap(path, selected, now, {}, account_config, initiator, claims,
+                                                  preparation.admitted())
                         groups = role_map.read_authoritative_role_map().groups
                     attempted = None
             while True:
@@ -5972,7 +5987,8 @@ def _swap_roles(first: ClaudeGroup, second: ClaudeGroup, *, dry_run: bool, why: 
                 attempted = plan
                 selected = _select_role_swap(plan, now, claims, local=local, initiator=initiator, account_config=account_config)
                 if selected is not None:
-                    return _run_role_swap(path, selected, now, notices, account_config, initiator, claims)
+                    return _run_role_swap(path, selected, now, notices, account_config, initiator, claims,
+                                          preparation.admitted())
                 attempted = None
                 groups = role_map.read_authoritative_role_map().groups
     except (AccountsError, OSError, ValueError, subprocess.SubprocessError) as error:
@@ -10481,6 +10497,7 @@ def _moving_role_suffix(role: str, label: str, groups: GroupAccounts) -> str:
 @settings_report_scope()
 def _read_local_role_sessions(groups: GroupAccounts, *, include_workers: bool = True,
                               include_models: bool = False, include_session_starts: bool = False,
+                              include_activity: bool = True,
                               worker_models: WorkerModelRecorder | None = None) -> LocalRoleSessions:
     """Read local membership, processes, and activity for counts and moves."""
     from scripts.herdr import herdr
@@ -10488,7 +10505,7 @@ def _read_local_role_sessions(groups: GroupAccounts, *, include_workers: bool = 
     # One pane and process read serves every member in this read.
     with herdr.observation_snapshot():
         return _observed_role_sessions(groups, include_workers=include_workers, include_models=include_models,
-                                       include_session_starts=include_session_starts,
+                                       include_session_starts=include_session_starts, include_activity=include_activity,
                                        model_reader=SessionModelReader(worker_models))
 
 
@@ -10558,7 +10575,8 @@ def _observe_worker_panes(reader: AccountPaneReader, parents: Sequence[staff.Sta
 
 
 def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, include_models: bool,
-                            model_reader: SessionModelReader, include_session_starts: bool = False) -> LocalRoleSessions:
+                            model_reader: SessionModelReader, include_session_starts: bool = False,
+                            include_activity: bool = True) -> LocalRoleSessions:
     from scripts.agents import code_mode
     from scripts.message import sessions
     from scripts.herdr import herdr, pane_launch
@@ -10584,7 +10602,7 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
         if not isinstance(error.__cause__, FileNotFoundError):
             print(f"accounts: unit counts are incomplete: {error}", file=sys.stderr)
         membership = staff.StaffSnapshot(())
-    detached = session_state.running_detached_work(membership)
+    detached = session_state.running_detached_work(membership) if include_activity else session_state.NO_DETACHED_WORK
     inputs.update(detached.inputs)
     for path in pane_launch.record_directory().glob("*.json"):
         inputs.add(path)
@@ -10758,7 +10776,7 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
         session_lines.append(f"session {identity} ({session['name']}): {label}{suffix}")
         if role in CLAUDE_GROUPS and directory is not None:
             members[role].append(LiveGroupMember(identity, session["name"], role, directory))
-        if role and directory is not None:
+        if include_activity and role and directory is not None:
             member_row = member.row if isinstance(member, session_staff.MemberFound) else owner
             if role == "workers":
                 state = session_state.classify(owner if owner is not None else session_state.UnrecordedStaff(),
@@ -10782,6 +10800,9 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
                 claude_workers[identity] = directory
             else:
                 record_claude_model(directory, identity)
+    if not include_activity:
+        return LocalRoleSessions({}, members, (), tuple(session_lines), (), bool(registry.unreadable), frozenset(live),
+                                 native_account_problems=tuple(native_account_problems), staff_unreadable=staff_unreadable)
     stopped_producers = [member for member in producers.values()
                          if member.id not in test_producers and legacy_producer_family() == "claude"]
     for member in (*directors, *stopped_producers):

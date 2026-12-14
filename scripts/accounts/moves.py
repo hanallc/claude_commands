@@ -10,7 +10,7 @@ import socket
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Collection, Generator, Sequence
+from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -1590,12 +1590,48 @@ class MoveMemberKind(Enum):
     REQUEST = "request"
 
 
+class MoveStep(Enum):
+    TRIGGER_TO_ADMISSION = "trigger_to_admission"
+    MEMBER_DISCOVERY = "member_discovery"
+    OWNER_LOOKUP = "owner_lookup"
+    SOURCE_READ = "source_read"
+    ROW_LOCK = "row_lock"
+    CLAIM = "claim"
+    FIRST_SIGNAL = "first_signal"
+    CONFIRMED_EXIT = "confirmed_exit"
+
+
+@dataclass(frozen=True)
+class MovePreparation:
+    triggered_at: float
+    step_times: Mapping[MoveStep, float] = field(default_factory=dict[MoveStep, float])
+
+    def admitted(self) -> MovePreparation:
+        if MoveStep.TRIGGER_TO_ADMISSION in self.step_times:
+            return self
+        return replace(self, step_times={
+            **self.step_times, MoveStep.TRIGGER_TO_ADMISSION: time.monotonic() - self.triggered_at})
+
+
+current_move_preparation: ContextVar[MovePreparation | None] = ContextVar("move_preparation", default=None)
+
+
+@contextmanager
+def use_move_preparation(preparation: MovePreparation) -> Generator[None]:
+    token = current_move_preparation.set(preparation)
+    try:
+        yield
+    finally:
+        current_move_preparation.reset(token)
+
+
 @dataclass(frozen=True)
 class MoveMemberProgress:
     member: MoveMember
     state: MoveMemberState
     kind: MoveMemberKind = MoveMemberKind.NATIVE
     source_account: str | None = None
+    step_times: Mapping[MoveStep, float] = field(default_factory=dict[MoveStep, float], kw_only=True)
 
     def account_if_skipped(self, previous_group_account: str) -> str:
         if isinstance(self.state, MemberRetainedOnAccount):
@@ -1628,6 +1664,7 @@ class MoveProgress:
     previous_selection: PreviousGroupSelection | None = None
     machine: str = ""
     staged_revision: str = ""
+    step_times: Mapping[MoveStep, float] = field(default_factory=dict[MoveStep, float], kw_only=True)
 
     @property
     def active(self) -> bool:
@@ -2463,6 +2500,19 @@ def _progress_time(value: object) -> datetime:
     raise ValueError("move progress time needs a zone")
 
 
+def _decode_step_times(value: object) -> dict[MoveStep, float]:
+    if not isinstance(value, dict):
+        return {}
+    fields = cast(dict[object, object], value)
+    return {step: float(seconds) for step in MoveStep
+            if isinstance(seconds := fields.get(step.value), (int, float)) and not isinstance(seconds, bool)
+            and 0 <= seconds < timedelta.max.total_seconds()}
+
+
+def _encode_step_times(times: Mapping[MoveStep, float]) -> dict[str, float]:
+    return {step.value: seconds for step, seconds in times.items()}
+
+
 def _read_failure_kind(fields: dict[str, object], reason: str) -> MoveFailureKind:
     if "failure_kind" in fields:
         try:
@@ -2502,31 +2552,36 @@ def _progress_member(value: object, target: MoveDestination) -> MoveMemberProgre
         raise ValueError("invalid source account")
     state = fields.get("state")
     destination = move_destination(fields["target"]) if "target" in fields else target
+    step_times = _decode_step_times(fields.get("step_times"))
     if state == "queued":
-        return MoveMemberProgress(member, MoveQueued(), kind, source_account)
+        return MoveMemberProgress(member, MoveQueued(), kind, source_account, step_times=step_times)
     if state == "waiting" and isinstance(holder := fields.get("holder"), str) and holder:
         return MoveMemberProgress(member, MemberWaiting(_progress_time(fields.get("started")), holder, destination),
-                                  kind, source_account)
+                                  kind, source_account, step_times=step_times)
     if state == "moving":
         return MoveMemberProgress(member, MemberMoving(_progress_time(fields.get("started")), destination,
-                                                       fields.get("stopped") is True), kind, source_account)
+                                                       fields.get("stopped") is True), kind, source_account,
+                                  step_times=step_times)
     elapsed = fields.get("elapsed")
     if not isinstance(elapsed, (int, float)) or isinstance(elapsed, bool) or not 0 <= elapsed < timedelta.max.total_seconds():
         raise ValueError("invalid move duration")
     ended, duration = _progress_time(fields.get("ended")), timedelta(seconds=elapsed)
     if state == "moved" and isinstance(holder := fields.get("recovered_holder", ""), str):
         return MoveMemberProgress(member, MemberMoved(ended, duration, "task" if holder == "operation" else holder,
-                                                       destination, later=fields.get("later") is True), kind, source_account)
+                                                       destination, later=fields.get("later") is True), kind, source_account,
+                                  step_times=step_times)
     if state == "already on target" and isinstance(destination, str):
-        return MoveMemberProgress(member, MemberAlreadyOnTarget(ended, duration, destination), kind, source_account)
+        return MoveMemberProgress(member, MemberAlreadyOnTarget(ended, duration, destination), kind, source_account,
+                                  step_times=step_times)
     if state == "failed" and isinstance(reason := fields.get("reason"), str):
         failure = move_failure_reason(reason)
         if isinstance(account := fields.get("retained_account"), str) and account:
             return MoveMemberProgress(member, MemberRetainedOnAccount(ended, duration, failure, destination,
-                                                                      account=account), kind, source_account)
+                                                                      account=account), kind, source_account, step_times=step_times)
         return MoveMemberProgress(member, MemberMoveFailed(ended, duration, failure, destination,
                                                            stopped=fields.get("stopped") is True,
-                                                           failure_kind=_read_failure_kind(fields, reason)), kind, source_account)
+                                                           failure_kind=_read_failure_kind(fields, reason)), kind, source_account,
+                                  step_times=step_times)
     raise ValueError("invalid move member state")
 
 
@@ -2534,6 +2589,8 @@ def _encode_member(row: MoveMemberProgress) -> dict[str, object]:
     fields: dict[str, object] = {"reference": row.member.reference, "name": row.member.name, "kind": row.kind.value}
     if row.source_account is not None:
         fields["source_account"] = row.source_account
+    if row.step_times:
+        fields["step_times"] = _encode_step_times(row.step_times)
     state = row.state
     if isinstance(state, MoveQueued):
         return fields | {"state": "queued"}
@@ -2609,7 +2666,7 @@ def _decode_tracked_move(batch_id: str, fields: dict[str, object]) -> TrackedMov
                             stop_allowed=bool(selection_id) and fields.get("stop_allowed") is True,
                             previous_selection=decode_previous_group_selection(claude_group, previous)
                             if previous is not None and claude_group is not None else None, machine=machine,
-                            staged_revision=staged_revision)
+                            staged_revision=staged_revision, step_times=_decode_step_times(fields.get("step_times")))
     updated = _progress_time(fields.get("updated"))
     ended = fields.get("ended")
     expires = fields.get("expires")
@@ -2638,6 +2695,8 @@ def encode_move_progress(record: TrackedMove) -> str:
         fields["machine"] = progress.machine
     if progress.staged_revision:
         fields["staged_revision"] = progress.staged_revision
+    if progress.step_times:
+        fields["step_times"] = _encode_step_times(progress.step_times)
     if record.remote_expires is not None:
         fields["expires"] = record.remote_expires.isoformat()
     if progress.stopped is not None:

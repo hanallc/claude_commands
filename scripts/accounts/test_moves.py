@@ -793,6 +793,39 @@ class MoveRegistryTests(unittest.TestCase):
                                         "name": "fixture", "messagingSocketPath": "", "updatedAt": 1}))
         return path
 
+    def test_move_record_reads_step_times_and_legacy_records(self) -> None:
+        batch = "b" * 32
+        at = datetime(2026, 12, 12, tzinfo=timezone.utc)
+        row = moves.MoveMemberProgress(moves.MoveMember(self.identity, "director"), moves.MoveQueued())
+        progress = moves.MoveProgress(batch, "units", "claude3", "", moves.MoveInitiator.HAND, at, (row,))
+        legacy = moves.TrackedMove(progress, moves.ClaimOwner(123, "fixture"), at)
+        fixture = {
+            "group": "units", "target": "claude3", "initiator": moves.MoveInitiator.HAND.value,
+            "started": at.isoformat(), "updated": at.isoformat(), "ended": None,
+            "pid": 123, "start": "fixture",
+            "members": [{"reference": self.identity, "name": "director", "state": "queued"}],
+        }
+        path = moves.store_file().parent / "move-progress" / f"{batch}.json"
+        path.parent.mkdir(parents=True)
+        _ = path.write_text(json.dumps(fixture), encoding="utf-8")
+        self.assertEqual(moves.read_tracked_move(batch), legacy)
+
+        batch_times = {moves.MoveStep.TRIGGER_TO_ADMISSION: 0.75, moves.MoveStep.MEMBER_DISCOVERY: 0.25,
+                       moves.MoveStep.OWNER_LOOKUP: 0.125}
+        member_times = {moves.MoveStep.ROW_LOCK: 0.015625, moves.MoveStep.CLAIM: 0.03125,
+                        moves.MoveStep.SOURCE_READ: 0.0625, moves.MoveStep.FIRST_SIGNAL: 0.5,
+                        moves.MoveStep.CONFIRMED_EXIT: 0.0}
+        timed = replace(legacy, progress=replace(progress, step_times=batch_times,
+                        members=(replace(row, step_times=member_times),)))
+        moves.write_move_progress(timed)
+        data = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
+        self.assertEqual(data["step_times"], {"trigger_to_admission": 0.75, "member_discovery": 0.25,
+                                            "owner_lookup": 0.125})
+        member_data, = cast(list[dict[str, object]], data["members"])
+        self.assertEqual(member_data["step_times"], {"row_lock": 0.015625, "claim": 0.03125,
+            "source_read": 0.0625, "first_signal": 0.5, "confirmed_exit": 0.0})
+        self.assertEqual(moves.read_tracked_move(batch), timed)
+
     def test_hand_move_retry_keeps_the_queue_format_when_it_transfers(self) -> None:
         request_id = "a" * 32
         retry = moves.SavedMoveRequestKey("b" * 32, "group:showrunners", False)

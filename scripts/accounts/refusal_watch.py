@@ -26,6 +26,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from importlib import import_module
 from pathlib import Path
+from time import monotonic
 from typing import TYPE_CHECKING, Literal, NotRequired, Protocol, TypedDict, cast
 from uuid import NAMESPACE_URL, uuid4, uuid5
 from zoneinfo import ZoneInfo
@@ -53,11 +54,9 @@ from scripts.whoami.quota_alert import (RefusedAt, _refusal_window, blocked_next
                          TargetAccountUnavailable as TargetAccountUnavailable)
 
 if TYPE_CHECKING:
-    from scripts.agents import inventory as inventory_module
     from scripts.herdr import herdr
     from scripts.message import sessions
 else:
-    inventory_module = import_module("scripts.agents.inventory")
     sessions = import_module('scripts.message.sessions')
     herdr = import_module("scripts.herdr.herdr")
 
@@ -889,17 +888,52 @@ def _action_group_members() -> dict[accounts.ClaudeGroup, list[accounts.LiveGrou
     return accounts.live_group_members()
 
 
+class RefusalOwner(TypedDict):
+    session_id: str
+    name: str
+    config_dir: str
+
+
 @herdr.process_action()
-def live_owners(*, only: frozenset[str] = NO_SESSION_FILTER) -> list[inventory_module.Session]:
-    owners: dict[str, inventory_module.Session] = {}
+def live_owners(*, only: frozenset[str] = NO_SESSION_FILTER) -> list[RefusalOwner]:
+    registry = sessions.read_registry()
     home_state = account.home_account_state()
-    logins = {identity.login for session in sessions.live_sessions()
-              if not only or session["sessionId"] in only
-              if (identity := account.account_of(session["pid"], home_state=home_state)) is not None}
-    for login in sorted(logins):
-        for session in inventory_module.inventory(login, only)["sessions"]:
-            if session["kind"] != "worker":
-                owners[session["session_id"]] = session
+    attributed: list[tuple[str, Path, sessions.RegistryObservation]] = []
+    for observation in sorted(registry.entries, key=lambda item: item.record["updatedAt"], reverse=True):
+        session = observation.record
+        if (only and session["sessionId"] not in only) or not sessions.live_session(session):
+            continue
+        try:
+            setting = account.process_account_directory(account.process_config_dir(session["pid"]), home_state=home_state)
+            if not isinstance(setting, account.ConfiguredClaudeFolder):
+                continue
+            directory = setting.path
+            if directory == accounts.main_config_dir():
+                identity = home_state.account if isinstance(home_state, account.LegacyHomeLogin) else None
+            else:
+                identity = account.claude_account(directory)
+        except (OSError, UnicodeError, ValueError, TypeError):
+            continue
+        if identity is not None:
+            attributed.append((identity.login, directory, observation))
+    if not attributed:
+        return []
+
+    membership = staff.snapshot()
+    retired = {identity for row in membership.rows if isinstance(row.worktree, staff.RemovedWorktree)
+               for identity in (str(row.id), str(row.current_session))}
+    owners: dict[str, RefusalOwner] = {}
+    for _, directory, observation in sorted(attributed, key=lambda item: item[0]):
+        session = observation.record
+        session_id = session["sessionId"]
+        if session_id in retired or not session.get("procStart"):
+            continue
+        row = membership.by_current_session(session_id)
+        worker = (row.kind == "worker" if row is not None and row.kind != "session"
+                  else observation.details.get("kind") == "bg")
+        if not worker:
+            owners[session_id] = RefusalOwner(session_id=session_id, name=row.name if row is not None else "",
+                                              config_dir=str(directory))
     return list(owners.values())
 
 
@@ -1063,7 +1097,7 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
                 and datetime.fromisoformat(entry["reset"]) <= now and not dry_run):
             moves.append_move(moves.WaitEndedMove(kind="wait ended", at=now.isoformat(), tool="claude",
                 subject=entry["subject"], move_id=entry["move_id"]))
-    groups: dict[str, list[tuple[inventory_module.Session, TranscriptRefusal | ProofRefusal, refusals.AccountRefusal]]] = {}
+    groups: dict[str, list[tuple[RefusalOwner, TranscriptRefusal | ProofRefusal, refusals.AccountRefusal]]] = {}
     lines: list[str] = []
     selected_groups = accounts.GroupAccounts() if proof_group else accounts.group_accounts()
     selection_checks = {group: _group_selection(selected_groups, group) for group in
@@ -1072,6 +1106,7 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
     reported_unconfigured: set[accounts.ClaudeGroup] = set()
     live = [session for session in sessions.live_sessions()
         if not proof_group or session["sessionId"] in proof_group]
+    trigger_started = monotonic()
     detected = session_refusals([session["sessionId"] for session in live], account_config=account_config)
     for session in live:
         session_id = session["sessionId"]
@@ -1087,9 +1122,16 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
         and not ((previous := state["sessions"].get(session_id)) and previous["entry_id"] == refusal.entry_id
                  and previous["state"] in ("requested", "cancelled", "continued", "group selected")))
     refusing_logins: set[str] = set()
+    step_times: dict[moves.MoveStep, float] = {}
+    owner_started = monotonic()
     owners = live_owners(only=refused_ids) if refused_ids else []
+    if refused_ids:
+        step_times[moves.MoveStep.OWNER_LOOKUP] = monotonic() - owner_started
+    discovery_started = monotonic()
     all_members: dict[accounts.ClaudeGroup, list[accounts.LiveGroupMember]] = (
         _action_group_members() if owners else {group: [] for group in accounts.CLAUDE_GROUPS})
+    if owners:
+        step_times[moves.MoveStep.MEMBER_DISCOVERY] = monotonic() - discovery_started
     owner_groups: dict[str, accounts.ClaudeGroup | Literal["ungrouped"]] = {
         member.session_id: member.group for members in all_members.values() for member in members}
     owners = [session for session in owners if not isinstance(detected[session["session_id"]], ProofRefusal)
@@ -1253,7 +1295,10 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
     if dry_run:
         lines.insert(0, accounts.group_status_line(selected_groups))
     if not proof_group and any(key.startswith("group:") for key in groups):
+        discovery_started = monotonic()
         all_members = _action_group_members()
+        discovery_seconds = monotonic() - discovery_started
+        step_times[moves.MoveStep.MEMBER_DISCOVERY] = step_times.get(moves.MoveStep.MEMBER_DISCOVERY, 0) + discovery_seconds
 
     moved_groups: set[accounts.ClaudeGroup] = set()
     busy_groups: set[accounts.ClaudeGroup] = set()
@@ -1338,6 +1383,7 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
             refusal_ids = sorted((session["session_id"], refusal.entry_id) for session, refusal, _ in group)
             transition = accounts.GroupTransition(uuid5(NAMESPACE_URL, json.dumps(refusal_ids)).hex,
                                                   move_origin, accounts.RecordedTransitionReason(why))
+            preparation = moves.MovePreparation(trigger_started, step_times)
             initial_batch = ""
             if not dry_run and group_name != "ungrouped":
                 startup = moves.HandMoveWait(group_name, chosen.label, moves.MoveInitiator.AUTOMATIC)
@@ -1346,6 +1392,7 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
                                                             origin=move_origin, held_claim=held_claim,
                                                             move_id=startup.batch_id, hand_wait=startup,
                                                             keep_claim=claim_scope)
+                    preparation = preparation.admitted()
                 except moves.GroupAdmissionClosed:
                     lines.append(f"{group_name}: {moves.USER_STOP_REASON}")
                     busy_groups.add(group_name)
@@ -1391,8 +1438,9 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
                 available = _available_members(tuple(members)) if group_name == "ungrouped" else tuple(members)
                 intent = (moves.ExplicitMoveTarget.REQUESTED_ACCOUNT if group_name == "ungrouped"
                           else moves.SelectedGroupMove(group_name, decision, initial_batch))
-                outcomes = accounts.move_sessions(available, chosen.label, why=why, cause="refusal",
-                                                  intent=intent) if available else ()
+                with moves.use_move_preparation(preparation):
+                    outcomes = accounts.move_sessions(available, chosen.label, why=why, cause="refusal",
+                                                      intent=intent) if available else ()
                 for outcome in outcomes:
                     lines.append(accounts.move_result_line(outcome))
                     if (refusal := by_id.get(outcome.session_id)) is None:
@@ -1478,12 +1526,15 @@ def _complete_groups(now: datetime, *, dry_run: bool, selected_groups: accounts.
                      skipped: frozenset[accounts.ClaudeGroup], state: WatchState,
                      refusals_of: Callable[[list[str]], SessionRefusals], stale_after: timedelta) -> list[str]:
     """A committed group choice is stable. Complete its off-target local members without choosing again."""
+    trigger_started = monotonic()
     lines: list[str] = []
     eligible = _eligible_groups(selected_groups, skipped)
     if not eligible:
         return lines
     # Reports can suggest work. A changed registry also finds late arrivals.
+    discovery_started = monotonic()
     cached = accounts.live_group_members()
+    discovery_seconds = monotonic() - discovery_started
     previous = _report_sessions.get()
     changed = isinstance(previous, NoSessionObservation) or previous != _session_identities()
     if not changed and not any(_completion_members(cached, group, target, state, refusals_of)
@@ -1491,7 +1542,9 @@ def _complete_groups(now: datetime, *, dry_run: bool, selected_groups: accounts.
         return lines
     latest_requests = None
     with herdr.process_action():
+        discovery_started = monotonic()
         all_members = accounts.live_group_members()
+        discovery_seconds += monotonic() - discovery_started
         for group_name, target in eligible.items():
             members = _available_group_members(_completion_members(all_members, group_name, target, state, refusals_of))
             if not members:
@@ -1512,6 +1565,8 @@ def _complete_groups(now: datetime, *, dry_run: bool, selected_groups: accounts.
                 else:
                     lines.extend(accounts.move_preview_line(session, target) for session in members)
             else:
+                preparation = moves.MovePreparation(trigger_started, {
+                    moves.MoveStep.MEMBER_DISCOVERY: discovery_seconds})
                 with ExitStack() as startup_scope:
                     initial_batch = ""
                     try:
@@ -1525,12 +1580,14 @@ def _complete_groups(now: datetime, *, dry_run: bool, selected_groups: accounts.
                                     why=f"complete {group_name} move to {target}", now=now, held_claim=claim,
                                     move_id=startup.batch_id, hand_wait=startup, keep_claim=startup_scope)
                                 initial_batch = startup.batch_id
+                            preparation = preparation.admitted()
                     except (accounts.GroupMoveBusy, ObservedGroupSelectionChanged, moves.GroupAdmissionClosed):
                         continue
-                    outcomes = accounts.move_sessions(tuple(session.session_id for session in members), target,
-                        why=_completion_why(group_name, target, transition),
-                        cause=accounts.move_origin_fields(transition.origin)["cause"],
-                        intent=moves.SelectedGroupMove(group_name, transition.move_id, initial_batch))
+                    with moves.use_move_preparation(preparation):
+                        outcomes = accounts.move_sessions(tuple(session.session_id for session in members), target,
+                            why=_completion_why(group_name, target, transition),
+                            cause=accounts.move_origin_fields(transition.origin)["cause"],
+                            intent=moves.SelectedGroupMove(group_name, transition.move_id, initial_batch))
                     lines.extend(accounts.move_result_line(outcome) for outcome in outcomes)
     return lines
 
@@ -1644,7 +1701,10 @@ def complete_local_groups(now: datetime, *, max_age: timedelta,
     """
     account_config = accounts.read_account_settings(account_config)
     with herdr.process_action():
+        trigger_started = monotonic()
         observed = accounts.live_group_members()
+        preparation = moves.MovePreparation(trigger_started, {
+            moves.MoveStep.MEMBER_DISCOVERY: monotonic() - trigger_started})
         if not any(observed.values()):
             return []
         try:
@@ -1672,9 +1732,10 @@ def complete_local_groups(now: datetime, *, max_age: timedelta,
                     latest_requests.get(session.session_id), planned.target, planned.selected_at)]
                 if not members:
                     continue
-                outcomes = accounts.move_sessions(tuple(session.session_id for session in members), planned.target,
-                    why=planned.why, cause=planned.cause, intent=moves.SelectedGroupMove(
-                        group_name, planned.selection_id, previous_selection=planned.previous_selection))
+                with moves.use_move_preparation(preparation):
+                    outcomes = accounts.move_sessions(tuple(session.session_id for session in members), planned.target,
+                        why=planned.why, cause=planned.cause, intent=moves.SelectedGroupMove(
+                            group_name, planned.selection_id, previous_selection=planned.previous_selection))
                 lines.extend(accounts.move_result_line(outcome) for outcome in outcomes)
         return lines
 
@@ -1928,7 +1989,7 @@ def _chosen_auto_move(rule: AutoMoveRule, account: str, now: datetime, account_c
 
 def _apply_auto_move_check(rule: AutoMoveRule, selection: GroupSelection, check: AutoMoveCheck,
                            state: WatchState, now: datetime, account_config: conf.ConfigRead,
-                           claim: accounts.GroupSelectionClaim | PreviewSelection) -> list[str]:
+                           claim: accounts.GroupSelectionClaim | PreviewSelection, trigger_started: float) -> list[str]:
     action = check.action
     dry_run = isinstance(claim, PreviewSelection)
     before = deepcopy(state)
@@ -1953,7 +2014,10 @@ def _apply_auto_move_check(rule: AutoMoveRule, selection: GroupSelection, check:
         why = f"auto: {rule.entry_id}"
         if isinstance(claim, PreviewSelection):
             return [f"{rule.group}: {why}; would move from {selection.account} to {action.to}"]
+        discovery_started = monotonic()
         members = _action_group_members()
+        preparation = moves.MovePreparation(trigger_started, {
+            moves.MoveStep.MEMBER_DISCOVERY: monotonic() - discovery_started})
         destination = accounts.NamedAccount(action.to, accounts.account_dir(action.to))
         checked_at = datetime.now(timezone.utc)
         admission = accounts.move_target_sign_in(destination, checked_at)
@@ -1965,7 +2029,7 @@ def _apply_auto_move_check(rule: AutoMoveRule, selection: GroupSelection, check:
         if isinstance(admission, accounts.MoveRefused):
             lines = [_record_blocked_head(state, rule, TargetPreparationRefused(admission.reason), checked_at, False)]
         else:
-            return _start_scheduled_move(rule, action, selection.account, members, state, now, claim, why)
+            return _start_scheduled_move(rule, action, selection.account, members, state, now, claim, why, preparation)
     if not dry_run and state != before:
         _save_state(state)
     return lines
@@ -1977,13 +2041,14 @@ def _scheduled_batch_id(rule: AutoMoveRule) -> str:
 
 def _start_scheduled_move(rule: AutoMoveRule, action: AutoMoveRule, source: str,
                           members: Mapping[accounts.ClaudeGroup, list[accounts.LiveGroupMember]], state: WatchState, now: datetime,
-                          claim: accounts.GroupSelectionClaim, why: str) -> list[str]:
+                          claim: accounts.GroupSelectionClaim, why: str, preparation: moves.MovePreparation) -> list[str]:
     startup = moves.HandMoveWait(rule.group, action.to, moves.MoveInitiator.AUTOMATIC, _scheduled_batch_id(rule))
     with ExitStack() as startup_scope:
         try:
             transition = accounts.set_group_account(rule.group, action.to, why=why, now=now, origin=accounts.AutoOrigin(),
                                                     held_claim=claim, move_id=startup.batch_id, hand_wait=startup,
                                                     keep_claim=startup_scope)
+            preparation = preparation.admitted()
         except moves.GroupAdmissionClosed:
             transition = None
         _remove_auto_move_entries(frozenset({rule.entry_id}))
@@ -1995,8 +2060,9 @@ def _start_scheduled_move(rule: AutoMoveRule, action: AutoMoveRule, source: str,
         ids = tuple(member.session_id for member in members.get(rule.group, ()))
         trigger = (f"{rule.to} reset" if isinstance(rule.at_reset, next_moves.TargetReset) else
                    f"{source} at {next_moves.format_next_move_threshold(rule.when.percent, rule.when.measure)}")
-        outcomes = accounts.move_sessions(ids, action.to, why=trigger, cause="auto",
-                                          intent=moves.SelectedGroupMove(rule.group, transition.move_id, startup.batch_id)) if ids else ()
+        with moves.use_move_preparation(preparation):
+            outcomes = accounts.move_sessions(ids, action.to, why=trigger, cause="auto",
+                                              intent=moves.SelectedGroupMove(rule.group, transition.move_id, startup.batch_id)) if ids else ()
     return [f"{rule.group}: {why}; move from {source} to {action.to}",
             *(accounts.move_result_line(outcome) for outcome in outcomes)]
 
@@ -2069,11 +2135,12 @@ def _run_auto_moves_locked(now: datetime, *, source_readings: AutoMoveSourceRead
         selection = _read_group_selection(rule.group)
         observed_at = datetime.now(timezone.utc)
         hold = _current_saved_hold(state.get("auto_move_holds", {}), rule, selection)
+        trigger_started = monotonic()
         check = _check_auto_move(rule, selection, observed_at, hold, now, account_config,
                                  dry_run=dry_run, moved_groups=moved_groups, source_readings=source_readings)
         try:
             with nullcontext(PreviewSelection()) if dry_run else _write_for_selection(rule.group, selection) as claim:
-                lines.extend(_apply_auto_move_check(rule, selection, check, state, now, account_config, claim))
+                lines.extend(_apply_auto_move_check(rule, selection, check, state, now, account_config, claim, trigger_started))
         except (accounts.GroupMoveBusy, ObservedGroupSelectionChanged):
             continue
     return lines
@@ -2179,7 +2246,7 @@ def main(argv: list[str] | None = None, *, account_config: conf.ConfigRead | acc
         from scripts.production import staff
         record = staff.initial_snapshot()
         owners = live_owners()
-        selected: dict[str, inventory_module.Session] = {}
+        selected: dict[str, RefusalOwner] = {}
         for probe in [name, *(args.proof_group or [])]:
             matching = [session for session in owners if session["session_id"] == probe
                         or (member.name if (member := record.by_current_session(session["session_id"]))

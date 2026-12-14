@@ -1710,7 +1710,9 @@ class AccountsTests(unittest.TestCase):
                       patch.object(inventory, "listing", side_effect=AssertionError("timer membership was read")),
                       patch.object(accounts, "move_sessions", side_effect=AssertionError("preview moved a session"))):
                     reading = accounts.read_status(source=accounts.StoredUsageOnly())
-                    with redirect_stderr(io.StringIO()) as errors:
+                    with (redirect_stderr(io.StringIO()) as errors,
+                          patch.object(session_state, "running_detached_work",
+                                       side_effect=AssertionError("move read board activity"))):
                         result = accounts.move_group(group, "claude2", dry_run=True)
                     if kind == "producer":
                         runners = accounts.move_group("showrunners", "claude2", dry_run=True)
