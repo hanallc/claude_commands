@@ -14,6 +14,7 @@ from scripts.direct.verify_doc_test_support import VERIFY, VerifyDocFixture
 from scripts.lib import build_folders
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.testing_marker import TEST_RUN_FOLDER_ENV
+from scripts.lint.memory_test_support import write_private_build_roots
 
 
 CARGO = """
@@ -43,7 +44,7 @@ elif sys.argv[1] != "check":
 """
 
 
-@unittest.skipUnless(sys.platform == "linux", "requires the Linux build disk policy")
+@unittest.skipUnless(sys.platform == "linux", "requires the Linux admission fixture")
 class VerifyBuildPlacementTests(VerifyDocFixture):
     @override
     def setUp(self) -> None:
@@ -123,6 +124,46 @@ class VerifyBuildPlacementTests(VerifyDocFixture):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.cargo_events(), [("metadata", assigned, assigned), ("build", assigned, assigned)])
         self.assertEqual(link.readlink(), assigned)
+
+    def test_another_host_uses_the_home_build_root(self) -> None:
+        home = Path(self.environment["HOME"])
+        build_root = home / "build"
+        config = Path(self.environment["CONF_DIR"]) / "build_folders.conf"
+        write_private_build_roots(config, Path("~/build"))
+        managed = self.detached_checkout(home / "worktrees/workspace/unit/phase")
+        assigned = build_root / "workspace/unit/phase"
+        assigned.mkdir(parents=True)
+        (managed / "target").symlink_to(assigned, target_is_directory=True)
+        detached = self.detached_checkout(home / "session/hana")
+        environment = self.environment.copy()
+        _ = environment.pop("CARGO_TARGET_DIR", None)
+        _ = environment.pop("CARGO_BUILD_BUILD_DIR", None)
+        environment["PYTHONPATH"] = str(VERIFY.parents[2])
+        program = """\
+import os
+import sys
+from unittest.mock import patch
+from scripts.direct import verify_target
+
+with patch("socket.gethostname", return_value="fixture-host"), patch.object(
+    verify_target.folder_publication, "publication_test_run", return_value=None,
+):
+    raise SystemExit(verify_target.main([sys.argv[1], str(os.getpid())]))
+"""
+        for checkout in (managed, detached):
+            with self.subTest(checkout=checkout):
+                result = subprocess.run([sys.executable, "-c", program, checkout], cwd=checkout,
+                                        env=environment, capture_output=True, text=True, check=False,
+                                        timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                target, build = map(Path, result.stdout.splitlines())
+                self.assertEqual(target, build)
+                if checkout == managed:
+                    self.assertEqual(target, assigned)
+                else:
+                    self.assertEqual(target.parent, build_root / "workspace/.verify")
+                    self.assertRegex(target.name, r"^w-[0-9a-f]{64}$")
+                self.assertTrue(target.is_dir())
 
 
 if __name__ == "__main__":

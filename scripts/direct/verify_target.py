@@ -1,4 +1,4 @@
-"""Place local Verify Cargo output on the build disk."""
+"""Place local Verify Cargo output under the configured build root."""
 
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ def prepare_folder(root: Path, path: Path) -> None:
             _ = opened.callback(os.close, directory)
             if os.fstat(directory).st_dev != device:
                 raise ValueError(f"{path} is on another filesystem")
-        if not os.access(".", os.W_OK | os.X_OK, dir_fd=directory, effective_ids=True):
+        if not os.access(".", os.W_OK | os.X_OK, dir_fd=directory):
             raise ValueError(f"{path} is not writable")
 
 
@@ -112,16 +112,12 @@ def main(arguments: list[str]) -> int:
         config = os.environ.get("CONF_DIR")
         fixture = (folder_publication.private_publication_tree(Path(config).resolve())
                    if run is not None and config else None)
-        if conf.local_host_key_name() != "natedev" and fixture is None:
-            return 0
         with conf.diagnostics(report=False):
             root = build_folders.build_root()
         if not root.is_absolute() or root.resolve() != root:
             raise ValueError(f"{root} must be an absolute build root without symbolic links")
         if fixture is not None and fixture in root.parents:
             root.mkdir(parents=True, exist_ok=True)
-        elif root.stat().st_dev == Path("/").stat().st_dev:
-            raise ValueError(f"{root} is on the system filesystem")
         target, build = cargo_folders(checkout.resolve(strict=True), root, fixture, int(arguments[1]))
     except (OSError, ValueError, RuntimeError, folder_publication.LiveBuildRootInTest) as error:
         print(f"verify.sh: cannot place Cargo output for {str(checkout)!r}: {' '.join(str(error).splitlines())}",
