@@ -378,6 +378,7 @@ class PromptInputReady:
 
     screen: str | PromptScreenNotRead = PromptScreenNotRead()
     idle: bool = False
+    codex: bool = False
 
 
 @dataclass(frozen=True)
@@ -460,6 +461,7 @@ class OpeningPrompt:
     may_type: bool = True
     other_transcripts: tuple[TranscriptCursor, ...] = ()
     resend_once: bool = False
+    codex: bool = False
 
     def prepare_for_launch(self, since: datetime) -> OpeningPrompt:
         """Keep a supplied cursor or position a new cursor before the agent starts."""
@@ -670,7 +672,8 @@ def submitted_prompt(transcript: SessionTranscript, text: str, launched_at: date
 
 
 def _opening_receipt(text: str, readers: Iterable[TranscriptCursor], *, session: str = "",
-                     recipient: PromptRecipientProcess | PromptRecipientUnavailable | None = None
+                     recipient: PromptRecipientProcess | PromptRecipientUnavailable | None = None,
+                     observe_recipient: Callable[[str], PromptRecipientProcess | PromptRecipientUnavailable] | None = None,
                      ) -> tuple[str, PromptSubmitted] | TranscriptReadable | TranscriptUnreadable:
     found = unreadable = False
     known_readers = (reader for reader in readers if reader.transcript.session_id)
@@ -679,10 +682,11 @@ def _opening_receipt(text: str, readers: Iterable[TranscriptCursor], *, session:
         found = True
         proof = reader.submitted_prompt(text)
         if text.strip() and isinstance(proof, PromptSubmitted):
+            observe = observe_recipient or prompt_recipient_process
             if recipient is None:
-                recipient = prompt_recipient_process(native)
+                recipient = observe(native)
             elif native != session or (isinstance(recipient, PromptRecipientProcess)
-                                        and prompt_recipient_process(session) != recipient):
+                                        and observe(session) != recipient):
                 recipient = PromptRecipientUnavailable("prompt recipient changed during submission")
             return native, replace(proof, process=recipient)
         unreadable |= isinstance(reader.readability, TranscriptUnreadable)
@@ -834,8 +838,8 @@ def _composer_region(screen: str, *, codex: bool = False) -> ComposerRegion | No
     return ComposerRegion(closing + 1, ComposerInput("\n".join(region).rstrip("\xa0")))
 
 
-def _composer_input(screen: str) -> ComposerInput | NoComposer:
-    region = _composer_region(screen)
+def _composer_input(screen: str, *, codex: bool = False) -> ComposerInput | NoComposer:
+    region = _composer_region(screen, codex=codex)
     if isinstance(region, NoComposer):
         return region
     return ComposerInput("\n".join(line.strip() for line in region.input.text.split("\n")))
@@ -1271,6 +1275,7 @@ class AgentWaitResult(TypedDict):
 class WorkerReadiness(TypedDict):
     agent_status: AgentStatus
     interactive_ready: bool
+    codex: NotRequired[Literal[True]]
 
 
 class AgentGetResult(TypedDict):
@@ -3459,26 +3464,27 @@ class Herdr:
         if not isinstance(ready, bool):
             print(f"herdr {self.session}:{pane}: readiness is unknown", file=sys.stderr)
             ready = False
-        return {"agent_status": status, "interactive_ready": ready}
+        observation: WorkerReadiness = {"agent_status": status, "interactive_ready": ready}
+        if agent.get("agent") == "codex":
+            observation["codex"] = True
+        return observation
 
     def prompt_input_state(self, pane: str) -> PromptInputReady | PromptInputNotReady:
-        ready, idle = False, False
         try:
             observation = self.readiness(pane)
-            status = observation["agent_status"]
-            idle = status.idle
-            ready = observation["interactive_ready"] and (status == AgentStatus.WORKING or idle)
         except (OSError, subprocess.SubprocessError, HerdrFailure):
-            pass
-        if not ready:
             return PromptInputNotReady("destination session is still loading")
-        raw = self.run("pane", "read", pane, "--source", "visible", "--format", "ansi")
+        status = observation["agent_status"]
+        if not observation["interactive_ready"] or not (status == AgentStatus.WORKING or status.idle):
+            return PromptInputNotReady("destination session is still loading")
+        codex = observation.get("codex", False)
+        raw = self._visible_screen(pane)
         screen = _prompt_screen(raw)
-        composer = _composer_input(raw)
+        composer = _composer_input(raw, codex=codex)
         if isinstance(composer, ComposerInput):
             if composer.text.strip():
                 return PromptInputNotReady("destination composer holds a draft", screen)
-            return PromptInputReady(screen, idle)
+            return PromptInputReady(screen, status.idle, codex)
         return PromptInputNotReady("destination has no empty composer", screen)
 
     def wait_for_prompt_input(self, pane: str, timeout_ms: int) -> PromptInputReady | PromptInputTimedOut:
@@ -3496,9 +3502,9 @@ class Herdr:
                 time.sleep(min(PANE_POLL_SECONDS, remaining))
         return PromptInputTimedOut(screen)
 
-    def composer(self, pane: str) -> ComposerInput | NoComposer:
+    def composer(self, pane: str, *, codex: bool = False) -> ComposerInput | NoComposer:
         """Read the visible input region."""
-        return _composer_input(self._visible_screen(pane))
+        return _composer_input(self._visible_screen(pane), codex=codex)
 
     def _visible_screen(self, pane: str) -> str:
         return self.run("pane", "read", pane, "--source", "visible", "--format", "ansi")
@@ -3589,6 +3595,22 @@ class Herdr:
                 return None
             time.sleep(min(PANE_POLL_SECONDS, remaining))
 
+    def _codex_prompt_recipient(self, pane: str, target: str) -> PromptRecipientProcess | PromptRecipientUnavailable:
+        """Prove the recipient from the native Codex process in the pane."""
+        try:
+            row = self.pane_row(pane)
+            if isinstance(row, NoPane):
+                return PromptRecipientUnavailable("the pane is absent")
+            forget_pane_evidence(self.session, pane)
+            info = json_object(self.result("pane", "process-info", "--pane", pane).get("process_info"),
+                               "prompt recipient process info")
+            observed = _pane_session(info, row, for_opening=True)
+            if isinstance(observed, CodexPaneSession) and observed.session_id == target:
+                return PromptRecipientProcess(observed.pid, observed.started)
+        except (HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
+            return PromptRecipientUnavailable(str(error))
+        return PromptRecipientUnavailable("the Codex recipient is unproved")
+
     @_target_check_retries()
     def submit_opening_prompt(self, pane: str, opening: OpeningPrompt, launched_at: datetime,
                               timeout_ms: int) -> PromptSubmitOutcome:
@@ -3602,9 +3624,14 @@ class Herdr:
         terminal = ""
         place = HerdrPlace(self.session, pane)
         session = cursor.transcript.session_id if cursor is not None else ""
+        codex = opening.codex
+
+        def observe_recipient(target: str) -> PromptRecipientProcess | PromptRecipientUnavailable:
+            return self._codex_prompt_recipient(pane, target) if codex else prompt_recipient_process(target)
 
         def receipt() -> PromptSubmitted | TranscriptReadable | TranscriptUnreadable:
-            result = _opening_receipt(text, readers.values(), session=session, recipient=recipient)
+            result = _opening_receipt(text, readers.values(), session=session, recipient=recipient,
+                                      observe_recipient=observe_recipient)
             return result[1] if isinstance(result, tuple) else result
 
         elapsed = "opening prompt deadline elapsed"
@@ -3635,7 +3662,7 @@ class Herdr:
                     return result
                 if isinstance(result, TranscriptUnreadable) and not opening.resend_once:
                     return False
-                composer = self.composer(pane)
+                composer = self.composer(pane, codex=codex)
                 if opening.resend_once and (isinstance(composer, NoComposer) or composer.text.strip()):
                     raise HerdrFailure("check that the destination pane is idle and its input is empty", "wrong_target")
                 if isinstance(composer, NoComposer):
@@ -3652,7 +3679,7 @@ class Herdr:
                 if not isinstance(row, NoPane):
                     terminal = terminal or row.get("terminal_id", "")
                 if isinstance(recipient, PromptRecipientUnavailable):
-                    recipient = prompt_recipient_process(session)
+                    recipient = observe_recipient(session)
                 if not check_target(session, action=action, place=place, terminal=terminal,
                                     recipient=recipient, pane_info=row, client=self):
                     return False
@@ -3695,6 +3722,7 @@ class Herdr:
                 screen = ready.screen
                 if isinstance(ready, PromptInputTimedOut):
                     return failure("destination never became ready for input", check_readability=True)
+                codex = codex or ready.codex
                 if opening.resend_once and not ready.idle:
                     return failure("check that the destination pane is idle and its input is empty")
             if cursor is None:
@@ -3703,7 +3731,7 @@ class Herdr:
                 row = self.pane_row(pane)
                 if not isinstance(row, NoPane):
                     terminal = row.get("terminal_id", "")
-                recipient = prompt_recipient_process(session)
+                recipient = observe_recipient(session)
             pause = PANE_POLL_SECONDS
             while opening.may_type and not typed:
                 if time.monotonic() >= deadline:
@@ -3728,12 +3756,12 @@ class Herdr:
                 result = self._wait_for_submit(receipt, min(deadline, time.monotonic() + 5))
                 if result is not None:
                     return result
-                if cursor.command_rejections(text):
+                if not codex and cursor.command_rejections(text):
                     return failure(f"Claude answered Unknown command: {_slash_command(text)}")
                 with operation_deadline.within(deadline):
-                    raw = self.run("pane", "read", pane, "--source", "visible", "--format", "ansi")
+                    raw = self._visible_screen(pane)
                 screen = _prompt_screen(raw)
-                composer = _composer_input(raw)
+                composer = _composer_input(raw, codex=codex)
                 if isinstance(composer, ComposerInput) and not composer.text.strip():
                     draft_pending = False
                 if time.monotonic() >= deadline:
@@ -4489,6 +4517,7 @@ class ClaudePaneSession:
 class CodexPaneSession:
     session_id: str
     pid: int
+    started: str
     terminal_input: CodexTerminalInput | CodexTerminalInputUnavailable
 
 
@@ -4694,7 +4723,7 @@ def _pane_session(info: dict[str, object], pane: Mapping[str, object], *,
     if isinstance(owner, ProvedCodexForeground):
         try:
             session = read_foreground_pane_owner(owner, pane)
-            return CodexPaneSession(session.current_identity, owner.pid, owner.terminal_input)
+            return CodexPaneSession(session.current_identity, owner.pid, session.started, owner.terminal_input)
         except (HerdrFailure, ValueError) as error:
             if isinstance(error.__cause__, NativeRegistryChanging):
                 raise
@@ -4852,7 +4881,9 @@ def check_target(target: str | AgentProcessIdentity, *, action: Literal["signal"
                 return retain("recorded recipient does not match the foreground agent; input retained")
         if keys:
             if isinstance(recipient, PromptRecipientProcess):
-                current_recipient = prompt_recipient_process(target)
+                current_recipient = (PromptRecipientProcess(observed.pid, observed.started)
+                                     if opening and isinstance(observed, CodexPaneSession)
+                                     else prompt_recipient_process(target))
                 if isinstance(current_recipient, PromptRecipientUnavailable):
                     return retain("recipient is unknown; input retained")
                 if current_recipient != recipient:
