@@ -15,7 +15,7 @@ import sys
 from scripts.agents.remote import local_machine
 from scripts.lib import build_folder_lock, build_folders, checkout_safety, finished_output, git_files, merged_branch, removal_guard
 from scripts.lib.checkout_safety import WorktreeKeepReason as WorktreeKeepReason
-from scripts.production import staff
+from scripts.production import production_doc, staff
 from scripts.worktree import worktree_records, worktrees
 
 
@@ -121,6 +121,9 @@ def assess_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot: 
         if any(home.is_relative_to(path) for home in homes):
             rows.append(KeptWorktree(path, WorktreeKeepReason.UNIT_HOME))
             continue
+        if production_checkout(path):
+            rows.append(KeptWorktree(path, WorktreeKeepReason.PRODUCTION_CHECKOUT))
+            continue
         if (in_use := gate_or_lock_keep(path)) is not None:
             rows.append(KeptWorktree(path, in_use))
             continue
@@ -132,6 +135,20 @@ def assess_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot: 
         else:
             rows.append(FinishedWorktree(path))
     return tuple(rows)
+
+
+def production_checkout(path: Path) -> bool:
+    """Tell if a production registers the checkout or its branch; a check that fails counts as registered.
+
+    A merge integration checkout is clean and on origin/main after each promotion, but it is never finished.
+    """
+    try:
+        head = git_files.head(git_files.at(path))
+        branch = head.name if isinstance(head, git_files.OnBranch) else ""
+        production_doc.require_removable_checkout(path, path, branch)
+    except (production_doc.ProductionPathsError, OSError, ValueError, RuntimeError):
+        return True
+    return False
 
 
 def gate_or_lock_keep(path: Path) -> WorktreeKeepReason | None:
