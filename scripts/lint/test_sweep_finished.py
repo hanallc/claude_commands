@@ -101,6 +101,7 @@ class FinishedFolderTests(unittest.TestCase):
         self.proc.mkdir()
         _ = self.enterContext(mock.patch.object(tmp_sweep, "PROC_DIR", str(self.proc)))
         _ = self.enterContext(private_mac_process_reads())
+        _ = self.enterContext(mock.patch.object(sweep, "mac_sweep_proved", return_value=True))
 
     def assess(self, guard: removal_guard.RemovalGuard, path: Path,
                plan: removal_guard.RemovalList | removal_guard.ListMode, reason: str,
@@ -256,8 +257,7 @@ class FinishedFolderTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "linux", "requires Linux process data")
     def test_nightly_sweep_removes_finished_output_with_unreadable_pid(self) -> None:
-        with (mock.patch.object(sweep, "_mac_switched_off", return_value=True),
-              mock.patch.object(sweep, "sweep_scratch_folders", return_value=0),
+        with (mock.patch.object(sweep, "sweep_scratch_folders", return_value=0),
               mock.patch.object(switch, "allowed", return_value=False)):
             self.check_sweep_ignores_unreadable_pid(["--unused-folders", "--all-machines"])
 
@@ -811,6 +811,7 @@ class FinishedWorktreeTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
+        _ = self.enterContext(mock.patch.object(sweep, "mac_sweep_proved", return_value=True))
         self.base = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-worktrees-"))).resolve()
         self.workspace = self.base / "worktrees"
         self.source = self.base / "source"
@@ -1017,6 +1018,7 @@ class FinishedNumberedCopyTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
+        _ = self.enterContext(mock.patch.object(sweep, "mac_sweep_proved", return_value=True))
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-copies-"))).resolve()
         configuration = private_copy_config(self.root)
         self.settings = configuration.settings
