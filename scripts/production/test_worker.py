@@ -6053,6 +6053,45 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual(progress_history.pass_for_finalization(self.run_dir, instance)["status"], "active")
         self.assertFalse(self.reply.exists())
 
+    def test_end_keeps_a_no_done_pass_while_its_turn_or_run_is_live(self) -> None:
+        # List 2830: a turn that ended with no DONE leaves a submitted pass; end stops it only when nothing is live.
+        self.agent.without_done = True
+        self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        pane, _ = self.agent.submitted[-1]
+        row = self.agent.row(pane)
+        instance = str(worker_panes.worker_pass(row, self.run_dir)["instance_id"])
+        self.agent.append(pane, "assistant", "The patch is ready. The capture waits for the queue.")
+        self.assertIsInstance(self.receipt(), worker.DispatchSubmitted)
+        self.fixture.world.locations[pane]["agent_status"] = "working"
+        code, _, errors = self.command("end", row.name)
+        self.assertEqual(code, worker.ExitCode.KEPT)
+        self.assertIn("the worker is in a turn (agent state is working)", errors)
+        self.fixture.world.locations[pane]["agent_status"] = "idle"
+        with pane_fixtures.live_detached_run(self.run_dir, row):
+            code, _, errors = self.command("end", row.name)
+        self.assertEqual(code, worker.ExitCode.KEPT)
+        self.assertIn("a detached run is live", errors)
+        self.assertEqual(progress_history.pass_for_finalization(self.run_dir, instance)["status"], "active")
+        self.assertEqual(staff.by_id(row.id), row)
+
+    def test_end_stops_an_idle_pass_whose_turn_ended_without_done(self) -> None:
+        self.agent.without_done = True
+        self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        pane, _ = self.agent.submitted[-1]
+        row = self.agent.row(pane)
+        instance = str(worker_panes.worker_pass(row, self.run_dir)["instance_id"])
+        self.agent.append(pane, "assistant", "The patch is ready. The capture waits for the queue.")
+        self.fixture.world.locations[pane]["agent_status"] = "idle"
+        code, output, errors = self.command("end", row.name)
+        self.assertEqual((code, errors), (worker.ExitCode.OK, ""))
+        self.assertIn(str(self.reply), output)
+        self.assertIsNone(staff.by_id(row.id))
+        self.assertNotIn(pane, self.fixture.world.locations)
+        self.assertEqual(progress_history.pass_for_finalization(self.run_dir, instance)["status"], "canceled")
+        saved = self.reply.read_text()
+        self.assertIn("The patch is ready. The capture waits for the queue.", saved)
+        self.assertIn(worker.END_WITHOUT_DONE, saved)
+
     def test_end_gives_no_answer_step_while_a_detached_run_is_live(self) -> None:
         self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
         row = self.agent.row(self.agent.submitted[-1][0])
