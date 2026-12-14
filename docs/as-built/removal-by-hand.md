@@ -13,7 +13,7 @@ Remove those only with `copies.py remove --copy <path>` (see [Repository copies]
 
 ## Pass-end lists
 
-At each worker pass close and at each phase end, `scratch.list_pass_end_folders` writes a `pass_end-<token>.jsonl` list in `~/.local/state/removal-lists`.
+At each worker pass close and at each phase end, `pass_end.list_pass_end_folders` writes a `pass_end-<token>.jsonl` list in `~/.local/state/removal-lists`.
 The list names the unit's idle numbered copies and the scratch folders of its run folder. It removes nothing.
 A copy that a lease owner, a busy mark or a borrower holds stays off the list. A waiting run holds its lease.
 A scratch folder that a live process works in stays off the list. When the process scan fails, the list has no scratch folder.

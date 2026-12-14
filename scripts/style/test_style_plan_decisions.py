@@ -28,6 +28,34 @@ from scripts.production.staff_test_support import fixture_member
 
 @final
 class StylePlanTests(StylePlanFixture):
+    def test_refill_skips_removed_decision_rules_and_continues_available_work(self) -> None:
+        gone = self.rule("gone")
+        names = self.rule("read")
+        types = self.rule("types-read", "tier: C\nfamily: types\ninput_scope: file\n")
+        types_plan = self.types_unit()
+        self.sync()
+        removed = self.approved_decision(gone, (self.sources[1],), "type", name="removed")
+        approved = self.approved_decision(names, (self.sources[0],), "type", name="approved")
+        (self.rule_dir / "gone.md").unlink()
+        ledger = self.ledger()
+
+        with mock.patch.object(style_proposals, "proposal_command") as command:
+            self.assertIsInstance(style_plan.next_phase("types", types_plan, self.repo), style_plan.PhaseWritten)
+        command.assert_not_called()
+        read_ticket, = ledger.ticket_open(ticket_owner_id("types"))
+        self.assertEqual((read_ticket["kind"], read_ticket["rules"]), ("read", [types]))
+        ledger.ticket_drop(read_ticket["id"])
+        for path in self.sources:
+            self.record(types, path, self.tip)
+
+        output = self.refill_decisions()
+        ticket, = ledger.ticket_open(ticket_owner_id("names"))
+        self.assertEqual((ticket["kind"], ticket["rules"], ticket["files"]), ("proposal", [names], [self.sources[0]]))
+        self.assertEqual(ledger.ticket_proposals(ticket["id"]), (approved,))
+        self.assertNotIn(str(removed), output)
+        self.assertTrue(all(isinstance(finding.build_ticket, style_ledger.NoBuildTicket)
+                            for finding in ledger.proposal_findings(removed)))
+
     def test_fix_worker_applies_after_as_the_whole_before_span_replacement(self) -> None:
         ticket_id = self.approved_reference_ticket()
         with self.ledger() as ledger:

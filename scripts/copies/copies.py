@@ -2430,7 +2430,8 @@ def hold_retirement_mirror_leases(owner: str) -> Generator[frozenset[RemoteMirro
 
 
 def remove_trees(owner: str, repo: RepositoryScope = ALL_REPOSITORIES, *,
-                 retirement: staff.RetiredCopyCleanupRequest | OrdinaryCopyRemoval = ORDINARY_COPY_REMOVAL) -> None:
+                 retirement: staff.RetiredCopyCleanupRequest | OrdinaryCopyRemoval = ORDINARY_COPY_REMOVAL,
+                 on_selected: Callable[[str], None] | None = None) -> None:
     """Remove an owner's idle trees within the selected repository scope."""
     from scripts.lib import git_rescue, scratch
 
@@ -2455,6 +2456,8 @@ def remove_trees(owner: str, repo: RepositoryScope = ALL_REPOSITORIES, *,
     with ExitStack() as locks:
         mirrors: list[RemoteMirror] = []
         for mirror in owned_mirrors:
+            if on_selected is not None:
+                on_selected(f"{mirror.host}:{mirror.path}")
             try:
                 if mirror not in _retirement_mirror_leases.get():
                     _ = locks.enter_context(remote_lease(mirror))
@@ -2473,6 +2476,8 @@ def remove_trees(owner: str, repo: RepositoryScope = ALL_REPOSITORIES, *,
                             remove_remote_mirror(mirror)
                         else:
                             remove_remote_mirror(mirror, retirement=retirement)
+                        if on_selected is not None:
+                            print(f"removed {mirror.host}:{mirror.path}")
                         continue
                     except RemoteHostUnreachable:
                         unreachable_hosts.add(mirror.host)
@@ -2487,13 +2492,15 @@ def remove_trees(owner: str, repo: RepositoryScope = ALL_REPOSITORIES, *,
                 failure_type = RemoteMirrorKept
         for tree in sorted(local_clones):
             try:
-                remove_unregistered_clone(tree, owner, scope)
+                remove_unregistered_clone(tree, owner, scope, on_selected=on_selected)
             except (CopyError, OSError, ValueError, scratch.ScratchError, subprocess.SubprocessError) as error:
                 failures.append(" ".join(str(error).splitlines()))
                 failure_type = RemoteMirrorKept
         for tree, record in workspaces:
             if tree in local_clones:
                 continue
+            if on_selected is not None:
+                on_selected(str(tree))
             try:
                 with workspace_removal_guard(tree, record) as validate:
                     def rescue_selected() -> None:
@@ -3897,12 +3904,14 @@ def unit_copy_folders(unit: str, repo: Path | None) -> list[Path]:
             and (folder := build_folders.unit_folder(repository.name, unit, root=root)).is_dir()]
 
 
-def release_unit_copies(unit: str, repo: Path | None) -> None:
+def release_unit_copies(unit: str, repo: Path | None, *, on_selected: Callable[[str], None] | None = None) -> None:
     """Remove the unit's idle numbered copies under the pool locks. A busy copy stays."""
     from scripts.lib import build_copies
 
     for folder in unit_copy_folders(unit, repo):
         for result in build_copies.release_unit_copies(folder):
+            if on_selected is not None:
+                on_selected(str(result.path))
             if isinstance(result, build_copies.KeptCopy):
                 print(f"kept {result.path}: {result.reason}")
                 continue
@@ -4085,7 +4094,8 @@ def _clear_leased_fetch(tree: Path, path: Path, stage: Path, descriptors: tuple[
             raise CopyError(f"{path}: guarded fetch cleanup refused")
 
 
-def mirror_remove(args: CopyArguments, *, clone_scope: RepositoryScope | None = None) -> int:
+def mirror_remove(args: CopyArguments, *, clone_scope: RepositoryScope | None = None,
+                  on_selected: Callable[[str], None] | None = None) -> int:
     from scripts.mac_test import floor_claims
 
     started = time.monotonic()
@@ -4093,17 +4103,19 @@ def mirror_remove(args: CopyArguments, *, clone_scope: RepositoryScope | None = 
     tree = floor_claims.mirror_local_path(args.path)
     try:
         with worker_lifecycle.operation_deadline(deadline=started + allowance):
-            return remove_leased_mirror(tree, args, clone_scope=clone_scope)
+            return remove_leased_mirror(tree, args, clone_scope=clone_scope, on_selected=on_selected)
     except worker_lifecycle.OperationDeadlineExpired as error:
         raise CopyError(f"{tree}: busy; {error}") from error
 
 
-def remove_unregistered_clone(tree: Path, owner: str, scope: RepositoryScope) -> None:
+def remove_unregistered_clone(tree: Path, owner: str, scope: RepositoryScope, *,
+                              on_selected: Callable[[str], None] | None = None) -> None:
     lock = remote_registry() / (remote_key("localhost", str(tree)) + ".lease")
     with _remote_mirror_lock("localhost", lock) as state:
         if state is file_lock.LockResult.BUSY:
             raise BusyRemoteMirror(f"{tree}: busy; {_remote_lease_holder(lock)}")
-        _ = mirror_remove(CopyArguments(host="localhost", path=str(tree), owner=owner), clone_scope=scope)
+        _ = mirror_remove(CopyArguments(host="localhost", path=str(tree), owner=owner), clone_scope=scope,
+                          on_selected=on_selected)
 
 
 def mirror_removal_location(tree: Path) -> tuple[Path, Path | UseConfiguredValue]:
@@ -4289,7 +4301,8 @@ def _release_mirror_clone(tree: Path, parent: build_folders.AuthorizedRemovalPar
         parent.unlink(lock.name)
 
 
-def remove_leased_mirror(tree: Path, args: CopyArguments, *, clone_scope: RepositoryScope | None = None) -> int:
+def remove_leased_mirror(tree: Path, args: CopyArguments, *, clone_scope: RepositoryScope | None = None,
+                         on_selected: Callable[[str], None] | None = None) -> int:
     from scripts.lib import scratch
     from scripts.mac_test import floor_claims
 
@@ -4382,6 +4395,8 @@ def remove_leased_mirror(tree: Path, args: CopyArguments, *, clone_scope: Reposi
                 return 0
             if args.check:
                 return 0
+            if on_selected is not None:
+                on_selected(str(tree))
             if parent.contains(authority.name):
                 pending = _read_checked_mirror_record(parent, authority.name)
                 recover_mirror_stage(tree, pending, parent)
@@ -5870,8 +5885,18 @@ def main(argv: list[str] | None = None) -> int:
             scope = (ALL_REPOSITORIES if args.repo is None else
                      SelectedRepository(repository_name(Path(args.repo).expanduser().resolve())))
             owner = caller_owner_row()
-            release_unit_copies(owner.name, None if args.repo is None else Path(args.repo).expanduser().resolve())
-            remove_trees(str(owner.id), scope)
+            selected = False
+
+            def report_selection(path: str) -> None:
+                nonlocal selected
+                selected = True
+                print(f"selected {path}")
+
+            release_unit_copies(owner.name, None if args.repo is None else Path(args.repo).expanduser().resolve(),
+                                on_selected=report_selection)
+            remove_trees(str(owner.id), scope, on_selected=report_selection)
+            if not selected:
+                print("No copies selected. Use copies.py remove --copy PATH to request a specific copy.")
     except RunTerminated:
         print("copies: stopped by TERM; the run left the queue and freed its copy", file=sys.stderr)
         return TERMINATED_EXIT

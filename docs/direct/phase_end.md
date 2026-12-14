@@ -40,7 +40,7 @@ Run these steps in order for each completed loop or verbose phase:
    Retain pane workers and their native conversations under <LongLivedWorkers/>.
    Then run <RecordPhaseCompletion/>, including `finish-phase` and deletion of the
    inactive reservation state file before the next phase writes its own.
-   Then run `~/.claude/scripts/lib/py ~/.claude/scripts/lib/scratch.py pass-end --session-dir <SESSION_DIR>`.
+   Then run `~/.claude/scripts/lib/py ~/.claude/scripts/lib/pass_end.py --session-dir <SESSION_DIR>`.
    It lists the unit's idle numbered copies and finished run scratch for removal by hand, and removes nothing.
    Send a printed `removal list:` path to the showrunner.
    When the phase used its own model worktree and the merge notice says the phase is on main, run `~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py finish <path>`.

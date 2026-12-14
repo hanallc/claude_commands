@@ -352,6 +352,7 @@ Local paths and file URLs without a host must resolve to the same path.
 All other URLs must match exactly.
 The helper also checks pushes from standalone clones and pushes to `main` when the default branch has another name.
 Retirement submits the same repository sweep after it confirms the primary checkout is gone.
+Low build disk is one more trigger. After each measurement, `buildlog disk` calls `sweep.start_low_disk_sweep`. When the free space of the build root is under `sweep_build_floor_gib.<host>`, it starts the sweep of all managed repositories (`output_sweep_request.submit_low_disk_sweep`). The sweep lock keeps a second sweep from running. `LowDiskTriggerProofTests` proves in bubblewrap that the trigger runs the same sweep and that the sweep removes only what its list names.
 Both triggers assess the repository's build folders and registered worktrees.
 The borrower check can read Git metadata outside the repository.
 The push and retirement wait only for submission. A sweep failure stays separate from the push or retirement result.
@@ -361,6 +362,7 @@ The nightly sweep uses both hosts and all managed repositories. When the Mac is 
 With `removal.mode=report`, the sweep publishes the list and keeps every folder.
 The sweep sends the `build-folder-sweep-alerts` duty holder one keyed notice per folder that needs a person. It sends notices in report mode too.
 The duty holder also receives nightly sweep failures.
+A run that keeps the whole build root (`kept, not listed: <root>`) records a failure for the root. The second such run in a row sends one notice. A run whose checks list the root clears the count.
 A finished worktree with uncommitted work needs a person.
 An expired numbered copy needs a person when it has uncommitted work, commits outside `origin/main`, or ignored files that no tool makes again.
 The duty holder gets one notice for each such copy; the sweep prints its "kept" line on each run.
@@ -372,6 +374,26 @@ Unit homes, unstarted worktrees, active use, and work that awaits publication st
 Dry-run prints the assessment without publishing a list or sending a notice.
 The sweep lists worktree output `<build root>/<repo>/<unit>/<short name>` at once, with no cutoff, when `~/worktrees/<repo>` exists and `~/worktrees/<repo>/<unit>/<short name>` does not.
 A worktree that exists keeps its output, because the next phase of the unit builds there.
+An expired output of a worktree that exists gets the Git checks of the finished-worktree rule (`checkout_safety.checkout_keep_reason`). A worktree with commits outside `origin/main`, changes or kept ignored files keeps its output, and the sweep prints the reason.
+An expired folder that a process uses stays through the shared process scan. `ExpiredFolderProofTests` proves both cases in bubblewrap, in report and remove modes.
+For each output that stays whole, the sweep lists the target folder parts that no later build reads (`target_leftovers`, L2828):
+
+1. Kind 1: `deps/` and `.fingerprint/` of a profile whose newest build wrote `build/<package>/<hash>`. `examples/` stays.
+2. Kind 2: each finished incremental session older than the newest finished session of its crate folder. A `-working` session stays.
+
+A held Cargo lock keeps the parts of its profile with no notice.
+Each part row passes `removal_guard.RemovalGuard.check_part`: the output matches a form, and the walk to the part opens no link and crosses no mount.
+The row has the part as its path, the output as its anchor, the kind as its reason, and a fingerprint.
+In `remove` mode, `sweep.remove_listed_part` takes the output lease and its Cargo locks, and checks the use of the whole output.
+Under the locks it checks the part rule and the fingerprint again, then removes the part.
+The build log records each removal with the cause `leftover part`.
+`LeftoverPartProofTests` in `scripts/lint/test_sweep_finished.py` proves both modes in bubblewrap.
+A per-repository folder (`<build root>/<repo>/<machine>` for a machine with `forms.build.<machine>=per-repository`) stays whole, and the sweep lists only its parts.
+`finished_output.fixed_build_folders` names these folders. A folder in one of them is no worktree output.
+The guard accepts such a folder only as a part anchor (`Form.FIXED` in `check_part`). `check` refuses it, so no sweep removes the whole folder.
+A part of a fixed folder holds only the folder's own lease (`form_folder_locks(children=False)`). A build of the folder holds the same lease, so its parts stay.
+`FixedFolderPartProofTests` proves report mode, remove mode and a held build in bubblewrap.
+On the Mac, the use check reads only the Mac's own claims (`floor_claims.read_claims(local_only=True)`). The Mac sweep runs while natedev is offline.
 The sweep uses `finished_output.assess_whole_folder` to check finished folders and folders selected with `--target-dir`.
 `sweep.py hand-check <path>` runs the same checks on one path before a removal by hand, and removes nothing.
 For a kept target folder, it also lists the parts that no later build reads, from `target_leftovers` (`docs/as-built/removal-by-hand.md`, check 5).
@@ -417,12 +439,15 @@ A worktree is finished when all of these are true:
 
 1. It is not a unit home in staff, and it belongs to the unit.
    It is not a merge checkpoint's gate checkout: its Git directory has no `checkpoint-gate-owner` file.
+   No production registers it or its branch, for example as its `Merge checkout`. A production check that fails keeps the worktree.
+   No ref under `refs/checkpoint-groups` points at its HEAD: such a checkout is on a merge tip. A ref check that fails keeps the worktree.
    No process holds the `<worktree>.lock` file beside it.
 2. HEAD is on `origin/main`, and the worktree is clean, untracked files included.
    It holds no ignored file except `__pycache__`, `.pytest_cache` and `.direnv` folders and the `target` link.
 3. No process has its working folder in it.
    On Linux the scan reads each thread's cwd link in `/proc`. A thread in exit has no cwd link.
    The scan skips that thread only when a second read of its stat proves the exit: the entry is gone, the state is Z or X, or the flags have `PF_EXITING`.
+   When each thread of a process is in exit, the scan skips the process if its own stat shows the same proof.
    With no proof, the scan cannot prove the worktree free, and the sweep keeps every finished worktree for that round.
 4. The sweep only: a commit was made in it. Its HEAD reflog has a commit, cherry-pick, revert, rebase pick or merge commit.
    This keeps a worktree that a unit made for its next work, also after a fast-forward to main.

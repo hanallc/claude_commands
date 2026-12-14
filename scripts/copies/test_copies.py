@@ -1998,6 +1998,23 @@ source_check_seconds=1
         self.assertFalse(capture.root.exists())
         self.assertEqual(tracked.read_text(), "new live change\n")
 
+    def test_live_capture_keeps_git_metadata_for_an_unselected_checkout(self) -> None:
+        unselected = self.base / "unselected"
+        _ = self.git(self.source, "worktree", "add", "-q", "--detach", str(unselected))
+        _ = (unselected / "private.txt").write_text("outside the selected checkout\n")
+        checkout = git_files.at(unselected)
+        registration = checkout.git_dir.relative_to(checkout.common_dir)
+        with copies.live_worktree_capture() as capture:
+            checkouts = capture.save_checkouts({self.source}, set(), self.base / "staff.json")
+            mounts = {mount.live: mount.stored for mount in checkouts.mounts}
+            self.assertEqual(set(mounts), {self.source, checkout.common_dir})
+            saved = capture.root / "before" / mounts[checkout.common_dir] / registration
+            expected = {path.relative_to(checkout.git_dir): path.read_bytes()
+                        for path in checkout.git_dir.rglob("*") if path.is_file()}
+            self.assertIn(Path("HEAD"), expected)
+            self.assertEqual({path.relative_to(saved): path.read_bytes()
+                              for path in saved.rglob("*") if path.is_file()}, expected)
+
     def test_live_capture_skips_a_registration_that_vanishes_during_copy(self) -> None:
         for stage in ("after enumeration", "before metadata read"):
             with self.subTest(stage=stage):
@@ -2626,7 +2643,7 @@ source_check_seconds=1
                     self.assertEqual(self.lease(tree)["unit"], self.gates.name)
                 removed = self.cli("remove")
                 self.assertEqual(removed.returncode, 0, removed.stderr)
-                self.assertEqual(removed.stdout, f"removed {tree}\n")
+                self.assertEqual(removed.stdout.splitlines(), [f"selected {tree}", f"removed {tree}"])
                 self.assertFalse(tree.exists())
 
         # The user, 11-16: a test or lint run showed as a gate of the base commit's subject.
@@ -3268,14 +3285,16 @@ source_check_seconds=1
                     result = self.cli("remove", *options)
                 if case in remove_cases:
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(result.stdout.splitlines(), [f"removed {tree}"])
+                    self.assertEqual(result.stdout.splitlines(), [f"selected {tree}", f"removed {tree}"])
                     self.assertFalse(tree.exists())
                     self.assertFalse(lease.exists())
                     self.assertFalse(tree.with_name(tree.name + ".lock").exists())
                     self.assertEqual(copies.owned_remote_mirrors(self.owner_id), [])
                 elif case == "registered outside scope":
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(result.stdout, "")
+                    self.assertEqual(result.stdout.splitlines(), [
+                        "No copies selected. Use copies.py remove --copy PATH to request a specific copy.",
+                    ])
                     self.assertTrue(tree.is_dir())
                     self.assertTrue(lease.is_file())
                     mirror, = copies.owned_remote_mirrors(self.owner_id)
@@ -5517,18 +5536,59 @@ with patch.object(subprocess, 'run', pause_clone):
                 result = self.cli('remove', '--repo', str(self.source))
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual([line.split(': ', 1)[0] for line in result.stdout.splitlines()],
-                                 [f'kept {first}', f'kept {second}'])
+                                 [f'selected {first}', f'kept {first}', f'selected {second}', f'kept {second}'])
                 self.assertTrue(first.is_dir())
                 self.assertTrue(second.is_dir())
                 self.assertEqual(build_folders.build_folder_state(first), 'held')
                 self.assertEqual(build_folders.build_folder_state(second), 'held')
         result = self.cli('remove', '--repo', str(self.source))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, f'removed {first}\nremoved {second}\n')
+        self.assertEqual(result.stdout.splitlines(),
+                         [f'selected {first}', f'removed {first}', f'selected {second}', f'removed {second}'])
         self.assertFalse(first.exists())
         self.assertFalse(second.exists())
         repeated = self.cli('remove', '--repo', str(self.source))
-        self.assertEqual((repeated.returncode, repeated.stdout), (0, ''))
+        self.assertEqual(repeated.returncode, 0, repeated.stderr)
+        self.assertEqual(repeated.stdout.splitlines(), [
+            "No copies selected. Use copies.py remove --copy PATH to request a specific copy.",
+        ])
+
+    def test_remove_reports_selected_and_removed_copies(self) -> None:
+        with copies.standing(self.owner_id, self.source, copies.CommittedSource(self.head)) as numbered:
+            pass
+        with registered_workspace(self.owner_id, self.source, self.head, name="worker", branch="worker") as workspace:
+            pass
+        mirror = copies.RemoteMirror(self.owner_id, copies.SelectedRepository(self.source.name),
+                                     "remote-host", "mirror/worker", "fixture")
+        copies.register_remote(mirror)
+
+        with mock.patch.object(copies, "request_mirror_removal") as request:
+            result = self.cli("remove")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [
+            f"selected {numbered}",
+            f"removed {numbered}",
+            f"selected {mirror.host}:{mirror.path}",
+            f"removed {mirror.host}:{mirror.path}",
+            f"selected {workspace}",
+            f"removed {workspace}",
+        ])
+        request.assert_called_once_with(mirror, mode=copies.MirrorRemovalMode.REMOVE,
+                                        retirement=copies.ORDINARY_COPY_REMOVAL)
+        self.assertFalse(numbered.exists())
+        self.assertFalse(workspace.exists())
+        self.assertFalse(copies.remote_record_path(mirror).exists())
+
+    def test_remove_reports_an_empty_selection(self) -> None:
+        with copies.standing("other-unit", self.source, copies.CommittedSource(self.head)) as other:
+            pass
+        result = self.cli("remove")
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(result.stdout.splitlines(), [
+            "No copies selected. Use copies.py remove --copy PATH to request a specific copy.",
+        ])
+        self.assertTrue(other.is_dir())
 
     def test_remove_writes_one_build_log_row_for_each_released_copy(self) -> None:
         from scripts.buildlog import record
@@ -5545,7 +5605,7 @@ with patch.object(subprocess, 'run', pause_clone):
         self.assertFalse(tree.exists())
 
     @unittest.skipUnless(sys.platform == "linux", "requires Linux process evidence")
-    def test_remove_keeps_an_unreadable_process_until_its_pid_exits(self) -> None:
+    def test_remove_ignores_an_unreadable_pid(self) -> None:
         with copies.standing(self.owner_id, self.source, copies.CommittedSource(self.head)) as tree:
             pass
         proc = Path(tmp_sweep.PROC_DIR)
@@ -5553,29 +5613,14 @@ with patch.object(subprocess, 'run', pause_clone):
         (proc / str(pid)).mkdir()
         (proc / "self").mkdir()
         _ = (proc / "self/status").write_text(f"NSpid:\t{os.getpid()}\n")
-        for probe_error in (PermissionError("cannot inspect live process"), None):
-            with self.subTest(probe_error=probe_error):
-                with mock.patch.object(os, "kill", return_value=None, side_effect=probe_error) as probe:
-                    kept = self.cli("remove", "--repo", str(self.source))
-                probe.assert_called_once_with(pid, 0)
-                self.assertEqual(kept.returncode, 0, kept.stderr)
-                self.assertIn("process use scan is incomplete", kept.stdout)
-                self.assertTrue(tree.is_dir())
-
-        _ = (proc / "self/status").write_text(f"NSpid:\t1234\t{os.getpid()}\n")
-        with mock.patch.object(os, "kill", side_effect=ProcessLookupError("pid exited")) as probe:
-            kept = self.cli("remove", "--repo", str(self.source))
-        probe.assert_not_called()
-        self.assertEqual(kept.returncode, 0, kept.stderr)
-        self.assertIn("process use scan is incomplete", kept.stdout)
-        self.assertTrue(tree.is_dir())
-
-        _ = (proc / "self/status").write_text(f"NSpid:\t{os.getpid()}\n")
-        with mock.patch.object(os, "kill", side_effect=ProcessLookupError("pid exited")) as probe:
+        scan = tmp_sweep.removal_process_paths(str(tree))
+        assert isinstance(scan, tmp_sweep.ProcessUsesKnown)
+        self.assertEqual(scan.unreadable_process_pids, (pid,))
+        with mock.patch.object(os, "kill", return_value=None) as probe:
             removed = self.cli("remove", "--repo", str(self.source))
-        probe.assert_called_once_with(pid, 0)
+        probe.assert_not_called()
         self.assertEqual(removed.returncode, 0, removed.stderr)
-        self.assertEqual(removed.stdout, f"removed {tree}\n")
+        self.assertEqual(removed.stdout.splitlines(), [f"selected {tree}", f"removed {tree}"])
         self.assertFalse(tree.exists())
 
     def test_owner_removal_deletes_a_gate_while_its_workspace_is_live(self) -> None:
@@ -5675,7 +5720,7 @@ with patch.object(subprocess, 'run', pause_clone):
             result = self.cli("remove")
             self.assertEqual(result.returncode, 2, result.stderr)
             self.assertIn(str(tree), result.stderr)
-            self.assertEqual(result.stdout, f"removed {gate}\n")
+            self.assertEqual(result.stdout.splitlines(), [f"selected {gate}", f"removed {gate}", f"selected {tree}"])
             self.assertFalse(gate.exists())
             self.assertFalse(build_folders.lease_path(gate).exists())
             self.assertEqual(self.git(tree, "rev-parse", "HEAD"), self.head)

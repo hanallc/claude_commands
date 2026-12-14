@@ -262,7 +262,7 @@ class MakeWorktreeTests(unittest.TestCase):
 class ExitingThreadScanTests(unittest.TestCase):
     """A thread with no cwd is skipped only when a second read of its stat proves it is in exit."""
 
-    def scan(self, stat: str | None, *, error: int = errno.ENOENT) -> object:
+    def scan(self, stat: str | None, *, error: int = errno.ENOENT, process_stat: str | None = None) -> object:
         with tempfile.TemporaryDirectory() as directory:
             proc = Path(directory)
             normal = proc / "10/task/10"
@@ -272,6 +272,8 @@ class ExitingThreadScanTests(unittest.TestCase):
             exiting.mkdir(parents=True)
             if stat is not None:
                 _ = (exiting / "stat").write_text(stat)
+            if process_stat is not None:
+                _ = (proc / "50/stat").write_text(process_stat)
             readlink = Path.readlink
 
             def read_cwd(path: Path) -> Path:
@@ -294,6 +296,17 @@ class ExitingThreadScanTests(unittest.TestCase):
                 self.assertIsInstance(reading, checkout_safety.ProcessDirectoriesRead)
                 assert isinstance(reading, checkout_safety.ProcessDirectoriesRead)
                 self.assertEqual(len(reading.paths), 1)
+
+    def test_a_process_in_exit_skips_its_last_exiting_thread(self) -> None:
+        # The 17:15 HKT sweep of Dec 14 kept a worktree: the process stat still showed state R with the exit flag.
+        exiting = self.stat("R", checkout_safety.PF_EXITING | 0x400040)
+        reading = self.scan(exiting, process_stat=exiting)
+        self.assertIsInstance(reading, checkout_safety.ProcessDirectoriesRead)
+
+    def test_a_live_process_stat_keeps_the_scan_unreadable(self) -> None:
+        live = self.stat("S", 0x400040)
+        exiting = self.stat("R", checkout_safety.PF_EXITING | 0x400040)
+        self.assertIsInstance(self.scan(exiting, process_stat=live), checkout_safety.ProcessDirectoriesUnreadable)
 
     def test_no_proof_keeps_the_scan_unreadable(self) -> None:
         for name, stat, error in (("live state", self.stat("R", 0x400040), errno.ENOENT),

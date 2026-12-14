@@ -692,7 +692,7 @@ class CpuGateImageAlertTests(AwsSettingsFixture):
 
     def execute(self, arguments: Sequence[str], *, capture_output: bool, text: bool, timeout: float,
                 check: bool, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-        del capture_output, text, timeout, check
+        del capture_output, text, check
         region = arguments[4]
         self.assertEqual(list(arguments[:9]), ['aws', '--profile', 'build-scaler', '--region', region,
                                                'ec2', 'describe-images', '--owners', 'self'])
@@ -701,6 +701,10 @@ class CpuGateImageAlertTests(AwsSettingsFixture):
         self.assertEqual((env or {}).get('AWS_MAX_ATTEMPTS'), '1')
         self.reads.append(region)
         state = self.images[region]
+        if state == 'timeout':
+            raise subprocess.TimeoutExpired(arguments, timeout)
+        if state == 'command error':
+            raise subprocess.CalledProcessError(2, arguments)
         if state == 'failed':
             return subprocess.CompletedProcess(arguments, 1, '',
                 'An error occurred (UnauthorizedOperation) when calling the DescribeImages operation: '
@@ -737,9 +741,10 @@ class CpuGateImageAlertTests(AwsSettingsFixture):
         self.assertEqual(active.active()[number].since, self.now - 30)
 
     def test_recovery_sends_one_plain_message(self) -> None:
+        self.images['us-east-2'] = 'timeout'
         self.tick()
         self.notices.clear()
-        self.images['eu-west-1'] = 'available'
+        self.images = dict.fromkeys(self.images, 'available')
         self.tick(10)
         self.assertEqual(active.active(), {})
         self.tick(10)
@@ -767,17 +772,65 @@ class CpuGateImageAlertTests(AwsSettingsFixture):
         self.assertEqual(aws_target.read_cpu_gate_image_alert_state(
             self.state / aws_target.CPU_GATE_IMAGE_ALERT_STATE).get('last_send'), self.now)
 
-    def test_read_failure_alert_has_a_redacted_reason(self) -> None:
+    def test_all_regions_timeout_alerts_on_the_first_check(self) -> None:
+        self.images = dict.fromkeys(self.images, 'timeout')
+        self.tick()
+        rows = ('us-east-2: read failed (timeout after 30 s)', 'eu-west-1: read failed (timeout after 30 s)')
+        action = ('The image step does not run for a read failure. '
+                  'The check reads AWS again at the next check.')
+        message = '\n'.join(('RED ALERT: The CPU gate image check cannot read AWS.',
+                             *(f'{row}.' for row in rows), action))
+        self.assertCountEqual(self.reads, self.images)
+        self.assertEqual(self.notices, [('AWS CPU gate image check', message, 120, True)])
+        self.assertEqual(active.active()[aws_target.CPU_GATE_IMAGE_ALERT], active.ActiveAlert(
+            happened='\n'.join(rows), since=self.now, action=action, notice=message, sent_to='aws-gate-faults duty',
+            clears='All gate regions have current images.'))
+
+    def test_read_failure_alert_keeps_the_redacted_aws_error_line(self) -> None:
         self.images['eu-west-1'] = 'failed'
         self.tick()
         self.assertEqual(len(self.notices), 1)
         _, message, _, urgent = self.notices[0]
         self.assertTrue(urgent)
-        self.assertIn('eu-west-1: read failed (An error occurred (UnauthorizedOperation)', message)
-        self.assertTrue(message.splitlines()[1].endswith(').'))
-        self.assertNotIn('ami-deadbeef', message)
-        self.assertNotIn('123456789012', message)
+        self.assertEqual(message.splitlines()[1],
+            'eu-west-1: read failed (An error occurred (UnauthorizedOperation) when calling the DescribeImages '
+            + 'operation: Account [redacted] cannot describe [redacted]).')
         self.assertEqual(active.active()[aws_target.CPU_GATE_IMAGE_ALERT].notice, message)
+
+    def test_command_error_alert_omits_the_command(self) -> None:
+        self.images['eu-west-1'] = 'command error'
+        self.tick()
+        self.assertEqual(self.notices[0][1].splitlines()[1],
+                         'eu-west-1: read failed (command exited with status 2).')
+
+    def test_mixed_alert_shows_both_groups_and_actions(self) -> None:
+        self.images['us-east-2'] = 'timeout'
+        self.tick()
+        missing = 'eu-west-1: no available image for the live package list'
+        read_failed = 'us-east-2: read failed (timeout after 30 s)'
+        read_action = ('The image step does not run for a read failure. '
+                       'The check reads AWS again at the next check.')
+        message = '\n'.join(('RED ALERT: CPU gate images are unavailable.', f'{missing}.',
+                             'Gate boxes download their tools at each start. Run the CPU gate image step.',
+                             'RED ALERT: The CPU gate image check cannot read AWS.', f'{read_failed}.', read_action))
+        self.assertEqual(self.notices, [('AWS CPU gate image check', message, 120, True)])
+        alert = active.active()[aws_target.CPU_GATE_IMAGE_ALERT]
+        self.assertEqual(alert.happened, f'{missing}\n{read_failed}')
+        self.assertEqual(alert.action, 'Run the CPU gate image step. ' + read_action)
+        self.assertEqual(alert.notice, message)
+
+    def test_legacy_alert_state_reads_both_failures(self) -> None:
+        path = self.state / aws_target.CPU_GATE_IMAGE_ALERT_STATE
+        _ = path.write_text(json.dumps({'last_check': self.now, 'last_send': self.now, 'failures': {
+            'eu-west-1': 'no available image for the live package list',
+            'us-east-2': "read failed (Command '['aws', '--profile', 'build-scaler']' timed out after 30 seconds)",
+        }}))
+        self.assertEqual(aws_target.read_cpu_gate_image_alert_state(path), {
+            'last_check': self.now, 'last_send': self.now, 'failures': {
+                'eu-west-1': {'state': 'missing', 'reason': 'no available image for the live package list'},
+                'us-east-2': {'state': 'read failed', 'reason': 'an earlier read failed'},
+            },
+        })
 
     def test_key_refusal_stops_queued_reads_and_preserves_the_last_result(self) -> None:
         self.tick()

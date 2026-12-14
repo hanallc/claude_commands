@@ -40,6 +40,46 @@ def setUpModule() -> None:
 
 @final
 class StylePlanTests(StylePlanFixture):
+    def test_queue_excludes_reservations_worktree_changes_and_assigned_files(self) -> None:
+        rule = self.rule("read")
+        self.sync()
+        product = self.root / "product"
+        _ = self.git("worktree", "add", "-q", "-b", "product-change", str(product))
+        _ = self.git("mv", self.sources[1], "crates/alpha/src/renamed.rs", cwd=product)
+        _ = self.git("add", "--all", cwd=product)
+        _ = self.git("commit", "-qm", "Product", cwd=product)
+        _ = (product / self.sources[2]).write_text("dirty\n")
+        _ = fixture_unit_location(recorded_showrunner("sample", self.repo / "docs/product-production.md"), "product", product)
+        _ = self.modules_unit()
+        ledger = self.ledger()
+        ledger.ticket_add("3001", ticket_owner_id("modules"), "read", "names", "crates/beta", [self.sources[3]], [rule])
+        ledger.ticket_assign("3001", "demo-style-modules")
+        with (mock.patch.object(berth_board, "read_board", return_value=self.board(self.sources[0])),
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(style_plan.main(["queue", "--repo", str(self.repo), "--unit", "names"]), 0)
+        self.assertEqual(output.getvalue(), "")
+        ledger.ticket_drop("3001")
+        with (mock.patch.object(berth_board, "read_board", return_value=self.board(self.sources[0])),
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(style_plan.main(["queue", "--repo", str(self.repo), "--unit", "names"]), 0)
+        self.assertEqual([line.split(" files: ")[1] for line in output.getvalue().splitlines()], [self.sources[3]])
+
+    def test_structure_selection_checks_deleted_paths_in_the_current_tip(self) -> None:
+        structure = self.rule("structure", "tier: D\nfamily: modules\ninput_scope: file\n")
+        self.sync()
+        ledger = self.ledger()
+        cells = tuple(ledger.cells(structure))
+        deleted = self.sources[0]
+        _ = self.git("rm", deleted)
+        tip = self.commit()
+        ledger.set_tip(tip, "style/main")
+        # The old snapshot still names the deleted file; eligibility and size use the current tip.
+        definitions = {rule.rule_id: rule for rule in rules.load_rules(self.repo)}
+        tickets = style_plan.ranked_candidates(
+            self.repo, ledger, style_plan.BusyFiles(self.board(), frozenset()), ("modules",),
+            AllCrates(), {"modules": AllCrates()}, style_plan.NoUnitBranch(), frozenset(), definitions, cells)
+        self.assertEqual({path for ticket in tickets for path in ticket.files}, set(self.sources[1:]))
+
     def test_refill_uses_its_production_when_another_unit_has_the_same_name(self) -> None:
         _ = self.rule("read")
         self.sync()

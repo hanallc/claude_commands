@@ -38,7 +38,7 @@ from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAIL
                                              OutsideDailyLimit, daily_limit_scope)
 from scripts.lib import atomic_file, conf, process_start
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, sync_folder, write_text_atomic
-from scripts.lib.file_lock import LockAvailability, LockResult, exclusive, probe_existing_exclusive
+from scripts.lib.file_lock import LockAvailability, LockResult, exclusive, lock_holder, probe_existing_exclusive
 from scripts.aws_target import machines as aws_machines, paid_calls, remote
 from scripts.aws_target.config import (
     AwsOn, LimitSettingEvidence, MeasurementUnavailable, SpotPolicy, SpendingConfigurationUnavailable, SpendingSettings,
@@ -1475,19 +1475,27 @@ class LedgerLockDeadline:
     at: float
     sample_seconds: float
 
-    def acquire(self, descriptor: int) -> None:
+    def acquire(self, descriptor: int, path: Path) -> None:
+        waiting_since: float | None = None
         while True:
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 return
             except BlockingIOError:
-                self.wait_after_contention()
+                waiting_since = self.wait_after_contention(path, waiting_since)
 
-    def wait_after_contention(self) -> None:
-        remaining = self.at - time.monotonic()
+    def wait_after_contention(self, path: Path, waiting_since: float | None) -> float:
+        now = time.monotonic()
+        if waiting_since is None:
+            waiting_since = now
+        remaining = self.at - now
         if remaining <= 0:
-            raise LedgerLockBusy('The AWS cost ledger lock remains busy')
+            name = 'launch journal' if path.name == LAUNCH_JOURNAL_LOCK else 'cost ledger'
+            holder = lock_holder(str(path))
+            detail = f' (holder PID {holder})' if holder is not None else ''
+            raise LedgerLockBusy(f'The AWS {name} lock remains busy after {now - waiting_since:.0f} s{detail}')
         time.sleep(min(self.sample_seconds, remaining))
+        return waiting_since
 
 
 class GateCleanupSuperseded(LedgerUnavailable):
@@ -5198,13 +5206,15 @@ class CostLedger:
     def _gate_start_publication_locks(self, lock_wait: LedgerLockDeadline | Literal['until available', 'no wait'], *,
                                       read_only: bool = False) -> Generator[None]:
         journal_lock = self.directory / LAUNCH_JOURNAL_LOCK
+        ledger_lock = self.directory / 'cost-ledger.lock'
         with ExitStack() as handles:
             try:
-                lock = handles.enter_context((self.directory / 'cost-ledger.lock').open('r' if read_only else 'a'))
+                lock = handles.enter_context(ledger_lock.open('r' if read_only else 'a'))
             except FileNotFoundError:
                 if not read_only:
                     raise
                 lock = None
+            waiting_since: float | None = None
             while True:
                 journal = (self._existing_launch_journal_lock(journal_lock) if read_only
                            else exclusive(journal_lock, wait=lock_wait == 'until available'))
@@ -5225,7 +5235,8 @@ class CostLedger:
                 if lock_wait == 'no wait':
                     raise BlockingIOError('The AWS ledger is busy')
                 if isinstance(lock_wait, LedgerLockDeadline):
-                    lock_wait.wait_after_contention()
+                    busy_lock = ledger_lock if publication is LockResult.ACQUIRED else journal_lock
+                    waiting_since = lock_wait.wait_after_contention(busy_lock, waiting_since)
                 elif lock is not None:
                     fcntl.flock(lock, fcntl.LOCK_EX)
                     fcntl.flock(lock, fcntl.LOCK_UN)
@@ -5364,12 +5375,13 @@ class CostLedger:
                 gate_only: bool = False,
                 ) -> Generator[LedgerEvidence]:
         self.directory.mkdir(parents=True, exist_ok=True)
-        with ledger_writer(self.directory), (self.directory / "cost-ledger.lock").open("a") as lock:
+        path = self.directory / 'cost-ledger.lock'
+        with ledger_writer(self.directory), path.open('a') as lock:
             measurement = _gate_lock_measurement.get()
             measure = measurement is not None and measurement[0] is self
             waiting_at = time.monotonic() if measure else 0.0
             if isinstance(lock_wait, LedgerLockDeadline):
-                lock_wait.acquire(lock.fileno())
+                lock_wait.acquire(lock.fileno(), path)
             elif lock_wait == 'no wait':
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             else:
