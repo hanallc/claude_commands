@@ -4077,12 +4077,14 @@ def report_failed_turns(run: Path, worker: staff.StaffRow, instance: str) -> Non
         return
     runs = run / DETACHED_RUNS_DIR
     try:
-        for record in _registered_runs(runs, worker.id):
-            if record.get("pane_dispatch_id") == instance:
-                _report_failed_turn(runs / f"{record['run_id']}.json", record, worker)
+        with cancellation.deferred_stops():
+            for record in _registered_runs(runs, worker.id):
+                cancellation.check()
+                if record.get("pane_dispatch_id") == instance:
+                    _report_failed_turn(runs / f"{record['run_id']}.json", record, worker)
     except conf.Unusable:
         raise
-    except (Exception, SystemExit) as error:
+    except Exception as error:
         detail = " ".join(str(error).splitlines())
         print(f"anomaly: {worker.name}: failed turn notice: {detail}", file=sys.stderr)
 
