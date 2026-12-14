@@ -2218,9 +2218,13 @@ def _refuse_numbered_copy_removal(path: Path) -> None:
     configured = folder_publication.configured_build_root(UseConfiguredValue.CURRENT).absolute()
     effective = folder_publication.build_root_for_run(configured)
     locations = (Path(os.path.abspath(path)), _resolve_form_path(path))
-    for root in {configured, effective, configured.resolve(), effective.resolve()}:
-        if any(_numbered_copy_containing(location, root) is not None for location in locations):
-            raise InvalidFolderForm(f"{path}: Use copies.py remove for a numbered build copy.")
+    for root in (effective, effective.resolve(), configured, configured.resolve()):
+        for location in locations:
+            copy = _numbered_copy_containing(location, root)
+            if copy is not None:
+                raise InvalidFolderForm(
+                    f"{path}: Use copies.py remove --copy {shlex.quote(str(copy))} for a numbered build copy."
+                )
 
 
 def worktree_removed(form: WorktreeOutput, workspace: Path) -> bool:

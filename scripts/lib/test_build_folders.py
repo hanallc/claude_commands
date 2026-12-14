@@ -11,6 +11,7 @@ import fcntl
 import io
 import json
 import select
+import shlex
 import signal
 import shutil
 from pathlib import Path
@@ -3722,13 +3723,13 @@ os.execv(os.environ['EDITABLE_REAL_GIT'], [os.environ['EDITABLE_REAL_GIT'], *arg
 
         before = git_status()
         self.assertEqual(bool(before), dirty, before)
+        removal = f"Use copies.py remove --copy {shlex.quote(str(path))} for a numbered build copy."
         for target in targets:
             with self.subTest(target=target):
                 result = self.command("remove", str(target))
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertEqual(result.stdout, "")
-                self.assertEqual(result.stderr,
-                                 f"build folders: {target}: Use copies.py remove for a numbered build copy.\n")
+                self.assertEqual(result.stderr, f"build folders: {target}: {removal}\n")
                 self.assertTrue(target.is_dir())
                 self.assertEqual(git_status(), before)
         if dirty:

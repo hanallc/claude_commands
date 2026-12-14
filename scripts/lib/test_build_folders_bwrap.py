@@ -318,7 +318,7 @@ class ToolFolderRemovalTests(ToolFolderRemovalFixture):
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                 self.assertEqual(result.stdout, "")
                 self.assertEqual(result.stderr,
-                                 f"build folders: {copy}: Use copies.py remove for a numbered build copy.\n")
+                                 f"build folders: {copy}: Use copies.py remove --copy {copy} for a numbered build copy.\n")
                 self.assertTrue(sandbox.host_path(copy).is_dir())
         self.assertEqual(sandbox.host_path(dirty / "draft.txt").read_text(), "Uncommitted work.")
 
