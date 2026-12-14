@@ -464,6 +464,36 @@ A checkout with no lock file gets one, so a process that opens the lock later wa
 Remove mode checks each one again and runs `git worktree remove`, which refuses a changed worktree. It keeps the branch.
 The build log records each removal with the cause `finished worktree`. The next sweep then finds the worktree's build output finished.
 
+The same sweep reads the session root (`scripts/lint/session_sweep.py`, List 2828, bob's rule set m2196).
+It does not read a dot name, `claude-<uid>` (`tmp_sweep`) or `run` (`unit_runs`).
+
+Rule A: an ended session folder goes whole. The session ended when all of these are true:
+
+1. No process holds the folder lock.
+2. The folder record in `.holds` is readable and older than `folders.unused_days`.
+3. No staff row has the record owner's id. An open pass belongs to a worker, which has a staff row.
+4. The recorded session does not run. Unknown liveness counts as running.
+5. No process uses a path in the folder.
+6. Each Git repository in the folder holds no work that is not on a remote. A bare repository keeps the folder.
+
+Rule B: in each other folder, only an old Cargo target of a clone goes, by the finished-build-folder rule.
+A clone is a folder one to three levels below `<session root>/<folder>` that holds `.git` and `Cargo.toml`.
+Its `target` folder holds `CACHEDIR.TAG`. The target goes when no process uses the clone, no Cargo lock in it is held,
+and its last use is older than `folders.unused_days`. The last use is the newest mtime in the target or of its use stamp
+(`finished_output.form_last_used`, as on `/build`). No rule reads ctime. Links are not followed. Large files and other output stay.
+
+Report mode prints `kept for a manual removal list: <path> (sweep, ended session folder)` or `(sweep, old session clone target)`,
+and `kept <path>: <reason>` for each other folder and target.
+Session rows stay report rows until the session proof record exists, as the Mac rows wait for the macOS sandbox proof.
+Until then `removal.mode=remove` removes in `/build` and prints `session sweep: report only. The session proof record is missing or invalid.`
+After the tests are on main and testcut passed three report runs in a row, `scripts/lint/session_sweep.py prove <list> <list> <list>`
+writes `session-removal-proof.json` in the sweep state folder. It names the three removal lists; each must be in the removal list folder and hold a session row.
+With the record, remove mode checks each rule again: rule A under the folder lock, rule B under the Cargo locks.
+It then removes through `removal_guard.check_session`, which accepts only `<folder>` and `<folder>/<clone path>/target`.
+The walk opens each name without links and refuses a mount. A target removal refuses Git metadata.
+A folder removal (`removal_guard.remove_session_folder`) removes `.git` last in each folder, so a stopped removal leaves each clone readable.
+The `.holds` record and lock stay. The build log records the cause `ended session folder` or `session clone target`.
+
 Report mode prints `kept for a manual removal list: <copy> (sweep, <reason>)` for each idle numbered copy and puts it on the manual list.
 Remove mode prints `listed for removal: <copy> (sweep, <reason>)` instead, with no manual row. It then uses the numbered copy claim to check and remove the copy.
 A copy gets one verdict: never "kept" and also removed.
