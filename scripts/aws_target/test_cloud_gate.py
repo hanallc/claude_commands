@@ -37,6 +37,7 @@ import unittest
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
+from weakref import ReferenceType, ref
 
 from scripts.aws_target import aws_trial, cloud_gate, cloud_gate_run, gate_availability, gate_box, gate_dispatch, gate_source, ledger, run_cost, s3_presign
 from scripts.aws_target.aws_target import USAGE_ONLY, AwsCli, AwsUnavailable, fetch_account_charges
@@ -884,6 +885,40 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             self.assertEqual(gate_availability.availability(pin=gate_pin('', 'us-west-2')),
                              gate_availability.Unavailable('No deployed gate subnet matches --region us-west-2'))
 
+    def test_availability_reuses_a_large_unindexed_journal_tail(self) -> None:
+        directory = self.state
+        region = 'us-east-2'
+        regional = {**ledger.rows(self.deployment, 'regions')[0], 'region': region, 'image': 'fixture-image'}
+        cloud_gate.save(directory / 'gate-deployment.json', {**self.deployment, 'regions': [regional]})
+        cloud_gate.save(directory / 'spot-prices.json', {'regions': [
+            {'region': region, 'read_at': int(self.now), 'standard_vcpus': '16', 'gpu_vcpus': '0'}]})
+        index = self.book.launch_history_path.with_suffix('.index.sqlite')
+        seen: list[ReferenceType[ledger.GateLaunchHistory]] = []
+        read_timing = run_cost.read_gate_timing
+        with self.book.launch_history_path.open('a') as stream:
+            for number in range(8000):
+                row = {'time': self.now - 365 * 86400, 'result': 'finished', 'attempt': f'{number}-' + 'x' * 256}
+                _ = stream.write(json.dumps(row) + '\n')
+
+        def remember(journal: ledger.GateLaunchHistory, now: float, policy: conf.ConfigRead) -> run_cost.GateTiming:
+            seen.append(ref(journal))
+            return read_timing(journal, now, policy)
+
+        with (mock.patch.object(target_config, 'ssh_target_state_directory', return_value=directory),
+              mock.patch.object(cloud_gate, 'account_settings_path', return_value=self.settings),
+              mock.patch.object(time, 'time', return_value=self.now),
+              mock.patch.object(run_cost, 'read_gate_timing', remember)):
+            self.assertIsInstance(gate_availability.availability(), gate_availability.Available)
+            first = seen[0]()
+            assert first is not None
+            with closing(first.records.store.copied_memory()) as tail:
+                pages = cast(int, tail.execute('PRAGMA page_count').fetchone()[0])
+                page_size = cast(int, tail.execute('PRAGMA page_size').fetchone()[0])
+                self.assertGreater(page_size * pages, 4 * 1024**2)
+            self.assertIsInstance(gate_availability.availability(), gate_availability.Available)
+            self.assertIs(seen[1](), first)
+        self.assertFalse(index.exists())
+
     def test_availability_gives_no_answer_while_a_cost_file_changes_during_the_check(self) -> None:
         directory = self.state
         region = 'us-east-2'
@@ -893,50 +928,26 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             {'region': region, 'read_at': int(self.now), 'standard_vcpus': '16', 'gpu_vcpus': '0'}]})
         with self.book.transaction() as state:
             state.observations.clear()
-        check = ledger.GateSpendingReader.gate_booking_refusal
-        writes: list[float] = []
-        started = threading.Event()
-        ready = threading.Event()
+        input_versions = ledger.CostLedger.gate_start_inputs
+        lock_states: list[LockAvailability] = []
 
-        def write_during_check(reader: ledger.GateSpendingReader, snapshot: ledger.GateSpendingSnapshot,
-                               settings_path: Path, request: ledger.GateReservation, *,
-                               ledger_locked: bool) -> str:
-            # Write directly to test an append outside the lock protocol.
-            row: dict[str, object] = {'time': self.now, 'result': 'launched', 'attempt': f'other-{len(writes)}'}
-            store.append_line(directory / 'cloud-gate-launches.jsonl', row)
-            writes.append(self.now)
-            return check(reader, snapshot, settings_path, request, ledger_locked=ledger_locked)
-
-        def append_peer() -> LockAvailability:
-            self.assertTrue(started.wait(WATCHDOG_RESULT_TIMEOUT_SECS))
+        def check_versions(book: ledger.CostLedger, settings_path: Path) -> ledger._GateStartInputs:  # pyright: ignore[reportPrivateUsage]
             access = probe_existing_exclusive(directory / ledger.LAUNCH_JOURNAL_LOCK)
+            lock_states.append(access)
             if access is LockAvailability.HELD:
-                ready.set()
-            row: dict[str, object] = {'time': self.now, 'result': 'finished', 'attempt': 'peer'}
-            cloud_gate.append_launch(directory, row, gate_job=GATE_JOB_NOT_RECORDED)
-            ready.set()
-            return access
-
-        def check_with_peer(*args: object, **kwargs: object) -> str:
-            started.set()
-            self.assertTrue(ready.wait(WATCHDOG_RESULT_TIMEOUT_SECS))
-            return check(*args, **kwargs)  # pyright: ignore[reportArgumentType]
+                row = {'time': self.now, 'result': 'finished', 'attempt': 'peer'}
+                store.append_line(book.launch_history_path, row)
+            return input_versions(book, settings_path)
 
         with (mock.patch.object(target_config, 'ssh_target_state_directory', return_value=directory),
               mock.patch.object(gate_availability, 'account_settings_path', return_value=self.settings),
               mock.patch.object(time, 'time', side_effect=lambda: self.now),
               mock.patch.object(cloud_gate, 'AwsCli', side_effect=AssertionError('Availability uses local files'))):
             self.assertIsInstance(gate_availability.availability(), gate_availability.Available)
-            with mock.patch.object(ledger.GateSpendingReader, 'gate_booking_refusal', write_during_check):
-                for _ in range(3):
-                    self.assertEqual(gate_availability.availability(),
-                                     placement.EvidenceNeeded('Cost files changed during the spending check'))
-            self.assertEqual(len(writes), 3)
-            with ThreadPoolExecutor(max_workers=1) as executor:
-                write = executor.submit(append_peer)
-                with mock.patch.object(ledger.GateSpendingReader, 'gate_booking_refusal', check_with_peer):
-                    self.assertIsInstance(gate_availability.availability(), gate_availability.Available)
-                self.assertIs(write.result(WATCHDOG_RESULT_TIMEOUT_SECS), LockAvailability.HELD)
+            with mock.patch.object(ledger.CostLedger, 'gate_start_inputs', check_versions):
+                self.assertEqual(gate_availability.availability(),
+                                 placement.EvidenceNeeded('Cost files changed during the spending check'))
+            self.assertEqual(lock_states, [LockAvailability.AVAILABLE, LockAvailability.HELD])
             self.assertIsInstance(gate_availability.availability(), gate_availability.Available)
             numeric_settings(self.settings, {'daily_limit_usd': '0.01'})
             self.assertIn('daily_limit', self.unavailable_reason())

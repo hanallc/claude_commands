@@ -334,6 +334,7 @@ class GateProduction(Production):
     showrunner: Production
     start_tip: str
     shared_gate: bool
+    output: Path  # The build folder that the gate checkout's target links to.
     checkout_notice_attempts: set[str] = field(default_factory=set, init=False, repr=False, compare=False)
     pending_checkout_notices: list[str] = field(default_factory=list, init=False, repr=False, compare=False)
 
@@ -621,8 +622,10 @@ def open_gate_checkout(production: Production, record: staff.StaffSnapshot | Non
         _ = good(git(source, "worktree", "unlock", str(checkout)), "gate checkout")
     if reason:
         intent.unlink()
+    output = build_folders.output_path(build_folders.repo_word(source), owner_name, "gate")
     return GateProduction(production.doc, production.name, production.merge_branch, checkout,
                           production.log, production.zone, production.owner, production, start_tip, merge_unit is not None,
+                          output,
                           enrolled_main=production.enrolled_main)
 
 
@@ -639,6 +642,12 @@ def start_gate_checkout(production: GateProduction, published_tip: str) -> None:
     _ = good(git(checkout, "checkout", "--detach", "--force", "--no-recurse-submodules", production.start_tip),
              "gate checkout")
     _ = good(git(checkout, "clean", "-ffdx"), "gate checkout")
+    # The clean removes the target link; Cargo writes to the build disk only through the link.
+    try:
+        worktrees.ensure_target_link(checkout, production.output, save_existing=False)
+    except (OSError, ValueError) as error:
+        raise checkpoint_gate.Stop("gate checkout", "failed", f"target link: {error}",
+                                   "the showrunner will inspect the gate checkout") from error
     if not batch_ancestor(checkout, published_tip, production.start_tip):
         _ = good(git(checkout, "merge", "--ff-only", "--no-autostash", published_tip), "gate checkout")
     checkpoint_gate.report("gate checkout", "ok", f"{checkout} starts at {production.start_tip}")
@@ -2975,7 +2984,8 @@ def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | Resumed
         batch_rows: tuple[MergeRequest, ...] = (),
         batch_checkout: BatchGateRun | NoBatchGateRun = NO_BATCH_GATE_RUN,
         shared: PublishNow | DeferredPublication = PUBLISH_NOW,
-        gate_start: FreshGate | RetainedGreenTip = FRESH_GATE) -> int:
+        gate_start: FreshGate | RetainedGreenTip = FRESH_GATE,
+        bump_claim: land_queue.BumpExecution | None = None) -> int:
     own_paths: tuple[str, ...] = ()
     try:
         production = request.production
@@ -3154,6 +3164,8 @@ def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | Resumed
     except checkpoint_gate.Stop as error:
         if isinstance(batch_checkout, BatchGateRun):
             raise
+        if bump_claim is not None and _bump_refused(request, error):
+            bump_claim.finish(refused=True)
         return report_checkpoint_stop(request, error)
     except (OSError, ValueError) as error:
         if isinstance(batch_checkout, BatchGateRun):
@@ -3212,14 +3224,31 @@ def run_single(request: MergeRequest, *, bump: land_queue.BumpExecution | None =
                 return run(request, gate_start=gate_start)
         single_green_path(production).unlink(missing_ok=True)
         start_gate_checkout(production, published)
-        return run(request)
+        return run(request, bump_claim=bump)
     except BatchStopped:
         return report_checkpoint_stop(request, checkpoint_gate.Stop(
             "merge", "stopped", "the checkpoint run was stopped", "send this checkpoint again"))
     except checkpoint_gate.Stop as error:
-        if bump is not None and (isinstance(error, MissingCheckpoint) or error.step == "input"):
+        if bump is not None and _bump_refused(request, error):
             bump.finish(refused=True)
         return report_checkpoint_stop(request, error)
+
+
+def _bump_refused(request: MergeRequest, error: checkpoint_gate.Stop) -> bool:
+    """Return a bump to the line when the stop refuses its own input and nothing of it reached origin.
+
+    The bump of a main red fix stopped at its merge for an item mismatch, kept its claim, and take-bump ran the same
+    claim again (L2467, Dec 15). A machine fault, or a stop after the push, keeps the claim for a retry.
+    """
+    if isinstance(error, MissingCheckpoint) or error.step == "input":
+        return True
+    if not _row_refusal(error):
+        return False
+    try:
+        published = fetch_gate_base(request.production, "bump")
+        return not batch_ancestor(request.production.checkout, request.commit, published)
+    except (checkpoint_gate.Stop, OSError):
+        return False
 
 
 class MergedBatchItem(NamedTuple):
@@ -5114,6 +5143,8 @@ def _complete_group_part(batch: _GroupBatch, group: merge_group_record.GroupReco
             delete_landed_branch(request, checkpoint_work_branch(request, already_merged=True), published, tip)
         finish_promotion(shared, published)
         group = group.begin(merge_group_record.Step.PROMOTED, tip=tip)
+    # A resumed completion can wake again; the key of the notice collapses the repeat.
+    land_queue.wake_published(group.pinned.production, group.pinned.merge_branch, group.group_id, tip)
     group = group.begin(merge_group_record.Step.COMPLETING, tip=tip)
     _clear_ancestor_holds(frozenset(f"ancestor:{request.commit}" for _, request, _ in rows))
     for member, request, head in rows:

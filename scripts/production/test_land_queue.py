@@ -44,6 +44,7 @@ class LandQueueTests(unittest.TestCase):
     root: Path = Path()
     wakes: list[tuple[staff.StaffId, str]] = []
     merge_units: dict[str, staff.StaffRow] = {}
+    wake_keys: list[str] = []
 
     @override
     def setUp(self) -> None:
@@ -57,14 +58,16 @@ class LandQueueTests(unittest.TestCase):
         self.wakes = []
         _ = self.enterContext(patch.object(land_queue, "send_merge_wake", side_effect=self._record_wake))
         self.merge_units = {}
+        self.wake_keys = []
         _ = self.enterContext(patch.object(land_queue, "merge_unit_of", side_effect=self._merge_unit_of))
         _ = self.enterContext(patch.object(staff, "caller_identity", return_value=""))
 
     def _merge_unit_of(self, destination: str, _record: staff.StaffSnapshot) -> staff.StaffRow | None:
         return self.merge_units.get(destination)
 
-    def _record_wake(self, member: staff.StaffId, text: str) -> None:
+    def _record_wake(self, member: staff.StaffId, text: str, *, key: str = "") -> None:
         self.wakes.append((member, text))
+        self.wake_keys.append(key)
 
     def run_line(self, *argv: str) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
@@ -692,6 +695,19 @@ class LandQueueTests(unittest.TestCase):
         self.wakes.clear()
         self._finish_claim(claim.group_id)
         self.assertEqual(self.wakes, [(RUNNER.id, self._wake(f"group {claim.group_id} ended", "example"))])
+
+    def test_a_publish_wakes_the_merge_unit_of_the_destination_with_its_own_key(self) -> None:
+        """List 2467, Dec 14: a group published to cargo-liner-merges-integration; its merge unit heard nothing."""
+        self._private_list()
+        self.merge_units.update({"example": RUNNER})
+        land_queue.wake_published("example", "production", "g-1", "f" * 40)
+        self.assertEqual(self.wakes, [(RUNNER.id, "merge line: group g-1 published ffffffffff to production of example. "
+                                       + "Run the CI and land of that branch.")])
+        self.assertEqual(self.wake_keys, [f"merge-published-{RUNNER.id}"])
+        self.wakes.clear()
+        with patch.object(staff, "caller_identity", return_value=str(RUNNER.current_session)):
+            land_queue.wake_published("example", "production", "g-1", "f" * 40)
+        self.assertEqual(self.wakes, [])
 
     def test_a_group_end_does_not_wake_the_merge_unit_of_the_group(self) -> None:
         self._private_list()

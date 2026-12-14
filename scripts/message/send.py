@@ -1037,6 +1037,10 @@ class WorkerResultNotReady(Result):
     """The pane can still receive the result when it is ready."""
 
 
+class WorkerInputBoxNotReady(WorkerResultNotReady):
+    """The Codex input box is not shown or holds other text; the detail names the reason and the screen."""
+
+
 class WorkerResultUnconfirmed(Result):
     """The prompt may have sent input, and the transcript receipt is missing."""
 
@@ -4953,6 +4957,11 @@ def one_line(text: str, limit: int = 300) -> str:
     return " ".join(text.split())[:limit]
 
 
+def last_line_text(text: str, limit: int = 300) -> str:
+    """Give one line that keeps the end of the text."""
+    return " ".join(text.split())[-limit:]
+
+
 def result_text(content: object) -> str:
     if isinstance(content, str):
         return content
@@ -8031,6 +8040,24 @@ class _WorkerResultReadinessFailure(herdr_types.HerdrFailure):
     """The checks could not prove that the worker can receive the result."""
 
 
+class _CodexInputBoxFailure(_WorkerResultReadinessFailure):
+    """The Codex input box is not shown or holds other text."""
+
+
+def _require_empty_codex_input(client: herdr.Herdr, pane: str) -> None:
+    """Refuse a result while Codex shows no input box or shows other text in it."""
+    from scripts.herdr import herdr
+    try:
+        composer = client.composer(pane, codex=True)
+    except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
+        raise _WorkerResultReadinessFailure(f"the Codex input box is unreadable: {error}") from error
+    # The screen can show a draft with private text, so the reason gives no screen text.
+    if isinstance(composer, herdr.NoComposer):
+        raise _CodexInputBoxFailure("the Codex input box is not shown")
+    if composer.text.strip():
+        raise _CodexInputBoxFailure("the Codex input box holds other text")
+
+
 def _stalled_result_input(client: herdr.Herdr, pane: str, worker: staff.StaffRow, text: str, reason: str) -> str:
     """Submit a result left in the input box once, or add the visible screen to the stall reason."""
     from scripts.herdr import herdr
@@ -8042,11 +8069,21 @@ def _stalled_result_input(client: herdr.Herdr, pane: str, worker: staff.StaffRow
         if isinstance(composer, herdr.ComposerInput) and composer.matches(prompt):
             client.send_keys(pane, "Enter", target=str(worker.current_session), expected_text=prompt)
             return f"{reason}; the result stayed in the input box and was submitted once"
+    except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
+        return f"{reason}; the screen is unreadable: {str(error) or type(error).__name__}"
+    return _with_visible_screen(client, pane, reason)
+
+
+def _with_visible_screen(client: herdr.Herdr, pane: str, reason: str) -> str:
+    """Add the visible screen lines to a reason that a worker took no input."""
+    from scripts.herdr import herdr
+    try:
         screen = client.read(pane, herdr.VISIBLE_SCREEN_LINES, joined=False, ansi=False)
     except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
         return f"{reason}; the screen is unreadable: {str(error) or type(error).__name__}"
     lines = [line.strip() for line in screen.splitlines() if line.strip()]
-    return f"{reason}; screen: {' | '.join(lines) or 'empty'}"
+    # A dialog shows at the bottom of the screen, so the cut keeps the last lines.
+    return f"{reason}; screen: {last_line_text(' | '.join(lines)) or 'empty'}"
 
 
 def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot, text: str, *,
@@ -8099,6 +8136,8 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
                     raise
                 if not (readiness["agent_status"].idle and readiness["interactive_ready"]):
                     raise _WorkerResultReadinessFailure("worker is not ready for input")
+                if isinstance(staff.backend(worker), staff.CodexBackend):
+                    _require_empty_codex_input(prompt_client, state.pane)
             def require_idle() -> None:
                 nonlocal checking_target, attempting_input, boundary, transcript
                 checking_target = False
@@ -8170,6 +8209,8 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
                         return PaneTextDelivered("sent", f"worker {worker.name} at {state.pane}")
                 except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
                     reason = str(error) or type(error).__name__
+                    if isinstance(receipt, WorkerResultSubmission) and isinstance(error, _CodexInputBoxFailure):
+                        return WorkerInputBoxNotReady("retry", reason)
                     if isinstance(receipt, WorkerResultSubmission) and (
                             checking_target or isinstance(error, _WorkerResultReadinessFailure)):
                         return WorkerResultNotReady("retry", reason)

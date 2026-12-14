@@ -1394,8 +1394,8 @@ def clear(phase_dir: Path, released: str = "", repo: Path = WORKING_DIRECTORY, *
     A state that owns no reservation clears at once. The pending release state clears only with
     `released`, the checkpoint commit whose release was confirmed: the recorded string itself, or any
     name `repo` resolves to the recorded commit. The recorded commit remains in the release marker
-    until enrollment restores the phase. `Active` clears only when berth's board in `repo` shows its
-    reservation released without a checkpoint; that clear writes no release marker.
+    until enrollment restores the phase. An `Active` record clears without a marker if Berth shows
+    release without a checkpoint. For a closed phase, Berth and a merge receipt can confirm its checkpoint release.
     Pass `ticket_claim` after Berth confirms a release. Clear only the matching pending claim."""
     if not (phase_dir / STATE_FILE).is_file() and not (phase_dir.parent.parent / STATE_FILE).is_file():
         return False
@@ -1415,8 +1415,8 @@ def clear(phase_dir: Path, released: str = "", repo: Path = WORKING_DIRECTORY, *
             if not released or (released != commit and commit_id(repo, released) != commit):
                 raise StateRefused(f"the pending release names checkpoint {commit}; pass --released {commit} after its release")
             released = commit
-        elif kind == ACTIVE and lifecycle(repo, _recorded(state)) == RELEASED_WITHOUT_CHECKPOINT:
-            released = ""
+        elif kind == ACTIVE:
+            released = _active_release_checkpoint(phase_dir, repo, state)
         elif kind not in BOARD_STATES.values():
             raise StateRefused(f"the phase is {kind}; commit its checkpoint and confirm the release first")
         if location != phase_dir:
@@ -1513,6 +1513,56 @@ def _released_at(repo: Path, found: dict[str, object], checkpoint: str, merged: 
     tip = _string(found.get("protected_tip"))
     return _string(found.get("status")) in CHECKPOINT_RELEASED and (
         tip == checkpoint or bool(tip) and _is_ancestor(repo, checkpoint, tip) and _is_ancestor(repo, tip, merged))
+
+
+def _active_release_checkpoint(directory: Path, repo: Path, state: dict[str, object]) -> str:
+    """Find the proof that permits clearing the recorded reservation."""
+    reservation = _recorded(state)
+    if not reservation:
+        raise StateRefused("the active phase record has no reservation ID")
+    board = _reservation_board_data(repo, reservation)
+    if board.get("reservation_id") != reservation:
+        raise StateRefused(f"Berth board did not confirm the identity of reservation {reservation}")
+    found = _object(board.get("lifecycle"))
+    status = _string(found.get("status")) or _string(board.get("status"))
+    if status == RELEASED_WITHOUT_CHECKPOINT:
+        return ""
+    if status != "released_after_checkpoint":
+        raise StateRefused(f"Berth board reports {status or 'no lifecycle'} for reservation {reservation}. Release proof is missing.")
+
+    from scripts.direct import pass_record, plan_history
+
+    run = directory.parent.parent
+    phase = _state_phase(state)
+    history = plan_history.read_run_history(plan_history.run_events_path(run))
+    if phase_directory_name(phase) != directory.name or not isinstance(history, plan_history.CompleteRunHistory):
+        raise StateRefused(f"No phase history proves closure for reservation {reservation}")
+    events = [event for event in history.events if event.get("phase_id") == phase]
+    last = next((event for event in reversed(events) if event.get("event_type") in ("phase_started", "phase_finished")), None)
+    if (last is None or last.get("event_type") != "phase_finished"
+            or not (instance := _string(last.get("phase_instance_id")))
+            or directory.name in _open_phase_instances(run)):
+        raise StateRefused(f"No phase history proves closure for reservation {reservation}")
+    checkpoints = {_string(event.get("checkpoint_commit")) for event in events
+                   if event.get("event_type") == "checkpoint" and event.get("phase_instance_id") == instance} - {""}
+    if not checkpoints:
+        raise StateRefused(f"Phase {phase} has no recorded checkpoint for reservation {reservation}")
+
+    path = plan_history.history_root() / "merge_receipts.jsonl"
+    try:
+        with path.open(encoding="utf-8") as receipts:
+            for line in receipts:
+                receipt = pass_record.json_object(line)
+                if receipt is None or (receipt.get("event_type"), receipt.get("phase_id")) != ("merge_receipt", phase):
+                    continue
+                checkpoint = _string(receipt.get("source_checkpoint"))
+                merged = _string(receipt.get("merge_commit"))
+                if (checkpoint in checkpoints and merged and _is_ancestor(repo, checkpoint, merged)
+                        and _released_at(repo, found, checkpoint, merged)):
+                    return checkpoint
+    except FileNotFoundError:
+        pass
+    raise StateRefused(f"No merge receipt for phase {phase} confirms the release of reservation {reservation}")
 
 
 def _held_commit(worktree: Path, role: str, name: str, reservation: str) -> str:
@@ -2535,30 +2585,56 @@ def _claim_work(phase: OpenPhase, scopes: list[str], session_id: str, *,
     if not baseline:
         return _check_berth(root, _file_arguments(scopes), key)
     command = ["cargo-berth", "claim", *_claim_target(root, run, owner), "--head", baseline, *_file_arguments(scopes), "--json"]
+    answer, holders = _run_claim(root, key, baseline, command)
+    if not holders:
+        return answer
+    order = [argument for holder in holders for argument in ("--after", holder)]
+    retry = [*command[:-1], *order, "--overlap-why", "Integrate this work after the overlapping holders.", "--json"]
+    answer, _ = _run_claim(root, key, baseline, retry)
+    if answer.acquisition is not None:
+        return answer
+    command_line = f"cd {shlex.quote(str(root))} && {SESSION_ENVIRONMENT}={shlex.quote(key)} {shlex.join(retry)}"
+    message = answer.message.rstrip().rstrip(".")
+    detail = f" {message}." if message else ""
+    recovery = f"Overlapping holders are {', '.join(holders)}. Run `{command_line}`."
+    return CheckAnswer("claim_refused", f"cargo-berth returned {answer.status}.{detail} {recovery}", None)
+
+
+def _run_claim(root: Path, key: str, baseline: str, command: list[str]) -> tuple[CheckAnswer, tuple[str, ...]]:
+    """Read the claim result and the holders named by an answer without a reservation."""
     try:
         result = subprocess.run(command, cwd=root, env={**os.environ, SESSION_ENVIRONMENT: key},
                                 capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL,
                                 timeout=CHECK_TIMEOUT_SECONDS)
     except FileNotFoundError:
-        return CheckAnswer("not_installed", "the cargo-berth binary is not on PATH", None)
+        return CheckAnswer("not_installed", "the cargo-berth binary is not on PATH", None), ()
     except subprocess.TimeoutExpired:
-        return CheckAnswer("timed_out", f"cargo-berth claim did not answer within {CHECK_TIMEOUT_SECONDS} seconds", None)
+        return CheckAnswer("timed_out", f"cargo-berth claim did not answer within {CHECK_TIMEOUT_SECONDS} seconds", None), ()
     try:
         envelope = _object(cast(object, json.loads(result.stdout)))
     except ValueError:
-        return CheckAnswer("malformed", result.stderr.strip() or "cargo-berth claim printed no JSON envelope", None)
+        return CheckAnswer("malformed", result.stderr.strip() or "cargo-berth claim printed no JSON envelope", None), ()
     status, message = _string(envelope.get("status")), _string(envelope.get("message"))
-    if status != "claimed" or result.returncode:
-        return CheckAnswer(status or "malformed", message, None)
     payload = _object(envelope.get("payload"))
     data = _object(payload.get("data"))
+    if status == "answered" and not result.returncode and payload.get("kind") == "claim":
+        blockers = data.get("blockers")
+        if not isinstance(blockers, list) or not blockers:
+            return CheckAnswer("malformed", "cargo-berth claim did not name any overlapping holders", None), ()
+        try:
+            holders = tuple(dict.fromkeys(berth_claim_id(value, "cargo-berth claim") for value in cast(list[object], blockers)))
+        except StateRefused as error:
+            return CheckAnswer("malformed", str(error), None), ()
+        return CheckAnswer(status, message, None), holders
+    if status != "claimed" or result.returncode:
+        return CheckAnswer(status or "malformed", message, None), ()
     reservation, coordination_run = _string(data.get("reservation_id")), _string(data.get("coordination_run_id"))
     if payload.get("kind") != "claim" or not reservation or not coordination_run:
-        return CheckAnswer("malformed", "cargo-berth claim did not identify the reservation and run", None)
+        return CheckAnswer("malformed", "cargo-berth claim did not identify the reservation and run", None), ()
     mapping = _string(_object(data.get("session_mapping_publication")).get("status"))
     if mapping not in ("published", LEFT_UNMAPPED) and session_reservation(root, key) != (reservation, coordination_run):
-        return CheckAnswer("unmapped", f"cargo-berth did not publish the mapping for {reservation}", None)
-    return CheckAnswer(CLEAR, message, Acquisition(reservation, coordination_run, baseline), mapping)
+        return CheckAnswer("unmapped", f"cargo-berth did not publish the mapping for {reservation}", None), ()
+    return CheckAnswer(CLEAR, message, Acquisition(reservation, coordination_run, baseline), mapping), ()
 
 
 def check_adhoc_edit(run: Path, root: Path, scopes: list[str], session_id: str, *,
@@ -2733,6 +2809,8 @@ def _claim_files_locked(session_dir: Path, directory: Path, root: Path) -> int:
 
 def _legacy_mapped_name(root: Path, state: dict[str, object], preferred: str, *, base: str) -> str:
     """Recover the ledger key when an older release used a different legacy name."""
+    from scripts.berth import work_name
+
     fields = _object(state.get(PENDING_FIELD if state.get("kind") == PENDING else "active_phase_reservation"))
     pair = (_string(fields.get("reservation_id")), _string(fields.get("coordination_run_id")))
     if not all(pair):
@@ -2745,7 +2823,9 @@ def _legacy_mapped_name(root: Path, state: dict[str, object], preferred: str, *,
         identities = _object(_object(_read_release_state(mapping, record="Berth session map")).get("identities"))
     except FileNotFoundError:
         identities = {}
-    matches = [key for key in identities if _mapped_reservation(identities, key) == pair]
+    matches = [key for key in identities
+               if (key == base or work_name.legacy_session_id(key) != key)
+               and _mapped_reservation(identities, key) == pair]
     if preferred in matches:
         return preferred
     if len(matches) == 1:

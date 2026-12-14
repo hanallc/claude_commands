@@ -681,7 +681,7 @@ class RenamedModuleScan(DeclarationScan):
     def moved(self) -> FileRename:
         return FileRename(self.file, self.new)
 
-    def renames(self) -> Mapping[int, str] | UncertainModulePath:
+    def renames(self, *, inline: bool = False) -> Mapping[int, str] | UncertainModulePath:
         """The words that name the renamed module, each with its new word: its `mod` line, the path segments that name
         it, and the `#[path]` string that names its file.
 
@@ -692,7 +692,7 @@ class RenamedModuleScan(DeclarationScan):
         starts = style_footprint.code_item_starts(words)
         modules = inline_modules(words, starts)
         paths = self.path_attributes(starts, modules)
-        if paths.uncertain:
+        if paths.uncertain and not inline:
             return UncertainModulePath()
         trees = style_footprint.use_trees(words, starts)
         depths = (0, *accumulate((word == "{") - (word == "}") for word in words))
@@ -710,7 +710,7 @@ class RenamedModuleScan(DeclarationScan):
                     globs.append(GlobImport(scope, style_footprint.resolved_module(trees.prefixes[index],
                                                                                    self.scope_module(scope))))
                 continue
-            renamed = self.mod_line(index, starts, modules, paths)
+            renamed = self.module_site(index, starts, modules, paths, inline=inline)
             if index in trees.prefixes and words[index + 1] in {";", ",", "}"}:
                 renamed = self.names_parent(trees.prefixes[index], self.scope_module(scope))
             elif not (renamed or words[index - 1] == "as"
@@ -726,21 +726,31 @@ class RenamedModuleScan(DeclarationScan):
             if index == 0 or word != stem or words[index - 1] == "." or words[index + 1:index + 3] == ("::", "<"):
                 continue
             scope = enclosing(modules, index)
-            if self.mod_line(index, starts, modules, paths):
+            if self.module_site(index, starts, modules, paths, inline=inline):
                 found.add(index)
             elif index in trees.prefixes and (trees.prefixes[index] or words[index - 1] == "::"):
                 if (words[index + 1] == "::" or words[index + 1] in USE_LEAF_ENDS) and self.names_parent(
                         trees.prefixes[index], self.scope_module(enclosing(modules, trees.keywords[index]))):
                     found.add(index)
             elif words[index + 1] == "::":
-                prefix = self.qualifier(index)
+                prefix = self.qualifier(index, absolute=inline)
                 if ((prefix and self.names_parent(prefix, self.scope_module(scope)))
                         or (not prefix and words[index - 1] != "::" and not block_bindings
-                            and self.bound_in(scope, tuple(bindings), tuple(globs)))):
+                            and self.bound_in(scope, tuple(bindings), tuple(globs), inline=inline))):
                     found.add(index)
+        if inline:
+            return {index: self.moved.new_stem for index in found}
         old_name, new_name = PurePosixPath(self.moved.old).name, PurePosixPath(self.moved.new).name
         return ({index: self.moved.new_stem for index in found}
                 | {index: words[index].removesuffix(old_name + '"') + new_name + '"' for index in paths.literals.values()})
+
+    def module_site(self, index: int, starts: frozenset[int], modules: tuple[InlineModule, ...],
+                    paths: PathAttributes, *, inline: bool) -> bool:
+        if not inline:
+            return self.mod_line(index, starts, modules, paths)
+        return (self.words[index - 1:index] == ("mod",) and index - 1 in starts
+                and self.words[index + 1:index + 2] in {("{",), (";",)}
+                and self.scope_module(enclosing(modules, index)) == self.parent)
 
     def names_parent(self, prefix: tuple[str, ...], module: style_footprint.CrateModule) -> bool:
         """Whether a path prefix read in module names the renamed module's parent.
@@ -756,16 +766,16 @@ class RenamedModuleScan(DeclarationScan):
             return isinstance(self.library, Library) and prefix == (self.library.name, *self.parent)
         return module + prefix == self.parent
 
-    def qualifier(self, index: int) -> tuple[str, ...]:
+    def qualifier(self, index: int, *, absolute: bool = False) -> tuple[str, ...]:
         """The path segments joined by `::` before the word at index."""
         segments: list[str] = []
         while index >= 2 and self.words[index - 1] == "::" and style_footprint.IDENTIFIER.fullmatch(self.words[index - 2]):
             segments.insert(0, self.words[index - 2])
             index -= 2
-        return () if index >= 1 and self.words[index - 1] == "::" else tuple(segments)
+        return () if not absolute and index >= 1 and self.words[index - 1] == "::" else tuple(segments)
 
     def bound_in(self, scope: tuple[InlineModule, ...], bindings: tuple[ModuleBinding, ...],
-                 globs: tuple[GlobImport, ...]) -> bool:
+                 globs: tuple[GlobImport, ...], *, inline: bool = False) -> bool:
         """Whether the stem names the renamed module in scope: every binding there does, or with none, a glob brings it.
 
         A glob from an outer inline module scope of the file brings what that scope binds.
@@ -773,11 +783,14 @@ class RenamedModuleScan(DeclarationScan):
         bound = tuple(binding.renamed for binding in bindings if binding.scope == scope)
         if bound:
             return all(bound)
+        if inline and self.scope_module(scope) == self.parent:
+            return True
         for glob in globs:
             if glob.scope != scope:
                 continue
             if glob.source == self.parent or any(
-                    glob.source == self.scope_module(scope[:depth]) and self.bound_in(scope[:depth], bindings, globs)
+                    glob.source == self.scope_module(scope[:depth])
+                    and self.bound_in(scope[:depth], bindings, globs, inline=inline)
                     for depth in range(len(scope))):
                 return True
         return False
@@ -1075,19 +1088,31 @@ def worktree_check(repo: Path, finding: style_ledger.HeldFinding, moves: Mapping
                          lambda path: worktree_file(repo, paths.get(path, path)))
 
 
-def remaining_inline_module_reference(repo: Path, name: str) -> str | None:
-    """Return a Rust file that still uses the old identifier."""
+def remaining_inline_module_reference(repo: Path, path: str, check: AppliedInlineModuleRename) -> str | None:
+    """Return a file with a declaration or reference to the old module path."""
+    name = check.pair.old
+    root = crate_root(repo, path)
+    if isinstance(root, NoCrateRoot):
+        raise style_ledger.CheckCouldNotRun(f"cannot find the crate root of {path} to check references to {name}")
+    module = style_footprint.crate_module(path, root)
+    if isinstance(module, style_footprint.OutsideCrate):
+        raise style_ledger.CheckCouldNotRun(f"cannot find the module of {path} to check references to {name}")
+    parent = module + check.parent_modules
+    folder = root.joinpath(*parent)
+    library = crate_library(repo, root)
     result = subprocess.run(["git", "-C", str(repo), "grep", "--untracked", "-F", "-l", "-z", "-w",
                              "-e", name, "--", "*.rs"], capture_output=True, text=True, check=False)
     if result.returncode not in {0, 1}:
         raise style_ledger.CheckCouldNotRun(f"cannot check references to {name}: {result.stderr.strip()}")
-    for path in filter(None, result.stdout.split("\0")):
-        source = worktree_file(repo, path)
+    for reader in filter(None, result.stdout.split("\0")):
+        source = worktree_file(repo, reader)
         if not isinstance(source, bytes):
-            raise style_ledger.CheckCouldNotRun(f"cannot read {path} to check references to {name}")
-        if any(token.kind == "identifier" and token.value.removeprefix("r#") == name
-               for token in style_footprint.tokens(source.decode(errors="replace"))):
-            return path
+            raise style_ledger.CheckCouldNotRun(f"cannot read {reader} to check references to {name}")
+        scan = RenamedModuleScan(reader, style_footprint.plain_words(source.decode(errors="replace")),
+                                 style_footprint.crate_module(reader, root), parent, str(folder / f"{name}.rs"),
+                                 str(folder / f"{check.pair.new}.rs"), library)
+        if scan.renames(inline=True):
+            return reader
     return None
 
 
@@ -1102,7 +1127,8 @@ def binding_pairs(findings: tuple[style_ledger.HeldFinding, ...]) -> Mapping[str
 
 
 def binding_worktree_checks(repo: Path, renames: Mapping[str, tuple[BindingRename, ...]],
-                            base: str) -> Mapping[str, Mapping[BindingRename, AppliedCheck]]:
+                            base: str, *, split_paths: frozenset[str] | None = None
+                            ) -> Mapping[str, Mapping[BindingRename, AppliedCheck]]:
     """Check each file once, from the ticket's saved base (or HEAD before its base is saved)."""
     if not renames:
         return {}
@@ -1110,6 +1136,14 @@ def binding_worktree_checks(repo: Path, renames: Mapping[str, tuple[BindingRenam
     checks: dict[str, Mapping[BindingRename, AppliedCheck]] = {}
     for path, pairs in renames.items():
         edited = worktree_file(repo, path)
+        file = PurePosixPath(path)
+        if (isinstance(edited, MissingFile) and split_paths is not None and path in split_paths and path in original.paths
+                and file.suffix == ".rs" and file.stem not in approved_renames.ROOT_STEMS
+                and str(file.with_suffix("") / "mod.rs") not in original.paths):
+            before = original.text(path)
+            checks[path] = {pair: approved_renames.split_inline_module_check(
+                path, before, pair, lambda child: worktree_file(repo, child)) for pair in pairs}
+            continue
         if path not in original.paths or not isinstance(edited, bytes):
             unchecked = BindingProof({pair: NoAppliedCheck("rename") for pair in pairs}, {}, False, {})
             before = original.text(path) if path in original.paths else ""
@@ -1524,7 +1558,8 @@ def gate_source(ledger: style_ledger.Ledger, repo: Path, ticket_id: str, source_
     # Widened paths and recorded needs permit edits without the reference checks for outside files.
     outside = changed_files(repo) - allowed - set(origin.widened)
     bindings = binding_pairs(findings)
-    binding_checks = binding_worktree_checks(repo, bindings, origin.base)
+    binding_checks = binding_worktree_checks(
+        repo, bindings, origin.base, split_paths=frozenset(finding.path for finding in findings if finding.kind == "restructure"))
     inline_pairs = tuple(check.pair for checks in binding_checks.values()
                          for check in checks.values() if isinstance(check, AppliedInlineModuleRename))
     pairs = approved_rename_pairs(findings, inline_pairs=inline_pairs)
@@ -1583,7 +1618,7 @@ def gate_source(ledger: style_ledger.Ledger, repo: Path, ticket_id: str, source_
             reason = "not applied" if isinstance(check, RenameNotApplied) else "has no applied proof"
             refusals.append((finding.finding_id, f"{finding.before} -> {finding.after} {reason} in {finding.path}"))
         elif isinstance(check, AppliedInlineModuleRename):
-            if reference := remaining_inline_module_reference(repo, check.pair.old):
+            if reference := remaining_inline_module_reference(repo, finding.path, check):
                 refusals.append((finding.finding_id, f"{check.pair.old} still occurs in {reference}"))
     ledger.record_gate_rename_refusals(ticket_id, refusals)
     if refusals:

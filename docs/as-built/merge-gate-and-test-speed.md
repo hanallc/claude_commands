@@ -1326,6 +1326,8 @@ A group ID holds the claim second and the first row's commit. When that ID exist
 Run `take-bump` again to recover the arguments if dispatch stops.
 One worker holds the bump execution lock from input validation through completion.
 A refusal releases that worker's claim and returns the same request ID without approval.
+A held stop for the row's own input, such as an item mismatch at the merge, is a refusal while the commit is not on origin.
+A machine fault, or a stop after the push, keeps the claim for a retry.
 A failed run whose merge is on its destination branch completes the claim, so `take-bump` takes the next bump.
 The next promotion carries that merge to main.
 The queue refuses approval or migration for a checkpoint with a live bump claim.
@@ -1338,6 +1340,8 @@ A claim with no destination skips each destination with an unfinished group and 
 When every destination has an unfinished group, the claim refuses with the group to run first.
 `add` sends an urgent "merge line" notice to the merge unit that serves the destination of the row.
 When a group ends, each other merge unit with free rows gets the same notice. The unit of the ended group gets none.
+When a group publishes to the merge branch of a production, the merge unit of that production gets an urgent notice to run the CI and land of that branch.
+This notice has its own key, so it does not replace an unread notice about waiting rows.
 The calling merge unit gets no notice. A failed notice prints one line and does not stop the change.
 Before it takes the queue lock, the queue fetches each unit branch whose commit the merge checkout lacks.
 Each fetch has the configured git step deadline. A failed fetch refuses only that row.

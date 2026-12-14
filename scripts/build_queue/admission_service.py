@@ -68,6 +68,7 @@ from scripts.build_targets.execution_transport import ExecutionTransport, HanaGp
 from scripts.build_queue.admission_records import AdmissionWaitSnapshot, WaitHolder, reason_phrase
 from scripts.build_queue.system_clock import SystemClock as SystemClock
 from scripts.lint import memory_admit as gate
+from scripts.message.address import SESSION_PREFIX, STAFF_PREFIX
 from scripts.message.owner_role import OWNER_NOT_RECORDED
 from scripts.build_hold import override_guard
 from scripts.production import duty_alert, land_runs, staff
@@ -586,6 +587,17 @@ def send_admission_alert(recipient: str, message: str, *, once_key: str = "", ur
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
         print(f"memory admission: alert to {recipient} failed: {error}", file=sys.stderr)
     return False
+
+
+def run_owner_address(session: str) -> str:
+    """Address the session that started a run.
+
+    A staff member gets its staff address, so send.py takes the route of its family. A Codex worker's thread id is
+    not a Claude conversation, and a session address takes the Claude route. A session with no staff row keeps
+    the session address."""
+    members = records.queue_staff()
+    member = members.by_member_reference(session) if isinstance(members, staff.StaffSnapshot) else None
+    return f"{STAFF_PREFIX}{member.id}" if member is not None else f"{SESSION_PREFIX}{session}"
 
 
 def reading_alert_recipient() -> duty_alert.Recipient:
@@ -5557,9 +5569,13 @@ class AdmissionServer:
             message = (f"Build queue: your run {row_line_name(row)} has not asked the queue since {since}.\n"
                        "Its queue client stopped, so the run cannot start. The run keeps its place, "
                        "and the runs behind it start.\nCheck the run. If it hangs, end it.")
+
+            def notify(session: str = session, message: str = message, key: str = key) -> None:
+                # The staff read stays out of the admission pass.
+                _ = self.no_client_alert_send.send(run_owner_address(session), message, once_key=key)
+
             try:
-                thread = threading.Thread(target=self.no_client_alert_send.send, args=(f"session:{session}", message),
-                                          kwargs={"once_key": key}, name="admission-no-client-alert", daemon=True)
+                thread = threading.Thread(target=notify, name="admission-no-client-alert", daemon=True)
                 thread.start()
             except RuntimeError as error:
                 print(f"memory admission: cannot send the no-client notice: {error}", file=sys.stderr)

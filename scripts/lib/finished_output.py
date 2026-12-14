@@ -674,7 +674,7 @@ def remove_checked_entry(checked: removal_guard.CheckedEntry,
 def record_sweep_removal(target: str,
                          cause: Literal[
                              "budget take", "floor take", "abandoned session", "finished worktree", "copy release",
-                             "leftover part",
+                             "leftover part", "session clone target", "ended session folder",
                          ],
                          bytes_freed: int, extent: Literal["whole", "partial"], at: float) -> bool:
     """One build-log row per target take, including when stdout is discarded."""
@@ -1250,6 +1250,20 @@ def staff_home_output_use(path: Path, root: Path) -> str:
         return _authority_output_use((path.resolve(),), root.resolve())
     except (OSError, RuntimeError, ValueError) as error:
         return removal_guard.single_line(error)
+
+
+def user_process_uses(prefix: str) -> tmp_sweep.ProcessUsesKnown | str:
+    """Read this user's process paths under a prefix, or why the scan failed.
+
+    The rule is the /build rule: on Linux, a process that the scan cannot read does not count.
+    """
+    from scripts.lint import tmp_sweep
+
+    uses = tmp_sweep.removal_process_paths(prefix)
+    if failure := _build_process_scan_failure(uses, ignore_unreadable=True):
+        return removal_guard.single_line(failure)
+    assert isinstance(uses, tmp_sweep.ProcessUsesKnown)
+    return uses
 
 
 def _build_process_scan_failure(uses: tmp_sweep.ProcessUsesKnown | tmp_sweep.ProcessUsesUnavailable, *,
