@@ -816,9 +816,7 @@ def form_folder_use(path: Path, guard: removal_guard.RemovalGuard,
     if not process_paths_checked:
         root = path.resolve()
         paths = tmp_sweep.removal_process_paths(str(root))
-        containing = _containing_form(root, guard.root)
-        ignore_unreadable = containing is not None and not isinstance(containing[1], build_folders.BuildCopy)
-        if failure := _build_process_scan_failure(paths, keep_kernel_hidden=True, ignore_unreadable=ignore_unreadable):
+        if failure := _build_process_scan_failure(paths, ignore_unreadable=_containing_form(root, guard.root) is not None):
             return removal_guard.single_line(failure)
         assert isinstance(paths, tmp_sweep.ProcessUsesKnown)
         for name, pid, how in paths.paths:
@@ -1240,7 +1238,7 @@ def staff_home_output_use(path: Path, root: Path) -> str:
 
 
 def _build_process_scan_failure(uses: tmp_sweep.ProcessUsesKnown | tmp_sweep.ProcessUsesUnavailable, *,
-                                keep_kernel_hidden: bool = False, ignore_unreadable: bool = False) -> str:
+                                ignore_unreadable: bool) -> str:
     """Apply the unreadable process rule for this removal."""
     from scripts.lint import tmp_sweep
 
@@ -1251,7 +1249,7 @@ def _build_process_scan_failure(uses: tmp_sweep.ProcessUsesKnown | tmp_sweep.Pro
         return failure
     unreadable = {
         process.pid: f"{tmp_sweep.PROCESS_SCAN_INCOMPLETE}: pid {process.pid} ({process.comm}): the kernel denies access"
-        for process in (uses.kernel_hidden if keep_kernel_hidden else ())
+        for process in uses.kernel_hidden
     }
     if failure:
         for pid in (*uses.unreadable_cwd_pids, *uses.unreadable_process_pids):
@@ -1310,7 +1308,7 @@ def copy_removal_use(paths: tuple[Path, ...], root: Path, held: ExitStack, ignor
         prefix, ignored_self_fds=frozenset(descriptors),
         read_runner_uses=partial(_record_runner_use, owners, runner_uses, numbered_copies=True),
     )
-    if failure := _build_process_scan_failure(uses):
+    if failure := _build_process_scan_failure(uses, ignore_unreadable=True):
         return removal_guard.single_line(failure)
     assert isinstance(uses, tmp_sweep.ProcessUsesKnown)
     for name, pid, how in uses.paths:
@@ -1351,7 +1349,7 @@ def _record_runner_use(owners: TargetOwnerIndex, uses: dict[str, TargetUse], pro
 def unprotected_output_folders(paths: tuple[Path, ...], root: Path, *,
                                report_use: Collection[Path] = (),
                                report_checkouts: Mapping[Path, Path] | None = None,
-                               ignore_unreadable_for: Collection[Path] = (),
+                               ignore_unreadable: bool = False,
                                read_runner_uses: Callable[[str, int], None] | None = None) -> tuple[Path, ...]:
     """Keep staff home outputs and folders that a process uses.
 
@@ -1382,15 +1380,9 @@ def unprotected_output_folders(paths: tuple[Path, ...], root: Path, *,
         return ()
 
     uses = tmp_sweep.removal_process_paths(str(root) + os.sep, read_runner_uses=read_runner_uses)
-    strict = frozenset(candidates.values()).difference(ignore_unreadable_for)
-    if failure := _build_process_scan_failure(uses, keep_kernel_hidden=True, ignore_unreadable=not strict):
-        reason = removal_guard.single_line(failure)
-        if len(strict) == len(candidates) or _build_process_scan_failure(uses, ignore_unreadable=True):
-            print(f"kept, not listed: {root} ({reason})", file=sys.stderr)
-            return ()
-        for location, path in tuple(candidates.items()):
-            if path in strict:
-                print(f"kept, not listed: {candidates.pop(location)} ({reason})", file=sys.stderr)
+    if failure := _build_process_scan_failure(uses, ignore_unreadable=ignore_unreadable):
+        print(f"kept, not listed: {root} ({removal_guard.single_line(failure)})", file=sys.stderr)
+        return ()
     assert isinstance(uses, tmp_sweep.ProcessUsesKnown)
     for name, pid, how in uses.paths:
         location = Path(name)
@@ -1440,6 +1432,13 @@ def saved_copy_removals(units: Sequence[Path]) -> Iterator[build_folders.Numbere
                 yield record
 
 
+def _numbered_copy_directories() -> checkout_safety.ProcessDirectoriesRead | checkout_safety.ProcessDirectoriesUnreadable:
+    # On Linux the shared process scan already checks the working directories.
+    if sys.platform == "linux":
+        return checkout_safety.ProcessDirectoriesRead(())
+    return checkout_safety.process_directories()
+
+
 def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal_guard.ListMode,
                            cutoff: float, *, scope: SweepScope = ALL_SWEEP_FOLDERS,
                            on_assess: Callable[[Path], None] = ignore_sweep_path,
@@ -1451,7 +1450,7 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
     A numbered copy that fails a check gets a "kept" line. With remove_copies, a copy that passes is listed for
     removal only; it gets no manual row.
     """
-    read_directories = cache(checkout_safety.process_directories)
+    read_directories = cache(_numbered_copy_directories)
 
     def keeps_checkout(path: Path, locations: tuple[Path, ...]) -> bool:
         try:
@@ -1504,10 +1503,9 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
 
     copy_locations = {location: path for path, locations in saved.items() for location in locations}
     copy_locations.update((path, path) for path in old if isinstance(expiry_candidates[path], build_folders.BuildCopy))
-    build_outputs = {*finished, *(path for path in old if path not in copy_locations)}
     unused = frozenset(unprotected_output_folders(
         (*old, *finished, *sorted(saved_locations)), root, report_use=frozenset(finished),
-        report_checkouts=copy_locations, ignore_unreadable_for=build_outputs,
+        report_checkouts=copy_locations, ignore_unreadable=True,
         read_runner_uses=partial(_record_runner_use, owners, runner_uses) if finished else None,
     ))
     copy_paths: set[Path] = set()
@@ -1593,7 +1591,7 @@ def check_numbered_checkout(path: Path, location: Path,
     So a staged checkout gets only the process check. A saved removal with no started delete gets every check:
     the hand command and the unit release save a removal with no Git check.
     """
-    read = read_directories or checkout_safety.process_directories
+    read = read_directories or _numbered_copy_directories
     if delete_started:
         reason = checkout_safety.checkout_use_reason(location, read_directories=read)
     else:
