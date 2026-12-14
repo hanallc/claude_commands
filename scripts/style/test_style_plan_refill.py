@@ -5,9 +5,13 @@ from __future__ import annotations
 from scripts.style.ledger_test_support import ticket_owner_id
 
 import io
+import sqlite3
+import subprocess
+import traceback
 import unittest
-from contextlib import redirect_stdout
-from typing import final
+from contextlib import closing, redirect_stdout
+from pathlib import Path
+from typing import cast, final
 from unittest import mock
 
 
@@ -15,6 +19,8 @@ from scripts.style import style_plan
 from scripts.style import style_proposals
 
 from scripts.lib import berth_board
+from scripts.style import rules
+from scripts.style.unit_plans import AllCrates
 from scripts.style import style_ledger
 
 from scripts.production import staff
@@ -24,6 +30,89 @@ from scripts.style.style_plan_test_support import StylePlanFixture
 
 @final
 class StylePlanTests(StylePlanFixture):
+    def test_rule_change_replaces_a_held_file_ticket_before_resume(self) -> None:
+        read = self.rule("read")
+        self.sync()
+        _ = self.held_proposal(read, self.sources[0])
+        ledger = self.ledger()
+        ledger.ticket_add("1", ticket_owner_id("names"), "read", "names", "crates/alpha", [self.sources[0]], [read])
+        ledger.ticket_assign("1", "demo-style-names")
+        rule_file = self.rule_dir / "read.md"
+        _ = rule_file.write_text(rule_file.read_text() + "Changed body.\n")
+        # No source edit: the old open-proposal shortcut must not hide this cell.
+        for path in self.sources[1:]:
+            self.record(read, path, self.tip)
+        result, output, errors = self.run_next()
+        self.assertEqual(result, 0, output + errors)
+        self.assertNotIn("resumed 1", output)
+        with closing(sqlite3.connect(ledger.database)) as connection:
+            self.assertEqual(connection.execute("SELECT state FROM tickets WHERE id='1'").fetchone(), ("dropped",))
+        self.assertIsInstance(ledger.held_findings(style_ledger.AllHeldFindings())[0].state, style_ledger.Withdrawn)
+        self.assertEqual(ledger.ticket_open(ticket_owner_id("names"))[0]["files"], [self.sources[0]])
+
+    def test_planner_reuses_its_catalog_snapshot_and_refreshes_after_writes(self) -> None:
+        _ = self.rule("read")
+        self.sync()
+        with self.ledger() as ledger, ledger.finding_reads():
+            context = style_plan.RefillContext(ledger)
+            definitions = {rule.rule_id: rule for rule in rules.load_rules(self.repo)}
+            cells = tuple(ledger.cells())
+            # The coverage read commits its cells when it ends; the selection does not hold them.
+            self.assertEqual(ledger._refill_write_batches[-1].operations, [])  # pyright: ignore[reportPrivateUsage]
+            with closing(sqlite3.connect(ledger.database)) as connection:
+                self.assertGreater(cast(tuple[int], connection.execute("SELECT COUNT(*) FROM refill_cells").fetchone())[0], 0)
+            busy = style_plan.BusyFiles(self.board(), frozenset())
+            scopes: dict[rules.Family, AllCrates] = {"names": AllCrates()}
+            base = self.base()
+            with (mock.patch.object(ledger, "_held_rows", wraps=ledger._held_rows) as rows,  # pyright: ignore[reportPrivateUsage]
+                  mock.patch.object(style_plan, "source_line_counts", wraps=style_plan.source_line_counts) as lengths):
+                first = style_plan.ranked_candidates(
+                    self.repo, ledger, busy, ("names",), AllCrates(), scopes, base, frozenset(),
+                    definitions, cells, context=context)
+                self.assertTrue(first)
+                self.assertEqual(rows.call_count, 1)
+                reads = lengths.call_count
+                self.assertGreater(reads, 0)
+                second = style_plan.ranked_candidates(
+                    self.repo, ledger, busy, ("names",), AllCrates(), scopes, base, frozenset(),
+                    definitions, cells, context=context)
+                self.assertEqual(second, first)
+                self.assertEqual((rows.call_count, lengths.call_count), (1, reads))
+                definition = next(iter(definitions.values()))
+                finding = ledger.hold(definition.rule_id, self.sources[0], 1, "pub fn alpha() {}", "rename",
+                                      "alpha", "better_alpha", definition.blob, "outside")
+                before = sum(not call.args for call in rows.call_args_list)
+                _ = style_plan.ranked_candidates(
+                    self.repo, ledger, busy, ("names",), AllCrates(), scopes, base, frozenset(),
+                    definitions, cells, context=context)
+                self.assertEqual(sum(not call.args for call in rows.call_args_list), before + 1)
+                self.assertGreater(lengths.call_count, reads)
+                self.assertIn(finding, context.held[(definition.rule_id, self.sources[0])])
+                # An external commit also starts a new observation.
+                with closing(sqlite3.connect(ledger.database)) as connection, connection:
+                    _ = connection.execute("UPDATE held_findings SET state='waived' WHERE finding_id=?",
+                                           (finding.finding_id,))
+                before = sum(not call.args for call in rows.call_args_list)
+                _ = style_plan.ranked_candidates(
+                    self.repo, ledger, busy, ("names",), AllCrates(), scopes, base, frozenset(),
+                    definitions, cells, context=context)
+                self.assertEqual(sum(not call.args for call in rows.call_args_list), before + 1)
+                self.assertNotIn((definition.rule_id, self.sources[0]), context.held)
+            counts = ledger.line_counts(self.tip, self.sources)
+            with mock.patch.object(subprocess, "run", side_effect=AssertionError("unexpected Git process")):
+                self.assertEqual(ledger.line_counts(self.tip, self.sources), counts)
+            with closing(sqlite3.connect(ledger.database)) as connection:
+                self.assertGreater(cast(tuple[int], connection.execute("SELECT COUNT(*) FROM refill_objects").fetchone())[0], 0)
+        load = rules.load_rules
+
+        def shared_catalog(repo: Path | None) -> tuple[rules.Rule, ...]:
+            self.assertNotIn("_refill_cells", [frame.name for frame in traceback.extract_stack()])
+            return load(repo)
+
+        with mock.patch.object(rules, "load_rules", side_effect=shared_catalog):
+            result, output, errors = self.run_next()
+        self.assertEqual(result, 0, output + errors)
+
     def test_repair_first_does_not_read_the_board_or_change_the_plan(self) -> None:
         text = self.plan.read_text() + "\n### Phase 3 — repair round 1 · status: todo\nFix a review finding.\n"
         _ = self.plan.write_text(text)
