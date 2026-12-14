@@ -893,50 +893,26 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             {'region': region, 'read_at': int(self.now), 'standard_vcpus': '16', 'gpu_vcpus': '0'}]})
         with self.book.transaction() as state:
             state.observations.clear()
-        check = ledger.GateSpendingReader.gate_booking_refusal
-        writes: list[float] = []
-        started = threading.Event()
-        ready = threading.Event()
+        input_versions = ledger.CostLedger.gate_start_inputs
+        lock_states: list[LockAvailability] = []
 
-        def write_during_check(reader: ledger.GateSpendingReader, snapshot: ledger.GateSpendingSnapshot,
-                               settings_path: Path, request: ledger.GateReservation, *,
-                               ledger_locked: bool) -> str:
-            # Write directly to test an append outside the lock protocol.
-            row: dict[str, object] = {'time': self.now, 'result': 'launched', 'attempt': f'other-{len(writes)}'}
-            store.append_line(directory / 'cloud-gate-launches.jsonl', row)
-            writes.append(self.now)
-            return check(reader, snapshot, settings_path, request, ledger_locked=ledger_locked)
-
-        def append_peer() -> LockAvailability:
-            self.assertTrue(started.wait(WATCHDOG_RESULT_TIMEOUT_SECS))
+        def check_versions(book: ledger.CostLedger, settings_path: Path) -> ledger._GateStartInputs:  # pyright: ignore[reportPrivateUsage]
             access = probe_existing_exclusive(directory / ledger.LAUNCH_JOURNAL_LOCK)
+            lock_states.append(access)
             if access is LockAvailability.HELD:
-                ready.set()
-            row: dict[str, object] = {'time': self.now, 'result': 'finished', 'attempt': 'peer'}
-            cloud_gate.append_launch(directory, row, gate_job=GATE_JOB_NOT_RECORDED)
-            ready.set()
-            return access
-
-        def check_with_peer(*args: object, **kwargs: object) -> str:
-            started.set()
-            self.assertTrue(ready.wait(WATCHDOG_RESULT_TIMEOUT_SECS))
-            return check(*args, **kwargs)  # pyright: ignore[reportArgumentType]
+                row = {'time': self.now, 'result': 'finished', 'attempt': 'peer'}
+                store.append_line(book.launch_history_path, row)
+            return input_versions(book, settings_path)
 
         with (mock.patch.object(target_config, 'ssh_target_state_directory', return_value=directory),
               mock.patch.object(gate_availability, 'account_settings_path', return_value=self.settings),
               mock.patch.object(time, 'time', side_effect=lambda: self.now),
               mock.patch.object(cloud_gate, 'AwsCli', side_effect=AssertionError('Availability uses local files'))):
             self.assertIsInstance(gate_availability.availability(), gate_availability.Available)
-            with mock.patch.object(ledger.GateSpendingReader, 'gate_booking_refusal', write_during_check):
-                for _ in range(3):
-                    self.assertEqual(gate_availability.availability(),
-                                     placement.EvidenceNeeded('Cost files changed during the spending check'))
-            self.assertEqual(len(writes), 3)
-            with ThreadPoolExecutor(max_workers=1) as executor:
-                write = executor.submit(append_peer)
-                with mock.patch.object(ledger.GateSpendingReader, 'gate_booking_refusal', check_with_peer):
-                    self.assertIsInstance(gate_availability.availability(), gate_availability.Available)
-                self.assertIs(write.result(WATCHDOG_RESULT_TIMEOUT_SECS), LockAvailability.HELD)
+            with mock.patch.object(ledger.CostLedger, 'gate_start_inputs', check_versions):
+                self.assertEqual(gate_availability.availability(),
+                                 placement.EvidenceNeeded('Cost files changed during the spending check'))
+            self.assertEqual(lock_states, [LockAvailability.AVAILABLE, LockAvailability.HELD])
             self.assertIsInstance(gate_availability.availability(), gate_availability.Available)
             numeric_settings(self.settings, {'daily_limit_usd': '0.01'})
             self.assertIn('daily_limit', self.unavailable_reason())
