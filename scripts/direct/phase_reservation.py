@@ -2633,10 +2633,13 @@ def _claim_retry_recovery(root: Path, key: str, retry: list[str], status: str, d
                     edges.append(f"Edge {edge} joins holder {holder} and reservation {reservation}.")
             if edges:
                 command = shlex.join([*retry[:-1], "--replace", "--json"])
-                return f" {' '.join(edges)} If the earlier order must change, run `{prefix}{command}`."
+                return (f" Tell your showrunner. Run this only on its word: `{prefix}{command}`."
+                        + " Use this command only if the earlier order must change."
+                        + f" {' '.join(edges)}")
     if status == "ordering_cycle":
         repair = "cargo-berth init --repair-ordering-cycle --json"
-        return (f" If the ledger already contains this cycle, run `{prefix}{repair}`."
+        return (f" Tell your showrunner. Run this only on its word: `{prefix}{repair}`."
+                + " Use this command only if the ledger already contains this cycle."
                 + " If the ledger is acyclic, agree on a different order with the holders.")
     if status == "reservation_limit_reached":
         return _claim_limit_recovery(root, key, held, prefix)

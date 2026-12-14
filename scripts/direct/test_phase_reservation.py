@@ -317,8 +317,10 @@ class WorktreeAttributionTests(unittest.TestCase):
                     {"holder": holder, "edge_id": edge, "reservation_id": owned}]}}}
         code, error, retry = self.claim_after_default_answer([holder], response, exit_code=1)
         self.assertEqual(code, 1)
+        command = f"{retry.removesuffix(' --json')} --replace --json"
+        self.assertIn(f"Overlapping holders are {holder}. Tell your showrunner. Run this only on its word: `{command}`.",
+                      error)
         self.assertIn(f"Edge {edge} joins holder {holder} and reservation {owned}.", error)
-        self.assertIn(f"`{retry.removesuffix(' --json')} --replace --json`", error)
         self.assertNotIn(f"`{retry}`", error)
 
     def test_claim_cycle_preserves_the_engine_path_and_names_the_ledger_repair(self) -> None:
@@ -330,9 +332,11 @@ class WorktreeAttributionTests(unittest.TestCase):
         code, error, retry = self.claim_after_default_answer([holder], response, exit_code=3)
         self.assertEqual(code, 1)
         self.assertIn(message, error)
-        self.assertIn(f"Overlapping holders are {holder}.", error)
-        self.assertIn("If the ledger already contains this cycle", error)
-        self.assertIn("cargo-berth init --repair-ordering-cycle --json", error)
+        prefix = retry.partition(" cargo-berth claim ")[0]
+        command = f"{prefix} cargo-berth init --repair-ordering-cycle --json"
+        self.assertIn(f"Overlapping holders are {holder}. Tell your showrunner. Run this only on its word: `{command}`.",
+                      error)
+        self.assertIn("Use this command only if the ledger already contains this cycle.", error)
         self.assertNotIn(retry, error)
 
     def test_claim_reservation_limit_names_own_live_reservations_and_release_command(self) -> None:
