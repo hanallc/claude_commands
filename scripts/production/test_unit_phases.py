@@ -34,7 +34,7 @@ from scripts.message import send as message_send
 from scripts.production import showrunners
 from scripts.production import unit_lookup
 from scripts.production import session_staff, unit_config
-from scripts.production import checkpoint_store
+from scripts.production import checkpoint_store, stranded_checkpoints
 from scripts.production import waits_on
 from scripts.astra import astra_work
 from scripts.herdr import herdr, worker_panes
@@ -1331,28 +1331,67 @@ class UnitPhasesTests(unittest.TestCase):
 
     def test_board_lists_only_overdue_checkpoints_outside_the_merge_line(self) -> None:
         member = self.member("devtools")
-        snapshot = staff.StaffSnapshot((member,))
         now = datetime(2026, 11, 15, 18, tzinfo=UTC).timestamp()
         base = self.repository()
         carried = commit_repository(self.root, "Carried checkpoint", allow_empty=True)
         tip = commit_repository(self.root, "Merge line tip", allow_empty=True)
         _ = self.git("switch", "-qc", "separate-checkpoint", base)
         commit = commit_repository(self.root, "Separate checkpoint", allow_empty=True)
+        _ = self.git("switch", "-q", "main")
+        integration = self.root / "integration"
+        _ = self.git("worktree", "add", "-b", "integration", str(integration), tip)
+        doc = self.root / "production.md"
+        _ = doc.write_text(f"- **Merge checkout:** `{integration}`\n")
+        owner_id = staff.StaffId("merge-owner")
+        owner = staff.StaffRow(owner_id, "showrunner", "merge-owner", staff.StaffRoot(), current_session=owner_id,
+                               doc=staff.LiveDoc("natedev", doc))
+        snapshot = staff.StaffSnapshot((member, owner))
         pending = checkpoint_store.Checkpoint(member.id, "6", commit, now - 600, self.root, "first")
         reported = pending._replace(phase="7", event_id="second", reported=now - 120)
         fresh = pending._replace(phase="8", time=now - 300, event_id="fresh")
         queued = pending._replace(phase="9", commit=carried, event_id="queued")
         gate = self.root / "gate"
         gate.mkdir()
-        _ = (gate / "land_queue.json").write_text(json.dumps([{"commits": [tip]}]))
+        _ = (gate / "land_queue.json").write_text(json.dumps([{"destination": owner.name, "commits": [tip]}]))
         with (patch.dict(os.environ, {"GATE_STATE_DIR": str(gate)}),
-              patch.object(conf, "read", return_value=Mock(number=Mock(return_value=5)))):
+              patch.object(conf, "read", return_value=Mock(number=Mock(return_value=5))),
+              patch.object(subprocess, "run", wraps=subprocess.run) as git):
             lines = unit_phases.orphan_checkpoint_lines([fresh, queued, pending, reported], snapshot,
                                                        now=now, zone=ZoneInfo("UTC"))
+        self.assertTrue(git.call_args_list)
+        self.assertTrue(all(cast(float, call.kwargs["timeout"]) > 0 for call in git.call_args_list))
         self.assertEqual(lines, [
             f"devtools phase 6: checkpoint {commit[:9]} at 17:50; report pending",
             f"devtools phase 7: checkpoint {commit[:9]} at 17:50; reported 17:58",
         ])
+
+    def test_board_reports_the_repository_when_a_checkpoint_git_read_times_out(self) -> None:
+        now = datetime(2026, 11, 15, 18, tzinfo=UTC).timestamp()
+        commit = self.repository()
+        record = checkpoint_store.Checkpoint("unit", "6", commit, now - 600, self.root, "first")
+        with (patch.object(conf, "read", return_value=Mock(number=Mock(return_value=5))),
+              patch.object(stranded_checkpoints, "git_check_seconds", return_value=2),
+              patch.object(stranded_checkpoints, "merge_rows", return_value=stranded_checkpoints.MergeLine([])),
+              patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("git", 2)) as git,
+              session_staff.anomalies() as anomalies):
+            self.assertEqual(unit_phases.orphan_checkpoint_lines([record], staff.StaffSnapshot(()),
+                                                                 now=now, zone=ZoneInfo("UTC")), [])
+        self.assertGreater(cast(float, git.call_args.kwargs["timeout"]), 0)
+        self.assertLessEqual(cast(float, git.call_args.kwargs["timeout"]), 2)
+        self.assertTrue(any(f"{self.root}: Git cat-file exceeded its deadline" in line for line in anomalies))
+
+    def test_board_requires_the_repository_and_commit_for_a_pending_notice(self) -> None:
+        now = datetime(2026, 11, 15, 18, tzinfo=UTC).timestamp()
+        commit = self.repository()
+        valid = checkpoint_store.Checkpoint("unit", "6", commit, now - 600, self.root, "first")
+        missing_repository = valid._replace(phase="7", repository=self.root / "missing")
+        missing_commit = valid._replace(phase="8", commit="1" * 40)
+        with (patch.object(conf, "read", return_value=Mock(number=Mock(return_value=5))),
+              patch.object(stranded_checkpoints, "merge_rows", return_value=stranded_checkpoints.MergeLine([])),
+              session_staff.anomalies()):
+            lines = unit_phases.orphan_checkpoint_lines([missing_repository, missing_commit, valid],
+                                                       staff.StaffSnapshot(()), now=now, zone=ZoneInfo("UTC"))
+        self.assertEqual(lines, [f"unit phase 6: checkpoint {commit[:9]} at 17:50; report pending"])
 
     def test_finished_checkpoints_remain_visible_until_they_merge(self) -> None:
         member = self.member("finished")

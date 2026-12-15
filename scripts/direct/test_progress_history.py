@@ -3031,6 +3031,9 @@ print('two homes isolated; recorder lock retained; caller restored')
     def test_seed_restores_a_checkpoint_after_a_void_cannot_read_its_older_ledger(self) -> None:
         run = self.covered_wait_phase("checkpoint-unreadable-history", unit_owned=True)
         directory = self.root / "stall-watch"
+        _ = self.fixture_commit("Main")
+        for args in (("branch", "main"), ("remote", "add", "origin", ".")):
+            _ = subprocess.run(["git", "-C", str(self.working_dir), *args], check=True, capture_output=True)
         commit = self.fixture_commit("Repeated checkpoint")
         latest = self.run_command("checkpoint", "--session-dir", str(run), "--phase", "6",
                                   "--commit", commit, at=1040)

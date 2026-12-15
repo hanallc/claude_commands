@@ -1636,7 +1636,10 @@ The watcher groups checkpoints by their unit's current showrunner.
 For a retired unit or a unit without a showrunner, it sends the notice to each showrunner that matches the repository.
 If the watcher finds no match, it prints a diagnostic.
 The board lists overdue local checkpoints without a unit showrunner when the merge line does not carry them.
-It shows their report status and does not fetch main.
+It verifies the repository and commit before it shows a pending report.
+It uses the Send check timeout for Git reads.
+It names the repository if a Git read times out.
+It shows recorded report times without a fetch.
 It sends one group per showrunner per tick.
 The watcher rotates the first showrunner and bounds each attempt with the configured Send timeout.
 The existing `director_batch_bytes` limit sets the message size.
@@ -1655,12 +1658,16 @@ Run the seed command on natedev to recover files from its local histories.
 ~/.claude/scripts/lib/py ~/.claude/scripts/production/stranded_checkpoints.py seed
 ```
 
-The command reads local run histories and checks the branch that holds each commit.
+The command reads local run histories to find repositories.
 It fetches and prunes the origin branches once per repository.
+It skips a repository if it cannot resolve the fetched `origin/main` commit.
+It uses the Send delivery timeout for fetches and the Send check timeout for other Git commands.
+It reads the run histories again after the fetches.
 It creates a missing file only if the commit is outside main and a live branch holds it.
-A live branch is a current origin branch or a local branch checked out by an active unit on natedev.
+A live branch is a current origin branch or a branch in a verified checkout of an active unit on natedev.
+The seed checks the unit worktree and its registered phase worktrees.
 The command skips commits without a live branch.
-It excludes voided checkpoints and checkpoints at or before a phase drop.
+It checks for voids and phase drops again under the checkpoint lock before it creates files.
 It preserves existing files and their report times.
 It prints one count for checkpoints with missing or removed worktrees.
 It prints the number of files it creates.

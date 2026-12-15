@@ -17,10 +17,10 @@ from scripts.direct import pass_record as pass_recorder
 
 import hashlib
 import json
-import math
 import sys
 import subprocess
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from pathlib import Path
@@ -33,7 +33,10 @@ from enum import Enum
 
 from scripts.production import census, live_units
 from scripts.production import session_staff, showrunners, staff, staff_sources, unit_lookup
-from scripts.production.production_doc import Refusal, production_field, read_production
+from scripts.production.production_doc import (
+    FieldPresent, Refusal, cell_value, optional_field, production_field, read_production,
+)
+from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 from scripts.agents import remote
 from scripts.lib import conf, git_files
 from scripts.lib.user_zone import user_zone
@@ -1876,6 +1879,28 @@ def send_anomalies(lines: tuple[str, ...]) -> None:
         print(f"anomaly: could not send unit anomalies: {' '.join(str(error).splitlines())}")
 
 
+def checkpoint_merge_checkout(name: str, snapshot: staff.StaffSnapshot) -> Path:
+    row = staff.showrunner_owner(name, snapshot)
+    if not isinstance(row.doc, (staff.LiveDoc, staff.WrappedDoc)):
+        raise Refusal(f"{name}: no production document")
+    doc = row.doc.path.resolve(strict=True)
+    declared = optional_field(doc.read_text(encoding="utf-8").splitlines(), MERGE_CHECKOUT_FIELD)
+    main = git_files.locate(doc.parent)
+    checkout = main
+    if isinstance(declared, FieldPresent):
+        path = Path(cell_value(declared.text))
+        if not path.is_absolute():
+            raise Refusal(f"{doc}: the merge checkout must be an absolute path")
+        checkout = git_files.at(resolve_saved_path(path))
+        if main.git_dir != main.common_dir or git_files.head(main) != git_files.OnBranch("main"):
+            raise Refusal(f"{main.toplevel}: expected the main checkout on main")
+        if checkout.common_dir != main.common_dir:
+            raise Refusal(f"{path}: expected a worktree of {main.toplevel}")
+    if not isinstance(git_files.head(checkout), git_files.OnBranch):
+        raise Refusal(f"{checkout.toplevel}: the Git checkout has a detached HEAD")
+    return checkout.toplevel
+
+
 def orphan_checkpoint_lines(checkpoints: Sequence[checkpoint_store.Checkpoint], snapshot: staff.StaffSnapshot,
                             *, now: float, zone: ZoneInfo) -> list[str]:
     unassigned: list[tuple[checkpoint_store.Checkpoint, str]] = []
@@ -1891,6 +1916,7 @@ def orphan_checkpoint_lines(checkpoints: Sequence[checkpoint_store.Checkpoint], 
                    if stranded_checkpoints.overdue(checkpoint, now, stall_minutes)]
         if not overdue:
             return []
+        git_seconds = stranded_checkpoints.git_check_seconds()
         line = stranded_checkpoints.merge_rows()
     except (*checkpoint_store.CHECKPOINT_ERRORS, TypeError) as error:
         session_staff.report_anomaly(f"checkpoint merge evidence: {error}")
@@ -1898,15 +1924,19 @@ def orphan_checkpoint_lines(checkpoints: Sequence[checkpoint_store.Checkpoint], 
     if line.rows is None or line.unknown_land:
         return []
     evidence = stranded_checkpoints.MergeEvidence(
-        line.rows, line.deferred_repositories,
-        lambda name: resolve_saved_path(read_production(name, record=snapshot).checkout), session_staff.report_anomaly)
+        line.rows, line.deferred_repositories, lambda name: checkpoint_merge_checkout(name, snapshot),
+        session_staff.report_anomaly)
     lines: list[str] = []
     for checkpoint, name in overdue:
         try:
             repository = resolve_saved_path(checkpoint.repository)
-            if evidence.deferred(repository, math.inf) or evidence.carried(repository, checkpoint.commit, math.inf):
+            deadline = time.monotonic() + git_seconds
+            if evidence.deferred(repository, deadline) or evidence.carried(repository, checkpoint.commit, deadline):
                 continue
-        except stranded_checkpoints.CheckpointScopeUnavailable:
+            if checkpoint.reported is None:
+                stranded_checkpoints.require_checkpoint_commit(repository, checkpoint.commit, deadline)
+        except stranded_checkpoints.CheckpointScopeUnavailable as error:
+            session_staff.report_anomaly(f"{checkpoint.repository}: {error}")
             return []
         except (*checkpoint_store.CHECKPOINT_ERRORS, RuntimeError, TypeError) as error:
             session_staff.report_anomaly(f"{name} phase {checkpoint.phase}: {error}")

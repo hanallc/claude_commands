@@ -898,7 +898,8 @@ runpy.run_path(str(script), run_name='__main__')
 
     def checkpoint_send_settings(self, *, batch_bytes: int = 32768, timeout: int = 40) -> None:
         _ = (self.root / "send.conf").write_text(
-            f"# whole: 1..1048576\ndirector_batch_bytes={batch_bytes}\n# range: 0.001..\ndelivery_timeout={timeout}\n")
+            f"# whole: 1..1048576\ndirector_batch_bytes={batch_bytes}\n"
+            + f"# range: 0.001..\ndelivery_timeout={timeout}\n# range: 0.001..\ncheck_timeout=20\n")
 
     def test_checkpoint_fetches_only_when_ready_and_sends_one_group(self) -> None:
         self.configure({"showrunner": ["unit-one"]}, stall_minutes=10)

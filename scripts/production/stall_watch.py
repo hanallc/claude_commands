@@ -1640,7 +1640,6 @@ def checkpoint_deliveries(now: float, stall_minutes: float, *, deadline: float) 
     closures: list[checkpoint_store.Checkpoint] = []
     scope_unavailable = False
     per_record_seconds = (deadline - time.monotonic()) / 2
-    main_ref = "refs/remotes/origin/main"
     for record in work:
         began = time.monotonic()
         if began >= deadline:
@@ -1654,15 +1653,14 @@ def checkpoint_deliveries(now: float, stall_minutes: float, *, deadline: float) 
                 continue
             carried = record.reported is None and evidence.carried(repo, commit, record_deadline)
             if record.reported is None and not carried:
-                if not stranded_checkpoints.known_tips(repo, (commit,), record_deadline):
-                    raise ValueError(f"{repo}: missing checkpoint {commit}")
+                stranded_checkpoints.require_checkpoint_commit(repo, commit, record_deadline)
                 if repo not in fetched:
                     fetched[repo] = False
                     stranded_checkpoints.refresh_main(repo, record_deadline)
                     fetched[repo] = True
                 if not fetched[repo]:
                     continue
-            on_main = stranded_checkpoints.contains(repo, commit, main_ref, record_deadline)
+            on_main = stranded_checkpoints.contains(repo, commit, stranded_checkpoints.MAIN_REF, record_deadline)
             # Unknown repository scope prevents closure. Main proves ancestry.
             if queue and on_main and record.reported is not None:
                 _ = evidence.carried(repo, commit, record_deadline, on_main=True)
