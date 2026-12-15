@@ -6496,8 +6496,9 @@ class QueueExplanationTests(MemoryQueueFixture):
         assert isinstance(head, admission_records.HeadExplanation)
         self.assertEqual(head.cause, held)
         status = cast(admission_records.HeadAdmissionStatus, reading.view.waiting[0].reason)
+        # The line names the step in the slot, so the wait explains itself live (List 2862).
         self.assertEqual(admission_records.head_wait_text(status, ZoneInfo("UTC")),
-                         "head: waiting for the GPU test slot (1 of 1 in use)")
+                         "head: waiting for the GPU test slot (1 of 1 in use: run 100 nextest)")
         released = replace(roomy, reservations=(), running=())
         self.assertEqual(gate.admission_pass(released, roomy.now, policy=gpu).rows[0].decision.state, "admit")
         for name, policy in (("no GPU repository", replace(gpu, gpu_tests=admission_records.NO_GPU_TESTS)),
@@ -6530,8 +6531,11 @@ class QueueExplanationTests(MemoryQueueFixture):
             repository_runs=admission_records.RepositoryRunLimits({f"natedev.{repo}": 2}, "natemerge"))
         rows = gate.admission_pass(inputs, inputs.now, policy).rows
         self.assertEqual([row.decision.state for row in rows], ["hold", "admit"])
-        self.assertEqual(cast(admission_records.HeadAdmissionStatus, rows[0].reason).cause,
-                         admission_records.RunLimitWait(2, 2, repo, "natedev"))
+        cause = cast(admission_records.HeadAdmissionStatus, rows[0].reason).cause
+        self.assertEqual(cause, admission_records.RunLimitWait(2, 2, repo, "natedev"))
+        # The wait names each run that counts against the limit (List 2862).
+        assert isinstance(cause, admission_records.RunLimitWait)
+        self.assertEqual(cause.holders, ("run 100 gate", "run 200 test-affected"))
 
         local, other = inputs.reservations
         for machine in ("mac", "aws"):
@@ -6706,6 +6710,11 @@ class QueueExplanationTests(MemoryQueueFixture):
         assert isinstance(prep.reason, admission_records.HeadAdmissionStatus)
         self.assertIsInstance(prep.reason.cause, placement.CargoFolderWait)
         self.assertIsInstance(prep.admission, gate.NotAdmitted)
+        # The folder wait names the step that holds the folder (List 2862).
+        named = replace(inputs, cargo_folder_holders={str(folder.path): ("p45-merge nextest",)})
+        held = gate.admission_pass(named, named.now, admission_policy_fixture()).rows[0].reason
+        assert isinstance(held, admission_records.HeadAdmissionStatus) and isinstance(held.cause, placement.CargoFolderWait)
+        self.assertEqual(held.cause.holders, ("p45-merge nextest",))
         self.assertIsInstance(following.admission, gate.ProposedAdmission)
 
     def test_rows_behind_a_pending_remote_start_use_the_room_left_after_its_need(self) -> None:

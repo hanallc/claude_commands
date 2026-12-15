@@ -360,6 +360,18 @@ class MergeRecordTests(unittest.TestCase):
                                + "Ask the item's team for check steps | The change in the summary above | item L12 | "
                                + change_review.RECORD_CELL)
 
+    def test_count_and_add_entries_name_the_same_unrecorded_change(self) -> None:
+        """List 2607: a delivery with no record needs an entry only for a visible change; both tools use one rule."""
+        _, quiet = self.unit_merge("docs for List 12\n\nChange-Review: none — documents only", phase="l12")
+        _, shown = self.unit_merge("work for List 13\n\nChange-Review: A new card | open the page | the card",
+                                   phase="l13")
+        result = merge_records.count(self.repo, "2000-01-01", branch="main", published=set())
+        named = {delivery.commit: merge_records.unchecked(self.repo, delivery, set()) for delivery in result.missing}
+        self.assertEqual(named, {quiet: (), shown: ("L13",)})
+        self.assertEqual([(record.item, record.merge) for record in merge_records._unrecorded(self.repo, "2000-01-01", "main")],  # pyright: ignore[reportPrivateUsage]
+                         [("L13", shown)])
+        self.assertEqual(merge_records.unchecked(self.repo, result.missing[-1], {("L13", shown[:change_review.SHORT])}), ())
+
     def test_a_row_with_the_earlier_check_words_stays_a_row_that_a_merge_added(self) -> None:
         """List 2607: the rows added before Dec 10 keep their words and still count as added by the merge."""
         self.assertTrue(change_review.record_entry("Read the merged commits; the merge gave no check steps. You see: x",

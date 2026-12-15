@@ -1,4 +1,3 @@
-#!/usr/bin/env -S ${HOME}/.claude/scripts/lib/py
 """The session root in the one unused-folder sweep (List 2828, bob's rule set m2196).
 
 A session folder is <session root>/<folder> (scripts/lib/session_folder.py). The sweep does not read a dot name,
@@ -21,42 +20,30 @@ and its last use is older than folders.unused_days. The last use is the newest m
 stamp (finished_output.form_last_used, as on /build). No rule reads ctime. Large files and other output stay.
 
 Session rows stay report rows until the session proof record exists, as the Mac rows wait for the macOS
-sandbox proof. Run `session_sweep.py prove <list> <list> <list>` after the tests are on main and testcut
-passed three report runs in a row; the record names those three removal lists. With the record and
+sandbox proof (scripts/lib/removal_proof.py). Run `removal_proof.py prove session <list> <list> <list>` after the
+tests are on main and testcut passed three report runs in a row. With the record and
 removal.mode=remove, removal holds the folder lock, checks each rule again, and removes through
 removal_guard.check_session.
 """
 from __future__ import annotations
-try:
-    with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
-except FileNotFoundError:
-    pass
 
-import argparse
-import json
 import os
-import re
 import stat
 import subprocess
-import sys
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import cast
 
-from scripts.lib import cargo_output, conf, finished_output, removal_guard, session_folder
-from scripts.lib.atomic_file import write_bytes_atomic
+from scripts.lib import conf, finished_output, removal_guard, removal_proof, session_folder
 from scripts.lint import tmp_sweep
 from scripts.message import session_records
 from scripts.production import staff
 
-SESSION_PROOF = "session-removal-proof.json"
-PROOF_RUNS = 3
-LIST_NAME = re.compile(r"[a-z]+-[0-9a-f]+\.jsonl")
 ENDED_REASON = "ended session folder"
 TARGET_REASON = "old session clone target"
+SESSION_RULE = removal_proof.RemovalProof("session", "session-removal-proof.json", frozenset({ENDED_REASON, TARGET_REASON}))
 RECENT = "it was written within folders.unused_days"
 CARGO_TAG = "CACHEDIR.TAG"
 GIT = ".git"
@@ -182,19 +169,6 @@ def clone_targets(folder: Path) -> Iterator[SessionTarget]:
         frontier.extend((child, depth + 1) for child in reversed(children))
 
 
-def path_use(uses: tmp_sweep.ProcessUsesKnown, path: Path) -> str:
-    inside = str(path) + os.sep
-    return next((f"pid {pid} {how}" for name, pid, how in uses.paths
-                 if (name == str(path) or name.startswith(inside)) and (pid != os.getpid() or how == tmp_sweep.WORKS_IN)),
-                "")
-
-
-def live_use(path: Path) -> str:
-    """The process of this user that uses the path, or why the scan failed. Unreadable processes do not count."""
-    uses = finished_output.user_process_uses(str(path))
-    return uses if isinstance(uses, str) else path_use(uses, path)
-
-
 def target_age(path: Path, cutoff: float) -> str | int:
     """The disk size of the target, or why it stays by its last use. Links are not followed."""
     if finished_output.form_last_used(path, 0.0) >= cutoff:
@@ -264,7 +238,7 @@ def ended_folder(folder: Path, owners: SessionOwners, uses: tmp_sweep.ProcessUse
         return removal_guard.single_line(error)
     if reason is not None:
         return reason.value
-    if use := path_use(uses, folder):
+    if use := finished_output.path_use(uses, folder):
         return f"{SessionKeepReason.IN_USE.value} ({use})"
     return folder_git_work(folder)
 
@@ -305,7 +279,7 @@ def session_rows(plan: removal_guard.RemovalList | removal_guard.ListMode, cutof
             continue
         print(f"kept {folder}: {ended}")
         for row in clone_targets(folder):
-            old = old_target(row, cutoff, path_use(uses, row.clone))
+            old = old_target(row, cutoff, finished_output.path_use(uses, row.clone))
             if isinstance(old, str):
                 print(f"kept {row.path}: {old}")
                 continue
@@ -333,7 +307,7 @@ def remove_ended_folder(folder: Path, cutoff: float) -> Removed | str:
             return SessionKeepReason.FOLDER_HELD.value
         if (reason := SessionOwners.read().keep(folder, cutoff)) is not None:
             return reason.value
-        if use := live_use(folder):
+        if use := finished_output.live_use(folder):
             return f"{SessionKeepReason.IN_USE.value} ({use})"
         size = folder_git_work(folder)
         if isinstance(size, str):
@@ -352,7 +326,7 @@ def remove_old_target(row: SessionTarget, cutoff: float) -> Removed | str:
         locks = finished_output.hold_idle_target(row.path, held)
         if isinstance(locks, str):
             return locks
-        if use := live_use(row.clone):
+        if use := finished_output.live_use(row.clone):
             return f"{SessionKeepReason.IN_USE.value} ({use})"
         size = target_age(row.path, cutoff)
         if isinstance(size, str):
@@ -360,65 +334,3 @@ def remove_old_target(row: SessionTarget, cutoff: float) -> Removed | str:
         with guard.check_session(row.path, removal_guard.SessionForm.TARGET) as checked:
             removal_guard.remove(checked)
     return Removed(size)
-
-
-def session_proof_path() -> Path:
-    return cargo_output.sweep_state_dir() / SESSION_PROOF
-
-
-def session_removal_proved() -> bool:
-    """Whether the session proof record names PROOF_RUNS removal lists."""
-    try:
-        with session_proof_path().open("rb") as record:
-            data = cast(object, json.loads(record.read(4096)))
-    except (OSError, ValueError):
-        return False
-    lists = cast(dict[str, object], data).get("removal_lists") if isinstance(data, dict) else None
-    if not isinstance(lists, list):
-        return False
-    names = cast(list[object], lists)
-    return (len(names) == PROOF_RUNS == len(set(map(str, names)))
-            and all(isinstance(name, str) and LIST_NAME.fullmatch(name) for name in names))
-
-
-def proof_list_fault(path: Path) -> str:
-    """Why a removal list cannot stand for a clean report run with session rows."""
-    folder = Path.home() / removal_guard.LIST_DIRECTORY
-    if path.parent.resolve() != folder.resolve() or not LIST_NAME.fullmatch(path.name):
-        return f"{path}: not a removal list in {folder}"
-    try:
-        rows = [removal_guard.ListedEntry.parse(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
-    except (OSError, ValueError, KeyError, TypeError) as error:
-        return f"{path}: {removal_guard.single_line(error)}"
-    if not any(row.reason in (ENDED_REASON, TARGET_REASON) for row in rows):
-        return f"{path}: it holds no session row"
-    return ""
-
-
-def record_session_proof(lists: Sequence[Path]) -> int:
-    """Write the session proof record that names the removal lists of three clean report runs."""
-    names = sorted({path.name for path in lists})
-    if len(names) != PROOF_RUNS or len(lists) != PROOF_RUNS:
-        print(f"session proof: name {PROOF_RUNS} different removal lists", file=sys.stderr)
-        return 2
-    if faults := [fault for path in lists if (fault := proof_list_fault(path))]:
-        print("\n".join(f"session proof: {fault}" for fault in faults), file=sys.stderr)
-        return 1
-    path = session_proof_path()
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    write_bytes_atomic(path, (json.dumps({"removal_lists": names}) + "\n").encode(), mode=0o600)
-    print(f"session proof recorded: {path}")
-    return 0
-
-
-def main(argv: Sequence[str]) -> int:
-    parser = argparse.ArgumentParser(description="Record the proof that lets the sweep remove session rows.")
-    commands = parser.add_subparsers(dest="command", required=True)
-    prove = commands.add_parser("prove", help="name the removal lists of three clean report runs")
-    _ = prove.add_argument("lists", nargs=PROOF_RUNS, type=Path)
-    arguments = parser.parse_args(argv)
-    return record_session_proof(cast(list[Path], arguments.lists))
-
-
-if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))

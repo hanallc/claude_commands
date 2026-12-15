@@ -502,9 +502,16 @@ if (window.frameElement?.consoleLinkHandler) {
 </script>"""
 
 
+def warning_box(words: str) -> str:
+    """The one warning box at the top of a console page; empty when there is no warning."""
+    if not words:
+        return ''
+    return f'<div class="page-warning" role="alert" data-page-warning><b>Warning</b><span>{html.escape(words)}</span></div>'
+
+
 def title(text: str, page: str, version: str = "", *, status_companion: str = "",
-          frozen_controls: str = "", status_options: Mapping[str, object] | None = None) -> str:
-    """Build the title, refresh status, and optional frozen controls."""
+          frozen_controls: str = "", status_options: Mapping[str, object] | None = None, warning: str = "") -> str:
+    """Build the warning box, the title, refresh status, and optional frozen controls."""
     options = dict(status_options) if status_options is not None else {}
     if status_options is None:
         settings = conf.read_or_repository("console")
@@ -521,7 +528,7 @@ def title(text: str, page: str, version: str = "", *, status_companion: str = ""
                         ('Failed', 'triangle-alert'), ('Paused', 'circle-pause')))
     heading = f'<h1 class="page-title">{html.escape(text)}</h1>'
     controls = f'<div data-page-top-controls>{frozen_controls}</div>' if frozen_controls else ''
-    return ((CONSOLE_LINK_SCRIPT if page == "review" else '') + PAGE_TOP + heading
+    return ((CONSOLE_LINK_SCRIPT if page == "review" else '') + warning_box(warning) + PAGE_TOP + heading
             + '<p class="page-status" data-page-status data-state="Reading" role="status" aria-live="off" '
             + f'data-status-options="{html.escape(json.dumps(options), quote=True)}" '
             + (f'data-script-version="{version}" ' if version else '') + 'data-page-facts>'
@@ -920,6 +927,10 @@ STYLE = (BUTTON_STATES
 .page-status{display:flex;align-items:center;flex-wrap:wrap;gap:6px 0;font:14px/1.5 system-ui,sans-serif;
 color:var(--ink-2);margin:0 0 20px;min-height:21px;background:var(--bg,Canvas)}
 .action-failure{color:var(--error);white-space:pre-line;overflow-wrap:anywhere}
+.page-warning{display:flex;align-items:baseline;gap:12px;margin:0 0 16px;padding:12px 16px;border-radius:10px;
+font:15px/1.45 system-ui,sans-serif;color:var(--ink,CanvasText);
+border:1px solid color-mix(in srgb,var(--warning) 45%,var(--line));background:color-mix(in srgb,var(--warning) 8%,var(--card))}
+.page-warning b{color:var(--warning);font-size:12px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;white-space:nowrap}
 [data-send-held],[data-record-motion]:has([data-send-held]){display:none!important}
 .page-status>[hidden],.page-status [hidden]{display:none!important}
 .page-status>span:not(.page-status-announcement){white-space:nowrap;display:inline-flex;align-items:center;gap:6px}

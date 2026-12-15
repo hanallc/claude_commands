@@ -43,7 +43,7 @@ from scripts.accounts import accounts, moves, role_map
 from scripts.production.staff import STAFF_ROOT
 from scripts.whoami import account as account_reader
 from scripts.whoami import agent_accounts, note_file
-from scripts.lib import agent_program, build_folders, conf, file_lock, limit_stops, lock_holder, models_registry, nix_env, operation_deadline, registry_rows, session_folder
+from scripts.lib import agent_program, agent_scope, build_folders, conf, file_lock, limit_stops, lock_holder, models_registry, nix_env, operation_deadline, registry_rows, session_folder
 from scripts.lib.probe_session import PROBE_ENV
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.script_envelope import script_prompt
@@ -918,7 +918,8 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
                 arguments = models_registry.claude_arguments(arguments,
                     configuration.environment(herdr.agent_base_environment(
                         account_reader.named_account_environment(pending.home), herdr.NO_ENVIRONMENT_REMOVALS)))
-            client.run_in_pane(pending.pane, ["eval", herdr.agent_alias_script(kind, {}) + shell_setup], terminal=pending.terminal)
+            command = herdr.AgentLaunchCommand(["eval", herdr.agent_alias_script(kind, {}) + shell_setup])
+            client.run_in_pane(pending.pane, command, terminal=pending.terminal)
             folder_member = (session_folder.Member(str(member.id), member.name) if isinstance(member, staff.StaffRow)
                              else session_folder.FolderOwner.UNSTAFFED)
             start_seconds = conf.read("shutdown").number("start_seconds")
@@ -2702,6 +2703,7 @@ def _exec_in_own_pane(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch
     try:
         child_env = staff.child_environment(environment)
         member = session_folder.member_for(row, record) if row is not None else session_folder.FolderOwner.UNSTAFFED
+        agent_scope.apply_current()
         raise SystemExit(accounts.exec_prepared_agent(kind, program, command[1:], child_env, member=member))
     except (OSError, accounts.AccountsError) as error:
         if row is not None and row.home != selected_home and isinstance(row.home, staff.SessionHome):
@@ -2865,7 +2867,7 @@ def _start_session(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch, a
     if isinstance(cursor, herdr.TranscriptCursor):
         cursor.since = launched_at
     operation_deadline.check()
-    client.run_in_pane(tab.pane_id, command)
+    client.run_in_pane(tab.pane_id, herdr.AgentLaunchCommand(command))
     deadline = worker_lifecycle.effective_deadline(monotonic() + start_seconds)
     while monotonic() < deadline:
         live = _resume_liveness(entry["session_id"], deadline=deadline)

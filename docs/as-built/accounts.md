@@ -1126,6 +1126,8 @@ The count tooltip lists counts by account when any observed sessions run outside
 The tooltip also lists accounts outside the selected account when their counts are unknown.
 If the role has no selected account, the tooltip lists the count for each observed account.
 If a role has no selected account, the account cell shows muted `no account` text.
+A test role row shows each test route account that runs a session of that role.
+If no test route account runs one, the cell shows muted `no account` text.
 The next column shows the next move of the selected account as text.
 Only the Accounts table has the control that changes the next move.
 The total row stays last, including when the account list is empty.

@@ -29,6 +29,7 @@ from scripts.agents.test_catch_up import claude_record, codex_item, codex_messag
 from scripts.herdr import herdr, pane_launch, worker_panes
 from scripts.herdr.herdr_types import HerdrFailure
 from scripts.lib import conf, conf_fixture, models_registry, session_folder
+from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.test_models_registry import write_registry
 from scripts.production import staff
 from scripts.production.cli_fixture import invoke_cli
@@ -75,7 +76,8 @@ class RoleFamilyPilotTests(unittest.TestCase):
                                   "codex2", test=role_map.TestAccounts(claude="claude1", codex="codex2"))
         account_state = self.root / ".local/state/accounts"
         account_state.mkdir(parents=True)
-        _ = (account_state / "groups.json").write_text(json.dumps({**routes.groups, "test": {"claude": "claude1", "codex": "codex2"}}), encoding="utf-8")
+        groups = checked_groups_file(account_state / "groups.json")
+        _ = groups.write_text(json.dumps({**routes.groups, "test": {"claude": "claude1", "codex": "codex2"}}), encoding="utf-8")
         _ = (account_state / "accounts.json").write_text(json.dumps({"workers": routes.workers}), encoding="utf-8")
         _ = write_registry(self.registry, {"roles": {
             "design_reviewer": "claude:sonnet:medium", "worker.review": "codex:sol:high",

@@ -21291,7 +21291,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         self.accounts_form_config(Path(os.environ["CONF_DIR"]))
         self.enterContext(patch.dict(os.environ, {"HOME": str(self.root),
             "CLAUDE_CONFIG_DIR": str(self.root / ".claude")}))
-        set_fixture_test_route(claude="claude1")
+        set_fixture_test_route(self.root, claude="claude1")
         prefix = f"i1716-{uuid4().hex[:12]}-5"
         parent = fixture_member("test_showrunner", name=prefix + "-parent")
         director = fixture_member("test_unit", name=prefix + "-director", parent=parent.id)
@@ -21510,7 +21510,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude1", "Fixture group.", now.isoformat()))
         from scripts.accounts.test_role_map import set_fixture_test_route
 
-        set_fixture_test_route(claude="claude2")
+        set_fixture_test_route(fixture.root / "home", claude="claude2")
         peer = WorkerGroupAdmissionTests().use_pane_peer(fixture)
         finishes: list[tuple[str, ...]] = []
 
@@ -21693,7 +21693,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             for target, account in (({"profile": "claude:opus:medium"}, "claude1"),
                                     ({"profile": "claude:opus:high", "account": "claude2"}, "claude2")):
                 with self.subTest(target=target):
-                    set_fixture_test_route(claude=account)
+                    set_fixture_test_route(fixture.root / "home", claude=account)
                     read_routes.return_value = replace(routes, test=role_map.TestAccounts(claude=account))
                     submission = self.accounts_move_preview({"group": "workers", "member": worker.id}, target)
                     if account == "claude2":

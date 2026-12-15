@@ -305,11 +305,11 @@ def _clear_retirement_state(identity: staff.StaffId) -> None:
 
 def _complete_retirement_cleanup(row: staff.StaffRow, receipt: Path,
                                  cleanup_profile: Callable[[staff.StaffRow], None] | None) -> None:
-    if cleanup_profile is not None:
-        cleanup_profile(row)
     pane_record.forget_retired_producer(row)
     _forget_producer_creation(row)
     staff.forget_retired_producer_state(row)
+    if is_test_kind(row.kind) and cleanup_profile is not None:
+        cleanup_profile(row)
     _clear_retirement_state(row.id)
     receipt.unlink(missing_ok=True)
     print(f"{row.name}: retired")
@@ -387,12 +387,13 @@ def retire(reference: str, *, to: str | None, duty_to: str | None = None,
         name = row.name
         checkouts = (row.worktree.path,) if isinstance(row.worktree, (staff.PresentWorktree, staff.RemovedWorktree)) else ()
         expected_worktree = row.worktree
+        expected_kind = row.kind
         with (build_folders.hold_checkout_publication(*checkouts),
               staff.slot_operation("producer-first-" + name, name), staff.row_operation(row.id)):
             _require_no_admission(name)
             record = staff.initial_snapshot()
             row = record.by_id(row.id)
-            if row is None or base_kind(row.kind) != "producer" or row.name != name or row.worktree != expected_worktree:
+            if row is None or row.kind != expected_kind or row.name != name or row.worktree != expected_worktree:
                 raise ValueError(f"{reference}: the producer changed before retirement")
             _require_local(row)
             if staff.hand_over_retirement_duties(record, row, duty_to, list_to=to):

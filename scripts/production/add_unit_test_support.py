@@ -7,6 +7,7 @@ from scripts.agents import remote
 from pathlib import Path
 
 
+from scripts.lib.groups_file_test_support import fixture_groups_file
 from scripts.lib.test_models_registry import write_registry
 
 from scripts.lib import names, session_folder
@@ -561,10 +562,10 @@ def submit_command(argv):
             stored_room(login, left, datetime.now(timezone.utc) + timedelta(days=reset_days))
 
     def select_unit_account(self, label: str) -> Path:
+        path = fixture_groups_file(Path(self.env["HOME"]))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.write_text(json.dumps({"units": label, "showrunners": "claude2"}))
         with patch.dict(os.environ, self.env):
-            path = accounts.groups_file()
-            path.parent.mkdir(parents=True, exist_ok=True)
-            _ = path.write_text(json.dumps({"units": label, "showrunners": "claude2"}))
             return accounts.account_dir(label)
 
     def trusted_projects(self) -> dict[str, dict[str, bool]]:
