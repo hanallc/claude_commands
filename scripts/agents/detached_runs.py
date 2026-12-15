@@ -5500,7 +5500,11 @@ def _signal_waiter_command(path: Path, record: RunRecord, deadline: float | None
     if group is None:
         return now
     if deadline is None:
-        _signal_stopped_command(group, signal.SIGTERM)
+        try:
+            _signal_stopped_command(group, signal.SIGTERM)
+        except ProcessLookupError:
+            # A new finisher can find the note after the command ended. Finish the saved exit (List 2896).
+            return 0
         grace, _ = _scope_stop_graces()
         return now + grace
     if deadline > now:
