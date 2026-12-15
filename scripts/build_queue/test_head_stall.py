@@ -69,6 +69,19 @@ STALLED = snapshot([waiter(NOW - 3 * 3600)], (holder(NOW - 3 * 3600),
     compiler_service(source=COMPILER_SCOPE)))
 
 
+def live_shortfall(available: int) -> QueueSnapshot:
+    """A 20 GiB head behind one holder that uses 0.1 GiB, on a host with this much available memory."""
+    queue = snapshot([{**waiter(NOW - 3600), "need": 20 * GIB}], (holder(NOW - 3600),))
+    return replace(queue, inputs=replace(queue.inputs, host=records.HostMemory(available, 60 * GIB)))
+
+
+def write_memory_group(group: Path, working_set: int) -> None:
+    group.mkdir(parents=True, exist_ok=True)
+    _ = (group / "memory.current").write_text(f"{working_set}\n")
+    _ = (group / "memory.stat").write_text("inactive_file 0\nanon 0\nshmem 0\n")
+    _ = (group / "memory.swap.current").write_text("0\n")
+
+
 def low_disk(waiters: list[records.Waiter], free_gib: int = 140) -> QueueSnapshot:
     queue = snapshot(waiters, ())
     return replace(queue, inputs=replace(queue.inputs, build_space=records.BuildSpaceLow(free_gib, 150)))
@@ -102,6 +115,20 @@ class FindStallTests(unittest.TestCase):
         unread = records.ReadingUnavailable("agents' memory unavailable")
         self.assertEqual(head_stall.find_stall(snapshot([waiter(NOW - 3600)], ()), 0.0, NOW, LIMIT, unread),
                          head_stall.NoStall())
+
+    def test_a_head_that_cannot_fit_with_zero_build_use_says_no_queue_event_ends_the_wait(self) -> None:
+        # natedev 08:04 HKT Dec 14: the head needed 20.26 GB, and natedev had 15.32 GB with zero build use (List 2856).
+        queue = live_shortfall(18 * GIB)
+        stall = head_stall.find_stall(queue, 0.0, NOW, LIMIT)
+        assert isinstance(stall, head_stall.HeadStall)
+        self.assertEqual(stall.shortfall, head_stall.OutsideShortfall(15 * GIB + GIB // 10))
+        self.assertEqual(head_stall.builds_text(stall).splitlines()[2:], [
+            "The head cannot start with zero build use: natedev then has 15.1 GiB of room, 4.9 GiB short.",
+            "No queue event ends this wait. The head starts only when memory outside the build queue is freed."])
+        fits = head_stall.find_stall(live_shortfall(24 * GIB), 0.0, NOW, LIMIT)
+        assert isinstance(fits, head_stall.HeadStall)
+        self.assertIsNone(fits.shortfall)
+        self.assertIn("Holders:", head_stall.builds_text(fits))
 
     def test_holder_time_starts_at_admission(self) -> None:
         queue = snapshot([waiter(NOW - 3600)], (holder(NOW - 62 * 60),))
@@ -367,6 +394,35 @@ class WatchTests(unittest.TestCase):
 
     def sent_recipients(self) -> list[str]:
         return [command[command.index("--to") + 1] for command, _ in self.sent]
+
+    def test_a_head_that_cannot_fit_with_zero_build_use_names_the_largest_agent_sessions(self) -> None:
+        agents = Path(os.environ["BUILDLOG_USER_CGROUP"]) / "app.slice" / "app-agents.slice"
+        proc = agents.parents[2] / "proc"
+        write_memory_group(agents, 14 * GIB)
+        sessions = [(8, {"codex": 6_000_000, "zsh": 4_000}), (1, {"claude": 900_000}),
+                    (3, {"claude": 2_000_000, "python3": 2_500_000}), (2, {"claude": 1_500_000})]
+        for index, (size, programs) in enumerate(sessions):
+            scope = agents / f"run-p{index}-i{index}.scope"
+            write_memory_group(scope, size * GIB)
+            pids = [100 * (index + 1) + offset for offset in range(len(programs))]
+            for pid, (program, kib) in zip(pids, programs.items()):
+                (proc / str(pid)).mkdir(parents=True)
+                _ = (proc / str(pid) / "status").write_text(f"Name:\t{program}\nVmRSS:\t{kib} kB\nVmSwap:\t0 kB\n")
+                _ = (proc / str(pid) / "comm").write_text(f"{program}\n")
+            _ = (scope / "cgroup.procs").write_text("".join(f"{pid}\n" for pid in pids))
+        _ = self.enterContext(mock.patch.object(head_stall, "PROC", proc))
+
+        _ = self.observe(live_shortfall(18 * GIB), NOW)
+        self.assertEqual(self.sent_recipients(), [HOLDER_ADDRESS])
+        self.assertIn("\n".join([
+            "The head cannot start with zero build use: natedev then has 15.1 GiB of room, 4.9 GiB short.",
+            "Agent sessions hold 14.0 GiB, working set plus swap.",
+            "Largest agent sessions:",
+            "- codex (pid 100): 8.0 GiB",
+            "- python3 (pid 301): 3.0 GiB",
+            "- claude (pid 400): 2.0 GiB",
+            "No queue event ends this wait. The head starts only when memory outside the build queue is freed."]),
+            self.sent[0][1])
 
     def test_the_failed_alert_retries(self) -> None:
         self.mock_send_outcomes((3, "FAILED"), (0, "SENT"))
