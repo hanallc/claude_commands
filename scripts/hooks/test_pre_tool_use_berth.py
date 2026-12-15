@@ -449,7 +449,7 @@ class ClaudeBerthTests(unittest.TestCase):
 
     def test_a_bound_director_starts_named_adhoc_work(self) -> None:
         native = staff.native_id("00000000-0000-4000-8000-000000000010")
-        owner = replace(self.record.rows[0], name="i1716-fixture", current_session=native,
+        owner = replace(self.record.rows[0], kind="test_unit", name="i1716-fixture", current_session=native,
                         ownership=staff.RecordedOwnership(2, "claude", "natedev"))
         record = staff.StaffSnapshot(rows=(owner,))
         paths = self.session_dir / phase_reservation.PHASE_BINDINGS
@@ -470,7 +470,7 @@ class ClaudeBerthTests(unittest.TestCase):
 
     def test_relative_claude_edit_checks_the_bound_phase_from_the_payload_cwd(self) -> None:
         native = staff.native_id("00000000-0000-4000-8000-000000000011")
-        owner = replace(self.record.rows[0], name="i1716-fixture", current_session=native,
+        owner = replace(self.record.rows[0], kind="test_unit", name="i1716-fixture", current_session=native,
                         ownership=staff.RecordedOwnership(2, "claude", "natedev"))
         directory = phase_reservation.phase_directory(self.session_dir, "3")
         _ = phase_reservation.enroll(directory, "3", "board_ready")

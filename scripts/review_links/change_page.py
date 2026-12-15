@@ -47,7 +47,7 @@ from scripts.production import investigation, proposal_issue, session_staff, uni
 from scripts.production.issues import Issue
 from scripts.production import new_item_answer, update_registration
 from scripts.production import unrouted_alert, change_routing, delivery_state, duty_alert, next_item, showrunners, staff
-from scripts.production.development_roles import is_test_role
+from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.production.delivery_state import (
     NoSavedListKeeper, NoQuestionSendOwner, NoQuestionSendReceipt, QuestionAttempt, QuestionAttemptMissing,
     QuestionSendOwner, QuestionSendReceipt, QuestionSendState, QuestionSource,
@@ -2272,7 +2272,7 @@ def source_name(members: staff.StaffSnapshot, owner: staff.StaffId) -> str:
     member = members.by_id(owner)
     if member is None:
         return str(owner)
-    parent = members.parent_of(member) if member.kind == "unit" else None
+    parent = members.parent_of(member) if base_kind(member.kind) == "unit" else None
     return f"{parent.name} · {member.name}" if parent is not None else member.name
 
 
@@ -2437,7 +2437,8 @@ def filing_words_heading(heading: str, filing: new_item_dialog.CommandFiling | n
 
 
 def question_html(question: NoQuestion | OpenQuestion | AnsweredQuestion, *, failed: bool = False,
-                  names: staff_names.StaffNames | None = None) -> str:
+                  names: staff_names.StaffNames | None = None,
+                  showrunner: Literal["showrunner", "test_showrunner"] = "showrunner") -> str:
     if isinstance(question, NoQuestion):
         return ""
     feedback = isinstance(question, (OpenFeedback, CompletedFeedback))
@@ -2445,16 +2446,17 @@ def question_html(question: NoQuestion | OpenQuestion | AnsweredQuestion, *, fai
     if isinstance(question, AnsweredQuestion):
         if feedback:
             names = names if names is not None else staff_names.StaffNames(staff.StaffSnapshot(()))
-            label = 'Showrunner:'
+            label = 'Showrunner:' if showrunner == "showrunner" else 'test_showrunner:'
             answer = review_html(label + ' ' + question.answer)
             prefix = '<p>' + label
             if answer.startswith(prefix):
-                answer = '<p>' + names.role_label('showrunner', label) + answer[len(prefix):]
+                answer = '<p>' + names.role_label(showrunner, label) + answer[len(prefix):]
             content += answer
         else:
             content += '<h2>Answer</h2>' + review_html(question.answer)
     elif not failed:
-        content += '<p>The showrunner will act on this</p>' if feedback else '<p>The showrunner will answer this</p>'
+        action = "act on" if feedback else "answer"
+        content += f'<p>The {showrunner} will {action} this</p>'
     return content + question_failure_html(failed)
 
 
@@ -2518,7 +2520,16 @@ def list_routing(snapshots: dict[Path, change_review.ReviewListSnapshot]) -> cha
 def render(page: ReviewPage, delivery: DeliveryStatus, notice: AnswerNotice = NO_ANSWER_NOTICE, *,
            delivery_attempt: str = "", delivery_row: str = "") -> bytes:
     feedback_rows = conf.read("review_links").whole("feedback_rows")
-    names = staff_names.StaffNames(staff.StaffSnapshot(()))
+    names = staff_names.read()
+    if isinstance(page, AssignedReviewPage):
+        recipients = page.owner.showrunner_recipients
+    else:
+        machine = remote.local_machine()
+        runners = (*names.members.find(kind="showrunner"), *names.members.find(kind="test_showrunner"))
+        owner = next((row for row in runners if isinstance(row.doc, (staff.LiveDoc, staff.WrappedDoc))
+                      and row.doc.machine == machine and row.doc.path == page.production), None)
+        recipients = (owner.id,) if owner is not None else ()
+    showrunner = names.showrunner_kind(recipients)
     sections: list[str] = []
     saved = False
     for row in shown_rows(page):
@@ -2545,7 +2556,7 @@ def render(page: ReviewPage, delivery: DeliveryStatus, notice: AnswerNotice = NO
         content = f'''{alert}
 <h1>{html.escape(row["Change"])}</h1>
 <h2>{proof_title}</h2>{review_html(row[change_review.CHECK])}
-{question_html(question, failed=failed, names=names)}{answer}
+{question_html(question, failed=failed, names=names, showrunner=showrunner)}{answer}
 {change_details(row, validating=slots.validation_requested)}'''
         sections.append(f'<section id="{row_id}" data-change-card>' + change_content(row, content) + '</section>')
     if notice.reason and not notice.row:
@@ -2647,7 +2658,7 @@ def route_owner(page: ReviewPage, row: dict[str, str]) -> change_routing.ChangeO
 
 
 def test_delivery_recipient(members: staff.StaffSnapshot, recipients: tuple[staff.StaffId, ...]) -> bool:
-    return any((row := members.by_id(identity)) is not None and is_test_role(row.name) for identity in recipients)
+    return any((row := members.by_id(identity)) is not None and is_test_kind(row.kind) for identity in recipients)
 
 
 def send_to_staff(identity: staff.StaffId, sender: str, message: str, *, key: str = "", review_ask: str = "",
@@ -2658,7 +2669,7 @@ def send_to_staff(identity: staff.StaffId, sender: str, message: str, *, key: st
     row = members.by_id(identity)
     if row is None:
         raise RuntimeError(f"no staff record for {identity}")
-    if is_test_role(row.name):
+    if is_test_kind(row.kind):
         members = staff.authority_snapshot()
     owner = page_frame.console_owner(members, identity)
     if isinstance(owner, staff.LegacyOwner):

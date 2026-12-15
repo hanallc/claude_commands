@@ -1274,9 +1274,25 @@ class TicketSourceView:
 
 
 def ticket_paths(ledger: style_ledger.Ledger, ticket: style_ledger.TicketRecord, repo: Path) -> tuple[str, ...]:
-    """Read the reservation paths for snapshots and worker dispatch."""
+    """Read the conservative reservation paths for snapshots."""
     base = git(repo, "rev-parse", "HEAD").strip() if ticket["state"] == "queued" and not ticket["base"] else ""
     return tuple(sorted(ledger.open_ticket_reservation(ticket, base=base).paths))
+
+
+def ticket_dispatch_paths(ledger: style_ledger.Ledger, ticket: style_ledger.TicketRecord) -> tuple[str, ...]:
+    """Return the paths the worker needs to edit for an assigned ticket."""
+    reservation = ledger.open_ticket_reservation(ticket)
+    paths = {entry.path for entry in reservation.entries if entry.role != style_ledger.ReservationRole.REFERENCE_UPDATE}
+    reference_paths = reservation.paths - paths
+    if reference_paths:
+        # A restructure with no named destination can leave its module declaration in place.
+        findings = tuple(finding for finding in ledger.held_findings_for_reservation(ticket)
+                         if finding.kind == "rename" or approved_renames.stated_split_destinations(
+                             finding.kind, finding.path, finding.after))
+        if findings:
+            edits = finding_edit_paths(ledger, reservation.base, synced_tip(ledger), findings)
+            paths.update(path for edit in edits.values() for path in edit if path in reference_paths)
+    return tuple(sorted(paths))
 
 
 def ticket_snapshot(ledger: style_ledger.Ledger, ticket: style_ledger.TicketRecord, repo: Path) -> str:
@@ -3237,7 +3253,7 @@ def _next_phase(unit: str, plan: Path, repo: Path, run: Path | NoWorkerDispatch)
             text = plan.read_text()
         if isinstance(run, Path):
             for ticket in assigned:
-                paths = ticket_paths(ledger, ticket, row.worktree)
+                paths = ticket_dispatch_paths(ledger, ticket)
                 if times is None:
                     restore_ticket_worker(run, row.worktree, plan, ticket["id"], paths)
                 else:
@@ -3657,7 +3673,7 @@ def next_phase(unit: str, plan: Path, repo: Path, run: Path | NoWorkerDispatch =
         with style_ledger.open_ledger(repo) as ledger:
             if isinstance(run, Path):
                 ticket = ledger.ticket_get(result.ticket_id)
-                paths = ticket_paths(ledger, ticket, row.worktree)
+                paths = ticket_dispatch_paths(ledger, ticket)
                 times = style_next_adapter.next_stage_times.get()
                 if times is None:
                     restore_ticket_worker(run, row.worktree, plan, ticket["id"], paths)

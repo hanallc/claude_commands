@@ -501,8 +501,8 @@ with open(os.environ['STALL_TEST_RCA_LOG'], 'a') as log:
     def test_a_new_owner_starts_an_idle_stretch_without_the_old_owner_marks(self) -> None:
         _ = copy_config_file_fixture(SCRIPT.parents[2] / "config/machines.conf", self.root / "machines.conf")
         prefix = f"i1716-{uuid4().hex[:8]}-1"
-        parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
-        row = fixture_member("unit", name=f"{prefix}-unit", parent=parent.id)
+        parent = fixture_member("test_showrunner", name=f"{prefix}-showrunner")
+        row = fixture_member("test_unit", name=f"{prefix}-unit", parent=parent.id)
         before = datetime.fromtimestamp(START, ZoneInfo("UTC"))
         row = staff.publish_owner(row, row.current_session, "claude", local_machine(), started_at=before)
         self.state.mkdir(exist_ok=True)
@@ -2895,8 +2895,8 @@ raise SystemExit(stall_watch.main())
     def test_a_stopped_owner_without_a_pane_retires_its_saved_prompt_alert(self) -> None:
         _ = copy_config_file_fixture(SCRIPT.parents[2] / "config/machines.conf", self.root / "machines.conf")
         prefix = f"i1716-{uuid4().hex[:8]}-1"
-        parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
-        row = fixture_member("unit", name=f"{prefix}-unit", parent=parent.id)
+        parent = fixture_member("test_showrunner", name=f"{prefix}-showrunner")
+        row = fixture_member("test_unit", name=f"{prefix}-unit", parent=parent.id)
         started = datetime.fromtimestamp(START - 180, ZoneInfo("UTC"))
         row = staff.publish_owner(row, row.current_session, "claude", local_machine(), started_at=started)
         _ = staff.set_hold(row.id, staff.Exited(started.isoformat(), prefix, "fixture stop"))

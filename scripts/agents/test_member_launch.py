@@ -1204,6 +1204,8 @@ gpt-test=medium,high
         profile = astra_work.JobProfile("claude", "fable", "high", "", "claude1")
         job = astra_work.reserve_document_job(folder, brief, profile)
         with (patch.object(accounts, "claude_account_dir", return_value=home),
+              patch.object(role_map, "read_authoritative_role_map", return_value=role_map.RoleMap(
+                  role_map.StoredGroupSelections(), "", test=role_map.TestAccounts(claude="claude1"))),
               patch.object(codex_hooks, "document_job_hooks", return_value=folder / "job-settings.json")):
             environment, arguments = document_job.document_job_launch_options(job, folder)
 
@@ -1392,32 +1394,32 @@ gpt-test=medium,high
         _ = self.groups.write_text(json.dumps(document))
         self.assertEqual(member_launch.configured_launch(self.row.id).account.label, "claude2")
 
-    def test_a_test_role_launch_reads_the_base_pin_on_an_old_authority(self) -> None:
-        row = replace(self.row, name="i1716-gomez-6-launch-director", id=staff.StaffId(self.conversation))
-        base_read = ("member-pin-read", row.id, "units")
-        test_read = (*base_read, "test-role")
-        _ = self.groups.write_text(json.dumps({"units": "claude2", "member_pins": {row.id: {
-            "group": "units", "label": "claude3", "selection": "claude2",
-        }}}))
-        requests: list[tuple[str, ...]] = []
-
-        def old_authority(arguments: tuple[str, ...]) -> str:
-            requests.append(arguments)
-            if arguments == test_read:
-                raise role_map.RemoteCommandRefused("accounts: invalid member pin request")
-            self.assertEqual(arguments, base_read)
-            with (patch.object(role_map, "is_role_map_host", return_value=True),
-                  redirect_stdout(io.StringIO()) as output):
-                self.assertEqual(accounts.main(list(arguments)), 0)
-            return output.getvalue()
-
+    def test_a_test_role_launch_refuses_an_old_authority_without_a_test_route(self) -> None:
+        row = replace(self.row, kind="test_unit", name="i1716-gomez-6-launch-director", id=staff.StaffId(self.conversation))
         with (patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((row,))) as read,
               patch.object(role_map, "is_role_map_host", return_value=False),
-              patch.object(role_map, "ssh_role_map", side_effect=old_authority)):
-            launch = member_launch.configured_launch(row.id)
-        self.assertEqual(launch.account.label, "claude3")
-        self.assertEqual(requests, [test_read, base_read])
+              patch.object(role_map, "ssh_role_map", return_value='{"groups":{"units":"claude2"},"workers":"codex2"}') as ssh,
+              self.assertRaisesRegex(member_launch.LaunchConfigurationRefused, "missing claude test account")):
+            _ = member_launch.configured_launch(row.id)
+        ssh.assert_called_once_with(("role-map-read",), record_timeout=False)
         read.assert_called_once_with()
+
+    def test_a_test_role_launch_uses_its_family_test_account(self) -> None:
+        row = replace(self.row, kind="test_unit", name="i1716-fixture-unit")
+        _ = self.groups.write_text(json.dumps({"units": "claude2", "test": {"claude": "claude9", "codex": "codex9"}}))
+        cases: tuple[tuple[member_launch.Family, str], ...] = (("claude", "claude9"), ("codex", "codex9"))
+        for family, label in cases:
+            with (self.subTest(family=family),
+                  patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((row,))),
+                  patch.object(member_launch, "staff_launch_settings",
+                               return_value=models_registry.LaunchSettings(family, "fixture-model", "high", ""))):
+                self.assertEqual(member_launch.configured_launch(row.id).account.label, label)
+
+    def test_document_job_launch_uses_the_test_account(self) -> None:
+        routes = role_map.RoleMap({}, "codex2", test=role_map.TestAccounts(codex="codex9"))
+        settings = models_registry.LaunchSettings("codex", "fixture-model", "high", "")
+        with patch.object(role_map, "read_authoritative_role_map", return_value=routes):
+            self.assertEqual(member_launch.document_job_account(settings).account.label, "codex9")
 
     def test_a_staff_role_without_effort_refuses_a_start(self) -> None:
         _ = self.registry.write_text("[production.claude]\ndirector=opus\n[claude.agents]\nopus=xhigh\n")

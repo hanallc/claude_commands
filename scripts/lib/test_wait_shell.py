@@ -112,6 +112,44 @@ class WaitShellTests(unittest.TestCase):
         out, _ = wait.communicate(timeout=SETTLE_LIMIT_S)
         self.assertEqual(out, f"one\ntwo\n{wait.pid} ended\n")
 
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux process state")
+    def test_a_zombie_pid_ends_the_wait(self) -> None:
+        startup = self.make_folder() / "bash-env"
+        # Keep the pause helper alive so its exit cannot make Bash reap the zombie.
+        _ = startup.write_text("""
+function : {
+    if (( BASH_SUBSHELL )); then
+        exec {fixture_write}>&-
+        IFS= read -r -u "$fixture_read" _
+    fi
+}
+""")
+        fixture = """
+import os
+from pathlib import Path
+import sys
+
+child = os.fork()
+if child == 0:
+    os._exit(0)
+os.waitid(os.P_PID, child, os.WEXITED | os.WNOWAIT)
+state = Path(f"/proc/{child}/stat").read_text().rsplit(") ", 1)[1].split()[0]
+assert state == "Z", state
+print("child state Z", flush=True)
+read_fd, write_fd = os.pipe()
+os.set_inheritable(read_fd, True)
+os.set_inheritable(write_fd, True)
+os.environ.update(BASH_ENV=sys.argv[2], fixture_read=str(read_fd), fixture_write=str(write_fd))
+os.execvp("bash", ["bash", sys.argv[1], "--pid", str(child), "--interval", "0.05",
+                   "--finish", 'echo "$WAIT_END"'])
+"""
+        try:
+            result = subprocess.run([sys.executable, "-c", fixture, str(waits.WAIT_SHELL), str(startup)],
+                                    capture_output=True, text=True, timeout=SETTLE_LIMIT_S, check=False)
+        except subprocess.TimeoutExpired as error:
+            self.fail(f"wait.sh did not run --finish before the guard. Output: {error.stdout!r}")
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "child state Z\nended\n", ""))
+
     def test_a_stop_runs_the_stop_command_and_waits_for_the_end(self) -> None:
         target = self.sleeper()
         wait = self.start("--interval", "3", "--pid", str(target), "--on-stop", f"kill {target}",

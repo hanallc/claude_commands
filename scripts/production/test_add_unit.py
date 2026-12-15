@@ -31,6 +31,7 @@ from uuid import UUID
 from unittest.mock import call, patch
 from zoneinfo import ZoneInfo
 
+from scripts.accounts import accounts, role_map
 from scripts.agents import member_launch
 from scripts.production import add_unit
 from scripts.production.cli_fixture import invoke_cli
@@ -63,7 +64,7 @@ def setUpModule() -> None:
 
 
 from scripts.production import staff, unit_config
-from scripts.production.production_doc import Production, read_production
+from scripts.production.production_doc import Production, Refusal, read_production
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 class NativeClaudeUnitTests(StaffTestCase):
@@ -292,8 +293,28 @@ class NativeClaudeUnitTests(StaffTestCase):
 
 @final
 class AddUnitLaunchTests(AddUnitTestCase):
+    def test_new_test_unit_selects_the_test_account_before_pilot_validation(self) -> None:
+        pilot = prepare_pilot_launch(self)
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(), "codex2")
+        selected = accounts.SelectableCodexAccount(self.root / ".codex9", "test@example.invalid", "codex9")
+        with (patch.object(accounts, "read_authoritative_role_map", return_value=routes) as read,
+              patch.object(accounts, "check_codex_target", return_value=selected) as check,
+              patch.object(accounts, "check", return_value=[]),
+              patch.object(add_unit, "check_pilot_codex_account", side_effect=Refusal("fixture validation")) as validate):
+            refused = pilot_cli(self, pilot.name, "--standby")
+            self.assertIn("missing codex test account", refused.stderr)
+            check.assert_not_called()
+            validate.assert_not_called()
+            read.return_value = role_map.RoleMap(routes.groups, routes.workers, test=role_map.TestAccounts(codex="codex9"))
+            requested = pilot_cli(self, pilot.name, "--standby", "--account", "codex9")
+            self.assertIn("fixture validation", requested.stderr)
+            self.assertEqual(check.call_args.args[0], "codex9")
+            self.assertEqual(validate.call_args.args[0], selected)
+        self.assertEqual(self.herdr_calls(), [])
+
     def test_pilot_profile_refuses_conflicts_and_leaves_ordinary_launch_available(self) -> None:
         pilot = prepare_pilot_launch(self)
+        self.set_test_accounts()
         occupied = pilot.name + "-occupied"
         member = fixture_member("unit", name=occupied, parent=pilot.parent.id)
         override = pilot.name + "-override"
@@ -319,6 +340,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
                 self.assertFalse(self.unit_tree(name).exists())
         self.assertEqual(staff.by_id(member.id), member)
         self.assertEqual(self.herdr_calls(), [])
+        self.production_name = "build-followups"
         for name in ("fixture-control", "pilot-assignment"):
             with self.subTest(name=name):
                 self.prepare_herdr_launch(name, "--standby")
@@ -334,6 +356,13 @@ class AddUnitLaunchTests(AddUnitTestCase):
     def setUp(self) -> None:
         super().setUp()
         self.configure_main_checkout(self.checkout)
+
+    def set_test_accounts(self) -> None:
+        with patch.dict(os.environ, self.env):
+            path = role_map.groups_file()
+        groups = cast(dict[str, object], json.loads(path.read_text()))
+        groups["test"] = {"claude": "claude2", "codex": "codex2"}
+        _ = path.write_text(json.dumps(groups))
 
     def configure_main_checkout(self, checkout: Path) -> None:
         write_main_checkout_fixture(Path(self.env["CONF_DIR"]), "origin", checkout)
@@ -1173,6 +1202,8 @@ class AddUnitLaunchTests(AddUnitTestCase):
         for name, named in (("alpha", False), ("i1716-00e4a339-5-ordinary", True)):
             with self.subTest(named_sibling=named):
                 if named:
+                    self.use_test_production()
+                    self.set_test_accounts()
                     _ = write_registry(self.agent_config, {
                         "production.claude": {"director": "opus:xhigh"},
                         "roles": {"unit.i1716-00e4a339-5-sibling.model": "codex:gpt-test:high"},
@@ -1183,7 +1214,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
                 self.assertNotIn("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE", self.pane_environment())
                 self.assertNotIn(member_launch.UNIT_LAUNCH_INTENT_ENV, self.pane_environment())
                 with patch.dict(os.environ, self.env):
-                    row = next(row for row in staff.find(kind="unit") if row.name == name)
+                    row = next(row for row in staff.find(kind="test_unit" if named else "unit") if row.name == name)
                 self.assertEqual(row.code_mode, staff.NoCodeMode())
                 self.assertIsInstance(row.ownership, staff.LegacyOwnership)
 
@@ -1320,6 +1351,8 @@ class AddUnitLaunchTests(AddUnitTestCase):
 
     def test_a_bound_claude_unit_requires_the_bridge_before_staff_admission(self) -> None:
         name = "i1716-00e4a339-5-bridge"
+        self.use_test_production()
+        self.set_test_accounts()
         _ = write_registry(self.agent_config, {"roles": {f"unit.{name}.model": "claude:opus:high"}})
         (self.state / "ready").unlink()
         before = self.staff.staff_file.read_bytes()

@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from threading import Thread
 from typing import Literal, Never, TypedDict, cast, override
 
+from scripts.production.development_roles import base_kind
 from scripts.accounts import role_map
 from scripts.agents import remote
 from scripts.agents.inventory import CheckoutState, Host, InvalidInventory, Inventory, inventory, parse_inventory
@@ -100,7 +101,7 @@ def _local_inventory(login: str) -> tuple[Inventory, dict[str, list[str]]]:
         report = inventory(login)
         live_ids = {session["session_id"] for session in report["sessions"]}
         directors = [row for row in membership.rows if row.current_session in live_ids
-                     and row.kind in ("unit", "showrunner")
+                     and base_kind(row.kind) in ("unit", "showrunner")
                      and isinstance(row.paused, staff.Paused) and row.paused.keep_workers]
         if not directors:
             return report, {}
@@ -132,7 +133,7 @@ class PeerStatusAuthority:
     def encode(self) -> str:
         return json.dumps({
             "staff": self.membership.encode(),
-            "role_map": role_map.encode_role_map(self.accounts),
+            "role_map": role_map.encode_role_map(self.accounts, include_test=False),
         })
 
 

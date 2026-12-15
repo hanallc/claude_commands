@@ -25,6 +25,7 @@ from scripts.production.production_doc import Production
 from scripts.review_links import change_browser, change_page, decision_store, efficiency_reviews, new_item_dialog, review_items, review_later, review_submissions
 from scripts.review_links import page_frame, picture_links, question_path, question_record, reply_tokens, review_events
 from scripts.review_links.review_events import KeepMark, MarkChange, NoMark, ReviewMark
+from scripts.production.development_roles import base_kind
 
 PY = '~/.claude/scripts/lib/py ~/.claude/scripts/'
 
@@ -862,7 +863,7 @@ def _question_filing_retry(saved: review_submissions.SavedSubmission, fields: di
             raise OSError(f"The recipient for {saved.id} is unavailable.")
         assignee_row = review_submissions.assigned_member(details.assignment, recipient, members)
         source = new_item_dialog.filing_source(details.notice)
-        unit = assignee_row.name if assignee_row.kind == "unit" else ""
+        unit = assignee_row.name if base_kind(assignee_row.kind) == "unit" else ""
         return review_submissions.ListFilingUnavailable(reason, review_submissions.PendingProducerFiling(
             assignee_row.id, recipient.id, unit, source, author))
     return review_submissions.ListFilingUnavailable(reason, review_submissions.PendingSelectedFiling(author=author))
@@ -1098,7 +1099,7 @@ def _claim_submission_delivery(address: review_submissions.SubmissionAddress, st
             if isinstance(assignment, new_item_dialog.ChosenAssignee):
                 name = review_items.name(assignment.id, staff.snapshot())
                 assignment_line = f"\n{name} is the assignee."
-            elif (recipient := staff.by_id(saved.owner)) is not None and recipient.kind == "producer":
+            elif (recipient := staff.by_id(saved.owner)) is not None and base_kind(recipient.kind) == "producer":
                 assignment_line = "\nYou assign it."
             message = (f'New {label} {saved.id}{source}.{assignment_line}\n\n{words or saved.words}{evidence}\n\n'
                        + change_page.reply_command(saved.key))
@@ -1351,7 +1352,7 @@ def decision_action(item: review_items.ReviewItem, action: str, words: str,
             assigned = next((member for member in approval_assignees(members) if member.id == assignee), None)
             if assigned is None:
                 raise question_record.AnswerRefused('Choose a current showrunner or unit director.')
-            approve_proposal_for_unit = isinstance(source, review_items.ProposalSource) and assigned.kind == 'unit'
+            approve_proposal_for_unit = isinstance(source, review_items.ProposalSource) and base_kind(assigned.kind) == 'unit'
             recipient = assigned.id
             answer = logged = f'approved, assigned to {assigned.name}'
             if not approve_proposal_for_unit:

@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast
 from uuid import uuid4
 
+from scripts.production.development_roles import base_kind
 from scripts.lib import atomic_file, conf, folder_publication
 
 if TYPE_CHECKING:
@@ -118,7 +119,7 @@ def member_for(row: staff.StaffRow, record: staff.StaffSnapshot) -> Member:
     from scripts.production import staff
 
     name = row.name
-    parent = record.by_id(row.parent.id) if row.kind == "worker" and isinstance(row.parent, staff.ReportsTo) else None
+    parent = record.by_id(row.parent.id) if base_kind(row.kind) == "worker" and isinstance(row.parent, staff.ReportsTo) else None
     if parent is not None and not name.startswith(f"{parent.name}-"):
         name = f"{parent.name}-{name}"
     return Member(str(row.id), name)
@@ -522,10 +523,30 @@ def select_folder(root: Path, base: str, claimant: FolderRecord, *,
     raise AssertionError("folder candidates ended")
 
 
-def _recorded_session_runs(folder: Path, deadline: float) -> bool:
-    """A background session runs without its folder lock, so the registry decides."""
-    record = read_record(folder)
-    return record is not None and _session_runs(record["session_id"], deadline=deadline)
+@dataclass
+class _WalkRegistry:
+    """One session registry read for a launch walk, which holds the session root names (List 2828).
+
+    A background session runs without its folder lock, so the registry decides. A read with an unreadable record
+    falls back to a read for each session, because only that read can show the record is another session's.
+    """
+
+    deadline: float
+    reading: session_records.RegistryRead | None = None
+
+    def runs(self, folder: Path) -> bool:
+        from scripts.message import session_records
+
+        record = read_record(folder)
+        if record is None:
+            return False
+        if self.reading is None:
+            try:
+                self.reading = session_records.read_registry(deadline=self.deadline)
+            except session_records.RegistryReadExpired as error:
+                self.reading = error.registry
+        shared = None if self.reading.unreadable else self.reading
+        return _session_runs(record["session_id"], shared, deadline=self.deadline)
 
 
 def _save_folder(root: Path, folder: Path, record: FolderRecord) -> None:
@@ -680,13 +701,14 @@ def _prepare_launch(root: Path, launch: ClaudeLaunch, environment: dict[str, str
                 else FolderRecord(owner=session_id, session_id=session_id))
     candidates = publication_candidates(root, _launch_candidates(root, resolved_member, session_id, cwd, environment, math.inf))
     with hold_folder_publication(root, candidates, migrate=True), selection_lock(root, deadline=deadline):
+        registry = _WalkRegistry(deadline)
         current = publication_candidates(root, _launch_candidates(root, resolved_member, session_id, cwd, environment, deadline))
         if set(current).difference(candidates):
             raise BlockingIOError(f"{root}: the launch names changed")
         for folder in current:
             _check_selection_deadline(deadline)
             hold = _take_hold(folder, create=False)
-            if not _claim_allowed(folder, claimant, hold) or _recorded_session_runs(folder, deadline):
+            if not _claim_allowed(folder, claimant, hold) or registry.runs(folder):
                 if isinstance(hold, int):
                     os.close(hold)
                 continue

@@ -291,8 +291,8 @@ def _local_document_bindings() -> tuple[str, list[tuple[staff.StaffRow, staff.Li
     try:
         machine = remote.local_machine()
         with suppress(staff.StaffAbsent):
-            return machine, [(row, row.doc) for row in staff.local_snapshot().find(kind="showrunner")
-                             if isinstance(row.doc, staff.LiveDoc)]
+            return machine, [(row, row.doc) for row in staff.local_snapshot().rows
+                             if row.kind in ("showrunner", "test_showrunner") and isinstance(row.doc, staff.LiveDoc)]
         return machine, []
     except (OSError, ValueError) as error:
         raise ProductionPathsError(f"cannot read the local staff record: {error}") from error
@@ -301,7 +301,7 @@ def _local_document_bindings() -> tuple[str, list[tuple[staff.StaffRow, staff.Li
 def local_production_documents() -> tuple[staff.StaffRow, ...]:
     """Read local showrunner rows with live production documents."""
     machine, bindings = _local_document_bindings()
-    return tuple(row for row, binding in bindings if binding.machine == machine)
+    return tuple(row for row, binding in bindings if row.kind == "showrunner" and binding.machine == machine)
 
 
 def _notes_path(main: Path, owner: staff.StaffRow) -> Path:
