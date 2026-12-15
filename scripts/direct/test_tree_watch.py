@@ -46,7 +46,7 @@ class ShellWatcher:
 @final
 class TreeWatchTests(TreeWatchFixture):
     def shell_watcher(self, parent: int, package: str = "sample", *,
-                      paced: bool = True, notify: bool = False) -> tuple[ShellWatcher, Path, str]:
+                      paced: bool = True) -> tuple[ShellWatcher, Path, str]:
         folder = Path(self.enterContext(tempfile.TemporaryDirectory(dir=self.root.parent)))
         start, fired, metadata = (folder / name for name in ("start", "fired", "metadata"))
         before = self.key(package, start=str(start))
@@ -62,6 +62,7 @@ class TreeWatchTests(TreeWatchFixture):
 if [[ "$0" == */wait.sh ]]; then
     read() {
         if [[ "${2:-}" == -t ]]; then
+            printf '%s\\n' "$3" > "$TREE_WAIT_INTERVAL_FILE"
             printf . >&"$TREE_READY_FD"
             builtin read -r -u "$TREE_WAIT_FD" _ || :
             return 1
@@ -70,9 +71,8 @@ if [[ "$0" == */wait.sh ]]; then
     }
 fi
 """)
-            environment.update(BASH_ENV=str(startup), TREE_READY_FD=str(report), TREE_WAIT_FD=str(permit))
-        if notify:
-            environment["VERIFY_TREE_WATCH_NOTIFY"] = "1"
+            environment.update(BASH_ENV=str(startup), TREE_READY_FD=str(report), TREE_WAIT_FD=str(permit),
+                               TREE_WAIT_INTERVAL_FILE=str(folder / "interval-used"))
         tree = Path(tree_watch.__file__)
         try:
             process = subprocess.Popen([str(tree.with_suffix(".sh")), "--wait", sys.executable, str(tree),
@@ -185,14 +185,62 @@ fi
         self.assert_shell_fires(process, fired, before)
         self.assertEqual(fired.with_name(fired.name + ".path").read_text(), relative + "\n")
 
-    def test_watched_change_signals_the_parent(self) -> None:
+    def test_watched_change_stops_the_workload_without_signalling_verify(self) -> None:
         signals: list[int] = []
         previous = signal.signal(signal.SIGUSR2, lambda received, _: signals.append(received))
         self.addCleanup(signal.signal, signal.SIGUSR2, previous)
-        watcher, fired, before = self.shell_watcher(os.getpid(), notify=True)
-        _ = (self.root / "sample/src/lib.rs").write_text("// signal the parent\n")
+        self.environment["VERIFY_TREE_WATCH_NOTIFY"] = "1"
+        with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                              env=self.environment, stdin=subprocess.PIPE) as workload:
+            try:
+                watcher, fired, before = self.shell_watcher(os.getpid())
+                _ = fired.with_suffix(".workload").write_text(f"child {workload.pid}\n")
+                _ = (self.root / "sample/src/lib.rs").write_text("// change the workload input\n")
+                self.assert_shell_fires(watcher, fired, before)
+                _ = workload.wait(timeout=WATCH_DEADLINE)
+                self.assertEqual(workload.returncode, -signal.SIGTERM)
+                self.assertEqual(signals, [])
+            finally:
+                if workload.poll() is None:
+                    workload.kill()
+
+    def test_a_global_excludes_change_updates_the_watch_key(self) -> None:
+        config = Path(self.enterContext(tempfile.TemporaryDirectory(dir=self.root.parent)))
+        self.environment["XDG_CONFIG_HOME"] = str(config)
+        relative = "sample/src/local.rs"
+        source = self.root / relative
+        _ = source.write_text("// local input\n")
+
+        watcher, fired, before = self.shell_watcher(os.getpid())
+        default = config / "git/ignore"
+        default.parent.mkdir()
+        _ = default.write_text(relative + "\n")
         self.assert_shell_fires(watcher, fired, before)
-        self.assertEqual(signals, [signal.SIGUSR2])
+
+        excludes = config / "custom ignores"
+        _ = excludes.write_text(relative + "\n")
+        _ = subprocess.run(["git", "config", "--local", "core.excludesFile", str(excludes)], env=self.environment,
+                           cwd=self.root, check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+        watcher, fired, before = self.shell_watcher(os.getpid())
+        _ = excludes.write_text("")
+        _ = source.write_text("// newly visible input\n")
+        self.assert_shell_fires(watcher, fired, before)
+        self.assertEqual(fired.with_suffix(".path").read_text(), relative + "\n")
+
+    def test_exported_errexit_keeps_the_watcher_live_after_an_unchanged_key(self) -> None:
+        self.environment["SHELLOPTS"] = "errexit"
+        watcher, fired, before = self.shell_watcher(os.getpid())
+        _ = (self.root / "unwatched").touch()
+        self.assert_shell_observes(watcher)
+        _ = (self.root / "sample/src/lib.rs").write_text("// a watched edit\n")
+        self.assert_shell_fires(watcher, fired, before)
+
+    def test_the_shell_uses_the_normalized_scientific_interval(self) -> None:
+        self.environment["VERIFY_TREE_WATCH_S"] = "1e-2"
+        watcher, fired, before = self.shell_watcher(os.getpid())
+        self.assertEqual(fired.with_name("interval-used").read_text(), "0.01\n")
+        _ = (self.root / "sample/src/lib.rs").write_text("// a watched edit\n")
+        self.assert_shell_fires(watcher, fired, before)
 
     @unittest.skipUnless(sys.platform == "linux", "requires Linux memory accounting")
     def test_shell_waiter_memory_stays_below_the_limit(self) -> None:

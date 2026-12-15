@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Wait for a possible tree change. Read the Git key only when file details change.
+set +e
 set -u
 
 if [[ "${1:-}" == --stat ]]; then
@@ -32,19 +33,13 @@ if [[ "$mode" == --check ]]; then
     fi
     "$python" "$tree" --watch-key --watch-finish "$start" "$fired" "$parent" "$@" < "$metadata"
     case $? in
-        0)
-            if [[ "${VERIFY_TREE_WATCH_NOTIFY:-}" == 1 ]]; then kill -USR2 "$parent" 2>/dev/null || :; fi
-            exit 10
-            ;;
+        0) exit 10 ;;
         3) exit 3 ;;
         *) exit 0 ;;
     esac
 fi
 
-interval=${VERIFY_TREE_WATCH_S:-5}
-if [[ ! "$interval" =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)$ || ! "$interval" =~ [1-9] ]]; then
-    interval=5
-fi
+IFS= read -r interval < "$start.interval" || exit 3
 printf -v step '%q ' "$script" --check "$python" "$tree" "$start" "$fired" "$parent" "$metadata" "$@"
 printf -v finish '%q ' "$script" --finish
 exec "$direct/../lib/wait.sh" --interval "$interval" --pid "$parent" --step "$step" \

@@ -16,8 +16,10 @@ try:
 except FileNotFoundError:
     pass
 
+from decimal import Decimal
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import signal
@@ -322,6 +324,16 @@ def parent_alive(pid: int) -> bool:
         return True
 
 
+def global_excludes_path(top: bytes) -> bytes:
+    try:
+        return run("git", "-C", top, "config", "--null", "--path", "--get", "core.excludesFile").removesuffix(b"\0")
+    except subprocess.CalledProcessError as error:
+        if error.returncode != 1:
+            raise
+    config = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return os.fsencode(Path(config) / "git/ignore")
+
+
 def watch_stat_paths(inputs: TreeInputs, state: Path) -> list[bytes]:
     """Include directories that can gain inputs and files that can change Git's view."""
     top = inputs.real_top
@@ -363,6 +375,13 @@ def watch_stat_paths(inputs: TreeInputs, state: Path) -> list[bytes]:
             raise
     for name in git_paths:
         add(run("git", "-C", top, "rev-parse", "--path-format=absolute", "--git-path", name).rstrip(b"\n"))
+    if excludes := global_excludes_path(top):
+        path = os.path.join(top, excludes)
+        add(path)
+        add(os.path.dirname(path))
+        resolved = os.path.realpath(path)
+        add(resolved)
+        add(os.path.dirname(resolved))
     return sorted(paths)
 
 
@@ -387,6 +406,17 @@ def watch_stats(inputs: TreeInputs, start: Path) -> Path | None:
         return prepare_watch_stats(inputs, start)
     except (OSError, subprocess.SubprocessError):
         return None
+
+
+def watch_interval() -> str:
+    default = 5.0
+    try:
+        interval = float(os.environ.get("VERIFY_TREE_WATCH_S", str(default)))
+    except ValueError:
+        interval = default
+    if not math.isfinite(interval) or interval <= 0:
+        interval = default
+    return format(Decimal(str(interval)), "f")
 
 
 def stop_workload(registration: Path, parent: int) -> None:
@@ -477,6 +507,7 @@ def main(args: list[str]) -> int:
         )
         if start:
             _ = Path(start + ".paths").write_text(json.dumps(inputs.watch_entries))
+            _ = Path(start + ".interval").write_text(watch_interval() + "\n")
             if state is not None:
                 save_watch_stats(state)
             _ = Path(start).write_text(watched + "\n")

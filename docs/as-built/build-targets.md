@@ -914,11 +914,13 @@ Files inside `UNIT_SESSION_DIR` and `UNIT_RUN_DIR` do not count.
 Lint watches only the clippy judgment after mend, fixes, and formatting.
 Other commands have no tree watcher.
 At startup, Python saves file details for the watched inputs and their directories.
+It also saves details for the global Git excludes file and its parent directory.
 `tree_watch.sh` uses `wait.sh` to check these details every five seconds.
 `VERIFY_TREE_WATCH_S` can change this interval.
 The shell starts Python when the details change.
 A changed nonempty key writes `FIRED` and records the changed path.
-The shell sends USR2 to Verify after Python writes the result.
+Python stops the registered workload after it writes the result.
+Verify reads the result and cancels the run.
 An unreadable snapshot cannot prove a change and does not fire.
 A missing parent ends the watcher with status 3.
 
