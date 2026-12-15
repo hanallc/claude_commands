@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import io
 import json
 import os
@@ -179,6 +180,36 @@ class StrandedCheckpointTests(StaffTestCase):
         self.assertEqual(self.seed(self.root / "stall-watch"),
                          (1, "Created 0 checkpoint files.\n", f"checkpoint seed: {repo}: origin/main is unavailable\n"))
 
+    def test_seed_fetches_relative_origin_from_the_saved_checkout(self) -> None:
+        checkout = self.root / "checkout"
+        metadata = self.root / "metadata"
+        metadata.mkdir()
+        repository = metadata / "storage"
+        origin = self.root / "origin"
+        wrong_origin = metadata / "origin"
+        for remote in (origin, wrong_origin):
+            self.git(self.root, "init", "--bare", "-qb", "main", str(remote))
+        self.git(self.root, "init", "-qb", "main", "--separate-git-dir", str(repository), str(checkout))
+        _ = commit_repository(checkout, "Main", allow_empty=True)
+        self.git(checkout, "remote", "add", "origin", "../origin")
+        self.git(checkout, "push", "origin", "main")
+        self.git(checkout, "push", str(wrong_origin), "main", "main:wrong")
+        self.git(checkout, "switch", "-qc", "work")
+        commit = commit_repository(checkout, "Checkpoint", allow_empty=True)
+        self.git(checkout, "push", "origin", "work")
+        self.git(checkout, "update-ref", "-d", "refs/remotes/origin/work")
+        first = {**self.event("1", commit, 100, "first", repository), "working_dir": str(checkout)}
+        second = {**first, "phase_id": "2", "event_id": "second"}
+        _ = self.history("active", "unit", first, second)
+        with staff.supplied_snapshot(staff.StaffSnapshot(())):
+            self.assertEqual(self.seed(self.root / "stall-watch"), (0, "Created 2 checkpoint files.\n", ""))
+
+        shutil.rmtree(checkout)
+        with patch.object(subprocess, "run", side_effect=AssertionError("Git ran without a checkout")):
+            self.assertEqual(self.seed(self.root / "empty-state"),
+                             (1, "Created 0 checkpoint files.\n",
+                              f"checkpoint seed: {repository}: no verified checkout at {repository}\n"))
+
     def test_seed_observes_voids_and_drops_after_fetch_and_before_save(self) -> None:
         checkout, _ = self.checkout_with_origin()
         self.git(checkout, "switch", "-qc", "work")
@@ -192,8 +223,9 @@ class StrandedCheckpointTests(StaffTestCase):
         fetch = stranded_checkpoints.fetch_seed_main
         save = checkpoint_store.save_seed
 
-        def void_during_fetch(repository: Path, git_seconds: float, fetch_seconds: float) -> tuple[Path, str]:
-            result = fetch(repository, git_seconds, fetch_seconds)
+        def void_during_fetch(repository: Path, git_seconds: float, fetch_seconds: float, *,
+                              saved_checkout: Path | None) -> tuple[Path, str]:
+            result = fetch(repository, git_seconds, fetch_seconds, saved_checkout=saved_checkout)
             _ = self.history("active", "unit", first, second, void)
             return result
 
@@ -209,6 +241,41 @@ class StrandedCheckpointTests(StaffTestCase):
               patch.object(checkpoint_store, "save_seed", side_effect=drop_before_save)):
             self.assertEqual(self.seed(state), (0, "Created 0 checkpoint files.\n", ""))
         self.assertEqual(checkpoint_store.read_all(state), ([], []))
+
+    def test_seed_replays_history_without_the_checkpoint_lock(self) -> None:
+        state = self.root / "stall-watch"
+        repository = self.root / "repo"
+        commit = "1" * 40
+        voided = checkpoint_store.Checkpoint("unit", "1", commit, 100, repository, "voided")
+        dropped = voided._replace(phase="2", event_id="dropped")
+        existing = voided._replace(phase="3", event_id="existing", reported=150)
+        replacement = voided._replace(time=120, event_id="replacement")
+        self.assertTrue(checkpoint_store.save(state, existing))
+        replay = checkpoint_store.history_checkpoints
+
+        def invalidate(*, verified: dict[tuple[str, str], checkpoint_store.Checkpoint]
+                       ) -> checkpoint_store.HistoryCheckpoints:
+            self.assertEqual(set(verified.values()), {voided, dropped})
+            folder = os.open(state / "checkpoints", os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(folder)
+            self.assertCountEqual(checkpoint_store.read_all(state)[0], [voided, dropped, existing])
+            _ = self.history("active", "unit", self.event("1", commit, 100, "voided", repository),
+                             self.event("2", commit, 100, "dropped", repository),
+                             {"event_type": "checkpoint_voided", "voided_event_id": "voided"},
+                             {"event_type": "phase_dropped", "phase_id": "2", "timestamp_epoch": 120},
+                             self.event("1", commit, 120, "replacement", repository))
+            self.assertTrue(checkpoint_store.save(state, replacement))
+            return replay(verified=verified)
+
+        with (patch.dict(os.environ, {"UNIT_HISTORY_DIR": str(self.root / "history")}),
+              patch.object(checkpoint_store, "history_checkpoints", side_effect=invalidate)):
+            self.assertEqual(checkpoint_store.save_seed(state, [voided, dropped, existing]), (0, []))
+        records, problems = checkpoint_store.read_all(state)
+        self.assertCountEqual(records, [existing, replacement])
+        self.assertEqual(problems, [])
 
     def test_seed_reports_a_git_timeout_for_the_repository(self) -> None:
         checkout, main = self.checkout_with_origin()

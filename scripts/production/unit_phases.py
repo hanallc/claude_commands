@@ -1935,6 +1935,9 @@ def orphan_checkpoint_lines(checkpoints: Sequence[checkpoint_store.Checkpoint], 
                 continue
             if checkpoint.reported is None:
                 stranded_checkpoints.require_checkpoint_commit(repository, checkpoint.commit, deadline)
+                main = stranded_checkpoints.local_main(repository, deadline)
+                if main is not None and stranded_checkpoints.contains(repository, checkpoint.commit, main, deadline):
+                    continue
         except stranded_checkpoints.CheckpointScopeUnavailable as error:
             session_staff.report_anomaly(f"{checkpoint.repository}: {error}")
             return []

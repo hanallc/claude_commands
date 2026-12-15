@@ -1382,7 +1382,8 @@ class UnitPhasesTests(unittest.TestCase):
 
     def test_board_requires_the_repository_and_commit_for_a_pending_notice(self) -> None:
         now = datetime(2026, 11, 15, 18, tzinfo=UTC).timestamp()
-        commit = self.repository()
+        _ = self.repository()
+        commit = commit_repository(self.root, "Unmerged checkpoint", allow_empty=True)
         valid = checkpoint_store.Checkpoint("unit", "6", commit, now - 600, self.root, "first")
         missing_repository = valid._replace(phase="7", repository=self.root / "missing")
         missing_commit = valid._replace(phase="8", commit="1" * 40)
@@ -1392,6 +1393,22 @@ class UnitPhasesTests(unittest.TestCase):
             lines = unit_phases.orphan_checkpoint_lines([missing_repository, missing_commit, valid],
                                                        staff.StaffSnapshot(()), now=now, zone=ZoneInfo("UTC"))
         self.assertEqual(lines, [f"unit phase 6: checkpoint {commit[:9]} at 17:50; report pending"])
+
+    def test_board_hides_pending_checkpoints_on_local_origin_main_without_fetching(self) -> None:
+        now = datetime(2026, 11, 15, 18, tzinfo=UTC).timestamp()
+        merged = self.repository()
+        tip = commit_repository(self.root, "Advance origin main", allow_empty=True)
+        _ = self.git("update-ref", "refs/remotes/origin/main", tip)
+        pending = commit_repository(self.root, "Unmerged checkpoint", allow_empty=True)
+        closed = checkpoint_store.Checkpoint("unit", "6", merged, now - 600, self.root, "merged")
+        opened = closed._replace(phase="7", commit=pending, event_id="pending")
+        with (patch.object(conf, "read", return_value=Mock(number=Mock(return_value=5))),
+              patch.object(stranded_checkpoints, "merge_rows", return_value=stranded_checkpoints.MergeLine([])),
+              patch.object(subprocess, "run", wraps=subprocess.run) as git):
+            lines = unit_phases.orphan_checkpoint_lines([closed, opened], staff.StaffSnapshot(()),
+                                                       now=now, zone=ZoneInfo("UTC"))
+        self.assertEqual(lines, [f"unit phase 7: checkpoint {pending[:9]} at 17:50; report pending"])
+        self.assertNotIn("fetch", [cast(list[str], call.args[0])[3] for call in git.call_args_list])
 
     def test_finished_checkpoints_remain_visible_until_they_merge(self) -> None:
         member = self.member("finished")

@@ -313,16 +313,28 @@ def checkpoint_showrunner(unit: staff.StaffRow | None, members: staff.StaffSnaps
     return parent if parent in staff.active(members, "showrunner") else None
 
 
-def fetch_seed_main(repository: Path, git_seconds: float, fetch_seconds: float) -> tuple[Path, str]:
-    # A relative origin URL uses the checkout folder.
-    checkout = repository.parent if repository.name == ".git" else repository
+def local_main(repository: Path, deadline: float) -> str | None:
+    result = _git(repository, ["rev-parse", "--verify", "--quiet", f"{MAIN_REF}^{{commit}}"],
+                  deadline, allowed=(0, 1))
+    main = result.stdout.strip()
+    return main if result.returncode == 0 and checkpoint_store.COMMIT.fullmatch(main) else None
+
+
+def fetch_seed_main(repository: Path, git_seconds: float, fetch_seconds: float, *,
+                    saved_checkout: Path | None = None) -> tuple[Path, str]:
+    candidate = saved_checkout or (repository.parent if repository.name == ".git" else repository)
+    try:
+        opened = git_files.at(candidate)
+    except git_files.GitFilesError as error:
+        raise ValueError(f"no verified checkout at {candidate}") from error
+    if repository not in (opened.common_dir, opened.toplevel):
+        raise ValueError(f"no verified checkout at {candidate}")
+    checkout = opened.toplevel
     _ = _git(checkout, ["fetch", "--atomic", "--prune", "--no-tags", "--no-auto-maintenance",
                         "--no-recurse-submodules", "--no-write-fetch-head", "--refmap=",
                         "origin", "+refs/heads/*:refs/remotes/origin/*"], time.monotonic() + fetch_seconds)
-    result = _git(checkout, ["rev-parse", "--verify", "--quiet", f"{MAIN_REF}^{{commit}}"],
-                  time.monotonic() + git_seconds, allowed=(0, 1))
-    main = result.stdout.strip()
-    if result.returncode or not checkpoint_store.COMMIT.fullmatch(main):
+    main = local_main(checkout, time.monotonic() + git_seconds)
+    if main is None:
         raise ValueError("origin/main is unavailable")
     return checkout, main
 
@@ -390,12 +402,14 @@ def seed(state_dir: Path) -> int:
     """Create missing files for checkpoints that a live branch holds outside main."""
     git_seconds = git_check_seconds()
     fetch_seconds = conf.read_or_repository("send").number("delivery_timeout")
-    discovery = checkpoint_store.history_checkpoints(seed_git_seconds=git_seconds)
+    checkouts: dict[Path, Path] = {}
+    discovery = checkpoint_store.history_checkpoints(seed_git_seconds=git_seconds, seed_checkouts=checkouts)
     refreshed: dict[Path, tuple[Path, str]] = {}
     problems: list[str] = []
     for repository in dict.fromkeys(record.repository for record in discovery.records):
         try:
-            refreshed[repository] = fetch_seed_main(repository, git_seconds, fetch_seconds)
+            refreshed[repository] = fetch_seed_main(repository, git_seconds, fetch_seconds,
+                                                    saved_checkout=checkouts.get(repository))
         except (*checkpoint_store.CHECKPOINT_ERRORS, RuntimeError) as error:
             problems.append(f"{repository}: {error}")
     records, history_problems, skipped = (checkpoint_store.history_checkpoints(seed_git_seconds=git_seconds)

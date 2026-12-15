@@ -1637,6 +1637,7 @@ For a retired unit or a unit without a showrunner, it sends the notice to each s
 If the watcher finds no match, it prints a diagnostic.
 The board lists overdue local checkpoints without a unit showrunner when the merge line does not carry them.
 It verifies the repository and commit before it shows a pending report.
+It uses the local `origin/main` to hide pending reports for merged commits.
 It uses the Send check timeout for Git reads.
 It names the repository if a Git read times out.
 It shows recorded report times without a fetch.
@@ -1659,7 +1660,8 @@ Run the seed command on natedev to recover files from its local histories.
 ```
 
 The command reads local run histories to find repositories.
-It fetches and prunes the origin branches once per repository.
+It fetches and prunes the origin branches once per repository from its verified checkout.
+It skips a repository with one diagnostic if no saved checkout resolves.
 It skips a repository if it cannot resolve the fetched `origin/main` commit.
 It uses the Send delivery timeout for fetches and the Send check timeout for other Git commands.
 It reads the run histories again after the fetches.
@@ -1667,7 +1669,9 @@ It creates a missing file only if the commit is outside main and a live branch h
 A live branch is a current origin branch or a branch in a verified checkout of an active unit on natedev.
 The seed checks the unit worktree and its registered phase worktrees.
 The command skips commits without a live branch.
-It checks for voids and phase drops again under the checkpoint lock before it creates files.
+It reads the histories again outside the checkpoint lock after it creates files.
+It removes files it created for events that the history no longer permits.
+It locks each file operation separately.
 It preserves existing files and their report times.
 It prints one count for checkpoints with missing or removed worktrees.
 It prints the number of files it creates.
