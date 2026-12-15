@@ -3251,6 +3251,15 @@ The page title is The Studio.
 `list_page.render` provides the rows, filters, script and status line.
 The Studio menu entry uses `list_page.waiting_updates` for its New badge.
 The first news request moves the saved List seen set to Studio and keeps any unread updates.
+The Delivered pill shows New when its count includes an unseen delivery.
+Clicking Delivered saves only the unseen deliveries that match the active filters.
+The Studio sends the server request token with the save.
+The Studio treats an invalid seen record as empty.
+Each save of the seen record renders each cached Studio query again.
+Reloading or refreshing the Studio keeps the mark off until another delivery appears.
+The Studio keeps saved acknowledgments when a List record cannot load.
+If a save fails, the Studio shows a retry message whenever the failed delivery shows the mark.
+If the save succeeds after a timeout, the next refresh clears the mark and the retry message.
 The Filter line follows the Producer picture tabs.
 The Owner and Tag filters share the same picker as the item tags.
 Click or tab to a filter to open its menu.
