@@ -92,7 +92,7 @@ before_mac_runner() {
     if [[ "${TEST_MAC_WAITER_PID:-}" == "$BASHPID" && "$0" == */lib/wait.sh &&
             "$BASH_COMMAND" == handle_stop_request ]]; then
         trap - DEBUG
-        hold_at_pid_boundary "waiter:$BASHPID"
+        printf 'waiter:%s\n' "$BASHPID" > "$TEST_PID_BOUNDARY"
     fi
     if [[ "$BASHPID" == "$$" ]]; then
         if [[ "$TEST_SIGNAL_BEFORE_PID" == 1 && ( "$BASH_COMMAND" == 'MAC_RUNNER_PID=$!' ||
@@ -162,7 +162,7 @@ trap before_mac_runner DEBUG
             process.send_signal(signal_number)
             # The parent removes the log after it stops the runner.
             log = Path(marker.read_text().strip())
-            self.wait_until(lambda: not log.exists(), "the Mac log removal", directory=log.parent)
+            self.wait_until(lambda: not log.exists(), "the Mac log removal", (process,), directory=log.parent)
             (self.runner_state / "continue-runner").touch()
             if delay_tee:
                 (self.runner_state / "release-tee").touch()
