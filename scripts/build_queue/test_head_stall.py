@@ -124,7 +124,11 @@ class FindStallTests(unittest.TestCase):
         self.assertEqual(stall.shortfall, head_stall.OutsideShortfall(15 * GIB + GIB // 10))
         self.assertEqual(head_stall.builds_text(stall).splitlines()[2:], [
             "The head cannot start with zero build use: natedev then has 15.1 GiB of room, 4.9 GiB short.",
-            "No queue event ends this wait. The head starts only when memory outside the build queue is freed."])
+            "No queue event ends this wait. The head starts only when memory outside the build queue is freed.",
+            "Act now:",
+            "1. Read the live queue: admission_client.py explain.",
+            "2. Find the holds and the largest memory users: the holds in the queue and the agent sessions above.",
+            "3. Send a stop request to the owner of each."])
         fits = head_stall.find_stall(live_shortfall(24 * GIB), 0.0, NOW, LIMIT)
         assert isinstance(fits, head_stall.HeadStall)
         self.assertIsNone(fits.shortfall)
@@ -421,7 +425,8 @@ class WatchTests(unittest.TestCase):
             "- codex (pid 100): 8.0 GiB",
             "- python3 (pid 301): 3.0 GiB",
             "- claude (pid 400): 2.0 GiB",
-            "No queue event ends this wait. The head starts only when memory outside the build queue is freed."]),
+            "No queue event ends this wait. The head starts only when memory outside the build queue is freed.",
+            *head_stall.ACT_NOW]),
             self.sent[0][1])
 
     def test_the_failed_alert_retries(self) -> None:
