@@ -3222,6 +3222,20 @@ TURN_ERROR_LINE = "The turn ended with an error: "
 NO_TURN_REPLY = "The turn left no reply."
 
 
+def _live_transcript_turn(row: staff.StaffRow, passed: dict[str, object]) -> str:
+    """Name a Codex turn that the transcript shows started after the pass start and not ended; "" for none."""
+    backend = staff.backend(row)
+    started = passed.get("started_at")
+    if not isinstance(backend, staff.CodexBackend) or not isinstance(started, (int, float)) or isinstance(started, bool):
+        return ""
+    source = worker_admission.transcript_source(row, backend)
+    events = worker_panes.transcript_turn_events(source, file_lock.device_key(source), float(started))
+    if not events or events[-1].error is not None:
+        return ""
+    at = datetime.fromtimestamp(events[-1].at, timezone.utc).isoformat(timespec="seconds")
+    return f"the worker transcript shows a live turn (task_started at {at} with no turn end)"
+
+
 def turn_left(receipt: DispatchWaitingForRuns | DispatchAwaitingReply | DispatchSubmitted) -> list[str]:
     """Give what the last turn left: its reply text and its error line, or the no-reply line (List 2830)."""
     turn = receipt.reply if isinstance(receipt, DispatchWaitingForRuns) else receipt
@@ -3379,7 +3393,7 @@ def end(parent: StaffId, name: WorkerName, *,
                 if isinstance(receipt, DispatchSubmitted) and receipt.failed_turn_runs and isinstance(lock, worker_panes.WorkerLockAtUse):
                     failed_turns.append((run, row, pass_recorder.string(passed.get("instance_id"))))
                 # One rule (List 2830): a pass whose last turn ended with no DONE, for any reason, can be stopped.
-                # Only a live turn or a live detached run refuses.
+                # Only a live turn or a live detached run refuses. A prompt whose turn has not started can be ended.
                 if (isinstance(completion, progress_history.NoHookCompletion)
                         and isinstance(receipt, (DispatchAwaitingReply, DispatchWaitingForRuns, DispatchSubmitted))):
                     observed = worker_panes.observe_worker(parent, row, record)
@@ -3389,6 +3403,10 @@ def end(parent: StaffId, name: WorkerName, *,
                     if open_pane and isinstance(observed, worker_panes.OpenWorker) and not observed.status.idle:
                         print(f"{row.name}: the worker is in a turn (agent state is {observed.status.value}); "
                               + "run end again after the turn ends", file=sys.stderr)
+                        return ExitCode.KEPT
+                    # The pane state can lag, so the transcript also proves the turn ended (List 2830).
+                    if open_pane and (live_turn := _live_transcript_turn(row, passed)):
+                        print(f"{row.name}: {live_turn}; run end again after the turn ends", file=sys.stderr)
                         return ExitCode.KEPT
                     if open_pane or isinstance(observed, (worker_panes.StoppedWorker, worker_panes.ClosedWorker)):
                         _stop_pass_with_finished_results(row, director, run, passed, delivery, receipt, pane_open=open_pane)

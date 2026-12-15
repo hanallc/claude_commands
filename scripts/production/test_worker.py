@@ -6328,6 +6328,24 @@ class WorkerCommandTests(unittest.TestCase):
         self.assert_end_saves_what_an_ended_turn_left({"message": message, "codex_error_info": "cyber_policy"},
                                                       worker.TURN_ERROR_LINE + message)
 
+    def test_end_keeps_a_pass_whose_transcript_shows_a_live_turn_while_the_pane_shows_idle(self) -> None:
+        # List 2830: the pane state can lag; a task_started record with no turn end is a live turn.
+        def started_turn(pane: str) -> None:
+            self.agent.append_codex_record(pane, {"timestamp": datetime.now(timezone.utc).isoformat(), "type": "event_msg",
+                                                  "payload": {"type": "task_started"}})
+            self.fixture.world.locations[pane]["agent_status"] = "idle"
+
+        with patch.object(self.agent, "complete", side_effect=started_turn):
+            self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        pane, _ = self.agent.submitted[-1]
+        row = self.agent.row(pane)
+        instance = str(worker_panes.worker_pass(row, self.run_dir)["instance_id"])
+        code, _, errors = self.command("end", row.name)
+        self.assertEqual(code, worker.ExitCode.KEPT)
+        self.assertIn(f"{row.name}: the worker transcript shows a live turn (task_started at ", errors)
+        self.assertEqual(progress_history.pass_for_finalization(self.run_dir, instance)["status"], "active")
+        self.assertEqual(staff.by_id(row.id), row)
+
     def test_end_stops_a_pass_whose_turn_left_no_reply(self) -> None:
         self.assert_end_saves_what_an_ended_turn_left(None, worker.NO_TURN_REPLY)
 
