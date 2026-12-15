@@ -746,6 +746,9 @@ A retry refuses if the producer has a different session id.
 The command removes the staff record after a final read confirms that no open List items remain assigned to the producer.
 It keeps the conversation files and document folder.
 A producer clone skips the handoff.
+When staff removes a test producer, it records the model keys for the producer's current and former names.
+`agents prune-test-state` removes those model overrides after the test producer is absent.
+Prune keeps an override if an enrolled producer owns the name.
 
 ### First start
 

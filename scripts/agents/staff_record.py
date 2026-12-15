@@ -16,8 +16,9 @@ from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 OWNER_MACHINE = "natedev"
 
 GUARD_ENROLLMENT_FIELDS = frozenset(("schema", "rows", "completeness"))
-GUARD_UNRELATED_FIELDS = frozenset(("pending_retire", "inputs", "retirement_cleanup", "priority_request_proofs",
-                                   "design_workers", "sealed_design_starts", "publication_receipts"))
+GUARD_UNRELATED_FIELDS = frozenset(("pending_retire", "inputs", "retirement_cleanup", "retired_test_model_keys",
+                                   "priority_request_proofs", "design_workers", "sealed_design_starts",
+                                   "publication_receipts"))
 Kind = Literal[BaseKind, TestKind]
 STAFF_KINDS: tuple[Kind, ...] = ("showrunner", "unit", "worker", "producer", "session", *TEST_KINDS)
 UnitType = Literal["direct", "merge", "style"]

@@ -1028,6 +1028,27 @@ class RetiredTestStateTests(StaffTestCase):
                          name="i1716-absent-producer")
         self.check_cleanup(member, ["prune-test-state"], keep_profile=True)
 
+    def test_prune_removes_an_absent_test_producer_override_and_keeps_a_live_namesake(self) -> None:
+        removed = fixture_member("test_producer", name="removed-producer")
+        shared = fixture_member("test_producer", name="shared-producer")
+        with mock.patch.object(staff, "require_stopped"):
+            self.assertEqual(staff.retire(removed.id), removed)
+            self.assertEqual(staff.retire(shared.id), shared)
+        live = fixture_member("producer", name=shared.name)
+        profile = "claude:opus:high"
+        kept = {f"producer.{live.name}": profile}
+        registry = write_registry(self.root / "models.conf", {
+            "roles": {**kept, f"producer.{removed.name}": profile},
+        }, replace_sections=("assignments",))
+        groups = self.root / "groups.json"
+        _ = groups.write_text("{}")
+        with (mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"}),
+              mock.patch.object(role_map, "groups_file", return_value=groups),
+              mock.patch.object(role_map, "is_role_map_host", return_value=True),
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(shutdown.main(["prune-test-state"]), 0, errors.getvalue())
+        self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"], kept)
+
     def test_prune_uses_test_showrunner_retirement_receipts_and_keeps_live_namesakes(self) -> None:
         registry = self.root / "models.conf"
         profile = "claude:opus:high"
