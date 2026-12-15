@@ -1867,7 +1867,7 @@ _row_in_operation: ContextVar[StaffRow] = ContextVar("_row_in_operation")
 
 
 @contextmanager
-def row_operation(reference: str) -> Generator[None]:
+def row_operation(reference: str, *, unlock_on_exit: bool = False) -> Generator[None]:
     """Lock one staff row across lifecycle commands and inherited children."""
     if _joined_operation(*_row_lock(reference)):
         yield
@@ -1880,7 +1880,7 @@ def row_operation(reference: str) -> Generator[None]:
     if row is None:
         yield
         return
-    with slot_operation(str(row.id), row.name):
+    with slot_operation(str(row.id), row.name, unlock_on_exit=unlock_on_exit):
         observation = _row_in_operation.set(row)
         try:
             yield
@@ -2035,15 +2035,18 @@ def _wait_for_reviewer_row(lock: IO[bytes], path: Path, name: str, deadline: flo
 
 def slot_operation(key: str, name: str, *, join: bool = True,
                    layout_deadline: float | Literal["no_wait"] = "no_wait",
-                   reviewer_wait: ReviewerRowWait | Literal["no_wait"] = "no_wait") -> AbstractContextManager[None]:
+                   reviewer_wait: ReviewerRowWait | Literal["no_wait"] = "no_wait",
+                   unlock_on_exit: bool = False) -> AbstractContextManager[None]:
     """Lock a row or a named worker slot across inherited children."""
-    return _slot_operation(key, name, join=join, wait_deadline=layout_deadline, reviewer_wait=reviewer_wait)
+    return _slot_operation(key, name, join=join, wait_deadline=layout_deadline, reviewer_wait=reviewer_wait,
+                           unlock_on_exit=unlock_on_exit)
 
 
 @contextmanager
 def _slot_operation(key: str, name: str, *, join: bool = True,
                     wait_deadline: float | Literal["no_wait"] = "no_wait",
-                    reviewer_wait: ReviewerRowWait | Literal["no_wait"] = "no_wait") -> Generator[None]:
+                    reviewer_wait: ReviewerRowWait | Literal["no_wait"] = "no_wait",
+                    unlock_on_exit: bool = False) -> Generator[None]:
     path, variable = _row_lock(key)
     if join and _joined_operation(path, variable):
         yield
@@ -2069,6 +2072,9 @@ def _slot_operation(key: str, name: str, *, join: bool = True,
                     _ = os.environ.pop(variable, None)
                 else:
                     os.environ[variable] = previous
+                if unlock_on_exit:
+                    # A concurrent fork can retain the descriptor after this scope ends.
+                    fcntl.flock(lock, fcntl.LOCK_UN)
             return
 
 

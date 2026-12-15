@@ -3171,10 +3171,11 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
             if stop_requested():
                 return None
             with ExitStack() as locks, staff.upkeep_lock_wait(lock_wait):
-                _ = locks.enter_context(staff.row_operation(str(holder.id)))
+                unlock_on_exit = after_stop is AfterStop.RESTART
+                _ = locks.enter_context(staff.row_operation(str(holder.id), unlock_on_exit=unlock_on_exit))
                 for member in members_by_holder[holder.id]:
                     if member != str(holder.id):
-                        _ = locks.enter_context(staff.row_operation(member))
+                        _ = locks.enter_context(staff.row_operation(member, unlock_on_exit=unlock_on_exit))
                 changed = refuse_changed_worker_roles(members_by_holder[holder.id])
                 if stop_requested():
                     return None
