@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import io
 import os
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast, override
@@ -94,11 +96,28 @@ class ChangeRecordAlertTests(unittest.TestCase):
         self.check(_count(missing=3))
         self.assertEqual(len(self.addresses), 2)
 
-    def test_a_clean_count_clears_the_line(self) -> None:
+    def test_a_clean_count_clears_the_line_and_a_change_that_comes_back_sends_no_second_alert(self) -> None:
         self.check(_count(missing=1))
         self.check(_count(missing=0))
         self.assertEqual(change_record_alert.studio_line(), "")
-        self.assertFalse(change_record_alert.state_path().exists())
+        self.check(_count(missing=1))
+        self.assertEqual(len(self.addresses), 1)
+        self.assertTrue(change_record_alert.studio_line().startswith("A finished change is missing"))
+
+    def test_with_no_duty_holder_nothing_is_sent_and_the_line_names_nobody(self) -> None:
+        nobody = duty_alert.Recipient(staff.StaffId("owner-id"), staff.Duty.CHANGE_RECORD_ALERTS)
+        with mock.patch.object(duty_alert, "configured", return_value=nobody), redirect_stderr(io.StringIO()) as err:
+            self.check(_count(missing=1))
+        self.assertEqual(self.addresses, [])
+        self.assertIn("no staff row holds change-record-alerts", err.getvalue())
+        self.assertEqual(change_record_alert.studio_line(),
+                         "A finished change is missing from its List item (2608), so you cannot check it there.")
+
+    def test_a_value_fault_does_not_stop_the_merge_tool(self) -> None:
+        with mock.patch.object(merge_records, "count", side_effect=ValueError("bad date")), \
+                redirect_stderr(io.StringIO()) as err:
+            change_record_alert.check(Path("."))
+        self.assertIn("change record alert: bad date", err.getvalue())
 
     def test_a_switched_off_alert_sends_nothing_and_shows_no_line(self) -> None:
         with mock.patch.object(switch, "switched_off", return_value=frozenset({change_record_alert.CHANGE_RECORD_ALERT})):

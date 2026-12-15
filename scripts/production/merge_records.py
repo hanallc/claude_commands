@@ -422,8 +422,13 @@ def count(repo: Path, since: str, saved: Sequence[DeliveryRecord] | None = None,
     off_main: list[DeliveryRecord] = []
     if published is not None and wait is not None:
         cutoff = datetime.now(UTC) - wait
+        # One walk of main since the date answers most records; git asks only about the rest (List 2607).
+        start = datetime.fromisoformat(f"{since}T00:00:00").astimezone(UTC) if re.fullmatch(r"\d{4}-\d{2}-\d{2}", since) else None
+        # The walk answers for origin/main only, the branch that change_review.on_main reads.
+        on_main = set(_main_since(repo, since, branch)) if branch == "origin/main" else set[str]()
         off_main = [record for record in stored if record.repo and _added(record, published)
-                    and datetime.fromisoformat(record.made_at) < cutoff
+                    and (start is None or datetime.fromisoformat(record.made_at) >= start)
+                    and datetime.fromisoformat(record.made_at) < cutoff and record.merge not in on_main
                     and not change_review.on_main(Path(record.repo), record.merge)]
     return Count(len(found_deliveries) + walked.tunes + walked.tools, entries, no_visible, walked.tunes, walked.tools,
                  tuple(missing), tuple(unresolved), tuple(duplicates), tuple(not_added), tuple(off_main))
@@ -580,6 +585,23 @@ class AddedEntries:
     missing: tuple[str, ...]
 
 
+def _unrecorded(repo: Path, since: str, branch: str) -> list[DeliveryRecord]:
+    """The records that the changes of count's rule need: each delivery with no record that unchecked names.
+
+    count and add-entries use one rule, so a change that count names gets its entry here (List 2607).
+    """
+    index = _Index(records())
+    published = change_review.entry_keys()
+    planned: list[DeliveryRecord] = []
+    for delivery in deliveries(repo, since, branch):
+        if index.find(delivery) or not (items := unchecked(repo, delivery, published)):
+            continue
+        for item in items:
+            planned.extend(record for record in _plan_commit(repo, delivery.kind, delivery.commit, "main", item).unsaved
+                           if record.item == item)
+    return planned
+
+
 def add_entries(repo: Path, production: Path, since: str, *, write: bool,
                 branch: str = "origin/main") -> AddedEntries:
     """List 2649: add the entry of each record with none; without write this is the rehearsal and changes nothing.
@@ -591,7 +613,11 @@ def add_entries(repo: Path, production: Path, since: str, *, write: bool,
     with no known producer. A rerun closes rows that a stop left open.
     The report names only rows that were written, and each record whose entry is still not on its item.
     """
-    pending = entries_to_add(repo, since, branch=branch)
+    planned = _unrecorded(repo, since, branch)
+    if write:
+        for record in planned:
+            save(record)
+    pending = entries_to_add(repo, since, branch=branch, saved=None if write else [*records(), *planned])
     merges = tuple(dict.fromkeys(row.record.merge for row in pending))
     on_main = set(_main_since(repo, since, branch))
     backfilled = {(record.item, record.merge[:change_review.SHORT]) for record in records()

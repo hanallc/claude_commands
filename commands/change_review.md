@@ -280,6 +280,8 @@ A finished change counts when it has a visible Change-Review line and no entry o
 A record that waits for its reviewer does not count. A delivery that needs no entry does not count: all lines say none, it names no item, or an outer merge to main has its entry.
 The number counts changes: one change for two items counts once.
 The holder of the duty in `change_record_alert_recipient` gets alert 72 once, and again only for a new missing change.
+A change that clears and comes back sends no second alert. With no duty holder, nothing is sent and stderr names the duty.
+add-entries uses the same rule: it records each change that the count names, then adds its entry.
 While the alert is active, a warning box at the top of the Studio names the items and the holder.
 A clean count clears the box. A fault in the count is named on stderr and does not stop the merge tool.
 
