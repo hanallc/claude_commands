@@ -257,11 +257,11 @@ The closed list:
   question being asked.
 - **blocked** — Stop for a structural checkpoint block, a refused action or
   a launch failure after <WorkerLaunchFailure/>'s retry.
-  Use `~/.claude/scripts/lib/py -m scripts.production.refused_actions pending` to list refusal IDs.
-  Run `~/.claude/scripts/lib/py -m scripts.production.refused_actions resumed <refusal-id>` when work continues.
+  Use `env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions pending` to list refusal IDs.
+  Run `env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions resumed <refusal-id>` when work continues.
   Use `resumed --all` when all work continues.
   File a For you question when a refusal stops work and you need Nate.
-  Run `~/.claude/scripts/lib/py -m scripts.production.refused_actions file <refusal-id> --question "<question?>" --action "<action>" --why "<why>" --answer "<answer>: <effect>" --answer "<answer>: <effect>"`.
+  Run `env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions file <refusal-id> --question "<question?>" --action "<action>" --why "<why>" --answer "<answer>: <effect>" --answer "<answer>: <effect>"`.
   Use `--question` for the decision Nate must make. End it with a question mark.
   Use `--action` for what the unit tried and `--why` for why it tried it.
   Put the exact command in backticks in an answer that asks Nate to run it.

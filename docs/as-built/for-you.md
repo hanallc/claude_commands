@@ -43,7 +43,7 @@ A cut line follows the command when the command is cut.
 The scan releases its locks before it sends messages.
 The stall watch also reports unresolved permission stops through its existing report.
 
-Run `~/.claude/scripts/lib/py -m scripts.production.refused_actions pending` from the staff session to list refusal IDs.
+Run `env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions pending` from the staff session to list refusal IDs.
 The unit uses `resumed <refusal-id>` when work continues.
 This closes each open card that has that refusal ID and records "work resumed".
 Use `resumed --all` to close all the unit's refusal cards.
@@ -53,7 +53,7 @@ The unit files a card when the refusal stops work and it needs Nate.
 Run the following command from the staff session.
 
 ```sh
-~/.claude/scripts/lib/py -m scripts.production.refused_actions file <refusal-id> \
+env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions file <refusal-id> \
   --question "<question?>" --action "<action>" --why "<why>" \
   --answer "<answer>: <effect>" --answer "<answer>: <effect>"
 ```
