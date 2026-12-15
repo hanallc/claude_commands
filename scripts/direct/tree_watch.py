@@ -6,8 +6,8 @@ prints the cache key.
 --with-tree-content also prints the key without script files or lint tool identities.
 --recheck-mend checks the current mend identity against the saved identity.
 --watch-key [tree_key args] prints only the watched input key.
-START FIRED PARENT [tree_key args] watches until changed (0)
-or the parent exits (3). Cargo metadata is supplied once on stdin.
+--watch-key --watch-finish START FIRED PARENT [tree_key args] checks one change.
+Cargo metadata is supplied on stdin.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ try:
 except FileNotFoundError:
     pass
 
+from decimal import Decimal
 import hashlib
 import json
 import math
@@ -24,7 +25,6 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
-import time
 from typing import NotRequired, TypedDict, cast
 
 from scripts.lib.cargo_output import CargoOutputRoots, read_cargo_output_roots
@@ -324,6 +324,106 @@ def parent_alive(pid: int) -> bool:
         return True
 
 
+def global_excludes_path(top: bytes) -> bytes:
+    try:
+        return run("git", "-C", top, "config", "--null", "--path", "--get", "core.excludesFile").removesuffix(b"\0")
+    except subprocess.CalledProcessError as error:
+        if error.returncode != 1:
+            raise
+    config = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return os.fsencode(Path(config) / "git/ignore")
+
+
+def watch_stat_paths(inputs: TreeInputs, state: Path) -> list[bytes]:
+    """Include directories that can gain inputs and files that can change Git's view."""
+    top = inputs.real_top
+    ignored = set(run("git", "-C", top, "ls-files", "-z", "--others", "--ignored",
+                      "--directory", "--exclude-standard").split(b"\0"))
+    tracked = run("git", "-C", top, "ls-files", "-z", "--cached").split(b"\0")
+    excluded = os.fsencode(state.resolve())
+    paths: set[bytes] = set()
+
+    def add(path: bytes) -> None:
+        while not os.path.lexists(path):
+            path = os.path.dirname(path)
+        paths.add(path)
+
+    for folder, directories, files in os.walk(top):
+        paths.add(folder)
+        for name in directories.copy():
+            full = os.path.join(folder, name)
+            relative = os.path.relpath(full, top)
+            if (name == b".git" or full == excluded or relative + b"/" in ignored
+                    or (relative + b"/").startswith(inputs.own)):
+                directories.remove(name)
+            elif os.path.islink(full) and inputs.watched(relative):
+                paths.add(full)
+        for name in files:
+            full = os.path.join(folder, name)
+            relative = os.path.relpath(full, top)
+            if (relative not in ignored and not relative.startswith(inputs.own)
+                    and (name == b".gitignore" or inputs.watched(relative))):
+                paths.add(full)
+    for relative in tracked:
+        if relative and not relative.startswith(inputs.own) and inputs.watched(relative):
+            add(os.path.join(top, relative))
+    git_paths: list[str | bytes] = ["HEAD", "index", "packed-refs", "info/exclude", "config", "config.worktree"]
+    try:
+        git_paths.append(run("git", "-C", top, "symbolic-ref", "-q", "HEAD").strip())
+    except subprocess.CalledProcessError as error:
+        if error.returncode != 1:
+            raise
+    for name in git_paths:
+        add(run("git", "-C", top, "rev-parse", "--path-format=absolute", "--git-path", name).rstrip(b"\n"))
+    if excludes := global_excludes_path(top):
+        path = os.path.join(top, excludes)
+        add(path)
+        add(os.path.dirname(path))
+        resolved = os.path.realpath(path)
+        add(resolved)
+        add(os.path.dirname(resolved))
+    return sorted(paths)
+
+
+def prepare_watch_stats(inputs: TreeInputs, start: Path) -> Path:
+    state = Path(str(start) + ".stat")
+    state.mkdir(exist_ok=True)
+    paths = state / "next.paths"
+    _ = paths.write_bytes(b"\0".join(watch_stat_paths(inputs, state)) + b"\0")
+    with (state / "next.values").open("wb") as values:
+        _ = subprocess.run([str(Path(__file__).with_suffix(".sh")), "--stat", str(paths)],
+                           stdout=values, stderr=subprocess.DEVNULL, check=True)
+    return state
+
+
+def save_watch_stats(state: Path, inputs: TreeInputs) -> None:
+    paths = state / "next.paths"
+    covered = set(paths.read_bytes().split(b"\0"))
+    if any(os.path.join(inputs.real_top, os.fsencode(path)) not in covered for path in inputs.watch_entries):
+        (state / "values").unlink(missing_ok=True)
+        return
+    _ = paths.replace(state / "paths")
+    _ = (state / "next.values").replace(state / "values")
+
+
+def watch_stats(inputs: TreeInputs, start: Path) -> Path | None:
+    try:
+        return prepare_watch_stats(inputs, start)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def watch_interval() -> str:
+    default = 5.0
+    try:
+        interval = float(os.environ.get("VERIFY_TREE_WATCH_S", str(default)))
+    except ValueError:
+        interval = default
+    if not math.isfinite(interval) or interval <= 0:
+        interval = default
+    return format(Decimal(str(interval)), "f")
+
+
 def stop_workload(registration: Path, parent: int) -> None:
     """Send TERM to the registered child or to the group it leads."""
     try:
@@ -348,6 +448,38 @@ def stop_workload(registration: Path, parent: int) -> None:
         pass
 
 
+def finish_watch(args: list[str], metadata: str) -> int:
+    start_name, fired_file, parent_text = args[:3]
+    start = Path(start_name)
+    parent = int(parent_text)
+    if not parent_alive(parent):
+        return 3
+    try:
+        inputs = TreeInputs(args[3:], metadata)
+        start_key = start.read_text().strip()
+        if not start_key:
+            return 3
+        state = watch_stats(inputs, start)
+        _, key = inputs.keys(cache=False)
+        if not key:
+            return 1
+        if key == start_key:
+            if state is not None:
+                save_watch_stats(state, inputs)
+            return 1
+        if not parent_alive(parent):
+            return 3
+        start_entries = cast(dict[str, str], json.loads(Path(start_name + ".paths").read_text()))
+        changed = next((path for path in sorted(start_entries.keys() | inputs.watch_entries.keys())
+                        if start_entries.get(path) != inputs.watch_entries.get(path)), "")
+        _ = Path(fired_file + ".path").write_text(changed + "\n")
+        _ = Path(fired_file).write_text(key + "\n")
+        stop_workload(Path(fired_file + ".workload"), parent)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 1
+    return 0
+
+
 def main(args: list[str]) -> int:
     if args[:1] == ["--recheck-mend"]:
         try:
@@ -356,6 +488,8 @@ def main(args: list[str]) -> int:
             return 1
         return 0
     metadata = sys.stdin.read()
+    if args[:2] == ["--watch-key", "--watch-finish"]:
+        return finish_watch(args[2:], metadata)
     if args[0] in ("--key", "--watch-key"):
         mode, args = args[0], args[1:]
         paired = mode == "--key" and args[:1] == ["--with-tree-content"]
@@ -371,43 +505,21 @@ def main(args: list[str]) -> int:
         if not lint_versions:
             args = args[1:]
         inputs = TreeInputs(args, metadata)
+        state = watch_stats(inputs, Path(start)) if start else None
         cache, watched = inputs.keys(
             cache=mode == "--key", watch=bool(start) or mode == "--watch-key",
             lint_versions=lint_versions, recheck_mend=recheck_mend,
         )
         if start:
             _ = Path(start + ".paths").write_text(json.dumps(inputs.watch_entries))
+            _ = Path(start + ".interval").write_text(watch_interval() + "\n")
+            if state is not None:
+                save_watch_stats(state, inputs)
             _ = Path(start).write_text(watched + "\n")
         print(cache if mode == "--key" else watched)
         if paired:
             print(inputs.tree_content_key)
         return 0
-    start_file, fired_file, parent = args[:3]
-    args = args[3:]
-    inputs = TreeInputs(args, metadata)
-    start_key = Path(start_file).read_text().strip()
-    if not start_key:
-        return 3
-    start_entries = cast(dict[str, str], json.loads(Path(start_file + ".paths").read_text()))
-    try:
-        interval = float(os.environ.get("VERIFY_TREE_WATCH_S", "5"))
-        if not math.isfinite(interval) or interval <= 0:
-            interval = 5
-    except ValueError:
-        interval = 5
-    while parent_alive(int(parent)):
-        try:
-            _, key = inputs.keys(cache=False)
-            if key and key != start_key:
-                changed = next((path for path in sorted(start_entries.keys() | inputs.watch_entries.keys())
-                                if start_entries.get(path) != inputs.watch_entries.get(path)), "")
-                _ = Path(fired_file + ".path").write_text(changed + "\n")
-                _ = Path(fired_file).write_text(key + "\n")
-                stop_workload(Path(fired_file + ".workload"), int(parent))
-                return 0
-        except (OSError, ValueError, subprocess.SubprocessError):
-            pass  # An unreadable tree cannot establish that the result is stale.
-        time.sleep(interval)
     return 3
 
 

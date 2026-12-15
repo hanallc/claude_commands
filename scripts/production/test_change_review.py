@@ -2028,6 +2028,29 @@ class ReadyListTests(ProducerFixture):
         self.assertEqual([row["Change"] for row in rows], ["Ready change"])
         self.assertTrue(rows[0].get(change_review.IMAGE), "the unit line brings its picture to the same row")
 
+    def test_add_entries_fills_a_blank_entry_of_a_merge_on_main_with_its_unit_line(self) -> None:
+        """List 2607: an entry with no check steps takes the Change-Review line of its commit, once, with no new row."""
+        from scripts.production import merge_records
+
+        item, merged = self.recorded_merge("Work whose scan never came")
+        _ = change_review.add_changes(self.repo, self.doc, "integration", merged)
+        self.promote()
+        _ = self.git("fetch", "origin", "main")
+
+        def rows() -> list[dict[str, str]]:
+            return [row for row in change_review.pending(self.listing) if merged[:change_review.SHORT] in row["Merged"]]
+
+        self.assertTrue(change_review.record_entry(rows()[0][change_review.CHECK]), "the entry has no check steps")
+        self.assertEqual(change_review.unfilled_entries(), {(item, merged[:change_review.SHORT])})
+        rehearsal = merge_records.add_entries(self.repo, self.doc, "2000-01-01", write=False)
+        self.assertEqual([line.split("\t")[4] for line in rehearsal.lines[:-2]], ["Ready change"])
+        self.assertTrue(change_review.record_entry(rows()[0][change_review.CHECK]), "the rehearsal writes only copies")
+        for _ in range(2):
+            _ = self.backfill()
+            self.assertEqual([(row["Change"], row[change_review.ITEM]) for row in rows()], [("Ready change", item)])
+            self.assertFalse(change_review.record_entry(rows()[0][change_review.CHECK]))
+        self.assertEqual(change_review.unfilled_entries(), set())
+
     def test_a_replaced_entry_picture_stands_for_a_line_image_that_is_gone(self) -> None:
         """List 2467: a merge tool puts a new picture on the entry when the line's image is gone. The scan fills
         the entry with the line's words and that picture, and does not read the gone image again."""
