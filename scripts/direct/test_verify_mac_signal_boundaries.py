@@ -8,6 +8,7 @@ from typing import cast, final
 from scripts.direct.verify_mac_offload_test_support import VerifyMacOffloadFixture
 from scripts.direct.verify_metadata import CargoMetadata
 import signal
+from scripts.lib.process_group import signal_descendant
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
@@ -40,8 +41,11 @@ class VerifyMacSignalBoundariesTests(VerifyMacOffloadFixture):
     def test_build_stop_before_delayed_tee_opens_leaves_no_temp_log(self) -> None:
         self.check_signal_before_runner_start(delay_tee=True, command="build")
 
+    def test_stop_removes_a_marker_written_by_the_live_verify_helper(self) -> None:
+        self.check_signal_before_runner_start(delay_tee=False, before_pid=True, signal_helper=True)
+
     def check_signal_before_runner_start(self, *, delay_tee: bool, command: str = "test",
-                                        before_pid: bool = False,
+                                        before_pid: bool = False, signal_helper: bool = False,
                                         signal_number: signal.Signals = signal.SIGTERM) -> None:
         if command == "build":
             source = self.root / "src/main.rs"
@@ -55,6 +59,7 @@ class VerifyMacSignalBoundariesTests(VerifyMacOffloadFixture):
             self.environment["TEST_METADATA"] = json.dumps(metadata)
         marker = self.runner_state / "before-runner"
         pid_boundary = self.runner_state / "pid-boundary"
+        helper_identity = self.runner_state / "helper-identity"
         for name in ("before-runner", "pid-boundary", "continue-parent", "continue-runner", "release-tee"):
             (self.runner_state / name).unlink(missing_ok=True)
         gate = self.root / "debug-gate.sh"
@@ -71,6 +76,9 @@ class VerifyMacSignalBoundariesTests(VerifyMacOffloadFixture):
         if [[ "$TEST_SIGNAL_BEFORE_PID" == 1 && ( "$BASH_COMMAND" == 'MAC_RUNNER_PID=$!' ||
                 "$BASH_COMMAND" == 'IFS= read -r -u "$mac_ready_fd" MAC_RUNNER_PID' ) ]]; then
             trap - DEBUG
+            if [[ -n "$TEST_HELPER_IDENTITY" ]]; then
+                printf '%s\n' "$VERIFY_HELPER_PID" "$VERIFY_HELPER_LOCK.signal" > "$TEST_HELPER_IDENTITY"
+            fi
             printf 'before:%s\n' "${MAC_RUNNER_PID:-unassigned}" > "$TEST_PID_BOUNDARY"
             "$TEST_REAL_PYTHON" "$TEST_WAIT_HELPER" "$TEST_CONTINUE_PARENT"
         elif [[ "$TEST_SIGNAL_BEFORE_PID" == 0 && ( "$BASH_COMMAND" == 'wait "$MAC_RUNNER_PID"' ||
@@ -101,6 +109,7 @@ trap before_mac_runner DEBUG
                 "TEST_TEE_RELEASE": str(self.runner_state / "release-tee"),
                 "TEST_SIGNAL_BEFORE_PID": "1" if before_pid else "0",
                 "TEST_PID_BOUNDARY": str(pid_boundary),
+                "TEST_HELPER_IDENTITY": str(helper_identity) if signal_helper else "",
                 "TEST_CONTINUE_PARENT": str(self.runner_state / "continue-parent"),
             },
         )
@@ -109,6 +118,14 @@ trap before_mac_runner DEBUG
                             "the runner boundary", (process,), directory=marker.parent)
             self.wait_until(lambda: pid_boundary.exists() and bool(pid_boundary.read_text()),
                             "the PID assignment boundary", (process,), directory=pid_boundary.parent)
+            if signal_helper:
+                helper_pid, helper_marker_path = helper_identity.read_text().splitlines()
+                helper_marker = Path(helper_marker_path)
+                signal_descendant(int(helper_pid), signal_number)
+                self.wait_until(
+                    lambda: helper_marker.exists() and helper_marker.read_text() == f"{signal_number.value}\n",
+                    "the signal marker from the live helper", (process,), directory=helper_marker.parent,
+                )
             if before_pid:
                 self.assertEqual(pid_boundary.read_text().strip(), "before:unassigned")
             else:
