@@ -155,7 +155,8 @@ class ManagedProcess[Output: (str, bytes)]:
     def send_group_signal(self, signum: int) -> None:
         from scripts.lib.process_group import send_process_group
 
-        if self.poll() is None:
+        # A signal handler can interrupt wait() while it holds the status lock.
+        if self.returncode is None:
             with suppress(ProcessLookupError):
                 if os.getsid(self.pid) == self.session_id:
                     send_process_group(self.pid, signum)

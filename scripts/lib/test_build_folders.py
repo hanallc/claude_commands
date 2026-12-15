@@ -33,6 +33,7 @@ from dataclasses import replace
 from scripts.build_hold import cargo_folder
 from scripts.copies.copies_test_support import copy_fixture_snapshot
 from scripts.direct import verify_temp
+from scripts.lib import process_supervisor
 from scripts.worktree import worktrees
 from scripts.lib.process_supervisor import launch
 from scripts.lib.sigint_test_support import with_default_sigint
@@ -77,7 +78,7 @@ class ChildPublicationTests(unittest.TestCase):
         indirect = {
             "agents/shutdown.py": {"retirement_run"},
             "copies/copies.py": {"git", "_private_index_git", "launch_command", "mirror_run",
-                                "run_mirror_receiver", "start"},
+                                "run_mirror_receiver", "start", "start_prepared_gate"},
             "lib/build_copies.py": {"_git"},
             "lib/build_folders.py": {"_create_build_folder", "create_verify_pin", "git", "run_build_command"},
             "lib/land_main.py": {"run_git", "run_hook"},
@@ -103,7 +104,8 @@ class ChildPublicationTests(unittest.TestCase):
                 if not isinstance(node, ast.Call) or not node.args:
                     continue
                 call = ast.unparse(node.func)
-                if call not in {"subprocess.run", "subprocess.Popen", "git_rescue.rescue", "process_supervisor.run"}:
+                if call not in {"subprocess.run", "subprocess.Popen", "git_rescue.rescue",
+                                "process_supervisor.run", "process_supervisor.launch"}:
                     continue
                 first = node.args[0]
                 words = [item.value for item in first.elts
@@ -180,8 +182,8 @@ class ChildPublicationTests(unittest.TestCase):
                        "CARGO_TARGET_DIR": str(output), "COPIES_STEP_OUTPUT": str(stage)}
         command = ("sh", "-c", "exit 0")
 
-        def check(start: Callable[[], subprocess.Popen[str]]) -> int:
-            with mock.patch.object(subprocess, "Popen", side_effect=inspect_child):
+        def check(start: Callable[[], process_supervisor.ManagedProcess[str]]) -> int:
+            with mock.patch.object(process_supervisor, "launch", side_effect=inspect_child):
                 _ = start()
             return 0
 
@@ -200,7 +202,7 @@ class ChildPublicationTests(unittest.TestCase):
                 self.assertTrue(any(os.path.samestat(lock.stat(), os.fstat(fd)) for fd in pass_fds), name.path)
             for descriptor in pass_fds:
                 _ = os.fstat(descriptor)
-            return mock.Mock(pid=os.getpid())
+            return mock.MagicMock(spec=process_supervisor.ManagedProcess, pid=os.getpid())
 
         with (mock.patch.dict(os.environ, environment), folders.independent_publications(),
               mock.patch("socket.gethostname", return_value="natedev"),
@@ -1247,7 +1249,6 @@ for path in (original, staged, original.parent, staged / "child"):
 
     def test_git_worktree_lock_and_unlock_receive_the_registration_descriptor(self) -> None:
         from scripts.lint.memory_test_support import require_prefix_before_legacy
-        from scripts.lib import process_supervisor
         from scripts.production import unit_move
 
         source = self.root / "worktrees/widget"
@@ -2469,7 +2470,8 @@ class BuildFolderTests(unittest.TestCase):
         environment = {"CARGO_TARGET_DIR": str(target)}
         command = ("true",)
         with (folders.independent_publications(), folders.hold_path_changes((checkout,)),
-              mock.patch.object(subprocess, "Popen") as start):
+              mock.patch.object(subprocess, "Popen") as start,
+              mock.patch.object(process_supervisor, "launch") as start_managed):
             with self.assertRaisesRegex(ValueError, "Cargo output path uses a symbolic link"):
                 _ = folders.run_build_command(command, path=checkout, environment=environment, pass_fds=())
             with self.assertRaisesRegex(ValueError, "Cargo output path uses a symbolic link"):
@@ -2477,6 +2479,7 @@ class BuildFolderTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Cargo output path uses a symbolic link"):
                 _ = copies.run_prepared_gate(command, cwd=checkout, descriptors=(), environment=environment)
             start.assert_not_called()
+            start_managed.assert_not_called()
 
     def test_build_launcher_leaves_cargo_output_selection_to_the_command(self) -> None:
         from scripts.lint.memory_test_support import require_prefix_before_legacy

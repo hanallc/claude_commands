@@ -82,7 +82,7 @@ from typing import TYPE_CHECKING, BinaryIO, Literal, NoReturn, Protocol, TextIO,
 from scripts.alerts import switch
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT_FLAG, DailyLimitScope,
                                            OutsideDailyLimit, daily_limit_scope)
-from scripts.lib import process_group
+from scripts.lib import process_group, process_supervisor
 from scripts.lib.process_start import Started, Unreadable, Zombie, process_start
 from scripts.copies import caller_env
 from scripts.herdr import pane_env
@@ -4694,14 +4694,17 @@ def _nightly_unit(args: GateArguments) -> str:
 
 
 @contextmanager
-def _stop_nightly_child_on_error(child: subprocess.Popen[str] | subprocess.Popen[bytes]) -> Generator[None]:
+def _stop_nightly_child_on_error(child: subprocess.Popen[bytes] | process_supervisor.ManagedProcess[str]) -> Generator[None]:
     try:
         yield
     except BaseException as error:
         if child.returncode is None:
             signum = signal.SIGINT if isinstance(error, KeyboardInterrupt) else signal.SIGTERM
-            with suppress(ProcessLookupError):
-                process_group.send_process_group(child.pid, signum)
+            if isinstance(child, process_supervisor.ManagedProcess):
+                child.send_group_signal(signum)
+            else:
+                with suppress(ProcessLookupError):
+                    process_group.send_process_group(child.pid, signum)
             _ = child.wait()
         raise
 
@@ -4714,7 +4717,7 @@ def run_nightly_child(command: Sequence[str], clone: Path, child_start: NightlyC
 
     child_start.state = NightlyChildState.NOT_STARTED
     child_start.placement_failure = ""
-    child: subprocess.Popen[str] | subprocess.Popen[bytes] | None = None
+    child: subprocess.Popen[bytes] | process_supervisor.ManagedProcess[str] | None = None
     with ExitStack() as handshake:
         with cancellation.deferred_stops():
             read_fd, write_fd = os.pipe()
@@ -4726,10 +4729,12 @@ def run_nightly_child(command: Sequence[str], clone: Path, child_start: NightlyC
                 with cancellation.deferred_stops():
                     environment = {**os.environ, _NIGHTLY_START_FD_ENV: str(write_fd)}
                     descriptors = (*copies.COMMAND_LOCKS.get(), write_fd)
-                    child = (copies.start_prepared_gate(command, cwd=clone, environment=environment,
-                                                        descriptors=descriptors, start_new_session=True)
-                             if prepared else subprocess.Popen(command, cwd=clone, env=environment,
-                                                                start_new_session=True, pass_fds=descriptors))
+                    if prepared:
+                        child = running.enter_context(copies.start_prepared_gate(
+                            command, cwd=clone, environment=environment, descriptors=descriptors))
+                    else:
+                        child = subprocess.Popen(command, cwd=clone, env=environment,
+                                                 start_new_session=True, pass_fds=descriptors)
                     _ = running.enter_context(_stop_nightly_child_on_error(child))
                     child_start.state = NightlyChildState.STARTED
                     confirm.close()
