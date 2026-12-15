@@ -21,7 +21,7 @@ from scripts.worktree import worktrees
 
 home = Path.home()
 (home / "worktrees").mkdir()
-(home / ".local/state").mkdir(parents=True)
+(home / ".local/state").mkdir(parents=True, exist_ok=True)
 os.environ.update({"WORKTREES_STATE_DIR": str(home / "assignment-state"),
                    "GIT_AUTHOR_NAME": "Proof", "GIT_COMMITTER_NAME": "Proof",
                    "GIT_AUTHOR_EMAIL": "proof@example.invalid", "GIT_COMMITTER_EMAIL": "proof@example.invalid"})
