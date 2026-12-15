@@ -65,7 +65,7 @@ def ensure_staff_showrunner(child: ProductionDocument, caller: str = "", *, runt
     if caller:
         parent = record.by_current_session(staff.runtime_id())
         matches = parent is not None and (
-            (base_kind(parent.kind) == "producer" and parent.id == caller)
+            (parent.kind == "test_producer" and parent.id == caller)
             or (base_kind(parent.kind) == "showrunner" and parent.name == caller))
         if not matches or parent is None:
             parent = showrunners.owner_for(caller, record)

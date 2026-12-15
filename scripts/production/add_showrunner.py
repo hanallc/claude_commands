@@ -4,7 +4,7 @@
 Usage: add_showrunner.py --production <child staff name> [--model <id> --effort <level>]
                          [--doc <path> [--log <relative path>]] [--resume <session id> --cwd <dir> [--account <label> | --config-dir <dir>]] [--check]
 
-A producer starts a root showrunner. A showrunner starts a child showrunner.
+A test producer starts a root showrunner. A showrunner starts a child showrunner.
 The session uses the staff name and starts in the production
 checkout with `/showrunner:produce <doc>`, or `/showrunner:produce <doc> resume` with --resume. It
 carries no unit mark. The stored kind sets the account route for a resumed showrunner.
@@ -174,7 +174,9 @@ def checked(child: ProductionDocument, caller: str | staff.StaffRow, ending: End
 
     if isinstance(caller, str):
         if not caller:
-            raise Refusal(f"this session runs no production, so it has nothing to attach {child.name} to")
+            raise Refusal(f"this session runs no production, so it has nothing to attach {child.name} to. "
+                          "Run this command from a showrunner or test producer session. "
+                          f"For a live root, run `/showrunner:produce {child.doc}` in a session on the production merge branch.")
         if child.name == caller:
             raise Refusal(f"{child.name} is this session's own production")
         if caller in showrunner_tree.descendants_of(child.name, record=staff.initial_snapshot()):
@@ -418,7 +420,8 @@ def showrunner_appeared(production_name: str) -> bool:
 
 
 def _main(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(description="Start a lower production's showrunner in herdr and attach it.")
+    parser = argparse.ArgumentParser(description="Start and attach a child showrunner in herdr. "
+                                     "A test producer can start a root showrunner.")
     _ = parser.add_argument("--production", required=True)
     _ = parser.add_argument("--doc", type=Path, help="the production doc; needed only when the showrunner has no staff row yet")
     _ = parser.add_argument("--log", type=Path, help="the log path relative to the showrunner checkout")
@@ -444,7 +447,7 @@ def _main(argv: list[str]) -> int:
         configuration = models_registry.optional_launch_snapshot() if model else models_registry.launch_snapshot()
         record = staff.initial_snapshot()
         requester = record.by_current_session(staff.runtime_id()) if not caller else None
-        producer = requester if requester is not None and development_roles.base_kind(requester.kind) == "producer" else None
+        producer = requester if requester is not None and requester.kind == "test_producer" else None
         receipt_caller = producer.id if producer is not None else caller
         name = cast(str, args.production)
         doc = cast(Path | None, args.doc)

@@ -975,20 +975,26 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         self.assertEqual((owner.kind, owner.parent), ("test_showrunner", staff.StaffRoot()))
         self.assertEqual(self.sent_to(), [])
 
-    def test_live_producer_starts_prefixed_root_showrunner_on_live_route(self) -> None:
+    def test_live_producer_cannot_start_a_root_showrunner(self) -> None:
         producer = fixture_member("producer", name="live-root-producer")
         self.env["CODEX_THREAD_ID"] = producer.current_session
         name = "i1716-live-root"
-        session = fixture_runtime_id(name)
-        self.starts(session, registers=name)
+        document = self.doc(name)
+        self.trust(self.root)
+        trust = self.root / "claude.json"
+        staff_before = self.staff.staff_file.read_bytes()
+        trust_before = trust.read_bytes()
+        receipts = Path(self.env["SHOWRUNNER_STATE_DIR"])
+        receipts_before = sorted(receipts.rglob("add_showrunner.json"))
 
         result = self.run_command(name)
 
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("CLAUDE_CONFIG_DIR=" + str(Path(self.env["HOME"]) / ".claude2"), self.opened())
-        owner = staff.initial_snapshot().by_current_session(session)
-        assert owner is not None
-        self.assertEqual((owner.kind, owner.parent), ("showrunner", staff.StaffRoot()))
+        self.refused(result, f"this session runs no production, so it has nothing to attach {name} to")
+        self.assertIn("Run this command from a showrunner or test producer session.", result.stderr)
+        self.assertIn(f"`/showrunner:produce {document}`", result.stderr)
+        self.assertEqual(self.staff.staff_file.read_bytes(), staff_before)
+        self.assertEqual(trust.read_bytes(), trust_before)
+        self.assertEqual(sorted(receipts.rglob("add_showrunner.json")), receipts_before)
         self.assertEqual(self.sent_to(), [])
 
     def test_new_showrunner_reads_stored_showrunners_account_despite_better_unit_reading(self) -> None:

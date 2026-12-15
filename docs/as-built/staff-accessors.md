@@ -91,7 +91,7 @@ Stored references keep the staff id and resolve current staff facts when used.
 Live rows use the legacy route.
 
 A new child takes its test status from its parent's stored kind.
-A producer can start a root showrunner with `add_showrunner.py --production NAME --doc PATH`.
+A test producer can start a root showrunner with `add_showrunner.py --production NAME --doc PATH`.
 The root takes its test status from the producer's stored kind.
 The `i1716-` prefix selects the test kind for a new producer without a parent.
 
