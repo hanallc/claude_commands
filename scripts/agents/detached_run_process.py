@@ -121,7 +121,7 @@ def waiter_record(arguments: Sequence[str]) -> Path | None:
     parts = tuple(arguments)
     if parts and not parts[-1]:
         parts = parts[:-1]
-    if len(parts) != 4 or Path(parts[0]).name != "sh" or Path(parts[1]).name != "detached_wait.sh":
+    if len(parts) < 4 or Path(parts[0]).name not in ("sh", "bash") or Path(parts[1]).name != "detached_wait.sh":
         return None
     return Path(parts[2]) if parts[2] else None
 

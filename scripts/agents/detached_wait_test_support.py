@@ -19,6 +19,38 @@ from scripts.lib.process_supervisor import launch
 _REAL_SLEEP = time.sleep
 
 
+# Two fixtures invoke the original two-argument waiter protocol directly.
+_LEGACY_FIXTURE_START = """if [ -z "${DETACHED_WAIT_REPORT:-}" ]; then
+    record=$1
+    delay=$2
+    python=${0%/*}/../lib/py
+    script=${0%/*}/detached_runs.py
+    run() {
+        "$python" "$script" launch-command "$record" "$@" &
+        child=$!
+        wait "$child"
+        code=$?
+        status=${record%.json}.exit
+        printf '%s\\n' "$code" > "$status.tmp" && mv -f "$status.tmp" "$status"
+    }
+    run || exit 1
+    first=--first-attempt
+    while :; do
+        "$python" "$script" finish "$record" $first
+        code=$?
+        first=
+        case "$code" in
+            0|78) exit "$code" ;;
+            79) run --unscoped || exit 1 ;;
+            80) exit 1 ;;
+            81) : ;;
+            *) sleep "$delay" ;;
+        esac
+    done
+fi
+"""
+
+
 def run_command(command: list[str], environment: dict[str, str], log: Path) -> int:
     """Run a private fixture command in a separate session."""
     with patch.object(time, "sleep", _REAL_SLEEP), log.open("ab") as output:
@@ -92,7 +124,15 @@ def private_waiter(folder: Path, source: str) -> Path:
     if not launcher.exists():
         launcher.symlink_to(Path(sys.executable))
     waiter = agents / "detached_wait.sh"
-    _ = shutil.copy2(Path(__file__).with_name(waiter.name), waiter)
+    original = Path(__file__).with_name(waiter.name)
+    _ = shutil.copy2(original, waiter)
+    shebang, body = original.read_text().split("\n", 1)
+    _ = waiter.write_text(f"{shebang}\n{_LEGACY_FIXTURE_START}{body}")
     root = Path(__file__).resolve().parents[2]
-    write_text_atomic(agents / "detached_runs.py", f"import sys\nsys.path.insert(0, {str(root)!r})\n" + source)
+    bootstrap = f"""import sys, types
+sys.path.insert(0, {str(root)!r})
+checkout = sys.modules.setdefault('_devtools_checkout', types.ModuleType('_devtools_checkout'))
+checkout.__path__ = [{str(root)!r}]
+"""
+    write_text_atomic(agents / "detached_runs.py", bootstrap + source)
     return waiter
