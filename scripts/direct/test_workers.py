@@ -13,10 +13,12 @@ from pathlib import Path
 from typing import cast, override
 from unittest.mock import patch
 
+from scripts.agents import detached_run_process
 from scripts.direct import workers
 from scripts.herdr import herdr
+from scripts.lib import process_start, process_supervisor
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.message import sessions
 from scripts.production import staff
 from scripts.production.staff_test_support import (
@@ -157,14 +159,23 @@ class DetachedWorkerSafetyTests(StaffTestCase):
         return parent, member, run
 
     def test_reused_supervisor_pid_does_not_retain_detached_work(self) -> None:
-        run = self.detached_worker()[2]
+        _, member, run = self.detached_worker()
         records = run / "detached_runs"
         records.mkdir()
         record = records / "abandoned.json"
-        with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+        command = "import sys; print('ready', flush=True); sys.stdin.read()"
+        with subprocess.Popen([sys.executable, "-c", command],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as unrelated:
-            write_text_atomic(record, json.dumps({"worker": "w7", "status": "running", "pid": unrelated.pid,
-                                                  "cwd": str(run)}))
+            fields: dict[str, object] = {"staff_id": member.id, "worker": member.name, "status": "running",
+                                         "pid": unrelated.pid, "cwd": str(run)}
+            write_text_atomic(record, json.dumps(fields))
+            # The kernel can hide the arguments before exec ends.
+            with patch.object(detached_run_process, "process_args",
+                              return_value=detached_run_process.ProcessArgumentsUnavailable()):
+                self.assertEqual(workers.retained_detached_runs(run), ((record, fields),))
+            assert unrelated.stdout is not None
+            with LauncherHangGuard(self.id()).protect():
+                self.assertEqual(unrelated.stdout.readline(), b"ready\n")
             self.assertEqual(workers.live_detached_runs(run), ())
             self.assertEqual(workers.protected_working_directories(run), ())
             self.assertEqual(workers.retained_detached_runs(run), ())
@@ -181,15 +192,23 @@ class DetachedWorkerSafetyTests(StaffTestCase):
         record = records / "linked-command.json"
         checkout = run / "phases" / "5" / "gate"
         checkout.mkdir(parents=True)
-        child = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()",
-            "detached_runs.py", "supervise", str(linked / "detached_runs" / record.name)], stdin=subprocess.PIPE)
-        self.addCleanup(child.communicate, timeout=TEST_HANG_GUARD_SECS)
-        located = staff.set_worktree(parent.id, staff.PresentWorktree("natedev", checkout), expected=parent.worktree)
-        assert isinstance(located.worktree, staff.PresentWorktree)
-        write_text_atomic(record, json.dumps({"staff_id": member.id, "worker": member.name,
-                                              "status": "running", "pid": child.pid}))
-        self.assertEqual([entry[0] for entry in workers.live_detached_runs(run.resolve())], [record])
-        self.assertEqual(workers.protected_working_directories(run.resolve()), (located.worktree.path.resolve(),))
+        with process_supervisor.launch([
+            sys.executable, "-c", "import sys; sys.stdin.read()",
+            "detached_runs.py", "supervise", str(linked / "detached_runs" / record.name),
+        ], stdin=subprocess.PIPE) as child:
+            located = staff.set_worktree(parent.id, staff.PresentWorktree("natedev", checkout), expected=parent.worktree)
+            assert isinstance(located.worktree, staff.PresentWorktree)
+            write_text_atomic(record, json.dumps({"staff_id": member.id, "worker": member.name,
+                                                  "status": "running", "pid": child.pid}))
+            self.assertEqual([entry[0] for entry in workers.live_detached_runs(run.resolve())], [record])
+            self.assertEqual(workers.protected_working_directories(run.resolve()), (located.worktree.path.resolve(),))
+            started = process_start.process_start(child.pid)
+            assert isinstance(started, process_start.Started)
+            write_text_atomic(record, json.dumps({
+                "staff_id": member.id, "worker": member.name, "status": "running", "pid": 0,
+                "command_pid": child.pid, "command_group": os.getpgid(child.pid), "command_started": started.start,
+            }))
+            self.assertEqual(workers.protected_working_directories(run.resolve()), (located.worktree.path.resolve(),))
 
 
 if __name__ == "__main__":

@@ -512,6 +512,11 @@ class SnapshotCodecTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             _ = codec.parse_snapshot_value({**saved, "kind": "NatedevHeld"}, records.BehindHead)
 
+    def test_a_saved_mac_queue_route_reads_as_a_macos_route(self) -> None:
+        # A nightly Mac run that waits across the List 2602 reload saved this route; it must still read.
+        saved: dict[str, object] = {"kind": "MacQueueRoute", "target": "mac"}
+        self.assertEqual(codec.parse_snapshot_value(saved, target_config.StepRoute), target_config.MAC_ONLY)
+
     def test_gpu_capacity_wait_keeps_its_shape_in_a_field_with_no_wait_behind_the_head(self) -> None:
         waiting = wait_reply(records.NeedsMemory()).snapshot
         decision = replace(waiting.decision, gpu=records.GpuSlotWait(1, 1))
@@ -522,7 +527,7 @@ class SnapshotCodecTests(unittest.TestCase):
         reply = replace(wait_reply(status), snapshot=snapshot)
         line = wire.encode_reply(reply)
         written = cast(dict[str, object], cast(dict[str, object], codec.snapshot_value(snapshot))["decision"])
-        self.assertEqual(written["gpu"], {"kind": "GpuSlotWait", "used": 1, "slots": 1})
+        self.assertEqual(written["gpu"], {"kind": "GpuSlotWait", "used": 1, "slots": 1, "holders": []})
         self.assertNotIn("gpu" + codec.GPU_SLOT_SUFFIX, written)
         self.assertEqual(wire.parse_reply(line), reply)
         for revision in OLDER_CLIENTS:

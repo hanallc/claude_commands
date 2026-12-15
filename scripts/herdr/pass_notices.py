@@ -16,7 +16,7 @@ from typing import cast
 from scripts.agents import worker_lifecycle
 from scripts.direct import pass_record, progress_history
 from scripts.lib import atomic_file, scratch, unit_runs
-from scripts.message import send
+from scripts.message import send, session_send
 from scripts.production import staff
 
 REPEAT_MINUTES = 52_596_000
@@ -222,7 +222,8 @@ def stage_status(run: Path, route: Route, notice: Notice, *, legacy: LegacyNotic
             _publish(path, route, imported)
             return "status:1" if legacy.matches_replay else "status:2"
         saved = {} if record is None else record.notices
-        if any(entry.kind == NoticeKind.RESULT for entry in saved.values()):
+        if any(entry.kind == NoticeKind.RESULT and not key.startswith("detached-result:")
+               for key, entry in saved.items()):
             return ""
         statuses = [(key, entry) for key, entry in saved.items() if entry.kind == NoticeKind.STATUS]
         replay_key = "" if record is None else record.status_replays.get(notice.source_event_id, "")
@@ -347,10 +348,12 @@ def _send(run: Path, route: Route, key: str, notice: Notice) -> send.Result:
     prefix = "codex:" if isinstance(staff.backend(director), staff.CodexBackend) else "session:"
     body = (_completion_text(run, route.instance_id, notice.text)
             if notice.kind == NoticeKind.RESULT and key != "stopped" else notice.text)
-    options = send.parse(["--to", prefix + str(director.current_session), "--from", route.worker_name,
-                          "--text", body, "--key", _delivery_key(route, key, notice),
-                          "--recipient-key", send.staff_queue_key(route.director_id),
-                          "--repeat-minutes", str(REPEAT_MINUTES)])
+    options = send.parse(session_send.send_arguments(
+        "--to", prefix + str(director.current_session), "--from", route.worker_name,
+        "--text", body, "--key", _delivery_key(route, key, notice),
+        "--recipient-key", send.staff_queue_key(route.director_id),
+        "--repeat-minutes", str(REPEAT_MINUTES), urgent=False,
+    ))
     return send.send(options._replace(sender_origin=send.ForwardedSender(send.read_sender_stamp(notice.sender_native_id)),
                                       shown_sender=send.ShownSender(route.worker_name)))
 

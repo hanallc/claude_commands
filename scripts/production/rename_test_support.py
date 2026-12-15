@@ -18,6 +18,7 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager
 from types import SimpleNamespace
 
 
+from scripts.herdr import foreground_test_support
 from scripts.lib.helper_tree_test_support import copy_helpers
 
 from scripts.production import staff, fake_unit_host
@@ -99,7 +100,8 @@ class RenameDisplays:
         """Replace backend reads and writes, and retain the real retitle behavior."""
         from scripts.herdr import herdr
 
-        with (mock.patch.dict(os.environ, {"HERDR_BIN": MISSING_HERDR_BIN}),
+        with (tempfile.TemporaryDirectory(prefix="rename-proc-") as proc,
+              mock.patch.dict(os.environ, {"HERDR_BIN": MISSING_HERDR_BIN, "HERDR_PROC": proc}),
               mock.patch.object(herdr.Herdr, "panes", READ_HERDR_PANES),
               mock.patch.object(herdr.Herdr, "listed", side_effect=self.listed),
               mock.patch.object(herdr.Herdr, "run", side_effect=self.run),
@@ -111,6 +113,7 @@ class RenameDisplays:
               mock.patch.object(herdr, "_LayoutLock"),
               mock.patch.object(herdr.Herdr, "order_tabs", return_value=False),
               mock.patch.object(herdr.Herdr, "save_layout")):
+            foreground_test_support.write_argv(Path(proc), 998041, [self.backend], parent=998040)
             yield
 
 
@@ -203,8 +206,8 @@ class FolderMoveBackend:
         self.fixture.assertEqual((pane, terminal), ("w1:p1", "kept-terminal"))
         self.fixture.assertFalse(self.live, "a live session must not start again")
         self.fixture.assertEqual(self.agents(), [])
-        self.fixture.assertEqual(command[0], "eval")
-        words = shlex.split(command[1])
+        self.fixture.assertEqual(command[0], ".")
+        words = shlex.split(Path(command[1]).read_text(encoding="utf-8"))
         self.cwd = Path(words[words.index("cd") + 2])
         self.fixture.assertTrue(self.cwd.is_dir())
         self.publish_process_state()
@@ -212,8 +215,9 @@ class FolderMoveBackend:
     def start_agent(self, name: str, pane: str, kind: str, agent_arguments: list[str],
                     opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout_ms: int, *,
                     publication: herdr.LaunchPublicationTiming = herdr.LaunchPublicationTiming.ON_START,
+                    restart_pane: herdr.ScopedRestartPane | herdr.RegularPaneStart = herdr.RegularPaneStart.CURRENT,
                     ) -> herdr.PromptSubmissionNotRequired:
-        _ = publication
+        _ = (publication, restart_pane)
         self.fixture.assertFalse(self.live, "a live session must not start again")
         self.fixture.assertEqual((name, pane, kind), (self.fixture.owner.name, "w1:p1", self.kind))
         self.fixture.assertIn(self.fixture.owner.current_session, agent_arguments)
@@ -548,6 +552,7 @@ class ProductionRenameFixture(StaffTestCase):
         write_staff_launch_accounts(self.home)
         _ = copy_helpers(self.home)
         (self.root / "state/sessions").mkdir(parents=True)
+        foreground_test_support.write_argv(self.root / "proc", 998041, ["claude"], parent=998040)
         self.write(self.root / "herdr-responses.json",
                    json.dumps({"default": {"stdout": '{"sessions": []}', "code": 0},
                                "--session agents pane list": {"stdout": '{"result": {"panes": []}}', "code": 0}}))

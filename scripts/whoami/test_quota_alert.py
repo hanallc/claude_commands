@@ -13,7 +13,7 @@ import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AbstractContextManager, contextmanager, nullcontext, redirect_stdout
+from contextlib import AbstractContextManager, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from collections.abc import Generator
 from threading import Event
 from datetime import datetime, timedelta
@@ -38,7 +38,6 @@ from scripts.whoami import agent_accounts
 from scripts.whoami.agent_accounts import Quota, Report
 from scripts.whoami import usage_store
 from scripts.whoami.agent_notes import local_reset
-from scripts.whoami.quota_alert import registry_assignments
 from scripts.accounts import accounts, moves, next_moves, refusals, role_map
 from scripts.message import send_budget
 from scripts.message.send_result import SEND_ABSENT_EXIT, SEND_CLOSED_EXIT
@@ -113,15 +112,18 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
         self.assertNotIn("sent SIGKILL", output.getvalue())
 
     def test_raw_stop_recovers_an_unselected_account_with_a_move_queued_for_the_selected_account(self) -> None:
+        from scripts.accounts.test_role_map import set_fixture_test_route
+
         _ = self.note(2, "off")
         queued = next_moves.WorkersMove("fixture-next", 0, next_moves.CodexWorkersTarget("codex3"), self.now)
         next_moves.write_next_moves((queued,))
         source = self.root / ".codex"
         destination = self.root / ".codex3"
         (source / "sessions").mkdir(exist_ok=True)
+        set_fixture_test_route(self.root, claude="claude9", codex="codex3")
         prefix = f"i1716-{uuid4().hex[:8]}-1"
-        parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
-        director = fixture_member("unit", name=f"{prefix}-director", parent=parent.id)
+        parent = fixture_member("test_showrunner", name=f"{prefix}-showrunner")
+        director = fixture_member("test_unit", name=f"{prefix}-director", parent=parent.id)
         director = staff.publish_owner(director, director.current_session, "codex", "natedev", started_at=self.now)
         chosen = accounts.PickedAccount("codex3", destination, 50, accounts.NoResetKnown())
         stopped = stop_results.ResumePending(director.current_session, "codex3", "fixture resume pending")
@@ -137,6 +139,8 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
               mock.patch.object(remote, "local_machine", return_value="natedev"),
               mock.patch.object(codex_hard_stop, "pin_process", return_value=nullcontext(7)),
               mock.patch.object(signal, "pidfd_send_signal", create=True) as kill,
+              mock.patch.object(accounts, "check_profile_switch_account",
+                                return_value=accounts.CodexWorkersAccount("codex3", destination)),
               mock.patch.object(accounts, "account_quota_available", return_value=True),
               mock.patch.object(accounts, "pick", return_value=chosen) as pick,
               mock.patch.object(accounts, "move_profile_account", side_effect=move) as recover):
@@ -154,7 +158,8 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
         (home / "sessions").mkdir()
         parent = fixture_member("showrunner", name="fixture-quota-showrunner")
         live = fixture_member("unit", name="fixture-live-unit", parent=parent.id)
-        test = fixture_worker("i1716-fixture-quota-worker", parent.id, backend=staff.CodexBackend(home))
+        test_parent = fixture_member("test_showrunner", name="i1716-fixture-quota-showrunner")
+        test = fixture_worker("i1716-fixture-quota-worker", test_parent.id, backend=staff.CodexBackend(home))
         test = staff.publish_owner(test, test.current_session, "codex", "natedev", started_at=self.now)
         signals: list[int] = []
         require_owner = staff.require_current_owner
@@ -842,7 +847,7 @@ def write_settings(config: quota_alert.Config) -> None:
     _ = conf.path("showrunners").write_text(
         f"# range: 0..\nthreshold_percent={config['threshold_percent']}\n"
         + f"# range: 0..\nstall_minutes={config['stall_minutes']}\n"
-        + f"faults_to={config['faults_to']}\nalways={' '.join(config['always'])}\n")
+        + f"faults_to={config['faults_to']}\nalways={config['always']}\n")
 
 
 class QuotaAlertTests(support.SeededQuotaReminderFixture):
@@ -857,8 +862,7 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
     def test_failed_login_renewal_has_its_own_blocked_head_line(self) -> None:
         reason = quota_alert.TargetLoginRenewalFailed("timed out after 120 s")
         self.assertEqual(quota_alert.blocked_next_move_line("units", "claude4", "head", reason),
-            "units 1 → claude4 due, claude4's login expired, and a probe session on it failed "
-            + "(timed out after 120 s). Run claude4 login in a terminal.")
+            "units 1 → claude4 due, claude4's login state is unknown. A probe session failed (timed out after 120 s).")
         self.assertNotEqual(quota_alert.blocked_next_move_reason_key(reason),
             quota_alert.blocked_next_move_reason_key(quota_alert.TargetReadingUnavailable(quota_alert.NoTargetReading())))
 
@@ -916,15 +920,15 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
 threshold_percent=7
 # range: 0..
 stall_minutes=9
-faults_to=fault-handler
-always=always-there
+faults_to=showrunner-faults
+always=quota-notices
 """), encoding="utf-8")
 
         with mock.patch.dict(os.environ, {"CONF_DIR": str(folder)}):
             config = quota_alert.load_config()
 
         self.assertEqual(config["threshold_percent"], 7)
-        self.assertEqual(config["always"], ["always-there"])
+        self.assertIs(config["always"], staff.Duty.QUOTA_NOTICES)
         # Read showrunners from the staff record.
         self.assertNotIn("showrunners", config)
 
@@ -1052,20 +1056,11 @@ always=always-there
         refusing = agent_accounts.KnownCodexAccount(self.root / "outgoing", "old@example.invalid", "codex1")
         lines = quota_alert.blocked([outgoing, current], refusing, self.now, selection=readings).lines
         self.assertEqual((self.pushed, self.sent), ([], []))
-        self.assertIn("quota status codex1: Codex refused work on codex1, the outgoing account. Nothing switched to Claude.", lines)
+        self.assertIn("codex1 refused work for quota on the outgoing account", lines)
         with quota_alert.state_file() as state:
-            self.assertIsInstance(state["fallback"], quota_alert.NoCodexQuotaFallback)
             notice = state.get("refusal_notices", {}).get(str(refusing.home))
             assert notice is not None and notice["kind"] == "known"
             self.assertEqual(notice.get("push"), self.now.isoformat(timespec="seconds"))
-
-    def test_switch_to_a_low_account_is_not_a_restore(self) -> None:
-        _ = self.alert([self.note("codex1.md", "active", "0")], self.now)
-        _ = self.recipients()
-        _ = self.alert([self.note("codex1.md", "inactive", "0", login="old@example.invalid"), self.note("codex2.md", "active", "1")],
-                              self.now + timedelta(minutes=2))
-        self.assertEqual(self.sent, [])
-        self.assertEqual(self.noted[-1].values["account"], "codex2")
 
     def test_partial_discovery_uses_the_unknown_inventory_fallback(self) -> None:
         partial = showrunners.ShowrunnerDiscovery(running("healthy"), (
@@ -1073,43 +1068,77 @@ always=always-there
         with mock.patch.object(quota_alert, "registered_showrunners", return_value=partial):
             self.assertEqual(quota_alert.showrunners_now(), [])
 
-    def test_retained_notice_recipients_include_configured_sessions_and_showrunners_once(self) -> None:
+    def test_retained_notice_recipients_include_the_quota_holder_and_showrunners_once(self) -> None:
         from scripts.production.staff_test_support import fixture_member
 
         members = [fixture_member("producer", name=name) for name in ("natedev", "boss of bosses", "new director")]
+        _ = staff.move_duty(staff.Duty.QUOTA_NOTICES, members[0].id)
         with (mock.patch.object(quota_alert, "recipients", REAL_RECIPIENTS),
               mock.patch.object(quota_alert, "registered_showrunners",
                   return_value=running("natedev", "boss of bosses", "new director"))):
-            self.assertEqual(quota_alert.recipients(quota_alert.load_config()), [str(row.id) for row in members])
-            self.assertEqual(quota_alert.recipients(quota_alert.load_config(), "natedev"),
+            self.assertEqual([row.address for row in quota_alert.recipients(quota_alert.load_config())],
+                             [f"staff:{members[0].id}", *(str(row.id) for row in members[1:])])
+            self.assertEqual([row.address for row in quota_alert.recipients(quota_alert.load_config(), "natedev")],
                              [str(row.id) for row in members[1:]])
 
     def test_recipient_identity_merges_ids_names_and_the_here_exclusion(self) -> None:
         from scripts.message import sessions
-        from scripts.production import staff
         from scripts.production.staff_test_support import fixture_member, fixture_runtime_id
 
         owner = fixture_member("producer", name="natedev")
         current = fixture_runtime_id("notice-current-session")
         owner = staff.update_current_session(owner.current_session, staff.native_id(current))
+        _ = staff.move_duty(staff.Duty.QUOTA_NOTICES, owner.id)
         config = quota_alert.load_config()
-        config["always"] = [str(owner.id), f"session:{current}", "natedev"]
         with (mock.patch.object(quota_alert, "recipients", REAL_RECIPIENTS),
               mock.patch.object(sessions, "read_registry", side_effect=AssertionError("no registry name lookup")),
               mock.patch.object(quota_alert, "registered_showrunners", return_value=running("natedev"))):
-            self.assertEqual(quota_alert.recipients(config), [str(owner.id)])
-            for here in (str(owner.id), f"session:{current}", "natedev"):
+            self.assertEqual([row.address for row in quota_alert.recipients(config)], [f"staff:{owner.id}"])
+            for here in (str(owner.id), f"staff:{owner.id}", f"session:{current}", "natedev"):
                 with self.subTest(here=here):
                     self.assertEqual(quota_alert.recipients(config, here), [])
             owner = staff.rename(owner.id, "renamed-owner")
             with self.assertRaisesRegex(ValueError, "natedev: no staff recipient"):
                 _ = quota_alert.recipients(config)
         with (mock.patch.object(quota_alert, "recipients", REAL_RECIPIENTS),
-              mock.patch.object(quota_alert, "registered_showrunners", return_value=running("renamed-owner"))):
-            config["always"] = [str(owner.id), "renamed-owner"]
-            self.assertEqual(quota_alert.recipients(config), [str(owner.id)])
-            config["always"] = [f"session:{current}", "uds:/private.sock"]
-            self.assertEqual(quota_alert.recipients(config), [f"session:{current}", "uds:/private.sock"])
+              mock.patch.object(quota_alert, "registered_showrunners", return_value=running("renamed-owner", "uds:/private.sock"))):
+            self.assertEqual([row.address for row in quota_alert.recipients(config)], [f"staff:{owner.id}", "uds:/private.sock"])
+
+    def test_blocked_move_names_the_missing_quota_duty_only_to_the_console_owner(self) -> None:
+        from scripts.production.staff_test_support import fixture_member
+
+        fallback = fixture_member("producer", name="console-owner")
+        runner = fixture_member("showrunner", name="runner")
+        _ = write_config_fixture(conf.path("console"), f"owner.default={fallback.id}\n")
+        reason = quota_alert.TargetIsCurrentAccount()
+        with (mock.patch.object(quota_alert, "recipients", REAL_RECIPIENTS),
+              mock.patch.object(quota_alert, "registered_showrunners", return_value=running(runner.name)),
+              mock.patch.object(quota_alert, "deliver_notice", return_value=True) as deliver):
+            self.assertTrue(quota_alert.notify_blocked_next_move("units", "claude2", "fixture", reason, self.now))
+        text = quota_alert.blocked_next_move_line("units", "claude2", "fixture", reason)
+        deliver.assert_called_once_with([
+            quota_alert.Job("", f"staff:{fallback.id}",
+                            "No staff row holds quota-notices; run agents duty move quota-notices --to STAFF.\n" + text,
+                            "account move blocked"),
+            quota_alert.Job("", str(runner.id), text, "account move blocked"),
+        ], self.now.isoformat())
+
+    def test_blocked_move_still_notifies_the_showrunner_when_the_duty_has_no_route(self) -> None:
+        missing = fixture_member("producer", name="missing-quota-owner")
+        runner = fixture_member("showrunner", name="runner")
+        _ = write_config_fixture(conf.path("console"), f"owner.default={missing.id}\n")
+        reason = quota_alert.TargetIsCurrentAccount()
+        with (staff.supplied_snapshot(staff.StaffSnapshot((runner,))),
+              mock.patch.object(quota_alert, "recipients", REAL_RECIPIENTS),
+              mock.patch.object(quota_alert, "registered_showrunners", return_value=running(runner.name)),
+              mock.patch.object(quota_alert, "deliver_notice", return_value=True) as deliver,
+              redirect_stderr(StringIO()) as errors):
+            self.assertTrue(quota_alert.notify_blocked_next_move("units", "claude2", "fixture", reason, self.now))
+        text = quota_alert.blocked_next_move_line("units", "claude2", "fixture", reason)
+        deliver.assert_called_once_with([quota_alert.Job("", str(runner.id), text, "account move blocked")],
+                                        self.now.isoformat())
+        message, = errors.getvalue().splitlines()
+        self.assertIn("cannot route quota-notices", message)
 
     def test_low_recovery_closes_the_episode_without_telling_sessions(self) -> None:
         _ = self.alert([self.note("codex1.md", "active", "1")], self.now)
@@ -1170,174 +1199,8 @@ always=always-there
         self.assertEqual(self.assignments()["direct"], "codex")
         self.assertEqual(self.sent, [])
         self.assertEqual(len(self.noted), 1)
-        self.assertIsNone(quota_alert.notice(lambda: "natedev"))
-
-    def test_codex_work_includes_legacy_and_canonical_worker_profiles(self) -> None:
-        registry = conf.path("models")
-        self.assertTrue(registry.resolve().is_relative_to(self.root.resolve()))
-        for configuration, expected in (
-            ("[assignments]\ndirect=codex\n[direct.claude]\nimpl=opus:high\n", ["direct"]),
-            ("[roles]\nworker.implement.model=codex:sol:high\nworker.test.model=claude:opus:high\nworker.service_tier=flex\n", ["worker.implement"]),
-        ):
-            with self.subTest(configuration=configuration):
-                _ = registry.write_text(configuration)
-                self.assertEqual(quota_alert.codex_work(quota_alert.registry_assignments()), expected)
-
 
 class QuotaAlertRerunTests(support.CodexRerunFixture):
-    def partially_restore(self) -> None:
-        owner = self.readings(self.now).selected_account
-        assert isinstance(owner, agent_accounts.KnownCodexAccount)
-        with mock.patch.object(accounts, "pick", return_value=accounts.NoAccountWithRoom(accounts.NoResetKnown(), ())):
-            _ = quota_alert.blocked([self.note(1)], owner, self.now, selection=self.readings(self.now))
-
-        def fail_one(editor: str, *arguments: str) -> str | None:
-            if arguments == ("design_roles", "codex"):
-                return "fixture registry locked"
-            return self.edit_assignments(editor, *arguments)
-
-        with mock.patch.object(quota_alert, "edit_registry", side_effect=fail_one):
-            _ = self.alert(self.now + timedelta(minutes=1), left=90)
-        self.assertEqual(self.read_assignments()["direct"], "codex")
-        self.assertEqual(self.read_assignments()["design_roles"], "claude")
-
-    def test_queued_claude_switch_keeps_failed_restore_keys_until_the_next_recovery(self) -> None:
-        class Killed(BaseException):
-            pass
-
-        self.partially_restore()
-        _ = next_moves.add_next_move("workers", 1, "claude")
-        later = self.now + timedelta(minutes=2)
-        with mock.patch.object(quota_alert, "_record_claude_switch", side_effect=Killed()):
-            with self.assertRaises(Killed):
-                _ = self.alert(later, left=0)
-        _ = self.alert(later + timedelta(seconds=1), left=0)
-        with quota_alert.state_file() as state:
-            fallback = state["fallback"]
-            assert isinstance(fallback, quota_alert.AccountCodexQuotaFallback)
-            self.assertEqual(set(fallback.moved), {"direct", "design_roles"})
-        _ = self.alert(self.now + timedelta(days=4), left=90)
-        self.assertEqual({self.read_assignments()[key] for key in ("direct", "design_roles")}, {"codex"})
-        with quota_alert.state_file() as state:
-            self.assertIsInstance(state["fallback"], quota_alert.NoCodexQuotaFallback)
-
-    def test_repeat_refusal_switches_keys_restored_before_a_partial_failure(self) -> None:
-        class Killed(BaseException):
-            pass
-
-        self.partially_restore()
-        later = self.now + timedelta(minutes=2)
-        owner = self.readings(later).selected_account
-        assert isinstance(owner, agent_accounts.KnownCodexAccount)
-        with mock.patch.object(accounts, "pick", return_value=accounts.NoAccountWithRoom(accounts.NoResetKnown(), ())):
-            with mock.patch.object(quota_alert, "_record_claude_switch", side_effect=Killed()):
-                with self.assertRaises(Killed):
-                    _ = quota_alert.blocked([self.note(1)], owner, later, selection=self.readings(later))
-            _ = quota_alert.blocked([self.note(1)], owner, later, selection=self.readings(later))
-        self.assertEqual(self.read_assignments()["direct"], "claude")
-        with quota_alert.state_file() as state:
-            fallback = state["fallback"]
-            assert isinstance(fallback, quota_alert.AccountCodexQuotaFallback)
-            self.assertEqual(set(fallback.moved), {"direct", "design_roles"})
-        _ = self.alert(later + timedelta(minutes=1), left=90)
-        self.assertEqual({self.read_assignments()[key] for key in ("direct", "design_roles")}, {"codex"})
-
-    def test_restoration_reports_survive_a_stop_or_failed_journal_append(self) -> None:
-        class Killed(BaseException):
-            pass
-
-        for index, fault in enumerate((Killed(), OSError("fixture journal unavailable"))):
-            with self.subTest(fault=type(fault).__name__):
-                at = self.now + timedelta(minutes=3 * index)
-                owner = self.readings(at).selected_account
-                assert isinstance(owner, agent_accounts.KnownCodexAccount)
-                with mock.patch.object(accounts, "pick", return_value=accounts.NoAccountWithRoom(accounts.NoResetKnown(), ())):
-                    _ = quota_alert.blocked([self.note(1)], owner, at, selection=self.readings(at))
-                before = len([row for row in moves.read_journal() if row["kind"] == "routed back"])
-                later = at + timedelta(minutes=1)
-                with mock.patch.object(moves, "append_routing", side_effect=fault):
-                    try:
-                        _ = self.alert(later, left=90)
-                    except (Killed, OSError):
-                        pass
-                self.assertEqual(self.read_assignments()["direct"], "codex")
-                _ = self.alert(later + timedelta(seconds=1), left=90)
-                rows = [row for row in moves.read_journal() if row["kind"] == "routed back"]
-                self.assertEqual(len(rows), before + 1)
-                shown = quota_alert.notice(lambda: quota_alert.OWNER)
-                assert shown is not None
-                self.assertIn("Codex recovered", shown)
-                self.assertIn("direct, design_roles", shown)
-                _ = self.alert(later + timedelta(seconds=2), left=90)
-                self.assertEqual(len([row for row in moves.read_journal() if row["kind"] == "routed back"]), before + 1)
-                self.assertIsNone(quota_alert.notice(lambda: quota_alert.OWNER))
-
-    def test_restoration_notice_is_saved_once_after_an_interrupted_successful_append(self) -> None:
-        class Killed(BaseException):
-            pass
-
-        owner = self.readings(self.now).selected_account
-        assert isinstance(owner, agent_accounts.KnownCodexAccount)
-        with mock.patch.object(accounts, "pick", return_value=accounts.NoAccountWithRoom(accounts.NoResetKnown(), ())):
-            _ = quota_alert.blocked([self.note(1)], owner, self.now, selection=self.readings(self.now))
-        _ = quota_alert.notice(lambda: quota_alert.OWNER)
-        append = moves.append_routing
-
-        def append_then_stop(row: moves.RoutingEntry) -> None:
-            append(row)
-            raise Killed()
-
-        later = self.now + timedelta(minutes=1)
-        with mock.patch.object(moves, "append_routing", side_effect=append_then_stop):
-            with self.assertRaises(Killed):
-                _ = self.alert(later, left=90)
-        self.assertEqual(len([row for row in moves.read_journal() if row["kind"] == "routed back"]), 1)
-        self.assertIsNone(quota_alert.notice(lambda: quota_alert.OWNER))
-        _ = self.alert(later + timedelta(seconds=1), left=90)
-        shown = quota_alert.notice(lambda: quota_alert.OWNER)
-        assert shown is not None
-        self.assertEqual(shown.count("Codex recovered"), 1)
-        _ = self.alert(later + timedelta(seconds=2), left=90)
-        self.assertIsNone(quota_alert.notice(lambda: quota_alert.OWNER))
-        self.assertEqual(len([row for row in moves.read_journal() if row["kind"] == "routed back"]), 1)
-
-    def test_pending_switch_is_recovered_only_by_the_switching_pass_and_tells_owner_once(self) -> None:
-        class Killed(BaseException):
-            pass
-
-        _ = next_moves.add_next_move("workers", 1, "claude")
-        edited = False
-
-        def edit_then_stop_on_read(editor: str, *arguments: str) -> str | None:
-            nonlocal edited
-            result = self.edit_assignments(editor, *arguments)
-            edited = True
-            return result
-
-        def read_until_edit() -> dict[str, str]:
-            if edited:
-                raise Killed()
-            return self.read_assignments()
-
-        with (mock.patch.object(quota_alert, "edit_registry", side_effect=edit_then_stop_on_read),
-              mock.patch.object(quota_alert, "registry_assignments", side_effect=read_until_edit)):
-            with self.assertRaises(Killed):
-                _ = self.alert(left=0)
-        before = quota_alert.STATE.read_bytes()
-        with (mock.patch.object(quota_alert, "registry_assignments", side_effect=AssertionError("a state read must not switch")),
-              mock.patch.object(moves, "append_routing", side_effect=AssertionError("a state read must not journal"))):
-            with quota_alert.state_file() as state:
-                self.assertIn("pending_switch", state)
-            self.assertIsNone(quota_alert.notice(lambda: quota_alert.OWNER))
-        self.assertEqual(quota_alert.STATE.read_bytes(), before)
-        _ = self.alert(self.now + timedelta(seconds=1), left=0)
-        shown = quota_alert.notice(lambda: quota_alert.OWNER)
-        assert shown is not None
-        self.assertIn("direct, design_roles moved to Claude", shown)
-        _ = self.alert(self.now + timedelta(seconds=2), left=0)
-        self.assertIsNone(quota_alert.notice(lambda: quota_alert.OWNER))
-        self.assertEqual(len([row for row in moves.read_journal() if row["kind"] == "routed to claude"]), 1)
-
     def test_old_workers_requests_share_one_role_read_per_pass(self) -> None:
         stamp = self.now.isoformat()
         head = next_moves.add_next_move("workers", 1, "codex1")
@@ -1352,111 +1215,6 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
             _ = quota_alert.run_workers_next_moves(self.readings(self.now), self.now)
         self.assertEqual(read_role.call_count, 1)
         self.assertEqual(next_moves.read_next_moves(), (head,))
-
-    def test_stopped_claude_switch_recovers_fallback_and_journals_once(self) -> None:
-        class Killed(BaseException):
-            pass
-
-        note = self.note(1)
-        owner = self.readings(self.now).selected_account
-        assert isinstance(owner, agent_accounts.KnownCodexAccount)
-        stamp = self.now.isoformat(timespec="seconds")
-        hold = quota_alert.ScheduledMoveHold(self.now + timedelta(days=2))
-        destination = next_moves.ClaudeWorkersTarget("claude4")
-        changed = False
-
-        def edit_then_stop_on_read(editor: str, *arguments: str) -> str | None:
-            nonlocal changed
-            result = self.edit_assignments(editor, *arguments)
-            changed = True
-            return result
-
-        def read_until_edit() -> dict[str, str]:
-            if changed:
-                raise Killed()
-            return self.read_assignments()
-
-        with (mock.patch.object(quota_alert, "edit_registry", side_effect=edit_then_stop_on_read),
-              mock.patch.object(quota_alert, "registry_assignments", side_effect=read_until_edit)):
-            with self.assertRaises(Killed), quota_alert.state_file() as state:
-                _ = quota_alert.switch_to_claude(state, note, stamp, owner, hold=hold,
-                    why="auto: rerun-entry", claude_account=destination)
-        self.assertEqual(self.read_assignments()["direct"], "claude")
-        with quota_alert.state_file() as state:
-            _ = quota_alert.switch_to_claude(state, note, (self.now + timedelta(minutes=1)).isoformat(),
-                owner, hold=hold, why="auto: rerun-entry", claude_account=destination)
-        with quota_alert.state_file() as state:
-            fallback = state["fallback"]
-            self.assertIsInstance(fallback, quota_alert.AccountCodexQuotaFallback)
-            assert isinstance(fallback, quota_alert.AccountCodexQuotaFallback)
-            self.assertEqual((fallback.owner, fallback.at, fallback.moved, fallback.hold),
-                             (owner, stamp, ("direct", "design_roles"), hold))
-            self.assertEqual(fallback.claude_account, destination)
-            _ = quota_alert.switch_to_claude(state, note, stamp, owner, hold=hold,
-                why="auto: rerun-entry", claude_account=destination)
-        routing = [row for row in moves.read_journal() if row["kind"] == "routed to claude"]
-        self.assertEqual(len(routing), 1)
-        self.assertEqual((routing[0]["fallback_at"], routing[0]["moved"], routing[0]["why"]),
-                         (stamp, ["direct", "design_roles"], "auto: rerun-entry"))
-        self.assertEqual(routing[0].get("claude_account"), "claude4")
-
-        with (self.subTest(registry="canonical worker profiles"),
-              tempfile.TemporaryDirectory(dir=self.root) as directory):
-            registry = Path(directory) / "models.conf"
-            self.assertTrue(registry.resolve().is_relative_to(self.root.resolve()))
-            canonical = "[roles]\nworker.implement.model=codex:sol:high\n"
-            _ = registry.write_text(canonical)
-            with (mock.patch.dict(os.environ, {"CONF_DIR": directory, "MODELS_CONFIG_FILE": str(registry)}),
-                  mock.patch.object(quota_alert, "registry_assignments", new=registry_assignments),
-                  mock.patch.object(role_map, "write_role_map", wraps=role_map.write_role_map) as write_route,
-                  quota_alert.state_file() as state):
-                outcome = quota_alert.switch_to_claude(state, note, stamp, owner, hold=hold,
-                    why="auto: rerun-entry", claude_account=destination)
-            write_route.assert_not_called()
-            self.assertEqual(outcome, quota_alert.NoWorkOnCodex(note.label))
-            self.assertEqual(registry.read_text(), canonical)
-
-    def test_failed_restore_keeps_only_failed_keys_for_the_next_pass(self) -> None:
-        class Killed(BaseException):
-            pass
-
-        owner = self.readings(self.now).selected_account
-        assert isinstance(owner, agent_accounts.KnownCodexAccount)
-        stamp = self.now.isoformat(timespec="seconds")
-        with quota_alert.state_file() as state:
-            _ = quota_alert.switch_to_claude(state, self.note(1), stamp, owner)
-        later = self.now + timedelta(hours=1)
-        readings = self.readings(later, left=100)
-
-        def fail_one(editor: str, *arguments: str) -> str | None:
-            if arguments == ("design_roles", "codex"):
-                return "fixture registry locked"
-            return self.edit_assignments(editor, *arguments)
-
-        with mock.patch.object(quota_alert, "edit_registry", side_effect=fail_one):
-            with quota_alert.state_file() as state:
-                _ = quota_alert.switch_back(state, later, readings)
-        with quota_alert.state_file() as state:
-            fallback = state["fallback"]
-            self.assertIsInstance(fallback, quota_alert.AccountCodexQuotaFallback)
-            assert isinstance(fallback, quota_alert.AccountCodexQuotaFallback)
-            self.assertEqual((fallback.at, fallback.moved), (stamp, ("design_roles",)))
-        self.assertEqual(self.read_assignments()["direct"], "codex")
-        self.assertEqual(self.read_assignments()["design_roles"], "claude")
-        with mock.patch.object(quota_alert, "registry_assignments", side_effect=Killed()):
-            with self.assertRaises(Killed), quota_alert.state_file() as state:
-                _ = quota_alert.switch_back(state, later + timedelta(seconds=1), readings)
-        with mock.patch.object(quota_alert, "edit_registry", side_effect=self.edit_assignments) as edit:
-            with quota_alert.state_file() as state:
-                _ = quota_alert.switch_back(state, later + timedelta(minutes=1), readings)
-        edit.assert_called_once_with("agents_set_assignment", "design_roles", "codex")
-        with quota_alert.state_file() as state:
-            self.assertIsInstance(state["fallback"], quota_alert.NoCodexQuotaFallback)
-        self.assertEqual(self.read_assignments()["design_roles"], "codex")
-        routing = [row for row in moves.read_journal()
-                   if row["kind"] == "routing not restored" or row["kind"] == "routed back"]
-        self.assertEqual([row["kind"] for row in routing], ["routing not restored", "routed back"])
-        self.assertEqual([row["fallback_at"] for row in routing], [stamp, stamp])
 
     def test_stopped_workers_request_retries_same_move_before_consuming_queue(self) -> None:
         class Killed(BaseException):
@@ -1493,7 +1251,7 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
                             with self.assertRaises(Killed):
                                 _ = quota_alert.run_workers_next_moves(readings, self.now)
                     requested = [row for row in moves.read_moves() if row["kind"] == "requested"
-                                 and row["why"] == f"auto: {head.id}"]
+                                 and row["why"] == f"nate: queued workers move {head.id}"]
                     self.assertEqual(len(requested), 1)
                     self.assertEqual(requested[0].get("scope"), "group")
                     original_move_id = requested[0]["move_id"]
@@ -1516,7 +1274,7 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
                     commands.clear()
                     launch.reset_mock()
                     _ = quota_alert.run_workers_next_moves(readings, self.now + timedelta(seconds=1))
-                    launch.assert_called_once_with("codex3", f"auto: {head.id}", cause="auto", user_command=False)
+                    launch.assert_called_once_with("codex3", f"nate: queued workers move {head.id}", cause="auto", user_command=False)
                     self.assertEqual([command[0] for command in commands], ["systemctl", "systemd-run"])
                     self.assertEqual(role_map.read_role_map().workers, "codex3")
                     self.assertEqual(next_moves.read_next_moves(), (head,))
@@ -1531,7 +1289,7 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
                         _ = quota_alert.run_workers_next_moves(readings, self.now + timedelta(seconds=3))
                     self.assertEqual(next_moves.read_next_moves(), ())
                     requested = [row for row in moves.read_moves() if row["kind"] == "requested"
-                                 and row["why"] == f"auto: {head.id}"]
+                                 and row["why"] == f"nate: queued workers move {head.id}"]
                     self.assertEqual({row["move_id"] for row in requested}, {original_move_id})
 
 

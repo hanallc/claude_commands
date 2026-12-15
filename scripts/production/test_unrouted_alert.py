@@ -30,6 +30,7 @@ class UnroutedAlertTests(unittest.TestCase):
     root: Path = Path()
     config: Path = Path()
     row: dict[str, str] = {}
+    recipient: str = ""
 
     @override
     def setUp(self) -> None:
@@ -39,7 +40,10 @@ class UnroutedAlertTests(unittest.TestCase):
         source_config = Path(__file__).resolve().parents[2] / "config/change_review.conf"
         _ = copy_config_file_fixture(source_config, self.root / "change_review.conf")
         self.config = self.root / "review_links.conf"
-        _ = write_config_fixture(self.config, "unrouted_alert_recipient=alert-owner\nunrouted_alert_retry_seconds=60\n")
+        holder = fixture_member("showrunner", name="alert-owner")
+        _ = staff.move_duty(staff.Duty.UNROUTED_ALERTS, holder.id)
+        self.recipient = f"staff:{holder.id}"
+        _ = write_config_fixture(self.config, "unrouted_alert_recipient=unrouted-alerts\nunrouted_alert_retry_seconds=60\n")
         self.row = {"#": "C8", "Change": "A broken producer"}
 
     def notify(self, reason: str = "conflict") -> None:
@@ -97,7 +101,7 @@ assert 'send' not in sys.modules
             self.notify()
         send.assert_called_once()
         recipient, _, message = cast(tuple[str, str, str], send.call_args.args)
-        self.assertEqual(recipient, "alert-owner")
+        self.assertEqual(recipient, self.recipient)
         for text in ("List: top", "Row: C8", "Change: A routing conflict", "Reason: conflict", "Candidates: one, two"):
             self.assertIn(text, message)
         path = next((self.root / "links/.review-link-unrouted").glob("*.json"))

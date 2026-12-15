@@ -28,6 +28,7 @@ from scripts.agents import inventory, pane_record, shutdown, stop_resume
 from scripts.agents.test_support import write_machine_config
 from scripts.herdr import herdr
 from scripts.lib import conf, machines
+from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff
@@ -136,7 +137,7 @@ class StopMoveTests(unittest.TestCase):
         return output.getvalue()
 
     def write_selections(self, selections: dict[str, object]) -> None:
-        path = role_map.groups_file()
+        path = checked_groups_file(role_map.groups_file())
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text(json.dumps(selections), encoding="utf-8")
 

@@ -23,13 +23,14 @@ from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 
-from scripts.lib import ssh_text, unit_runs  # noqa: E402
+from scripts.lib import peer_reach, ssh_text, unit_runs  # noqa: E402
 from scripts.herdr import herdr_types  # noqa: E402
 from scripts.herdr.place import HerdrPlace  # noqa: E402
 from scripts.message import codex_daemon  # noqa: E402
 from scripts.message import process_table  # noqa: E402
 from scripts.message import sessions  # noqa: E402
 from scripts.production import staff, session_staff
+from scripts.production.development_roles import TEST_KINDS, TestKind
 from scripts.production.production_doc import EnrolledPaths, ProductionPathsError, Refusal as ProductionDocumentRefused
 from scripts.accounts import role_map
 if TYPE_CHECKING:
@@ -62,7 +63,7 @@ from scripts.agents import remote as remote  # noqa: E402
 from scripts.message.sessions import RegistryRead, SessionRecord, messaging_socket_exists  # noqa: E402
 
 Kind = Literal["claude", "codex"]
-Role = Literal["showrunner", "unit director", "worker", "freestanding", "astra-designer", "astra-reviewer"]
+Role = Literal["showrunner", "unit director", "worker", "freestanding", "astra-designer", "astra-reviewer"] | TestKind
 WorkerRole = staff.WorkerRole
 KNOWN_SLOT_ROLES = frozenset(staff.WORKER_ROLES)
 MESSAGEABLE_WORKER_STATUSES = frozenset(("running", "waiting_capacity"))
@@ -296,6 +297,7 @@ class RosterEntry:
     registry_name: RegistryName | NoRegistryName = NoRegistryName()
     worker_closure: WorkerClosure = WorkerClosure.UNCONFIRMED
     staff_address: str = ""
+    test_role: bool = False
 
 
 @dataclass(frozen=True)
@@ -379,6 +381,10 @@ class ShownName:
 
 
 def shown_name(entry: RosterEntry) -> ShownName:
+    if entry.role in TEST_KINDS:
+        address = _address(entry) or native_session_address(entry) or entry.name
+        return ShownName(NoProduction(), NoUnit(), JobUnassigned("test staff member"), address,
+                         RegistryName(entry.name) if entry.name else NoRegistryName())
     production, unit = _production(entry), _unit(entry)
     job: ShownJob | JobUnassigned = JobUnassigned("freestanding session")
     if entry.role == "showrunner":
@@ -408,6 +414,10 @@ def shown_name(entry: RosterEntry) -> ShownName:
 
 class UnreadableSessionRecordProblem(str):
     """The diagnostic for a session record that the registry could not read."""
+
+
+class PeerNotReachedProblem(str):
+    """The diagnostic for a peer machine that did not answer the roster read."""
 
 
 @dataclass(frozen=True)
@@ -464,6 +474,7 @@ class SnapshotEntry(TypedDict):
     pane: NotRequired[dict[str, str]]
     registry_name: NotRequired[dict[str, str]]
     staff_address: NotRequired[str]
+    test_role: NotRequired[bool]
 
 
 def _tagged_state(state: TaggedSnapshotState) -> dict[str, str]:
@@ -499,6 +510,8 @@ def _snapshot_entry(entry: RosterEntry) -> SnapshotEntry:
     )
     if entry.staff_address:
         snapshot["staff_address"] = entry.staff_address
+    if entry.test_role:
+        snapshot["test_role"] = True
     return snapshot
 
 
@@ -563,7 +576,7 @@ def _decode_state(value: object) -> SnapshotState:
 
 def _decode_entry(value: object) -> RosterEntry:
     values = _snapshot_object(value)
-    optional = {"account", "daemon", "pane", "registry_name", "staff_address"}
+    optional = {"account", "daemon", "pane", "registry_name", "staff_address", "test_role"}
     required = set(SnapshotEntry.__annotations__) - optional
     if not required <= set(values) or set(values) - required - optional:
         raise ValueError("invalid snapshot entry fields")
@@ -601,8 +614,12 @@ def _decode_entry(value: object) -> RosterEntry:
     if isinstance(attributed, AccountLabel):
         attributed = AccountLabel(note_file.canonical_label(attributed.label))
     role = _snapshot_string(values, "role")
-    if role not in ("showrunner", "unit director", "worker", "freestanding", "astra-designer", "astra-reviewer"):
+    if (role not in ("showrunner", "unit director", "worker", "freestanding", "astra-designer", "astra-reviewer")
+            and role not in TEST_KINDS):
         raise ValueError(f"unknown snapshot organizational role {role}")
+    test_role = values.get("test_role", False)
+    if not isinstance(test_role, bool):
+        raise ValueError("invalid snapshot test role")
     return RosterEntry(
         machine=_snapshot_string(values, "machine"), kind=_snapshot_string(values, "kind"),
         role=role, name=_snapshot_string(values, "name"),
@@ -610,6 +627,7 @@ def _decode_entry(value: object) -> RosterEntry:
         reach=reach, showrunner=showrunner, director=director, assignment=assignment,
         staff_address=_snapshot_string(values, "staff_address") if "staff_address" in values else "",
         thread=thread, session=session, account=attributed, daemon=daemon, pane=pane, registry_name=registry_name,
+        test_role=test_role,
     )
 
 
@@ -676,7 +694,7 @@ class RosterSnapshot:
             try:
                 row = _decode_entry(entry)
                 if index in closed_indices:
-                    if row.role != "worker" or not isinstance(row.reach, CannotReceiveMessages):
+                    if row.role not in ("worker", "test_worker") or not isinstance(row.reach, CannotReceiveMessages):
                         raise ValueError("snapshot closure requires an unreachable worker")
                     row = replace(row, worker_closure=WorkerClosure.CONFIRMED)
             except ValueError as error:
@@ -689,7 +707,12 @@ class RosterSnapshot:
 
 
 def is_closed_worker(entry: RosterEntry) -> bool:
-    return entry.role == "worker" and entry.worker_closure is WorkerClosure.CONFIRMED
+    return entry.role in ("worker", "test_worker") and entry.worker_closure is WorkerClosure.CONFIRMED
+
+
+def is_closed_or_stopped_worker(entry: RosterEntry) -> bool:
+    return (entry.role in ("worker", "test_worker") and isinstance(entry.reach, CannotReceiveMessages)
+            and (entry.status == "closed" or entry.status.startswith("stopped; pane ")))
 
 
 def cannot_receive_message_text(entry: RosterEntry) -> str:
@@ -697,7 +720,7 @@ def cannot_receive_message_text(entry: RosterEntry) -> str:
     if not isinstance(entry.reach, CannotReceiveMessages):
         raise ValueError("a refusal needs a CannotReceiveMessages row")
     text = f"{entry.name} cannot take messages ({entry.reach.reason})"
-    if entry.role == "worker":
+    if entry.role in ("worker", "test_worker"):
         if isinstance(entry.director, UnderDirector):
             text += f"; contact its unit director {entry.director.name} or wait"
     elif entry.kind == "claude" and entry.reach.reason == "no messaging socket":
@@ -1618,6 +1641,8 @@ def _current_owner_entries(entries: list[RosterEntry], membership: staff.StaffSn
         if row is None:
             current.append(entry)
             continue
+        if row.kind in TEST_KINDS:
+            entry = replace(entry, role=row.kind, name=row.name, showrunner=NoShowrunner(), director=NoDirector())
         match staff.resolve_owner(membership, row.id):
             case staff.LegacyOwner():
                 parent = membership.parent_of(row)
@@ -1649,7 +1674,7 @@ def _current_owner_entries(entries: list[RosterEntry], membership: staff.StaffSn
                 entry = replace(entry, role="unit director", director=DirectsUnit(row.name), showrunner=showrunner)
             case "worker":
                 entry = replace(entry, director=director)
-            case "producer" | "session":
+            case "producer" | "session" | "test_producer" | "test_showrunner" | "test_unit" | "test_worker":
                 pass
         current.append(replace(entry, name=row.name, staff_address=f"staff:{owner.staff_id}"))
     return current
@@ -1670,8 +1695,9 @@ class PeerAuthority:
     documents: session_staff.ProductionDocumentFacts | session_staff.ReadProductionDocuments = session_staff.READ_PRODUCTION_DOCUMENTS
 
     def encode(self) -> str:
+        accounts = role_map.encode_role_map(self.accounts, include_test=False)
         document = {"staff": cast(object, json.loads(self.membership.encode())),
-                    "role_map": cast(object, json.loads(role_map.encode_role_map(self.accounts)))}
+                    "role_map": cast(object, json.loads(accounts))}
         if isinstance(self.documents, session_staff.ProductionDocumentFacts):
             document["production_documents"] = self.documents.to_json()
         return json.dumps(document)
@@ -1682,8 +1708,9 @@ class PeerAuthority:
         if not isinstance(document, dict):
             raise ValueError("peer authority must be an object")
         fields = cast(dict[str, object], document)
+        accounts = role_map.decode_role_map(json.dumps(fields["role_map"]))
         return cls(staff.StaffSnapshot.decode(json.dumps(fields["staff"])),
-                   role_map.decode_role_map(json.dumps(fields["role_map"])),
+                   replace(accounts, test=role_map.TestAccounts()),
                    session_staff.ProductionDocumentFacts.from_json(fields["production_documents"])
                    if "production_documents" in fields else session_staff.READ_PRODUCTION_DOCUMENTS)
 
@@ -1700,23 +1727,28 @@ def peer_snapshot(environment: Mapping[str, str],
                   authority: PeerAuthority | ReadPeerAuthority = READ_PEER_AUTHORITY) -> Roster | PeerNotReached:
     """Read only the peer, decoding states immediately at the ssh boundary."""
     host = remote.other_machine()
-    command = ["ssh", "-o", "BatchMode=yes", host,
-               '\"$HOME/.claude/scripts/lib/py\" \"$HOME/.claude/scripts/message/roster.py\" --here --snapshot --gzip']
-    try:
+
+    def call(command: list[str]) -> peer_reach.Reply:
         # Send only the supplied document. Never consume the caller's stdin.
         done = subprocess.run(command, capture_output=True, text=True, timeout=20, check=False,
                               input=ssh_text.pack(authority.encode()) if isinstance(authority, PeerAuthority) else None,
                               stdin=None if isinstance(authority, PeerAuthority) else subprocess.DEVNULL,
                               env={key: value for key, value in environment.items()
                                    if key not in {"CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"}})
+        return done.returncode, done.stdout, done.stderr
+
+    try:
+        _, output, errors = peer_reach.run(
+            host, ['\"$HOME/.claude/scripts/lib/py\" \"$HOME/.claude/scripts/message/roster.py\" --here --snapshot --gzip'],
+            call)
     except (OSError, subprocess.TimeoutExpired) as error:
         why = "timed out after 20 s" if isinstance(error, subprocess.TimeoutExpired) else str(error)
         lines = why.splitlines()
         return PeerNotReached(host, lines[0] if lines else type(error).__name__)
     try:
-        result = RosterSnapshot.decode_peer(ssh_text.unpack(done.stdout)).result
+        result = RosterSnapshot.decode_peer(ssh_text.unpack(output)).result
     except (ValueError, TypeError):
-        detail = (done.stderr or "invalid roster snapshot").strip().splitlines()
+        detail = (errors or "invalid roster snapshot").strip().splitlines()
         return PeerNotReached(host, detail[0] if detail else "invalid roster snapshot")
     problems = [UnreadableSessionRecordProblem(f"{host}: {problem}")
                 if isinstance(problem, UnreadableSessionRecordProblem) else f"{host}: {problem}"
@@ -1737,7 +1769,7 @@ def peer_roster(environment: Mapping[str, str],
                 authority: PeerAuthority | ReadPeerAuthority = READ_PEER_AUTHORITY) -> Roster:
     result = peer_snapshot(environment, authority)
     if isinstance(result, PeerNotReached):
-        return Roster([], [f"{result.host}: not reached: {result.reason}"])
+        return Roster([], [PeerNotReachedProblem(f"{result.host}: not reached: {result.reason}")])
     return result
 
 
@@ -1788,7 +1820,7 @@ def _entry_line(entry: RosterEntry, *, you: bool, context: bool) -> str:
         name += " (context)"
     status = "background" if entry.kind == "claude" and entry.status == "shell" else entry.status
     details = [entry.kind, status]
-    if isinstance(shown.job, JobUnassigned):
+    if isinstance(shown.job, JobUnassigned) and entry.role not in TEST_KINDS:
         details.append(shown.job.reason)
     unit = _unit(entry)
     if unit:
@@ -1919,6 +1951,9 @@ def _print_text(
             print("  your Codex sessions")
             for entry in codex:
                 emit(entry, 2)
+        for entry in sorted((entry for entry in rows if entry.role in TEST_KINDS),
+                            key=lambda entry: (entry.role, entry.name)):
+            emit(entry, 1)
 
 
 def main(argv: list[str]) -> int:
@@ -1954,7 +1989,8 @@ def main(argv: list[str]) -> int:
     raw_kind = getattr(arguments, "kind", None)
     kind = raw_kind if raw_kind in ("claude", "codex") else None
     visible = (result.entries if getattr(arguments, "all", False) is True else
-               [entry for entry in result.entries if not (entry.role == "worker" and entry.status == "closed")])
+               [entry for entry in result.entries
+                if not (entry.role in ("worker", "test_worker") and entry.status == "closed")])
     entries, contexts = _chosen_entries(visible, kind)
     if getattr(arguments, "as_json", False) is True:
         print(json.dumps({

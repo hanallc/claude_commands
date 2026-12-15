@@ -277,6 +277,7 @@ The regional stacks use public NixOS images. Leave those images in place.
 3. Run the same command with `--approve-destroy` when neither snapshot has an image reference.
 
 The approved command checks both snapshots again before it deletes either one.
+You can run it during gate launches.
 
 ## Foundation maintenance
 

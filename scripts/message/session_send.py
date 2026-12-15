@@ -1,7 +1,9 @@
 """Build commands that send messages to sessions."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
+import shlex
 import sys
 
 from scripts.lib import conf
@@ -12,13 +14,26 @@ SEND_SCRIPT: Path = Path(__file__).resolve().with_name("send.py")
 PYTHON_LAUNCHER: Path = Path(__file__).resolve().parents[1] / "lib/py"
 
 
-def send_argv(*arguments: str, send_script: Path | UseConfiguredValue = UseConfiguredValue.CURRENT,
+def send_arguments(*arguments: str, urgent: bool) -> list[str]:
+    """Add the selected urgency to the sender arguments."""
+    return [*arguments, "--urgent"] if urgent else list(arguments)
+
+
+def send_argv(*arguments: str, urgent: bool, send_script: Path | UseConfiguredValue = UseConfiguredValue.CURRENT,
               python_interpreter: str | Path = sys.executable) -> list[str]:
     """Build a sender command with the selected Python interpreter."""
-    return [str(python_interpreter), str(SEND_SCRIPT if isinstance(send_script, UseConfiguredValue) else send_script), *arguments]
+    script = SEND_SCRIPT if isinstance(send_script, UseConfiguredValue) else send_script
+    return [str(python_interpreter), str(script), *send_arguments(*arguments, urgent=urgent)]
+
+
+def installed_sender_command(*arguments: str, urgent: bool) -> str:
+    """Build the remote shell command for the installed sender."""
+    options = shlex.join(send_arguments(*arguments, urgent=urgent))
+    return '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/message/send.py" ' + options
 
 
 def session_send_argv(to: str, *,
+    urgent: bool,
     sender: str = "disk_floor",
     lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
     once_key: str = "",
@@ -27,7 +42,20 @@ def session_send_argv(to: str, *,
     if isinstance(lint_settings, UseConfiguredValue):
         lint_settings = conf.read("lint")
     command = send_argv("--to", to, "--from", sender,
-                        "--timeout", f"{lint_settings.number("sweep_sender_timeout_seconds"):g}")
+                        "--timeout", f"{lint_settings.number("sweep_sender_timeout_seconds"):g}", urgent=urgent)
     if once_key:
         command.extend(("--key", once_key, "--once-per-key"))
     return command
+
+
+def main() -> None:
+    """Run the sender with the urgency selected by a shell caller."""
+    arguments = sys.argv[1:]
+    if not arguments or arguments[0] not in {"--routine", "--urgent"}:
+        raise SystemExit("usage: session_send {--routine|--urgent} SENDER_ARGUMENTS...")
+    command = send_argv(*arguments[1:], urgent=arguments[0] == "--urgent", python_interpreter=PYTHON_LAUNCHER)
+    os.execv(command[0], command)
+
+
+if __name__ == "__main__":
+    main()

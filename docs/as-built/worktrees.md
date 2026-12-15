@@ -8,6 +8,12 @@ A make of a removed checkout with a saved record uses the recorded branch.
 If that local branch exists, the checkout starts at its current tip and keeps its work.
 A make from a fixed commit refuses a branch that moved after the saved make.
 
+The caller session's staff row decides the unit. A worker's row counts as its parent unit's row.
+`worktrees.py make` and `make_worktree.sh` refuse a unit name that is not the row's current name.
+They refuse a working directory inside the worktree of another staff row.
+A session with no staff row makes the typed unit, as before the staff check. The folder guard still accepts only a unit name from staff.
+A staff file that cannot be read refuses the make.
+
 A managed unit move requires a branch and records it from the destination checkout's HEAD.
 The move journal stores this requirement for recovery.
 If a managed move stops, resume it with the same `worktrees.py move` command.
@@ -20,6 +26,8 @@ It refuses an unrecorded checkout or a detached HEAD.
 
 Landed cleanup reports the checkout and its assigned output for manual review.
 It keeps the worktree record until the checkout and its Git registration are absent.
+A present tree with no work of its own stays, because a unit can use it before its first commit.
+An absent tree has no user, so `end_landed` ends its record even with no work of its own.
 If worktree setup fails, the checkout stays for review.
 
 Worktree creation releases its source lease before it prepares the target link and calls `write_record()`.
@@ -47,7 +55,13 @@ A rerun after a stop continues from the first part that is still present.
 | 0 | The checkout, the output and both branches are gone. | None. |
 | 1 | The printed reason keeps the worktree. | Fix the cause, then run finish again. |
 | 3 | A pushed branch is not on main. | Send the line to bob through the showrunner. |
-| 4 | The checkout has uncommitted work or ignored files that only it holds. | Ask nate what to do with it. |
+| 4 | The checkout has uncommitted work or ignored files that only it holds. | The producer and the showrunner decide. To drop the work, run `finish --discard`. |
+
+`worktrees.py finish --discard <path>` drops the work: it skips the check of uncommitted files and the check that the branch is on main.
+Before it deletes a branch, it writes one line to `discarded.log` in the worktrees state folder: the time, the branch, the local commit and the origin commit. Use these commit ids to make the branch again.
+It removes the checkout with `git worktree remove --force`, then the build output, the origin branch and the local branch.
+All other checks stay: staff use, processes, output locks and other worktrees on the branch.
+Only the producer and the showrunner decide to drop work.
 
 `worktrees.py make` and `make_worktree.sh` refuse a new worktree while the unit has an idle worktree.
 An idle worktree is on the local `origin/main` history, clean and free of processes.

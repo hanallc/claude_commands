@@ -39,6 +39,14 @@ hand_made.output_tail_bytes=65536
 
 # Omit :effort from a model setting to use the native effort.
 
-# Default CLI family. A task or host can override this value.
+# Family for the merge task.
 # one of: claude, codex
-family=codex
+merge_branch.family=codex
+
+# Family for interactive sessions.
+# one of: claude, codex
+interactive.family=codex
+
+# Family for the hand made check.
+# one of: claude, codex
+hand_made.family=claude

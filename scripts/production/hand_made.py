@@ -788,7 +788,7 @@ class PlacementLine:
 
 def placement_request(request: Request, local: wire.AdmitRequest) -> wire.PlacementRequest:
     """One placement request with a candidate for each named machine; the first free machine takes the run."""
-    constraints = build_targets.fixed_placement_constraints(request.repo, "", build_targets.HAND_MADE_KIND,
+    constraints = build_targets.fixed_placement_constraints(request.repo, "", placement.HAND_MADE_KIND,
         request.argv, owning_session(), execution_identity.SourceKeyUnavailable("a hand made run names no commit"))
     candidates = tuple(item for item in constraints.candidates if item.destination.target in request.machines)
     missing = [name for name in request.machines if all(item.destination.target != name for item in candidates)]
@@ -796,7 +796,9 @@ def placement_request(request: Request, local: wire.AdmitRequest) -> wire.Placem
         raise Refused(f"queue place: no line for {', '.join(missing)} in build_targets.conf")
     owner = placement.SubmittingOwner(store.host_name(), local.owner.pid, local.owner.start_time)
     return wire.PlacementRequest(local.episode, owner, local.since, local.profile,
-        replace(constraints, candidates=candidates), identity=local.identity, run=local.run,
+        replace(constraints, candidates=candidates), run=local.run,
+        # The named machines are the caller's own word; the queue keeps only their candidates (List 2760).
+        identity=replace(local.identity, asked=wire.AskedMachines(tuple(request.machines))),
         local=queue_place.local_context(local), plan=local.plan)
 
 

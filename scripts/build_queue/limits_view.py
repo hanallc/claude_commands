@@ -137,8 +137,11 @@ PAGE_WORDS = {key: text for key, text in WORDS.items() if isinstance(key, str) a
 WAIT_WORDS = {key: text for key, text in WORDS.items() if isinstance(text, WaitWords)}
 
 LANE_SETTINGS_DOCUMENT = "build_targets"
+# Each page column with one lane per repository, and its target in build_targets.conf.
+REPOSITORY_LANE_TARGETS = {"natedev": "natedev", "mac": "mac", "mac_linux": "mac-linux"}
 HANA_GPU_TESTS = "hana GPU tests"
 CLOUD_GATE_REPOSITORY = records.CLOUD_GATE_REPOSITORY
+LANE_TARGETS = ("hana-gpu", "natedev", "mac", "mac-linux", "claude-aws")
 
 
 @dataclass(frozen=True)
@@ -147,6 +150,61 @@ class LaneSetting:
     value: str
     minimum: str | None
     maximum: str | None
+
+
+@dataclass(frozen=True)
+class TargetSwitch:
+    key: str
+    value: str | None
+    editable: bool
+
+
+@dataclass(frozen=True)
+class LaneTableSettings:
+    edits: Mapping[str, Mapping[str, LaneSetting]] = field(default_factory=dict[str, dict[str, LaneSetting]])
+    switches: Mapping[str, TargetSwitch] = field(default_factory=dict[str, TargetSwitch])
+    quotas: Mapping[str, Mapping[str, str]] = field(default_factory=dict[str, dict[str, str]])
+
+
+def switch_value(value: str) -> str:
+    """Return the stored spelling of a valid target switch."""
+    _ = conf.on_off(value)
+    return value
+
+
+def target_switches(config: conf.ConfigRead) -> dict[str, TargetSwitch]:
+    """Read the live switches for the target columns."""
+    entries = config.settings
+    if not isinstance(entries, dict):
+        return {}
+    switches: dict[str, TargetSwitch] = {}
+    for target in LANE_TARGETS:
+        key = f"enabled.{target}"
+        if key not in entries and config.effective_key(key) not in entries:
+            continue
+        live = config.origin(key, switch_value)
+        value = live.value if isinstance(live, conf.UsableLiveValue) else None
+        editable = value is not None and key in entries and conf.host_override(entries, key) is None
+        switches[target] = TargetSwitch(key, value, editable)
+    return switches
+
+
+def lane_table_settings(config: conf.ConfigRead) -> LaneTableSettings:
+    """Read the stored quotas independently of the target switches."""
+    quotas: dict[str, dict[str, str]] = {}
+    if not isinstance(config.settings, dict):
+        return LaneTableSettings()
+    for key in config.settings:
+        match = re.fullmatch(r"lanes\.([^.]+)\.([a-z0-9][a-z0-9_-]*)(\.gpu_tests)?", key)
+        if match is None:
+            continue
+        target, repository, gpu_tests = match.groups()
+        if target not in LANE_TARGETS or (gpu_tests and repository != "hana"):
+            continue
+        live = config.origin(key, str)
+        if isinstance(live, conf.UsableLiveValue) and live.value.isascii() and live.value.isdecimal():
+            quotas.setdefault(target, {})[HANA_GPU_TESTS if gpu_tests else repository] = live.value
+    return LaneTableSettings(lane_settings(config), target_switches(config), quotas)
 
 
 def editable_lane_count(value: str) -> str:
@@ -158,17 +216,19 @@ def editable_lane_count(value: str) -> str:
 
 def lane_settings(config: conf.ConfigRead) -> dict[str, dict[str, LaneSetting]]:
     """Map each editable cell to one existing setting and its bounds."""
-    settings: dict[str, dict[str, LaneSetting]] = {"natedev": {}, "aws": {}}
+    settings: dict[str, dict[str, LaneSetting]] = {machine: {} for machine in (*REPOSITORY_LANE_TARGETS, "aws")}
     entries = config.settings
     if not isinstance(entries, dict):
         return settings
-    local_keys = [(match[1], key) for key in entries
-                  if (match := re.fullmatch(r"lanes\.natedev\.([a-z0-9][a-z0-9_-]*)", key))]
-    cells = {
-        "natedev": [*local_keys, (HANA_GPU_TESTS, "lanes.natedev.hana.gpu_tests")],
-        "aws": [(CLOUD_GATE_REPOSITORY, "lanes.claude-aws.claude_commands"),
-                (HANA_GPU_TESTS, "lanes.hana-gpu.hana.gpu_tests")],
-    }
+    # The page disables edits while the Mac target is off.
+    cells: dict[str, list[tuple[str, str]]] = {
+        machine: [(match[1], key) for key in entries
+                  if (match := re.fullmatch(rf"lanes\.{re.escape(target)}\.([a-z0-9][a-z0-9_-]*)", key))]
+        if machine == "natedev" or target_config.target_enabled(config, target) else []
+        for machine, target in REPOSITORY_LANE_TARGETS.items()}
+    cells["natedev"].append((HANA_GPU_TESTS, "lanes.natedev.hana.gpu_tests"))
+    cells["aws"] = [(CLOUD_GATE_REPOSITORY, "lanes.claude-aws.claude_commands"),
+                    (HANA_GPU_TESTS, "lanes.hana-gpu.hana.gpu_tests")]
     for machine, rows in cells.items():
         for name, key in rows:
             entry = entries.get(key)
@@ -248,6 +308,7 @@ class RepositoryRow:
     mac: Cell = field(default_factory=Cell)
     aws: Cell = field(default_factory=Cell)
     mac_linux: Cell = field(default_factory=Cell)
+    hana_gpu: Cell = field(default_factory=Cell)
 
 
 @dataclass(frozen=True)
@@ -275,11 +336,14 @@ class BuildLimits:
     unplaced: WaitGroups
     words: Mapping[str, str] = field(default_factory=lambda: PAGE_WORDS)
     mac_linux: MachineLimits | None = None
+    hana_gpu: MachineLimits | None = None
     lane_settings: Mapping[str, Mapping[str, LaneSetting]] = field(default_factory=dict[str, dict[str, LaneSetting]])
     lane_read_at: float = 0.0
     aws_hana_gpu: Cell | None = None
     natedev_hana_gpu: Metric | AbsentHanaGpuReading = HANA_GPU_READING_ABSENT
     shared_aws_gate_repositories: frozenset[str] = field(default_factory=frozenset[str])
+    target_switches: Mapping[str, TargetSwitch] = field(default_factory=dict[str, TargetSwitch])
+    stored_lane_quotas: Mapping[str, Mapping[str, str]] = field(default_factory=dict[str, dict[str, str]])
 
 class RepositoryRowMatch(Enum):
     UNMATCHED = "unmatched"
@@ -554,7 +618,7 @@ def read_cloud_slots() -> CloudGateLimit:
 
 
 def read_guest_lanes() -> int:
-    return target_config.lane_count(target_config.enabled_lane_limit(conf.read("build_targets"), "mac-linux", "claude_commands"))
+    return target_config.lane_count(target_config.lane_limit(conf.read("build_targets"), "mac-linux", "claude_commands"))
 
 
 def safe_read[T](read: Callable[[], T]) -> T | ReadingState:
@@ -746,8 +810,7 @@ def configured_mac_limits(path: Path, stamp: conf.ConfigurationStamp, target: st
     if registry.stamp != stamp or not isinstance(registry.settings, dict):
         raise conf.Unusable("The target registry is unavailable or changed during the read.")
     lanes = target_config.repository_lanes(registry, target)
-    enabled = target_config.target_enabled(registry, target)
-    return {name: target_config.lane_count(limit) if enabled else 0 for name, limit in lanes.items()}
+    return {name: target_config.lane_count(limit) for name, limit in lanes.items()}
 
 
 @final
@@ -964,7 +1027,7 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
                  facts: machine_facts.SavedFacts | machine_facts.FactsUnread = machine_facts.FactsUnread.VALUE,
                  cap_bytes: int | None = None, hana_gpu_running: bool = False,
                  settings: Mapping[str, Mapping[str, LaneSetting]] | None = None,
-                 lane_read_at: float = 0.0) -> BuildLimits:
+                 lane_read_at: float = 0.0, table_settings: LaneTableSettings | None = None) -> BuildLimits:
     explanation = reading.explanation
     occupancy = explanation.local_occupancy
     inputs = replace(explanation.decided_from,
@@ -973,17 +1036,25 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
     local_note = PAGE_WORDS["admission_restart"] if occupancy is None else ""
     policy = explanation.policy.repository_runs
     local = inputs.local_machine
+    table = table_settings or LaneTableSettings()
+    separate_hana = "hana-gpu" in table.switches
     settings = {machine: cells for machine, cells in (settings or {}).items()
                 if machine != "natedev" or local == "natedev"}
     prefix = ("natedev" if policy.configured else local) + "."
-    local_limits = {key.removeprefix(prefix): limit if policy.enabled else 0 for key, limit in policy.by_machine_and_repository.items()
+    local_limits = {key.removeprefix(prefix): limit for key, limit in policy.by_machine_and_repository.items()
                     if key.startswith(prefix)}
     origins = saved.origins
     keys = saved.repository_keys if isinstance(saved.repository_keys, frozenset) else ()
     rows = {name: RepositoryRow(name) for key in keys if (name := short_name(key))}
+    if table.switches:
+        for quotas in table.quotas.values():
+            for repository in quotas.keys() - {HANA_GPU_TESTS}:
+                if repository not in rows:
+                    rows[repository] = RepositoryRow(repository)
     local_waits: WaitGroups = {}
     hana_gpu_waits: WaitGroups = {}
     aws_hana_gpu_waits: WaitGroups = {}
+    hana_target_waits: WaitGroups = {}
     mac_waits: WaitGroups = {}
     mac_linux_waits: WaitGroups = {}
     aws_waits: WaitGroups = {}
@@ -1008,6 +1079,8 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
             return rows[name].mac_linux.waits if isinstance(name, str) else mac_linux_waits
         if machine == "hana-gpu" and step in records.TEST_BINARY_STEPS:
             return aws_hana_gpu_waits
+        if machine == "hana-gpu" and separate_hana:
+            return rows[name].hana_gpu.waits if isinstance(name, str) else hana_target_waits
         if scaler or machine == "hana-gpu" or machine in saved.aws_targets:
             return rows[name].aws.waits if isinstance(name, str) else aws_waits
         return unplaced
@@ -1021,6 +1094,8 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
                             parent_lane_closed=saved.hana_gpu.parent_lane_closed)
     elif hana_gpu_running or "hana-gpu" in saved.aws_targets:
         aws_hana_gpu = Cell()
+    if separate_hana and "hana" in rows and isinstance(gpu_claims, HanaGpuClaims):
+        rows["hana"].hana_gpu.used = gpu_claims.total - gpu_claims.gpu_tests
 
     def lane_key(word: str) -> str:
         return target_config.lane_repository_name(word) if policy.configured else word
@@ -1198,7 +1273,7 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
                      if target_config.lane_repository_name(key) == "hana"}
     natedev_hana_gpu: Metric | AbsentHanaGpuReading = HANA_GPU_READING_ABSENT
     for count_key in sorted({gpu.count_key(word) for word in gpu.repositories}):
-        limit = gpu.limit(count_key) if policy.enabled else 0
+        limit = gpu.limit(count_key)
         used = gpu_used[count_key] if occupancy is not None else None
         if count_key in hana_gpu_keys:
             natedev_hana_gpu = Metric("gpu", used, limit, waits=hana_gpu_waits)
@@ -1226,7 +1301,7 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
                 cell.other_used = 0
             if cell.used or cell.limit not in (0, None) or cell.waits or cell.runs or cell.other_used or cell.gpu:
                 item.quiet = False
-        if item.mac_linux.waits:
+        if item.mac_linux.waits or item.hana_gpu.waits or item.hana_gpu.used:
             item.quiet = False
         if local_note:
             item.natedev.used = None
@@ -1297,6 +1372,8 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
                        saved.repository_keys is ReadingState.UNAVAILABLE, unplaced,
                        mac_linux=MachineLimits("", guest_shared, mac_linux_waits, guest_unattributed)
                            if show_mac_linux else None,
+                       hana_gpu=MachineLimits("", (), hana_target_waits) if separate_hana else None,
                        lane_settings=settings, lane_read_at=lane_read_at, aws_hana_gpu=aws_hana_gpu,
                        natedev_hana_gpu=natedev_hana_gpu,
-                       shared_aws_gate_repositories=frozenset(shared_gate_rows))
+                       shared_aws_gate_repositories=frozenset(shared_gate_rows),
+                       target_switches=table.switches, stored_lane_quotas=table.quotas)

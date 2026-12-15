@@ -436,6 +436,38 @@ class TipTests(unittest.TestCase):
         row = self.rows()["example-phase-name-r1"]
         self.assertEqual((row["kind"], row["use_id"]), ("batch", "join-example"))
 
+    def test_landed_deletes_tips_on_main_and_keeps_a_held_copy_tip(self) -> None:
+        third = commit_repository(self.checkout, "third", allow_empty=True)
+        _ = self.push("disk", self.first)
+        _ = self.push("audit", self.second)
+        _ = self.push("late", third)
+        with build_copies.take_copy(self.checkout, self.second, showrunner="tools", unit="example",
+                                    work="test", purpose="tip use") as copy:
+            status, output, error = self.command("landed")
+        self.assertEqual((status, error), (0, ""))
+        self.assertIn("branch: deleted — origin/example-disk-r1\n", output)
+        self.assertIn(f"numbered copy {copy.path} holds the commit", output)
+        self.assertEqual(self.branches(), {"example-audit-r1": self.second, "example-late-r1": third,
+                                           "main": self.second})
+        states = {branch: row["state"] for branch, row in self.rows().items()}
+        self.assertEqual(states, {"example-disk-r1": "deleted", "example-audit-r1": "waits for its use to end",
+                                  "example-late-r1": "pushed"})
+
+    def test_landed_ends_a_waiting_tip_while_a_queue_step_of_its_unit_waits(self) -> None:
+        reading = head_reading()
+        view = replace(reading.view, waiting=(replace(reading.view.waiting[0], unit="example"),))
+        with mock.patch.object(admission_client, "view", return_value=replace(reading, view=view)):
+            _ = self.push("disk", self.first)
+            output = self.push("disk", self.second)
+            self.assertIn("a waiting queue run has no recorded commit", output)
+            self.assertEqual(self.rows()["example-disk-r1"]["state"], "waits for its use to end")
+
+            status, output, error = self.command("landed")
+
+        self.assertEqual((status, error), (0, ""))
+        self.assertEqual(self.branches(), {"main": self.second})
+        self.assertEqual({row["state"] for row in self.rows().values()}, {"deleted"})
+
     def test_live_checkpoint_and_unknown_queue_commit_keep_tips(self) -> None:
         _ = self.push("disk", self.first)
         with land_runs.landing([self.first[:12]]):

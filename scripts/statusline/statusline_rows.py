@@ -10,7 +10,9 @@ from scripts.statusline import assignment
 
 
 def main() -> None:
-    assignment.render_status(remote=sys.argv.pop(1) == "--for-you-console")
+    mode = (assignment.FooterMode.REMOTE_REFRESH if sys.argv.pop(1) == "--for-you-console"
+            else assignment.FooterMode.LOCAL_REFRESH)
+    assignment.render_status(mode=mode)
 
 
 if __name__ == "__main__":

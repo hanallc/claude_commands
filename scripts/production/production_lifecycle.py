@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, NamedTuple, cast
 
 from scripts.production import session_staff, staff, unit_config
 from scripts.agents import pane_record
-from scripts.lib import build_folders, conf, git_files, git_merge_tree, land_main, main_publish, main_push_lock, main_sync, merged_branch, origin_deletion
+from scripts.lib import build_folders, conf, git_files, git_merge_tree, land_main, main_push_lock, main_sync, merged_branch, origin_deletion
 from scripts.herdr import herdr
 from scripts.agents.remote import local_machine
 from scripts.lib.git_exclude import ExcludeRefused, ensure_excluded, require_untracked_ignored
@@ -33,6 +33,8 @@ from scripts.lib.showrunner_state import state_root
 
 from scripts.production.store_owner import showrunner_id
 from scripts.production import showrunners
+from scripts.lib.showrunner_state import Showrunner
+from scripts.message import roster
 from scripts.production import showrunner_tree
 from scripts.production import unit_lookup
 from scripts.production.production_doc import Production, Refusal, production_field, read_production, staged_notes_directory
@@ -781,7 +783,7 @@ def require_deferred_branch(unit_fields: dict[str, object], parent_fields: dict[
 
 def units(runner: staff.StaffRow, record: staff.StaffSnapshot) -> tuple[UnitRow, ...]:
     resolver = session_staff.RowResolver(record)
-    rows = record.find(kind="unit", parent=runner.id)
+    rows = record.children(runner.id, "unit")
     permanent = [row.name for row in rows
                  if isinstance(config := resolver.unit_config(row), unit_config.UnitConfig)
                  and isinstance(config.plan, unit_config.PermanentPlan)]
@@ -859,7 +861,7 @@ def load(production: Production, lines: list[str], resume: bool, scratch: Path |
     except OSError as error:
         raise LifecycleStop("session", "failed", str(error)) from error
     checkpoints = {entry.unit: entry for entry in merged_checkpoints(production, record=record)} if isinstance(state, PlanLanded) else {}
-    for row in record.find(kind="unit", parent=production.owner.id):
+    for row in record.children(production.owner.id, "unit"):
         name = row.name
         entry = checkpoints.get(name)
         detail = f"phase {entry.phase} ({entry.commit[:7]})" if entry is not None else "no code checkpoint"
@@ -897,7 +899,7 @@ def open_production(production: Production, lines: list[str]) -> None:
     if isinstance(enrolled, production_doc.EnrolledPaths):
         for path in (enrolled.live_doc, enrolled.log):
             require_untracked_ignored(main, path.relative_to(main).as_posix())
-    rows = tuple(record.find(kind="unit", parent=production.owner.id))
+    rows = tuple(record.children(production.owner.id, "unit"))
     resolver = session_staff.RowResolver(record)
     state = checkout_ready(production)
     if isinstance(state, PlanPending):
@@ -1028,7 +1030,7 @@ def promote_main(production: Production, lines: list[str], no_ci: bool,
     from scripts.production import promotion as publication
     from scripts.production.merge_checkpoint import (
         PromotionAlreadyAtTip, PromotionOriginPushed, PromotionNotPushed, VerifiedIntegrationTip,
-        promote_local_checkout, pull_mac_checkout,
+        promote_local_checkout,
     )
 
     state = checkout_ready(production)
@@ -1094,20 +1096,14 @@ def promote_main(production: Production, lines: list[str], no_ci: bool,
         try:
             if (publication.is_main_branch(production.merge_branch)
                     and isinstance(production.enrolled_main, production_doc.LegacyProduction)):
-                published = publication.publish_legacy_main(production.checkout, tip, publish_destinations)
+                published = publication.publish_legacy_main(production.checkout, tip, publish_destinations,
+                                                                 production.doc)
             else:
                 published = publication.publish(approval, production.checkout, production.merge_branch, tip, publish_destinations)
         except land_main.LandError as error:
             raise LifecycleStop("push", "failed", str(error)) from error
         except Stop as error:
             raise LifecycleStop(error.step, error.state, error.detail) from error
-    if isinstance(promotion, production_doc.PromoteTo) and isinstance(promotion.mac, production_doc.MacCheckout):
-        source = promotion.checkouts[0] if promotion.checkouts else production.checkout
-        outcome = pull_mac_checkout(promotion.mac.path, source, published)
-        if isinstance(outcome, main_publish.MacPullPending):
-            report("promote", "ok", f"mac unreachable, pull pending: {promotion.mac.path}")
-        else:
-            report("promote", "ok", f"mac {promotion.mac.path} main pulled")
     return published.sha
 
 
@@ -1156,17 +1152,47 @@ def retire_reservations(worktree: Path) -> None:
             report("retire", "ok", f"released reservation {reservation.reservation_id} for {worktree}")
 
 
+def _running_for_wrap(child: Showrunner, membership: staff.StaffSnapshot) -> bool:
+    """Check current native liveness for a registered child."""
+    if child["socket"]:
+        return True
+    address = child.get("address", "")
+    if not address.startswith("staff:"):
+        return False
+    owner = staff.resolve_owner(membership, staff.StaffId(address.removeprefix("staff:")))
+    if not isinstance(owner, staff.StaffOwner):
+        return False
+    if staff.worktree_host(owner.host) != staff.worktree_host(local_machine()):
+        peer = roster.peer_roster(os.environ, roster.peer_authority(membership))
+        if any(staff.worktree_host(entry.machine) == staff.worktree_host(owner.host)
+               and (entry.thread == roster.CodexThread(owner.native_session) if owner.family == "codex"
+                    else entry.session == roster.ClaudeSession(owner.native_session)) for entry in peer.entries):
+            return True
+        if peer.problems:
+            raise OSError(peer.problems[0])
+        return False
+    if owner.family == "claude":
+        return False
+    observed = herdr.read_conversation(owner.native_session, "codex")
+    if isinstance(observed, herdr.UnknownConversation):
+        raise OSError(observed.reason)
+    return isinstance(observed, herdr.LiveConversation)
+
+
 def refuse_running_children(production_name: str, record: staff.StaffSnapshot) -> None:
     """Hold a wrap for running product children; keep style children attached until retirement."""
     try:
         children = showrunner_tree.stored_children(production_name, record=record)
         running: list[str] = []
-        discovered = showrunners.registered_showrunners()
+        if any(row.name == production_name for row in record.find(kind="test_showrunner")):
+            discovered = showrunners.registered_showrunners(membership=record, kind="test_showrunner")
+        else:
+            discovered = showrunners.registered_showrunners()
         failures = [failure.reason for failure in discovered.lookup_failures if failure.production in children]
         if failures:
             raise OSError("; ".join(failures))
         for child in discovered:
-            if child["name"] not in children or not showrunners.running_for_wrap(child, record):
+            if child["name"] not in children or not _running_for_wrap(child, record):
                 continue
             lines = Path(child["doc"]).read_text(encoding="utf-8").splitlines()
             try:
@@ -1271,7 +1297,7 @@ def require_unused_wrap_branch(production: Production, unit: UnitRow, branch: st
     registered: dict[Path, str] | None = None
     for row in snapshot.rows:
         location = row.worktree
-        if (row.kind == "unit" and row.id != unit.member.id and row.reports_to(production.owner.id)
+        if (row.kind == unit.member.kind and row.id != unit.member.id and row.reports_to(production.owner.id)
                 and isinstance(location, staff.PresentWorktree) and location.machine == local_machine()
                 and not os.path.lexists(location.path) and (saved := saved_wrap_branch(row))):
             if registered is None:
@@ -1354,7 +1380,7 @@ def clean_wrap_unit(production: Production, item: PreparedWrapUnit, record: staf
         if reasons:
             raise LifecycleStop("retire", "held", "\n".join(reasons))
         current_record = staff.authority_snapshot()
-        workers = current_record.find(kind="worker", parent=member.id)
+        workers = current_record.children(member.id, "worker")
         remaining = worker_panes.observe(member.id, current_record) if workers else []
         if any(isinstance(state, (worker_panes.OpenWorker, worker_panes.UncertainWorker,
                                   worker_panes.ProcessUnknownWorker)) for state in remaining):
@@ -1470,6 +1496,16 @@ def tidy_state(production_name: str, document: Path, *, identities: QuestionStaf
     report("tidy", "ok", f"removed {names}" if removed else "no state files")
 
 
+def require_wrap_duties_moved(record: staff.StaffSnapshot, members: tuple[staff.StaffId, ...]) -> None:
+    for identity in members:
+        member = record.by_id(identity)
+        if member is not None:
+            try:
+                _ = staff.hand_over_retirement_duties(record, member, None)
+            except staff.StaffRefused as error:
+                raise LifecycleStop("retire", "held", str(error)) from error
+
+
 def wrap(production: Production, lines: list[str], no_ci: bool,
          ci_green: CommitVerdict | VerdictMissing,
          smoke_passed: CommitVerdict | VerdictMissing, done: tuple[str, ...]) -> int:
@@ -1493,6 +1529,8 @@ def wrap(production: Production, lines: list[str], no_ci: bool,
         raise LifecycleStop("wrap", "held", "merge branch does not exist")
     runner = production.owner
     rows = units(runner, record)
+    members = (runner.id, *(unit.member.id for unit in rows))
+    require_wrap_duties_moved(record, members)
     for unit in rows:
         require_removable_wrap_checkout(production, unit, unit.branch)
     checkpoints = merged_checkpoints(production, record=record)
@@ -1539,6 +1577,7 @@ def wrap(production: Production, lines: list[str], no_ci: bool,
     if branch != production.merge_branch:
         raise LifecycleStop("retire", "held", f"{production.checkout}: branch changed to {branch}")
     with build_folders.hold_checkout_publication(*(unit.worktree for unit in rows)):
+        require_wrap_duties_moved(staff.authority_snapshot(), members)
         for item, (branch, origin) in zip(prepared, checked_branches, strict=True):
             clean_wrap_unit(production, item, record, branch, origin)
         if isinstance(status, ProductionRunning):
@@ -1562,7 +1601,7 @@ def wrap(production: Production, lines: list[str], no_ci: bool,
             )
         for unit in rows:
             held = not finish_wrap_unit(production, unit) or held
-    if record.find(kind="worker", parent=runner.id):
+    if record.children(runner.id, "worker"):
         staff.defer_retire((runner.id,))
         held = True
     if isinstance(status, ProductionRunning):
@@ -1690,7 +1729,7 @@ def main() -> int:
                 raise Refusal("approve-move requires --executor, --window-start and --window-end")
             record = staff.snapshot()
             owner = move_member(name, record)
-            if owner.kind != "showrunner":
+            if owner.kind not in ("showrunner", "test_showrunner"):
                 raise Refusal(f"{name}: the target must be a showrunner")
             production = read_production(owner, record)
             approve_move(production, move_member(executor, record), offset_time(start), offset_time(end),

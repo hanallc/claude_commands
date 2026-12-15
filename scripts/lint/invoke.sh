@@ -128,9 +128,70 @@ cat "$cgroup/io.stat" > "$0.io.stat" 2>/dev/null || true
 cat "$cgroup/memory.peak" "$cgroup/memory.pressure" > "$0" 2>/dev/null
 exit $s'
 BUILDLOG_SCOPE_SH="${BUILDLOG_SCOPE_SH//@BUILD_OOM_SCORE_ADJ@/$BUILD_OOM_SCORE_ADJ}"
+# A unit gets only fds 0 to 2 (systemd-run --pipe), so its wrapper leaves stderr where it is.
+BUILDLOG_UNIT_SH=${BUILDLOG_SCOPE_SH/'exec 2>&3 3>&-'/:}
 source "$BUILD_HELPER_ROOT/lint/memory_gate.sh" || {
     printf 'invoke.sh: cannot load admission and hold checks; step refused\n' >&2
     return 2
+}
+
+# List 2681: a local lint grant names a transient unit. The step runs as that unit, so the queue
+# reads the unit's argv and exit status from systemd, not a status that this shell reports. The unit
+# gets this shell's folder and its exported variables (-E NAME imports the value). --pipe passes only
+# fds 0 to 2, so the wrapper keeps stderr on fd 2. A signal to systemd-run does not stop the unit:
+# the trap stops it and then ends this shell with the same signal. The queue removes the ended unit.
+# The failed stop-post command keeps the ended unit loaded as failed, so the queue can read its exit.
+# RemainAfterExit=yes keeps it too, but then the unit stays active and systemd-run --wait never returns.
+# systemd-run then exits 1 for every step, so the shell reads the step status from the unit.
+BUILDLOG_UNIT_KEEP='ExecStopPost=/bin/sh -c "exit 1"'
+buildlog_exec_unit() {
+    local unit=$BUILDLOG_STEP_UNIT name status=0 saved_traps
+    local -a imports=()
+    # env -0 works in every bash build; the bash of nix develop has no compgen. An exported function
+    # (BASH_FUNC_name%%) is no variable name, so it stays out.
+    while IFS= read -r -d '' name; do
+        name=${name%%=*}
+        [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && imports+=(-E "$name")
+    done < <(command env -0)
+    saved_traps=$(trap -p INT TERM HUP)
+    trap 'buildlog_stop_unit INT' INT
+    trap 'buildlog_stop_unit TERM' TERM
+    trap 'buildlog_stop_unit HUP' HUP
+    BUILDLOG_RUNNING_UNIT=$unit
+    systemd-run --user --pipe --wait --quiet --same-dir --expand-environment=no -p "$BUILDLOG_UNIT_KEEP" \
+        --unit="$unit" --slice="${DETACHED_RUN_SLICE:-builds.slice}" "${imports[@]}" -- \
+        /bin/sh -c "$BUILDLOG_UNIT_SH" "$BUILDLOG_PEAK" "$@" || status=$?
+    BUILDLOG_RUNNING_UNIT=""
+    trap - INT TERM HUP
+    eval "$saved_traps"
+    if [[ -e "$BUILDLOG_PEAK" ]]; then
+        buildlog_unit_status "$unit" "$status"
+        return
+    fi
+    # The unit never ran the step (no user manager): run it plainly; the queue then records no result.
+    "$@"
+}
+
+# buildlog_unit_status UNIT FALLBACK: the main exit status of the ended unit, as systemd saw it.
+buildlog_unit_status() {
+    local line code="" main=""
+    while IFS= read -r line; do
+        case "$line" in
+            ExecMainCode=*) code=${line#*=} ;;
+            ExecMainStatus=*) main=${line#*=} ;;
+        esac
+    done < <(systemctl --user show -p ExecMainCode -p ExecMainStatus -- "$1" 2>/dev/null)
+    case "$code" in
+        1) return "$main" ;;
+        2 | 3) return $((128 + main)) ;;
+    esac
+    return "$2"
+}
+
+buildlog_stop_unit() {
+    systemctl --user stop -- "$BUILDLOG_RUNNING_UNIT" 2>/dev/null || true
+    trap - INT TERM HUP
+    kill -s "$1" "${BASHPID:-$$}"
 }
 
 buildlog_now() {
@@ -191,6 +252,10 @@ buildlog_exec() {
     fi
     if [[ -z "${BUILDLOG_PEAK:-}" ]]; then
         "$@"
+        return
+    fi
+    if [[ -n "${BUILDLOG_STEP_UNIT:-}" ]]; then
+        buildlog_exec_unit "$@"
         return
     fi
     local status=0
@@ -256,6 +321,7 @@ buildlog_sample_anon() {
     local phase_file=${4:-} sampling_context=${5:-} phase_context="" phase_started=null phase_peak=null
     local phase_temporary="$phase_file.tmp.${BASHPID:-$$}" membership pid executable
     local proc=${BUILDLOG_PROC:-/proc} nextest=0 test_flag
+    local progress_log="${sidecar%.cgroup}.progress.log" log_read=0 log_size
     if [[ ${OSTYPE:-} == linux* && ${6:-} == cargo && ${7:-} == nextest && ${8:-} == run ]]; then
         nextest=1
     fi
@@ -323,6 +389,16 @@ buildlog_sample_anon() {
                                         break
                                     fi
                                 done < <(readlink "${executables[@]}" 2>/dev/null)
+                            fi
+                            # A short run can start and end its tests between two ticks; its log still says so.
+                            if [[ "$phase_started" == null ]] && (( nextest )) \
+                                && log_size=$(stat -L -c %s -- "$progress_log" 2>/dev/null) && (( log_size > log_read )); then
+                                # Read the new bytes again from 256 bytes back, for a line split across two ticks.
+                                if grep -qaE $'Starting([[:space:]]|\e\\[[0-9;]*m)+[0-9]+([[:space:]]|\e\\[[0-9;]*m)+tests?' \
+                                    < <(tail -c +$(( log_read > 256 ? log_read - 255 : 1 )) -- "$progress_log" 2>/dev/null); then
+                                    phase_started=$sampled_at
+                                fi
+                                log_read=$log_size
                             fi
                             # nextest_tokens.py wrote its width before the tests started.
                             if [[ "$phase_started" != null && -n "${LINT_NEXTEST_WIDTH_FILE:-}" ]]; then
@@ -415,14 +491,12 @@ buildlog_exec_with_progress() {
         buildlog_exec "$@"
 }
 
-run_step_attempt() {
+buildlog_prepare_step_attempt() {
     buildlog_check_nested_step || return $?
     if [[ -n "${BUILDLOG_CHECK_FAILED_FILE:-}" && -f "$BUILDLOG_CHECK_FAILED_FILE" ]]; then
         build_check_stop 2 'a prior admission or hold check failed'
         return 2
     fi
-    # The dev shell's programs reach this step only; the next step starts from the caller's PATH.
-    local PATH=$PATH
     if [[ "${1:-}" == cargo && "${2:-}" == nextest && "${3:-}" == run ]]; then
         lint_dev_shell_path || return $?
     fi
@@ -439,60 +513,72 @@ run_step_attempt() {
                 return "$hold_status"
             fi
         else
+            attempt_resume=initial_hold
             build_hold_wait_local || return $?
+            attempt_resume=""
         fi
     fi
-    if [[ "${BUILDLOG_PLACEMENT_PREPARED:-0}" != 1 ]]; then
-        buildlog_begin "$@" || true
-    fi
-    BUILDLOG_PLACEMENT_PREPARED=0
-    local sampler_pid="" sampler_input="" parent_pid=$BASHPID status=0 memory_wait=0
-    local -a BUILDLOG_SAMPLER=()
-    local BUILDLOG_SAMPLER_PID
-    if buildlog_step_compiles "$@"; then
-        while :; do
-            buildlog_wait_for_memory "$@" || {
-                status=$?
-                buildlog_release_memory "$status"
-                return "$status"
-            }
-            memory_wait=$(( memory_wait + BUILDLOG_MEM_WAIT_S ))
-            if [[ "$BUILDLOG_MEM_OUTCOME" == LeftQueue ]]; then
-                buildlog_release_memory 0
-                BUILDLOG_MEM_WAIT_S=$memory_wait BUILDLOG_START="" BUILDLOG_TREE=""
-                return "$LINT_LEFT_QUEUE_STATUS"
-            fi
-            if [[ "$BUILDLOG_MEM_OUTCOME" != Granted ]]; then
-                buildlog_release_memory 2
-                build_check_stop 2 'memory admission check did not allow the step'
-                return 2
-            fi
-            if build_hold_check_local; then
-                break
-            else
-                status=$?
-            fi
-            if [[ -n "${BUILDLOG_PLACEMENT_FILE:-}" ]]; then
-                BUILDLOG_MEM_PRELAUNCH_REASON="local hold changed before execution"
-                buildlog_release_memory 0
-                return "$LINT_LEFT_QUEUE_STATUS"
-            fi
-            buildlog_release_memory 0
-            if [[ "$status" != 10 ]]; then
-                BUILDLOG_MEM_WAIT_S=$memory_wait
-                return "$status"
-            fi
-            build_hold_wait_local || {
-                status=$?
-                BUILDLOG_MEM_WAIT_S=$memory_wait
-                if [[ "$status" == "$LINT_LEFT_QUEUE_STATUS" ]]; then
+    return 0
+}
+
+buildlog_admit_step_attempt() {
+    buildlog_step_compiles "$@" || return 0
+    while :; do
+        if [[ "$attempt_resume" == admission_hold ]]; then
+            if (( attempt_wait_status != 0 )); then
+                BUILDLOG_MEM_WAIT_S=$attempt_memory_wait
+                if (( attempt_wait_status == LINT_LEFT_QUEUE_STATUS )); then
                     BUILDLOG_START="" BUILDLOG_TREE=""
                 fi
-                return "$status"
-            }
-        done
-        BUILDLOG_MEM_WAIT_S=$memory_wait
-    fi
+                return "$attempt_wait_status"
+            fi
+            attempt_resume=""
+        fi
+        if [[ "$attempt_resume" != memory ]]; then
+            attempt_resume=memory
+            buildlog_wait_for_memory "$@" || attempt_wait_status=$?
+        fi
+        attempt_resume=""
+        if (( attempt_wait_status != 0 )); then
+            buildlog_release_memory "$attempt_wait_status"
+            return "$attempt_wait_status"
+        fi
+        attempt_memory_wait=$(( attempt_memory_wait + BUILDLOG_MEM_WAIT_S ))
+        if [[ "$BUILDLOG_MEM_OUTCOME" == LeftQueue ]]; then
+            buildlog_release_memory 0
+            BUILDLOG_MEM_WAIT_S=$attempt_memory_wait BUILDLOG_START="" BUILDLOG_TREE=""
+            return "$LINT_LEFT_QUEUE_STATUS"
+        fi
+        if [[ "$BUILDLOG_MEM_OUTCOME" != Granted ]]; then
+            buildlog_release_memory 2
+            build_check_stop 2 'memory admission check did not allow the step'
+            return 2
+        fi
+        if build_hold_check_local; then
+            BUILDLOG_MEM_WAIT_S=$attempt_memory_wait
+            return 0
+        else
+            attempt_status=$?
+        fi
+        if [[ -n "${BUILDLOG_PLACEMENT_FILE:-}" ]]; then
+            BUILDLOG_MEM_PRELAUNCH_REASON="local hold changed before execution"
+            buildlog_release_memory 0
+            return "$LINT_LEFT_QUEUE_STATUS"
+        fi
+        buildlog_release_memory 0
+        if [[ "$attempt_status" != 10 ]]; then
+            BUILDLOG_MEM_WAIT_S=$attempt_memory_wait
+            return "$attempt_status"
+        fi
+        attempt_resume=admission_hold
+        build_hold_wait_local || attempt_wait_status=$?
+    done
+}
+
+buildlog_execute_step_attempt() {
+    local sampler_pid="" sampler_input="" parent_pid=$BASHPID
+    local -a BUILDLOG_SAMPLER=()
+    local BUILDLOG_SAMPLER_PID
     local holder=() LINT_NEXTEST_WIDTH_FILE=""
     if [[ -n "${LINT_NEXTEST_POOL:-}" && "${1:-}" == cargo && "${2:-}" == nextest && "${3:-}" == run
           && "${4:-}" == --test-threads ]]; then
@@ -519,50 +605,90 @@ run_step_attempt() {
     fi
     # A terminal on the other end means a human is watching, so run straight
     # through and keep the colors. The tee below is what costs them: cargo and
-    # mend see a pipe, not a tty, and drop their ANSI. It buys only the sandbox
+    # mend see a pipe, not a terminal, and drop their ANSI. It buys only the sandbox
     # detection underneath, which can fire only inside Claude Code, where
-    # stdout is never a tty.
-    local log="" tty=0
+    # stdout is never a terminal.
     if [[ -t 1 ]]; then
-        tty=1
+        attempt_tty=1
         set +e
         buildlog_exec_with_progress ${LINT_PREBUILD_PREFIX[@]+"${LINT_PREBUILD_PREFIX[@]}"} \
-            ${holder[@]+"${holder[@]}"} "$@" 9>&-
-        status=$?
+            ${holder[@]+"${holder[@]}"} "$@"
+        attempt_status=$?
     else
         # $RANDOM too: a background sweep's run() shares this shell's $$.
-        log="${TMPDIR:-/tmp}/lint_invoke.$$.$RANDOM.log"
+        attempt_log="${TMPDIR:-/tmp}/lint_invoke.$$.$RANDOM.log"
         if [[ -n "${BUILDLOG_PEAK:-}" ]]; then
-            ln -sf -- "$log" "$BUILDLOG_PEAK.progress.log"
+            ln -sf -- "$attempt_log" "$BUILDLOG_PEAK.progress.log"
         fi
         # Keep output streaming for heartbeat_watch.sh and the watching worker.
         set +e
         buildlog_exec_with_progress ${LINT_PREBUILD_PREFIX[@]+"${LINT_PREBUILD_PREFIX[@]}"} \
-            ${holder[@]+"${holder[@]}"} "$@" 9>&- 2>&1 | tee -a "$log" | without_progress_frames
-        status=${PIPESTATUS[0]}
+            ${holder[@]+"${holder[@]}"} "$@" 2>&1 | tee -a "$attempt_log" | without_progress_frames
+        attempt_status=${PIPESTATUS[0]}
     fi
     set -e
     if [[ -n "$LINT_NEXTEST_WIDTH_FILE" ]]; then
         nextest_token_width "$LINT_NEXTEST_WIDTH_FILE"
         [[ -z "$LINT_NEXTEST_TOKEN_WIDTH" ]] || set -- "${@:1:4}" "$LINT_NEXTEST_TOKEN_WIDTH" "${@:6}"
     fi
-    buildlog_finish_memory "$status" "$sampler_pid" "$sampler_input"
+    buildlog_finish_memory "$attempt_status" "$sampler_pid" "$sampler_input"
     if [[ -n "${BUILDLOG_PEAK:-}" ]]; then
         rm -f -- "$BUILDLOG_PEAK.progress.log"
     fi
-    buildlog_retry_unstarted_step "$@" || {
-        status=$?
-        [[ -z "$log" ]] || rm -f "$log"
-        return "$status"
-    }
+    attempt_argv=("$@")
+}
+
+# Save only the attempt's local state. The caller saves the callback state.
+buildlog_save_step_attempt() {
+    local attempt_retry_step=$BUILDLOG_RETRY_STEP
+    declare -p attempt_resume attempt_argv PATH attempt_memory_wait attempt_status attempt_log attempt_tty attempt_retry_step
+}
+
+run_step_attempt() {
+    # Keep the dev shell's PATH local to the attempt.
+    local PATH=$PATH attempt_resume="" attempt_wait_status=0 attempt_memory_wait=0
+    local attempt_status=0 attempt_log="" attempt_tty=0
+    local -a attempt_argv=("$@")
+    if [[ -n "${buildlog_attempt_file:-}" ]]; then
+        local attempt_retry_step=0
+        source "$buildlog_attempt_file" || return $?
+        buildlog_attempt_file=""
+        attempt_wait_status=$buildlog_attempt_result
+        BUILDLOG_RETRY_STEP=$attempt_retry_step
+        set -- "${attempt_argv[@]}"
+    fi
+    case "$attempt_resume" in
+        "") buildlog_prepare_step_attempt "$@" || return $? ;;
+        initial_hold) (( attempt_wait_status == 0 )) || return "$attempt_wait_status" ;;
+        memory|admission_hold|retry) ;;
+        *) return 2 ;;
+    esac
+    if [[ -z "$attempt_resume" || "$attempt_resume" == initial_hold ]]; then
+        attempt_resume=""
+        if [[ "${BUILDLOG_PLACEMENT_PREPARED:-0}" != 1 ]]; then
+            buildlog_begin "$@" || true
+        fi
+        BUILDLOG_PLACEMENT_PREPARED=0
+    fi
+    if [[ "$attempt_resume" != retry ]]; then
+        buildlog_admit_step_attempt "$@" || return $?
+        buildlog_execute_step_attempt "$@"
+        set -- "${attempt_argv[@]}"
+        attempt_resume=retry
+        buildlog_retry_unstarted_step "$@" || attempt_wait_status=$?
+    fi
+    if (( attempt_wait_status != 0 )); then
+        [[ -z "$attempt_log" ]] || rm -f "$attempt_log"
+        return "$attempt_wait_status"
+    fi
     if [[ "$BUILDLOG_RETRY_STEP" == 1 ]]; then
         [[ -z "${BUILDLOG_PEAK:-}" ]] || rm -f "$BUILDLOG_PEAK"
-        [[ -z "$log" ]] || rm -f "$log"
+        [[ -z "$attempt_log" ]] || rm -f "$attempt_log"
         return 0
     fi
-    if [[ -n "$log" && $status -ne 0 ]] && grep -q "$SANDBOX_SIGNATURE" "$log"; then
-        buildlog_end "$status" "$log" 0 "$@" || true
-        rm -f "$log"
+    if [[ -n "$attempt_log" && $attempt_status -ne 0 ]] && grep -q "$SANDBOX_SIGNATURE" "$attempt_log"; then
+        buildlog_end "$attempt_status" "$attempt_log" 0 "$@" || true
+        rm -f "$attempt_log"
         cat >&2 <<'EOF'
 
 THIS IS A SANDBOX FAILURE, NOT A TEST FAILURE.
@@ -580,10 +706,10 @@ unsandboxed run needs approval, not whether it runs unsandboxed.
 EOF
         exit 3
     fi
-    buildlog_end "$status" "$log" "$tty" "$@" || true
-    [[ -z "$log" ]] || rm -f "$log"
+    buildlog_end "$attempt_status" "$attempt_log" "$attempt_tty" "$@" || true
+    [[ -z "$attempt_log" ]] || rm -f "$attempt_log"
     sweep_after_step "$@" || true
-    return $status
+    return "$attempt_status"
 }
 
 run_once() {
@@ -595,6 +721,13 @@ run_once() {
         fi
         BUILDLOG_RETRY_STEP=0
     done
+}
+
+# Resume an attempt from the caller's private file. Pass the original command for retries.
+buildlog_resume_step_attempt() {
+    local buildlog_attempt_file=$1 buildlog_attempt_result=$2
+    shift 2
+    run_once "$@"
 }
 
 run() {
@@ -825,20 +958,17 @@ lint_prebuild_prefix() {
     done < "$manifest"
 }
 
-# A test can need a program that the workspace's flake development shell
-# declares (SpacetimeDB for hana_catalyst). verify.sh on natedev runs inside
-# that shell; the Mac route and a bare lint call do not. Outside a nix shell,
-# dev_shell.py prints the shell's program folders, and the step adds them to
-# the END of PATH, so every tool the host has stays first. A workspace without
-# flake.nix, or a step inside a nix shell, starts no process. The evaluation
-# is cached per flake input change; a failed one fails the step.
+# Use the current workspace shell when it supplies the test programs.
+# Otherwise, add the workspace shell's cached program folders after the host tools.
 lint_dev_shell_path() {
-    local root=${LINT_WORKSPACE_MANIFEST:-$PWD/Cargo.toml} folders
+    local root=${LINT_WORKSPACE_MANIFEST:-$PWD/Cargo.toml} folders lib=${BUILD_FOLDERS_SCRIPT%/*}
     root=${root%/*}
-    [[ -z "${IN_NIX_SHELL:-}" && -f "$root/flake.nix" ]] || return 0
-    # On a failure the helper prints the one line that names the cause.
-    folders=$("${BUILD_FOLDERS_SCRIPT%/*}/py" "${BUILD_FOLDERS_SCRIPT%/*}/dev_shell.py" path --root "$root") ||
-        return 1
+    [[ -f "$root/flake.nix" ]] || return 0
+    if [[ -n "${IN_NIX_SHELL:-}" ]] &&
+            "$lib/py" -S -c 'import sys; from scripts.lib.nix_env import inherited_flake_shell; sys.exit(not inherited_flake_shell(sys.argv[1]))' "$root"; then
+        return 0
+    fi
+    folders=$("$lib/py" "$lib/dev_shell.py" path --root "$root") || return 1
     [[ -z "$folders" ]] || PATH="$PATH:$folders"
 }
 

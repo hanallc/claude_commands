@@ -7,10 +7,11 @@ import stat
 import time
 from collections.abc import Collection, Generator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Literal
+from typing import Literal, TextIO
 
 
 PROC_LOCKS = "/proc/locks"
@@ -18,6 +19,94 @@ PROC_LOCKS = "/proc/locks"
 PROC_LOCKS_READS = 3
 # The pause between tries of a lock with a time limit; flock has no timed wait.
 LOCK_RETRY_SECONDS = 0.05
+
+
+# A process that execs scripts/lib/wait.sh keeps its held lock descriptors open. This variable lists them as
+# "fd:path fd:path", and the resumed process adopts each one instead of a new open of the path.
+HELD_FDS_ENV = "WAIT_HELD_FDS"
+
+# The locks that exclusive() holds now in this process: descriptor to path.
+_held: dict[int, Path] = {}
+# The descriptors inherited through HELD_FDS_ENV that no exclusive() has adopted yet, by device_key.
+_inherited: dict[str, int] | None = None
+
+
+def _inherited_fds() -> dict[str, int]:
+    global _inherited
+    if _inherited is None:
+        _inherited = {}
+        for entry in os.environ.get(HELD_FDS_ENV, "").split():
+            number, _, path = entry.partition(":")
+            descriptor = int(number)
+            status = os.fstat(descriptor)
+            key = f"{os.major(status.st_dev):02x}:{os.minor(status.st_dev):02x}:{status.st_ino}"
+            if key != device_key(path):
+                raise OSError(f"{HELD_FDS_ENV}: descriptor {descriptor} is not {path}")
+            _inherited[key] = descriptor
+    return _inherited
+
+
+def _adopted(path: Path) -> int | None:
+    inherited = _inherited_fds()
+    if inherited and path.exists() and (descriptor := inherited.pop(device_key(path), None)) is not None:
+        os.set_inheritable(descriptor, False)
+        return descriptor
+    return None
+
+
+def open_lock_file(path: Path) -> TextIO:
+    """Open the path, or adopt the inherited descriptor that already holds its lock."""
+    descriptor = _adopted(path)
+    return os.fdopen(descriptor, "a", encoding="utf-8") if descriptor is not None else path.open("a", encoding="utf-8")
+
+
+def open_lock_descriptor(path: Path, flags: int, mode: int) -> int:
+    """Open a raw lock descriptor, or adopt the inherited descriptor that already holds its lock."""
+    descriptor = _adopted(path)
+    return descriptor if descriptor is not None else os.open(path, flags, mode)
+
+
+@contextmanager
+def recorded(descriptor: int, path: Path) -> Generator[None]:
+    """Name a lock that the caller took with its own flock for HELD_FDS_ENV while the block runs."""
+    _held[descriptor] = path
+    try:
+        yield
+    finally:
+        _ = _held.pop(descriptor, None)
+
+
+def held_fds_value() -> str:
+    """Make each held lock descriptor inheritable and name them for HELD_FDS_ENV."""
+    entries: list[str] = []
+    for descriptor, path in sorted(_held.items()):
+        text = str(path.resolve())
+        if any(character.isspace() for character in text):
+            raise OSError(f"{HELD_FDS_ENV} cannot name a path with white space: {text}")
+        os.set_inheritable(descriptor, True)
+        entries.append(f"{descriptor}:{text}")
+    return " ".join(entries)
+
+
+# The monotonic time at which a waiting exclusive() gives up; None waits with no limit.
+_wait_deadline: ContextVar[float | None] = ContextVar("file_lock_wait_deadline", default=None)
+
+
+class LockWaitExpired(TimeoutError):
+    """A lock holder kept the lock past the wait limit of this context."""
+
+
+@contextmanager
+def wait_limit(seconds: float) -> Generator[None]:
+    """Each waiting exclusive() in this context gives up after seconds from now and raises LockWaitExpired.
+
+    The limit applies only at the lock waits, so it never stops a write halfway. A new thread starts with no limit.
+    """
+    token = _wait_deadline.set(time.monotonic() + seconds)
+    try:
+        yield
+    finally:
+        _wait_deadline.reset(token)
 
 
 class LockResult(Enum):
@@ -55,6 +144,7 @@ class ExclusiveLock:
 
     def close(self) -> None:
         """Close this handle without releasing a child's inherited lock."""
+        _ = _held.pop(self.descriptor, None)
         os.close(self.descriptor)
 
     def release(self) -> None:
@@ -76,31 +166,65 @@ def take_exclusive(path: Path) -> ExclusiveLock | Literal[LockResult.BUSY]:
     except BaseException:
         os.close(descriptor)
         raise
+    _held[descriptor] = path
     return ExclusiveLock(descriptor)
 
 
 @contextmanager
 def exclusive(path: Path, *, wait: bool = True) -> Generator[LockResult]:
     """Release an acquired lock when the operation ends."""
-    with path.open("a", encoding="utf-8") as stream:
-        try:
-            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
-        except BlockingIOError:
-            if wait:
-                raise
-            yield LockResult.BUSY
+    deadline = _wait_deadline.get() if wait else None
+    while True:
+        with open_lock_file(path) as stream:
+            try:
+                if deadline is None:
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+                else:
+                    _wait_until(stream.fileno(), path, deadline)
+            except BlockingIOError:
+                if wait:
+                    raise
+                yield LockResult.BUSY
+                return
+            if not _names_open_file(path, stream.fileno()):
+                # The holder removed the lock file before it let go, so this lock guards nothing: open the path again.
+                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+                continue
+            _held[stream.fileno()] = path
+            try:
+                yield LockResult.ACQUIRED
+            finally:
+                del _held[stream.fileno()]
+                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
             return
+
+
+def _names_open_file(path: Path, descriptor: int) -> bool:
+    try:
+        named = os.stat(path)
+    except FileNotFoundError:
+        return False
+    opened = os.fstat(descriptor)
+    return (named.st_dev, named.st_ino) == (opened.st_dev, opened.st_ino)
+
+
+def _wait_until(descriptor: int, path: Path, deadline: float) -> None:
+    while True:
         try:
-            yield LockResult.ACQUIRED
-        finally:
-            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise LockWaitExpired(f"{path}: another holder kept the lock past the time limit") from None
+            time.sleep(min(LOCK_RETRY_SECONDS, remaining))
 
 
 @contextmanager
 def exclusive_within(path: Path, seconds: float) -> Generator[LockResult]:
     """Take the lock within `seconds`, or yield BUSY when a holder keeps it longer."""
     deadline = time.monotonic() + seconds
-    with path.open("a", encoding="utf-8") as stream:
+    with open_lock_file(path) as stream:
         while True:
             try:
                 fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -111,9 +235,11 @@ def exclusive_within(path: Path, seconds: float) -> Generator[LockResult]:
                     yield LockResult.BUSY
                     return
                 time.sleep(min(LOCK_RETRY_SECONDS, remaining))
+        _held[stream.fileno()] = path
         try:
             yield LockResult.ACQUIRED
         finally:
+            del _held[stream.fileno()]
             fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
 

@@ -24,11 +24,11 @@ import subprocess
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from scripts.accounts import moves
 from scripts.agents import remote
-from scripts.agents.profile_switch_journal import ProfileSwitchJournal, ProfileSwitchStep
+from scripts.agents.profile_switch_journal import ProfileSwitchJournal, ProfileSwitchStep, saved_switch_pane
 from scripts.agents.stop_results import shutdown_state_root
 from scripts.agents.staff_record import valid_staff_id
 from scripts.backup.state_backup import (SHA256, BackupRefused, archive_checksum, checksum_path, extract_archive,
@@ -39,7 +39,11 @@ from scripts.lib import file_lock, machines, unit_runs
 from scripts.lib.atomic_file import sync_folder, write_bytes_atomic
 from scripts.mac_test import eligibility
 from scripts.production import staff, worker_admission
-from scripts.production.development_roles import is_test_role
+from scripts.production.development_roles import base_kind, is_test_kind
+
+
+if TYPE_CHECKING:
+    from scripts.agents.restart import ProfileSwitchPane
 
 
 PEER_ARCHIVE = re.compile(r"test-roles-([0-9]{12})\.tar\.gz")
@@ -507,7 +511,7 @@ def _admitted_export_claim(operation: str, members: tuple[staff.StaffId, ...]) -
 
 def peer_member(record: staff.StaffSnapshot, member: staff.StaffId) -> staff.StaffRow:
     row = record.by_id(member)
-    if (row is None or not is_test_role(row.name) or row.kind == "session"
+    if (row is None or not is_test_kind(row.kind) or row.kind == "session"
             or isinstance(row.role, staff.KnownWorkerRole) and row.role.value in ("astra-designer", "astra-reviewer")):
         raise BackupRefused(f"{member}: no continuing test role")
     return row
@@ -612,7 +616,7 @@ def _recorded_work_orders(run: Path, state: dict[str, object], director: staff.S
     orders: dict[Path, None] = {}
     for passed in (*pass_record.pass_slots(state).values(), *pass_record.retained_passes(state).values()):
         worker = record.by_id(staff.StaffId(pass_record.string(passed.get("worker_id"))))
-        if worker is None or worker.kind != "worker" or not worker.reports_to(director) or not is_test_role(worker.name):
+        if worker is None or base_kind(worker.kind) != "worker" or not worker.reports_to(director) or not is_test_kind(worker.kind):
             continue
         phase = pass_record.object_dict(passed.get("phase")) or {}
         if order := pass_record.string(phase.get("work_order_file")):
@@ -641,10 +645,10 @@ def _read_export_recorder(run_path: Path) -> tuple[bytes, dict[str, object]]:
 def _export_run_owner(state: Mapping[str, object], record: staff.StaffSnapshot, members: tuple[staff.StaffRow, ...],
                       *, managed: bool, work_orders: tuple[Path, ...] | RecorderWorkOrders) -> staff.StaffRow:
     run_owner = unit_runs.recorded_run_owner(state, record)
-    if not isinstance(run_owner, staff.StaffRow) or run_owner.kind != "unit" or not is_test_role(run_owner.name):
+    if not isinstance(run_owner, staff.StaffRow) or base_kind(run_owner.kind) != "unit" or not is_test_kind(run_owner.kind):
         raise BackupRefused("the run has no selected test unit director")
     if all(row.id != run_owner.id for row in members):
-        matches = tuple(row for row in members if row.kind == "worker" and row.reports_to(run_owner.id))
+        matches = tuple(row for row in members if base_kind(row.kind) == "worker" and row.reports_to(run_owner.id))
         if not managed or not matches or (work_orders is not RecorderWorkOrders.DERIVE and len(matches) != len(members)):
             raise BackupRefused("the run has no selected test unit director")
     return run_owner
@@ -852,11 +856,9 @@ def _switch_journal(row: staff.StaffRow, operation: str) -> ProfileSwitchJournal
     return ProfileSwitchJournal.read(path, row)
 
 
-def _foreground_account(pane: str, destination: staff.StaffId, family: staff.NativeFamily) -> str:
+def _foreground_account(pane: ProfileSwitchPane, destination: staff.StaffId, family: staff.NativeFamily) -> str:
     client = herdr.Herdr(herdr.shared_session())
-    launch = client.foreground_launch(pane, family)
-    if launch.process.current_identity != destination:
-        raise BackupRefused("the switch pane holds a different native conversation")
+    launch = pane.observe(client, family, native=destination)
     variable = "CODEX_HOME" if family == "codex" else "CLAUDE_CONFIG_DIR"
     return launch.process.environment.get(variable, "")
 
@@ -866,32 +868,32 @@ import json
 from pathlib import Path
 import sys
 sys.path.insert(0, str(Path.home() / ".claude"))
-from scripts.herdr import herdr
+from scripts.agents.restart import ProfileSwitchPane
+from scripts.backup.state_backup_peer import _foreground_account
 
-pane, destination, family = sys.argv[1:]
-launch = herdr.Herdr(herdr.shared_session()).foreground_launch(pane, family)
-if launch.process.current_identity != destination:
-    sys.exit(1)
-variable = "CODEX_HOME" if family == "codex" else "CLAUDE_CONFIG_DIR"
-print(json.dumps(launch.process.environment.get(variable, "")))
+session, pane, terminal, destination, family = sys.argv[1:]
+print(json.dumps(_foreground_account(ProfileSwitchPane(session, pane, terminal), destination, family)))
 """
 
 
-def _observe_switch_home(pane: str, destination: staff.StaffId, proof: staff.NativeOwnerStart) -> staff.SessionHome:
+def _observe_switch_home(journal: ProfileSwitchJournal, row: staff.StaffRow, destination: staff.StaffId,
+                         proof: staff.NativeOwnerStart) -> staff.SessionHome:
+    try:
+        pane = saved_switch_pane(journal, row, proof.family)
+    except ValueError as error:
+        raise BackupRefused(f"{destination}: {error}") from error
     host = staff.worktree_host(proof.host)
-    if not pane:
-        raise BackupRefused(f"{destination}: the switch journal has no destination pane")
     if host == staff.worktree_host(remote.local_machine()):
         try:
             value = _foreground_account(pane, destination, proof.family)
-        except herdr_types.HerdrFailure as error:
-            raise BackupRefused(f"{destination}: the destination is not proved live") from error
+        except (ValueError, herdr_types.HerdrFailure) as error:
+            raise BackupRefused(f"{destination}: the destination is not proved live: {error}") from error
     else:
         workstation = next((item for item in machines.workstations() if item.platform == "darwin"), None)
         if workstation is None or host != workstation.alias:
             raise BackupRefused(f"{destination}: the destination host has no peer route")
-        command = '"$HOME/.claude/scripts/lib/py" ' + shlex.join(["-c", PEER_SWITCH_ACCOUNT, pane,
-                                                                  destination, proof.family])
+        command = '"$HOME/.claude/scripts/lib/py" ' + shlex.join(["-c", PEER_SWITCH_ACCOUNT, pane.session, pane.pane,
+                                                                  pane.terminal, destination, proof.family])
         observed = subprocess.run(ssh_command(peer_destination().connection, command), stdin=subprocess.DEVNULL,
                                   capture_output=True, timeout=30, check=False)
         if observed.returncode:
@@ -912,7 +914,7 @@ def _prove_restore_owner(row: staff.StaffRow, operation: str) -> ProvedRestoreOw
         raise BackupRefused(f"{row.id}: the switch has no proved destination")
     family: staff.NativeFamily = "codex" if owner.family == "claude" else "claude"
     proof = staff.NativeOwnerStart(family, owner.host, journal.started)
-    return ProvedRestoreOwner(row, destination, proof, _observe_switch_home(journal.pane, destination, proof))
+    return ProvedRestoreOwner(row, destination, proof, _observe_switch_home(journal, row, destination, proof))
 
 
 def _operation_generations(scope: Mapping[str, object], assignments: tuple[progress_history.SavedAssignment, ...]
@@ -1049,6 +1051,12 @@ def _recheck_recovery_claims(fence: PeerRecoveryFence) -> None:
 def _publish_recovery_owner(owner: ProvedRestoreOwner, fence: PeerRecoveryFence) -> None:
     with _lock_local_recovery_members((owner.row.id,)):
         _recheck_recovery_claims(fence)
+        if not _matches_switch_destination(owner.row, fence.operation, owner.destination, proof=owner.proof):
+            raise BackupRefused("the proved destination changed")
+        journal = _switch_journal(owner.row, fence.operation)
+        if _observe_switch_home(journal, owner.row, owner.destination, owner.proof) != owner.home:
+            raise BackupRefused("the live destination account home differs from the proved home")
+        _recheck_recovery_claims(fence)
         _ = staff.publish_switch_owner(owner.row, owner.destination, owner.proof, home=owner.home)
 
 
@@ -1105,9 +1113,6 @@ def _restore_under_claim(recovery: VerifiedRecovery, run: Path, paths: Mapping[P
             proved = tuple(_prove_restore_owner(row, fence.operation) for row in _verified_operation_members(revision, fence).rows
                            if isinstance(row.ownership, staff.RecordedOwnership) and row.ownership.fenced)
             for owner in proved:
-                journal = _switch_journal(owner.row, fence.operation)
-                if _observe_switch_home(journal.pane, owner.destination, owner.proof) != owner.home:
-                    raise BackupRefused("the live destination account home changed")
                 _publish_recovery_owner(owner, fence)
         except BackupRefused as error:
             return progress_history.UncertainDispatch(str(error))
@@ -1208,11 +1213,11 @@ def _peer_state_folder() -> Path:
 def _switch_directors(record: staff.StaffSnapshot, rows: tuple[staff.StaffRow, ...]) -> tuple[staff.StaffRow, ...]:
     directors: dict[staff.StaffId, staff.StaffRow] = {}
     for row in rows:
-        if row.kind == "worker" and isinstance(row.parent, staff.ReportsTo):
+        if base_kind(row.kind) == "worker" and isinstance(row.parent, staff.ReportsTo):
             director = record.by_id(row.parent.id)
         else:
             director = row
-        if director is not None and director.kind == "unit":
+        if director is not None and base_kind(director.kind) == "unit":
             directors[director.id] = director
     return tuple(directors.values())
 
@@ -1223,7 +1228,7 @@ def _switch_export_members(record: staff.StaffSnapshot, members: tuple[staff.Sta
         row = record.by_id(identity)
         if row is None:
             other_members.append(identity)
-        elif not is_test_role(row.name):
+        elif not is_test_kind(row.kind):
             other_members.append(row.name)
     if len(other_members) == len(members):
         return ()
@@ -1236,7 +1241,7 @@ def _switch_export_members(record: staff.StaffSnapshot, members: tuple[staff.Sta
 
 def _switch_export_directors(record: staff.StaffSnapshot, selected: tuple[staff.StaffRow, ...]) -> tuple[staff.StaffRow, ...]:
     directors = _switch_directors(record, selected)
-    if any(not is_test_role(director.name) for director in directors):
+    if any(not is_test_kind(director.kind) for director in directors):
         raise BackupRefused("the switch has a worker with a live unit director")
     return directors
 
@@ -1251,7 +1256,7 @@ def _switch_export_run(directors: tuple[staff.StaffRow, ...]) -> staff.OpenRun |
 def _switch_crosses_hosts(record: staff.StaffSnapshot, members: tuple[staff.StaffRow, ...]) -> bool:
     for row in members:
         launch_host = staff.member_machine(row)
-        if not launch_host and row.kind == "worker" and (parent := record.parent_of(row)) is not None:
+        if not launch_host and base_kind(row.kind) == "worker" and (parent := record.parent_of(row)) is not None:
             launch_host = staff.worktree_machine(parent)
         if launch_host and isinstance(row.ownership, staff.RecordedOwnership):
             if not staff.same_worktree_host(launch_host, row.ownership.host):
@@ -1372,11 +1377,11 @@ def _switch_recovery_revision(operation: str, *, same_host: bool) -> VerifiedRec
 
 def _switch_recovery_run(recovery: VerifiedRecovery, members: tuple[staff.StaffRow, ...]) -> Path:
     run_ids = {saved.key.run_id for saved in recovery.assignments}
-    directors = tuple(row for row in members if row.kind == "unit")
+    directors = tuple(row for row in members if base_kind(row.kind) == "unit")
     if recovery.scope.get("switch_export") is True:
         run_ids.add(required_text(recovery.scope, "run_id"))
-        directors = tuple(row for row in _switch_directors(staff.authority_snapshot(), members) if is_test_role(row.name))
-    elif all(row.kind == "worker" for row in members):
+        directors = tuple(row for row in _switch_directors(staff.authority_snapshot(), members) if is_test_kind(row.kind))
+    elif all(base_kind(row.kind) == "worker" for row in members):
         parents = {row.parent for row in members}
         if len(parents) != 1:
             raise BackupRefused("the switch workers have no shared test unit director")
@@ -1386,7 +1391,7 @@ def _switch_recovery_run(recovery: VerifiedRecovery, members: tuple[staff.StaffR
         directors = (peer_member(staff.authority_snapshot(), parent.id),)
     runs: list[Path] = []
     for row in directors:
-        if row.kind == "unit" and isinstance(row.run, staff.OpenRun):
+        if base_kind(row.kind) == "unit" and isinstance(row.run, staff.OpenRun):
             run = row.run.path.resolve()
             fields = unit_runs.read_run_fields(run, strict=True)
             if fields.get("run_id") in run_ids and fields.get(unit_runs.OWNER_FIELD) == row.id:
@@ -1400,7 +1405,7 @@ def restore_for_switch(*, member: staff.StaffId, destination: staff.StaffId, nat
     """Import the verified peer revision before publishing the proved switch owner."""
     try:
         current = staff.authority_snapshot().by_id(member)
-        if current is None or not is_test_role(current.name):
+        if current is None or not is_test_kind(current.kind):
             return
         _ = staff.native_id(destination)
         proof = staff.NativeOwnerStart.decode(native_start)
@@ -1419,7 +1424,6 @@ def restore_for_switch(*, member: staff.StaffId, destination: staff.StaffId, nat
             row = next(row for row in members.rows if row.id == member)
             if not _matches_switch_destination(row, operation, destination, proof=proof):
                 raise BackupRefused("the proved destination changed")
-            journal = _switch_journal(row, operation)
             home = staff.SessionHome(account_home)
             if not isinstance(row.ownership, staff.RecordedOwnership):
                 raise BackupRefused("the proved destination owner changed")
@@ -1435,13 +1439,11 @@ def restore_for_switch(*, member: staff.StaffId, destination: staff.StaffId, nat
                 if not isinstance(result, tuple):
                     raise BackupRefused(result.reason)
             if row.ownership.fenced:
-                if recovery.scope.get("switch_export") is not True and not all(other.kind == "worker" for other in members.rows):
+                if recovery.scope.get("switch_export") is not True and not all(base_kind(other.kind) == "worker" for other in members.rows):
                     for other in members.rows:
                         if (other.id != row.id and isinstance(other.ownership, staff.RecordedOwnership)
                                 and other.ownership.fenced):
                             _ = _prove_restore_owner(other, operation)
-                if _observe_switch_home(journal.pane, destination, proof) != home:
-                    raise BackupRefused("the live destination account home differs from the proved home")
                 _publish_recovery_owner(ProvedRestoreOwner(row, destination, proof, home), fence)
     except (OSError, ValueError, RuntimeError, KeyError, tarfile.TarError, subprocess.TimeoutExpired,
             staff.StaffRefused) as error:

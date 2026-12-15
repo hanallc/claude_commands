@@ -277,22 +277,17 @@ Otherwise, refill checks whether new branch-point commits touch the selected tic
 Unrelated main changes permit work on the existing synced inputs.
 Assigned tickets resume, and refill can fill the remaining configured slots.
 The ticket's final merge takes its configured receiving branch.
-Only the selected proposal also reads its edit footprint at pushed main, so a
-new reference to a renamed or moved item holds it too. Its protected files are
-the union of the footprints at the synced tip, unit base and pushed main; an
-unreadable main footprint holds with `touched set unknown`.
-One batched name-status history read serves both selection passes, including
-edits later reverted. It reads NUL-delimited bytes and decodes paths exactly,
-preserving carriage returns; unrepresentable paths hold closed. A missing tip, a git error, a synced tip that neither
-contains main nor is its ancestor, a rename or copy anywhere in the range, or
-an unknown crate for a selected file holds refill closed. The pushed tip is `origin/<branch point>`, or the
-local branch when the repository has no `origin`. The checkouts share one
-repository, so the local branch can hold a parent merge whose gate is still
-running. Reconcile and handoff verification read the same pushed tip.
+The selector also checks the selected proposal's edit footprint at the pushed branch point.
+It includes references at that tip, the synced tip and the unit base.
+An unreadable footprint holds refill with `touched set unknown`.
+The history check includes edits that later commits reverted.
+Missing tips, divergent history or unavailable path evidence can hold refill.
+The pushed tip is `origin/<branch point>`.
+A repository without `origin` uses the local branch.
+Reconcile and handoff verification use the same pushed tip.
 Report a waiting state once and end the turn blocked until sync, a board retry
 message, or `ticket <id> merged; refill.` wakes the director. `ticket merge`
-sends that wake to every unit waiting for sync. Refill records its wait before
-checking once more for work; delivery clears only that wait, preserving a later one.
+sends that wake to every unit waiting for sync. Delivery clears the wait that it reported.
 
 For N=1 tickets without code changes, apply <StyleNoChangeTicket/> in `docs/direct/style_unit.md`.
 
@@ -312,6 +307,11 @@ Refill only the unit worktree's own plan copy:
 ~/.claude/scripts/lib/py ~/.claude/scripts/style/style_plan.py next-phase --unit <unit> --plan <unit-worktree>/<Plan cell> --repo <unit-worktree> --session-dir <run folder>
 ~/.claude/scripts/lib/py ~/.claude/scripts/style/style_plan.py queue --repo <checkout> [--unit <unit>]
 ```
+
+`next-phase` selects tickets through `cargo style next`.
+`queue` previews tickets through `cargo style queue`.
+Set `selection=rust` in `config/style_reader.conf`.
+Both commands refuse `selection=python` with exit 2.
 
 Refill selects only from the unit's configured families.
 Refill alternates tier D structure tickets with ready build tickets for approved findings.
@@ -970,9 +970,12 @@ the finding stays as it is for a person to waive or fix in the code. No file:
 - An unfiled finding, or a filed finding whose file is gone, is withdrawn, with
   no decision when it was unfiled.
 
-A finding that an open ticket builds is kept. When the synced commit moves
-after the step reads the declarations, it writes nothing and exits 1; run it
-again. The step prints
+The step withdraws a file rename finding with `declaration gone` if its source file is absent at the synced tip.
+It reads the source from the file name in Before or the file rename instruction in After.
+It resolves the source from the folder of `followed_from` when present, or the folder of the finding's path otherwise.
+A finding that an open ticket builds is kept.
+If the synced commit changes after the step reads the declarations, the step exits 1 without writing.
+Run the step again. The step prints
 `follow <finding> <rule> <path>:<line> -> <path>:<line>: <keyword> <name>`,
 `built <finding> <rule> <path>:<line>: <keyword> <name> renamed to <new name> in <path>:<line>`,
 `withdraw … declaration gone at <commit>`, `left … declared in <files>`,
