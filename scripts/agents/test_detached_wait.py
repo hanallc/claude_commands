@@ -32,7 +32,7 @@ CONFIG = SCRIPT.parents[2] / "config/detached_runs.conf"
 
 
 def waiting_launchers(queue: Path, holder: int) -> list[str]:
-    """The program names of the processes other than the lock holder whose arguments name this finish queue."""
+    """The program name and working folder of each process other than the lock holder that names this finish queue."""
     names: list[str] = []
     for entry in Path("/proc").iterdir():
         if entry.name == str(holder):
@@ -40,7 +40,7 @@ def waiting_launchers(queue: Path, holder: int) -> list[str]:
         try:
             arguments = (entry / "cmdline").read_bytes().split(b"\0")
             if str(queue).encode() in arguments or any(str(queue).encode() + b"/" in part for part in arguments):
-                names.append((entry / "comm").read_text().strip())
+                names.append(f"{(entry / 'comm').read_text().strip()} {os.readlink(entry / 'cwd')}")
         except OSError:
             continue
     return sorted(names)
@@ -375,7 +375,8 @@ raise SystemExit(detached_runs.main(sys.argv[1:]))
                     self.wait_for_finishes(paths, lambda: len(list(runs.glob("*.exit"))) == count)
                     # Behind a live lock holder, one small shell standby waits; no Python launcher waits.
                     # The standby creates its lock file in the queue folder after it becomes the shell.
-                    wait_until(lambda: waiting_launchers(queue, dead.pid) == ["sh"], queue, timeout=30)
+                    # It waits in /, so no run checkout stays in use behind the lock (List 2876).
+                    wait_until(lambda: waiting_launchers(queue, dead.pid) == ["sh /"], queue, timeout=30)
                     self.assertFalse(finished.exists())
                     dead.kill()
                     self.assertEqual(dead.wait(timeout=20), -signal.SIGKILL)
