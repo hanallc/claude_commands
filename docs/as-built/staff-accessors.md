@@ -36,7 +36,7 @@ The first line names the missing duty and gives the `agents duty move` command.
 
 | Duty | Setting or use |
 | --- | --- |
-| `scratch-folder-cleaner` | Scratch folder cleanup |
+| `scratch-folder-cleaner` | No reader. The scratch sweep sends no notice since List 2858. |
 | `simplify-reports` | `adhoc_review.conf` `simplify_report_recipient` |
 | `aws-cost-changes` | `aws_target.conf` `cost_explorer_change_recipient` |
 | `aws-notices` | `aws_target.conf` `notification_recipient` |
@@ -397,7 +397,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/lint/memory_admit.py` | read | snapshot; queue priority takes waiter units from recorded staff rows |
 | `scripts/lint/session_sweep.py` | read | snapshot; rule A keeps a session folder whose record owner has a staff row |
 | `scripts/lint/sweep.py` | read | local_snapshot, StaffSnapshot (type), StaffId; holder_sessions names the parent director of a detached worker run |
-| `scripts/lint/tmp_sweep.py` | read | local_snapshot |
+| `scripts/lint/tmp_sweep.py` | read | snapshot, StaffRow, StaffId; keeps the runs and sessions of staff rows |
 | `scripts/maintenance/agent_notes_job.py` | read | snapshot |
 | `scripts/maintenance/folder_size.py` | read | snapshot and active select producers. LiveDoc supplies the recorded path. StaffId identifies the notice recipient. |
 | `scripts/maintenance/herdr_upkeep.py` | read | StaffRefused reports a staff read failure during the scheduled List check. |

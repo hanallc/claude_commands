@@ -15,7 +15,7 @@ import sys
 import unittest
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AbstractContextManager, chdir, contextmanager, redirect_stderr, redirect_stdout
+from contextlib import AbstractContextManager, ExitStack, chdir, contextmanager, redirect_stderr, redirect_stdout
 from contextvars import Context
 from dataclasses import FrozenInstanceError, replace
 from datetime import datetime, timedelta, timezone, tzinfo
@@ -36,7 +36,7 @@ from scripts.agents.inventory import Inventory
 from scripts.agents.stop_results import ClaudeStartState
 from scripts.production.cli_fixture import ImmutableGitSeed, invoke_cli
 from scripts.copies import copies
-from scripts.herdr import worker_panes
+from scripts.herdr import herdr, worker_panes
 from scripts.lib import atomic_file, build_folder_lock, build_folders, transcripts, unit_runs, folder_publication
 from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
@@ -114,6 +114,91 @@ def concurrent_ensure(
 
 
 class StaffKindTests(StaffTestCase):
+    def test_unit_process_is_checked_after_staff_file_sync(self) -> None:
+        runner = fixture_member("test_showrunner", name="process-owner")
+        before = self.staff_file.read_bytes()
+        synced = False
+        original_sync = os.fsync
+
+        def sync(descriptor: int) -> None:
+            nonlocal synced
+            original_sync(descriptor)
+            if stat.S_ISREG(os.fstat(descriptor).st_mode) and any(
+                    self.staff_file.parent.glob(f".{self.staff_file.name}.*")):
+                synced = True
+
+        def alive() -> bool:
+            return not synced
+
+        process = staff.UnitProcess(199101, 123, local_probe=alive)
+        with (mock.patch.object(os, "fsync", side_effect=sync),
+              mock.patch.object(herdr.Herdr, "result", side_effect=AssertionError("staff queried Herdr")),
+              self.assertRaisesRegex(staff.StaffRefused, "generation changed")):
+            _ = staff.ensure("test_unit", name="process-test", parent=staff.ReportsTo(runner.id),
+                             worktree=staff.PresentWorktree(remote.local_machine(), self.root / "unit"),
+                             runtime_id=fixture_runtime_id("process-test-unit"), unit_process=process)
+        self.assertTrue(synced)
+        self.assertEqual(self.staff_file.read_bytes(), before)
+
+    def test_peer_unit_admission_proves_the_process_before_the_owner_lock(self) -> None:
+        runner = fixture_member("test_showrunner", name="peer-process-owner")
+        before = self.staff_file.read_bytes()
+        lock_path = self.staff_file.with_name(self.staff_file.name + ".lock")
+        process = staff.UnitProcess(199101, 123)
+        checks: list[str] = []
+
+        def peer(arguments: list[str], *, machine: str = staff.OWNER_MACHINE) -> object:
+            match arguments[0]:
+                case "publication-unmanaged":
+                    return "unmanaged"
+                case "unit-process-proof":
+                    self.assertEqual(machine, "mac")
+                    self.assertEqual(arguments, ["unit-process-proof", "mac", process.encode()])
+                    with lock_path.open("a") as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self.assertEqual(self.staff_file.read_bytes(), before)
+                    checks.append("process")
+                    with (mock.patch.object(remote, "local_machine", return_value="mac"),
+                          mock.patch.object(staff.UnitProcess, "matches_here", return_value=False),
+                          redirect_stderr(io.StringIO()) as errors):
+                        self.assertEqual(staff.main([*arguments, "--json"]), 2)
+                    raise staff.StaffRefused(errors.getvalue().removeprefix("StaffRefused: ").strip())
+                case "ensure":
+                    checks.append("admission")
+                    with (mock.patch.object(staff, "is_owner", return_value=True),
+                          mock.patch.object(remote, "local_machine", return_value=staff.OWNER_MACHINE),
+                          redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+                        code = staff.main([*arguments, "--json"])
+                    if code == 2:
+                        raise staff.StaffRefused(errors.getvalue().removeprefix("StaffRefused: ").strip())
+                    self.assertEqual(code, 0, errors.getvalue())
+                    return cast(object, json.loads(output.getvalue()))
+                case _:
+                    self.fail(f"unexpected staff command {arguments}")
+
+        with (mock.patch.object(staff, "is_owner", return_value=False),
+              mock.patch.object(remote, "local_machine", return_value="mac"),
+              mock.patch.object(staff, "_remote", side_effect=peer),
+              self.assertRaisesRegex(staff.StaffRefused, "generation changed")):
+            _ = staff.ensure("test_unit", name="peer-process", parent=staff.ReportsTo(runner.id),
+                             worktree=staff.PresentWorktree("mac", self.root / "peer-unit"),
+                             runtime_id=fixture_runtime_id("peer-process-unit"), unit_process=process)
+        self.assertEqual(checks, ["admission", "process"])
+        self.assertEqual(self.staff_file.read_bytes(), before)
+
+    def test_unit_owner_publication_rechecks_after_admission(self) -> None:
+        runner = fixture_member("test_showrunner", name="pending-process-owner")
+        machine = remote.local_machine()
+        unit = staff.ensure("test_unit", name="pending-process", parent=staff.ReportsTo(runner.id),
+                            worktree=staff.PresentWorktree(machine, self.root / "worktree"),
+                            runtime_id=fixture_runtime_id("pending-process"))
+        before = self.staff_file.read_bytes()
+        process = staff.UnitProcess(199101, 123, local_probe=lambda: False)
+        with self.assertRaisesRegex(staff.StaffRefused, "generation changed"):
+            _ = staff.publish_owner(unit, unit.current_session, "codex", machine, started_at=datetime.now(timezone.utc),
+                                    unit_process=process)
+        self.assertEqual(self.staff_file.read_bytes(), before)
+
     def test_test_kinds_round_trip_in_the_staff_file(self) -> None:
         producer = staff.ensure("producer", name="i1716-private-11-producer",
                                 runtime_id=fixture_runtime_id("i1716-private-11-producer"))
@@ -2353,7 +2438,7 @@ class StaffTests(StaffCommandTestCase):
             with self.subTest(kind=kind):
                 runtime = staff.native_id(fixture_runtime_id(name))
                 with (self.machine("mac"), mock.patch.dict(os.environ, {"CODEX_THREAD_ID": runtime}),
-                      mock.patch.object(staff, "_producer_start", wraps=staff._producer_start) as probe):
+                      mock.patch.object(staff, "_producer_start", wraps=staff._producer_start) as probe):  # pyright: ignore[reportPrivateUsage]
                     admitted = staff.ensure("producer", name=name, runtime_id=runtime)
                 self.assertEqual((admitted.kind, admitted.current_session), (kind, runtime))
                 if kind == "test_producer":
@@ -4475,17 +4560,20 @@ class StaffTests(StaffCommandTestCase):
         path = self.staff_file.parent / "rows" / f"{key}.lock"
         flock = fcntl.flock
         removed: list[os.stat_result] = []
+        # An unlocked handle keeps the removed file alive, so the new lock file cannot reuse its inode number.
+        kept = ExitStack()
 
         def remove_before_acquire(lock: int | IO[bytes], flags: int) -> None:
             descriptor = lock if isinstance(lock, int) else lock.fileno()
             if not removed and os.path.samestat(path.stat(), os.fstat(descriptor)):
+                _ = kept.enter_context(path.open("rb"))
                 with path.open("rb") as retiring:
                     flock(retiring.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                     removed.append(os.fstat(retiring.fileno()))
                     path.unlink()
             flock(descriptor, flags)
 
-        with mock.patch.object(fcntl, "flock", side_effect=remove_before_acquire), staff.slot_operation(key, "dwight"):
+        with kept, mock.patch.object(fcntl, "flock", side_effect=remove_before_acquire), staff.slot_operation(key, "dwight"):
             descriptor, = staff.operation_fds()
             self.assertTrue(os.path.samestat(path.stat(), os.fstat(descriptor)))
             self.assertFalse(os.path.samestat(path.stat(), removed[0]))
