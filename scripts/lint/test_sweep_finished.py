@@ -440,7 +440,7 @@ class FinishedFolderTests(unittest.TestCase):
         fixed.mkdir()
         other_fixed.mkdir()
         with (redirect_stdout(io.StringIO()) as printed,
-              mock.patch.object(sweep, "list_leftover_parts", wraps=sweep.list_leftover_parts) as parts):
+              mock.patch.object(sweep, "sweep_leftover_parts", wraps=sweep.sweep_leftover_parts) as parts):
             status = sweep.main(["--unused-folders", "--dry-run", "--repo", str(checkout)])
         self.assertEqual(status, 0, printed.getvalue())
         self.assertIn(f"{selected} (sweep, expired build folder)", printed.getvalue())
@@ -1829,9 +1829,8 @@ class LeftoverPartProofTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, printed)
         listed = {PRIVATE / "live/debug/deps", PRIVATE / "live/debug/.fingerprint",
                   PRIVATE / "live/debug/incremental/proof-0abc/s-a-1-svh"}
-        for path in listed:
-            self.assertIn(f"listed for removal: {path} (sweep, kind ", printed)
-        self.assertEqual(printed.count("listed for removal: "), len(listed), printed)
+        self.assertEqual(printed.count("sweep parts of "), 1, printed)
+        self.assertIn(f"sweep parts of {PRIVATE / 'live'}: {len(listed)} listed (", printed)
         lists = list(sandbox.host_path(sandbox.home / removal_guard.LIST_DIRECTORY).glob("*.jsonl"))
         self.assertEqual(len(lists), 1, printed)
         rows = [removal_guard.ListedEntry.parse(line) for line in lists[0].read_text().splitlines()]
@@ -1854,8 +1853,9 @@ class LeftoverPartProofTests(unittest.TestCase):
 
     def test_remove_mode_removes_only_the_listed_parts_and_records_them(self) -> None:
         sandbox, live, _, printed = self.run_sweep("remove")
+        self.assertIn(f"sweep parts of {PRIVATE / 'live'}: 3 listed (", printed)
+        self.assertIn(", 3 removed (", printed)
         for key in ("deps", "fingerprint", "older"):
-            self.assertIn(f"removed {str(live[key]).replace(str(sandbox.fixture), '')!r}", printed)
             self.assertFalse(live[key].exists(), key)
         records = "".join(path.read_text() for path in sandbox.host_path(sandbox.home / "buildlog").rglob("*.jsonl"))
         self.assertEqual(records.count('"leftover part"'), 3, records)
@@ -1934,11 +1934,17 @@ class OldUnitProofTests(unittest.TestCase):
         printed = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, printed)
         unused = {PRIVATE / "live/debug/incremental/proof-0aaa", PRIVATE / "live/debug/build/proof/0123456789abcdef"}
+        session = PRIVATE / "live/debug/incremental/proof-1bbb/s-a-1-svh"
+        lists = sandbox.host_path(sandbox.home / removal_guard.LIST_DIRECTORY).glob("*.jsonl")
+        listed = {row.path: row.reason for path in lists
+                  for row in map(removal_guard.ListedEntry.parse, path.read_text().splitlines())}
+        self.assertEqual(set(listed), {*unused, session}, printed)
         for path in unused:
-            self.assertIn(f"listed for removal: {path} (sweep, kind 3: ", printed)
-        self.assertIn(f"listed for removal: {PRIVATE / 'live/debug/incremental/proof-1bbb/s-a-1-svh'} (sweep, kind 2: ",
-                      printed)
-        self.assertEqual(printed.count("listed for removal: "), len(unused) + 1, printed)
+            self.assertTrue(listed[path].startswith("kind 3: "), listed[path])
+        self.assertTrue(listed[session].startswith("kind 2: "), listed[session])
+        # One line for the output, not one for each row (List 2901).
+        self.assertEqual(printed.count("sweep parts of "), 1, printed)
+        self.assertIn(f"sweep parts of {PRIVATE / 'live'}: 3 listed (", printed)
         self.assertEqual(sandbox.outside.read_bytes(), outside)
         for key in ("newest_crate", "newest_unit"):
             self.assertEqual((live[key] / "out/output").read_text(), CANARY, key)
@@ -1955,30 +1961,68 @@ class OldUnitProofTests(unittest.TestCase):
 
     def test_remove_mode_without_the_proof_record_removes_nothing(self) -> None:
         _, live, _, printed = self.run_sweep("remove", proved=False)
-        self.assertNotIn("removed ", printed)
+        self.assertIn(", 0 removed (", printed)
         for key in ("old_crate", "old_unit"):
-            self.assertIn(f"kept '{PRIVATE / 'live/debug'}", printed)
             self.assertEqual((live[key] / "out/output").read_text(), CANARY, key)
-        self.assertEqual(printed.count("kind 3 rows wait for the old-unit proof record"), 2, printed)
+        self.assertIn("; kept 2: kind 3 rows wait for the old-unit proof record", printed)
 
     def test_remove_mode_with_the_proof_record_removes_the_unused_members_under_a_held_lease(self) -> None:
         sandbox, live, _, printed = self.run_sweep("remove", proved=True)
         for key in ("old_crate", "old_unit"):
             self.assertFalse(live[key].exists(), f"{key}: {printed}")
-        self.assertEqual(len(re.findall(r"^removed '[^']+': Cargo lock held \d+\.\d\d s$", printed, re.M)), 2, printed)
         # The same held lease keeps the kind 2 session.
-        session = PRIVATE / "live/debug/incremental/proof-1bbb/s-a-1-svh"
-        self.assertIn(f"kept '{session}': the folder or a child holds a lease", printed)
+        line = (rf"^sweep parts of {re.escape(str(PRIVATE / 'live'))}: 3 listed \([^)]+\), 2 removed \([^)]+\), "
+                r"longest Cargo lock hold \d+\.\d\d s; kept 1: the folder or a child holds a lease$")
+        self.assertEqual(len(re.findall(line, printed, re.M)), 1, printed)
         records = "".join(path.read_text() for path in sandbox.host_path(sandbox.home / "buildlog").rglob("*.jsonl"))
         self.assertEqual(records.count('"leftover part"'), 2, records)
 
     def test_a_proved_kind_without_its_approval_removes_nothing(self) -> None:
         """List 2828: a proof record alone does not start a kind."""
         _, live, _, printed = self.run_sweep("remove", proved=True, withdraw=(removal_approval.RemovalKind.OLD_UNIT,))
-        self.assertNotIn("removed ", printed)
+        self.assertIn(", 0 removed (", printed)
         for key in ("old_crate", "old_unit"):
             self.assertEqual((live[key] / "out/output").read_text(), CANARY, key)
-        self.assertEqual(printed.count("old-unit (old build parts) waits for nate's approval"), 2, printed)
+        self.assertIn("; kept 2: old-unit (old build parts) waits for nate's approval", printed)
+
+    def test_each_output_is_listed_and_cleared_before_the_next_output_is_judged(self) -> None:
+        """List 2901: the list holds the rows of an output before their removal, and the next output is judged after it."""
+        parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-old-unit-order-"))).resolve()
+        sandbox = RemovalSandbox(parent / "fixture")
+        sandbox.configure()
+        set_removal_mode(sandbox.host_path(sandbox.home / "config/build_folders.conf"), "remove")
+        build = sandbox.host_path(Path("/build"))
+        for name in ("first", "second"):
+            sandbox.host_path(sandbox.home / "worktrees/proof/unit" / name).mkdir(parents=True)
+            _ = unit_profile(build / f"proof/unit/{name}/debug")
+        record = sandbox.host_path(sandbox.home / "sweep" / target_leftovers.OLD_UNIT_RULE.record)
+        record.parent.mkdir(parents=True, exist_ok=True)
+        _ = record.write_text(json.dumps({"removal_lists": [f"sweep-{index:032x}.jsonl" for index in range(3)]}))
+        result = sandbox.python("-c", LEFTOVER_PROOF, str(LINUX_CHECKOUT))
+        printed = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, printed)
+        lists = sandbox.host_path(sandbox.home / removal_guard.LIST_DIRECTORY).glob("*.jsonl")
+        rows = [row for path in lists for row in map(removal_guard.ListedEntry.parse, path.read_text().splitlines())]
+        trims = [cast(dict[str, object], json.loads(line))
+                 for path in sandbox.host_path(sandbox.home / "buildlog").rglob("*.jsonl")
+                 for line in path.read_text().splitlines()]
+        removed = {Path(str(trim["folder"])): int(str(trim["id"]).rpartition("-")[2])
+                   for trim in trims if trim.get("cause") == "leftover part"}
+        self.assertEqual(set(removed), {row.path for row in rows}, printed)
+        outputs = sorted({row.anchor for row in rows}, key=lambda output: min(
+            row.assessed_ns for row in rows if row.anchor == output))
+        self.assertEqual(outputs, [PRIVATE / "first", PRIVATE / "second"], printed)
+        for output in outputs:
+            self.assertEqual(sum(row.anchor == output for row in rows), 3, printed)
+            self.assertIn(f"sweep parts of {output}: 3 listed (", printed)
+        first = [row for row in rows if row.anchor == outputs[0]]
+        second = [row for row in rows if row.anchor == outputs[1]]
+        # Each row is judged and listed before its removal.
+        for row in rows:
+            self.assertLess(row.assessed_ns, removed[row.path], row.path)
+        # The second output is judged only after each part of the first one is gone.
+        self.assertLess(max(removed[row.path] for row in first), min(row.assessed_ns for row in second), printed)
+        self.assertEqual(len(re.findall(r"^sweep parts of ", printed, re.M)), 2, printed)
 
     def test_each_kind_needs_its_own_approval(self) -> None:
         """The old-unit approval removes kind 3 rows; the kind 2 row waits for the build-output approval."""
@@ -1986,9 +2030,7 @@ class OldUnitProofTests(unittest.TestCase):
                                              withdraw=(removal_approval.RemovalKind.BUILD_OUTPUT,))
         for key in ("old_crate", "old_unit"):
             self.assertFalse(live[key].exists(), f"{key}: {printed}")
-        session = PRIVATE / "live/debug/incremental/proof-1bbb/s-a-1-svh"
-        self.assertIn(f"kept '{session}': build-output (old build output on the build disk) waits for nate's approval",
-                      printed)
+        self.assertIn("; kept 1: build-output (old build output on the build disk) waits for nate's approval", printed)
         self.assertEqual((live["session"] / "output").read_text(), CANARY)
 
 
@@ -2023,9 +2065,8 @@ class FixedFolderPartProofTests(unittest.TestCase):
         target = PRIVATE.parent / "mac/target"
         listed = {target / "debug/deps", target / "debug/.fingerprint",
                   target / "debug/incremental/proof-0abc/s-a-1-svh"}
-        for path in listed:
-            self.assertIn(f"listed for removal: {path} (sweep, kind ", printed)
-        self.assertEqual(printed.count("listed for removal: "), len(listed), printed)
+        self.assertEqual(printed.count("sweep parts of "), 1, printed)
+        self.assertIn(f"sweep parts of {PRIVATE.parent / 'mac'}: {len(listed)} listed (", printed)
         self.assertNotIn(f"{target} (sweep, finished", printed)
         lists = list(sandbox.host_path(sandbox.home / removal_guard.LIST_DIRECTORY).glob("*.jsonl"))
         rows = [removal_guard.ListedEntry.parse(line) for path in lists for line in path.read_text().splitlines()]
@@ -2051,16 +2092,16 @@ class FixedFolderPartProofTests(unittest.TestCase):
 
     def test_remove_mode_keeps_the_parts_while_a_build_holds_the_fixed_folder(self) -> None:
         _, parts, printed = self.run_sweep("remove", build_holds=True)
-        self.assertNotIn("removed ", printed)
-        self.assertIn(f"kept '{PRIVATE.parent / 'mac/target/debug/deps'}': ", printed)
+        self.assertIn(f"sweep parts of {PRIVATE.parent / 'mac'}: 3 listed (", printed)
+        self.assertIn(", 0 removed (", printed)
+        self.assertIn("; kept 3: the folder or a child holds a lease", printed)
         for key in ("deps", "fingerprint", "older"):
             self.assertEqual((parts[key] / "output").read_text(), CANARY, f"{key}: {printed}")
 
     def test_mac_remove_mode_keeps_the_parts_with_a_local_repository_claim(self) -> None:
-        sandbox, parts, printed = self.run_sweep("remove", local_claim=True)
+        _, parts, printed = self.run_sweep("remove", local_claim=True)
+        self.assertIn("; kept 3: a Mac claim protects this folder", printed)
         for key in ("deps", "fingerprint", "older"):
-            path = Path("/") / parts[key].relative_to(sandbox.fixture)
-            self.assertIn(f"kept {str(path)!r}: a Mac claim protects this folder", printed)
             self.assertEqual((parts[key] / "output").read_text(), CANARY)
 
 

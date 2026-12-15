@@ -16,13 +16,14 @@ proof record (OLD_UNIT_RULE), under the Cargo locks of its profile.
 from __future__ import annotations
 
 from collections.abc import Iterator
+from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
 import os
 from pathlib import Path
 import re
 
-from scripts.lib import finished_output, removal_proof
+from scripts.lib import finished_output, removal_guard, removal_proof
 
 OLD_LAYOUT_DIRS = ("deps", ".fingerprint")
 NEW_LAYOUT_DIR = "build"
@@ -43,11 +44,16 @@ OLD_UNIT_RULE = removal_proof.RemovalProof("old-unit", "old-unit-removal-proof.j
 
 @dataclass(frozen=True)
 class Leftover:
-    """One part of a target folder that no later build reads."""
+    """One part of a target folder that no later build reads, with the walk that measured it."""
 
     path: Path
     kind: Kind
     size: int
+    survey: removal_guard.Survey | None = None
+
+
+# The walks of one sweep run, so a removal walks no sibling a second time (List 2901). None outside a sweep run.
+WALKS: ContextVar[dict[Path, removal_guard.Survey] | None] = ContextVar("WALKS", default=None)
 
 
 def leftovers(target: Path, cutoff: float) -> tuple[Leftover, ...] | str:
@@ -106,15 +112,19 @@ def part_profile(path: Path) -> Path:
     return path.parent.parent.parent
 
 
-def locked_leftover(path: Path, cutoff: float) -> Leftover | str:
-    """Give the leftover that a typed path names while the caller holds the Cargo locks of its profile."""
+def locked_leftover(path: Path, cutoff: float, found: removal_guard.Survey | None = None) -> Leftover | str:
+    """Give the leftover that a typed path names while the caller holds the Cargo locks of its profile.
+
+    found is the walk of the path that the caller made under the same locks; with it, the rule does not walk the path.
+    """
     match part_kind(path):
         case Kind.OLD_LAYOUT:
             parts = old_layout(path.parent)
         case Kind.OLDER_SESSION:
-            parts = older_sessions(path.parent)
+            # The rule reads only folder times; a caller with its own walk needs no session sizes.
+            parts = older_sessions(path.parent, measured=found is None)
         case Kind.OLD_UNIT:
-            return unused_member(path, cutoff)
+            return unused_member(path, cutoff, found)
         case None:
             return "the path is no target folder part"
     return next((part for part in parts if part.path == path), "the newest build still reads this part")
@@ -144,11 +154,15 @@ def old_layout(profile: Path) -> tuple[Leftover, ...]:
     newest_unit = max((_newest_entry(unit) for unit in new_layout_units(profile)), default=None)
     if newest_unit is None:
         return ()
-    parts = [(profile / name, *_measure(profile / name)) for name in OLD_LAYOUT_DIRS
-             if (profile / name).is_dir() and not (profile / name).is_symlink()]
-    if not parts or max(newest for _, _, newest in parts) >= newest_unit:
+    try:
+        parts = [(profile / name, _survey(profile / name)) for name in OLD_LAYOUT_DIRS
+                 if (profile / name).is_dir() and not (profile / name).is_symlink()]
+    except OSError:
+        # A part that changes during the walk keeps both parts.
         return ()
-    return tuple(Leftover(path, Kind.OLD_LAYOUT, size) for path, size, _ in parts)
+    if not parts or max(found.newest for _, found in parts) >= newest_unit:
+        return ()
+    return tuple(Leftover(path, Kind.OLD_LAYOUT, found.size, found) for path, found in parts)
 
 
 def new_layout_units(profile: Path) -> Iterator[Path]:
@@ -157,15 +171,28 @@ def new_layout_units(profile: Path) -> Iterator[Path]:
         yield from (unit for unit in _folders(package) if UNIT_HASH.fullmatch(unit.name))
 
 
-def older_sessions(crate: Path) -> tuple[Leftover, ...]:
-    """Give the finished sessions of a crate folder that are older than its newest finished session."""
+def older_sessions(crate: Path, *, measured: bool = True) -> tuple[Leftover, ...]:
+    """Give the finished sessions of a crate folder that are older than its newest finished session.
+
+    With measured=False, no session is walked and each size is 0.
+    """
     finished = sorted(((folder.lstat().st_mtime_ns, folder) for folder in _folders(crate)
                        if folder.name.startswith(SESSION_PREFIX) and not folder.name.endswith(WORKING_SESSION_SUFFIX)))
     if not finished:
         return ()
     newest = finished[-1][0]
-    return tuple(Leftover(folder, Kind.OLDER_SESSION, _measure(folder)[0])
-                 for modified, folder in finished if modified < newest)
+    older = [folder for modified, folder in finished if modified < newest]
+    if not measured:
+        return tuple(Leftover(folder, Kind.OLDER_SESSION, 0) for folder in older)
+    found: list[Leftover] = []
+    for folder in older:
+        try:
+            walked = _survey(folder)
+        except OSError:
+            # A session that changes during the walk stays.
+            continue
+        found.append(Leftover(folder, Kind.OLDER_SESSION, walked.size, walked))
+    return tuple(found)
 
 
 def crate_name(crate: Path) -> str:
@@ -200,27 +227,54 @@ def unused_members(members: list[Path], cutoff: float) -> tuple[Leftover, ...]:
     if len(members) < 2:
         return ()
     try:
-        measured = [(path, *_measure(path)) for path in members]
+        measured = [(path, _survey(path)) for path in members]
     except OSError:
         # A member that changes during the walk keeps the whole group.
         return ()
-    limit = min(int(cutoff * 1_000_000_000), max(newest for _, _, newest in measured))
-    return tuple(Leftover(path, Kind.OLD_UNIT, size) for path, size, newest in measured if newest < limit)
+    limit = min(int(cutoff * 1_000_000_000), max(found.newest for _, found in measured))
+    return tuple(Leftover(path, Kind.OLD_UNIT, found.size, found) for path, found in measured if found.newest < limit)
 
 
-def unused_member(path: Path, cutoff: float) -> Leftover | str:
-    """Give the kind 3 leftover of one path, or the reason that it stays. The walk stops at the first newer sibling."""
+def unused_member(path: Path, cutoff: float, found: removal_guard.Survey | None = None) -> Leftover | str:
+    """Give the kind 3 leftover of one path, or the reason that it stays. The walk stops at the first newer sibling.
+
+    found is the caller's walk of the path; without it, the path is walked here.
+    """
     try:
-        size, newest = _measure(path)
-        if newest >= int(cutoff * 1_000_000_000):
+        walked = found if found is not None else _survey(path)
+        if walked.newest >= int(cutoff * 1_000_000_000):
             return "a build used this part within folders.unused_days"
         # The sibling with the newest folder mtime is most often the newest one, so it is read first.
         for sibling in sorted(same_name(path), key=lambda folder: folder.lstat().st_mtime_ns, reverse=True):
-            if _measure(sibling)[1] > newest:
-                return Leftover(path, Kind.OLD_UNIT, size)
+            if _sibling_newest(sibling) > walked.newest:
+                return Leftover(path, Kind.OLD_UNIT, walked.size, walked)
     except OSError as error:
-        return f"cannot read the part or a sibling: {error.strerror}"
+        return f"cannot read the part or a sibling: {error.strerror or error}"
     return "the newest build still reads this part"
+
+
+def _survey(folder: Path) -> removal_guard.Survey:
+    """Walk a folder tree once, and keep the walk for the rest of the sweep run."""
+    found = removal_guard.survey(folder)
+    if (walks := WALKS.get()) is not None:
+        walks[folder] = found
+    return found
+
+
+def _sibling_newest(sibling: Path) -> int:
+    """Give the newest change time of a sibling, from this sweep run's walk when the sibling kept its inode.
+
+    The newest time of a folder tree does not go back while the folder keeps its inode: a new, changed or removed entry
+    sets a change time of now. So an earlier walk can only say the sibling is older than it is, and the rule keeps the
+    part in that case.
+    """
+    walks = WALKS.get()
+    known = walks.get(sibling) if walks is not None else None
+    if known is not None:
+        info = sibling.lstat()
+        if (info.st_dev, info.st_ino) == (known.root[0], known.root[1]):
+            return known.newest
+    return _survey(sibling).newest
 
 
 def _folders(path: Path) -> list[Path]:
@@ -246,17 +300,3 @@ def _newest_entry(folder: Path) -> int:
             newest = max(newest, entry.stat(follow_symlinks=False).st_mtime_ns)
     return newest
 
-
-def _measure(folder: Path) -> tuple[int, int]:
-    """Give the allocated bytes and the newest change time, in nanoseconds, of a folder tree."""
-    size = 0
-    newest = folder.lstat().st_mtime_ns
-    for parent, children, files in os.walk(folder):
-        for name in (*children, *files):
-            try:
-                status = os.lstat(os.path.join(parent, name))
-            except FileNotFoundError:
-                continue
-            size += status.st_blocks * 512
-            newest = max(newest, status.st_mtime_ns)
-    return size, newest
