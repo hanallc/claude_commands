@@ -2298,9 +2298,9 @@ def head_policy(inputs: QueueInputs, now: float, policy: AdmissionPolicy, next_s
         held_owners = {records.waiter_owner(entry.waiter)
                        for entry in admissions
                        if entry.decision.reused_slot and isinstance(entry.decision.order_hold, HeldBehindHead)}
+        # A held owner cannot use its claim, so the claim returns to the line, planned or timed (List 2856).
         returned = {slot.slot.reservation for slot in inputs.slots
-                    if isinstance(slot, ContinuationSlot) and slot.owner in held_owners
-                    and isinstance(slot.slot.lifetime, records.TimedHold)}
+                    if isinstance(slot, ContinuationSlot) and slot.owner in held_owners}
         if not returned and isinstance(room, MemoryRoom):
             returned = planned_holds_to_release(inputs, ordered, admissions, now, policy, next_start)
         if not returned:
