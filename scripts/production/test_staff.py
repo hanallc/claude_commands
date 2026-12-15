@@ -36,7 +36,7 @@ from scripts.agents.inventory import Inventory
 from scripts.agents.stop_results import ClaudeStartState
 from scripts.production.cli_fixture import ImmutableGitSeed, invoke_cli
 from scripts.copies import copies
-from scripts.herdr import herdr, worker_panes
+from scripts.herdr import herdr, launch_records, worker_panes
 from scripts.lib import atomic_file, build_folder_lock, build_folders, transcripts, unit_runs, folder_publication
 from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
@@ -2438,11 +2438,13 @@ class StaffTests(StaffCommandTestCase):
             with self.subTest(kind=kind):
                 runtime = staff.native_id(fixture_runtime_id(name))
                 with (self.machine("mac"), mock.patch.dict(os.environ, {"CODEX_THREAD_ID": runtime}),
-                      mock.patch.object(staff, "_producer_start", wraps=staff._producer_start) as probe):
+                      mock.patch.object(launch_records, "newest_publication",
+                                        wraps=launch_records.newest_publication) as probe):
+                    launch_directory = launch_records.record_directory()
                     admitted = staff.ensure("producer", name=name, runtime_id=runtime)
                 self.assertEqual((admitted.kind, admitted.current_session), (kind, runtime))
                 if kind == "test_producer":
-                    probe.assert_called_once_with(runtime)
+                    probe.assert_called_once_with(launch_directory, (runtime,))
                     [receipt] = admitted.owner_receipts
                     self.assertEqual((receipt.native_session, receipt.family, receipt.host), (runtime, "codex", "mac"))
                 else:
