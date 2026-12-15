@@ -2667,6 +2667,23 @@ def ensure_staff_unit(production: Production, unit: str, *,
                                                   worktree=worktree, runtime_id=runtime_id, unit_type=unit_type,
                                                   unit_process=unit_process))
 
+
+def _retry_without_profile(argv: list[str]) -> str:
+    arguments = iter(argv)
+    retry = [str(SCRIPTS / "lib/py"), str(Path(__file__).resolve())]
+    for argument in arguments:
+        if argument == "--":
+            retry.extend((argument, *arguments))
+            break
+        option, equals, _value = argument.partition("=")
+        if option.startswith("--prof") and "--profile".startswith(option):
+            if not equals:
+                _ = next(arguments)
+        else:
+            retry.append(argument)
+    return shlex.join(retry)
+
+
 def _main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser()
     _ = parser.add_argument("--production", required=True)
@@ -2719,7 +2736,10 @@ def _main(argv: list[str]) -> int:
             with staff.slot_operation(claim, unit):
                 locked_record = staff.authority_snapshot()
                 if not development_roles.is_test_kind(_unit_admission_kind(production, unit, locked_record, native)):
-                    raise Refusal("--drop-launch-intent requires a test unit")
+                    retry = shlex.join([str(SCRIPTS / "lib/py"), str(Path(__file__).resolve()),
+                                        "--production", cast(str, args.production), "TEST_UNIT", "--drop-launch-intent"])
+                    raise Refusal(f"The staff record classifies {unit} as a live unit. "
+                                  f"Substitute a test unit name for TEST_UNIT and run {retry}.")
                 path = unit_intent_path(production, unit)
                 if isinstance(read_pilot_approval(path), ConfirmedPilotPublication):
                     raise Refusal(f"{unit}: cannot drop a launch intent with a confirmed pilot publication")
@@ -2748,7 +2768,8 @@ def _main(argv: list[str]) -> int:
             test_role = development_roles.is_test_kind(
                 _unit_admission_kind(request.production, request.unit_id, identity_record, native))
             if candidate and not test_role:
-                raise Refusal("--profile requires a test unit")
+                raise Refusal(f"The staff record classifies {request.unit_id} as a live unit. "
+                              f"Run {_retry_without_profile(argv)}.")
             named_launch = named_launch and test_role
             if named_launch:
                 _clear_retired_pilot_intent(request.production, request.unit_id, identity_record)

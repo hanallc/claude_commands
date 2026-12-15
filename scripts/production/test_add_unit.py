@@ -311,11 +311,21 @@ class AddUnitLaunchTests(AddUnitTestCase):
             refused_drop = invoke_cli(add_unit, lambda: add_unit.main(arguments), arguments, self.env, self.checkout,
                                       production_state=True)
         self.assertEqual(refused.returncode, 2, refused.stderr)
-        self.assertIn("--profile requires a test unit", refused.stderr)
+        self.assertIn(f"The staff record classifies {pilot.name} as a live unit.", refused.stderr)
+        self.assertIn(f"--production {pilot.parent.name} {pilot.name} --standby --account codex2.", refused.stderr)
+        self.assertNotIn("--profile", refused.stderr)
         clear.assert_not_called()
         self.assertEqual(refused_drop.returncode, 2, refused_drop.stderr)
-        self.assertIn("--drop-launch-intent requires a test unit", refused_drop.stderr)
+        self.assertIn(f"The staff record classifies {pilot.name} as a live unit.", refused_drop.stderr)
+        self.assertIn("Substitute a test unit name for TEST_UNIT", refused_drop.stderr)
+        self.assertIn(f"--production {pilot.parent.name} TEST_UNIT --drop-launch-intent.", refused_drop.stderr)
         drop.assert_not_called()
+
+    def test_retry_without_profile_keeps_the_other_arguments(self) -> None:
+        retry = add_unit._retry_without_profile([
+            "--profile=claude:opus:high", "--prof", "codex:astra:xhigh", "--brief", "Use the saved plan", "--", "unit",
+        ])
+        self.assertEqual(shlex.split(retry)[2:], ["--brief", "Use the saved plan", "--", "unit"])
 
     def test_new_test_unit_selects_the_test_account_before_pilot_validation(self) -> None:
         pilot = prepare_pilot_launch(self)
