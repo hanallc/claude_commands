@@ -2486,8 +2486,10 @@ window.fixtureRefreshList=async()=>{
   check(unpark?.getClientRects().length,'The waiting row shows Unpark in the shared form.');
  }
  const methods=[];
+ // The Delivered seen read is its own request beside each page refresh.
  window.fetch=new Proxy(window.fetch,{apply(fetch,receiver,args){
-  methods.push(args[1]?.method || 'GET');return Reflect.apply(fetch,receiver,args);
+  if(!String(args[0]).includes('delivered-news=1')) methods.push(args[1]?.method || 'GET');
+  return Reflect.apply(fetch,receiver,args);
  }});
  refreshMarkup=fixture.saved;
  // Item 1084: the log is folded under its button. Open it before the save: the row in motion takes no click.
