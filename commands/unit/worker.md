@@ -53,6 +53,7 @@ It saves what the turn left in the reply file: the reply text, the error line, o
 It then cancels the pass, closes an idle pane and retires the worker.
 `end` keeps a worker in a turn or with a live run, and prints the reason.
 A Codex transcript with a `task_started` record and no later turn end is a live turn, also when the pane shows idle.
+A torn last transcript line is a write in progress and also refuses; another read error leaves the pane state to decide.
 A pass whose prompt is submitted and whose turn has not started can be ended.
 Codex runs no Stop hook for a turn that ends with an error.
 The agent notes job sends the director one notice for each such pass, with the reason.

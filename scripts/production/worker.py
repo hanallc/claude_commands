@@ -3225,17 +3225,17 @@ NO_TURN_REPLY = "The turn left no reply."
 def _live_transcript_turn(row: staff.StaffRow, passed: dict[str, object]) -> str:
     """Name a Codex turn that the transcript shows started after the pass start and not ended; "" for none.
 
-    An unreadable transcript, a torn tail included, also refuses.
+    A torn last line also refuses; another read error leaves the pane state to decide.
     """
     backend = staff.backend(row)
     started = passed.get("started_at")
     if not isinstance(backend, staff.CodexBackend) or not isinstance(started, (int, float)) or isinstance(started, bool):
         return ""
     source = worker_admission.transcript_source(row, backend)
+    if worker_panes.transcript_tail_torn(source):
+        # A torn tail is short and proves a write in progress. Other read errors leave the pane state to decide.
+        return "the last worker transcript line is torn (a write is in progress)"
     events = worker_panes.transcript_turn_events(source, file_lock.device_key(source), float(started))
-    if events is None:
-        # A torn tail is most likely while the worker writes, so an unreadable transcript is no proof of an ended turn.
-        return "the worker transcript cannot be read"
     if not events or events[-1].error is not None:
         return ""
     at = datetime.fromtimestamp(events[-1].at, timezone.utc).isoformat(timespec="seconds")

@@ -1272,6 +1272,24 @@ def transcript_turn_boundary(fields: dict[str, object]) -> bool:
     return False
 
 
+def transcript_tail_torn(path: Path) -> bool:
+    """The last transcript line has no newline yet, so a write is in progress; False for an archive or a read error."""
+    from scripts.lib import transcripts
+
+    try:
+        source = transcripts.transcript_source(path)
+        if source.suffix == ".zst":
+            return False
+        with source.open("rb") as stream:
+            size = stream.seek(0, os.SEEK_END)
+            if not size:
+                return False
+            _ = stream.seek(size - 1)
+            return stream.read(1) != b"\n"
+    except (OSError, ValueError):
+        return False
+
+
 def transcript_turn_error(fields: dict[str, object]) -> str:
     """Give the error text of a Codex turn end record; "" when the record has no error."""
     payload = fields.get("payload")
