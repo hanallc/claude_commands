@@ -1,14 +1,38 @@
 {
   "accounts.login_sitting": {
     "safety": {
-      "reviewer": "claude-opus-5-5",
-      "sha256": "37c7f2434717100db2c2fbbefe50f90541565757e8af08c257239b0a837be2be",
-      "time": "2026-11-13T14:34:47.281665-05:00"
+      "objections": [
+        {
+          "quote": "Claude logins will expire",
+          "rule": "title-names-the-stake"
+        },
+        {
+          "quote": "Sign out of claude.ai in the browser.",
+          "rule": "say-where-to-act"
+        },
+        {
+          "quote": "Without renewal, Claude work stops at these login end dates:",
+          "rule": "first-150-stand-alone"
+        }
+      ],
+      "reviewer": "user-spec: List 2865 repair round 1, items 1 and 5: natedev only, omit the machine from each date line; reviewer: claude-opus-5-5",
+      "sha256": "b367686a44fa600cc24ade6aba484f7b53b644fd7539634a06b62343fd935d20",
+      "time": "2026-12-14T23:31:10.267142-05:00"
     },
     "weekly": {
-      "reviewer": "claude-opus-5-5",
-      "sha256": "37c7f2434717100db2c2fbbefe50f90541565757e8af08c257239b0a837be2be",
-      "time": "2026-11-13T14:34:39.189148-05:00"
+      "objections": [
+        {
+          "quote": "Claude logins will expire",
+          "rule": "title-names-the-stake"
+        },
+        {
+          "quote": "Without renewal, Claude work stops at these login end dates:",
+          "rule": "what-happened-why-what-you-do"
+        }
+      ],
+      "reviewer": "user-spec: List 2865 repair round 1, items 1 and 5: natedev only, omit the machine from each date line; reviewer: claude-opus-5-5",
+      "sha256": "b367686a44fa600cc24ade6aba484f7b53b644fd7539634a06b62343fd935d20",
+      "time": "2026-12-14T23:30:55.485086-05:00"
     }
   },
   "alert.blocked": {

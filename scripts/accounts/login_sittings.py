@@ -189,9 +189,9 @@ def _decode_state(document: object, machine: str) -> ReminderState:
                        and (end := end_from_row(cast(dict[str, object], item))) is not None)
         if require_complete and len(parsed) != len(saved):
             return ()
-        return tuple(end for end in parsed if end.machine == machine)
+        return parsed
 
-    named = set(ends(fields.get("named")))
+    named = {end for end in ends(fields.get("named")) if end.machine == machine}
     # Use reported dates when the state has no observations.
     observed = {(end.machine, end.account): ObservedLogin(end) for end in sorted(named)}
     rows = fields.get("observed")
@@ -215,10 +215,12 @@ def _decode_state(document: object, machine: str) -> ReminderState:
                 continue
             batch_ends = ends(cast(list[object], entries), require_complete=True)
             if batch_ends:
-                # Keep the original key so retirement still finds the accepted push.
-                accepted_batches[key] = batch_ends
+                # Keep Mac-only batches until retirement succeeds.
+                local_ends = tuple(end for end in batch_ends if end.machine == machine)
+                accepted_batches[key] = local_ends or batch_ends
+    local = tuple(end for end in ends(fields.get("local")) if end.machine == machine)
     return ReminderState(sitting=recorded_time(fields.get("sitting")), named=named, observed=observed,
-                         accepted_batches=accepted_batches, local=ends(fields.get("local")))
+                         accepted_batches=accepted_batches, local=local)
 
 
 def _observe_dates(state: ReminderState, dates: tuple[LoginEnd, ...], now: datetime) -> None:
@@ -325,7 +327,7 @@ def login_requests(reading: accounts.StatusReading, settings: conf.ConfigRead) -
 
 def reminder_push(ends: tuple[LoginEnd, ...]) -> push_texts.RenderedPush:
     zone = user_zone()
-    lines = [f"{end.account}: {end.machine} {end.at.astimezone(zone):%a %m-%d}"
+    lines = [f"{end.account}: {end.at.astimezone(zone):%a %m-%d}"
              for end in sorted(ends, key=lambda end: (end.account, end.at))]
     return push_texts.render(TEXT_ID, accounts="\n".join(lines))
 
@@ -418,7 +420,8 @@ def _run_claimed(now: datetime, policy: SittingPolicy, path: Path, local_alias: 
         saved_ends = {identity: login.end for identity, login in state.observed.items()}
         batches = tuple(state.accepted_batches.items())
         for key, batch in batches:
-            if not all(saved_ends.get((end.machine, end.account), end) != end for end in batch):
+            if not all(end.machine != local_alias or saved_ends.get((end.machine, end.account), end) != end
+                       for end in batch):
                 continue
             outcome = retire(key)
             if isinstance(outcome, ReminderRetirementFailed):

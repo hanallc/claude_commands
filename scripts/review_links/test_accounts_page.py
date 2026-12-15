@@ -1387,14 +1387,15 @@ window.fetch=(path,options)=>{
         card = page[start:page.index("</section>", start)]
         self.assertLess(start, page.index('<h2>Accounts</h2>'))
         self.assertEqual(re.findall(r'<th class="left" scope="col">(.*?)</th>', card),
-                         ["account", "machine", "login ends", "action"])
+                         ["account", "login ends", "action"])
         self.assertEqual(re.findall(r'/login in a [^<]+', card), [
-            "/login in a claude2 session on natedev",
-            "/login in a claude1 session on natedev",
-            "/login in a claude5 session on natedev",
+            "/login in a claude2 session",
+            "/login in a claude1 session",
+            "/login in a claude5 session",
         ])
         self.assertIn('style="color:#b294bb" data-color-text="account.claude2">claude2</span>', card)
-        self.assertIn('Next request: claude3 on natedev, Fri 11-20', card)
+        self.assertIn('Next request: claude3, Fri 11-20', card)
+        self.assertNotIn("natedev", card)
         self.assertNotIn("fixture@example.invalid", card)
         self.assertIn('<button type="button" data-read-logins data-login-read-timeout-ms="30000">Read now</button>', card)
         status.assert_called_once_with(source=accounts.AccountsPageUsage(), include_models=True,
@@ -1417,9 +1418,9 @@ window.fetch=(path,options)=>{
             with self.subTest(days=days):
                 changed = replace(reading.rows[1], login_ends_at=agent_accounts.LoginEndKnown(AT + timedelta(days=days)))
                 card = accounts_page.logins_board(replace(reading, rows=(reading.rows[0], changed, *reading.rows[2:])))
-                self.assertNotIn("/login in a claude1 session on natedev", card)
-                self.assertIn("/login in a claude2 session on natedev", card)
-                self.assertIn("/login in a claude5 session on natedev", card)
+                self.assertNotIn("/login in a claude1 session", card)
+                self.assertIn("/login in a claude2 session", card)
+                self.assertIn("/login in a claude5 session", card)
         self.assertEqual(self.reminder_state.read_bytes(), original)
 
     def test_login_card_is_hidden_when_no_login_is_due(self) -> None:
@@ -1494,7 +1495,7 @@ window.fetch=(url,options)=>{{
             with self.subTest(ends_in=ends_in):
                 row = replace(status_row("claude4"), login_ends_at=agent_accounts.LoginEndKnown(AT + timedelta(days=ends_in)))
                 card = accounts_page.logins_board(replace(reading, rows=(*reading.rows, row)))
-                self.assertIn(f"Next request: claude4 on natedev, {requests_on}", card)
+                self.assertIn(f"Next request: claude4, {requests_on}", card)
 
     def test_login_card_uses_account_label_fallback_for_missing_and_invalid_colors(self) -> None:
         reading = self.login_card_reading()

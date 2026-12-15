@@ -2312,21 +2312,20 @@ def logins_board(reading: accounts.StatusReading, *, settings: conf.ConfigRead |
     rows: list[str] = []
     for end in requests.current:
         account = _spans([accounts.account_label_span(end.account, colors)])
-        machine = html.escape(end.machine)
         at = end.at.astimezone(reading.zone)
         remaining = end.at - reading.checked_at
         tone = "error" if remaining < thresholds.error else "warning" if remaining < thresholds.warning else "default"
         when = f'<time datetime="{end.at.isoformat()}"><span class="{tone}">{at:%a %m-%d %H:%M %Z}</span></time>'
-        action = f"/login in a {html.escape(end.account)} session on {machine}"
-        rows.append("<tr>" + _cell(account) + _cell(machine) + _cell(when) + _cell(action) + "</tr>")
+        action = f"/login in a {html.escape(end.account)} session"
+        rows.append("<tr>" + _cell(account) + _cell(when) + _cell(action) + "</tr>")
     upcoming = ""
     if isinstance(requests.upcoming, login_sittings.ScheduledLoginRequest):
-        next_end = min(requests.upcoming.batch.ends, key=lambda end: (end.at, end.account, end.machine))
+        next_end = min(requests.upcoming.batch.ends, key=lambda end: (end.at, end.account))
         at = requests.upcoming.at.astimezone(reading.zone)
-        upcoming = (f'<p class="lg-next next-muted">Next request: {html.escape(next_end.account)} '
-                    f'on {html.escape(next_end.machine)}, {at:%a %m-%d}</p>')
+        upcoming = (f'<p class="lg-next next-muted">Next request: {html.escape(next_end.account)}, '
+                    f'{at:%a %m-%d}</p>')
     headers = "".join(f'<th class="left" scope="col">{name}</th>'
-                      for name in ("account", "machine", "login ends", "action"))
+                      for name in ("account", "login ends", "action"))
     return (heading + '<div class="scroll"><table aria-label="Logins">'
             + f'<thead><tr>{headers}</tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
             + upcoming + "</section>")

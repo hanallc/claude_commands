@@ -193,8 +193,9 @@ class LoginSittingsTests(unittest.TestCase):
         self.local = (self.end("claude1", 2), self.end("claude2", 1), self.end("claude3", 8))
         _ = self.run_pass(at)
         self.assertEqual([kind for _, kind in self.sent], ["safety"])
-        self.assertIn("claude1: natedev Thu 11-19", self.sent[0][0].body)
-        self.assertIn("claude2: natedev Wed 11-18", self.sent[0][0].body)
+        self.assertIn("claude1: Thu 11-19", self.sent[0][0].body)
+        self.assertIn("claude2: Wed 11-18", self.sent[0][0].body)
+        self.assertIn("On natedev, run /login", self.sent[0][0].body)
         self.assertNotIn("claude3", self.sent[0][0].body)
         self.assertNotIn("Mac", self.sent[0][0].body)
         _ = self.run_pass(at + timedelta(minutes=1))
@@ -295,6 +296,25 @@ class LoginSittingsTests(unittest.TestCase):
         _ = self.run_pass(self.now + timedelta(minutes=1))
         self.assertEqual(self.retire_calls, [mixed.key])
         self.assertEqual(self.state().accepted_batches, {})
+        self.assertEqual(self.sent, [])
+
+    def test_mac_only_batch_retries_retirement_without_sending_a_reminder(self) -> None:
+        mac = self.end("claude3", 1, "mac")
+        batch = sittings.ReminderBatch("safety", (mac,))
+        sittings.save_state(sittings.reminder_state_path(), sittings.ReminderState(
+            sitting=self.now, named={mac}, accepted_batches={batch.key: batch.ends}))
+
+        self.retire_outcome = sittings.ReminderRetirementFailed("fixture error")
+        lines = self.run_pass(self.now + timedelta(hours=1))
+        self.assertIn("login sittings: retirement failed: fixture error", lines)
+        self.assertEqual(self.state().accepted_batches, {batch.key: batch.ends})
+
+        self.retire_outcome = sittings.ReminderRetired()
+        _ = self.run_pass(self.now + timedelta(hours=2))
+        _ = self.run_pass(self.now + timedelta(hours=3))
+        self.assertEqual(self.retire_calls, [batch.key, batch.key])
+        self.assertEqual(self.state().accepted_batches, {})
+        self.assertEqual(self.state().named, set())
         self.assertEqual(self.sent, [])
 
     def test_retirement_keeps_a_batch_with_an_unknown_date(self) -> None:
@@ -456,8 +476,8 @@ class LoginSittingsTests(unittest.TestCase):
         first, retry, second = attempts
         self.assertEqual(first, retry)
         self.assertNotEqual(first, second)
-        self.assertEqual(retained, {first: "accounts=claude1: natedev Sun 11-29",
-                                    second: "accounts=claude2: natedev Sat 12-05"})
+        self.assertEqual(retained, {first: "accounts=claude1: Sun 11-29",
+                                    second: "accounts=claude2: Sat 12-05"})
         self.assertEqual(self.state().named, set(self.local))
 
     def test_renewal_retires_a_held_batch_and_keeps_a_current_batch(self) -> None:
