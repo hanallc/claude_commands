@@ -626,6 +626,17 @@ class ReviewLinksServerTests(unittest.TestCase):
         _ = fields.pop("assignment")
         return json.dumps(fields, ensure_ascii=False, separators=(",", ":")).encode()
 
+    def test_studio_watch_reuses_local_staff_until_the_file_changes(self) -> None:
+        path = staff.record_path()
+        watched = self.server.studio_watch_inputs()
+        self.assertIs(self.server.studio_watch_inputs().members, watched.members)
+
+        producer = fixture_member("producer", name="watch-producer")
+        _ = path.write_text(replace(watched.members, rows=(producer,)).encode())
+        changed = self.server.studio_watch_inputs().members
+        self.assertEqual(changed.rows, (producer,))
+        self.assertIs(self.server.studio_watch_inputs().members, changed)
+
     def assert_no_saved_submission_page(self, path: Path) -> None:
         note = Issue(path, record_store.read_header(path, strict=True))
         if note.value("record_type") == "question":

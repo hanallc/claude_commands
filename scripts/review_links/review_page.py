@@ -40,6 +40,7 @@ from scripts.review_links.for_you_rows import ForYouRow
 from scripts.review_links import answer_sources, efficiency_reviews, image_store, pasted_image, reply_proofs, review_items, review_link
 from scripts.review_links import new_item_dialog, review_submissions
 from scripts.review_links import question_path, question_record, review_actions, review_events, review_save_bug, send_hold, settings_page, staff_names
+from scripts.review_links.studio_cache import SourceWatch, StampPolling
 from scripts.review_links.review_items import ReviewItem, ReviewSourceStamps, ReviewState, ReviewType, guard_source
 from scripts.review_links.review_items import source_stamp as source_stamp
 from scripts.statusline import rebuild_row
@@ -484,6 +485,48 @@ def resolve_list_review_rows(records: Mapping[str, ReviewItem], requests: Iterab
 
 
 @dataclass(frozen=True)
+class ReviewSourceWatch:
+    """Keep the stamp checks and the missing sources that share a missing ancestor."""
+    paths: Mapping[Path, FileStamp]
+    below_missing: Mapping[Path, list[Path]]
+
+    @classmethod
+    def from_stamps(cls, stamps: Mapping[Path, FileStamp]) -> ReviewSourceWatch:
+        missing = sorted((path.parts, path) for path, stamp in stamps.items() if stamp == record_store.MISSING_STAMP)
+        paths = dict(stamps)
+        below_missing: dict[Path, list[Path]] = {}
+        if missing:
+            ancestor_parts, ancestor = missing[0]
+            # Sorting path parts keeps every descendant after its ancestor.
+            for parts, path in missing[1:]:
+                if parts[:len(ancestor_parts)] == ancestor_parts:
+                    below_missing.setdefault(ancestor, []).append(path)
+                    del paths[path]
+                else:
+                    ancestor_parts, ancestor = parts, path
+            for ancestor in below_missing:
+                del paths[ancestor]
+        return cls(paths, below_missing)
+
+    def moved(self) -> dict[Path, FileStamp]:
+        moved = {path: now for path, stamp in self.paths.items() if (now := source_stamp(path)) != stamp}
+        for ancestor, descendants in self.below_missing.items():
+            try:
+                now = record_store.file_stamp(ancestor)
+            except OSError:
+                # A failed ancestor check cannot confirm that its descendants are missing.
+                pass
+            else:
+                if now == record_store.MISSING_STAMP:
+                    continue
+                moved[ancestor] = now
+            for path in descendants:
+                if (now := source_stamp(path)) != record_store.MISSING_STAMP:
+                    moved[path] = now
+        return moved
+
+
+@dataclass(frozen=True)
 class ReviewSnapshot:
     """Own the current records, compact index and shell until the next complete update."""
     version: str
@@ -532,6 +575,10 @@ class ReviewSnapshot:
                 return
             records = records.cards
         object.__setattr__(self, 'records', ReviewCardRecords(records, self.list_detail_records, self.item_targets))
+
+    @cached_property
+    def source_watch(self) -> ReviewSourceWatch:
+        return ReviewSourceWatch.from_stamps(self.source_stamps)
 
     def facts(self) -> dict[str, float | str]:
         return {'readAt':self.read_at,'renderSeconds':self.render_seconds,'answeredAt':time.time(),
@@ -1814,6 +1861,8 @@ class ReviewSnapshotCache:
     staff_scope: Callable[[], AbstractContextManager[None]] = field(default=nullcontext, kw_only=True)
     # The live console writes one line for each worker build: its count, seconds, CPU seconds and cause (List 1104).
     report: Callable[[str], None] | None = field(default=None, kw_only=True)
+    watch: SourceWatch | StampPolling = field(default=StampPolling.ACTIVE, kw_only=True)
+    on_review_version: Callable[[], None] = field(default=lambda: None, kw_only=True)
     question_queue: review_items.QuestionQueueCache = field(default_factory=review_items.QuestionQueueCache, init=False)
     _builds: int = field(default=0, init=False)
     _snapshot: ReviewSnapshot | SnapshotUnavailable = field(default_factory=SnapshotUnavailable,init=False)
@@ -1848,15 +1897,20 @@ class ReviewSnapshotCache:
     def start(self) -> None:
         if self.initialize_on_start and isinstance(self._snapshot, SnapshotUnavailable):
             self._initialization_requested = True
-            self._wake.set()
+            self._request_check()
         self._thread.start()
+
+    def _request_check(self) -> None:
+        self._wake.set()
+        if isinstance(self.watch, SourceWatch):
+            self.watch.notify()
 
     def get(self) -> ReviewSnapshot:
         with self._condition:
             if isinstance(self._snapshot, SnapshotUnavailable) and self._thread.is_alive():
                 if not self._busy and not self.initialize_on_start:
                     self._initialization_requested = True
-                    self._wake.set()
+                    self._request_check()
                 _ = self._condition.wait_for(
                     lambda: not isinstance(self._snapshot, SnapshotUnavailable) or
                     (not self._busy and not self._wake.is_set()), timeout=15)
@@ -1869,7 +1923,7 @@ class ReviewSnapshotCache:
         with self._condition:
             self._initialization_requested = True
             self._generation += 1
-            self._wake.set()
+            self._request_check()
 
     def studio_inline_body(self, snapshot: ReviewSnapshot, key: str, studio_item: str) -> tuple[bytes, str]:
         """Read a filed refusal if the background snapshot still shows it as unfiled."""
@@ -2199,6 +2253,10 @@ class ReviewSnapshotCache:
                               index_json(entries), started)
         with self._condition:
             self._snapshot = fresh
+            if isinstance(self.watch, SourceWatch):
+                self.watch.notify()
+            if fresh.version != current.version:
+                self.on_review_version()
         return fresh
 
     def synchronize(self) -> None:
@@ -2208,7 +2266,7 @@ class ReviewSnapshotCache:
 
     def close(self) -> None:
         self._stop.set()
-        self._wake.set()
+        self._request_check()
         if self._thread.ident is not None:
             self._thread.join(5)
 
@@ -2243,8 +2301,26 @@ class ReviewSnapshotCache:
 
     def _update(self) -> None:
         last_failure: str | None = None
+        retry_build = False
+        full_build_requested = False
+        watched: Mapping[Path, FileStamp] = {}
         while not self._stop.is_set():
-            _ = self._wake.wait(self.interval)
+            if isinstance(self.watch, SourceWatch):
+                with self._condition:
+                    current = self._snapshot
+                sources = current.source_stamps if isinstance(current, ReviewSnapshot) else watched
+                if sources is not watched:
+                    _ = self.watch.follow(sources)
+                    watched = sources
+                else:
+                    if retry_build:
+                        self.watch.pause(self.interval, limit=self.interval)
+                    else:
+                        self.watch.pause(self.interval)
+                    if self.watch.needs_rearm():
+                        _ = self.watch.follow(watched)
+            else:
+                _ = self._wake.wait(self.interval)
             if self._stop.is_set():
                 return
             try:
@@ -2253,10 +2329,10 @@ class ReviewSnapshotCache:
                     generation = self._generation
                 moved: dict[Path, FileStamp] = {}
                 if isinstance(snapshot, ReviewSnapshot):
-                    moved = {path: now for path, stamp in snapshot.source_stamps.items()
-                             if (now := source_stamp(path)) != stamp}
+                    moved = snapshot.source_watch.moved()
                     # A moved stamp that leaves every read the same takes the new stamp and keeps the snapshot.
-                    if moved and moved.keys().isdisjoint(snapshot.list_detail_sources) and snapshot.source_checks.same_read(moved):
+                    if (moved and not retry_build and moved.keys().isdisjoint(snapshot.list_detail_sources)
+                            and snapshot.source_checks.same_read(moved)):
                         with self._condition:
                             if (self._snapshot is snapshot and self._generation == generation
                                     and not self._wake.is_set()):
@@ -2264,22 +2340,27 @@ class ReviewSnapshotCache:
                                 self._condition.notify_all()
                                 continue
                 with self._condition:
-                    requested = self._wake.is_set()
+                    full_build_requested = full_build_requested or self._wake.is_set()
                     if isinstance(snapshot, SnapshotUnavailable) and not self._initialization_requested:
                         continue
-                    if isinstance(snapshot, ReviewSnapshot) and not moved and not requested:
+                    if isinstance(snapshot, ReviewSnapshot) and not (moved or full_build_requested or retry_build):
                         continue
                     self._wake.clear()
                     self._busy = True
+                retry_build = True
                 if not (self.root/change_page.CONSOLE_FOLDER/change_browser.MANIFEST).exists():
                     _ = change_page.console_folder(self.root)
                 with self.staff_scope():
-                    fresh = self._rebuild(snapshot, moved, requested=requested)
+                    fresh = self._rebuild(snapshot, moved, requested=full_build_requested)
                 with self._save_lock, self._condition:
                     if self._snapshot is not snapshot or self._generation != generation:
-                        self._wake.set()
+                        self._request_check()
                         continue
                     self._snapshot = fresh
+                    retry_build = False
+                    full_build_requested = False
+                    if not isinstance(snapshot, ReviewSnapshot) or fresh.version != snapshot.version:
+                        self.on_review_version()
                     self._condition.notify_all()
                 last_failure = None
             except Exception as error:
