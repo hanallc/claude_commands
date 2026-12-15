@@ -895,10 +895,16 @@ class Message:
     review_queue_recipient: str = ""
     relay_membership: staff.StaffSnapshot | None = field(default=None, compare=False, repr=False)
     relay_sender_stamp: SenderStamp | None = field(default=None, compare=False, repr=False)
+    kept_batch_text: bool = False
 
     def __post_init__(self) -> None:
         if not self.shown_sender:
             object.__setattr__(self, "shown_sender", self.sender)
+
+    @property
+    def has_batch_text(self) -> bool:
+        """Keep the generated sender lines in new and replayed batches."""
+        return self.review_batch or self.kept_batch_text
 
 
 @dataclass(frozen=True)
@@ -1437,7 +1443,7 @@ class Options(NamedTuple):
     owner_generation: int = 0
     delivery_id: str = ""
     broadcast_retry: bool = False
-    kept_review_batch: bool = False
+    kept_batch_text: bool = False
 
     @property
     def to(self) -> str:
@@ -1712,7 +1718,7 @@ def enqueue(message: Message, reason: str, at: datetime, *,
         entry["claude_recipient"] = saved
     if isinstance(order, QueueOrder):
         entry["send_order"] = order.value
-    if message.review_batch:
+    if message.has_batch_text:
         entry["review_batch"] = True
     if message.review_delivery and message.review_queue_recipient:
         entry["review_recipient"] = message.review_queue_recipient
@@ -4323,7 +4329,7 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
             + shown_sender_line(entry["from"], entry.get("shown_sender", entry["from"]))
             + queued_sent_line(entry["time"]),
             "\n" + entry["text"].rstrip(), read_sender_stamp(entry.get("sender_native_id", "unavailable")),
-            review_batch=entry.get("review_batch", False))
+            batch_text=entry.get("review_batch", False))
             for index, entry in enumerate(entries, 1))
         record_once_locked(entry["key"] for entry in entries if entry["key"] is not None and queued_once(entry))
         if emit and text:
@@ -7112,7 +7118,7 @@ def parse(argv: list[str]) -> Options:
     get = {name: attr(args, name) for name in Options._fields
            if name not in {"action", "selection", "scope", "values", "commands", "shown_sender", "sender_origin",
                            "reference", "recipient_identity", "silence_policy", "producer_release", "director_release",
-                           "acceptance", "owner_generation", "delivery_id", "kept_review_batch"}}
+                           "acceptance", "owner_generation", "delivery_id", "kept_batch_text"}}
     recipient_key = optional_str(attr(args, "recipient_key"))
     options = Options(selection=selection, sender=optional_str(get["sender"]), summary=optional_str(get["summary"]),
                       key=optional_str(get["key"]), repeat_minutes=optional_float(get["repeat_minutes"]),
@@ -7260,10 +7266,10 @@ def queued_sent_line(stored_time: str) -> str:
         return ""
 
 
-def stamped_text(first: str, rest: str, stamp: SenderStamp, *, review_batch: bool = False) -> str:
+def stamped_text(first: str, rest: str, stamp: SenderStamp, *, batch_text: bool = False) -> str:
     preview, separator, remainder = quote_sender_lines(first).partition("\n")
     return (preview + f"\nSender native id: {sender_native_id(stamp)}" + separator + remainder
-            + (rest if review_batch else quote_sender_lines(rest)))
+            + (rest if batch_text else quote_sender_lines(rest)))
 
 
 def delivery_preview(text: str, *, urgent: bool) -> str:
@@ -7278,12 +7284,13 @@ def relay_batch_receipt_text(claim: DirectRelayClaim) -> str:
 
 def agent_text(message: Message, *, via_relay: bool = False) -> str:
     """Format caller text and add the sending machine's display and native stamp."""
-    text = message.text if message.review_batch else quote_sender_lines(message.text)
+    batch_text = message.has_batch_text
+    text = message.text if batch_text else quote_sender_lines(message.text)
     first, separator, rest = text.partition("\n")
     sender = relay_session_name(message.sender) if via_relay else message.sender
     preview = delivery_preview(first, urgent=message.urgent)
     body = stamped_text(preview + shown_sender_line(sender, message.shown_sender) + message.sent_header,
-                        separator + rest, message.stamp, review_batch=message.review_batch)
+                        separator + rest, message.stamp, batch_text=batch_text)
     claim = message.direct_relay_claim
     if (via_relay and isinstance(claim, DirectRelayClaim)
             and (message.review_batch or claim.key.startswith(DIRECTOR_FALLBACK_PREFIX))):
@@ -7299,7 +7306,7 @@ def delivered_text(message: Message, entry_id: str) -> str:
         shown = "\n" + MESSAGE_LINE_BREAK.sub(" ", shown.removeprefix("\n"))
     preview = delivery_preview(f"{name}: {summary}", urgent=message.urgent)
     return stamped_text(f"{preview}{shown}{message.sent_header}\nTag: {entry_id[:8]}",
-                        "\n\n" + message.text, message.stamp, review_batch=message.review_batch)
+                        "\n\n" + message.text, message.stamp, batch_text=message.has_batch_text)
 
 
 # The GitHub keys cold and Refused or needs go rows on the Alerts page (scripts/alerts/registry.py).
@@ -9597,7 +9604,7 @@ def _send_kept(entry: QueuedMessage, receipt: str) -> Result:
         stamp = UnavailableSender()
     return send(options._replace(sender_origin=ForwardedSender(stamp),
                                  shown_sender=ShownSender(entry.get("shown_sender", entry["from"])),
-                                 kept_review_batch=entry.get("review_batch", False)))
+                                 kept_batch_text=entry.get("review_batch", False)))
 
 
 def urgent_joins_group(key: review_hold.BatchRecipientKey) -> bool:
@@ -9975,12 +9982,13 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
     batch_delivery = isinstance(producer_release, review_hold.ReservedMessageBatch)
     message = Message(destination, sender, summary, text, key, display, options.human, stamp,
                       review_delivery=options.review_delivery, sent_header=sent_line(started),
-                      review_batch=options.kept_review_batch or batch_delivery or options.director_release and claude_route,
+                      review_batch=batch_delivery or options.director_release and claude_route,
                       urgent=(options.urgent and (claude_route or claude_worker)
                               or isinstance(producer_release, review_hold.ReservedMessageBatch) and bool(producer_release.urgent_id)),
                       once_per_key=options.once_per_key, message_kind=options.message_kind,
                       acceptance=options.acceptance, review_ask=options.review_ask,
-                      relay_sender_stamp=source_stamp if batch_sender else None)
+                      relay_sender_stamp=source_stamp if batch_sender else None,
+                      kept_batch_text=options.kept_batch_text)
     if claude_route and fixed:
         assert isinstance(mailbox, StaffClaudeRecipient)
         plan = _claude_delivery_plan(message, mailbox, registry, running)
