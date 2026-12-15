@@ -2274,6 +2274,42 @@ def run_finish_time(record: RunRecord) -> float | RunFinishedBefore | RunFinishT
 
 
 @dataclass(frozen=True)
+class GateActivity:
+    live: bool = False
+    finished_at: float | None = None
+    unstamped_start: float | None = None
+
+
+def unit_gate_activity(identity: staff.StaffId) -> GateActivity:
+    """Read live gates and the latest gate end evidence for the unit."""
+    from scripts.lib.build_steps import CopiesRunCommand, command_program, copies_run_command
+
+    runs = director_run_folder(identity) / DETACHED_RUNS_DIR
+    finished: list[float] = []
+    unstamped: list[float] = []
+    for path, raw in _worker_run_objects(runs, identity):
+        if raw.get("staff_id") != identity or not _is_run_record(raw):
+            continue
+        command = raw["command"]
+        copied = copies_run_command(command)
+        if command_program(copied.arguments if isinstance(copied, CopiesRunCommand) else command) != "gate.py":
+            continue
+        end = run_finish_time(raw)
+        if raw["status"] == "running" and isinstance(end, RunFinishTimeUnknown):
+            if raw.get("command_pid") or raw.get("command_group") or _has_saved_cgroup(raw):
+                live = not _command_has_ended(raw, raw["pid"])
+            else:
+                live = _command_can_still_run(path, dict(raw))
+            if live:
+                return GateActivity(live=True)
+        if isinstance(end, RunFinishTimeUnknown):
+            unstamped.append(raw["started_at"])
+        else:
+            finished.append(end.exclusive_bound if isinstance(end, RunFinishedBefore) else end)
+    return GateActivity(finished_at=max(finished, default=None), unstamped_start=max(unstamped, default=None))
+
+
+@dataclass(frozen=True)
 class WorkerRunReceipt:
     run: RunRecord
     finished_at: float | RunFinishedBefore | RunFinishTimeUnknown

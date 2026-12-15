@@ -30,6 +30,8 @@ class Checkpoint(NamedTuple):
     event_id: str
     seen_tick: int | None = None
     reported: float | None = None
+    gate_seen: float | None = None
+    gate_active: bool = False
 
 
 def _text(fields: Mapping[str, object], key: str) -> str:
@@ -78,9 +80,14 @@ def _read(path: Path) -> Checkpoint | None:
     tick, reported = fields.get("seen_tick"), fields.get("reported")
     if tick is not None and type(tick) is not int:
         raise ValueError("invalid checkpoint tick")
+    gate_seen, gate_active = fields.get("gate_seen"), fields.get("gate_active", False)
+    if not isinstance(gate_active, bool):
+        raise ValueError("invalid checkpoint gate state")
     if path != checkpoint_path(path.parent.parent, checkpoint.unit_id, checkpoint.phase, checkpoint.commit):
         raise ValueError("checkpoint does not match its path")
-    return checkpoint._replace(seen_tick=tick, reported=None if reported is None else finite_timestamp(reported))
+    return checkpoint._replace(seen_tick=tick, reported=None if reported is None else finite_timestamp(reported),
+                               gate_seen=None if gate_seen is None else finite_timestamp(gate_seen),
+                               gate_active=gate_active)
 
 
 def _encode(checkpoint: Checkpoint) -> str:
@@ -109,7 +116,8 @@ def save(state_dir: Path, checkpoint: Checkpoint) -> bool:
                 return False
             if old_key == new_key:
                 checkpoint = checkpoint._replace(seen_tick=previous.seen_tick)
-            checkpoint = checkpoint._replace(reported=previous.reported)
+            checkpoint = checkpoint._replace(reported=previous.reported, gate_seen=previous.gate_seen,
+                                             gate_active=previous.gate_active)
         write_text_atomic(path, _encode(checkpoint))
         return True
 
@@ -142,7 +150,8 @@ def replace_void(state_dir: Path, unit_id: str, event: Mapping[str, object],
             if replacement is None:
                 path.unlink()
             else:
-                write_text_atomic(path, _encode(replacement._replace(reported=previous.reported)))
+                write_text_atomic(path, _encode(replacement._replace(
+                    reported=previous.reported, gate_seen=previous.gate_seen, gate_active=previous.gate_active)))
 
 
 def remove_phase(state_dir: Path, unit_id: str, event: Mapping[str, object]) -> None:
