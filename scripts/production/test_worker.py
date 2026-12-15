@@ -9885,7 +9885,7 @@ class WorkerCommandTests(unittest.TestCase):
         tab = herdr.TabSession("w1:p0", parent.name, "fixture", parent.current_session)
         plan = worker.WorkerResume(worker.UnsubmittedAssignment("saved-pass", ("assign.sh",)))
         with (patch.object(self.fixture.world, "tab_sessions", side_effect=[[], [tab]]),
-              patch.object(worker.time, "sleep") as waited,
+              patch.object(time, "sleep") as waited,
               patch.object(self.fixture.world, "prompt") as prompt):
             result = worker._resume_launcher(opened, plan, recovery=worker.RestoreMode.RESTART)  # pyright: ignore[reportPrivateUsage]
         self.assertIs(result, worker.ExitCode.OK)

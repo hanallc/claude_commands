@@ -3885,8 +3885,8 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
             now[0] += seconds
 
         failed = herdr.RetainedAgentStart("The session is loading", terminal="retained-terminal")
-        with (patch.object(herdr.time, "monotonic", side_effect=lambda: now[0]),
-              patch.object(herdr.time, "sleep", side_effect=advance),
+        with (patch.object(time, "monotonic", side_effect=lambda: now[0]),
+              patch.object(time, "sleep", side_effect=advance),
               patch.object(client, "check_command_target"),
               patch.object(client, "prompt_input_state", side_effect=[herdr.PromptInputNotReady("The session is loading"),
                   herdr.PromptInputNotReady("The composer holds a draft")]),
