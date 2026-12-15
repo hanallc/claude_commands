@@ -137,6 +137,26 @@ class FirstRunTests(unittest.TestCase):
         self.assertEqual(self.first_run("session")[0], 1)
         self.assertEqual(self.first_run("outside")[0], 1)
 
+    def test_the_scratch_kinds_read_the_tmp_sweep_list_and_cannot_be_approved(self) -> None:
+        def tmp_row(tool: removal_guard.Tool, path: str) -> str:
+            return removal_guard.ListedEntry(tool, Path(path), Path(path).parent, 1,
+                                             removal_guard.UnknownMaker.NO_EVIDENCE, "idle entry", "", 1).line()
+
+        scratch_row = tmp_row(removal_guard.Tool.TEMPORARY, "/tmp/claude/shots")
+        code_row = tmp_row(removal_guard.Tool.DATACLASS, "/var/tmp/dataclass-code-1000/cpython-313/a.py")
+        _ = (self.lists / "tmp_sweep-1a.jsonl").write_text(f"{scratch_row}\n{code_row}\n")
+        _ = (self.lists / "sweep-1a.jsonl").write_text(row("/session/s1", session_sweep.ENDED_REASON, 5) + "\n")
+        code, out = self.first_run("scratch")
+        self.assertEqual(code, 0)
+        self.assertIn("/tmp/claude/shots\t", out)
+        self.assertNotIn("dataclass-code-1000", out)
+        code, out = self.first_run("dataclass-code")
+        self.assertEqual(code, 0)
+        self.assertIn("dataclass-code-1000/cpython-313/a.py\t", out)
+        self.assertNotIn("/session/s1", out)
+        for kind in (RemovalKind.SCRATCH, RemovalKind.DATACLASS_CODE):
+            self.assertEqual(sweep.proof_state(kind), ("none: no removal exists for this kind yet", False))
+
     def test_a_row_of_an_unknown_reason_has_no_kind(self) -> None:
         line = row("/build/a/target/debug/x", "a new class of row", 1)
         self.assertIsNone(sweep.row_kind(removal_guard.ListedEntry.parse(line)))

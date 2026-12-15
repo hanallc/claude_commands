@@ -28,11 +28,11 @@ from typing import AnyStr, TextIO, cast, override
 from unittest import mock
 
 from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
-from scripts.lint import tmp_sweep
+from scripts.lint import sweep, tmp_sweep
 from scripts.mac_test import nextest_log
 from scripts.direct import recorder_state
 from scripts.copies.copies_test_support import copies_environment
-from scripts.lib import build_folders, copy_record, removal_guard, scratch, test_hang_guard, time_limit
+from scripts.lib import build_folders, copy_record, removal_approval, removal_guard, scratch, test_hang_guard, time_limit
 from scripts.message import sessions
 from scripts.production import staff
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id, fixture_worker, isolated_staff_file
@@ -2151,9 +2151,9 @@ class LogTests(TmpSweepCase):
         run = tmp_sweep.run
 
         def fixture_run(dry_run: bool, now: float, *, lint_settings: conf.ConfigRead,
-                        scratch_settings: conf.ConfigRead, notify_cleaners: bool) -> int:
+                        scratch_settings: conf.ConfigRead) -> int:
             return run(dry_run, now, self.roots(), str(self.proc),
-                       lint_settings=lint_settings, scratch_settings=scratch_settings, notify_cleaners=notify_cleaners)
+                       lint_settings=lint_settings, scratch_settings=scratch_settings)
 
         with (mock.patch.object(tmp_sweep, "default_roots", return_value=self.roots()),
               mock.patch.object(tmp_sweep, "run", side_effect=fixture_run),
@@ -2169,100 +2169,22 @@ class LogTests(TmpSweepCase):
             self.assertTrue(idle.exists())
         self.assertEqual(len(list((Path.home() / removal_guard.LIST_DIRECTORY).iterdir())), 2)
 
-    def test_the_cleaner_notice_waits_its_own_interval(self) -> None:
-        self.now = time.time() + 8 * DAY
-        notices: list[bool] = []
 
-        def fixture_run(dry_run: bool, now: float, *, lint_settings: conf.ConfigRead,
-                        scratch_settings: conf.ConfigRead, notify_cleaners: bool) -> int:
-            del dry_run, now, lint_settings, scratch_settings
-            notices.append(notify_cleaners)
-            return 0
+class ScratchListTests(TmpSweepCase):
+    now: float = 0.0
 
-        def due(moment: float, notify: bool) -> tmp_sweep.SweepAssessment:
-            return tmp_sweep.run_if_due(False, moment, notify_cleaners=notify)
-
-        hour = tmp_sweep.RUN_INTERVAL_SECONDS
-        with mock.patch.object(tmp_sweep, "run", side_effect=fixture_run):
-            self.assertEqual(due(self.now, False), tmp_sweep.CompletedSweepAssessment(0))
-            self.assertEqual(due(self.now + 1, True), tmp_sweep.CompletedSweepAssessment(0))
-            self.assertEqual(due(self.now + 2, True), tmp_sweep.SkippedSweepAssessment())
-            self.assertEqual(due(self.now + hour + 2, True), tmp_sweep.CompletedSweepAssessment(0))
-            self.assertEqual(due(self.now + tmp_sweep.NOTICE_INTERVAL_SECONDS + 1, True),
-                             tmp_sweep.CompletedSweepAssessment(0))
-        self.assertEqual(hour, tmp_sweep.HOUR_SECONDS)
-        self.assertEqual(notices, [False, True, False, True])
-
-
-class ScratchCleanerTests(TmpSweepCase):
-    def unit_row(self, name: str, duties: tuple[staff.Duty, ...] = ()) -> staff.StaffRow:
-        unit_id = staff.StaffId(f"{name}-id")
-        return staff.StaffRow(unit_id, "unit", name, staff.STAFF_ROOT, current_session=unit_id,
-                              worktree=staff.PresentWorktree("natedev", self.tmp.parent / "worktrees" / name), duties=duties)
-
-    def notified_run(self, holders: tuple[str, ...]) -> tuple[int, list[tuple[list[str], str]]]:
-        self.now: float = self.now + 6 * DAY
+    def test_a_list_with_rows_goes_to_the_approval_flow_and_asks_nobody(self) -> None:
+        self.now = self.now + 6 * DAY
         _ = write(self.tmp / "shots" / "1.png")
-        with (mock.patch.object(tmp_sweep, "scratch_cleaners", return_value=(holders, [])),
-              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as sender,
+        with (mock.patch("scripts.message.session_send.session_send_argv", side_effect=AssertionError("a notice")),
               redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO())):
-            status = tmp_sweep.run(False, self.now, self.roots(), str(self.proc), notify_cleaners=True)
-        calls = [(cast(list[str], call.args[0]), cast(str, call.kwargs["input"])) for call in sender.call_args_list]
-        self.listing = next(line.removeprefix("removal list: ") for line in output.getvalue().splitlines()
-                            if line.startswith("removal list: "))
-        return status, calls
-
-    listing: str = ""
-
-    def test_a_list_goes_once_to_each_holder(self) -> None:
-        status, calls = self.notified_run(("resources",))
+            status = tmp_sweep.run(False, self.now, self.roots(), str(self.proc))
         self.assertEqual(status, 0)
-        self.assertEqual(len(calls), 1)
-        argv, text = calls[0]
-        self.assertEqual(argv[argv.index("--to") + 1], "resources")
-        self.assertEqual(argv[argv.index("--from") + 1], tmp_sweep.CLEANER_SENDER)
-        self.assertIn(self.listing, text)
-        self.assertIn("removal-by-hand.md", text)
-
-    def test_no_holder_fails_the_notice(self) -> None:
-        self.now = self.now + 6 * DAY
-        _ = write(self.tmp / "shots" / "1.png")
-        other = self.unit_row("builds")
-        with (mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((other,))),
-              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as sender,
-              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
-            status = tmp_sweep.run(False, self.now, self.roots(), str(self.proc), notify_cleaners=True)
-        self.assertEqual(status, 1)
-        sender.assert_not_called()
-        self.assertIn(f"{tmp_sweep.SCRATCH_CLEANER} holder", errors.getvalue())
-
-    def test_a_failed_notice_fails_the_run(self) -> None:
-        self.now = self.now + 6 * DAY
-        _ = write(self.tmp / "shots" / "1.png")
-        with (mock.patch.object(tmp_sweep, "scratch_cleaners", return_value=(("resources",), [])),
-              mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("send.py", 5)),
-              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
-            status = tmp_sweep.run(False, self.now, self.roots(), str(self.proc), notify_cleaners=True)
-        self.assertEqual(status, 1)
-        self.assertIn(f"{tmp_sweep.SCRATCH_CLEANER} notice to resources", errors.getvalue())
-
-    def test_the_holder_is_the_staff_row_with_the_duty(self) -> None:
-        holder = self.unit_row("resources", (staff.Duty.SCRATCH_FOLDER_CLEANER,))
-        other = self.unit_row("builds")
-        with mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((holder, other))):
-            self.assertEqual(tmp_sweep.scratch_cleaners(), (("resources",), []))
-        with mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((other,))):
-            holders, failed = tmp_sweep.scratch_cleaners()
-        self.assertEqual(holders, ())
-        self.assertEqual([entry["path"] for entry in failed], [f"{tmp_sweep.SCRATCH_CLEANER} holder"])
-
-    def test_two_holders_fail_the_notice(self) -> None:
-        first = self.unit_row("resources", (staff.Duty.SCRATCH_FOLDER_CLEANER,))
-        second = self.unit_row("builds", (staff.Duty.SCRATCH_FOLDER_CLEANER,))
-        with mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((first, second))):
-            holders, failed = tmp_sweep.scratch_cleaners()
-        self.assertEqual(holders, ())
-        self.assertEqual([entry["path"] for entry in failed], [f"{tmp_sweep.SCRATCH_CLEANER} holder"])
+        listing = Path(next(line.removeprefix("removal list: ") for line in output.getvalue().splitlines()
+                            if line.startswith("removal list: ")))
+        rows = [removal_guard.ListedEntry.parse(line) for line in listing.read_text().splitlines() if line]
+        self.assertTrue(rows)
+        self.assertEqual({sweep.row_kind(row) for row in rows}, {removal_approval.RemovalKind.SCRATCH})
 
 
 class RunFolderTests(TmpSweepCase):
