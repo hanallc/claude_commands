@@ -481,6 +481,7 @@ class EnrolledProfileOwner(NamedTuple):
     enrollment_revision: str
     unique_name: bool
     kind: staff.Kind
+    legacy_unit_keys: tuple[str, ...] = ()
 
 
 class ProspectiveUnitOwner(NamedTuple):
@@ -493,9 +494,11 @@ class ProspectiveUnitOwner(NamedTuple):
     existing_unit_keys: tuple[str, ...]
     competing_units: tuple[str, ...]
     parent_kind: staff.Kind = "showrunner"
+    isolated: bool = False
 
 
 ProfileOwner = RoleDefaultOwner | AdHocProfileOwner | EnrolledProfileOwner | ProspectiveUnitOwner
+TEST_UNIT_PROFILE_SCOPE = "\0"
 
 
 def _role_task(role: str, task: str) -> tuple[str, str]:
@@ -559,6 +562,26 @@ def _unit_profile_namesakes(record: staff.StaffSnapshot, row: staff.StaffRow) ->
     return _unit_namesakes(record, row, members)
 
 
+def _test_unit_profile_key(staff_id: str) -> str:
+    return registry_rows.RoleKey("unit", (TEST_UNIT_PROFILE_SCOPE, staff_id), "model").encoded()
+
+
+def _test_unit_prospective_key(parent: str, name: str) -> str:
+    return registry_rows.RoleKey("unit", (TEST_UNIT_PROFILE_SCOPE + parent, name), "model").encoded()
+
+
+def _test_unit_legacy_keys(record: staff.StaffSnapshot, row: staff.StaffRow, parent: staff.StaffRow,
+                           unique_name: bool) -> tuple[str, ...]:
+    from scripts.production import staff
+
+    live = tuple(other for other in staff.active(record, "unit") if other.name == row.name)
+    staged = tuple(_test_unit_prospective_key(parent.id, name) for name in row.current_and_former_names)
+    if any((owner := record.parent_of(other)) is not None and owner.name == parent.name for other in live):
+        return staged
+    keys = _profile_keys("unit", row.name, parent.name, row.id, "", unique_name and not live)[:-1]
+    return (*staged, *keys)
+
+
 def member_profile_keys(record: staff.StaffSnapshot, row: staff.StaffRow) -> tuple[str, ...]:
     """Return the named keys a staff row can own in this snapshot."""
     if base_kind(row.kind) == "unit":
@@ -588,6 +611,10 @@ def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
         retired = () if members is None else tuple(
             row for row in members if is_test_kind(row.kind) and row.id not in enrolled_ids)
         retired_names = {(base_kind(row.kind), name) for row in retired for name in row.current_and_former_names}
+        retired_unit_keys = {_test_unit_profile_key(row.id) for row in retired if row.kind == "test_unit"}
+        retired_unit_keys.update(_test_unit_prospective_key(row.parent.id, name) for row in retired
+                                 if row.kind == "test_unit" and isinstance(row.parent, staff.ReportsTo)
+                                 for name in row.current_and_former_names)
         worker_ids = (test_pins if members is None else {row.id for row in retired if row.kind == "test_worker"}) - enrolled_ids
         approved = registry_rows.approved_role_form(text)
         stale: dict[tuple[str, str], str] = {}
@@ -598,7 +625,10 @@ def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
             if address is None or address.setting != "model" or not address.components:
                 continue
             name = address.components[-1]
-            if address.role == "worker":
+            if address.role == "unit" and address.components[0].startswith(TEST_UNIT_PROFILE_SCOPE):
+                if address.encoded() in retired_unit_keys and _named_profile_member(address, record) is None:
+                    stale[location] = row.value
+            elif address.role == "worker":
                 if staff.StaffId(name) in worker_ids:
                     stale[location] = row.value
             elif (address.role, name) in retired_names:
@@ -649,6 +679,13 @@ def _named_profile_member(key: registry_rows.RoleKey, record: staff.StaffSnapsho
     if not key.components or key.encoded() in ROLE_DEFAULT_KEYS:
         return None
     name = key.components[-1]
+    if key.role == "unit" and key.components[0].startswith(TEST_UNIT_PROFILE_SCOPE):
+        parent = key.components[0].removeprefix(TEST_UNIT_PROFILE_SCOPE)
+        if not parent:
+            row = record.by_id(staff.StaffId(name))
+            return row if row is not None and row.kind == "test_unit" else None
+        return next((row for row in record.rows if row.kind == "test_unit" and name in row.current_and_former_names
+                     and row.parent == staff.ReportsTo(staff.StaffId(parent))), None)
     if key.role == "worker":
         row = record.by_member_reference(name)
         return row if row is not None and base_kind(row.kind) == "worker" else None
@@ -736,10 +773,9 @@ def resolve_profile_owner(role: str, selector: str,
         owner = matches[0]
     if is_test_kind(owner.kind):
         _require_available_profile((), owner.id, test_member=True, selector=selector)
-    parent = record.parent_of(owner)
+    parent = _unit_parent(record, owner) if kind == "unit" else record.parent_of(owner)
     parent_name = parent.name if parent is not None else ""
     if kind == "unit":
-        _ = _unit_parent(record, owner)
         namesakes = _unit_profile_namesakes(record, owner)
     else:
         namesakes = tuple(row for row in members if row.kind == owner.kind and row.name == owner.name)
@@ -757,9 +793,15 @@ def resolve_profile_owner(role: str, selector: str,
         raise ValueError(f"{kind} name {owner.name!r} has multiple owners")
     keys = _profile_keys(kind, owner.name, parent_name, owner.id, task, unique_name)
     key = keys[-2] if kind == "unit" and unique_name else keys[0]
+    legacy_unit_keys: tuple[str, ...] = ()
+    if owner.kind == "test_unit":
+        assert parent is not None
+        key = _test_unit_profile_key(owner.id)
+        legacy_unit_keys = _test_unit_legacy_keys(record, owner, parent, unique_name)
     revision = _revision(kind, str(owner.id), owner.name, parent_name,
                          str(parent.id) if parent else "", task, *(sorted(str(row.id) for row in namesakes)))
-    return EnrolledProfileOwner(key, owner.name, parent_name, str(owner.id), task, revision, unique_name, owner.kind)
+    return EnrolledProfileOwner(key, owner.name, parent_name, str(owner.id), task, revision, unique_name, owner.kind,
+                                legacy_unit_keys)
 
 
 def prospective_unit_owner(name: str, parent_id: str, launch_intent: str,
@@ -781,8 +823,11 @@ def prospective_unit_owner(name: str, parent_id: str, launch_intent: str,
                                         row.id, "", False)[0] for address, row in addresses)
     revision = _revision(parent_id, parent.name, name, launch_intent,
                          *(sorted(f"{row.id}:{address}" for address, row in addresses)))
-    return ProspectiveUnitOwner(keys[-2], name, parent.name, revision, not namesakes, launch_intent,
-                                existing_keys, tuple(f"{address} ({row.id})" for address, row in addresses), parent.kind)
+    isolated = is_test_kind(parent.kind) and any(row.name == name for row in staff.active(record, "unit"))
+    key = _test_unit_prospective_key(parent_id, name) if isolated else keys[-2]
+    return ProspectiveUnitOwner(key, name, parent.name, revision, not namesakes, launch_intent,
+                                existing_keys, tuple(f"{address} ({row.id})" for address, row in addresses), parent.kind,
+                                isolated)
 
 
 def _owner_profile_keys(role: str, task: str, owner: ProfileOwner) -> tuple[str, ...]:
@@ -791,7 +836,11 @@ def _owner_profile_keys(role: str, task: str, owner: ProfileOwner) -> tuple[str,
     if isinstance(owner, AdHocProfileOwner):
         return _profile_keys(role, owner.name, "", "", task, False)
     if isinstance(owner, ProspectiveUnitOwner):
+        if owner.isolated:
+            return owner.key, "unit.model"
         return _profile_keys(role, owner.name, owner.parent, "", task, owner.unique_name)
+    if owner.kind == "test_unit":
+        return owner.key, *owner.legacy_unit_keys, "unit.model"
     return _profile_keys(role, owner.name, owner.parent, owner.staff_id, owner.task or task, owner.unique_name)
 
 
@@ -810,6 +859,8 @@ def resolve_profile(role: str, name: str, parent: str, staff_id: str, task: str,
     """Resolve the selected row, or its legacy equivalent, against one snapshot."""
     role, task = _role_task(role, task)
     keys = _profile_keys(role, name, parent, staff_id, task, False)
+    if kind == "test_unit" and staff_id:
+        keys = (_test_unit_profile_key(staff_id), "unit.model")
     _require_available_profile(keys, staff_id, test_member=is_test_kind(kind) if kind is not None else None)
     return _resolve_profile_keys(role, keys, snapshot, requested_family=requested_family)
 
@@ -1035,7 +1086,7 @@ def _edit_profiles(text: str, changes: tuple[registry_rows.RowChange, ...]) -> s
 def _unit_rekey_rows(owner: ProspectiveUnitOwner, snapshot: LaunchModelConfiguration | RegistryEditBase,
                      keys: tuple[str, ...]) -> ConditionalProfileRows:
     changes: tuple[registry_rows.RowChange, ...] = ()
-    if not owner.unique_name:
+    if not owner.unique_name and not owner.isolated:
         bare = f"unit.{registry_rows.encode_component(owner.name)}.model"
         keys = (*keys, bare, *owner.existing_unit_keys)
         parsed = registry_rows.parse_role_key(bare)
@@ -1148,6 +1199,8 @@ def prepare_profile_edit(role: str, owner: ProfileOwner, task: str,
            write_key or next((key for key in keys[:-1] if ("roles", key) in rows), owner.key))
     if key not in keys:
         raise ValueError(f"profile owner does not own {key!r}")
+    if isinstance(replacement, RoleProfile) and isinstance(owner, EnrolledProfileOwner) and owner.kind == "test_unit":
+        key = owner.key
     if not isinstance(replacement, RoleProfile) and key == keys[-1]:
         raise ValueError("removing an override requires a named profile")
     checks = keys
@@ -1212,7 +1265,7 @@ def publish_pilot_profile(registry: Path, owner: ProspectiveUnitOwner, triple: R
     pilot = PilotProfilePublication(owner.key, triple, owner.launch_intent)
     path, target = _pilot_repository(registry)
     keys = _owner_profile_keys("unit", "", owner)
-    if not owner.unique_name:
+    if not owner.unique_name and not owner.isolated:
         keys = (*keys, f"unit.{registry_rows.encode_component(owner.name)}.model", *owner.existing_unit_keys)
     scope = ProfileEditScope(keys, (ROLE_LAUNCH_TASKS["unit.model"],), ())
     values = {(section, key): value for section, key, value in expected.rows}
@@ -1600,6 +1653,9 @@ def compact_window_arguments(role: registry_rows.RoleKind, *, session_id: str = 
                 parent = _unit_parent(record, member)
                 unique = len(_unit_profile_namesakes(record, member)) == 1
                 keys = _profile_keys(role, member.name, parent.name, "", "", unique)
+                if member.kind == "test_unit":
+                    keys = (_test_unit_profile_key(member.id),
+                            *_test_unit_legacy_keys(record, member, parent, unique), keys[-1])
             else:
                 keys = _profile_keys(role, member.name, "", "", "", True)
         else:

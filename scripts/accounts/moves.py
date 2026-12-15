@@ -2489,16 +2489,20 @@ def group_member_admissions(batch_id: str, *,
 def _add_claim_admissions(batch_id: str, development_members: Collection[staff.StaffId],
                           admissions: dict[str, GroupMemberAdmission]) -> None:
     for member in development_members:
-        if member in admissions:
-            continue
-        try:
-            claim = read_member_move_claims(member).admitted
-        except (OSError, ValueError, RecursionError):
-            continue
-        if isinstance(claim, MemberMoveClaim) and claim.request.operation == batch_id:
-            driver = claim.request.driver
-            if isinstance(driver, NativeGroupMove) and driver.reference == member:
-                admissions[member] = GroupMemberAdmission(member, driver.identity, claim.request.account)
+        if member not in admissions and (admission := _group_claim_admission(batch_id, member)) is not None:
+            admissions[member] = admission
+
+
+def _group_claim_admission(batch_id: str, member: staff.StaffId) -> GroupMemberAdmission | None:
+    try:
+        claim = read_member_move_claims(member).admitted
+    except (OSError, ValueError, RecursionError):
+        return None
+    if isinstance(claim, MemberMoveClaim) and claim.request.operation == batch_id:
+        driver = claim.request.driver
+        if isinstance(driver, NativeGroupMove) and driver.reference == member:
+            return GroupMemberAdmission(member, driver.identity, claim.request.account)
+    return None
 
 
 def remove_group_batch_requests(batch_id: str, *, retained: Collection[str] = ()) -> None:
@@ -2799,9 +2803,10 @@ def development_group_members(progress: MoveProgress) -> tuple[staff.StaffId, ..
     try:
         record = staff.local_snapshot()
     except staff.StaffUnreadable:
-        return ()
+        record = staff.StaffSnapshot(())
     return tuple(identity for identity in identities
-                 if (member := record.by_id(identity)) is not None and development_roles.is_test_kind(member.kind))
+                 if (development_roles.is_test_kind(member.kind) if (member := record.by_id(identity)) is not None
+                     else _group_claim_admission(progress.batch_id, identity) is not None))
 
 
 def stopped_group_batch_result(record: TrackedMove, stop: GroupStopRequest) -> TrackedMove:
@@ -2863,7 +2868,8 @@ def _preserve_group_recovery(batch_id: str, recovery: dict[str, str], *, preserv
                 account = saved.request.target if saved.request.explicit_group_scope else target
                 test_producer = identity in test_producers
                 owner = membership.by_current_session(identity)
-                test_role = test_producer or (owner is not None and development_roles.is_test_kind(owner.kind))
+                test_role = test_producer or (development_roles.is_test_kind(owner.kind) if owner is not None
+                                              else bool(saved.request.generation))
                 keep_id = test_producer or (preserve_operation and test_role)
                 request = replace(saved.request, request_id=batch_id if keep_id else uuid4().hex, target=account,
                                   explicit_group_scope=True, owner=None)

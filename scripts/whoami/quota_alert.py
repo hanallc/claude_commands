@@ -111,11 +111,15 @@ def quota_test_role() -> str:
         live_state = login_home / ".local/state/quota_alert.json"
         if quota_state.state_path().resolve() == live_state.resolve():
             return ""
-        record = staff.local_snapshot()
     except (KeyError, OSError, RuntimeError):
         return ""
-    member = record.resolve_member_reference(name)
-    return name if isinstance(member, staff.StaffRow) and development_roles.is_test_kind(member.kind) else ""
+    try:
+        member = staff.local_snapshot().resolve_member_reference(name)
+    except (OSError, RuntimeError):
+        return name
+    if isinstance(member, staff.StaffRow) and not development_roles.is_test_kind(member.kind):
+        return ""
+    return name
 
 
 WORKER_OWNER_LOOKUP_SECONDS = 0.25

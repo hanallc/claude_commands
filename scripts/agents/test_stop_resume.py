@@ -1046,17 +1046,23 @@ class StopResumeTests(unittest.TestCase):
 
     def test_restart_gives_a_live_producer_the_launch_request(self) -> None:
         with producer_first_fixture("claude") as world:
-            name = "fixture-i1716-restart-5-producer"
+            name = "i1716-fixture-restart-5-producer"
             machine = remote.local_machine()
-            row = fixture_member("producer", name=name, runtime_id=world.identity,
+            row = fixture_member("producer", name="fixture-restart-5-producer", runtime_id=world.identity,
                                  doc=staff.LiveDoc(machine, world.folder),
                                  worktree=staff.PresentWorktree(machine, world.folder))
+            row = staff.rename(row.id, name)
+            self.assertEqual(row.kind, "producer")
+            registry = world.case.root / "configuration/models.conf"
+            _ = write_registry(registry, {"roles": {f"producer.{name}.model": "claude:sonnet:high"}}, update=True)
             with patch.object(herdr, "launch_prepared_agent", return_value=herdr.AgentLaunched(
                     world.pane, herdr.PromptSubmissionNotRequired())) as launch:
                 pane = restart.start_row(row, staff.initial_snapshot(), world.case.client,
                                          worker_scope=restart.WorkerRestartScope.SELECTED_ROWS)
             self.assertEqual(pane, world.pane)
             launch.assert_called_once()
+            arguments = cast(list[str], launch.call_args.args[4])
+            self.assertEqual(arguments[arguments.index("--model") + 1], "opus")
             child = cast(herdr.PreparedAgentEnvironment, launch.call_args.args[2])
             request = cast(dict[str, str], json.loads(child.env[pane_launch.producer_launch_request_key(row.id)]))
             self.assertEqual(request, {

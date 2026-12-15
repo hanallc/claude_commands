@@ -810,6 +810,33 @@ class GroupMoveLockTests(unittest.TestCase):
                 self.assertEqual(finished.progress.members[0].state, expected)
                 self.assertEqual((finished.progress.moved_count, finished.progress.not_moved_count), (0, 1))
 
+    def test_stop_recovers_a_saved_group_claim_without_the_staff_row(self) -> None:
+        name = "i1716-gomez-4-stop-missing-director"
+        identity = self.add_director(name)
+        batch = "a" * 32
+        at = datetime.now(timezone.utc)
+        member = moves.MoveMemberProgress(moves.MoveMember(identity, name), moves.MemberMoving(at, "claude5"),
+                                          moves.MoveMemberKind.STAFF)
+        progress = moves.MoveProgress(batch, "units", "claude5", "", moves.MoveInitiator.CONSOLE, at, (member,))
+        moves.write_latest_request(identity, moves.LatestMoveRequest(batch, "group:units"), name=name, test_role=True)
+        claim = moves.MemberMoveRequest(batch, "fixture selection", "claude5", moves.NativeGroupMove(identity, identity))
+        _ = moves.queue_member_move(identity, claim)
+        self.assertIsInstance(moves.admit_member_move(identity, claim, claim.revision), moves.MemberMoveClaim)
+        self.assertEqual(moves.group_member_admissions(batch), {})
+        moves.write_move_progress(moves.TrackedMove(progress, moves.own_claim_owner(), at))
+        _ = self.staff_file.write_text('{"schema": 2, "rows": []}')
+
+        moves.finish_stopped_group_batch(moves.read_tracked_move(batch), moves.GroupStopRequest("claude6", "prior", at))
+
+        recovery = moves.read_latest_request(identity)
+        assert isinstance(recovery, moves.LatestMoveRequest)
+        self.assertNotEqual(recovery.request_id, batch)
+        self.assertEqual((recovery.target, recovery.explicit_group_scope), ("claude5", True))
+        self.assertTrue(recovery.generation)
+        state = moves.read_tracked_move(batch).progress.members[0].state
+        assert isinstance(state, moves.MemberMoveFailed)
+        self.assertTrue(state.stopped)
+
 
 class MoveRegistryTests(unittest.TestCase):
     home: Path = Path()

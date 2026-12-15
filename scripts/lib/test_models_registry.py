@@ -1238,7 +1238,10 @@ mac.hosts=mac-fixture.local
                                 ["role-store", "--task", key, "--value", "codex:gpt-test:high"],
                                 environment, self.repo)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(registry_rows.role_values(path.read_text())[("roles", key)], "codex:gpt-test:high")
+        owner = models_registry.resolve_profile_owner("unit", row.id, staff.StaffSnapshot((parent, row)))
+        rows = registry_rows.role_values(path.read_text())
+        self.assertEqual(rows[("roles", owner.key)], "codex:gpt-test:high")
+        self.assertNotIn(("roles", key), rows)
 
     def test_role_store_saves_profiles_with_local_or_deferred_publication(self) -> None:
         path = write_registry(self.repo / "config/models.conf", {"roles": {"designer.model": "codex:gpt-test:medium"}})
@@ -2010,6 +2013,53 @@ class LaunchSettingsTests(unittest.TestCase):
         self.assertEqual(registry_rows.parse_role_key(self.unit_profile(east).key).components, ("east#1", name))
         self.assertEqual(self.unit_profile(east).triple, profile)
         self.assertEqual(self.unit_profile(west).settings, before.settings)
+
+    def test_enrolled_test_unit_does_not_use_a_live_namesakes_keys(self) -> None:
+        record = self.namesake_units("duplicate")
+        live_parent, test_parent, live, test = record.rows
+        test_parent = replace(test_parent, kind="test_showrunner", name=live_parent.name)
+        test = replace(test, kind="test_unit")
+        record = staff.StaffSnapshot((live_parent, test_parent, live, test))
+        bare = "unit.duplicate.model"
+        qualified = "unit.east%231/duplicate.model"
+        _ = write_registry(self.path, {"roles": {"unit.model": "claude:opus:high", bare: "claude:opus:medium",
+                                                qualified: "claude:sonnet:high"}})
+        live_owner = models_registry.resolve_profile_owner("unit", live.id, record)
+        test_owner = models_registry.resolve_profile_owner("unit", test.id, record)
+        self.assertEqual(self.unit_profile(test_owner).key, "unit.model")
+        live_profile = self.unit_profile(live_owner)
+        self.assertEqual(live_profile.key, qualified)
+
+        profile = models_registry.parse_role_profile("codex:gpt-test:high")
+        edit = models_registry.prepare_profile_edit("unit", test_owner, "", models_registry.preview_snapshot(), profile)
+        saved = models_registry.apply_profile_edit(edit, test_owner)
+        values = registry_rows.role_values(saved.text)
+        self.assertEqual(values["roles", bare], "claude:opus:medium")
+        self.assertEqual(values["roles", qualified], "claude:sonnet:high")
+        self.assertEqual(values["roles", test_owner.key], profile.value())
+        self.assertEqual(self.unit_profile(live_owner).triple, live_profile.triple)
+        renamed = replace(test, name="renamed-test")
+        renamed_owner = models_registry.resolve_profile_owner("unit", test.id, replace(record, rows=(*record.rows[:3], renamed)))
+        self.assertEqual(renamed_owner.key, test_owner.key)
+        self.assertEqual(self.unit_profile(renamed_owner).triple, profile)
+
+    def test_test_unit_pilot_does_not_rekey_a_live_namesake(self) -> None:
+        name = "i1716-registry-7-test-pilot"
+        record = self.namesake_units(name, phase=7)
+        live_parent, test_parent, live, test = record.rows
+        live_parent = replace(live_parent, kind="showrunner")
+        live = replace(live, kind="unit")
+        before_enrollment = staff.StaffSnapshot((live_parent, test_parent, live))
+        record = replace(before_enrollment, rows=(*before_enrollment.rows, test))
+        bare = f"unit.{name}.model"
+        _ = write_registry(self.path, {"roles": {bare: "claude:sonnet:high"}})
+        owner = models_registry.prospective_unit_owner(name, test_parent.id, "pilot-intent", before_enrollment)
+        profile = models_registry.parse_role_profile("codex:gpt-test:high")
+        edit = models_registry.prepare_pilot_profile_edit(owner, models_registry.preview_snapshot(), profile)
+        saved = models_registry.apply_profile_edit(edit, owner)
+        self.assertEqual(registry_rows.role_values(saved.text)["roles", bare], "claude:sonnet:high")
+        test_owner = models_registry.resolve_profile_owner("unit", test.id, record)
+        self.assertEqual(self.unit_profile(test_owner).triple, profile)
 
     def test_snapshot_refuses_a_malformed_role_key_in_an_incomplete_registry(self) -> None:
         for key, value in (("unit%2Epilot", "claude:opus:high"), ("unit.compact_windw", "300000")):
