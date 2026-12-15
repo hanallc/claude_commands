@@ -570,11 +570,15 @@ def _test_unit_prospective_key(parent: str, name: str) -> str:
     return registry_rows.RoleKey("unit", (TEST_UNIT_PROFILE_SCOPE + parent, name), "model").encoded()
 
 
-def _test_unit_legacy_keys(record: staff.StaffSnapshot, row: staff.StaffRow, parent: staff.StaffRow,
-                           unique_name: bool) -> tuple[str, ...]:
+def _live_unit_namesakes(record: staff.StaffSnapshot, row: staff.StaffRow) -> tuple[staff.StaffRow, ...]:
     from scripts.production import staff
 
-    live = tuple(other for other in staff.active(record, "unit") if other.name == row.name)
+    return tuple(other for other in staff.active(record, "unit") if other.name == row.name)
+
+
+def _test_unit_legacy_keys(record: staff.StaffSnapshot, row: staff.StaffRow, parent: staff.StaffRow,
+                           unique_name: bool) -> tuple[str, ...]:
+    live = _live_unit_namesakes(record, row)
     staged = tuple(_test_unit_prospective_key(parent.id, name) for name in row.current_and_former_names)
     if any((owner := record.parent_of(other)) is not None and owner.name == parent.name for other in live):
         return staged
@@ -587,6 +591,8 @@ def member_profile_keys(record: staff.StaffSnapshot, row: staff.StaffRow) -> tup
     if base_kind(row.kind) == "unit":
         parent = _unit_parent(record, row)
         unique = len(_unit_namesakes(record, row, record.rows)) == 1
+        if row.kind == "test_unit" and _live_unit_namesakes(record, row):
+            unique = False
         return _profile_keys("unit", row.name, parent.name, row.id, "", unique)[:-1]
     return _profile_keys(base_kind(row.kind), row.name, "", row.id, "", True)[:-1]
 
@@ -704,6 +710,8 @@ def _unowned_test_unit_address(key: registry_rows.RoleKey, record: staff.StaffSn
     if key.role != "unit" or len(key.components) != 2 or key.components[0].startswith(TEST_UNIT_PROFILE_SCOPE):
         return False
     parent_name, name = key.components
+    if any(row.kind == "showrunner" and row.name == parent_name for row in record.rows):
+        return False
     units = tuple(row for row in record.all_rows if base_kind(row.kind) == "unit" and row.name == name)
     if any((parent := record.parent_of(row)) is not None and parent.name == parent_name for row in units):
         return False
@@ -711,16 +719,10 @@ def _unowned_test_unit_address(key: registry_rows.RoleKey, record: staff.StaffSn
         row.name == parent_name and row.kind in ("test_showrunner", "test_unit") for row in record.rows)
 
 
-def _test_profile_keys(keys: Sequence[str], record: staff.StaffSnapshot, *,
-                       include_unowned: bool = False) -> tuple[str, ...]:
-    selected: list[str] = []
-    for key in keys:
-        address = registry_rows.parse_role_key(key)
-        row = _named_profile_member(address, record)
-        if (row is not None and is_test_kind(row.kind)
-                or row is None and include_unowned and _unowned_test_unit_address(address, record)):
-            selected.append(key)
-    return tuple(selected)
+def _test_profile_keys(keys: Sequence[str], record: staff.StaffSnapshot) -> tuple[str, ...]:
+    return tuple(key for key in keys
+                 if (row := _named_profile_member(registry_rows.parse_role_key(key), record)) is not None
+                 and is_test_kind(row.kind))
 
 
 def _profile_staff_snapshot() -> staff.StaffSnapshot:
@@ -736,7 +738,8 @@ def _profile_staff_snapshot() -> staff.StaffSnapshot:
 
 
 def _require_available_profile(keys: Sequence[str], staff_id: str = "", *, test_member: bool | None = None,
-                               selector: str = "", operation: str = "") -> None:
+                               selector: str = "", operation: str = "",
+                               test_units: staff.StaffSnapshot | None = None) -> None:
     from scripts.production import staff
 
     named_keys = tuple(key for key in keys if key not in ROLE_DEFAULT_KEYS and key != "worker.model")
@@ -751,6 +754,9 @@ def _require_available_profile(keys: Sequence[str], staff_id: str = "", *, test_
     if not test_member:
         return
     pending = staff.pending_profile_owner(named_keys, staff.StaffId(staff_id), selector, operation=operation)
+    if test_units is not None:
+        pending = tuple(identity for identity in pending
+                        if (row := test_units.by_id(identity)) is not None and row.kind == "test_unit")
     if pending:
         raise ProfileChangePending(f"profile change pending for {', '.join(pending)}")
 
@@ -782,7 +788,7 @@ def resolve_profile_owner(role: str, selector: str,
             if not matches and parent_name and name:
                 address = registry_rows.RoleKey("unit", (parent_name, name), "model")
                 if _unowned_test_unit_address(address, record):
-                    _require_available_profile((address.encoded(),), test_member=True)
+                    _require_available_profile((address.encoded(),), test_member=True, test_units=record)
         else:
             matches = [row for row in candidates if row.name == selector]
         if len(matches) > 1:
@@ -3290,14 +3296,24 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
     if named_keys:
         from scripts.production import staff
 
-        profile_keys = _test_profile_keys(named_keys, _profile_staff_snapshot(), include_unowned=True)
-        if profile_keys:
-            _require_available_profile(profile_keys, test_member=True, operation=profile_operation)
-        if profile_keys and staff.is_owner():
+        record = _profile_staff_snapshot()
+        profile_keys = _test_profile_keys(named_keys, record)
+        unowned_keys = tuple(key for key in named_keys
+                             if _unowned_test_unit_address(registry_rows.parse_role_key(key), record))
+
+        def check_profiles() -> None:
+            if profile_keys:
+                _require_available_profile(profile_keys, test_member=True, operation=profile_operation)
+            if unowned_keys:
+                _require_available_profile(unowned_keys, test_member=True, operation=profile_operation,
+                                           test_units=record)
+
+        check_profiles()
+        if (profile_keys or unowned_keys) and staff.is_owner():
             validate = edit_latest
 
             def check_fence(latest: str) -> str:
-                _require_available_profile(profile_keys, test_member=True, operation=profile_operation)
+                check_profiles()
                 return (validate(latest) if validate is not None else
                         registry_rows.replay(latest, changes, additive_catalog))
 

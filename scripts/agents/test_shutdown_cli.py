@@ -5892,6 +5892,53 @@ print(json.dumps(profiles))
         self.assertIn(f"unit.{live.name}.model=claude:haiku:high", self.registry.read_text(encoding="utf-8"))
         self.assertEqual(self.resolve_profiles(test), [[f"unit.{test_target}.model", "claude:opus:high", ""]])
 
+    def test_test_unit_rename_preserves_the_live_namesakes_bare_profile(self) -> None:
+        live_parent = fixture_member("showrunner", name="live-rename-parent")
+        test_parent = fixture_member("test_showrunner", name="test-rename-parent")
+        live = fixture_member("unit", name="alpha", parent=live_parent.id)
+        test = fixture_unit_saved_name(fixture_member("test_unit", name="test-alpha", parent=test_parent.id), live.name)
+        bare_key = f"unit.{live.name}.model"
+        test_key = f"unit.{test_parent.name}/{test.name}.model"
+        _ = write_registry(self.registry, {"roles": {bare_key: "claude:haiku:high", test_key: "claude:opus:high"}})
+        before = self.registry.read_bytes()
+
+        with self.assertRaisesRegex(staff.StaffRefused, f"ambiguous profile {bare_key}"):
+            _ = staff.rename(test.id, self.prefix + "renamed-alpha")
+
+        self.assertEqual(self.registry.read_bytes(), before)
+        self.assertEqual(staff.by_id(test.id), test)
+        self.assertEqual(self.resolve_profiles(live, test), [
+            [bare_key, "claude:haiku:high", ""], [test_key, "claude:opus:high", ""],
+        ])
+
+    def test_pending_live_renames_do_not_hold_unowned_test_unit_addresses(self) -> None:
+        for changed in ("unit", "showrunner"):
+            with self.subTest(changed=changed):
+                live_parent = fixture_member("showrunner", name=f"live-{changed}")
+                test_parent = fixture_member("test_showrunner", name=f"test-{changed}")
+                name = f"alpha-for-{changed}-rename"
+                old_name = "old" if changed == "unit" else name
+                live = fixture_member("unit", name=old_name, parent=live_parent.id)
+                test = fixture_unit_saved_name(
+                    fixture_member("test_unit", name=f"test-alpha-{changed}", parent=test_parent.id), name)
+                member, target = (live, name) if changed == "unit" else (live_parent, "renamed-live")
+                parent_name = live_parent.name if changed == "unit" else target
+                selector = f"{parent_name}/{name}"
+                _ = self.registry.write_text("[roles]\nunit=claude:opus:high\n" +
+                                             f"unit.{live_parent.name}/{old_name}=claude:sonnet:high\n")
+
+                with (mock.patch.object(models_registry, "publish_profile_ownership",
+                                        side_effect=OSError("interrupt profile publication")),
+                      self.assertRaisesRegex(OSError, "interrupt profile publication")):
+                    _ = staff.rename(member.id, target)
+
+                self.assertIn(live.id, staff.pending_profile_owner((f"unit.{selector}.model",), staff.StaffId("")))
+                record = staff.snapshot()
+                with self.assertRaisesRegex(ValueError, "^no unit owns "):
+                    _ = models_registry.resolve_profile_owner("unit", selector, record)
+                owner = models_registry.resolve_profile_owner("unit", test.id, record)
+                self.assertIsInstance(owner, models_registry.EnrolledProfileOwner)
+
     def test_rename_collision_keeps_the_original_profiles(self) -> None:
         old, new = self.prefix + "collision-source", self.prefix + "collision-target"
         owner = fixture_member("showrunner", name=old)

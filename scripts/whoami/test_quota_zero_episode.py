@@ -53,7 +53,7 @@ class WorkersFamilyPolicyTests(unittest.TestCase):
             test = fixture_member("test_showrunner", name="quota-test")
             live = replace(live, name="i1716-quota-live")
             with mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((live, test))):
-                for name, expected in ((live.name, ""), (test.name, test.name), ("i1716-absent", "")):
+                for name, expected in ((live.name, ""), (test.name, test.name), ("absent-test", "absent-test")):
                     with self.subTest(name=name), mock.patch.dict(os.environ, {"QUOTA_TEST_ROLE": name}):
                         self.assertEqual(quota_alert.quota_test_role(), expected)
 
