@@ -2686,6 +2686,43 @@ class EndedPassResults:
     notice_keys: tuple[str, ...]
 
 
+def stage_restart_done_results(run: Path, row: staff.StaffRow, director: staff.StaffRow, *,
+                               instance: str, started: float, ids: Collection[str]) -> tuple[str, ...]:
+    """Save finished results on the pass notice route while restore holds the worker lock."""
+    from scripts.herdr import pass_notices
+
+    route = pass_notices.Route(instance, director.id, row.name)
+    notices = pass_notices.read(run, instance)
+    if notices is not None and notices.route.director_id != director.id:
+        raise ValueError("The pass notice recipient changed")
+    results, _ = worker_results(run / DETACHED_RUNS_DIR, row, since=started,
+                                pane_dispatch_id=instance, include_legacy_pass=True)
+    eligible: list[RunRecord] = []
+    for run_id in sorted(set(ids)):
+        receipt = results.get(run_id)
+        if (receipt is None or receipt.run["status"] != "finished"
+                or Path(receipt.run["session_dir"]).resolve() != run.resolve()
+                or receipt.delivered_at in (WorkerResultDeliverySuppressed.SUCCESS_ONLY,
+                                            WorkerResultDeliverySuppressed.STOP_CANCELED,
+                                            WorkerResultDeliverySuppressed.ALERTED_NOT_TAKEN)):
+            raise ValueError(f"Detached run {run_id}: The finished result is unavailable")
+        eligible.append(receipt.run)
+
+    prefix = "session:" if isinstance(staff.backend(row), staff.ClaudeBackend) else "codex:"
+    sender = prefix + str(row.current_session)
+    keys: list[str] = []
+    for record in eligible:
+        if record.get("delivery") == COVERED_BY_DONE:
+            continue
+        run_id = record["run_id"]
+        key = f"detached-result:{run_id}"
+        message = f"{row.name}: done; pass {instance}\n" + _worker_result_message(record, command_result(record))
+        pass_notices.stage_result(run, route, key, pass_notices.Notice(message, sender, pass_notices.NoticeKind.RESULT),
+                                  legacy=pass_notices.LegacyNoticeStamp("", ""))
+        keys.append(key)
+    return tuple(keys)
+
+
 def stage_ended_pass_results(run: Path, row: staff.StaffRow, director: staff.StaffRow, *,
                              instance: str, started: float, ids: Collection[str], membership: staff.StaffSnapshot,
                              ) -> EndedPassResults:

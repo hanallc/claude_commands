@@ -40,7 +40,7 @@ import sys
 import time
 from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
-from threading import Lock, RLock
+from threading import BoundedSemaphore, Lock, RLock
 from functools import cache, cached_property
 from importlib import import_module
 from dataclasses import dataclass, field, replace
@@ -561,6 +561,12 @@ def complete_transcript_lines_from_end(stream: BinaryIO) -> Generator[bytes]:
 
 
 @dataclass
+class TranscriptProjectListing:
+    revision: tuple[int, int, int, int]
+    paths: tuple[Path, ...]
+
+
+@dataclass
 class TranscriptCursor:
     """The complete new turns seen by one submission, with per-file byte positions."""
 
@@ -571,10 +577,18 @@ class TranscriptCursor:
     current_paths: tuple[Path, ...] = field(default=(), init=False)
     turns: dict[Path, list[tuple[datetime, dict[str, object]]]] = field(default_factory=dict)
     readability: TranscriptReadable | TranscriptUnreadable = field(default_factory=TranscriptReadable)
+    project_listing: TranscriptProjectListing | None = field(default=None, init=False)
 
     def _paths(self) -> Iterable[Path]:
         try:
-            yield from claude_transcript_candidates(self.transcript.config_dir, self.transcript.session_id)
+            projects = (self.transcript.config_dir / "projects").stat()
+            revision = (projects.st_dev, projects.st_ino, projects.st_mtime_ns, projects.st_ctime_ns)
+            listing = self.project_listing
+            if listing is None or listing.revision != revision:
+                paths = tuple(claude_transcript_candidates(self.transcript.config_dir, self.transcript.session_id))
+                listing = TranscriptProjectListing(revision, paths)
+                self.project_listing = listing
+            yield from listing.paths
         except FileNotFoundError:
             return
         except (OSError, ValueError):
@@ -1871,6 +1885,126 @@ class PaneObservations:
 
 _pane_observations: ContextVar[PaneObservations | None] = ContextVar("pane_observations", default=None)
 _placement_pids: ContextVar[frozenset[int] | None] = ContextVar("placement_pids", default=None)
+
+
+@dataclass(frozen=True)
+class RestartPanePoll:
+    began: float
+    refresh_after: float
+    panes: dict[str, dict[str, object]]
+    publications: dict[str, pane_launch.PaneLaunch]
+    failure: str = ""
+
+
+@final
+class RestartStartupBatch:
+    """Share startup reads and limit the number of histories that load together."""
+
+    def __init__(self, limit: int, record: Callable[[str, str, float], None]) -> None:
+        self.record = record
+        self.admission = BoundedSemaphore(limit)
+        self.poll_lock = Lock()
+        self.polls: dict[str, RestartPanePoll] = {}
+        self.retained_loads: dict[tuple[str, str, str], RestartNativeLoad] = {}
+
+    @contextmanager
+    def use(self) -> Generator[None]:
+        token = _restart_startup_batch.set(self)
+        try:
+            yield
+        finally:
+            _restart_startup_batch.reset(token)
+
+    @contextmanager
+    def admit(self) -> Generator[RestartNativeLoad]:
+        remaining = operation_deadline.remaining()
+        if not self.admission.acquire(timeout=None if math.isinf(remaining) else remaining):
+            raise TimeoutError("The restart launch deadline elapsed")
+        load = RestartNativeLoad(self)
+        token = _restart_native_load.set(load)
+        try:
+            yield load
+        finally:
+            load.release()
+            _restart_native_load.reset(token)
+
+    def poll(self, client: Herdr) -> RestartPanePoll:
+        deadline = time.monotonic() + operation_deadline.remaining(_STARTUP_QUERY_SECONDS)
+        if not self.poll_lock.acquire(timeout=max(0, deadline - time.monotonic())):
+            raise TimeoutError("The shared startup read is in progress")
+        try:
+            now = time.monotonic()
+            poll = self.polls.get(client.session)
+            if poll is not None and now < poll.refresh_after:
+                return poll
+            # A report from before a launch cannot prove that launch.
+            try:
+                with operation_deadline.within(deadline):
+                    panes = {pane_id: row for row in client.listed("pane", deadline=deadline)
+                             if isinstance(pane_id := row.get("pane_id"), str)}
+                publications = pane_launch.read(pane_launch.record_directory() / f"{client.session}.json")
+            except (OSError, ValueError, HerdrFailure, subprocess.SubprocessError) as error:
+                poll = RestartPanePoll(now, time.monotonic() + PANE_POLL_SECONDS, {}, {}, str(error))
+            else:
+                poll = RestartPanePoll(now, time.monotonic() + PANE_POLL_SECONDS, panes, publications)
+            self.polls[client.session] = poll
+            return poll
+        finally:
+            self.poll_lock.release()
+
+
+@final
+class RestartNativeLoad:
+    """Hold one admission until the native history loads or launch exits."""
+
+    def __init__(self, batch: RestartStartupBatch) -> None:
+        self.batch = batch
+        self.identity: str = ""
+        self.member: str = ""
+        self.began: float = math.inf
+        self.sent_at: datetime = datetime.max.replace(tzinfo=timezone.utc)
+        self.steps: set[str] = set()
+        self.admitted = True
+
+    def submitted(self) -> None:
+        self.began = time.monotonic()
+        self.sent_at = datetime.now(timezone.utc)
+
+    def release(self) -> None:
+        if self.admitted:
+            self.admitted = False
+            self.batch.admission.release()
+
+    def record(self, step: str, seconds: float) -> None:
+        if self.identity and step not in self.steps:
+            self.steps.add(step)
+            self.batch.record(self.identity, step, seconds)
+
+    def observe(self, client: Herdr, pane: str, kind: str) -> dict[str, object]:
+        poll = self.batch.poll(client)
+        if poll.failure:
+            raise TimeoutError(poll.failure)
+        if poll.began < self.began:
+            return {}
+        row = poll.panes.get(pane, {})
+        if row.get("agent") == kind:
+            self.record("native load observed", poll.began - self.began)
+        launch = poll.publications.get(pane)
+        if launch is not None and pane_launch.reference_id(launch) in (self.identity, self.member):
+            with suppress(ValueError, TypeError):
+                published = datetime.fromisoformat(launch["written_at"])
+                if published >= self.sent_at:
+                    self.record("hook publication", (published - self.sent_at).total_seconds())
+                    self.release()
+        return row
+
+    def composer_ready(self) -> None:
+        self.record("first valid composer", time.monotonic() - self.began)
+        self.release()
+
+
+_restart_startup_batch: ContextVar[RestartStartupBatch | None] = ContextVar("restart_startup_batch", default=None)
+_restart_native_load: ContextVar[RestartNativeLoad | None] = ContextVar("restart_native_load", default=None)
 
 
 class MovePaneReads(PaneObservations):
@@ -3241,31 +3375,47 @@ class Herdr:
             marker = "herdr-exit-" + secrets.token_hex(8)
             if isinstance(restart_pane, ScopedRestartPane):
                 command = restart_pane.command(command)
+            load = _restart_native_load.get()
+            if load is not None:
+                load.submitted()
             self.run_in_pane(pane, command, terminal=terminal, exit_marker=marker)
             while True:
                 condition = f"Herdr has not reported {label}"
                 try:
-                    with operation_deadline.within(time.monotonic() + _STARTUP_QUERY_SECONDS):
-                        screen = self.run("pane", "read", pane, "--source", "recent", "--lines", "100")
-                    if any(line.strip() == marker for line in screen.splitlines()):
-                        raise AgentExited(self.session, pane)
-                    with operation_deadline.within(time.monotonic() + _STARTUP_QUERY_SECONDS):
-                        agent = json_object(self.result("agent", "get", pane).get("agent"), "herdr agent get")
-                        forget_pane_evidence(self.session, pane)
-                        row = self.pane_row(pane)
-                        if (isinstance(row, NoPane) or row.get("terminal_id") != terminal
-                                or agent.get("terminal_id", terminal) != terminal):
-                            raise HerdrFailure(f"{pane}: the terminal changed", "wrong_target")
+                    agent = load.observe(self, pane, kind) if load is not None else {}
+                    status = AgentStatus.decode(agent.get("agent_status", "unknown"))
+                    if load is None or status in (AgentStatus.EXITED, AgentStatus.STOPPED, AgentStatus.DEAD):
+                        self._check_start_exit(pane, marker)
+                    if load is None:
+                        with operation_deadline.within(time.monotonic() + _STARTUP_QUERY_SECONDS):
+                            agent = json_object(self.result("agent", "get", pane).get("agent"), "herdr agent get")
+                            forget_pane_evidence(self.session, pane)
+                            row = self.pane_row(pane)
+                            if isinstance(row, NoPane) or row.get("terminal_id") != terminal:
+                                raise HerdrFailure(f"{pane}: the terminal changed", "wrong_target")
+                    elif (load.identity and pane_session(agent) == load.identity
+                          and (status is AgentStatus.UNKNOWN or agent.get("agent") is None)):
+                        # Older pane reports identify the conversation before they report readiness.
+                        with operation_deadline.within(time.monotonic() + _STARTUP_QUERY_SECONDS):
+                            agent = json_object(self.result("agent", "get", pane).get("agent"), "herdr agent get")
+                        if agent.get("agent") == kind:
+                            load.record("native load observed", time.monotonic() - load.began)
+                    if agent and agent.get("terminal_id", terminal) != terminal:
+                        raise HerdrFailure(f"{pane}: the terminal changed", "wrong_target")
                     if agent.get("agent") == kind:
                         status = AgentStatus.decode(agent.get("agent_status"))
                         condition = f"{label} reports {status.value}"
                         if status == AgentStatus.BLOCKED:
                             raise HerdrFailure(f"{name}: {label} is blocked during startup", "agent_not_ready")
-                        if status.idle:
+                        if status.idle and (load is None or agent.get("interactive_ready", True) is True):
                             with operation_deadline.within(time.monotonic() + _STARTUP_QUERY_SECONDS):
                                 ready = isinstance(self.composer(pane, codex=True) if kind == "codex"
                                                    else self.composer(pane), ComposerInput)
                             if ready:
+                                if load is not None:
+                                    if self.command_terminal(pane) != terminal:
+                                        raise HerdrFailure(f"{pane}: the terminal changed", "wrong_target")
+                                    load.composer_ready()
                                 with operation_deadline.within(time.monotonic() + _STARTUP_QUERY_SECONDS):
                                     if isinstance(restart_pane, ScopedRestartPane):
                                         self.check_command_target(pane, terminal, target=restart_pane.identity,
@@ -3283,6 +3433,12 @@ class Herdr:
                 if remaining <= 0:
                     raise RetainedStartupDeadline(f"{name}: {condition}", terminal)
                 time.sleep(min(PANE_POLL_SECONDS, remaining))
+
+    def _check_start_exit(self, pane: str, marker: str) -> None:
+        with operation_deadline.within(time.monotonic() + _STARTUP_QUERY_SECONDS):
+            screen = self.run("pane", "read", pane, "--source", "recent", "--lines", "100")
+        if any(line.strip() == marker for line in screen.splitlines()):
+            raise AgentExited(self.session, pane)
 
     def _start_agent(self, name: str, pane: str, kind: str, agent_arguments: list[str],
                      opening: OpeningPrompt | NoOpeningPrompt, timeout_ms: int, publication: LaunchPublicationTiming,
@@ -3340,6 +3496,16 @@ class Herdr:
                                                  _AGENT_START_TIMEOUT_MAXIMUM_MS)
                         continue
                     break
+                if (load := _restart_native_load.get()) is not None and kind == "codex":
+                    load.record("native load observed", time.monotonic() - load.began)
+                    load.release()
+                    with suppress(HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
+                        row = load.observe(self, pane, kind)
+                        if (row.get("agent") == "codex"
+                                and AgentStatus.decode(row.get("agent_status", "unknown")).idle
+                                and row.get("interactive_ready", True) is True
+                                and isinstance(self.composer(pane, codex=True), ComposerInput)):
+                            load.composer_ready()
         except HerdrFailure as error:
             if codex_switch_terminal and error.code == "wrong_target":
                 raise
@@ -3450,6 +3616,9 @@ class Herdr:
         operation_deadline.check()
         seen_agent = False
         next_observation = time.monotonic()
+        load = _restart_native_load.get()
+        if load is not None:
+            load.submitted()
         try:
             process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                        env=unmarked_environment())
@@ -3478,10 +3647,15 @@ class Herdr:
                     now = time.monotonic()
                     if now < next_observation or now >= deadline:
                         continue
-                    next_observation = now + _STARTUP_QUERY_SECONDS
+                    next_observation = now + (PANE_POLL_SECONDS if load is not None else _STARTUP_QUERY_SECONDS)
                     try:
+                        if load is not None:
+                            report = load.observe(self, pane, kind)
+                            if report.get("agent_status") not in ("exited", "stopped", "dead"):
+                                seen_agent = seen_agent or report.get("agent") == kind
+                                continue
                         observed = self.startup_processes(pane, kind, min(_STARTUP_QUERY_SECONDS, deadline - now)).activity
-                    except (HerdrFailure, subprocess.TimeoutExpired):
+                    except (HerdrFailure, subprocess.TimeoutExpired, TimeoutError):
                         continue
                     seen_agent = seen_agent or isinstance(observed, AgentProcessPresent)
                     if seen_agent and isinstance(observed, PaneAtShell):
@@ -3620,16 +3794,32 @@ class Herdr:
                       *, name: str) -> PromptSubmitOutcome | PromptSubmissionNotRequired:
         """Prove the retained terminal and its native conversation before using it."""
         last = start.reason
+        batch = _restart_startup_batch.get()
+        load = batch.retained_loads.pop((self.session, pane, start.terminal), None) if batch is not None else None
         while time.monotonic() < deadline:
             try:
                 with operation_deadline.within(min(deadline, time.monotonic() + _STARTUP_QUERY_SECONDS)):
-                    forget_pane_evidence(self.session, pane)
-                    self.check_command_target(pane, start.terminal, target=target, codex=kind == "codex")
-                    ready = self.prompt_input_state(pane)
-                    if isinstance(ready, PromptInputReady) and ready.idle:
-                        _ = self.run("agent", "rename", pane, _agent_name(name))
-                        break
-                    last = ready.reason if isinstance(ready, PromptInputNotReady) else "The session is busy"
+                    poll = batch.poll(self) if batch is not None else None
+                    row = (load.observe(self, pane, kind) if load is not None else
+                           poll.panes.get(pane, {}) if poll is not None else {})
+                    if row.get("terminal_id", start.terminal) != start.terminal:
+                        raise HerdrFailure(f"{pane}: the terminal changed", "wrong_target")
+                    status = AgentStatus.decode(row.get("agent_status", "unknown"))
+                    legacy_ready = (pane_session(row) == target
+                                    and (status is AgentStatus.UNKNOWN or row.get("agent") is None))
+                    if poll is None or legacy_ready or (row.get("agent") == kind and status.idle
+                                                       and row.get("interactive_ready", True) is True):
+                        forget_pane_evidence(self.session, pane)
+                        self.check_command_target(pane, start.terminal, target=target, codex=kind == "codex")
+                        ready = self.prompt_input_state(pane)
+                        if isinstance(ready, PromptInputReady) and ready.idle:
+                            if load is not None:
+                                load.composer_ready()
+                            _ = self.run("agent", "rename", pane, _agent_name(name))
+                            break
+                        last = ready.reason if isinstance(ready, PromptInputNotReady) else "The session is busy"
+                    elif poll.failure:
+                        last = poll.failure
             except (HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
                 last = str(error)
                 if isinstance(error, HerdrFailure) and error.code == "wrong_target":
@@ -8108,14 +8298,18 @@ def launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane |
                           retain_start: bool = False,
                           ) -> AgentLaunched:
     """Launch the prepared environment. Use agent for staff lookup and agent_name for the server name."""
-    with reboot_lock():
+    batch = _restart_startup_batch.get()
+    with reboot_lock(), (batch.admit() if batch is not None else nullcontext()) as load:
         environment = {**prepared.env, "PYTHONPATH": startup_pythonpath(prepared.env.get("PYTHONPATH", ""))}
         prepared = replace(prepared, env=environment, unset_environment=prepared.unset_environment - {"PYTHONPATH"})
         if kind == "codex":
             prepared = codex_environment(prepared)
-        return _launch_prepared_agent(name, destination, prepared, kind, agent_arguments, opening, timeout_ms,
-                                      agent=agent, reported_unknown=reported_unknown, agent_name=agent_name,
-                                      codex=codex, client=client, configured=configured, retain_start=retain_start)
+        launched = _launch_prepared_agent(name, destination, prepared, kind, agent_arguments, opening, timeout_ms,
+                                          agent=agent, reported_unknown=reported_unknown, agent_name=agent_name,
+                                          codex=codex, client=client, configured=configured, retain_start=retain_start)
+        if load is not None and isinstance(launched.outcome, RetainedAgentStart):
+            load.batch.retained_loads[name, launched.pane, launched.outcome.terminal] = load
+        return launched
 
 
 def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane | ExistingPane, prepared: PreparedAgentEnvironment,
@@ -8203,6 +8397,9 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
             print(str(error), file=sys.stderr)
             return AgentLaunched("", _without_prompt_transport(opening, launched_at, ClaudeTrustNotWritten(str(error))))
     terminal = ""
+    if (load := _restart_native_load.get()) is not None:
+        load.identity = session_id
+        load.member = member
     if isinstance(destination, ForkTab):
         placed = client.open_tab("", destination.title, str(prepared.directory), prepared.env,
                                  after_pane=destination.source_pane)
