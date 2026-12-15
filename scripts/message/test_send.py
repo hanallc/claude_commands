@@ -4110,6 +4110,20 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             self.assertEqual(send.deliver_kept(member.id), 0)
         self.assertEqual(len(self.relayed), 1)
 
+    def test_a_queued_director_group_preserves_the_authors_native_id(self) -> None:
+        member, _ = self.queue_director_group_for_a_stopped_director()
+        entry, = self.kept_entries(member)
+        self.assertTrue(entry.get("review_batch"))
+
+        with mock.patch.object(review_hold, "start_kept_delivery"):
+            self.assertEqual(send.deliver_kept(member.id), 0)
+
+        message, = self.relayed
+        self.assertTrue(message.review_batch)
+        for text in (send.agent_text(message, via_relay=True), send.delivered_text(message, "fixture")):
+            self.assertIn("\n   Sender native id: session:fixture\n   Original report.", text)
+        self.assertEqual(self.kept_entries(member), [])
+
     def test_a_queued_director_group_waits_while_the_director_is_not_live(self) -> None:
         member, _ = self.queue_director_group_for_a_stopped_director()
         starts: list[staff.StaffId] = []
@@ -6701,13 +6715,30 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(delivered.text.count("First report."), 1)
         self.assertEqual(delivered.text.count("Second report."), 1)
 
-    def test_inline_batch_release_uses_send_py_and_keeps_each_author(self) -> None:
+    def test_inline_batch_release_keeps_the_relay_account_and_each_author(self) -> None:
         at = self.director_batch()
         self.session("producer", "Producer")
         self.staff_rows["producer"] = replace(self.staff_rows["producer"], kind="producer", unit_type=staff.NotUnit())
         people = [replace(self.claude_row(f"{name}-session", name), registry_name=roster.RegistryName(name))
                   for name in ("linus", "brain", "bob")]
         observed = self.recipient_roster(people, [])
+        notes = self.root / "notes"
+        _ = self.enterContext(mock.patch.dict(os.environ, {
+            "AGENT_NOTES_DIR": str(notes), "CLAUDE_CONFIG_DIR": str(self.root / "unnumbered"),
+            "SESSION_TEMP_ROOT": str(self.root / "relay-sessions"),
+        }))
+        _ = write_config_fixture(self.root / "config/accounts.conf", "claude_credit_accounts=none")
+        write_text_atomic(notes / "claude3.md", "---\nlogin: fixture@example.invalid\n---\n")
+        write_text_atomic(self.root / ".claude.json", "{}")
+        self.assertEqual(accounts.setup("claude3"), [])
+        account_dir = accounts.account_dir("claude3")
+        write_text_atomic(account_dir / ".claude.json", '{"oauthAccount":{"emailAddress":"fixture@example.invalid"}}')
+        write_text_atomic(fixture_groups_file(self.root), json.dumps({"units": "claude3"}))
+
+        def launch(message: send.Message, timeout: float, _command: list[str], env: dict[str, str],
+                   _attempt: send.ClaudeDeliveryAttempt) -> send.Result:
+            self.assertEqual(env["CLAUDE_CONFIG_DIR"], str(account_dir))
+            return self.relay(message, timeout)
 
         for recipient in ("recipient", "producer"):
             with self.subTest(recipient=recipient), mock.patch.object(roster, "roster", return_value=observed):
@@ -6719,7 +6750,12 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 self.assertEqual(len(self.relayed), before)
 
                 with (mock.patch.object(staff, "runtime_id", return_value="bob-session"),
-                      mock.patch.object(send, "now", return_value=at + timedelta(minutes=15))):
+                      mock.patch.object(send, "now", return_value=at + timedelta(minutes=15)),
+                      mock.patch.object(send, "relay", new=REAL_RELAY),
+                      mock.patch.object(send, "claude_binary", return_value="/fixture/claude"),
+                      mock.patch.object(models_registry, "claude_model", return_value="fixture"),
+                      mock.patch("scripts.whoami.mac_fallback_token.prepare_child", return_value=False),
+                      mock.patch.object(send, "_bound_relay", new=launch)):
                     saved = self.send_director("Report from bob.", "--from", "bob", recipient=recipient)
                 self.assertEqual(saved.outcome, "kept", saved.detail)
 

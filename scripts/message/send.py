@@ -596,6 +596,11 @@ class RuntimeSender:
 
 
 @dataclass(frozen=True)
+class BatchSender:
+    """Use the process identity only to select the relay account."""
+
+
+@dataclass(frozen=True)
 class NoStaffSender:
     """No staff row identifies the sender."""
 
@@ -889,6 +894,7 @@ class Message:
     review_ask: str = ""
     review_queue_recipient: str = ""
     relay_membership: staff.StaffSnapshot | None = field(default=None, compare=False, repr=False)
+    relay_sender_stamp: SenderStamp | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if not self.shown_sender:
@@ -1412,7 +1418,7 @@ class Options(NamedTuple):
     human: bool = False
     no_accounting: bool = False
     report_recipient: bool = False
-    sender_origin: RuntimeSender | ForwardedSender | UnavailableSender = RuntimeSender()
+    sender_origin: RuntimeSender | ForwardedSender | BatchSender = RuntimeSender()
     due: str = ""
     reference: push_reference.PushReference = push_reference.NO_REFERENCE
 
@@ -1431,6 +1437,7 @@ class Options(NamedTuple):
     owner_generation: int = 0
     delivery_id: str = ""
     broadcast_retry: bool = False
+    kept_review_batch: bool = False
 
     @property
     def to(self) -> str:
@@ -5965,7 +5972,7 @@ def _relay_account(message: Message) -> accounts.ClaudeLaunchAccount | accounts.
     membership = message.relay_membership
     if membership is None and message.message_kind is review_hold.SessionMessageKind.USER_ANNOUNCEMENT:
         membership = staff.StaffSnapshot(())
-    member = _relay_sender_row(message.stamp, membership)
+    member = _relay_sender_row(message.relay_sender_stamp or message.stamp, membership)
     if isinstance(member, NoStaffSender):
         return accounts.account_for_unscoped_launch(os.environ)
 
@@ -7105,7 +7112,7 @@ def parse(argv: list[str]) -> Options:
     get = {name: attr(args, name) for name in Options._fields
            if name not in {"action", "selection", "scope", "values", "commands", "shown_sender", "sender_origin",
                            "reference", "recipient_identity", "silence_policy", "producer_release", "director_release",
-                           "acceptance", "owner_generation", "delivery_id"}}
+                           "acceptance", "owner_generation", "delivery_id", "kept_review_batch"}}
     recipient_key = optional_str(attr(args, "recipient_key"))
     options = Options(selection=selection, sender=optional_str(get["sender"]), summary=optional_str(get["summary"]),
                       key=optional_str(get["key"]), repeat_minutes=optional_float(get["repeat_minutes"]),
@@ -8822,7 +8829,7 @@ def deliver_director_batch(mailbox: ConversationRecipient, receipt: str, text: s
     options = Options(RosterLookup(mailbox.address), "send.py", "Grouped messages", receipt, None,
                       LocalOnly(), timeout, "note", NoUserRecipient(), text,
                       None, once_per_key=True, review_delivery=True, director_release=target,
-                      sender_origin=UnavailableSender())
+                      sender_origin=BatchSender())
     with operation_deadline.within(time.monotonic() + timeout):
         return send(options)
 
@@ -9589,7 +9596,8 @@ def _send_kept(entry: QueuedMessage, receipt: str) -> Result:
     except ValueError:
         stamp = UnavailableSender()
     return send(options._replace(sender_origin=ForwardedSender(stamp),
-                                 shown_sender=ShownSender(entry.get("shown_sender", entry["from"]))))
+                                 shown_sender=ShownSender(entry.get("shown_sender", entry["from"])),
+                                 kept_review_batch=entry.get("review_batch", False)))
 
 
 def urgent_joins_group(key: review_hold.BatchRecipientKey) -> bool:
@@ -9634,7 +9642,7 @@ def release_reserved_batch(key: review_hold.BatchRecipientKey, selection: Recipi
     try:
         options = Options(selection, "send.py", summary, batch.receipt, None, LocalOnly(), delivery_timeout(),
                           "note", NoUserRecipient(), body, None, once_per_key=True, review_delivery=True,
-                          sender_origin=UnavailableSender(),
+                          sender_origin=BatchSender(),
                           producer_release=LegacyReviewDelivery(batch, key) if legacy else batch)
         result = send(options)
         confirmed = result.outcome in ("sent", "kept", "queued") or (
@@ -9858,10 +9866,9 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
         membership = replace(membership, running_sessions=frozenset(record["sessionId"] for record in running))
     records = [record for record in running if sessions.messaging_socket_exists(record)]
     origin = options.sender_origin
-    if isinstance(origin, RuntimeSender):
-        stamp = sender_stamp()
-    else:
-        stamp = origin.stamp if isinstance(origin, ForwardedSender) else origin
+    source_stamp = origin.stamp if isinstance(origin, ForwardedSender) else sender_stamp()
+    batch_sender = isinstance(origin, BatchSender)
+    stamp = UnavailableSender() if batch_sender else source_stamp
     fixed = isinstance(options.selection, FixedStaffLookup)
     native = isinstance(owner, UnqualifiedStaffLookup) and not fixed and target.startswith("session:")
     local_recipient = ""
@@ -9968,11 +9975,12 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
     batch_delivery = isinstance(producer_release, review_hold.ReservedMessageBatch)
     message = Message(destination, sender, summary, text, key, display, options.human, stamp,
                       review_delivery=options.review_delivery, sent_header=sent_line(started),
-                      review_batch=batch_delivery or options.director_release and claude_route,
+                      review_batch=options.kept_review_batch or batch_delivery or options.director_release and claude_route,
                       urgent=(options.urgent and (claude_route or claude_worker)
                               or isinstance(producer_release, review_hold.ReservedMessageBatch) and bool(producer_release.urgent_id)),
                       once_per_key=options.once_per_key, message_kind=options.message_kind,
-                      acceptance=options.acceptance, review_ask=options.review_ask)
+                      acceptance=options.acceptance, review_ask=options.review_ask,
+                      relay_sender_stamp=source_stamp if batch_sender else None)
     if claude_route and fixed:
         assert isinstance(mailbox, StaffClaudeRecipient)
         plan = _claude_delivery_plan(message, mailbox, registry, running)
