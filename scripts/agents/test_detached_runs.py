@@ -130,6 +130,12 @@ def stub_fixture_deferred_delivery() -> Generator[None]:
         yield
 
 
+def finish_fixture_start_cleanup(runs: Path, reaped: detached_runs.OrphanReapResult, log: Path | None,
+                                 _source: Path) -> None:
+    """Run cleanup with the fixture's sender and pane mocks."""
+    detached_runs._finish_start_cleanup(runs, reaped, prune=log is not None)  # pyright: ignore[reportPrivateUsage]
+
+
 def append_transcript_message(path: Path, role: str, content: str, *, sidechain: bool = False) -> None:
     entry: dict[str, object] = {"type": role, "message": {"role": role, "content": content}}
     if sidechain:
@@ -202,6 +208,8 @@ class DetachedRunsTests(unittest.TestCase):
         _ = self.stack.enter_context(patch.object(detached_runs, "deliver_in_fresh_process",
                                                  side_effect=deliver_in_fixture))
         self.stack.enter_context(stub_fixture_deferred_delivery())
+        _ = self.stack.enter_context(patch.object(detached_runs, "_launch_start_cleanup",
+                                                 side_effect=finish_fixture_start_cleanup))
 
     def record_worker(self, name: str, thread_id: str) -> staff.StaffRow:
         codex_home = self.root / "codex-home"
@@ -4021,6 +4029,8 @@ class PaneRunDeliveryTests(unittest.TestCase):
     def setUp(self) -> None:
         self.fixture = set_up_fixture(self.addCleanup, pane_support.WorkerPaneTests())
         self.enterContext(stub_fixture_deferred_delivery())
+        _ = self.enterContext(patch.object(detached_runs, "_launch_start_cleanup",
+                                           side_effect=finish_fixture_start_cleanup))
         self.inputs = []
         self.notices = []
         self.defer_transcript = False
@@ -10191,10 +10201,16 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
         with (patch.dict(os.environ, {"CODEX_THREAD_ID": row.current_session}),
               patch.object(treekey, "tree_key", return_value="private-tree"),
               patch.object(subprocess, "Popen", return_value=SimpleNamespace(pid=0, wait=lambda: 0)),
+              patch.object(detached_runs, "_launch_start_cleanup") as launch_cleanup,
               patch.object(self.fixture.world, "readiness", side_effect=readiness),
               patch.object(self.fixture.world, "wait_for_prompt_input", return_value=herdr.PromptInputTimedOut()) as wait,
               contextlib.redirect_stdout(output)):
             self.assertEqual(detached_runs.main(["start", "--", "new-check"]), 0)
+            self.assertEqual(published, [])
+            launch_cleanup.assert_called_once()
+            cleanup_args = cast(tuple[Path, detached_runs.OrphanReapResult, Path | None, Path],
+                                launch_cleanup.call_args.args)
+            finish_fixture_start_cleanup(*cleanup_args)
         wait.assert_not_called()
         self.assertEqual(published, [True])
         self.assertEqual(self.inputs, [])
