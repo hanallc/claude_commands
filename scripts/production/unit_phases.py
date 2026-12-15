@@ -17,6 +17,7 @@ from scripts.direct import pass_record as pass_recorder
 
 import hashlib
 import json
+import math
 import sys
 import subprocess
 import re
@@ -50,6 +51,7 @@ from scripts.production.stall_watch_config import stall_watch_state_dir
 from scripts.production import unit_queue, waits_on
 from scripts.lib import unit_runs
 from scripts.whoami import quota_state
+from scripts.worktree.worktree_records import resolve_saved_path
 
 
 def single_spaced(text: str) -> str:
@@ -1876,12 +1878,39 @@ def send_anomalies(lines: tuple[str, ...]) -> None:
 
 def orphan_checkpoint_lines(checkpoints: Sequence[checkpoint_store.Checkpoint], snapshot: staff.StaffSnapshot,
                             *, now: float, zone: ZoneInfo) -> list[str]:
-    lines: list[str] = []
+    unassigned: list[tuple[checkpoint_store.Checkpoint, str]] = []
     for checkpoint in checkpoints:
         member = snapshot.by_id(staff.StaffId(checkpoint.unit_id))
-        if stranded_checkpoints.checkpoint_showrunner(member, snapshot) is not None:
+        if stranded_checkpoints.checkpoint_showrunner(member, snapshot) is None:
+            unassigned.append((checkpoint, member.name if member is not None else checkpoint.unit_id))
+    if not unassigned:
+        return []
+    try:
+        stall_minutes = conf.read("showrunners").number("stall_minutes")
+        overdue = [(checkpoint, name) for checkpoint, name in unassigned
+                   if stranded_checkpoints.overdue(checkpoint, now, stall_minutes)]
+        if not overdue:
+            return []
+        line = stranded_checkpoints.merge_rows()
+    except (*checkpoint_store.CHECKPOINT_ERRORS, TypeError) as error:
+        session_staff.report_anomaly(f"checkpoint merge evidence: {error}")
+        return []
+    if line.rows is None or line.unknown_land:
+        return []
+    evidence = stranded_checkpoints.MergeEvidence(
+        line.rows, line.deferred_repositories,
+        lambda name: resolve_saved_path(read_production(name, record=snapshot).checkout), session_staff.report_anomaly)
+    lines: list[str] = []
+    for checkpoint, name in overdue:
+        try:
+            repository = resolve_saved_path(checkpoint.repository)
+            if evidence.deferred(repository, math.inf) or evidence.carried(repository, checkpoint.commit, math.inf):
+                continue
+        except stranded_checkpoints.CheckpointScopeUnavailable:
+            return []
+        except (*checkpoint_store.CHECKPOINT_ERRORS, RuntimeError, TypeError) as error:
+            session_staff.report_anomaly(f"{name} phase {checkpoint.phase}: {error}")
             continue
-        name = member.name if member is not None else checkpoint.unit_id
         when = event_time({"timestamp_epoch": checkpoint.time}, now=now, zone=zone)
         reported = event_time({"timestamp_epoch": checkpoint.reported}, now=now, zone=zone)
         status = f"reported {reported}" if checkpoint.reported is not None else "report pending"

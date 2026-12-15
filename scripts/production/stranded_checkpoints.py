@@ -9,17 +9,27 @@ try:
 except FileNotFoundError:
     pass
 
+import math
 import re
 import subprocess
 import sys
 import time
+from collections import defaultdict
+from collections.abc import Callable
 from pathlib import Path
-from typing import NamedTuple, cast
+from typing import NamedTuple, cast, final
 from urllib.parse import unquote, urlsplit
 
+from scripts.agents.remote import local_machine
 from scripts.buildlog.repository import remote_identity
+from scripts.lib.main_push_lock import MERGE_LOCK_PREFIX
+from scripts.lib.process_start import Started, process_start
+from scripts.lib.process_stat import PROC_ROOT
 from scripts.production import checkpoint_store, land_queue, land_runs, staff
+from scripts.production.production_doc import Refusal as ProductionRefusal
 from scripts.production.stall_watch_config import stall_watch_state_dir
+from scripts.worktree.worktree_records import Refused as WorktreeRefused
+from scripts.worktree.worktree_records import worktree_branches
 
 MERGE_TIP = re.compile(r"[0-9a-f]{7,64}")
 
@@ -34,7 +44,7 @@ def time_left(deadline: float) -> float:
 def _git(repository: Path, args: list[str], deadline: float, *, stdin: str = "",
          allowed: tuple[int, ...] = (0,)) -> subprocess.CompletedProcess[str]:
     result = subprocess.run(["git", "-C", str(repository), *args], input=stdin, capture_output=True,
-                            text=True, check=False, timeout=time_left(deadline))
+                            text=True, check=False, timeout=None if deadline == math.inf else time_left(deadline))
     if result.returncode not in allowed:
         raise ValueError(result.stderr.strip() or f"Git {args[0]} exited with status {result.returncode}")
     return result
@@ -44,11 +54,13 @@ def refresh_main(repository: Path, deadline: float) -> None:
     _ = _git(repository, ["fetch", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main"], deadline)
 
 
-def known_tips(repository: Path, tips: tuple[str, ...], deadline: float) -> tuple[str, ...]:
+def known_tips(repository: Path, tips: tuple[str, ...], deadline: float, *, strict: bool = False) -> tuple[str, ...]:
     if not tips:
         return ()
     result = _git(repository, ["cat-file", "--batch-check=%(objectname) %(objecttype)"], deadline,
                   stdin="\n".join(tips) + "\n")
+    if strict and result.stderr:
+        raise ValueError(result.stderr.strip())
     known: list[str] = []
     for tip, line in zip(tips, result.stdout.splitlines(), strict=True):
         if line == f"{tip} missing":
@@ -74,6 +86,7 @@ class MergeLine(NamedTuple):
     rows: list[MergeRow] | None
     unknown_land: bool = False
     problem: str = ""
+    deferred_repositories: tuple[Path, ...] = ()
 
 
 def _queue_row(value: object, index: int) -> MergeRow:
@@ -107,6 +120,25 @@ def _queue_row(value: object, index: int) -> MergeRow:
     return MergeRow(destination, tuple(sorted(tips)), problem)
 
 
+def active_land_repository(land: land_runs.LandRecord) -> Path | None:
+    """Read the Git directory of the merge lock held by this land."""
+    pid = land["pid"]
+    repositories: set[Path] = set()
+    try:
+        for descriptor in (PROC_ROOT / str(pid) / "fd").iterdir():
+            try:
+                path = descriptor.readlink()
+            except FileNotFoundError:
+                continue
+            if path.is_absolute() and path.name.startswith(MERGE_LOCK_PREFIX) and path.suffix == ".lock":
+                repositories.add(path.parent)
+    except OSError:
+        return None
+    if len(repositories) == 1 and process_start(pid) == Started(land["start"]):
+        return next(iter(repositories))
+    return None
+
+
 def merge_rows() -> MergeLine:
     """Read the merge line before the watcher fetches main."""
     from scripts.production import merge_group_record
@@ -125,18 +157,22 @@ def merge_rows() -> MergeLine:
         rows = []
         problem = str(error)
     evidence: list[MergeRow] = []
+    deferred: set[Path] = set()
     for running in land_runs.running_land_records():
-        if not (group := running.get("group_id")):
+        destination = ""
+        if group := running.get("group_id"):
+            try:
+                destination = merge_group_record.load(group).pinned.production
+            except (*checkpoint_store.CHECKPOINT_ERRORS, TypeError):
+                pass
+        if destination:
+            evidence.append(_queue_row({"destination": destination, "commits": running["commits"]}, len(evidence) + 1))
+        elif (repository := active_land_repository(running)) is not None:
+            deferred.add(repository)
+        else:
             return MergeLine([], unknown_land=True)
-        try:
-            destination = merge_group_record.load(group).pinned.production
-        except (*checkpoint_store.CHECKPOINT_ERRORS, TypeError):
-            return MergeLine([], unknown_land=True)
-        if not destination:
-            return MergeLine([], unknown_land=True)
-        evidence.append(_queue_row({"destination": destination, "commits": running["commits"]}, len(evidence) + 1))
     evidence.extend(_queue_row(row, index) for index, row in enumerate(rows, len(evidence) + 1))
-    return MergeLine(evidence if not problem else None, problem=problem)
+    return MergeLine(evidence if not problem else None, problem=problem, deferred_repositories=tuple(sorted(deferred)))
 
 
 class Repository(NamedTuple):
@@ -146,18 +182,115 @@ class Repository(NamedTuple):
 
 def repository_identity(path: Path, deadline: float) -> Repository:
     common = _git(path, ["rev-parse", "--path-format=absolute", "--git-common-dir"], deadline)
+    common_dir = Path(common.stdout.strip()).resolve()
     origin = _git(path, ["remote", "get-url", "origin"], deadline, allowed=(0, 2)).stdout.strip()
     if origin.startswith("file://"):
         origin = unquote(urlsplit(origin).path)
     if origin and ":" not in origin:
-        origin = str((path / origin).resolve())
+        checkout = common_dir.parent if common_dir.name == ".git" and path.resolve() == common_dir else path
+        origin = str((checkout / origin).resolve())
     elif origin:
         origin = remote_identity(origin, str(path))
-    return Repository(Path(common.stdout.strip()).resolve(), origin)
+    return Repository(common_dir, origin)
 
 
 def same_repository(left: Repository, right: Repository) -> bool:
     return left.common_dir == right.common_dir or bool(left.origin and left.origin == right.origin)
+
+
+def overdue(checkpoint: checkpoint_store.Checkpoint, now: float, stall_minutes: float) -> bool:
+    return now - checkpoint.time > stall_minutes * 60
+
+
+class CheckpointScopeUnavailable(ValueError):
+    """A merge row may affect any checkpoint repository."""
+
+
+@final
+class MergeEvidence:
+    def __init__(self, rows: list[MergeRow], deferred_repositories: tuple[Path, ...],
+                 checkout: Callable[[str], Path], diagnostic: Callable[[str], None]) -> None:
+        self.rows = rows
+        self.deferred_repositories = deferred_repositories
+        self.checkout = checkout
+        self.diagnostic = diagnostic
+        self.exact_tips = {tip for row in rows for tip in row.tips}
+        self.destinations: dict[str, Path | None] = {}
+        self.identities: dict[Path, Repository | None] = {}
+
+    def identity(self, path: Path, deadline: float) -> Repository | None:
+        if path not in self.identities:
+            try:
+                self.identities[path] = repository_identity(path, deadline)
+            except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
+                self.identities[path] = None
+                self.diagnostic(f"{path}: {error}")
+        return self.identities[path]
+
+    def deferred(self, repo: Path, deadline: float) -> bool:
+        if not self.deferred_repositories:
+            return False
+        source = self.identity(repo, deadline)
+        if source is None:
+            raise ValueError(f"{repo}: the repository identity is unavailable")
+        for path in self.deferred_repositories:
+            destination = self.identity(path, deadline)
+            if destination is None:
+                raise CheckpointScopeUnavailable(f"{path}: the active land repository is unavailable")
+            if same_repository(source, destination):
+                return True
+        return False
+
+    def carried(self, repo: Path, commit: str, deadline: float, *, on_main: bool = False) -> bool:
+        if not on_main and commit in self.exact_tips:
+            return True
+        scoped: list[tuple[MergeRow, Path | None, tuple[str, ...]]] = []
+        for row in self.rows:
+            if row.destination:
+                if row.destination not in self.destinations:
+                    try:
+                        self.destinations[row.destination] = self.checkout(row.destination)
+                    except (ProductionRefusal, staff.StaffRefused, OSError, ValueError,
+                            RuntimeError, subprocess.TimeoutExpired) as error:
+                        self.destinations[row.destination] = None
+                        self.diagnostic(f"{row.destination}: {error}")
+                destination = self.destinations[row.destination]
+                if destination is None or self.identity(destination, deadline) is None:
+                    raise CheckpointScopeUnavailable(f"{row.destination}: the merge destination is unavailable")
+                scoped.append((row, destination, ()))
+            else:
+                try:
+                    known = known_tips(repo, row.tips, deadline)
+                except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
+                    raise CheckpointScopeUnavailable(str(error)) from error
+                if not known or len(known) != len(row.tips):
+                    raise CheckpointScopeUnavailable(row.problem or "the merge row has no destination and its tips are unavailable")
+                scoped.append((row, None, known))
+        if on_main:
+            return False
+
+        carried = False
+        for row, destination, known in scoped:
+            if destination is not None:
+                source = self.identity(repo, deadline)
+                target_repository = self.identities[destination]
+                assert target_repository is not None
+                if source is None:
+                    raise ValueError(f"{repo}: the repository identity is unavailable")
+                if not same_repository(source, target_repository):
+                    continue
+                known = known_tips(repo, row.tips, deadline)
+            if row.problem:
+                raise ValueError(row.problem)
+            target = repo
+            if destination is not None and len(known) != len(row.tips):
+                target = destination
+                known = known_tips(target, row.tips, deadline)
+                if len(known) != len(row.tips) or not known_tips(target, (commit,), deadline):
+                    raise ValueError(f"{row.destination}: the merge ancestry is unavailable")
+            if any(contains(target, commit, tip, deadline) for tip in known):
+                carried = True
+        return carried
 
 
 def checkpoint_showrunner(unit: staff.StaffRow | None, members: staff.StaffSnapshot) -> staff.StaffRow | None:
@@ -167,19 +300,70 @@ def checkpoint_showrunner(unit: staff.StaffRow | None, members: staff.StaffSnaps
     return parent if parent in staff.active(members, "showrunner") else None
 
 
+def seed_commits(repository: Path, commits: set[str], active_paths: set[Path]) -> set[str]:
+    # A relative origin URL uses the checkout folder.
+    checkout = repository.parent if repository.name == ".git" else repository
+    origin = _git(checkout, ["remote", "get-url", "origin"], math.inf, allowed=(0, 2)).returncode == 0
+    origin_refs = "refs/remotes/origin/"
+    heads = "refs/heads/"
+    if origin:
+        _ = _git(checkout, ["fetch", "--atomic", "--prune", "--no-tags", "--no-auto-maintenance",
+                            "--no-recurse-submodules", "--no-write-fetch-head", "--refmap=",
+                            "origin", f"+{heads}*:{origin_refs}*"], math.inf)
+    main = (origin_refs if origin else heads) + "main"
+    local_refs: set[str] = set()
+    if active_paths:
+        local_refs = {heads + branch for path, branch in worktree_branches(checkout).items()
+                      if path in active_paths and path.is_dir()}
+    live: set[str] = set()
+    for commit in known_tips(checkout, tuple(sorted(commits)), math.inf, strict=True):
+        result = _git(checkout, ["for-each-ref", "--contains", commit, "--format=%(refname) %(symref)",
+                                 heads, origin_refs], math.inf)
+        if result.stderr:
+            raise ValueError(result.stderr.strip())
+        refs = {line.removesuffix(" ") for line in result.stdout.splitlines() if line.endswith(" ")}
+        if main not in refs and (refs & local_refs or (origin and any(ref.startswith(origin_refs) for ref in refs))):
+            live.add(commit)
+    return live
+
+
 def seed(state_dir: Path) -> int:
-    """Create missing files for checkpoints that the local histories still record."""
-    records, problems = checkpoint_store.history_checkpoints()
+    """Create missing files for checkpoints that a live branch holds outside main."""
+    records, problems, skipped = checkpoint_store.history_checkpoints()
     for problem in problems:
         print(f"checkpoint seed: {problem}", file=sys.stderr)
     failed = bool(problems)
-    created = 0
+    repositories: dict[Path, list[checkpoint_store.Checkpoint]] = defaultdict(list)
     for record in records:
+        repositories[record.repository].append(record)
+    active_paths: set[Path] = set()
+    if repositories:
         try:
-            created += checkpoint_store.save(state_dir, record, only_if_absent=True)
-        except checkpoint_store.CHECKPOINT_ERRORS as error:
-            print(f"checkpoint seed: {record.unit_id} phase {record.phase}: {error}", file=sys.stderr)
+            machine = local_machine()
+            active_paths = {row.worktree.path.resolve() for row in staff.active(staff.snapshot(), "unit")
+                            if isinstance(row.worktree, staff.PresentWorktree)
+                            and staff.same_worktree_host(row.worktree.machine, machine)}
+        except (*checkpoint_store.CHECKPOINT_ERRORS, staff.StaffRefused, RuntimeError) as error:
+            print(f"checkpoint seed: {error}", file=sys.stderr)
             failed = True
+    created = 0
+    for repository, candidates in repositories.items():
+        try:
+            eligible = seed_commits(repository, {record.commit for record in candidates}, active_paths)
+        except (*checkpoint_store.CHECKPOINT_ERRORS, WorktreeRefused, RuntimeError) as error:
+            print(f"checkpoint seed: {repository}: {error}", file=sys.stderr)
+            failed = True
+            continue
+        for record in candidates:
+            if record.commit not in eligible:
+                continue
+            try:
+                created += checkpoint_store.save(state_dir, record, only_if_absent=True)
+            except checkpoint_store.CHECKPOINT_ERRORS as error:
+                print(f"checkpoint seed: {record.unit_id} phase {record.phase}: {error}", file=sys.stderr)
+                failed = True
+    if skipped:
+        print(f"Skipped {skipped} checkpoints of finished runs.")
     print(f"Created {created} checkpoint files.")
     return int(failed)
 

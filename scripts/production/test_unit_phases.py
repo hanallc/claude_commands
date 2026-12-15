@@ -1329,16 +1329,29 @@ class UnitPhasesTests(unittest.TestCase):
                          ["Checkpoint bbbbbbbbb at 17:55; not in sdlc's merge line"])
         self.assertEqual({path: path.read_bytes() for path in state.rglob("*.json")}, before)
 
-    def test_board_lists_checkpoints_without_a_unit_showrunner(self) -> None:
+    def test_board_lists_only_overdue_checkpoints_outside_the_merge_line(self) -> None:
         member = self.member("devtools")
         snapshot = staff.StaffSnapshot((member,))
         now = datetime(2026, 11, 15, 18, tzinfo=UTC).timestamp()
-        pending = checkpoint_store.Checkpoint(member.id, "6", "a" * 40, now - 600, self.root, "first")
-        reported = pending._replace(phase="7", commit="b" * 40, event_id="second", reported=now - 120)
-        self.assertEqual(unit_phases.orphan_checkpoint_lines([pending, reported], snapshot,
-                                                            now=now, zone=ZoneInfo("UTC")), [
-            "devtools phase 6: checkpoint aaaaaaaaa at 17:50; report pending",
-            "devtools phase 7: checkpoint bbbbbbbbb at 17:50; reported 17:58",
+        base = self.repository()
+        carried = commit_repository(self.root, "Carried checkpoint", allow_empty=True)
+        tip = commit_repository(self.root, "Merge line tip", allow_empty=True)
+        _ = self.git("switch", "-qc", "separate-checkpoint", base)
+        commit = commit_repository(self.root, "Separate checkpoint", allow_empty=True)
+        pending = checkpoint_store.Checkpoint(member.id, "6", commit, now - 600, self.root, "first")
+        reported = pending._replace(phase="7", event_id="second", reported=now - 120)
+        fresh = pending._replace(phase="8", time=now - 300, event_id="fresh")
+        queued = pending._replace(phase="9", commit=carried, event_id="queued")
+        gate = self.root / "gate"
+        gate.mkdir()
+        _ = (gate / "land_queue.json").write_text(json.dumps([{"commits": [tip]}]))
+        with (patch.dict(os.environ, {"GATE_STATE_DIR": str(gate)}),
+              patch.object(conf, "read", return_value=Mock(number=Mock(return_value=5)))):
+            lines = unit_phases.orphan_checkpoint_lines([fresh, queued, pending, reported], snapshot,
+                                                       now=now, zone=ZoneInfo("UTC"))
+        self.assertEqual(lines, [
+            f"devtools phase 6: checkpoint {commit[:9]} at 17:50; report pending",
+            f"devtools phase 7: checkpoint {commit[:9]} at 17:50; reported 17:58",
         ])
 
     def test_finished_checkpoints_remain_visible_until_they_merge(self) -> None:

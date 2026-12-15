@@ -3070,6 +3070,43 @@ print('two homes isolated; recorder lock retained; caller restored')
         self.assertEqual(checkpoint_store.read_all(directory), ([saved], []))
         self.assertEqual(len(self.phase_events(run.name, "checkpoint")), 1)
 
+    def test_legacy_checkpoint_repeat_and_seed_verify_the_phase_checkout(self) -> None:
+        run = self.covered_wait_phase("legacy-phase-checkpoint", unit_owned=True)
+        checkout = self.root / "phase-checkout"
+        _ = subprocess.run(["git", "init", "-qb", "main", str(checkout)], check=True, capture_output=True)
+        baseline = commit_repository(checkout, "Phase baseline", allow_empty=True)
+        for args in (("switch", "-qc", "phase"), ("remote", "add", "origin", ".")):
+            _ = subprocess.run(["git", "-C", str(checkout), *args], check=True, capture_output=True)
+        commit = commit_repository(checkout, "Phase checkpoint", allow_empty=True)
+        phase = phase_reservation.phase_directory(run, "6")
+        phase.mkdir(parents=True, exist_ok=True)
+        _ = (phase / phase_reservation.WORKTREE_FILE).write_text(f"{checkout}\n")
+        _ = (phase / phase_reservation.BASELINE_FILE).write_text(f"{baseline}\n")
+        args = ("checkpoint", "--session-dir", str(run), "--phase", "6", "--commit", commit)
+        event_id = self.run_command(*args, at=1020)
+        directory = self.root / "stall-watch"
+        saved, = checkpoint_store.read_all(directory)[0]
+        self.assertEqual(saved.repository, checkout / ".git")
+        wrong = saved._replace(repository=self.working_dir / ".git", seen_tick=16)
+        self.assertTrue(checkpoint_store.update(directory, saved, wrong))
+        events = self.read_events(run.name)
+        event, = (row for row in events if row.get("event_id") == event_id)
+        del event["checkpoint_repository"]
+        del event["session_dir"]
+        event["working_dir"] = str(self.working_dir)
+        ledger = self.history_dir / "runs" / f"{run.name}.jsonl"
+        _ = ledger.write_text("".join(json.dumps(row) + "\n" for row in events))
+
+        self.assertEqual(self.run_command(*args, at=1030), event_id)
+        restored = saved._replace(seen_tick=16)
+        self.assertEqual(checkpoint_store.read_all(directory), ([restored], []))
+        self.assertTrue(checkpoint_store.update(directory, restored, None))
+        with (patch.dict(os.environ, {"UNIT_HISTORY_DIR": str(self.history_dir)}),
+              patch.object(unit_runs, "run_roots", return_value=(run.parent,)), redirect_stdout(io.StringIO())):
+            self.assertEqual(stranded_checkpoints.seed(directory), 0)
+        self.assertEqual(checkpoint_store.read_all(directory), ([saved], []))
+        self.assertEqual(len(self.phase_events(run.name, "checkpoint")), 1)
+
     def test_checkpoint_checks_a_moved_working_dir_in_its_current_folder(self) -> None:
         session = self.start_run("moved-checkpoint", 1000, unit_owned=True)
         self.start_numbered_phase(session, "6", 1010)

@@ -5,50 +5,149 @@ from __future__ import annotations
 import io
 import json
 import os
-from contextlib import redirect_stdout
+import shutil
+import subprocess
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from typing import cast
 from unittest.mock import patch
 
+from scripts.agents.remote import local_machine
 from scripts.lib import unit_runs
+from scripts.lib.git_test_support import commit_repository
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import checkpoint_store, staff, stranded_checkpoints
 from scripts.production.staff_test_support import StaffTestCase
 
 
 class StrandedCheckpointTests(StaffTestCase):
+    def git(self, repository: Path, *args: str) -> None:
+        _ = subprocess.run(["git", "-C", str(repository), *args], capture_output=True, check=True,
+                           timeout=TEST_HANG_GUARD_SECS)
+
+    def history(self, name: str, unit: str, *events: dict[str, object]) -> Path:
+        runs = self.root / "history" / "runs"
+        runs.mkdir(parents=True, exist_ok=True)
+        start = {"event_type": "run_started", unit_runs.OWNER_FIELD: unit}
+        path = runs / f"{name}.jsonl"
+        _ = path.write_text("".join(json.dumps(row) + "\n" for row in (start, *events)))
+        return path
+
+    def event(self, phase: str, commit: str, at: int, event_id: str, repo: Path | None = None) -> dict[str, object]:
+        event: dict[str, object] = {"event_type": "checkpoint", "phase_id": phase, "checkpoint_commit": commit,
+                                    "timestamp_epoch": at, "event_id": event_id}
+        if repo is not None:
+            event["checkpoint_repository"] = str(repo)
+        return event
+
+    def seed(self, state: Path) -> tuple[int, str, str]:
+        output, errors = io.StringIO(), io.StringIO()
+        with (patch.dict(os.environ, {"UNIT_HISTORY_DIR": str(self.root / "history")}),
+              redirect_stdout(output), redirect_stderr(errors)):
+            status = stranded_checkpoints.seed(state)
+        return status, output.getvalue(), errors.getvalue()
+
     def test_seed_creates_only_absent_files_from_local_histories(self) -> None:
         state = self.root / "stall-watch"
-        history = self.root / "history"
-        runs = history / "runs"
-        runs.mkdir(parents=True)
-        repo = self.root / "recorded-repository"
+        checkout = self.root / "recorded-repository"
+        self.git(self.root, "init", "-qb", "main", str(checkout))
+        _ = commit_repository(checkout, "Main", allow_empty=True)
+        self.git(checkout, "switch", "-qc", "work")
+        self.git(checkout, "remote", "add", "origin", ".")
+        repo = checkout / ".git"
         unit = "local-unit"
-        commit = "1" * 40
+        commit, second, voided, dropped = (commit_repository(checkout, title, allow_empty=True)
+                                           for title in ("First", "Second", "Voided", "Dropped"))
         checkpoint = checkpoint_store.Checkpoint(unit, "6", commit, 100, repo, "first", reported=250)
         self.assertTrue(checkpoint_store.save(state, checkpoint))
         kept = checkpoint_store.checkpoint_path(state, unit, "6", commit)
         old_content = kept.read_bytes()
         old_mtime = kept.stat().st_mtime_ns
 
-        def event(phase: str, hash_digit: str, at: int, event_id: str) -> dict[str, object]:
-            return {"event_type": "checkpoint", "phase_id": phase, "checkpoint_commit": hash_digit * 40,
-                    "timestamp_epoch": at, "event_id": event_id, "checkpoint_repository": str(repo)}
-
-        start = {"event_type": "run_started", unit_runs.OWNER_FIELD: unit}
-        events = [start, event("6", "1", 100, "first"), event("6", "2", 110, "second"),
-                  event("6", "3", 120, "voided"),
-                  {"event_type": "checkpoint_voided", "voided_event_id": "voided"},
-                  event("8", "4", 130, "dropped")]
-        _ = (runs / "one.jsonl").write_text("".join(json.dumps(row) + "\n" for row in events))
-        later = [start, {"event_type": "phase_dropped", "phase_id": "8", "timestamp_epoch": 140}]
-        _ = (runs / "two.jsonl").write_text("".join(json.dumps(row) + "\n" for row in later))
-        with (patch.dict(os.environ, {"UNIT_HISTORY_DIR": str(history)}),
-              patch.object(staff, "snapshot", side_effect=AssertionError("read staff")),
-              patch.object(stranded_checkpoints, "refresh_main", side_effect=AssertionError("fetched main"))):
-            for expected in ("Created 1 checkpoint files.", "Created 0 checkpoint files."):
-                output = io.StringIO()
-                with redirect_stdout(output):
-                    self.assertEqual(stranded_checkpoints.seed(state), 0)
-                self.assertEqual(output.getvalue().strip(), expected)
+        _ = self.history("one", unit, self.event("6", commit, 100, "first", repo),
+                         self.event("6", second, 110, "second", repo), self.event("6", voided, 120, "voided", repo),
+                         {"event_type": "checkpoint_voided", "voided_event_id": "voided"},
+                         self.event("8", dropped, 130, "dropped", repo))
+        _ = self.history("two", unit, {"event_type": "phase_dropped", "phase_id": "8", "timestamp_epoch": 140})
+        with staff.supplied_snapshot(staff.StaffSnapshot(())):
+            self.assertEqual(self.seed(state), (0, "Created 1 checkpoint files.\n", ""))
+            self.assertEqual(self.seed(state), (0, "Created 0 checkpoint files.\n", ""))
         records, problems = checkpoint_store.read_all(state)
         self.assertEqual(problems, [])
-        self.assertCountEqual(records, [checkpoint, checkpoint_store.Checkpoint(unit, "6", "2" * 40, 110, repo, "second")])
+        self.assertCountEqual(records, [checkpoint, checkpoint_store.Checkpoint(unit, "6", second, 110, repo, "second")])
         self.assertEqual((kept.read_bytes(), kept.stat().st_mtime_ns), (old_content, old_mtime))
+
+    def test_seed_requires_a_live_branch_outside_main(self) -> None:
+        origin = self.root / "origin"
+        checkout = self.root / "checkout"
+        self.git(self.root, "init", "--bare", "-qb", "main", str(origin))
+        self.git(self.root, "init", "-qb", "main", str(checkout))
+        main = commit_repository(checkout, "Main", allow_empty=True)
+        self.git(checkout, "remote", "add", "origin", "../origin")
+        self.git(checkout, "push", "origin", "main")
+        self.git(checkout, "switch", "-qc", "published")
+        published = commit_repository(checkout, "Published ancestor", allow_empty=True)
+        _ = commit_repository(checkout, "Published tip", allow_empty=True)
+        self.git(checkout, "push", "origin", "published")
+        self.git(checkout, "branch", "-D", "main")
+        self.git(checkout, "switch", "-qc", "obsolete", main)
+        obsolete = commit_repository(checkout, "Obsolete", allow_empty=True)
+        self.git(checkout, "push", "origin", "obsolete")
+        self.git(origin, "branch", "-D", "obsolete")
+        self.git(checkout, "switch", "--detach", main)
+        dangling = commit_repository(checkout, "Dangling", allow_empty=True)
+        self.git(checkout, "switch", "-qc", "active", main)
+        active = commit_repository(checkout, "Active", allow_empty=True)
+        identity = staff.StaffId("active-unit")
+        member = staff.StaffRow(identity, "unit", "active-unit", staff.StaffRoot(), current_session=identity,
+                                worktree=staff.PresentWorktree(local_machine(), checkout))
+        removed = self.root / "removed"
+        self.git(checkout, "worktree", "add", str(removed), "obsolete")
+        shutil.rmtree(removed)
+        removed_id = staff.StaffId("removed-unit")
+        stale = staff.StaffRow(removed_id, "unit", "removed-unit", staff.StaffRoot(), current_session=removed_id,
+                               worktree=staff.PresentWorktree(local_machine(), removed))
+        repo = checkout / ".git"
+        commits = {"main": main, "published": published, "obsolete": obsolete, "dangling": dangling,
+                   "active": active, "published-again": published, "pruned": "1" * 40}
+        _ = self.history("run", member.id, *(self.event(str(index), commit, 100, name, repo)
+                                            for index, (name, commit) in enumerate(commits.items())))
+        state = self.root / "stall-watch"
+        with (staff.supplied_snapshot(staff.StaffSnapshot((member, stale))),
+              patch.object(subprocess, "run", wraps=subprocess.run) as git):
+            self.assertEqual(self.seed(state), (0, "Created 3 checkpoint files.\n", ""))
+        commands = [cast(list[str], call.args[0])[3:] for call in git.call_args_list]
+        self.assertEqual(sum(cmd[0] == "fetch" for cmd in commands), 1)
+        self.assertEqual([cmd[2] for cmd in commands if cmd[0] == "for-each-ref"],
+                         sorted((main, published, obsolete, dangling, active)))
+        records, problems = checkpoint_store.read_all(state)
+        self.assertEqual(problems, [])
+        self.assertCountEqual([record.event_id for record in records], ["published", "published-again", "active"])
+
+    def test_seed_counts_missing_worktrees_and_reports_unreadable_history(self) -> None:
+        missing = self.root / "removed-worktree"
+        commit = "1" * 40
+        _ = self.history("old", "old-unit", self.event("1", commit, 100, "no-path"),
+                         {**self.event("2", commit, 110, "removed"), "working_dir": str(missing)},
+                         self.event("3", commit, 120, "removed-repository", missing / ".git"))
+        state = self.root / "stall-watch"
+        summary = "Skipped 3 checkpoints of finished runs.\nCreated 0 checkpoint files.\n"
+        with patch.object(staff, "snapshot", side_effect=AssertionError("read staff for no candidates")):
+            self.assertEqual(self.seed(state), (0, summary, ""))
+            broken = self.history("broken", "old-unit")
+            _ = broken.write_bytes(b"\xff\n")
+            self.assertEqual(self.seed(state), (1, summary, f"checkpoint seed: {broken}: incomplete history\n"))
+
+    def test_seed_reports_git_read_errors(self) -> None:
+        checkout = self.root / "checkout"
+        self.git(self.root, "init", "-qb", "main", str(checkout))
+        commit = commit_repository(checkout, "Checkpoint", allow_empty=True)
+        self.git(checkout, "remote", "add", "origin", "../missing-origin")
+        _ = self.history("run", "unit", self.event("1", commit, 100, "checkpoint", checkout / ".git"))
+        state = self.root / "stall-watch"
+        with staff.supplied_snapshot(staff.StaffSnapshot(())):
+            status, output, errors = self.seed(state)
+        self.assertEqual((status, output), (1, "Created 0 checkpoint files.\n"))
+        self.assertIn(f"checkpoint seed: {checkout / '.git'}:", errors)
+        self.assertIn("missing-origin", errors)
+        self.assertEqual(checkpoint_store.read_all(state), ([], []))
