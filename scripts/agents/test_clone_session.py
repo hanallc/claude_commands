@@ -323,7 +323,8 @@ class CloneCommandTests(StaffTestCase):
         _ = write_registry(registry, {"producer_defaults": {"model": default}, "roles": profiles})
         before = registry.read_bytes()
         notes = Path.home() / "account-notes"
-        _ = self.enterContext(patch.dict(os.environ, {"AGENT_NOTES_DIR": str(notes)}))
+        _ = self.enterContext(cast(AbstractContextManager[object],
+                                   patch.dict(os.environ, {"AGENT_NOTES_DIR": str(notes)})))
         if family == "codex":
             home = Path.home() / ".codex1"
             write_codex_account(home, notes, "codex1")

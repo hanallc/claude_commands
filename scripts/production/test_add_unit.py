@@ -339,7 +339,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
         self.assertEqual(self.herdr_calls(), [])
 
     def test_retry_without_profile_keeps_the_other_arguments(self) -> None:
-        retry = add_unit._retry_without_profile([
+        retry = add_unit._retry_without_profile([  # pyright: ignore[reportPrivateUsage]
             "--profile=claude:opus:high", "--prof", "codex:astra:xhigh", "--brief", "Use the saved plan", "--", "unit",
         ])
         self.assertEqual(shlex.split(retry)[2:], ["--brief", "Use the saved plan", "--", "unit"])
