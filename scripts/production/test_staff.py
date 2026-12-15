@@ -2438,7 +2438,7 @@ class StaffTests(StaffCommandTestCase):
             with self.subTest(kind=kind):
                 runtime = staff.native_id(fixture_runtime_id(name))
                 with (self.machine("mac"), mock.patch.dict(os.environ, {"CODEX_THREAD_ID": runtime}),
-                      mock.patch.object(staff, "_producer_start", wraps=staff._producer_start) as probe):
+                      mock.patch.object(staff, "_producer_start", wraps=staff._producer_start) as probe):  # pyright: ignore[reportPrivateUsage]
                     admitted = staff.ensure("producer", name=name, runtime_id=runtime)
                 self.assertEqual((admitted.kind, admitted.current_session), (kind, runtime))
                 if kind == "test_producer":
