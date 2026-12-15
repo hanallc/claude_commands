@@ -778,6 +778,36 @@ class TurnEndTests(unittest.TestCase):
                 self.assertEqual((entry["thread_id"], entry["worker_name"], entry["reason"]),
                     (row.current_session, name, "the hook completion is already finished"))
 
+    def test_a_codex_turn_that_ended_with_an_error_and_no_reply_reaches_the_director(self) -> None:
+        # List 2830: Codex runs no Stop hook for an error turn, so the agent notes job tells the director.
+        _ = write_registry(self.case.fixture.root / "conf/models.conf", {"assignments": {"direct": "codex"}})
+        _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / "config/accounts.conf",
+                                     self.case.fixture.root / "conf/accounts.conf")
+        self.case.agent.finish_after = 1
+        self.assertIs(self.case.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        pane = self.case.agent.submitted[-1][0]
+        row = self.case.agent.row(pane)
+        instance = str(worker_panes.worker_pass(row, self.case.run_dir)["instance_id"])
+        sent: list[send.Options] = []
+
+        def capture(options: send.Options) -> send.Result:
+            sent.append(options)
+            return send.Result("sent", "")
+
+        message = "This content was flagged for possible cybersecurity risk."
+        with patch.object(send, "send", side_effect=capture):
+            self.assertEqual(turn_end.report_ended_turns(), [])
+            self.assertEqual(sent, [])
+            self.case.agent.append_codex_record(pane, {"timestamp": datetime.now(timezone.utc).isoformat(),
+                "type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": None,
+                                                 "error": {"message": message, "codex_error_info": "cyber_policy"}}})
+            self.assertEqual(turn_end.report_ended_turns(), [])
+        notice, = sent
+        self.assertEqual((notice.key, notice.text), (f"worker-turn-ended:{row.id}:{instance}",
+            f"{row.name}: the last turn of pass {instance} ended with no DONE. {worker.TURN_ERROR_LINE}{message}\n"
+            + f"Run worker.py end {row.name} to save this in the reply file and end the pass."))
+        self.assertIn(str(self.case.fixture.parent.id), str(notice.selection))
+
     def test_a_codex_quota_refusal_is_reported_once_with_its_stopped_command(self) -> None:
         for shared_sessions in (False, True):
             with self.subTest(shared_sessions=shared_sessions):

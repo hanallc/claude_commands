@@ -126,6 +126,8 @@ class DispatchSubmitted:
     reply: str = ""
     compacted_after_prompt: bool = False
     turn: TranscriptTurn | NoTranscriptTurn = field(default=NoTranscriptTurn.UNRECORDED, compare=False)
+    # The error that ended the last turn with no reply; Codex runs no Stop hook for that turn (List 2830).
+    turn_error: str = ""
     # The delivered results whose turn ended with an error; no DONE follows them (List 2840).
     failed_turn_runs: tuple[str, ...] = ()
 
@@ -384,10 +386,13 @@ class _TranscriptReceiptState:
                     else NoTranscriptTurn.UNRECORDED)
             self.reply = DispatchSubmitted(text, turn=turn)
 
-    def turn_ended(self, cursor: TranscriptCursor | NoMatchingDone) -> None:
-        if (not self.turn_has_reply and self.submitted and self.responding
-                and isinstance(self.reply, DispatchSubmitted) and isinstance(cursor, TranscriptCursor)):
-            self.reply = replace(self.reply, turn=TranscriptTurn(cursor, ""))
+    def turn_ended(self, cursor: TranscriptCursor | NoMatchingDone, error: str = "") -> None:
+        if self.submitted and self.responding and isinstance(self.reply, DispatchSubmitted):
+            error = "" if self.turn_has_reply else error
+            if not self.turn_has_reply and isinstance(cursor, TranscriptCursor):
+                self.reply = replace(self.reply, turn=TranscriptTurn(cursor, ""), turn_error=error)
+            elif self.reply.turn_error != error:
+                self.reply = replace(self.reply, turn_error=error)
         self.turn_has_reply = False
         self.result_message = NoTranscriptTurn.UNRECORDED
 
@@ -440,7 +445,7 @@ def _read_transcript(entries: Iterable[str | dict[str, object] | worker_admissio
                         continue
                     if not entry and isinstance(cursor, TranscriptCursor) and worker_panes.transcript_turn_boundary(fields):
                         for state in states:
-                            state.turn_ended(cursor)
+                            state.turn_ended(cursor, worker_panes.transcript_turn_error(fields))
             if not entry.startswith(("user:\n", "assistant:\n")):
                 continue
             if entry.startswith("user:\n"):
@@ -3213,16 +3218,26 @@ def answer(parent: StaffId, name: WorkerName, text: str) -> ExitCode:
 
 
 END_WITHOUT_DONE = "The director ended the pass after the worker pane became unavailable."
+TURN_ERROR_LINE = "The turn ended with an error: "
+NO_TURN_REPLY = "The turn left no reply."
+
+
+def turn_left(receipt: DispatchWaitingForRuns | DispatchAwaitingReply | DispatchSubmitted) -> list[str]:
+    """Give what the last turn left: its reply text and its error line, or the no-reply line (List 2830)."""
+    turn = receipt.reply if isinstance(receipt, DispatchWaitingForRuns) else receipt
+    text = turn.last_reply if isinstance(turn, DispatchAwaitingReply) else turn.reply
+    error = turn.turn_error if isinstance(turn, DispatchSubmitted) else ""
+    left = ([text.rstrip()] if text.strip() else []) + ([TURN_ERROR_LINE + error] if error else [])
+    return left or [NO_TURN_REPLY]
 
 
 def _stop_pass_with_finished_results(row: staff.StaffRow, director: staff.StaffRow, run: Path,
                                      passed: dict[str, object], delivery: pass_recorder.DispatchDelivery,
                                      receipt: DispatchWaitingForRuns | DispatchAwaitingReply | DispatchSubmitted, *,
                                      pane_open: bool) -> None:
-    """Save the finished run results or the ended turn reply in the reply file, then cancel the pass.
+    """Save what the last turn left and the finished run results in the reply file, then cancel the pass.
 
     An open pane must be idle; the caller closes it after the pass ends (List 354).
-    A submitted receipt is a turn that ended with no DONE (List 2830).
     """
     directory = run / detached_runs.DETACHED_RUNS_DIR
     if detached_runs.live_runs(directory, row.name, identity=row.id):
@@ -3254,8 +3269,8 @@ def _stop_pass_with_finished_results(row: staff.StaffRow, director: staff.StaffR
     sections = [saved.rstrip()] if saved else []
     saved_lines = saved.splitlines()
     results_saved = END_WITHOUT_DONE in saved_lines
-    if isinstance(receipt, DispatchSubmitted) and not results_saved and receipt.reply.strip():
-        sections.append(receipt.reply.rstrip())
+    if not results_saved:
+        sections.extend(turn_left(receipt))
     for run_id in runs:
         marker = f"Detached run: {run_id}"
         if not results_saved or marker not in saved_lines:
@@ -3363,10 +3378,10 @@ def end(parent: StaffId, name: WorkerName, *,
                            if passed.get("status") in ("active", "refused") and delivery.line else DispatchNotSubmitted())
                 if isinstance(receipt, DispatchSubmitted) and receipt.failed_turn_runs and isinstance(lock, worker_panes.WorkerLockAtUse):
                     failed_turns.append((run, row, pass_recorder.string(passed.get("instance_id"))))
-                # A turn that ended with no DONE ends like a pass that waits for a DONE (List 2830).
+                # One rule (List 2830): a pass whose last turn ended with no DONE, for any reason, can be stopped.
+                # Only a live turn or a live detached run refuses.
                 if (isinstance(completion, progress_history.NoHookCompletion)
-                        and isinstance(receipt, (DispatchAwaitingReply, DispatchWaitingForRuns, DispatchSubmitted))
-                        and (not isinstance(receipt, DispatchSubmitted) or receipt.reply.strip() or receipt.failed_turn_runs)):
+                        and isinstance(receipt, (DispatchAwaitingReply, DispatchWaitingForRuns, DispatchSubmitted))):
                     observed = worker_panes.observe_worker(parent, row, record)
                     # An open pane with a live run keeps the normal path, which names the live run.
                     open_pane = (isinstance(observed, worker_panes.OpenWorker)

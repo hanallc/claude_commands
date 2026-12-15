@@ -6299,6 +6299,38 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertIn("The patch is ready. The capture waits for the queue.", saved)
         self.assertIn(worker.END_WITHOUT_DONE, saved)
 
+    def assert_end_saves_what_an_ended_turn_left(self, error: dict[str, object] | None, line: str) -> None:
+        # List 2830: a pass whose last turn ended with no DONE, for any reason, can be stopped.
+        def commentary_only(pane: str) -> None:
+            # The live turn left only a commentary line, which is no reply.
+            self.agent.append_codex_record(pane, {"timestamp": datetime.now(timezone.utc).isoformat(), "type": "response_item",
+                "payload": {"type": "message", "role": "assistant", "phase": "commentary",
+                            "content": [{"type": "output_text", "text": "I will read the new prompt."}]}})
+            self.fixture.world.locations[pane]["agent_status"] = "done"
+
+        with patch.object(self.agent, "complete", side_effect=commentary_only):
+            self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        pane, _ = self.agent.submitted[-1]
+        row = self.agent.row(pane)
+        instance = str(worker_panes.worker_pass(row, self.run_dir)["instance_id"])
+        self.agent.append_codex_record(pane, {"timestamp": datetime.now(timezone.utc).isoformat(), "type": "event_msg",
+            "payload": {"type": "task_complete", "last_agent_message": None} | ({"error": error} if error else {})})
+        self.fixture.world.locations[pane]["agent_status"] = "idle"
+        code, _, errors = self.command("end", row.name)
+        self.assertEqual((code, errors), (worker.ExitCode.OK, ""))
+        self.assertIsNone(staff.by_id(row.id))
+        self.assertEqual(progress_history.pass_for_finalization(self.run_dir, instance)["status"], "canceled")
+        self.assertEqual(self.reply.read_text(), f"{line}\n\n{worker.END_WITHOUT_DONE}\n")
+
+    def test_end_stops_a_pass_whose_turn_ended_with_an_error_and_no_reply(self) -> None:
+        # The live case: Codex ended the turn with a cyber_policy error and no reply; end refused with exit 7.
+        message = "This content was flagged for possible cybersecurity risk."
+        self.assert_end_saves_what_an_ended_turn_left({"message": message, "codex_error_info": "cyber_policy"},
+                                                      worker.TURN_ERROR_LINE + message)
+
+    def test_end_stops_a_pass_whose_turn_left_no_reply(self) -> None:
+        self.assert_end_saves_what_an_ended_turn_left(None, worker.NO_TURN_REPLY)
+
     def failed_turn_after_result(self, final: str, run_ids: tuple[str, ...] = ("late-result",)) -> tuple[staff.StaffRow, str]:
         """Open a pass whose worker took results, and whose turn then ended with an error (List 2840)."""
         self.agent.without_done = True
