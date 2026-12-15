@@ -2257,6 +2257,31 @@ class StaffTests(StaffCommandTestCase):
                 self.assert_refused(lambda: staff.change_director(retained.id, destination))
                 self.assertEqual((self.staff_file.read_bytes(), self.staff_file.stat().st_mtime_ns), unchanged)
 
+    def test_promotion_keeps_the_staff_id_profile_over_the_name_profile(self) -> None:
+        from scripts.lib import models_registry, registry_rows
+        from scripts.lib.test_models_registry import write_registry
+
+        parent = fixture_member("test_showrunner", name="fixture-parent")
+        location = staff.PresentWorktree("natedev", self.root / "models")
+        unit = fixture_member("test_unit", name="models", parent=parent.id, worktree=location)
+        owner = models_registry.resolve_profile_owner("unit", unit.id, staff.snapshot())
+        named = "unit.models.model"
+        compact = "unit.models.compact_window"
+        registry = write_registry(self.root / "promotion-models.conf", {"roles": {
+            owner.key: "codex:astra:xhigh",
+            named: "claude:opus:high",
+            compact: "120k",
+        }})
+        document = staff.LiveDoc("natedev", self.root / "child-production.md")
+        with mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}):
+            promoted = staff.promote_unit(unit.id, name=unit.name, parent=parent.id, doc=document)
+
+        self.assertEqual((promoted.id, promoted.kind), (unit.id, "test_showrunner"))
+        saved = registry_rows.role_values(registry.read_text())
+        self.assertEqual(saved[("roles", "showrunner.models.model")], "codex:astra:xhigh")
+        self.assertEqual(saved[("roles", "showrunner.models.compact_window")], "120k")
+        self.assertTrue(all(("roles", key) not in saved for key in (owner.key, named, compact)))
+
     def test_admission_publishes_identity_and_location_once_without_a_setter_window(self) -> None:
         runner = fixture_member("showrunner", name="sdlc")
         location = staff.PresentWorktree("natedev", self.root / "models")
@@ -2319,6 +2344,23 @@ class StaffTests(StaffCommandTestCase):
             ["ensure", "producer", f"--name={row.name}", f"--runtime-id={successor}",
              "--worktree", "mac", str(location.path), "present", "--doc", "mac", str(document.path), "live", "--json"],
         ])
+
+    def test_generic_mac_producer_admission_sends_local_proof_for_the_test_row(self) -> None:
+        live = staff.rename(fixture_member("producer", name="fixture-live").id, "i1716-fixture-live")
+        for name, kind in (("i1716-fixture-new", "test_producer"), (live.name, "producer")):
+            with self.subTest(kind=kind):
+                runtime = staff.native_id(fixture_runtime_id(name))
+                with self.machine("mac"), mock.patch.dict(os.environ, {"CODEX_THREAD_ID": runtime}):
+                    admitted = staff.ensure("producer", name=name, runtime_id=runtime)
+                self.assertEqual((admitted.kind, admitted.current_session), (kind, runtime))
+                if kind == "test_producer":
+                    [receipt] = admitted.owner_receipts
+                    self.assertEqual((receipt.native_session, receipt.family, receipt.host), (runtime, "codex", "mac"))
+                else:
+                    self.assertEqual(admitted.id, live.id)
+                    self.assertEqual(admitted.owner_receipts, ())
+        for command in self.ssh_commands():
+            self.assertEqual(command[:2], ["ensure", "producer"])
 
     def test_peer_admission_sends_the_recovery_flag_only_with_the_source_owner(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-1"

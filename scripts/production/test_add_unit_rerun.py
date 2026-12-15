@@ -384,6 +384,23 @@ class AddUnitRerunTests(AddUnitTestCase):
             production = read_production(pilot.parent.name)
         self.assert_fresh_codex_unit(production, pilot.name, case="standby")
 
+    def test_resume_selects_codex_from_the_staff_id_profile_without_an_intent(self) -> None:
+        pilot = prepare_pilot_launch(self)
+        worktree = self.unit_tree(pilot.name)
+        row = self.prepare_restored_worktree(pilot.name, worktree, branch=f"{pilot.name}-worktree")
+        key = staff.test_unit_profile_key(row.id)
+        _ = write_registry(pilot.registry, {"roles": {key: PILOT_PROFILE}}, update=True)
+        _ = self.git("commit", "-qam", "Save the unit model", cwd=pilot.registry.parent.parent)
+        _ = self.git("push", "origin", "HEAD", cwd=pilot.registry.parent.parent)
+        with patch.dict(os.environ, self.env):
+            production = read_production(pilot.parent.name)
+            self.assertFalse(add_unit.unit_intent_path(production, row.name).exists())
+        with patch.object(accounts, "select_unit_codex_account", side_effect=Refusal("fixture selected Codex")) as choose:
+            result = self.cli(row.name, "--resume", row.current_session, "--cwd", str(worktree))
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("fixture selected Codex", result.stderr)
+        choose.assert_called_once_with("", test_role=True)
+
     def test_fresh_codex_unit_gets_its_identity_after_the_first_prompt(self) -> None:
         pilot = prepare_pilot_launch(self)
         with patch.dict(os.environ, self.env):

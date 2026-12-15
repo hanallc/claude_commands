@@ -315,7 +315,8 @@ def _unit_admission_kind(production: Production, name: str, record: staff.StaffS
     member = next((row for row in record.children(production.owner.id, "unit") if row.name == name), None)
     if member is not None:
         return member.kind
-    for kind in ("unit", "test_unit"):
+    kinds = ("unit", "test_unit") if development_roles.is_test_kind(production.owner.kind) else ("unit",)
+    for kind in kinds:
         if any(row.name == name for row in record.find(kind=kind)):
             return kind
     return staff.admission_kind("unit", name)
@@ -852,10 +853,10 @@ def has_unit_launch_profile(production: Production, unit: str, record: staff.Sta
     if f"unit.{parent}/{name}.model" in role_keys:
         return True
     namesakes = [row for row in staff.active(record, "test_unit") if row.name == unit]
-    own = any(row.parent == staff.ReportsTo(production.owner.id) for row in namesakes)
-    if own and len(namesakes) > 1:
+    own = next((row for row in namesakes if row.parent == staff.ReportsTo(production.owner.id)), None)
+    if own is not None and (len(namesakes) > 1 or staff.test_unit_profile_key(own.id) in role_keys):
         return True
-    if namesakes and not own:
+    if namesakes and own is None:
         # A fresh namesake inherits while the existing unit keeps its override.
         return (any(key in role_keys for key in registry_rows.parse_role_key(bare).settings())
                 or any(f"unit.{registry_rows.encode_component(owner.name)}/{name}.model" in role_keys

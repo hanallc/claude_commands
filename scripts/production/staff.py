@@ -3773,7 +3773,8 @@ def ensure(kind: Kind, *, name: str, parent: ReportsTo | StaffRoot = STAFF_ROOT,
     def remote_write(command: list[str]) -> StaffRow:
         start = producer_start
         test_producer = kind == "test_producer" or (expected_owner is not None and expected_owner.kind == "test_producer")
-        if test_producer and runtime_id and start == "probe":
+        # The authority selects the kind. Collect the local proof for a possible new test row.
+        if (test_producer or kind == "producer" and is_test_role(name)) and runtime_id and start == "probe":
             start = _producer_start(runtime_id)
         proof = start.encode() if isinstance(start, NativeOwnerStart) else ""
         send_proof = base_kind(kind) == "producer" and (test_producer or isinstance(start, NativeOwnerStart))
@@ -5332,6 +5333,13 @@ def _require_unfenced_staff(previous: Sequence[StaffRow], proposed: Sequence[Sta
             raise _profile_conflict(receipt, "profile change pending")
 
 
+def test_unit_profile_key(identity: StaffId) -> str:
+    from scripts.lib.models_registry import TEST_UNIT_PROFILE_SCOPE
+    from scripts.lib.registry_rows import RoleKey
+
+    return RoleKey("unit", (TEST_UNIT_PROFILE_SCOPE, identity), "model").encoded()
+
+
 def _staff_profile_keys(row: StaffRow, record: StaffSnapshot) -> tuple[str, ...]:
     from scripts.lib.registry_rows import encode_component
 
@@ -5352,8 +5360,10 @@ def _profile_member_changes(original: StaffSnapshot, desired: StaffSnapshot,
     for identity in member_ids:
         before, after = original.by_id(identity), desired.by_id(identity)
         assert before is not None and after is not None
-        changes.append(ProfileMemberChange(before, after, _staff_profile_keys(before, original),
-                                           _staff_profile_keys(after, desired)))
+        old_keys = _staff_profile_keys(before, original)
+        if before.kind == "test_unit" and after.kind == "test_showrunner":
+            old_keys = (test_unit_profile_key(before.id), *old_keys)
+        changes.append(ProfileMemberChange(before, after, old_keys, _staff_profile_keys(after, desired)))
     return tuple(changes)
 
 
@@ -5363,6 +5373,7 @@ def _registry_profile_changes(text: str, members: Sequence[ProfileMemberChange],
 
     saved = registry_rows.role_values(text)
     role_first = _profile_registry().roles_configured(text)
+    approved = registry_rows.approved_role_form(text)
     edits: list[registry_rows.RowChange] = []
     targets: set[tuple[str, str]] = set()
     keys = sorted({setting for member in members for key in (*member.old_keys, *member.new_keys)
@@ -5373,6 +5384,11 @@ def _registry_profile_changes(text: str, members: Sequence[ProfileMemberChange],
             continue
         prior_keys = _profile_registry().member_profile_keys(original, member.before)
         owner_keys = _profile_registry().member_profile_keys(desired, member.after)
+        staff_key = ""
+        preferred: set[str] = set()
+        if member.before.kind == "test_unit" and member.after.kind == "test_showrunner":
+            staff_key = test_unit_profile_key(member.before.id)
+            prior_keys = (*prior_keys, staff_key)
         if base_kind(member.before.kind) == "unit" and base_kind(member.after.kind) == "unit":
             # A qualified override keeps its scope. A bare override follows the verified owner.
             pairs = ((old[0], new[0]), (old[-1], owner_keys[-1]))
@@ -5385,6 +5401,7 @@ def _registry_profile_changes(text: str, members: Sequence[ProfileMemberChange],
                 raise StaffRefused(f"{member.before.id}: destination profile {key} already has a [roles] row")
         for source, target in pairs:
             old_role, new_role = registry_rows.parse_role_key(source), registry_rows.parse_role_key(target)
+            shadowed: set[tuple[str, str]] = set()
             for old_key, new_key in zip(old_role.settings(), new_role.settings(), strict=True):
                 if ("roles", old_key) not in saved:
                     continue
@@ -5395,13 +5412,20 @@ def _registry_profile_changes(text: str, members: Sequence[ProfileMemberChange],
                     raise StaffRefused(f"ambiguous profile {source}: {owners}")
                 if source == target:
                     continue
+                if source == staff_key:
+                    preferred.add(new_key)
+                elif new_key in preferred:
+                    shadowed.add(registry_rows.role_write_address(registry_rows.parse_role_key(new_key),
+                                                                  role_first=role_first, approved=approved))
+                    continue
                 if ("roles", new_key) in targets:
                     raise StaffRefused(f"{member.before.id}: destination profile {new_key} already has a [roles] row")
                 targets.add(("roles", new_key))
-            edits.extend(registry_rows.move_role_rows(text, old_role, new_role, role_first=role_first))
+            edits.extend(change for change in registry_rows.move_role_rows(text, old_role, new_role, role_first=role_first)
+                         if (change.section, change.key) not in shadowed)
     wanted = registry_rows.role_values(registry_rows.replay_role_edits(text, edits))
     return tuple(ProfileRowTransition(*registry_rows.role_write_address(registry_rows.parse_role_key(key),
-            role_first=role_first, approved=registry_rows.approved_role_form(text)),
+            role_first=role_first, approved=approved),
                                       profile_row_presence(saved.get(("roles", key))),
                                       profile_row_presence(wanted.get(("roles", key)))) for key in keys)
 

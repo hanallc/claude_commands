@@ -787,6 +787,19 @@ class AddUnitLaunchTests(AddUnitTestCase):
                 self.assertEqual(old_doc.read_bytes(), document)
         self.assertEqual(self.herdr_calls(), [])
 
+    def test_live_unit_admission_allows_a_test_unit_with_the_same_name(self) -> None:
+        test_parent = fixture_member("test_showrunner", name="fixture-test-production")
+        test_unit = fixture_member("test_unit", name="fixture-test-unit", parent=test_parent.id)
+        renamed = staff.rename(test_unit.id, "alpha")
+
+        _ = self.successful("alpha", "--plan", "docs/plans/given.md")
+
+        record = staff.snapshot()
+        owner = staff.showrunner_owner(self.production_name, record)
+        [live] = record.find(kind="unit", parent=owner.id)
+        self.assertEqual(live.name, "alpha")
+        self.assertEqual(record.by_id(test_unit.id), renamed)
+
     def test_reserved_unit_names_stop_before_admission(self) -> None:
         before = self.staff.staff_file.read_bytes()
         for name in ("main", "ci"):
