@@ -706,7 +706,8 @@ def item_news(root: Path, scope: str, items: frozenset[str], *, recover_invalid:
 def seen_items(root: Path, scope: str, first: Callable[[], frozenset[str]], *,
                recover_invalid: bool = False) -> frozenset[str]:
     """Read the seen keys of one scope. The first read of a scope saves the first keys as seen."""
-    folder = change_page.console_folder(root)
+    # The browser token stays unwritten: a cached Studio page records its absence.
+    folder = root / change_page.CONSOLE_FOLDER
 
     def read() -> dict[str, frozenset[str]] | None:
         try:
@@ -721,6 +722,7 @@ def seen_items(root: Path, scope: str, first: Callable[[], frozenset[str]], *,
         return frozenset()
     if scope in seen:
         return seen[scope]
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     with file_lock.exclusive(folder / SEEN_LOCK):
         if (seen := read()) is None:
             return frozenset()
