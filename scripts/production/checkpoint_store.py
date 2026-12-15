@@ -301,6 +301,8 @@ def history_checkpoints(selection: tuple[str, str, str] | None = None, *,
     from scripts.lib import unit_runs
 
     candidates: dict[tuple[str, str, str], Checkpoint] = {}
+    newest_only = seed_git_seconds is not None or verified is not None
+    newest: dict[tuple[str, str], tuple[float, str]] = {}
     drops: dict[tuple[str, str], float] = {}
     problems: list[str] = []
     skipped = 0
@@ -338,6 +340,10 @@ def history_checkpoints(selection: tuple[str, str, str] | None = None, *,
                     when = finite_timestamp(event["timestamp_epoch"])
                     drops[unit, phase] = max(when, drops.get((unit, phase), when))
                     continue
+                if newest_only:
+                    # A missing checkout still excludes older checkpoints of this phase.
+                    order = finite_timestamp(event["timestamp_epoch"]), _text(event, "event_id")
+                    newest[unit, phase] = max(order, newest.get((unit, phase), order))
                 if verified is None:
                     phase_folder = phase_folders.get(pass_record.string(event.get("phase_instance_id")), "")
                     repository = event_repository(event, start, phase_working_dir=phase_folder,
@@ -356,9 +362,16 @@ def history_checkpoints(selection: tuple[str, str, str] | None = None, *,
                 skipped += 1
             except (*CHECKPOINT_ERRORS, RuntimeError) as error:
                 problems.append(f"{path}: {error}")
-    return HistoryCheckpoints([record for record in candidates.values()
-                               if (drop := drops.get((record.unit_id, record.phase))) is None or record.time > drop],
-                              problems, skipped)
+    records: list[Checkpoint] = []
+    for record in candidates.values():
+        phase_key = record.unit_id, record.phase
+        drop = drops.get(phase_key)
+        if drop is not None and record.time <= drop:
+            continue
+        if newest_only and (record.time, record.event_id) != newest[phase_key]:
+            continue
+        records.append(record)
+    return HistoryCheckpoints(records, problems, skipped)
 
 
 def latest_checkpoint(unit: str, phase: str, commit: str) -> Checkpoint | None:
@@ -369,7 +382,7 @@ def latest_checkpoint(unit: str, phase: str, commit: str) -> Checkpoint | None:
 
 
 def save_seed(state_dir: Path, records: list[Checkpoint]) -> tuple[int, list[str]]:
-    """Create missing files and remove new files for voided or dropped events."""
+    """Create missing files and remove new files for events that no longer qualify."""
     if not records:
         return 0, []
     folder = state_dir / "checkpoints"

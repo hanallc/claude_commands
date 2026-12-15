@@ -1663,9 +1663,9 @@ The command reads local run histories to find repositories.
 It uses local Git refs for each check and leaves all refs intact.
 It skips a repository if it cannot resolve the local `origin/main` commit.
 It uses the Send check timeout for Git commands.
-It creates a missing file if the commit is outside `origin/main` and a current branch holds it.
+The seed selects the newest checkpoint for each unit and phase.
+It creates a missing file only if that commit is the checked-out branch head and is outside `origin/main`.
 The seed checks the verified unit worktree and registered phase worktrees of active units on natedev.
-It uses the checked-out branch and the local origin tracking ref with the same branch name.
 It reads the histories again outside the checkpoint lock after it creates files.
 It removes files it created for events that the history no longer permits.
 It locks each file operation separately.

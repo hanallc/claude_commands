@@ -60,13 +60,11 @@ def refresh_main(repository: Path, deadline: float) -> None:
     _ = _git(repository, ["fetch", "--no-tags", "origin", f"+refs/heads/main:{MAIN_REF}"], deadline)
 
 
-def known_tips(repository: Path, tips: tuple[str, ...], deadline: float, *, strict: bool = False) -> tuple[str, ...]:
+def known_tips(repository: Path, tips: tuple[str, ...], deadline: float) -> tuple[str, ...]:
     if not tips:
         return ()
     result = _git(repository, ["cat-file", "--batch-check=%(objectname) %(objecttype)"], deadline,
-                  stdin="\n".join(tips) + "\n", local_only=strict)
-    if strict and result.stderr:
-        raise ValueError(result.stderr.strip())
+                  stdin="\n".join(tips) + "\n")
     known: list[str] = []
     for tip, line in zip(tips, result.stdout.splitlines(), strict=True):
         if line == f"{tip} missing":
@@ -371,24 +369,22 @@ def seed_commits(repository: Path, commits: set[str], members: staff.StaffSnapsh
     branches = seed_branches(repository, members, deadline)
     if not branches:
         return {}
-    refs = {f"{prefix}{branch}": branch for branch in branches for prefix in ("refs/heads/", "refs/remotes/origin/")}
-    branch_refs = sorted(refs)
-    live: dict[str, str] = {}
-    for commit in known_tips(repository, tuple(sorted(commits)), time.monotonic() + git_seconds, strict=True):
-        deadline = time.monotonic() + git_seconds
-        result = _git(repository, ["for-each-ref", "--contains", commit, "--format=%(refname) %(symref)",
-                                   *branch_refs], deadline, local_only=True)
-        if result.stderr:
-            raise ValueError(result.stderr.strip())
-        held = {refs[ref] for line in result.stdout.splitlines()
-                if line.endswith(" ") and (ref := line.removesuffix(" ")) in refs}
-        if held and not contains(repository, commit, main, deadline, local_only=True):
-            live[commit] = min(held)
-    return live
+    refs = {f"refs/heads/{branch}": branch for branch in branches}
+    result = _git(repository, ["for-each-ref", "--format=%(objectname) %(objecttype) %(refname)",
+                               *sorted(refs)], deadline, local_only=True)
+    if result.stderr:
+        raise ValueError(result.stderr.strip())
+    heads: dict[str, str] = {}
+    for line in result.stdout.splitlines():
+        commit, kind, ref = line.split(" ", 2)
+        if commit in commits and kind == "commit" and ref in refs:
+            _ = heads.setdefault(commit, refs[ref])
+    return {commit: branch for commit, branch in heads.items()
+            if not contains(repository, commit, main, time.monotonic() + git_seconds, local_only=True)}
 
 
 def seed(state_dir: Path, *, dry_run: bool = False) -> int:
-    """Recover missing checkpoints on current branches of active units."""
+    """Recover the newest checkpoints at the heads of active worktrees."""
     git_seconds = git_check_seconds()
     records, problems, skipped = checkpoint_store.history_checkpoints(seed_git_seconds=git_seconds)
     repositories: dict[Path, list[checkpoint_store.Checkpoint]] = defaultdict(list)
