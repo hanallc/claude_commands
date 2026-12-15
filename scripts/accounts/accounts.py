@@ -7479,6 +7479,7 @@ class StatusReading:
     explicit_role_assignments: dict[str, str] | None = None
     local_sessions: LocalRoleSessions | LocalSessionsNotObserved = field(default_factory=LocalSessionsNotObserved)
     legacy_workers_target: str | None = None
+    test_routes: role_map.TestAccounts | role_map.MalformedTestAccounts = field(default_factory=role_map.TestAccounts)
 
 
 @dataclass(frozen=True)
@@ -9140,9 +9141,11 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
             _observe_status_problem(_usage_problem_identity(problem, row, status))
     workers_claude_label = ""
     explicit_role_assignments: dict[str, str] | None = None
+    test_routes: role_map.TestAccounts | role_map.MalformedTestAccounts = role_map.TestAccounts()
     try:
         groups = group_accounts()
         routes = read_role_map()
+        test_routes = routes.test
         explicit_role_assignments = {role: selected for role in CLAUDE_GROUPS
                                      if isinstance(selected := groups.get(role), str)}
         if routes.workers:
@@ -9237,7 +9240,7 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
     return StatusReading(rows, tuple(notes), detail_lines, zone, now, tuple(represented_stderr), session_inputs,
                          claude_registry_unreadable=counts.claude_registry_unreadable,
                          live_claude_accounts=local_sessions.live_claude_accounts, hand_steps=hand_steps,
-                         explicit_role_assignments=explicit_role_assignments, local_sessions=local_sessions,
+                         explicit_role_assignments=explicit_role_assignments, local_sessions=local_sessions, test_routes=test_routes,
                          legacy_workers_target=(saved.legacy_workers_target(source.legacy_claude_home, group_directories)
                              if isinstance(source, AccountsPageUsage) and saved is not None else None))
 

@@ -809,6 +809,7 @@ class AccountsPageTests(unittest.TestCase):
             self.test_move_form_separates_test_jobs_with_an_unreadable_claude_registry.__name__,
             self.test_accounts_move_form_keeps_a_test_worker_out_of_the_live_workers_line.__name__,
             self.test_document_jobs_show_local_counts_and_names_independently_of_the_peer.__name__,
+            self.test_roles_shows_the_test_route_without_changing_live_rows.__name__,
             self.test_served_profile_dialog_uses_the_shared_account_frame.__name__,
             self.test_pilot_model_search_fits_the_next_dialog.__name__,
             self.test_pilot_account_selects_its_family_default.__name__,
@@ -3140,6 +3141,26 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
                 saved = accounts_page.save_context("unit", "251000")
                 self.assertEqual(saved, accounts_page.ContextWindowSaved("unit", 284000))
                 self.assertEqual(models_registry.parse_registry(registry.read_text(encoding="utf-8")), expected)
+
+    def test_roles_shows_the_test_route_without_changing_live_rows(self) -> None:
+        live = replace(status_row("claude1"), roles=("producers",), selected_roles=("producers",))
+        test = replace(status_row("claude3"), roles=("test_producer",),
+                       named_sessions_by_role={"test_producer": (accounts.NamedSession("fixture-producer", "busy"),)})
+        reading = accounts.StatusReading((live, test), (), (), timezone.utc, AT,
+                                         first_next_moves=first_moves(claude_move("producers", "claude2")))
+        routes = role_map.test_accounts({"test": {"claude": "claude3", "codex": "codex1"}})
+
+        def role_row(reading: accounts.StatusReading, role: str) -> str:
+            table = accounts_page.board(reading).split('<h2>Roles</h2>', 1)[1]
+            return table.split(f">{role}</span>", 1)[1].split("</tr>", 1)[0]
+
+        routed = replace(reading, test_routes=routes)
+        test_row = role_row(routed, "test_producer")
+        self.assertIn('<td class="left"><span class="default bold">claude3</span></td>', test_row)
+        self.assertNotIn("no account", test_row)
+        for role in ("producers", "showrunners", "units", "workers"):
+            with self.subTest(role=role):
+                self.assertEqual(role_row(routed, role), role_row(reading, role))
 
     def test_roles_shows_each_account_and_keeps_the_total(self) -> None:
         rows = (

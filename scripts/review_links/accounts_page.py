@@ -19,7 +19,7 @@ import sys
 import time
 from typing import TYPE_CHECKING, Literal, TypedDict, cast
 
-from scripts.accounts import account_faults, accounts, login_sittings, moves, next_moves, refusals, role_activity, session_state
+from scripts.accounts import account_faults, accounts, login_sittings, moves, next_moves, refusals, role_activity, role_map, session_state
 from scripts.accounts.accounts import InvalidQuotaThresholds as InvalidQuotaThresholds
 from scripts.hooks import context_usage
 from scripts.lib import atomic_file, autocompact, conf, file_lock, models_registry, registry_rows
@@ -1461,6 +1461,8 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
     placements: list[list[accounts.AccountRowPlacement]] = []
     facts = {row.label: row for row in reading.rows}
     role_names = sorted(set(groups) | set(accounts.CLAUDE_GROUPS) | {accounts.CODEX_ROLE})
+    test_accounts = {role_map.reserved_test_label(reading.test_routes, "claude"),
+                     role_map.reserved_test_label(reading.test_routes, "codex")}
     # With no worker capacity, show zero counts for the worker and document roles.
     no_capacity: set[str] = {accounts.CODEX_ROLE, *DOCUMENT_ROLES} if worker_quota_state.no_worker_mode() else set()
     counted = {role: [] if role in no_capacity else groups.get(role, []) for role in role_names}
@@ -1495,7 +1497,11 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
         move = (_line_next_move(selected_assignment[1], facts[selected_assignment[0]], reading.first_next_moves)
                 if selected_assignment else "unselected")
         next_text = DASH if move == "unselected" else _next_text(move, labels, reading.zone)
-        if selected_assignment is None:
+        if role in development_roles.TEST_KINDS:
+            routed = sorted(label for label, _ in assignments if label in test_accounts)
+            name = ", ".join(_spans([labels[label]]) for label in routed) if routed else '<span class="inactive">no account</span>'
+            account_value = ", ".join(routed).casefold() if routed else None
+        elif selected_assignment is None:
             name = '<span class="inactive">no account</span>'
             account_value = None
         else:
