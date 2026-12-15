@@ -1247,13 +1247,16 @@ class TheListTests(unittest.TestCase):
         self.assertEqual(list(the_list.log_field_changes(restored))[-1], {"next_step": "Read the page."})
 
     def test_log_field_changes_replays_the_saved_requester(self) -> None:
-        for requester in (*the_list.RequestedBy, staff.StaffId("s123456789ab")):
+        saved_staff = staff.StaffId("01a19d07-c162-7b43-bb48-3ee6c913b3f0")
+        for requester in (*the_list.RequestedBy, staff.StaffId("s123456789ab"), saved_staff):
             with self.subTest(requester=requester):
                 item = the_list.add(MORTY.id, "Track the requester", owner=RUNNER.id, source="nate",
                                     requested_by=requester, changes={})
                 _ = the_list.update(MORTY.id, item.id, {"requested_by": requester, "next_step": "Read the page."},
                                     source="morty")
-                added, updated = the_list.log_field_changes(the_list.load(MORTY.id, item.id))
+                saved = the_list.load(MORTY.id, item.id)
+                self.assertEqual(saved.requested_by, requester)
+                added, updated = the_list.log_field_changes(saved)
                 self.assertEqual(added["requested_by"], requester)
                 self.assertEqual(updated, {"next_step": "Read the page."})
 
@@ -7500,6 +7503,31 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 self.assertEqual(self.add().number, next_number)
                 self.assertEqual(path.read_bytes(), data)
                 (path.parent / f"L{next_number}.md").unlink()
+
+    def test_display_scans_report_a_damaged_row_and_keep_its_neighbors(self) -> None:
+        first = self.add("First item")
+        damaged = self.add("Damaged item")
+        last = self.add("Last item")
+        path = the_list.folder(MORTY.id) / f"{damaged.id}.md"
+        _ = path.write_text(path.read_text().replace('requested_by: "nate"', 'requested_by: "invalid requester"'))
+        for review in (False, True):
+            with self.subTest(review=review), redirect_stderr(io.StringIO()) as stderr:
+                failures = record_store.RecordReadFailures()
+                reported: list[Path] = []
+
+                def report(row: Path, error: Exception) -> None:
+                    self.assertIn("invalid requester", str(error))
+                    reported.append(row)
+
+                rows = (the_list.display_list_review_rows(sources=failures, aliases={}, on_read_error=report)
+                        if review else the_list.display_list_records(include_closed=True, sources=failures,
+                                                                    on_read_error=report))
+                self.assertEqual([row.item.id for row in rows], [first.id, last.id])
+                self.assertEqual(reported, [path])
+                self.assertEqual(failures.unavailable, {path})
+                self.assertIn(str(path), stderr.getvalue())
+        with self.assertRaisesRegex(the_list.ListError, "invalid requester"):
+            _ = the_list.load(MORTY.id, damaged.id)
 
     def test_report_reservation_and_filing_require_a_complete_list_scan(self) -> None:
         report = the_list.ListReport(the_list.ReportKind.CHANGE, "sdlc/C1", "Check the change.")

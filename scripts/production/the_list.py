@@ -1285,16 +1285,21 @@ def item_filing(item: ListItem) -> new_item_dialog.CommandFiling | new_item_dial
 
 def original_question_link(item: ListItem) -> str:
     """Find the Review link saved when this List item was added."""
-    if not item.log or isinstance(item.report, ListReport):
+    if isinstance(item.report, ListReport):
         return ""
-    added = item.log[0]
+    return _original_question_link(iter(item.log))
+
+
+def _original_question_link(log: Iterator[ItemChange]) -> str:
+    added = next(log, None)
+    if added is None:
+        return ""
     if (not is_page_source(added.source) and added.source not in ("nate via New item", "nate via /new_item")
-            and isinstance(item_filing(item), new_item_dialog.NoCommandFiling)):
+            and isinstance(new_item_dialog.command_filing_source(added.source), new_item_dialog.NoCommandFiling)):
         return ""
     if key := _added_review_link(added):
         return key
-    if not is_page_source(added.source) and len(item.log) > 1:
-        link = item.log[1]
+    if not is_page_source(added.source) and (link := next(log, None)) is not None:
         if (link.time == added.time and link.source == added.source and isinstance(link.what, ReviewLinksChanged)
                 and link.what.action == "Linked reviews" and len(link.what.keys) == 1):
             return link.what.keys[0]
@@ -3508,12 +3513,8 @@ def records(keeper: staff.StaffId, *, include_closed: bool = False,
             return None
         try:
             return _load(store, identity, zone)
-        except (OSError, ListError) as error:
-            if on_read_error is not None:
-                on_read_error(store.folder() / f"{identity}.md", error)
-            if isinstance(error, ListError):
-                raise
-            print(f"List item {keeper}/{identity}: {error}", file=sys.stderr)
+        except (OSError, ListError, RecursionError) as error:
+            _report_display_read_error(store.folder() / f"{identity}.md", error, sources, on_read_error)
             return None
 
     items = store.records(read, sources=sources)
@@ -3526,6 +3527,16 @@ def records(keeper: staff.StaffId, *, include_closed: bool = False,
         if include_closed or item.state is not ItemState.CLOSED:
             visible.append(item)
     return sorted(visible, key=lambda item: item.number)
+
+
+def _report_display_read_error(path: Path, error: Exception, sources: list[Path] | None,
+                               on_read_error: Callable[[Path, Exception], None] | None) -> None:
+    if isinstance(sources, record_store.RecordReadFailures):
+        sources.unavailable.add(path)
+    if on_read_error is not None:
+        on_read_error(path, error)
+    detail = " ".join(str(error).splitlines())
+    print(f"List item {path}: {detail}", file=sys.stderr)
 
 
 class IncompleteListScan(OSError):
@@ -4080,10 +4091,8 @@ def display_list_review_rows(*, sources: list[Path], aliases: dict[Path, list[st
                     if isinstance(row, ListProjection) and not pending:
                         return ListReviewRow(keeper, row.studio.display, row.studio.facts["question_review_key"])
                 item = _load(store, identity, zone)
-            except (OSError, ListError) as error:
-                on_read_error(store.folder() / path.name, error)
-                if isinstance(error, ListError):
-                    raise
+            except (OSError, ListError, RecursionError) as error:
+                _report_display_read_error(store.folder() / path.name, error, sources, on_read_error)
                 return None
             return ListReviewRow(keeper, item, original_question_link(item))
 
@@ -4512,12 +4521,12 @@ def scan_list_records(*, require_root: bool = False,
                 location = f"{keeper}/{row.stem}"
                 try:
                     rows.append(ScannedListRow(keeper, load(keeper, row.stem)))
-                except (OSError, ListError) as error:
+                except (OSError, ListError, RecursionError) as error:
                     if skip_unreadable is None or not skip_unreadable(keeper, row.stem):
                         raise
                     detail = " ".join(str(error).splitlines())
                     print(f"List item {location}: {detail}", file=sys.stderr)
-    except (OSError, ListError) as error:
+    except (OSError, ListError, RecursionError) as error:
         detail = " ".join(str(error).splitlines())
         raise IncompleteListScan(f"{location}: {detail}") from error
     return tuple(rows)
@@ -5702,6 +5711,64 @@ def _exchange_list_destinations(key: str, rows: tuple[ScannedListRow, ...]) -> t
     ))
 
 
+def _read_question_route_log(log: str, number: int) -> Iterator[ItemChange]:
+    def read(first_or_second: str) -> ItemChange:
+        return _read_log_line(first_or_second.removesuffix("\r"), number,
+                              lambda value: _read_schedule(value, series_run_limit))
+
+    first, _, rest = log.partition("\n")
+    if first.startswith("- {"):
+        entry = _json_fields(cast(object, json.loads(first[2:])))
+        if entry.get("action") == "Added":
+            # The source and evidence determine the route for an Added entry.
+            source = _field_text(entry["source"], "log source")
+            time = _required_time(_field_text(entry["time"], "log time"))
+            fields = _json_fields(entry["fields"])
+            evidence = _field_text(fields.get("evidence", ""), "evidence")
+            yield ItemChange(time, FieldChange("Added", {"evidence": evidence}), source)
+        else:
+            yield read(first)
+    else:
+        yield read(first)
+    if rest:
+        yield read(rest.partition("\n")[0])
+
+
+def scan_exchange_destinations(key: str, *, linked: investigation.ListDestination | NextNumber = NextNumber.AVAILABLE
+                               ) -> tuple[ScannedListRow, ...]:
+    """Read the List. Skip a damaged row only if its saved routes exclude this source."""
+    def unrelated(keeper: staff.StaffId, identity: str) -> bool:
+        try:
+            destination = investigation.ListDestination(keeper, int(identity[1:]))
+            reserved = exchange_reservation(key)
+            if (isinstance(linked, investigation.ListDestination) and same_destination(linked, destination)
+                    or isinstance(reserved, ExchangeDestination) and same_destination(reserved.destination, destination)):
+                return False
+            fields, body = _store(keeper).read(identity)
+            reviews = _review_keys(cast(object, json.loads(fields.get("reviews", "[]"))))
+            _validate_review_keys(reviews)
+            exchanges = list_exchange.decode(fields.get("filed_exchanges", "[]"))
+            report = _read_report(fields.get("report", ""), fields.get("report_review_key", ""))
+            if "question_kind" in fields and "question_source_key" not in fields:
+                _ = QuestionItemKind(fields["question_kind"])
+            else:
+                _ = _read_native_question(fields, exchanges)
+            if (int(fields["number"]) != destination.number or key in reviews
+                    or any(exchange.source_key == key for exchange in exchanges)
+                    or fields.get("question_source_key") == key):
+                return False
+            if isinstance(report, ListReport):
+                return key not in (report.evidence_key, report.original_evidence_key)
+            _, log = _item_sections(fields, body)
+            original = _original_question_link(_read_question_route_log(log, destination.number))
+            origin = question_origin_from_link(original)
+            return original != key and (not isinstance(origin, NativeQuestionItem) or origin.source_key != key)
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            return False
+
+    return scan_list_records(skip_unreadable=unrelated)
+
+
 class ReservedNewExchangeRow(Enum):
     CREATE = "create a List row at the reserved number"
 
@@ -5722,7 +5789,7 @@ def file_exchanges(source: LockedExchangeSource, exchanges: tuple[list_exchange.
     if not exchanges or any(exchange.source_key != key for exchange in exchanges):
         raise ListError("File one exchange source at a time.")
     filed = tuple(list_exchange.FiledExchange.from_exchange(exchange) for exchange in exchanges)
-    rows = scan_list_records()
+    rows = scan_exchange_destinations(key, linked=linked)
     journal = reservation.parent.parent / ".list-exchange-allocation"
     allocation = _read_exchange_allocation(journal)
     if isinstance(allocation, ExchangeAllocation) and allocation.digest == reservation.name:

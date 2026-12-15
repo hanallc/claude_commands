@@ -441,6 +441,67 @@ class AnswerSourceTests(unittest.TestCase):
         path = record_store.default_question_folder(OWNER.id) / key.rsplit("/", 1)[-1]
         return update_registration.read_question_record(path)
 
+    def test_refusal_retry_saves_one_row_beside_an_unrelated_damaged_row(self) -> None:
+        item = the_list.add(KEEPER.id, "Unrelated item", owner=OWNER.id, source=the_list.PAGE_SOURCE, changes={})
+        folder = the_list.folder(KEEPER.id)
+        damaged = folder / f"{item.id}.md"
+        words = damaged.read_text().replace('"requested_by": "nate"', '"requested_by": "invalid requester"')
+        _ = damaged.write_text(words)
+        with self.assertRaisesRegex(the_list.ListError, "invalid requester"):
+            _ = the_list.load(KEEPER.id, item.id)
+        draft = update_registration.RefusalQuestion(
+            "fixture-refusal", "Archive the draft", "mv draft archive", "The command needs approval.",
+            "Keep the draft.", (update_registration.RefusalAnswer("Archive it", "The draft goes to the archive."),
+                                update_registration.RefusalAnswer("Keep it here", "The draft stays here.")),
+            "Where should the draft go?")
+
+        def fail_receipt(path: Path, content: str, *, new_file_mode: int | None = None) -> None:
+            if path.suffix == ".saved":
+                raise OSError("The List receipt write failed.")
+            atomic_file.write_text_atomic(path, content, new_file_mode=new_file_mode)
+
+        with accepting_console_text(), redirect_stderr(io.StringIO()):
+            with (patch.object(the_list, "write_text_atomic", side_effect=fail_receipt),
+                  self.assertRaisesRegex(OSError, "The List receipt write failed")):
+                _ = update_registration.file_refusal_question(ASKER, START, draft)
+            saved_number = item.number + 1
+            saved_path = folder / f"L{saved_number}.md"
+            before_retry = saved_path.read_bytes()
+            record = update_registration.file_refusal_question(ASKER, START, draft)
+            again = update_registration.file_refusal_question(ASKER, START, draft)
+        saved = the_list.refusal_studio_item(record)
+        assert saved is not None
+        destination, row = saved
+        self.assertEqual(destination, investigation.ListDestination(KEEPER.id, saved_number))
+        exchange, = row.filed_exchanges
+        self.assertEqual(exchange.source_key, update_registration.staff_question_source_key(record))
+        self.assertEqual(again.path, record.path)
+        self.assertEqual(sorted(folder.glob("L*.md")), [damaged, saved_path])
+        self.assertEqual(damaged.read_text(), words)
+        self.assertEqual(saved_path.read_bytes(), before_retry)
+
+    def test_required_filing_refuses_a_damaged_row_with_a_possible_route(self) -> None:
+        record = self.cut_native_question("possible-route")
+        key = update_registration.staff_question_source_key(record)
+        evidence = "/console/review.html#" + urlencode({"jump": key})
+        item = the_list.add(KEEPER.id, "Possible destination", owner=OWNER.id, source=the_list.PAGE_SOURCE,
+                            changes={"evidence": evidence})
+        self.assertEqual(the_list.original_question_link(item), key)
+        folder = the_list.folder(KEEPER.id)
+        path = folder / f"{item.id}.md"
+        before = path.read_text()
+        counter = (folder / ".next-number").read_bytes()
+        damaged = before.replace('"requested_by": "nate"', '"requested_by": "invalid requester"')
+        for text in (damaged, damaged.replace(evidence, "").replace('reviews: "[]"', 'reviews: "["')):
+            _ = path.write_text(text)
+            with self.assertRaisesRegex(the_list.IncompleteListScan, item.id):
+                answer_sources.file_saved_question(record, MEMBERS, required=True)
+            self.assertEqual(path.read_text(), text)
+            self.assertEqual(list(folder.glob("L*.md")), [path])
+            self.assertEqual((folder / ".next-number").read_bytes(), counter)
+            self.assertIs(the_list.exchange_reservation(key), the_list.NextNumber.AVAILABLE)
+            self.assertFalse(the_list.exchange_filing_started(key))
+
     def test_command_answer_and_withdraw_check_only_the_selected_followup(self) -> None:
         pending = self.cut_native_question("pending", waiting=True)
         scope = update_registration.ProducerQuestions(OWNER)
