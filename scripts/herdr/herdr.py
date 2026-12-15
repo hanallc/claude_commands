@@ -51,6 +51,7 @@ from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Se
 from typing import BinaryIO, ClassVar, TYPE_CHECKING, Literal, NamedTuple, Never, NotRequired, TextIO, TypedDict, Protocol, cast, final, overload, override
 
 
+from scripts.production.development_roles import base_kind
 from scripts.herdr import pane_launch
 from scripts.herdr import message_proof as _message_proof
 from scripts.agents import member_launch, worker_lifecycle
@@ -1489,7 +1490,7 @@ def _tab_members(record: staff.StaffSnapshot, scan: RowPaneScan) -> dict[str, st
         member = record.rows_by_id[row_id]
         for pane in matches:
             tab = json_text(pane.get("tab_id"), "herdr pane tab id")
-            if tab not in owners or owners[tab].kind == "worker":
+            if tab not in owners or base_kind(owners[tab].kind) == "worker":
                 owners[tab] = member
     return owners
 
@@ -1586,7 +1587,7 @@ def _bind_row_tab(saved: SavedLayout, workspace: str, row_id: str,
         keys = [entry["staff_id"] for entry in entries]
         units = {row.id for row in staff.active(membership, "unit")}
         owner = membership.parent_of(member) if member is not None else None
-        if owner is not None and owner.kind == "unit":
+        if owner is not None and base_kind(owner.kind) == "unit":
             owner = membership.parent_of(owner)
         first = owner.id if owner is not None else ""
         index = tab_order(first, keys, space["tabs"], units, record=membership).index(len(keys) - 1)
@@ -2507,7 +2508,7 @@ class Herdr:
         """Accept a producer's recorded shell in its actual tab and configured workspace."""
         record = _tab_staff() if isinstance(record, ReadStaffAtUse) else record
         owner = record.by_id(staff.StaffId(row_id))
-        if owner is None or owner.kind != "producer":
+        if owner is None or base_kind(owner.kind) != "producer":
             return False
         panes = self.listed("pane")
         own = next((pane for pane in panes if pane.get("pane_id") == pane_id), None)
@@ -2762,15 +2763,15 @@ class Herdr:
         if row is None:
             raise HerdrFailure(f"no staff row {row_id!r}")
         title = row.name
-        if row.kind == "worker":
+        if base_kind(row.kind) == "worker":
             agent_name = cast(Callable[[staff.StaffRow, str], str], import_module("scripts.herdr.worker_panes").agent_name)
             title = agent_name(record.rows_by_id[cast(staff.ReportsTo, row.parent).id], row.name)
         with _LayoutLock(self.session):
             scan = self.scan_row_panes(record, self.listed("pane"))
             matches = scan.found.get(row.id, [])
-            changed = any([self._retitle(pane, title, tab=row.kind != "worker") for pane in matches])
+            changed = any([self._retitle(pane, title, tab=base_kind(row.kind) != "worker") for pane in matches])
             if changed:
-                if row.kind != "worker":
+                if base_kind(row.kind) != "worker":
                     for workspace in dict.fromkeys(json_text(pane.get("workspace_id"), "workspace id") for pane in matches):
                         _ = self.order_tabs(workspace, saved_layout(self.session), record=record)
                 self.save_layout(record=record, scan=scan)
@@ -5379,10 +5380,10 @@ def shared_session(*, dependencies: Callable[[Path], None] | None = None) -> str
 
 def row_workspace(row: staff.StaffRow | staff.StaffRoot, record: staff.StaffSnapshot, name: str) -> str:
     """Select the configured producer workspace or the owner's workspace."""
-    if isinstance(row, staff.StaffRow) and row.kind == "producer":
+    if isinstance(row, staff.StaffRow) and base_kind(row.kind) == "producer":
         return conf.read_or_repository("staff").text("producer_workspace")
     while isinstance(row, staff.StaffRow):
-        if row.kind == "showrunner":
+        if base_kind(row.kind) == "showrunner":
             return row.name
         row = record.parent_of(row) or staff.STAFF_ROOT
     return name or shared_session()

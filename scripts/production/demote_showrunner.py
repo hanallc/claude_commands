@@ -27,6 +27,7 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import add_unit, production_lifecycle, promote_showrunner, showrunners, staff, transfer_unit, unit_config, unit_lookup, update_registration
 from scripts.production.production_doc import DEMOTED, EnrolledPaths, Production, Refusal, read_production
 from scripts.agents import pane_record, remote, stop_resume
+from scripts.production.development_roles import base_kind, is_test_kind
 
 
 class Step(IntEnum):
@@ -60,7 +61,7 @@ def record_path(parent: Production, name: str) -> Path:
 
 def check_units(child: Production, record: staff.StaffSnapshot) -> None:
     """Require retired staff units whose branches reached the child's merge branch."""
-    rows = record.find(kind="unit", parent=child.owner.id)
+    rows = record.children(child.owner.id, "unit")
     live = [row.name for row in rows if not isinstance(row.worktree, staff.RemovedWorktree)]
     if live:
         raise Refusal(f"{child.name}: live units: {', '.join(live)}")
@@ -135,7 +136,7 @@ def checked(parent: Production, name: str, plan: Path | unit_config.PlanDefault,
                       + f"commit it on {child.merge_branch} or keep it untracked")
     retained = promote_showrunner.retained_director_run(row, parent.owner, name, native.session_id)
     if isinstance(retained, staff.OpenRun):
-        children = tuple(child.id for child in record.rows if child.reports_to(row.id) and child.kind in ("unit", "showrunner"))
+        children = tuple(child.id for child in record.rows if child.reports_to(row.id) and base_kind(child.kind) in ("unit", "showrunner"))
         if not staff.test_director_group(record, row, parent.owner.id, children):
             if isinstance(native, promote_showrunner.BoundCodexDirector):
                 raise Refusal(f"{name}: cannot read the live pane")
@@ -197,10 +198,8 @@ def move_questions(request: Demotion) -> None:
 
 
 def launch(request: Demotion) -> int:
-    from scripts.production.development_roles import is_test_role
-
     record = staff.snapshot()
-    row = record.by_id(request.child.owner.id) if is_test_role(request.child.name) else None
+    row = record.by_id(request.child.owner.id) if is_test_kind(request.child.owner.kind) else None
     session = row.current_session if row is not None else request.native.session_id
     codex = isinstance(request.native, promote_showrunner.BoundCodexDirector)
     match live_session(session, record):
@@ -281,9 +280,7 @@ def restore(path: Path) -> int:
     with build_folders.hold_checkout_publication(*paths), retained, staff.operation():
         if staff.initial_snapshot().by_id(source.id) != current:
             raise ValueError(f"{source.name}: the director changed before restore")
-        from scripts.production.development_roles import is_test_role
-
-        test_group = bool(profile_operation) or is_test_role(source.name) and staff.test_director_group(
+        test_group = bool(profile_operation) or is_test_kind(source.kind) and staff.test_director_group(
             staff.authority_snapshot(), source, source.parent.id, children)
         session = source.current_session
         restored = source
@@ -462,7 +459,7 @@ def _main(argv: list[str]) -> int:
         if saved_step(fields) == Step.PLACED:
             source = staff.StaffRow.from_json(fields["source"])
             row = record.by_id(source.id)
-            if row is None or row.kind != "unit" or row.parent != staff.ReportsTo(parent.owner.id):
+            if row is None or base_kind(row.kind) != "unit" or row.parent != staff.ReportsTo(parent.owner.id):
                 path.unlink()
                 fields = {}
     if fields:
@@ -494,7 +491,7 @@ def _main(argv: list[str]) -> int:
                   "worktree": str(request.worktree), "branch": request.branch, "plan": str(request.plan), "port": str(port.number) if isinstance(port, unit_config.AppPort) else "",
                   "unit_type": request.unit_type, "parent_branch": parent.merge_branch,
                   "launch": retained, "directors": [row.id for row in record.rows
-                      if row.parent == staff.ReportsTo(request.child.owner.id) and row.kind in {"unit", "showrunner"}]}
+                      if row.parent == staff.ReportsTo(request.child.owner.id) and base_kind(row.kind) in {"unit", "showrunner"}]}
         save(path, fields, Step.PREPARED)
     return apply(request, path, fields, record)
 

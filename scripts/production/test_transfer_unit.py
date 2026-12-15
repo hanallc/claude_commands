@@ -147,8 +147,9 @@ class UnitTransferTests(UnitTransferFixture):
                         "operator edit", "inherited", "peer", "mixed"):
             with self.subTest(stop_at=stop_at):
                 label = stop_at.replace(" ", "-")
-                giving, receiving, foreign = (f"{prefix}-{label}-{side}" for side in ("east", "west", "north"))
-                name = "fixture-live-comet" if stop_at == "mixed" else f"{prefix}-{label}-comet"
+                case_prefix = "fixture-live" if stop_at == "mixed" else f"{prefix}-{label}"
+                giving, receiving, foreign = (f"{case_prefix}-{side}" for side in ("east", "west", "north"))
+                name = f"{case_prefix}-comet"
                 east_doc = self.giving / f"{giving}.md"
                 west_doc = self.receiving / f"{receiving}.md"
                 self.write(east_doc, self.production_doc("demo", self.giving))
@@ -156,9 +157,10 @@ class UnitTransferTests(UnitTransferFixture):
                 east = fixture_member("showrunner", name=giving, doc=staff.LiveDoc("natedev", east_doc))
                 west = fixture_member("showrunner", name=receiving, doc=staff.LiveDoc("natedev", west_doc))
                 north = fixture_member("showrunner", name=foreign)
-                row = fixture_member("unit", name=name, parent=east.id,
+                kind = "unit" if stop_at == "mixed" else "test_unit"
+                row = fixture_member(kind, name=name, parent=east.id,
                                      worktree=staff.PresentWorktree("natedev", self.root / name))
-                neighbor = fixture_member("unit", name=name, parent=north.id)
+                neighbor = fixture_member(kind, name=name, parent=north.id)
                 old, new, other = (f"unit.{parent}/{name}.model" for parent in (giving, receiving, foreign))
                 fallback, value, neighbor_value = "claude:opus:high", "claude:sonnet:medium", "claude:opus:low"
                 saved = f"{defaults}\n[roles]\nunit.model={fallback}\n{other}={neighbor_value}\n"
