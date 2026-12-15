@@ -2176,11 +2176,14 @@ sys.exit(1)
         started = datetime.fromisoformat(OLD_END).timestamp()
         path = self.record(copied, run_id=f"gate@{unit_id}")
         self.update_record(path, staff_id=unit_id, started_at=started, command_pid=DEAD_PID, command_group=DEAD_PID)
-        other_worker = self.record(command, run_id=f"worker@{self.worker_id}")
-        self.update_record(other_worker, command_pid=DEAD_PID, command_group=DEAD_PID)
+        other_unit = fixture_member("unit", name="other-unit", parent=self.unit.parent)
+        worker = fixture_member("worker", name="impl1", parent=other_unit.id)
+        other_worker = self.record(command, run_id=f"worker@{worker.id}")
+        self.update_record(other_worker, staff_id=worker.id, command_pid=DEAD_PID, command_group=DEAD_PID)
         other_command = self.record(["echo", command[1]], run_id=f"other-command@{unit_id}")
         self.update_record(other_command, staff_id=unit_id, command_pid=DEAD_PID, command_group=DEAD_PID)
-        with patch.object(detached_runs, "director_run_folder", return_value=self.session) as folder:
+        with (patch.object(detached_runs, "director_run_folder", return_value=self.session) as folder,
+              patch.object(worker_panes, "parent_run_index", return_value={})):
             for argv in (command, copied):
                 with self.subTest(argv=argv):
                     self.update_record(path, command=argv)
@@ -2200,6 +2203,42 @@ sys.exit(1)
                     self.assertEqual(detached_runs.unit_gate_activity(unit_id),
                                      detached_runs.GateActivity(finished_at=finished.timestamp()))
         folder.assert_called_with(unit_id)
+
+    def test_unit_gate_activity_includes_the_workers_linked_dispatch(self) -> None:
+        command = ["scripts/lib/py", "scripts/production/gate.py", "--affected"]
+        path = self.record(command, run_id=f"worker-gate@{self.worker_id}")
+        dispatch = self.root / "linked-dispatch"
+        runs = dispatch / detached_runs.DETACHED_RUNS_DIR
+        runs.mkdir(parents=True)
+        state = dispatch / unit_runs.STATE_FILE
+        _ = state.write_text(json.dumps({unit_runs.OWNER_FIELD: self.unit.id}))
+        link = staff.record_path().parent / "dispatches" / self.worker_id
+        link.parent.mkdir(exist_ok=True)
+        link.symlink_to(state)
+        path = path.rename(runs / path.name)
+        self.update_record(path, session_dir=str(dispatch), director_dir=str(dispatch), log=str(path.with_suffix(".log")),
+                           command_pid=DEAD_PID, command_group=DEAD_PID)
+        with (patch.object(detached_runs, "director_run_folder", return_value=self.session),
+              patch.object(worker_panes, "parent_run_index", return_value={}),
+              patch.object(detached_runs, "_group_is_live", return_value=True) as group):
+            self.assertEqual(detached_runs.unit_gate_activity(self.unit.id), detached_runs.GateActivity(live=True))
+            group.assert_called_once()
+
+    def test_unit_gate_activity_recognizes_a_systemd_scope_wrapper(self) -> None:
+        gate = ["scripts/lib/py", "scripts/production/gate.py", "--affected"]
+        copied = ["scripts/lib/py", "scripts/copies/copies.py", "run", "--repo", ".", "--", *gate]
+        scope = ["/usr/bin/systemd-run", "--user", "--scope", "--collect", "--"]
+        unit_id = self.unit.id
+        path = self.record([*scope, *gate], run_id=f"scope-gate@{unit_id}")
+        self.update_record(path, staff_id=unit_id, command_pid=DEAD_PID, command_group=DEAD_PID)
+        with (patch.object(detached_runs, "director_run_folder", return_value=self.session),
+              patch.object(worker_panes, "parent_run_index", return_value={})):
+            for command in ([*scope, *gate], ["env", "MODE=fixture", *scope, *copied]):
+                with self.subTest(command=command):
+                    self.update_record(path, command=command)
+                    with patch.object(detached_runs, "_group_is_live", return_value=True) as group:
+                        self.assertEqual(detached_runs.unit_gate_activity(unit_id), detached_runs.GateActivity(live=True))
+                        group.assert_called_once()
 
     def test_failed_ps_does_not_reap_a_run(self) -> None:
         absent = subprocess.CompletedProcess(["ps"], 1, "", "")

@@ -988,6 +988,24 @@ runpy.run_path(str(script), run_name='__main__')
         self.assertEqual(len(self.checkpoint_notices()), 1)
         self.assertEqual(self.checkpoint_records()[0].reported, detected + stall + 2 * interval)
 
+    def test_first_gate_check_times_an_unstamped_end_when_the_gate_started_earlier(self) -> None:
+        record = self.open_checkpoint(START)
+        stall = self.checkpoint_stall_seconds()
+        interval = CHECKPOINT_TICK_SECONDS
+        detected = START + stall + interval
+        dead = detached_runs.GateActivity(unstamped_start=START - interval)
+        with mock.patch.object(detached_runs, "unit_gate_activity", return_value=dead):
+            self.check_checkpoint_tick(detected)
+            self.assertEqual(self.checkpoint_records(), [record._replace(gate_seen=detected)])
+            self.check_checkpoint_tick(detected + stall)
+            self.check_checkpoint_tick(detected + stall + interval)
+            self.assertEqual(self.checkpoint_notices(), [])
+            reported = detected + stall + 2 * interval
+            self.check_checkpoint_tick(reported)
+        self.assertEqual(len(self.checkpoint_notices()), 1)
+        saved, = self.checkpoint_records()
+        self.assertEqual((saved.gate_seen, saved.reported), (detected, reported))
+
     def test_checkpoint_notice_keeps_its_time_after_an_earlier_gate(self) -> None:
         interval = CHECKPOINT_TICK_SECONDS
         first = self.open_checkpoint(START)
