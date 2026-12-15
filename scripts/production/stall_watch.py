@@ -50,7 +50,7 @@ from scripts.lib.user_zone import user_zone
 
 from scripts.production import showrunners, staff, session_staff
 from scripts.production import unit_lookup
-from scripts.production.development_roles import is_test_kind, is_test_role
+from scripts.production.development_roles import is_test_kind
 from scripts.production.session_pane import HerdrFailure, agent_status, read_place
 from scripts.production.stall_watch_config import PROMPT_ALERT_SOURCE, finite_timestamp, stall_watch_state_dir
 from scripts.production.stall_watch_config import watch_config as watch_config
@@ -1346,17 +1346,21 @@ def delivery(path: Path, kind: str, socket: str, key: str, text: str, *, generat
 
 
 def _showrunner_route(configured: showrunners.Showrunner, record: staff.StaffSnapshot) -> str:
-    if not is_test_role(configured["name"]):
-        return configured["socket"]
-    for row in record.find(kind="test_showrunner"):
-        if row.name == configured["name"]:
-            match staff.resolve_owner(record, row.id):
-                case staff.StaffOwner():
-                    return f"staff:{row.id}"
-                case staff.LegacyOwner():
-                    break
-                case _:
-                    return ""
+    route = configured.get("address", "")
+    row = record.by_id(staff.StaffId(route.removeprefix("staff:"))) if route.startswith("staff:") else None
+    if row is None:
+        try:
+            row = staff.showrunner_owner(configured["name"], record)
+        except ValueError:
+            return configured["socket"]
+    if is_test_kind(row.kind):
+        match staff.resolve_owner(record, row.id):
+            case staff.StaffOwner():
+                return f"staff:{row.id}"
+            case staff.LegacyOwner():
+                pass
+            case _:
+                return ""
     return configured["socket"]
 
 
@@ -1613,8 +1617,7 @@ def watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list[
                                 identity=session_staff.LiveSession(id=thread),
                                 process=session_staff.ProvedCodexPaneProcess(pid=pid)) as unit):
                             codex_row = record.by_current_session(thread)
-                            test_role = is_test_kind(codex_row.kind) if codex_row is not None else is_test_role(name)
-                            if not test_role:
+                            if codex_row is None or not is_test_kind(codex_row.kind):
                                 continue
                             agent = LiveCodexInspection(name, thread, pid)
                         case unit_lookup.ProvedAbsentUnit(pane=unit_lookup.LabeledSession(

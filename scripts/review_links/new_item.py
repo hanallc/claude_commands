@@ -32,7 +32,7 @@ from scripts.message import send_result
 from scripts.production import (
     investigation, list_exchange, nate_turns, producer_map, prompt_record, record_store, repeat_rule, staff, the_list,
 )
-from scripts.production.development_roles import base_kind, is_test_kind, is_test_role
+from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.review_links import change_page, for_you, list_draft, new_item_dialog, page_frame, review_actions, review_items, review_page, review_submissions
 from scripts.console_text import check as console_text
 
@@ -1150,10 +1150,7 @@ def _command_filing(session: str, words: new_item_dialog.FilingWords,
     return new_item_dialog.CommandFiling(origin, words)
 
 def test_filing_caller(session: str) -> bool:
-    """Check the exported name or read the caller's local staff row."""
-    name = os.environ.get("CLAUDE_SESSION_NAME", "")
-    if name:
-        return is_test_role(name)
+    """Read the stored kind of the calling session."""
     try:
         with redirect_stderr(io.StringIO()):
             row = staff.local_by_current_session(staff.native_id(session))

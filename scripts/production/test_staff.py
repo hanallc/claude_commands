@@ -161,16 +161,35 @@ class StaffKindTests(StaffTestCase):
         _ = self.write_document({"schema": 2, "rows": [row.to_json() for row in saved]})
 
         record = staff.local_snapshot()
-        self.assertCountEqual(record.rows, saved)
+        self.assertCountEqual([row.to_json() for row in record.rows], [row.to_json() for row in saved])
         self.assertCountEqual(record.find(kind="showrunner"), (live, runner))
-        self.assertEqual(record.find(kind="worker"), [worker])
-        job = staff.resolve_document_job(record, worker.current_session)
-        assert isinstance(job, staff.ActiveDocumentJob)
-        self.assertEqual((job.owner.row, job.binding), (worker, worker.job_binding))
+        [recorded_worker] = record.find(kind="worker")
+        self.assertEqual(recorded_worker.job_binding, worker.job_binding)
+        self.assertEqual(staff.resolve_owner(record, worker.id), staff.LegacyOwner(recorded_worker))
+        self.assertIsInstance(staff.resolve_document_job(record, worker.current_session), staff.NoDocumentJob)
         added = fixture_member("showrunner", name="another-live")
         written = cast(dict[str, list[dict[str, object]]], json.loads(self.staff_file.read_text(encoding="utf-8")))
         self.assertCountEqual(written["rows"], [row.to_json() for row in (*saved, added)])
         self.assertCountEqual(staff.local_snapshot().rows, (*record.rows, added))
+
+    def test_admission_reuses_the_stored_kind_of_an_existing_member(self) -> None:
+        live = fixture_member("showrunner", name="live-runner")
+        live = staff.rename(live.id, "i1716-live-runner")
+        test = fixture_member("test_showrunner", name="renamed-test-runner")
+        for member in (live, test):
+            with self.subTest(kind=member.kind):
+                admitted = staff.ensure("showrunner", name=member.name)
+                self.assertEqual((admitted.id, admitted.kind), (member.id, member.kind))
+
+    def test_profile_rename_recovery_uses_the_stored_kind_in_a_legacy_registry(self) -> None:
+        live = staff.rename(fixture_member("showrunner", name="fixture-live").id, "i1716-fixture-live")
+        test = fixture_member("test_showrunner", name="fixture-test")
+        with (mock.patch.object(staff, "_approved_registry_profiles", return_value=False),
+              mock.patch.object(staff, "_profile_receipts", return_value=[]) as receipts):
+            self.assertIsNone(staff.pending_profile_rename(live.name, "i1716-destination"))
+            receipts.assert_not_called()
+            self.assertIsNone(staff.pending_profile_rename(test.name, "fixture-destination"))
+            receipts.assert_called_once_with()
 
 
 class NativeRuntimeIdentityTests(StaffCommandTestCase):
@@ -2271,6 +2290,7 @@ class StaffTests(StaffCommandTestCase):
 
     def test_legacy_producer_recovery_uses_the_base_peer_admission_command(self) -> None:
         row = fixture_member("producer", name="legacy-recovery")
+        row = staff.rename(row.id, "i1716-live-recovery")
         successor = fixture_runtime_id("legacy-peer-recovery-successor")
         location = staff.PresentWorktree("mac", self.root / "producer-checkout")
         document = staff.LiveDoc("mac", self.root / "producer.md")
@@ -2280,6 +2300,7 @@ class StaffTests(StaffCommandTestCase):
         self.assertEqual(admitted, replace(row, current_session=staff.native_id(successor),
                                           worktree=location, doc=document))
         self.assertEqual(self.ssh_commands(), [
+            ["show", "--snapshot", "--gzip", "--json"],
             ["ensure", "producer", f"--name={row.name}", f"--runtime-id={successor}",
              "--worktree", "mac", str(location.path), "present", "--doc", "mac", str(document.path), "live", "--json"],
         ])

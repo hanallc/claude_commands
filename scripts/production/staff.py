@@ -1025,7 +1025,7 @@ class StaffRow:
             value.update(self.ownership.to_json())
         if self.owner_receipts:
             value["owner_receipts"] = [receipt.to_json() for receipt in self.owner_receipts]
-        if (is_test_kind(self.kind) or is_test_role(self.name)) and isinstance(self.job_binding, DocumentJobBinding):
+        if isinstance(self.job_binding, DocumentJobBinding):
             value["job_binding"] = self.job_binding.to_json()
         if self.delivery_receipts:
             value["delivery_ids"] = [
@@ -1113,14 +1113,11 @@ class StaffRow:
         deliveries: dict[str, datetime | UndatedDeliveryReceipt] = {}
         settlements: dict[str, datetime] = {}
         pending_deliveries: dict[str, PendingDelivery] = {}
-        if is_test_kind(kind) or is_test_role(name):
+        if is_test_kind(kind):
             ownership = _read_ownership(fields)
             if isinstance(ownership, RecordedOwnership):
                 known_fields.update(OWNERSHIP_FIELDS)
             known_fields.update(("owner_receipts", "delivery_ids", "pending_deliveries"))
-            if isinstance(ownership, RecordedOwnership) and "job_binding" in fields:
-                known_fields.add("job_binding")
-                binding = DocumentJobBinding.from_json(fields["job_binding"])
             try:
                 raw_receipts = cast(list[object], fields.get("owner_receipts", []))
                 receipts = tuple(OwnerReceipt.from_json(item) for item in raw_receipts)
@@ -1132,6 +1129,15 @@ class StaffRow:
                                       for key, attempt in cast(dict[str, object], pending).items()}
             except (TypeError, ValueError, KeyError) as error:
                 raise StaffUnreadable(f"{staff_id}: invalid owner evidence") from error
+        if "job_binding" in fields and (isinstance(ownership, RecordedOwnership)
+                                        or kind == "worker" and isinstance(_read_ownership(fields), RecordedOwnership)):
+            try:
+                binding = DocumentJobBinding.from_json(fields["job_binding"])
+            except StaffUnreadable:
+                if is_test_kind(kind):
+                    raise
+            else:
+                known_fields.add("job_binding")
         return cls(StaffId(staff_id), kind, name,
                    ReportsTo(StaffId(parent)) if isinstance(parent, str) else StaffRoot(), worktree, doc, current_session=StaffId(current),
                    role=parsed_role, home=parsed_home, launch_folder=launch_folder, unit_type=unit_type,
@@ -1200,7 +1206,7 @@ type OwnerResolution = StaffOwner | LegacyOwner | OwnerFenced | OwnerStopped | O
 def _resolve_owner(row: StaffRow | None, reference: str) -> OwnerResolution:
     if row is None or row.awaits_legacy_removal:
         return OwnerUnproved(f"{reference}: no current staff owner")
-    if not (is_test_kind(row.kind) or is_test_role(row.name)):
+    if not is_test_kind(row.kind):
         return LegacyOwner(row)
     proof = row.ownership
     if isinstance(proof, LegacyOwnership):
@@ -1235,7 +1241,7 @@ def resolve_document_job(record: StaffSnapshot, native_session: str) -> ActiveDo
     """Resolve the job only for the native owner that received it."""
     row = record.by_current_session(native_session)
     if (row is None or isinstance(row.job_binding, NoDocumentJob)
-            or not (is_test_kind(row.kind) or is_test_role(row.name))):
+            or not is_test_kind(row.kind)):
         return NoDocumentJob()
     owner = _resolve_owner(row, native_session)
     if not isinstance(owner, StaffOwner) or owner.generation != row.job_binding.generation:
@@ -2397,8 +2403,7 @@ def _validate(rows: list[StaffRow], unknown_rows: Sequence[dict[str, object]] = 
         elif row.parent.id not in unknown:
             parent = indexed.get(row.parent.id)
             allowed = _parent_kinds(row.kind)
-            if (row.kind == "worker" and is_test_role(row.name) and isinstance(row.job_binding, DocumentJobBinding)
-                    and parent is not None and is_test_role(parent.name)):
+            if row.kind == "worker" and isinstance(row.job_binding, DocumentJobBinding):
                 allowed = (*allowed, "producer")
             if row.kind == "test_worker" and isinstance(row.job_binding, DocumentJobBinding):
                 allowed = (*allowed, "test_producer")
@@ -3644,8 +3649,16 @@ _clone_start: ContextVar[NativeOwnerStart | UnprovedNativeStart | Literal["probe
 
 
 def admission_kind(kind: Kind, name: str) -> Kind:
-    """Use the test kind when admitting a reserved name."""
+    """Choose the kind for a new name."""
     return staff_kind(base_kind(kind), test=is_test_kind(kind) or is_test_role(name))
+
+
+def _admission_member(rows: Sequence[StaffRow], kind: Kind, name: str, parent: ReportsTo | StaffRoot) -> StaffRow | None:
+    exact = next((row for row in rows if (row.kind, row.name, row.parent) == (kind, name, parent)), None)
+    if exact is not None or is_test_kind(kind):
+        return exact
+    test_kind = staff_kind(base_kind(kind), test=True)
+    return next((row for row in rows if (row.kind, row.name, row.parent) == (test_kind, name, parent)), None)
 
 
 def _ensure_row(rows: list[StaffRow], kind: Kind, name: str, parent: ReportsTo | StaffRoot, *,
@@ -3656,7 +3669,8 @@ def _ensure_row(rows: list[StaffRow], kind: Kind, name: str, parent: ReportsTo |
                 expected_owner: StaffRow | None = None,
                 owner_start: NativeOwnerStart | UnprovedNativeStart = UNPROVED_NATIVE_START,
                 recover_committed: bool = False) -> StaffRow:
-    kind = admission_kind(kind, name)
+    existing = _admission_member(rows, kind, name, parent)
+    kind = existing.kind if existing is not None else admission_kind(kind, name)
     role = base_kind(kind)
     if unit_type is not None and (role != "unit" or unit_type not in UNIT_TYPES):
         raise StaffRefused(f"{kind}: invalid unit_type")
@@ -3666,8 +3680,6 @@ def _ensure_row(rows: list[StaffRow], kind: Kind, name: str, parent: ReportsTo |
         raise StaffRefused(f"{kind} cannot hold doc")
     if role != "showrunner" and isinstance(showrunner_log, ShowrunnerLog):
         raise StaffRefused(f"{kind} cannot hold showrunner_log")
-    existing = next((row for row in rows
-                     if (row.kind, row.name, row.parent) == (kind, name, parent)), None)
     if role == "showrunner" and not isinstance(doc, DocUnfilled):
         if existing is not None:
             doc = _document_for_owner(rows, existing.id, doc)
@@ -3735,13 +3747,15 @@ def ensure(kind: Kind, *, name: str, parent: ReportsTo | StaffRoot = STAFF_ROOT,
     """Admit the identity and its location in the same owner transaction."""
     if kind == "session":
         raise StaffRefused("use create-session to admit a session")
-    kind = admission_kind(kind, name)
-    test_role = is_test_kind(kind)
-    test_producer = kind == "test_producer"
+    selected_kind = kind
+    if not is_test_kind(kind) and (kind == "producer" or expected_owner is not None):
+        existing = _admission_member(initial_snapshot().all_rows, kind, name, parent)
+        selected_kind = existing.kind if existing is not None else admission_kind(kind, name)
+    test_producer = selected_kind == "test_producer"
     if test_producer and runtime_id and producer_start == "probe":
         producer_start = _producer_start(runtime_id)
     start = producer_start if test_producer and isinstance(producer_start, NativeOwnerStart) else UNPROVED_NATIVE_START
-    if not test_role:
+    if not is_test_kind(selected_kind):
         expected_owner = None
         recover_committed = False
     arguments = ["ensure", kind, f"--name={name}", f"--runtime-id={runtime_id}"]
@@ -3906,7 +3920,7 @@ def ensure_worker(identity: StaffId, name: str, parent: StaffId, *,
             raise StaffRefused(f"{design_claim}: the design worker was already published")
         if design_claim in record.sealed_design_starts:
             raise StaffRefused(f"{design_claim}: the design startup has ended")
-        if any(row.kind == admission_kind("worker", name) and row.name == name and row.reports_to(parent) for row in rows):
+        if _admission_member(rows, "worker", name, ReportsTo(parent)) is not None:
             raise StaffRefused(f"{name}: the worker slot already belongs to another claim")
         row = _ensure_row(rows, "worker", name, ReportsTo(parent), runtime_id=identity)
         published = replace(row, design_claim=design_claim)
@@ -5590,8 +5604,11 @@ def _approved_registry_profiles() -> bool:
 
 
 def _find_profile_rename(old: str, new: str, *, recover: bool) -> StaffRow | None:
-    if not is_test_role(new) and not _approved_registry_profiles():
-        row = initial_snapshot().resolve_member_reference(old)
+    if not _approved_registry_profiles():
+        record = initial_snapshot()
+        row = record.resolve_member_reference(old)
+        if row is UnresolvedStaffName.UNLISTED:
+            row = record.resolve_member_reference(new)
         if not isinstance(row, StaffRow) or not is_test_kind(row.kind):
             return None
     if not is_owner():
@@ -5647,7 +5664,7 @@ def recover_profile_transfer(giving: StaffId, unit: str, receiving: StaffId) -> 
                and base_kind(parent.kind) == "showrunner" and is_test_kind(parent.kind) for identity in (giving, receiving)):
         return None
     selected = record.by_id(StaffId(unit))
-    if not (is_test_kind(selected.kind) if selected is not None else is_test_role(unit)):
+    if selected is not None and not is_test_kind(selected.kind):
         return None
     matches: list[ProfileOperationReceipt] = []
     for receipt in _profile_receipts():

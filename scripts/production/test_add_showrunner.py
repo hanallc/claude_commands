@@ -53,6 +53,21 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 
 class NativeClaudeShowrunnerTests(StaffTestCase):
+    def test_existing_showrunner_profile_uses_the_stored_kind(self) -> None:
+        live = staff.rename(fixture_member("showrunner", name="fixture-live").id, "i1716-fixture-live")
+        test = fixture_member("test_showrunner", name="fixture-test")
+        models = write_registry(self.root / "models.conf", {"roles": {
+            f"showrunner.{live.name}.model": "claude:opus:medium",
+            f"showrunner.{test.name}.model": "claude:opus:medium",
+        }})
+        record = staff.local_snapshot()
+        with patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(models), "MODELS_LAUNCH_CONFIGURATION": ""}):
+            configuration = models_registry.launch_snapshot()
+            self.assertIsNone(add_showrunner.showrunner_profile(live.name, None, record, configuration))
+            profile = add_showrunner.showrunner_profile(test.name, None, record, configuration)
+        assert profile is not None
+        self.assertEqual(profile.triple.value(), "claude:opus:medium")
+
     def test_resume_uses_the_row_name_after_rename_and_conversation_change(self) -> None:
         _ = self.fixture_git(self.root, "init", "-qb", "main")
         document = self.root / "demo-production.md"

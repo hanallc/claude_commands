@@ -265,8 +265,13 @@ status.accounts.age_limit_seconds=45
         sessions: set[str] = set()
         binding = write_empty_binding_record(checkout)
         original_binding = binding.read_bytes()
-        for role in ("designer", "reviewer"):
-            name = f"i1716-pilot-{role}"
+        roles: tuple[tuple[staff.DocumentJobRole, staff.WorkerRole], ...] = (
+            ("designer", "astra-designer"), ("reviewer", "astra-reviewer"))
+        profiles = tuple(replace(self.document_worker(role, worker_role, "claude", self.root / ".claude1"),
+                                 name=f"pilot-document-profile-{role}") for role, worker_role in roles)
+        self.write_staff(self.unit, *profiles)
+        for (role, _), member in zip(roles, profiles, strict=True):
+            name = member.name
             settings = ["set-model", role, "opus", "high", "--member", name, "--request-id", uuid4().hex]
             with redirect_stdout(io.StringIO()) as output:
                 self.assertEqual(shutdown.main([*settings, "--dry-run"]), 0)

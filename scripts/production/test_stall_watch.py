@@ -5,7 +5,7 @@ from __future__ import annotations
 import ast
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import fcntl
 import hashlib
 import io
@@ -472,19 +472,36 @@ with open(os.environ['STALL_TEST_RCA_LOG'], 'a') as log:
             self.assertEqual((watch.stretch_path, watch.prompt_path, watch.prompt_key), before)
 
     def test_legacy_unit_with_a_codex_pane_is_skipped_before_staff_row_lookup(self) -> None:
-        pane = session_staff.LabeledSession(
-            "unit-one", session_staff.ClaudeNotRunning(), herdr.HerdrPlace("agents", "w1:p3"),
-            process=session_staff.ProvedCodexPaneProcess(456, "codex"),
-            identity=session_staff.LiveSession(unit_session("unit-one")),
-        )
-        observed = session_staff.LabeledProductions({"showrunner": {pane.unit: pane}})
-        self.assertEqual(observed.checked_unit("showrunner", pane.unit), session_staff.ProvedLiveUnit(pane))
-        with (mock.patch.object(session_staff, "group_labeled_sessions", return_value=observed),
-              mock.patch.object(unit_lookup, "unit_row", wraps=unit_lookup.unit_row) as lookup):
-            result = self.tick(START)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        lookup.assert_not_called()
+        live = unit_membership("showrunner", "codex-control")
+        live = staff.rename(live.id, "i1716-codex-control")
+        for name, native in ((live.name, live.current_session), ("i1716-unlisted", unit_session("unlisted"))):
+            with self.subTest(name=name):
+                pane = session_staff.LabeledSession(
+                    name, session_staff.ClaudeNotRunning(), herdr.HerdrPlace("agents", "w1:p3"),
+                    process=session_staff.ProvedCodexPaneProcess(456, "codex"),
+                    identity=session_staff.LiveSession(native),
+                )
+                observed = session_staff.LabeledProductions({"showrunner": {pane.unit: pane}})
+                self.assertEqual(observed.checked_unit("showrunner", pane.unit), session_staff.ProvedLiveUnit(pane))
+                with (mock.patch.object(session_staff, "group_labeled_sessions", return_value=observed),
+                      mock.patch.object(unit_lookup, "unit_row", wraps=unit_lookup.unit_row) as lookup):
+                    result = self.tick(START)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                lookup.assert_not_called()
         self.assertEqual(self.sent(), [])
+
+    def test_showrunner_alert_route_uses_the_stored_kind(self) -> None:
+        live = replace(showrunner_relationship("route-live"), name="i1716-route-live")
+        test = replace(live, id=staff.StaffId(str(uuid4())), current_session=staff.StaffId(str(uuid4())),
+                       kind="test_showrunner", name="fixture-test-route",
+                       ownership=staff.RecordedOwnership(1, "codex", local_machine()))
+        record = staff.StaffSnapshot((live, test))
+        for name, expected in ((live.name, "/fixture.sock"), (test.name, f"staff:{test.id}"),
+                               ("i1716-missing", "/fixture.sock")):
+            with self.subTest(name=name):
+                configured = showrunners.Showrunner(session="", name=name, socket="/fixture.sock", zone="UTC", doc="")
+                route = stall_watch._showrunner_route(configured, record)  # pyright: ignore[reportPrivateUsage]
+                self.assertEqual(route, expected)
 
     def test_a_new_owner_starts_an_idle_stretch_without_the_old_owner_marks(self) -> None:
         _ = copy_config_file_fixture(SCRIPT.parents[2] / "config/machines.conf", self.root / "machines.conf")

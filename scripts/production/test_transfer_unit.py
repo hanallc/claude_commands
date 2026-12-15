@@ -114,12 +114,14 @@ class UnitTransferTests(UnitTransferFixture):
 
     def test_transfer_changes_only_the_staff_parent(self) -> None:
         row = unit_membership("demo", "alpha")
+        row = staff.rename(row.id, "i1716-prefixed-alpha")
+        args = ["apply", "demo", row.name, "other"]
         parent = next(item for item in staff.find(kind="showrunner") if item.name == "other")
         before = {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
         with mock.patch.object(staff_move, "move_unit", wraps=staff_move.move_unit) as move_tab:
-            result = self.transfer("apply")
+            result = self.invoke(args)
             self.assert_ok(result)
-        move_tab.assert_called_once_with("demo", "alpha", "other",
+        move_tab.assert_called_once_with("demo", row.name, "other",
                                          identity=staff_move.PinnedUnit(row.id, parent.id))
         self.assertEqual(staff.by_id(row.id), replace(row, parent=staff.ReportsTo(parent.id)))
         changed = {path for path in before if path.read_bytes() != before[path]}
@@ -127,11 +129,11 @@ class UnitTransferTests(UnitTransferFixture):
         expected = [["--to", str(row.id), "--from", "showrunners", "--key",
                      f"transfer:{row.id}:{parent.id}", "--text", "Your unit now belongs to production other."]]
         self.assertEqual(self.messages(), expected)
-        self.assertIn("told alpha", result.stdout)
+        self.assertIn(f"told {row.name}", result.stdout)
         self.assertFalse(any("shutdown.py" in word or "launch_agent" in word
                              for command in self.commands for word in command))
         settled = {path: path.read_bytes() for path in before}
-        self.assert_ok(self.transfer("apply"))
+        self.assert_ok(self.invoke(args))
         self.assertEqual({path: path.read_bytes() for path in before}, settled)
         self.assertEqual(self.messages(), expected)
 
@@ -147,16 +149,17 @@ class UnitTransferTests(UnitTransferFixture):
                         "operator edit", "inherited", "peer", "mixed"):
             with self.subTest(stop_at=stop_at):
                 label = stop_at.replace(" ", "-")
-                case_prefix = "fixture-live" if stop_at == "mixed" else f"{prefix}-{label}"
+                case_prefix = f"fixture-{label}" if stop_at in ("staff", "mixed") else f"{prefix}-{label}"
                 giving, receiving, foreign = (f"{case_prefix}-{side}" for side in ("east", "west", "north"))
                 name = f"{case_prefix}-comet"
                 east_doc = self.giving / f"{giving}.md"
                 west_doc = self.receiving / f"{receiving}.md"
                 self.write(east_doc, self.production_doc("demo", self.giving))
                 self.write(west_doc, self.production_doc("other", self.receiving))
-                east = fixture_member("showrunner", name=giving, doc=staff.LiveDoc("natedev", east_doc))
-                west = fixture_member("showrunner", name=receiving, doc=staff.LiveDoc("natedev", west_doc))
-                north = fixture_member("showrunner", name=foreign)
+                parent_kind = "showrunner" if stop_at == "mixed" else "test_showrunner"
+                east = fixture_member(parent_kind, name=giving, doc=staff.LiveDoc("natedev", east_doc))
+                west = fixture_member(parent_kind, name=receiving, doc=staff.LiveDoc("natedev", west_doc))
+                north = fixture_member(parent_kind, name=foreign)
                 kind = "unit" if stop_at == "mixed" else "test_unit"
                 row = fixture_member(kind, name=name, parent=east.id,
                                      worktree=staff.PresentWorktree("natedev", self.root / name))
@@ -326,11 +329,11 @@ class UnitTransferTests(UnitTransferFixture):
         self.assert_ok(self.transfer("apply"))
         self.assertEqual(models.read_bytes(), before)
 
-    def test_live_profile_read_does_not_import_staff(self) -> None:
+    def test_named_profile_read_uses_staff_for_both_kinds(self) -> None:
         source = Path(__file__).resolve().parents[2]
         path = self.root / "profiles.conf"
-        live = "fixture-live-profile"
-        test = f"i1716-{self.root.parent.name}-2-profile"
+        live = staff.rename(fixture_member("showrunner", name="fixture-live-profile").id, "i1716-live-profile").name
+        test = fixture_member("test_showrunner", name="fixture-test-profile").name
         defaults = conf_fixture.TEST_CONFIG_DEFAULTS["models.conf"]
         self.write(path, f"{defaults}\n[roles]\nshowrunner.{live}.model=claude:sonnet:medium\n"
                    + f"showrunner.{test}.model=claude:opus:high\n")
@@ -343,7 +346,7 @@ class UnitTransferTests(UnitTransferFixture):
              + "print(json.dumps([before, live.triple.value(), after_live, test.triple.value(), loaded()]))",
              live, test], cwd=source, env={**self.env, "MODELS_CONFIG_FILE": str(path)},
             text=True, capture_output=True, check=True, timeout=15)
-        self.assertEqual(json.loads(result.stdout), [False, "claude:sonnet:medium", False, "claude:opus:high", True])
+        self.assertEqual(json.loads(result.stdout), [False, "claude:sonnet:medium", True, "claude:opus:high", True])
 
     def test_shared_transfer_keeps_the_registry_unlocked_during_git_network_calls(self) -> None:
         prefix = f"i1716-{self.root.parent.name}-2-shared"

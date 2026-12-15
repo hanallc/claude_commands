@@ -853,7 +853,7 @@ class AddUnitRerunTests(AddUnitTestCase):
             unit = use_test_tree(fixture.native.fixture.parent)
             prior_parent = staff.local_snapshot().parent_of(unit)
             assert prior_parent is not None
-            parent = staff.rename(prior_parent.id, pilot_name + "-parent")
+            parent = staff.rename(prior_parent.id, pilot_name.removeprefix("i1716-") + "-parent")
             unit = staff.rename(unit.id, pilot_name)
             worker_name = pilot_name + "-worker"
             worker = fixture.native.opened(worker_name, "review").row

@@ -768,17 +768,18 @@ class NewItemTests(ServerFixture):
         self.assertEqual(self.server.posts[0]["notice"], {"kind": "bug", "from_command": True,
                          "filing": {"filer": {"staff_id": filer.id}, "words": "nate"}})
 
-    def test_the_mac_forwards_a_live_named_caller_without_reading_staff(self) -> None:
-        session = str(uuid4())
+    def test_the_mac_forwards_a_prefixed_live_caller_without_reading_the_authority(self) -> None:
+        session = staff.StaffId(str(uuid4()))
+        caller = replace(BOB, name="i1716-live-caller", current_session=session)
         arguments = ["bug", "models", "Fix the chart."]
         with (mock.patch("platform.system", return_value="Darwin"),
               mock.patch.dict(os.environ, {"CODEX_THREAD_ID": session, "CLAUDE_CODE_SESSION_ID": "",
-                                           "CLAUDE_SESSION_NAME": "live-caller"}),
-              mock.patch.object(staff, "local_by_current_session", side_effect=staff.StaffUnreadable("Unavailable")) as local,
+                                           "CLAUDE_SESSION_NAME": caller.name}),
+              mock.patch.object(staff, "local_by_current_session", return_value=caller) as local,
               mock.patch.object(staff, "snapshot", side_effect=staff.StaffUnreadable("Unavailable")) as authority,
               mock.patch.object(main_publish, "ssh", return_value=subprocess.CompletedProcess([], 0, "", "")) as ssh):
             self.assertEqual(new_item.main(arguments), 0)
-        local.assert_not_called()
+        local.assert_called_once_with(session)
         authority.assert_not_called()
         self.assertEqual(shlex.split(cast(str, ssh.call_args.args[0])), [
             "env", "CODEX_THREAD_ID=", f"CLAUDE_CODE_SESSION_ID={session}",
@@ -831,17 +832,22 @@ class NewItemTests(ServerFixture):
 
     def test_mac_codex_caller_keeps_the_thread_and_rejects_stale_proof(self) -> None:
         caller_id, thread = (staff.StaffId(str(uuid4())) for _ in range(2))
-        caller = staff.StaffRow(caller_id, "test_producer", f"i1716-{uuid4().hex[:8]}-4-caller", staff.StaffRoot(),
+        caller = staff.StaffRow(caller_id, "test_producer", "fixture-codex-caller", staff.StaffRoot(),
                                 current_session=thread, ownership=staff.RecordedOwnership(7, "codex", "mac"))
         record = staff.StaffSnapshot((*MEMBERS.rows, caller))
         self.map_row(MODELS, BOB)
         arguments = ["bug", "models", "The chart has a gap."]
         with (mock.patch("platform.system", return_value="Darwin"),
               mock.patch.object(staff, "snapshot", return_value=record),
+              mock.patch.object(staff, "local_by_current_session", side_effect=record.by_current_session),
               mock.patch.dict(os.environ, {"CODEX_THREAD_ID": thread, "CLAUDE_CODE_SESSION_ID": "",
                                            "CLAUDE_SESSION_NAME": caller.name}),
               mock.patch.object(main_publish, "ssh", return_value=subprocess.CompletedProcess([], 0, "", "")) as ssh):
             self.assertEqual(new_item.main(arguments), 0)
+            live = replace(caller, kind="producer", name="i1716-live-caller")
+            with (mock.patch.object(staff, "local_by_current_session", return_value=live),
+                  mock.patch.dict(os.environ, {"CLAUDE_SESSION_NAME": live.name})):
+                self.assertFalse(new_item.test_filing_caller(thread))
         command = shlex.split(cast(str, ssh.call_args.args[0]))
         self.assertEqual(command[1:3], [f"CODEX_THREAD_ID={thread}", "CLAUDE_CODE_SESSION_ID="])
         variables = dict(variable.split("=", 1) for variable in command[1:4])
