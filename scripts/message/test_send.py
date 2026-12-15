@@ -6723,10 +6723,10 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                   for name in ("linus", "brain", "bob")]
         observed = self.recipient_roster(people, [])
         notes = self.root / "notes"
-        _ = self.enterContext(mock.patch.dict(os.environ, {
+        _ = self.enterContext(cast(AbstractContextManager[object], mock.patch.dict(os.environ, {
             "AGENT_NOTES_DIR": str(notes), "CLAUDE_CONFIG_DIR": str(self.root / "unnumbered"),
             "SESSION_TEMP_ROOT": str(self.root / "relay-sessions"),
-        }))
+        })))
         _ = write_config_fixture(self.root / "config/accounts.conf", "claude_credit_accounts=none")
         write_text_atomic(notes / "claude3.md", "---\nlogin: fixture@example.invalid\n---\n")
         write_text_atomic(self.root / ".claude.json", "{}")

@@ -10245,7 +10245,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
     cold_check = options.clears_when if options.text_id == "github.keys_cold" else ""
     identity = replace(message, to=stable.value)
     push_identity = PushIdentity(sender, key, options.reference) if key is not None and message.to == USER else None
-    postmaster_identity = replace(message, to=attempt_recipient.value)
+    postmaster_identity: Message = replace(message, to=attempt_recipient.value)
     # The producer's machine starts the repeat window when the batch arrives.
     recorded = ClaimGranted() if remote_producer else reserve_postmaster_claim(postmaster_identity, started, options.timeout)
     if (isinstance(recorded, ClaimGranted) and key is not None and claude_route
