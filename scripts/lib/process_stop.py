@@ -145,12 +145,16 @@ def _members(leader_pid: int) -> list[ProcessLifetime]:
     return members
 
 
-def cgroup_path(pid: int) -> Path:
-    """Read the cgroup v2 path for a process."""
+def _cgroup_path(pid: int) -> Path:
     for line in (PROC / str(pid) / "cgroup").read_bytes().splitlines():
         if line.startswith(b"0::"):
             return Path(os.fsdecode(line[3:]))
     raise FileNotFoundError("the process has no cgroup v2 entry")
+
+
+def cgroup_path(pid: int) -> Path:
+    """Read the cgroup v2 path for a process."""
+    return _cgroup_path(pid)
 
 
 def _directory_identity(unit: str, path: Path, directory: int) -> RunSliceIdentity:

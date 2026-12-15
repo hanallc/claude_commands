@@ -4563,7 +4563,7 @@ class StopResumeTests(unittest.TestCase):
             self.assertEqual(command[command.index("exec") + 1], "claude4")
             return ""
         self.start.side_effect = start_after_trust
-        with fake_current_scope(self.root / "memory", "target.scope", conf_dir=conf.directory()) as updates:
+        with fake_current_scope(self.root / "memory", "target.scope", conf_dir=self.root / "configuration") as updates:
             results = stop_resume.move_sessions(["alpha"], "claude4", why="usage limit")
             self.assertEqual(updates.read_text().splitlines(), [" ".join(
                 ["--user", "set-property", "--runtime", "target.scope", *agent_scope.agent_memory_properties(runtime=True)])])
@@ -7592,7 +7592,7 @@ class StopResumeTests(unittest.TestCase):
 
     def test_empty_resume_message_adds_no_argument_in_the_current_pane(self) -> None:
         tab = herdr.TabSession("w1:p2", "alpha", "w1", self.entry["session_id"])
-        with (fake_current_scope(self.root / "memory", "target.scope", conf_dir=conf.directory()) as updates,
+        with (fake_current_scope(self.root / "memory", "target.scope", conf_dir=self.root / "configuration") as updates,
               patch.object(os, "chdir"), patch.object(os, "execvpe", side_effect=SystemExit) as execute):
             with self.assertRaises(SystemExit):
                 stop_resume._exec_in_own_pane(tab, self.entry, "claude3", "")  # pyright: ignore[reportPrivateUsage]
@@ -7608,7 +7608,7 @@ class StopResumeTests(unittest.TestCase):
             return ""
 
         self.start.side_effect = run
-        with fake_current_scope(self.root / "memory", "target.scope", conf_dir=conf.directory()) as updates:
+        with fake_current_scope(self.root / "memory", "target.scope", conf_dir=self.root / "configuration") as updates:
             result = stop_resume.resume("alpha", why="maintenance")
             self.assertEqual(updates.read_text().splitlines(), [" ".join(
                 ["--user", "set-property", "--runtime", "target.scope", *agent_scope.agent_memory_properties(runtime=True)])])

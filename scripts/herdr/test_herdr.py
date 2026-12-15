@@ -7004,7 +7004,7 @@ class HerdrTests(unittest.TestCase):
                 prepared, "claude", [], herdr.NoOpeningPrompt(), 5000, agent="worker")
         self.assertIsInstance(launched.outcome, herdr.PromptSubmissionNotRequired)
         _command, = [command for command in self.commands()
-                     if command[2:4] == ["pane", "run"] and command[5].startswith(". ")]
+                     if command[2:4] == ["pane", "run"] and split_scope_preamble(command[5])[1].startswith(". ")]
         script, = sourced
         exports = shlex.split(script.split(" && export ", 1)[1])
         removals = shlex.split(script.rsplit("unset ", 1)[1].split(" && export ", 1)[0])
