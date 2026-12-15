@@ -3132,7 +3132,10 @@ def _read_report(value: str, review_key: str = "") -> ListReport | NoListReport:
         case _:
             raise ListError("invalid List report")
     if review_key and review_key != report.evidence_key:
+        _line(review_key, "report evidence key")
+        _line(report.evidence_key, "original report evidence key")
         return replace(report, evidence_key=review_key, original_evidence_key=report.evidence_key)
+    _line(report.evidence_key, "report evidence key")
     return report
 
 
@@ -4505,7 +4508,8 @@ def _handoff_list_records[T: ScannedListRow](keys: Collection[str], read_row: Ca
 
 
 def scan_list_records(*, require_root: bool = False,
-                      skip_unreadable: Callable[[staff.StaffId, str], bool] | None = None) -> tuple[ScannedListRow, ...]:
+                      skip_unreadable: Callable[[staff.StaffId, str], bool] | None = None,
+                      skip_recursive_rows: bool = True) -> tuple[ScannedListRow, ...]:
     """Read List rows. Raise an error for unreadable rows unless the caller can skip them.
 
     A missing root is an incomplete scan when the caller requires the root.
@@ -4538,6 +4542,8 @@ def scan_list_records(*, require_root: bool = False,
                 try:
                     rows.append(ScannedListRow(keeper, load(keeper, row.stem)))
                 except (OSError, ListError, RecursionError) as error:
+                    if isinstance(error, RecursionError) and not skip_recursive_rows:
+                        raise
                     if skip_unreadable is None or not skip_unreadable(keeper, row.stem):
                         raise
                     detail = " ".join(str(error).splitlines())
@@ -6253,7 +6259,7 @@ def has_legacy_bug_report(evidence_key: str, scope: str) -> bool:
     """Check whether the List write of a legacy Bug move already succeeded."""
     return any(isinstance(report := entry.item.report, ListReport) and report.kind is ReportKind.BUG
                and (report.evidence_key == evidence_key or scope and report.submission_scope == scope)
-               for entry in display_list_records(include_closed=True))
+               for entry in scan_list_records())
 
 
 def moved_report_candidate(keeper: staff.StaffId, evidence_key: str) -> investigation.ListDestination:
@@ -9501,7 +9507,7 @@ def reported_change_keys(keys: Collection[str]) -> frozenset[str]:
     """Name the change keys that a List report holds as its evidence."""
     wanted = frozenset(keys)
     reported: set[str] = set()
-    for row in _scan_change_links(wanted):
+    for row in _scan_change_links(wanted, include_report_and_log=True):
         if isinstance(report := row.item.report, ListReport):
             reported.update(wanted.intersection((report.evidence_key, report.original_evidence_key)))
     return frozenset(reported)
@@ -9521,23 +9527,46 @@ def _assigned_review_keys(keys: Iterable[str], identity: str, assigned: Mapping[
     return tuple(dict.fromkeys(key for key in keys if assigned.get(key, identity) == identity))
 
 
-def _scan_change_links(keys: Collection[str]) -> tuple[ScannedListRow, ...]:
-    """Skip damaged items unless their headers name a key in this write."""
+def _scan_change_links(keys: Collection[str], *, include_report_and_log: bool = False) -> tuple[ScannedListRow, ...]:
+    """Skip a damaged row only if its saved fields exclude the affected keys."""
+    def check_key(key: str) -> str:
+        _line(key, "change key")
+        return "" if key in keys else key
+
     def skip_unreadable(keeper: staff.StaffId, identity: str) -> bool:
         try:
-            with _store(keeper).path(identity).open(encoding="utf-8", errors="replace", newline="") as stream:
-                header = issues.read_numbered_header(stream)
-        except (OSError, ValueError):
-            return True
-        fields = issues.encoded_numbered_header_values(header, frozenset({"reviews"}))
-        for value in fields.get("reviews", []):
-            with suppress(ValueError):
-                reviews = _review_keys(cast(object, json.loads(issues.decode_numbered_field(value))))
-                if any(review in keys for review in reviews):
+            store = _store(keeper)
+            data = store.path(identity).read_bytes()
+            if not data.decode("utf-8", errors="ignore").strip():
+                # A file with no readable text holds no List fields.
+                return True
+            fields, body = store.parse_text(identity, data.decode("utf-8", errors="surrogateescape"))
+            number = int(fields["number"])
+            reviews = _review_keys(cast(object, json.loads(fields.get("reviews", "[]"))))
+            _validate_review_keys(reviews)
+            _ = "".join(reviews).encode()
+            if number != int(identity[1:]) or any(key in keys for key in reviews):
+                return False
+            if not include_report_and_log:
+                return True
+            report = _read_report(fields.get("report", ""), fields.get("report_review_key", ""))
+            if isinstance(report, ListReport):
+                _ = (report.evidence_key + report.original_evidence_key).encode()
+                if report.evidence_key in keys or report.original_evidence_key in keys:
                     return False
-        return True
+            _, log = _item_sections(fields, body)
+            _ = log.encode()
+            for line in log.removesuffix("\n").split("\n"):
+                entry = _read_log_line(line.removesuffix("\r"), number, lambda value: _read_schedule(value, series_run_limit))
+                _validate_log_source(entry.source)
+                _validate_time(entry.time)
+                if _remap_change_log(entry, check_key) != entry:
+                    return False
+            return True
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            return False
 
-    return scan_list_records(skip_unreadable=skip_unreadable)
+    return scan_list_records(skip_unreadable=skip_unreadable, skip_recursive_rows=False)
 
 
 @contextmanager
@@ -9608,7 +9637,7 @@ def remap_change_item_keys(names: change_routing.ListRowRemap,
         f"{path.stem.removeprefix(change_keys.CHANGE_LIST_PREFIX)}/{row}"
         for path, rows in names.rows.items() for row in rows
     }
-    records = _scan_change_links(required_keys)
+    records = _scan_change_links(required_keys, include_report_and_log=True)
     linked: dict[str, list[ScannedListRow]] = {original: [] for original in original_keys.values()}
     for row in records:
         for key in linked.keys() & row.item.reviews:

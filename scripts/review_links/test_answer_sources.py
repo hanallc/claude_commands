@@ -527,6 +527,28 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertFalse(the_list.exchange_filing_started(key))
         self.assertEqual(list(store.folder().glob("L*.md")), [path])
 
+    def test_required_filing_refuses_both_malformed_report_keys(self) -> None:
+        record = self.cut_native_question("malformed-report-key")
+        key = update_registration.staff_question_source_key(record)
+        item = the_list.add(KEEPER.id, "Choose a plan", owner=OWNER.id, source="nate", changes={})
+        store = list_draft.list_records(KEEPER.id, the_list.ListError)
+        identity = item.id
+        fields, body = store.read(identity)
+        path = store.path(identity)
+        counter = store.counter_path().read_bytes()
+        for original_key, review_key in (("old-key", key + "\n"), (key + "\n", "new-key")):
+            with self.subTest(review_key=review_key):
+                report = json.dumps([the_list.ReportKind.QUESTION, original_key, item.title])
+                store.write(identity, {**fields, "report": report,
+                                       "report_review_key": review_key}, body)
+                before = path.read_bytes()
+                with self.assertRaisesRegex(the_list.IncompleteListScan, identity):
+                    answer_sources.file_saved_question(record, MEMBERS, required=True)
+                self.assertEqual(path.read_bytes(), before)
+                self.assertEqual(store.counter_path().read_bytes(), counter)
+                self.assertIs(the_list.exchange_reservation(key), the_list.NextNumber.AVAILABLE)
+                self.assertEqual(list(store.folder().glob("L*.md")), [path])
+
     def test_review_reports_a_recursive_list_row_once_and_keeps_its_neighbor(self) -> None:
         saved = the_list.add(KEEPER.id, "Visible destination", owner=OWNER.id, source="nate", changes={})
         damaged = the_list.add(KEEPER.id, "Unreadable destination", owner=OWNER.id, source="nate", changes={})

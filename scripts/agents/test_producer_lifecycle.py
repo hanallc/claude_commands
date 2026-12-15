@@ -709,6 +709,7 @@ class ProducerLifecycleTests(unittest.TestCase):
             self.assertIn("new open items belong to the producer", command("retire", row.name, "--to", destination.name)[2])
             self.assertEqual(send.call_args_list[2], send.call_args_list[3])
             self.assertEqual(staff.snapshot().by_path(row.name), row)
+            self.assertEqual(the_list.load(morty.id, during_stop[0].id).producer, destination.id)
             send.side_effect = None
             result = command("retire", row.name, "--to", destination.name)
             self.assertEqual(result[0], 0, result)
@@ -874,6 +875,33 @@ class ProducerLifecycleTests(unittest.TestCase):
                     self.assertTrue(path.read_bytes() == original, f"{path.name} changed")
             stop.assert_not_called()
             send.assert_not_called()
+        self.assertEqual((status, output), (2, ""))
+        self.assertIn(damaged.id, errors)
+        self.assertIsNotNone(staff.snapshot().by_id(row.id))
+
+    def test_retirement_checks_for_list_damage_after_shutdown(self) -> None:
+        source = self.producer("morty")
+        owner = fixture_member("showrunner", name="show")
+        assert isinstance(source.worktree, staff.PresentWorktree)
+        row = producer_creation.admit_clone("dwight", fixture_runtime_id("clone with damage during stop"),
+            staff.ProducerClone(source.id), source.worktree, staff.SessionHome(self.root / ".claude3"))
+        _ = write_config_fixture(self.config / "console.conf", f"page.list.owner={source.id}\n")
+        item = the_list.add(source.id, "Open work", owner=owner.id, source="fixture", changes={"producer": row.id})
+        damaged = the_list.add(source.id, "Work damaged during stop", owner=owner.id, source="fixture", changes={})
+        store = list_draft.list_records(source.id, the_list.ListError)
+        path = store.path(item.id)
+        before = path.read_bytes()
+
+        def damage_list(_row: staff.StaffRow) -> None:
+            _ = store.path(damaged.id).write_text("missing frontmatter\n", encoding="utf-8")
+
+        with (patch.object(producer_lifecycle, "_machinery_stop", side_effect=damage_list) as stop,
+              patch.object(staff, "require_stopped"),
+              patch.object(restart_support, "send_message", return_value={"kind": "sent"}) as send):
+            status, output, errors = command("retire", row.name)
+        stop.assert_called_once_with(row)
+        self.assertEqual(path.read_bytes(), before)
+        send.assert_not_called()
         self.assertEqual((status, output), (2, ""))
         self.assertIn(damaged.id, errors)
         self.assertIsNotNone(staff.snapshot().by_id(row.id))

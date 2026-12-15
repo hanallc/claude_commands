@@ -4507,6 +4507,34 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 assert isinstance(verdict, the_list.ChangeVerdict)
                 self.assertEqual((verdict.evidence_key, verdict.words), (key, words))
 
+    def test_change_join_refuses_an_unreadable_report_or_log_reference(self) -> None:
+        key = "runner/C11"
+        item = self.add()
+        _ = the_list.file_change_verdict_report(item.id, key, "Check the margin.", title=item.title)
+        unlinked = the_list.unlink(MORTY.id, item.id, (key,), source="test")
+        self.assertEqual(unlinked.reviews, ())
+        store = list_draft.list_records(MORTY.id, the_list.ListError)
+        fields, body = store.read(item.id)
+        path = store.path(item.id)
+        reviews = self.root / "reviews"
+        names = change_routing.ListRowRemap(reviews / "change-review - joined.md",
+                                            {reviews / "change-review - runner.md": {"C11": "C2"}}, {})
+        log_only = {name: value for name, value in fields.items() if name != "report"}
+        for fault in ("recursive schedule", "unreadable report", "unreadable log"):
+            with self.subTest(fault=fault):
+                if fault == "recursive schedule":
+                    depth = 20_000
+                    store.write(item.id, {**fields, "schedule": "[" * depth + "0" + "]" * depth}, body)
+                    with self.assertRaises(RecursionError):
+                        _ = the_list.load(MORTY.id, item.id)
+                else:
+                    store.write(item.id, {**(fields if fault == "unreadable report" else log_only),
+                                          "state": "invalid"}, body)
+                before = path.read_bytes()
+                with self.assertRaisesRegex(the_list.IncompleteListScan, item.id):
+                    _ = the_list.remap_change_item_keys(names, {"joined/C2": key}, None)
+                self.assertEqual(path.read_bytes(), before)
+
     def test_repeat_change_link_skips_only_unrelated_damaged_items(self) -> None:
         item = self.add()
         unrelated = self.add()
@@ -4528,6 +4556,17 @@ the_list.fire_scheduled(timedelta(minutes=2))
         with self.assertRaisesRegex(the_list.IncompleteListScan, unrelated.id):
             _ = the_list.link(MORTY.id, item.id, (key,), source="test")
         self.assertEqual((target.read_bytes(), target.stat().st_mtime_ns), before)
+
+    def test_legacy_bug_ownership_refuses_an_unreadable_report(self) -> None:
+        item = self.add()
+        key = "investigation/owner/I1"
+        store = list_draft.list_records(MORTY.id, the_list.ListError)
+        fields, body = store.read(item.id)
+        report = json.dumps([the_list.ReportKind.BUG, key, "The bug report."])
+        store.write(item.id, {**fields, "report": report, "state": "invalid"}, body)
+
+        with self.assertRaisesRegex(the_list.IncompleteListScan, item.id):
+            _ = the_list.has_legacy_bug_report(key, "")
 
     def test_change_verdict_keeps_the_legacy_pick_for_two_open_or_closed_holders(self) -> None:
         for number, state in enumerate((the_list.ItemState.NEW, the_list.ItemState.CLOSED), start=11):
