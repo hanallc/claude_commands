@@ -6732,7 +6732,8 @@ const refresh = createPageRefresh(tick);
             self.assertEqual(row["pid"], request.owner.pid)
             self.assertEqual(row.get("runs_on"), "natedev or mac")
             self.assertEqual(row.get("targets"), ["natedev", "mac"])
-            self.assertEqual(row.get("candidate_reasons"), f"natedev: {admission_records.run_limit_text(limit)} · mac: busy")
+            named = replace(limit, holders=("fixture test-affected",))
+            self.assertEqual(row.get("candidate_reasons"), f"natedev: {admission_records.run_limit_text(named)} · mac: busy")
 
     def mac_wait_during_local_pressure_page(self) -> memory_feed.MemoryPage:
         from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, placement_request, publish_candidate
