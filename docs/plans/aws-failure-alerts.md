@@ -1,145 +1,165 @@
 # AWS failure alerts (List 2864)
 
-## Sources
+## Sources and current alerts
 
-1. **Launch failure.** `GateWorker.record_launch` writes `result`, `error_code`, `region`, and `instance_type` in `scripts/aws_target/cloud_gate.py:1503–1523`.
-   The launch worker records the reply at `scripts/aws_target/cloud_gate.py:2063–2078` and exceptions at `scripts/aws_target/cloud_gate.py:2088–2099`.
-   The writer selects `cloud-gate-launches.jsonl` or `cpu-gate-trial-launches.jsonl` at `scripts/aws_target/cloud_gate.py:399–411`.
-   The worker can confirm an earlier launch during recovery at `scripts/aws_target/cloud_gate.py:1687–1706`.
-2. **Cost read failure.** The tick child writes `aws_target: account refresh unavailable: <exception type>` to the service journal at `scripts/aws_target/aws_target.py:1159–1167`.
-   That catch also covers local errors. The read outcome comes from `CostLedger._read_cost_explorer` at `scripts/aws_target/ledger.py:6790–6827`.
-   The ledger saves each failed read and a pending or delivered notice at `scripts/aws_target/ledger.py:6853–6869`.
-   The saved `failure_streak` in `scripts/aws_target/ledger.py:1605–1619` is a Boolean. The new alert needs a count of consecutive failures.
-3. **Service restart.** Systemd owns `NRestarts` for the user unit `aws-target.service`.
+1. **Launch problem, alert 70.** `GateWorker.record_launch` writes `result`, `error_code`, `region`, and `instance_type` in `scripts/aws_target/cloud_gate.py:1503–1523`.
+   The worker records replies and exceptions at `scripts/aws_target/cloud_gate.py:2063–2099`. It confirms recovered launches at lines 1687–1706.
+   The writer selects `cloud-gate-launches.jsonl` or `cpu-gate-trial-launches.jsonl` at lines 399–411.
+   Alert 70 reads the cloud gate journal from the existing minute sample. It sends once per open cause, which a person clears.
+   Its registry row is at `scripts/alerts/registry.py:407–410`. Its sender and manual cause workflow are documented at `docs/as-built/builds-aws-target.md:825–862`.
+   The installed `alerts.conf` showed `off=none` on Dec 15 HKT, so alert 70 was on.
+   When 70 is off, the watch still records causes and removes pending notices (`scripts/aws_target/launch_watch.py:266–282`).
+   Any change to turn alert 70 on requires nate's approval.
+2. **Cost read failed, alert 73.** The tick child writes `aws_target: account refresh unavailable: <exception type>` at `scripts/aws_target/aws_target.py:1159–1167`.
+   That catch includes local errors. Use the actual Cost Explorer fetch outcome at `scripts/aws_target/ledger.py:6790–6827`.
+   The ledger saves failed reads and notice state at `scripts/aws_target/ledger.py:6853–6917`. The saved `failure_streak` is a Boolean at lines 1605–1619.
+   Alert 73 currently sends on the first paid read failure. It sends once per streak and clears on the next good read.
+   Change alert 73 because it already represents this streak and routes to the same duty.
+3. **Service restart, proposed alert 77.** Systemd owns `NRestarts` for the user unit `aws-target.service`.
    `/etc/nixos/modules/linux/aws-build.nix:16–21` starts `aws_target.py serve` and sets `Restart = "on-failure"`.
-   The supervisor logs a code-change exit at `scripts/aws_target/aws_target.py:1199–1202`. It logs bounded child failures at `scripts/aws_target/aws_target.py:1208–1212`.
-   Read the restart count at supervisor startup with `systemctl --user show --property=NRestarts,MainPID -- aws-target.service`.
-   Use the sample only if `MainPID` matches this supervisor. Parse `NRestarts` as a nonnegative integer.
+   The supervisor logs a code-change exit at `scripts/aws_target/aws_target.py:1199–1202`. It logs bounded tick failures at lines 1208–1212.
+   The AWS registry rows at `scripts/alerts/registry.py:362–411` have no restart alert for this unit.
+   Alert 40 covers agent session restarts. `scripts/aws_target/gate_fork_server.py:74` routes notices for the gate fork server.
+   Read the count at supervisor startup with `systemctl --user show --property=NRestarts,MainPID -- aws-target.service`.
+   Accept a nonnegative count only if `MainPID` matches the running supervisor.
 
 ### Launch classification
 
 Use `result=refused` with a region and instance type as evidence of a failed launch.
-`scripts/aws_target/aws_page.py:675–682` uses the shared classifier in `scripts/aws_target/launch_evidence.py:12–41, 63–86`.
-Use its `NormalLaunchRefusal` and `OtherLaunchRefusal` categories for the journal rows.
+Use the classification shared by the AWS page and `scripts/aws_target/launch_evidence.py:12–41, 63–86`.
 
 | Evidence | Rule |
 | --- | --- |
-| `GATE_ZONE_REFUSALS` in `scripts/aws_target/ledger.py:65` | Skip `InsufficientInstanceCapacity`, `InsufficientSpotCapacity`, and `SpotMaxPriceTooLow`. These describe an offer the worker cannot use. |
-| `QUOTA_REFUSALS` in `scripts/aws_target/run_cost.py:87, 981` | Skip `MaxSpotInstanceCountExceeded` and `VcpuLimitExceeded`. The pool has no quota room. |
-| `OtherLaunchRefusal` or an unknown code on a `refused` row | Alert on `Blocked`, authorization errors, service errors, and the other codes in this category. An empty code on a `refused` row also counts. |
-| A confirmed launch for the same region and instance type | Clear the streak. The worker confirms one usable instance in the reply or finds it during recovery. |
-| `fallback`, `finished`, `expired`, or `spot-interrupted` | Leave the streak as it is. These rows describe a route or a later outcome. An off switch that stops a launch also leaves the streak as it is. |
+| `GATE_ZONE_REFUSALS` at `scripts/aws_target/ledger.py:65` | Skip `InsufficientInstanceCapacity`, `InsufficientSpotCapacity`, and `SpotMaxPriceTooLow`. These describe offers the worker cannot use. |
+| `QUOTA_REFUSALS` at `scripts/aws_target/run_cost.py:87, 981` | Skip `MaxSpotInstanceCountExceeded` and `VcpuLimitExceeded`. The pool has no quota room. |
+| `OtherLaunchRefusal` or an unknown code on a `refused` row | Count `Blocked`, authorization errors, service errors, and the other codes in this category. A `refused` row with an empty code also counts. |
+| A confirmed launch for the same region and type | Clear the streak. Require a confirmed instance in the reply or during recovery. |
+| `fallback`, `finished`, `expired`, or `spot-interrupted` | Leave the streak open. These rows describe a route or a later outcome. |
 
-`capacity_error` in `scripts/aws_target/cloud_gate.py:506–509` also lets the worker try another offer after `Unsupported` or an invalid instance type.
-These codes still count as failures for this alert because the AWS page classifies them as `OtherLaunchRefusal`.
-The launch journal has `refused` rows for errors. The classifier reads `Blocked` from `error_code`.
-The AWS page also accepts some fallback evidence. Route fallback rows can lack a region and instance type (`scripts/aws_target/cloud_gate_run.py:838–856`).
-This design uses launch request rows. A GPU path that reports a refusal only in its result file needs a launch row to enter this alert.
+The launch worker can try another offer after `Unsupported` or an invalid instance type (`scripts/aws_target/cloud_gate.py:506–509`).
+These codes count because the AWS page classifies them as `OtherLaunchRefusal`.
+A switch that stops a launch before a request supplies no launch failure.
+A path that reports a refusal only in its result file needs a launch journal row to enter alert 70.
 
 ## Send points and text
 
-| Alert | Send point | Notice |
-| --- | --- | --- |
-| 75 | Process the new row in `write_launch_row` after the journal append. Pass launch confirmation from the worker for a success row. | `AWS failed to launch <type> in <region> (<error code>). Check the launch log.` |
-| 76 | Process the failed scheduled read inside the account refresh path at the final fetch outcome. Submit delivery when the count reaches two. | `Two consecutive AWS cost reads failed. Switch AWS off now. Check the aws-target.service journal.` |
-| 77 | Process `NRestarts` at `serve` startup before the first tick. Submit delivery when the count increases. | `aws-target.service restarted. NRestarts is <count>. Check the service journal.` |
+| Number | Alerts page name | Starts | Repeats | Clears |
+| --- | --- | --- | --- | --- |
+| 70 | AWS launch problem | First launch failure outside capacity, quota, or price limits | Once per region and type per streak | Confirmed launch in that region and type |
+| 73 | Cost read failed | Second consecutive failed AWS cost read | Once per streak | Next good cost read |
+| 77 | AWS service restarted | `NRestarts` increases | Once per observed increase | The service completes a tick |
 
-Use an approved error code or `unknown code` in alert 75. Omit raw AWS errors from all notices and page details.
-The current writer can record `launched` before it validates the reply. Require the confirmed success signal before clearing a streak.
-Process row order under the existing journal lock, then release it before submitting delivery.
+1. **Alert 70.** After the journal append, start the existing launch watch to process the new row.
+   Use its saved cursor to process rows in order. Use a cursor for each journal that supplies alert evidence.
+   Require `launch_confirmed` on a success row. The current writer can record `launched` before it validates the reply.
+   Send `AWS failed to launch <type> in <region> (<error code>). Check the launch log.`
+   Use a safe error code or `unknown code`. List the active region and type pairs in the one Alerts page row.
+2. **Alert 73.** Count one scheduled Cost Explorer fetch after its request attempts and pages end. Count a terminal failure only if a request started.
+   Skipped, deferred, cached, and capped reads supply no outcome. A manual probe also supplies no outcome for this alert.
+   Write the counter under the existing account refresh lock. Submit urgent delivery on the second failure in that tick.
+   Dispatch with the existing `systemd-run --user --no-block` pattern in `scripts/aws_target/launch_watch.py:243–249`.
+   Start delivery outside the tick so its deadline cannot stop the sender. Use `--urgent` and the existing sender timeout.
+   Send `Two consecutive AWS cost reads failed. Switch AWS off now. Check the aws-target.service journal.`
+3. **Alert 77.** Process the systemd count at supervisor startup before the first tick.
+   Send `aws-target.service restarted. NRestarts is <count>. Check the service journal.`
+   Use the existing service path to resume pending delivery after a restart.
 
-For alert 76, count a scheduled Cost Explorer fetch that made a request and returned a terminal failure.
-Count one fetch after its request retries and pages. Count an expired request if it started.
-A skipped, deferred, or capped read leaves the count as it is. A manual probe also leaves it as it is.
-Record the outcome while the account refresh lock orders the reads.
-Submit the urgent notice before the existing failure notice can use the tick's remaining time.
-Use the existing `systemd-run --user --no-block` pattern in `scripts/aws_target/launch_watch.py:243–249` for delivery outside the tick.
-Submit on the second failure in the same tick. Use the existing sender timeout and `--urgent`.
-Each source submits its event directly. The existing service resumes pending delivery at startup and after a tick exits.
-Use the current service interval for ticks and the current sender timeout for delivery.
-
-Follow the duty and switch path in the hours gap sender (`scripts/aws_target/aws_target.py:432–454, 684–699`).
-Follow CPU gate image alert 68 for active records (`scripts/aws_target/aws_target.py:601–655`).
-Put the three rows in the AWS section of `scripts/alerts/registry.py`.
-Use `switch.allowed` for delivery. Update the active record even when the switch silences delivery.
-Use `active.record` and `active.clear` from `scripts/alerts/active.py:37–56`.
-The Alerts page uses these records for the details at `scripts/review_links/alerts_page.py:227–238`.
-
-| Number | Alert | Starts | Threshold | Goes to | Repeats | Clears |
-| --- | --- | --- | --- | --- | --- | --- |
-| 75 | AWS launch failed | An AWS launch fails outside capacity, quota, or price limits | First failure | Duty holder | Once per region and type per streak | A confirmed launch in that region and type |
-| 76 | AWS cost reads failed twice | An account cost read fails again | Two consecutive failed reads | Duty holder | Once per streak | The next good cost read |
-| 77 | AWS service restarted | The AWS service starts again after a failure | `NRestarts` increases | Duty holder | Once per observed increase | The service completes a tick |
-
-Use the notice text in the active details. Show the time, action, and delivery status.
-For alert 75, list all active region and type pairs in its one row.
-Alert 70 tracks issues until a person clears them (`docs/as-built/builds-aws-target.md:825–862`).
-Alert 73 reports the first paid read failure to the duty in `notification_recipient` (`scripts/alerts/registry.py:384–386`).
+Use `switch.allowed` and the current sender timeout. Update active records even when the switch silences delivery.
+Use `active.record` and `active.clear` as in the CPU gate image alert (`scripts/aws_target/aws_target.py:601–655`).
+Show the notice, time, action, and delivery status in the Alerts page details.
+Use the existing minute sample to recover a missed launch watch start. Use the existing tick path to recover a missed cost notice start.
+Each new event starts from its source. The existing service and sample provide recovery without an added schedule.
 
 ## Repeat and clear rules
 
-1. **Launch.** Create one notice at the first failure for a region and type. Later failures update the same entry.
-   A confirmed launch clears that entry. Clear alert 75 when the last entry clears.
-2. **Costs.** Save the first failure and send once on the second consecutive failure. Further failures stay in the same streak.
-   Reset the count and clear alert 76 when a fresh scheduled read succeeds. A cached bill or tick exit alone supplies no read result.
-3. **Restart.** Save the last observed count and boot identity. On a new boot or a counter reset, start from zero.
-   The first positive count sends one notice. Each later increase sends one notice, even if the count jumps by more than one.
-   An equal count leaves the state as it is. If systemd cannot supply the count, retain the last sample and log the read fault.
-   Clear alert 77 on the current supervisor's first tick with status 0. Keep the count so the same restart cannot send again.
+1. **Launch.** Save active streaks by region and type in the existing `aws-launch-problems.json`.
+   Open a streak only on the first failure. Later failures update it. A confirmed launch clears the matching entry.
+   Clear alert 70 when the last pair clears. Keep the manual cause list for mark and clear operations.
+   Replace the old per-cause sender with the streak sender. Start from the journal cursors at rollout and send for new streaks only.
+2. **Costs.** Save the consecutive failure count with the existing cost read notice state. Keep recording the failure history from the first failure.
+   A fresh scheduled read clears the count and alert 73. A third failure in an open streak sends no new notice.
+   Carry forward a confirmed delivery for a streak that was open at rollout. Count new scheduled outcomes for any unconfirmed legacy streak.
+3. **Restart.** Save the last count and boot identity in the AWS target state directory.
+   Begin at zero on a new boot or a counter reset. Send once on each observed increase, including a jump of several counts.
+   An unreadable count leaves the last sample in place. Log the read fault.
+   Clear alert 77 on the current supervisor's first tick with status 0. Keep the count for the next comparison.
 
-Keep the counters, open entries, notice tokens, and delivery results in `aws-failure-alerts.json` in the AWS target state directory.
-Save each change atomically under `aws-failure-alerts.lock`. This state remains after a service restart.
-Use the shared active directory only for the page record. Rebuild those records from the saved state at startup.
-Record any new notice as pending before submitting delivery.
-
-Use one sender lock per alert number. This prevents two workers from sending the same notice and lets the urgent cost notice proceed during other sends.
-Claim delivery under the state lock if the token still matches the active state. A clear cancels an unclaimed notice.
-Release the state lock before calling the message sender.
-Use `--once-per-key` with the saved token to cover an exit after delivery but before confirmation.
-If the sender confirms that it accepted a message for later delivery, show it as queued. Keep an unconfirmed notice pending with the same key.
-Retry pending delivery only through an existing source or service path.
+Save state before submitting delivery. Reuse the launch and cost state locks for those alerts.
+Use a state lock for 77. Use one send lock per alert so launch delivery cannot delay the urgent cost notice.
+Claim the current token under the state lock. Release that lock before calling the sender.
+Keep the same `--once-per-key` key after an unconfirmed send. A clear cancels an unclaimed notice.
+Record an accepted queued message as queued. Recover pending notices through the existing service and watch paths.
 
 ## Role
 
-Add the `aws-failure-alerts` duty to `staff.Duty` in `scripts/production/staff.py`.
-Assign it to the producer with `agents duty move aws-failure-alerts --to bob` after approval.
-The staff writer saves the duty in bob's `duties` list in `~/.local/state/staff/staff.json` and enforces one current holder.
-Set `failure_alert_recipient=aws-failure-alerts` in `aws_target.conf`. The setting holds a duty name.
-Use `DutyRoute("aws_target", "failure_alert_recipient")` for all three rows.
-At send time, `duty_alert.configured` resolves the current holder through the staff snapshot (`scripts/production/duty_alert.py:39–55`).
-Use `Recipient.address` and `Recipient.message` for delivery.
-The Alerts page resolves the same duty and shows the current holder's name.
-If the duty has no holder, the existing route uses the console owner and names the missing duty.
+Alerts 69, 70, and 73 use `DutyRoute("aws_target", "notification_recipient")`.
+The installed value is `aws-notices`. The staff snapshot on Dec 15 HKT showed bob as its current holder.
+Use the same route for alert 77. The Alerts page shows the current duty holder.
+At send time, `duty_alert.configured` resolves the holder from the staff snapshot (`scripts/production/duty_alert.py:39–55`).
+Use `Recipient.address` and `Recipient.message` for delivery. The existing fallback names a missing duty to the console owner.
+
+## AWS page read alert (alert 69)
+
+Alert 69 already uses the `aws-notices` duty. It groups failed or recovered reads during publication (`scripts/alerts/aws_reads.py:69–95`).
+On Dec 11 and Dec 15, two reported notices each listed 11 image storage reads as `failed: other`.
+The reports placed both runs outside the live publisher. The live record showed no failure.
+
+### Show the error beside the cause
+
+`read_failure` classifies permission, credentials, and timeout. Its final branch returns `other` (`scripts/aws_target/aws_target.py:106–122`).
+`_read_image_region` passes six exception types through it (`scripts/aws_target/aws_page.py:1124–1127`).
+These are `AwsUnavailable`, `OSError`, `ValueError`, `KeyError`, `TypeError`, and `subprocess.SubprocessError`.
+Render the cause and a safe diagnostic in the alert 69 notice.
+For an AWS response use the code from the parsed AWS CLI header. For a local error use the exception class name.
+Use the wrapper class when an AWS error has no valid code. Keep the known operation for a permission failure.
+For example, show `missing permission (AccessDenied, ec2:DescribeImages)` or `other (ValueError)`.
+Build this detail from those fields only. Keep raw exception text out of the notice, saved alert text, and page detail.
+
+### Require proof of live state before sending
+
+`aws_reads.deliver` compares the resolved path with the live folder under the account home (`scripts/alerts/aws_reads.py:100–113`).
+A private bind mount can present the same path. Require proof of the directory that the host sees.
+Use the test refusal pattern in `scripts/lib/limit_stops.py:70–85`. Refuse a marked test even if it uses the live path.
+Also apply the existing test scope check in `scripts/lib/python_startup/runtime_test_proof.py:296`.
+
+On Linux, read the account's user manager `MainPID` from the host system manager over its fixed system bus.
+Open the default AWS state folder through that process's root view. Compare its device and inode with the publisher's opened directory.
+Open the notice file and its locks relative to the verified directory descriptor.
+Refuse if the host view is unavailable or the two directories differ.
+Apply the check before adding evidence to the live outbox and before sending from it.
+A private publish can render its page and keep local diagnostics. Log the delivery refusal locally.
+This is a new refusal. Get nate's approval before implementing or enabling it.
 
 ## New names for bob to review with nate
 
-1. Use the `aws-failure-alerts` duty and the `failure_alert_recipient` key in `aws_target.conf`.
-2. Use alert numbers 75, 76, and 77. Use delivery keys of the form `aws-failure:<number>:<token>`.
-3. Add `scripts/aws_target/failure_alerts.py` and `scripts/aws_target/test_failure_alerts.py`.
-4. Add `aws-failure-alerts.json`, `aws-failure-alerts.lock`, and `aws-failure-alerts.<number>.send.lock`.
-   The existing active protocol supplies `alerts/active/<number>.json`.
+1. Add alert 77, `AWS service restarted`. Reuse alerts 69, 70, and 73 and their switch numbers.
+2. Add `launch_confirmed` to success rows, `streaks` to the launch watch state, and `consecutive_failures` to the cost read notice state.
+3. Add `aws-service-restart-alert.json`, `aws-service-restart-alert.lock`, and `aws-service-restart-alert.send.lock` in the AWS state folder.
+4. Add `cost-read-notice.send.lock` and a `deliver-cost-read-notice` entry point in `aws_target.py`.
 
 ## Tests
 
-1. Use fixture launch rows. Check the first failure, a repeat, success, and a new failure after success.
-   Check separate region and type pairs, skipped refusals, an unknown code, and a reply without confirmed success.
-2. Use fixture read outcomes. Check silence on failure one and immediate urgent submission on failure two.
-   Check a third failure, a good read, and a new pair of failures. Check retries, skipped reads, and a held key.
-   Restart the test process between failures and check that the second failure still sends.
-3. Use fixture systemd replies. Check zero, an increase, the same count, a completed tick, and another increase.
-   Check a reset, an invalid reply, and a failed tick. Check that a child failure alone cannot open alert 77.
-4. Run two fixture sender processes against the same state. Check one accepted notice and safe retry after a lost receipt.
-   Change the fixture duty holder. Check that the next notice and the page use the new holder.
-   Exercise the three registry rows, active details, and switches.
-5. Run a `bwrap` test with private state, configuration, and staff files. Stub AWS, systemd, and message delivery.
-   End the second failed tick before the sender finishes. Check that delivery starts at once and continues outside the tick.
+1. Exercise alert 70 with capacity and quota skips, non-capacity errors, different region and type pairs, and confirmed success.
+   Check that the first failure sends, repeats do not, and a failure after clear sends again.
+   Check that the former per-cause sender does not deliver a second notice.
+2. Exercise alert 73 with failed, skipped, and good scheduled reads. Restart the process between the first and second failures.
+   Check that the second failure starts urgent delivery in that tick. Check a third failure, a clear, and a new streak.
+3. Exercise alert 77 with zero, an increase, the same count, a reset, and a failed property read.
+   Check that a good tick clears the row and that a later increase sends again.
+4. Test concurrent delivery and retry after an unconfirmed send. Change the fixture duty holder and check the next recipient.
+5. Check alert 69 with a safe AWS code, a local exception class, and raw error text containing sensitive data.
+   Use a `bwrap` fixture that mounts a private folder at the apparent live path. Stub the independent host view and sender.
+   Test that a marked run cannot deliver. Remove the marker and verify that the directory mismatch still prevents delivery.
+   Check a fixture match with the sender stub.
+   Verify that a refused delivery cannot add evidence to the live outbox.
 
 ## Size
 
 | Files | Approximate lines |
 | --- | ---: |
-| `scripts/aws_target/failure_alerts.py` for state and delivery | 190 |
-| `scripts/aws_target/cloud_gate.py`, `aws_target.py`, and `ledger.py` for event hooks | 75 |
-| `scripts/alerts/registry.py`, `scripts/production/staff.py`, and `config/aws_target.conf` for rows and routing | 20 |
-| `scripts/aws_target/test_failure_alerts.py`, `test_aws_target.py`, `test_cloud_gate.py`, and `scripts/review_links/test_alerts_page.py` | 230 |
-| `docs/as-built/builds-aws-target.md` and `docs/as-built/staff-accessors.md` | 25 |
+| `scripts/aws_target/cloud_gate.py` and `launch_watch.py` for alert 70 | 95 |
+| `scripts/aws_target/ledger.py` and `aws_target.py` for alerts 73 and 77 | 140 |
+| `scripts/alerts/aws_reads.py`, `scripts/aws_target/aws_target.py`, and `aws_page.py` for alert 69 | 75 |
+| `scripts/alerts/registry.py` for the two revised rows and restart row | 15 |
+| `scripts/aws_target/test_launch_watch.py`, `test_ledger.py`, `test_aws_target.py`, `test_aws_page.py`, and `scripts/alerts/test_aws_reads.py` | 240 |
+| `docs/as-built/builds-aws-target.md` for the new behavior | 25 |
