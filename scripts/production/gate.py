@@ -3587,6 +3587,10 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
                 for line in change_review.take_back_changes([merged], change_review.production_doc(args.production)):
                     print(line, flush=True)
             raise
+        # List 2607 plan A: the count runs at the end of each push to main, and alerts the duty holder once.
+        # The import is here: a verify target loads gate.py from a partial scripts tree without the change_review code.
+        from scripts.production import change_record_alert
+        change_record_alert.check(repo)
     else:
         from scripts.production.checkpoint_gate import Stop
         try:
@@ -4837,6 +4841,9 @@ def nightly(args: GateArguments, clone: Path) -> int:
     commit = checked_git(clone, "rev-parse", "HEAD")
     if commit != args.nightly_copy_commit:
         raise GateRefused(f"Nightly checkout HEAD is {commit}, expected {args.nightly_copy_commit}")
+    # List 2607 plan A: the nightly run is the second check of the change record count on all of main.
+    from scripts.production import change_record_alert
+    change_record_alert.check(clone)
     run: GateRun | None = None
     has_result = False
     owns_nightly = False

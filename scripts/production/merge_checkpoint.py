@@ -195,7 +195,8 @@ from scripts.build_queue.admission_records import ItemRecord
 from scripts.lib import build_folders, cancellation, code_pin, file_lock, git_files, git_merge_tree, merged_branch
 from scripts.lib.atomic_file import is_staging_file_name, prepared_replacement, sync_folder, write_text_atomic
 from scripts.lib.build_steps import GATE_PRELAUNCH_REFUSED_STATUS
-from scripts.production import behavior_check, change_review, checkpoint_gate, land_queue, land_runs, merge_bisect
+from scripts.production import (behavior_check, change_record_alert, change_review, checkpoint_gate, land_queue,
+                                land_runs, merge_bisect)
 from scripts.production import merge_group_record, production_log, promotion, the_list
 from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.production.gate_modules import GateRefused
@@ -2495,6 +2496,8 @@ def promote_targets(destinations: production_doc.NoPromotion | production_doc.Pr
         published = promotion.publish(approval, source, branch, tip, install, record=record)
     # The merge gate run of this exact commit counts for main red results only now that the push succeeded.
     gate.record_pushed_main(source, published.sha)
+    # List 2607 plan A: the count runs at the end of each push to main, and alerts the duty holder once.
+    change_record_alert.check(source)
     if not local_only:
         finish_promotion_targets(destinations, label=label, result=published)
     return published
