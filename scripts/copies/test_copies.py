@@ -2756,6 +2756,32 @@ source_check_seconds=1
                     self.assertEqual(result.stderr, "copies: calling session has no staff row or unit owner\n")
                     self.assertFalse(self.gates.exists())
 
+    def verify_admission_source(self, repo: Path) -> tuple[Path, int]:
+        """Run a verify command_tree on repo. Give the admitted source and the count of new snapshots."""
+        admitted = mock.Mock(spec=first_step.FirstStepAdmission)
+        with (mock.patch.object(copies, "requested_source", wraps=copies.requested_source) as freeze,
+              mock.patch.object(first_step, "admitted_run", return_value=nullcontext(admitted)) as admit):
+            with copies.command_tree(self.owner_id, repo, copies.CommittedSource("HEAD"),
+                                     ("bash", "verify.sh", "test", "fixture")) as tree:
+                self.assertTrue(tree.is_dir())
+        admit.assert_called_once()
+        return cast(Path, admit.call_args.args[1]), freeze.call_count
+
+    def test_a_verify_on_a_frozen_snapshot_takes_no_second_snapshot(self) -> None:
+        # A second snapshot names the first as its repository. direnv then blocks its .envrc (the cargo-liner bump gate).
+        with copies.requested_source(self.source, copies.CommittedSource(self.head), copies.NO_MERGE) as snapshot:
+            source, snapshots = self.verify_admission_source(snapshot)
+            self.assertEqual(snapshots, 0)
+            self.assertEqual(source, snapshot)
+            self.assertEqual(copy_record.source_of(source),
+                             copy_record.RecordedCopySource(self.source.resolve(), self.head))
+
+    def test_a_verify_on_a_checkout_still_takes_its_own_snapshot(self) -> None:
+        source, snapshots = self.verify_admission_source(self.source)
+        self.assertEqual(snapshots, 1)
+        self.assertNotEqual(source, self.source.resolve())
+        self.assertEqual(source.parent.parent, build_folders.build_root())
+
     def test_free_copy_does_not_resolve_the_queue_name(self) -> None:
         command = ("bash", "-c", "bash /fixture/verify.sh check hana")
         with mock.patch.object(queue_wait, "command_queue_name", wraps=queue_wait.command_queue_name) as resolve:

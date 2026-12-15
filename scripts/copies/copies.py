@@ -1578,6 +1578,17 @@ def snapshot_inputs(source: Path, policy: SourcePolicy, *, movable: bool) -> Gen
         yield
 
 
+def frozen_at_head(source: Path, policy: SourcePolicy, merge: MergePolicy) -> bool:
+    """Whether the source is a snapshot that this process froze, asked for at its own HEAD with no merge.
+
+    A second snapshot of it would name the first one as its repository. That folder is in the build root, which
+    nix_env does not trust, so direnv blocks the .envrc of the second snapshot (the cargo-liner bump gate).
+    """
+    return (isinstance(merge, NoMerge) and isinstance(policy, CommittedSource)
+            and any(copy.tree.resolve() == source for copy in ADMISSION_SOURCE_COPIES.get())
+            and commit_at(source, policy.revision) == commit_at(source, "HEAD"))
+
+
 @contextmanager
 def requested_source(source: Path, policy: SourcePolicy, merge: MergePolicy, *,
                      release: Callable[[Path], None] | None = None,
@@ -2177,7 +2188,8 @@ def _command_copy(
                 source = Path(repo).expanduser().resolve()
                 if release_source is None and (check_source is not None or named
                         or place_unnamed_gate and command_program(command) in GATE_SCRIPTS
-                        or isinstance(verify_command(command), VerifyCommand)):
+                        or isinstance(verify_command(command), VerifyCommand)) and not (
+                        check_source is None and frozen_at_head(source, policy, merge)):
                     source = scope.enter_context(requested_source(source, policy, merge, validate=check_source))
                     policy = CommittedSource(commit_at(source, "HEAD"))
                     merge = NO_MERGE
