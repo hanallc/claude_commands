@@ -18,6 +18,7 @@ from collections import Counter
 from collections.abc import Collection, Generator
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
@@ -117,11 +118,15 @@ def message_state_directory() -> Path:
 @contextmanager
 def lock_message_state(directory: Path) -> Generator[None]:
     directory.mkdir(parents=True, exist_ok=True)
-    if _try_director_release_locks.get():
-        with _file_lock(directory / ".lock", fcntl.LOCK_EX):
+    path = directory / ".lock"
+    wait = _director_message_lock_wait.get()
+    if wait is not None:
+        with file_lock.exclusive_within(path, operation_deadline.remaining(wait)) as acquired:
+            if acquired is file_lock.LockResult.BUSY:
+                raise DirectorReleaseLockBusy(f"the lock {path.name} is busy")
             yield
         return
-    with (directory / ".lock").open("w", encoding="utf-8") as lock:
+    with path.open("w", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
 
@@ -180,7 +185,7 @@ def read_message_keys(directory: Path, *, require_readable: bool = False) -> obj
 
 
 def write_message_keys(directory: Path, keys: object) -> None:
-    write_text_atomic(directory / "keys.json", json.dumps(keys, indent=2, sort_keys=True) + "\n")
+    write_text_atomic(directory / "keys.json", json.dumps(keys, separators=(",", ":")) + "\n")
 
 
 @contextmanager
@@ -189,9 +194,9 @@ def message_keys(directory: Path, lock: AbstractContextManager[None], *,
     """Save changes to the message keys under the message state lock."""
     with lock:
         keys = read_message_keys(directory, require_readable=require_readable)
-        before = json.dumps(keys, sort_keys=True)
+        before = deepcopy(keys)
         yield keys
-        if json.dumps(keys, sort_keys=True) != before:
+        if keys != before:
             write_message_keys(directory, keys)
 
 
@@ -481,22 +486,26 @@ def held_file(key: BatchRecipientKey) -> Path:
     return _legacy_hold_directory() / (key.value + ".held.md")
 
 
-_try_director_release_locks: ContextVar[bool] = ContextVar("try_director_release_locks", default=False)
+_director_message_lock_wait: ContextVar[float | None] = ContextVar("director_message_lock_wait", default=None)
 
 
 @contextmanager
-def try_director_release_locks() -> Generator[None]:
-    token = _try_director_release_locks.set(True)
+def try_director_release_locks(*, wait_for_message_state: bool = False) -> Generator[None]:
+    wait = batch_retry_seconds() if wait_for_message_state else 0.0
+    outer = _director_message_lock_wait.get()
+    if outer is not None:
+        wait = min(outer, wait)
+    token = _director_message_lock_wait.set(wait)
     try:
         yield
     finally:
-        _try_director_release_locks.reset(token)
+        _director_message_lock_wait.reset(token)
 
 
 @contextmanager
 def _file_lock(path: Path, mode: int) -> Generator[None]:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if mode == fcntl.LOCK_EX and _try_director_release_locks.get():
+    if mode == fcntl.LOCK_EX and _director_message_lock_wait.get() is not None:
         operation_deadline.check()
         with file_lock.exclusive(path, wait=False) as acquired:
             if acquired is file_lock.LockResult.BUSY:
@@ -758,7 +767,7 @@ def pause_lock(identity: StaffId, *, timeout: float = math.inf) -> Generator[Non
                 _ = locks.enter_context(_file_lock(path, fcntl.LOCK_EX))
             elif locks.enter_context(file_lock.exclusive_within(path, timeout)) is file_lock.LockResult.BUSY:
                 error = "deadline passed while waiting for the conversation lock"
-                if _try_director_release_locks.get():
+                if _director_message_lock_wait.get() is not None:
                     raise DirectorReleaseLockBusy(error)
                 raise TimeoutError(error)
             held = True

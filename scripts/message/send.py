@@ -145,6 +145,7 @@ from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext, suppress
 from contextvars import ContextVar, copy_context
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -1488,13 +1489,14 @@ def read_key_states(*, require_readable: bool = False) -> KeyStates:
 
 
 @contextmanager
-def key_states(*, require_readable: bool = False) -> Generator[KeyStates]:
+def key_states(*, require_readable: bool = False, changed_keys: tuple[str, ...] = ()) -> Generator[KeyStates]:
     """The key states, under the lock, written back on exit when changed."""
     with locked():
         states = read_key_states(require_readable=require_readable)
-        before = json.dumps(states, sort_keys=True)
+        before = deepcopy(tuple(states.get(key) for key in changed_keys) if changed_keys else states)
         yield states
-        if json.dumps(states, sort_keys=True) != before:
+        after = tuple(states.get(key) for key in changed_keys) if changed_keys else states
+        if after != before:
             write_key_states(states)
 
 
@@ -2176,11 +2178,12 @@ def is_key_window_skip(detail: str, key: str) -> bool:
     return detail.startswith(f"key {key!r} last sent to ")
 
 
-def record_once_locked(keys: Iterable[str], *, require_readable: bool = False) -> None:
+def record_once_locked(keys: Iterable[str], *, require_readable: bool = False, states: KeyStates | None = None) -> None:
     keys = tuple(keys)
     if not keys:
         return
-    states = read_key_states(require_readable=require_readable)
+    if states is None:
+        states = read_key_states(require_readable=require_readable)
     changed = False
     for key in keys:
         state = states.setdefault(key, {"last": {}})
@@ -7494,7 +7497,7 @@ def check_once_relay_status(key: str, scanned: dict[str, tuple[PendingDelivery, 
                            retry_misses: dict[str, PendingDelivery], director_kind: staff.Kind | None,
                            ) -> ClaimGranted | RepeatAccepted | RepeatPending:
     status: ClaimGranted | RepeatPending = ClaimGranted()
-    with key_states(require_readable=require_readable) as states:
+    with key_states(require_readable=require_readable, changed_keys=(key,)) as states:
         state = states.get(key, {"last": {}})
         if director:
             if state.get("director_relay_expired"):
@@ -8689,24 +8692,28 @@ def director_batch_receipt(batch: review_hold.ReservedMessageBatch, session: str
                            director_kind: staff.Kind | None = None,
                            completion: ExitStack | None = None
                            ) -> ClaimGranted | RepeatAccepted | RepeatPending | DirectorBatchUndeliverable:
+    queued = False
     with locked():
-        state = read_key_states(require_readable=True).get(batch.receipt, {"last": {}})
+        states = read_key_states(require_readable=True)
+        state = states.get(batch.receipt, {"last": {}})
         at_limit = state.get("director_relay_expired") or director_group_has_pending_claim(state)
         if not at_limit:
             if director_batch_queues(session, owner, batch.receipt):
                 sync_folder(STATE / "queue")
-                record_once_locked((batch.receipt,), require_readable=True)
-                if not isinstance(owner, review_hold.NoDirectorBatchOwner):
-                    membership = staff.authority_snapshot()
-                    if membership.by_id(owner) is None:
-                        if owner in membership.retirement_cleanup:
-                            return RepeatPending("retirement must recover the director's unread group")
-                        return DirectorBatchUndeliverable("failed", "The director retired while the group was queued.")
+                record_once_locked((batch.receipt,), states=states)
+                queued = True
+            elif state.get("once_accepted") or state.get("once_confirmed"):
                 return RepeatAccepted(ONCE_ACCEPTED)
-            if state.get("once_accepted") or state.get("once_confirmed"):
-                return RepeatAccepted(ONCE_ACCEPTED)
-            if state.get("once_remote") or state.get("once_delivery_interrupted"):
+            elif state.get("once_remote") or state.get("once_delivery_interrupted"):
                 return RepeatPending("the earlier group delivery is unconfirmed")
+    if queued:
+        if not isinstance(owner, review_hold.NoDirectorBatchOwner):
+            membership = staff.authority_snapshot()
+            if membership.by_id(owner) is None:
+                if owner in membership.retirement_cleanup:
+                    return RepeatPending("retirement must recover the director's unread group")
+                return DirectorBatchUndeliverable("failed", "The director retired while the group was queued.")
+        return RepeatAccepted(ONCE_ACCEPTED)
     return once_relay_status(batch.receipt, require_readable=True, director=(session, owner, state),
                              director_kind=director_kind, completion=completion)
 
@@ -8818,7 +8825,7 @@ def report_undeliverable_director_batch(batch: review_hold.ReservedMessageBatch,
 
 def remove_undeliverable_director_queue(session: str, owner: staff.StaffId | review_hold.NoDirectorBatchOwner,
                                        receipt: str, *, relay_limit_reached: bool = False) -> None:
-    with key_states(require_readable=True) as states:
+    with key_states(require_readable=True, changed_keys=(receipt,)) as states:
         queues = director_batch_queues(session, owner, receipt)
         for path, rows in queues.items():
             _rewrite_queue(path, [row for row in rows if not is_director_queue_entry(row, receipt)])
@@ -8838,9 +8845,9 @@ def undelivered_director_messages(batch: review_hold.ReservedMessageBatch, sessi
                                   owner: staff.StaffId | review_hold.NoDirectorBatchOwner
                                   ) -> tuple[review_hold.ReviewMessage, ...]:
     remaining: list[review_hold.ReviewMessage] = []
-    with key_states(require_readable=True) as states:
-        for message in batch.messages:
-            key = director_fallback_receipt(message)
+    keys = tuple(director_fallback_receipt(message) for message in batch.messages)
+    with key_states(require_readable=True, changed_keys=keys) as states:
+        for key, message in zip(keys, batch.messages, strict=True):
             state = states.get(key, {"last": {}})
             if state.get("once_accepted"):
                 continue
@@ -8993,7 +9000,7 @@ def retired_director_groups_pending(identity: staff.StaffId, current: str = "") 
 
 def release_director_batch(session: str, *, force: bool = False, stopped: bool = False,
                            retired: staff.StaffRow | None = None, schedule: bool = True,
-                           report_limit_stdout: bool = False) -> Result:
+                           report_limit_stdout: bool = False, wait_for_message_state: bool = True) -> Result:
     """Release the group to the director's current conversation."""
     try:
         schedule = schedule and not stopped
@@ -9003,7 +9010,8 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
         attempted: set[str] = set()
         if not key.state_path.exists():
             return released
-        with review_hold.try_director_release_locks(), ExitStack() as locks, ExitStack() as completion:
+        with (review_hold.try_director_release_locks(wait_for_message_state=wait_for_message_state and not stopped),
+              ExitStack() as locks, ExitStack() as completion):
             operation_deadline.check()
             review_hold.scan_director_batches().require_complete()
             caller_deadline = worker_lifecycle.effective_deadline()
@@ -9612,7 +9620,7 @@ def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableReci
     held: repeat_guard.Decision | None = None
     try:
         if is_director:
-            _ = release_director_batch(str(row.current_session))
+            _ = release_director_batch(str(row.current_session), wait_for_message_state=False)
         elif not urgent:
             _ = release_producer_batch(batch_key)
         prior = recorded_delivery(replace(message, to=stable.value), window, started,
@@ -9623,7 +9631,7 @@ def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableReci
             return Result("pending", prior.reason)
         saved = saved or batch_message(message, stable, started, urgent=urgent)
         if is_director and not review_hold.director_batch_fits(batch_key, saved):
-            _ = release_director_batch(str(row.current_session), force=True)
+            _ = release_director_batch(str(row.current_session), force=True, wait_for_message_state=False)
             if not review_hold.director_batch_fits(batch_key, saved):
                 return None
         held = repeat_guard.check(STATE / "repeats", repeat_guard.Attempt(
@@ -9949,7 +9957,8 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                       or isinstance(current.exited, staff.Exited)
                       or isinstance(current.resume_pending, staff.ResumePending)
                       or current.current_session != director.current_session or current.kind != director.kind):
-                    release_director_batch_for_lifecycle(session)
+                    with review_hold.try_director_release_locks():
+                        release_director_batch_for_lifecycle(session)
                 elif isinstance(plan, RelayAttempt) and pause_delivery is PauseDelivery.ORDINARY and not waits_for_input:
                     saved = director_batch_message(message, options, membership, started)
                     if isinstance(saved, review_hold.DirectorReviewMessage):

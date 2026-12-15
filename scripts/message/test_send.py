@@ -3596,9 +3596,12 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             "batch": key.state_path.with_suffix(".lock"),
             "delivery": send.STATE / "delivery-locks" / f"{delivery}.lock",
         }
+        acquire = file_lock.exclusive_within
         with mock.patch.object(send, "now", return_value=due):
             for lock, path in paths.items():
-                with file_lock.exclusive(path), redirect_stderr(io.StringIO()) as error:
+                with (file_lock.exclusive(path), redirect_stderr(io.StringIO()) as error,
+                      mock.patch.object(file_lock, "exclusive_within",
+                                        side_effect=lambda path, _seconds: acquire(path, 0))):
                     expected = send.EXIT["retry"] if lock == "delivery" else send.EXIT["failed"]
                     self.assertEqual(send.main(callback.callback), expected, lock)
                     self.assertEqual("Retry every 43 seconds." in error.getvalue(), lock == "message", lock)
@@ -3617,6 +3620,28 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             self.assertIn("the wait for the busy lock ended after 0 seconds: sent.", error.getvalue())
         self.assertEqual(timers.active_callbacks(), [])
         self.assertEqual(len(self.relayed), 1)
+
+    def test_director_timer_delivers_when_the_shared_message_lock_frees(self) -> None:
+        at = self.director_batch()
+        self.assertEqual(self.send_director("Report for a busy message lock.").outcome, "kept")
+        callback, = FakeProducerTimers(self.root).active_callbacks()
+        path = send.STATE / ".lock"
+        acquire = file_lock.exclusive_within
+        with ExitStack() as holder:
+            self.assertIs(holder.enter_context(file_lock.exclusive(path)), file_lock.LockResult.ACQUIRED)
+
+            def wait_for_holder(target: Path, seconds: float) -> AbstractContextManager[file_lock.LockResult]:
+                if target == path:
+                    self.assertGreater(seconds, 0)
+                    holder.close()
+                return acquire(target, seconds)
+
+            with (mock.patch.object(file_lock, "exclusive_within", side_effect=wait_for_holder),
+                  mock.patch.object(send, "now", return_value=at + timedelta(minutes=15))):
+                self.assertEqual(send.main(callback.callback), send.EXIT["sent"])
+                self.assertEqual(send.main(callback.callback), send.EXIT["skipped"])
+        delivered, = self.relayed
+        self.assertIn("Report for a busy message lock.", delivered.text)
 
     def test_busy_director_batch_lock_does_not_block_other_releases(self) -> None:
         at = self.director_batch()
@@ -3665,7 +3690,9 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         def forward(*args: object, **_kwargs: object) -> None:
             claim = args[7]
             assert isinstance(claim, send.DirectRelayClaim)
-            with file_lock.exclusive(send.STATE / ".lock"):
+            acquire = file_lock.exclusive_within
+            with (file_lock.exclusive(send.STATE / ".lock"),
+                  mock.patch.object(file_lock, "exclusive_within", side_effect=lambda path, _seconds: acquire(path, 0))):
                 _ = send.mark_direct_relay_write(claim)
             self.fail("The relay took a busy message lock.")
 
@@ -3785,7 +3812,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
 
                 with (mock.patch.object(send, "relay", side_effect=relay),
                       mock.patch.object(send, "now", return_value=at)):
-                    result = send.release_director_batch("recipient", force=True)
+                    result = send.release_director_batch("recipient", force=True, wait_for_message_state=False)
                 self.assertEqual(result, send.Result("failed", "the lock .lock is busy"))
             done.touch()
 
