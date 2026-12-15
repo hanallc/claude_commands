@@ -301,7 +301,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/agents/detached_runs.py` | read | local_snapshot, snapshot, supplied_snapshot |
 | `scripts/agents/restart_support.py` | read | Kind (type only); the continuation send names the recipient kind |
 | `scripts/agents/staff_folders.py` | read | Reads published folders from the local replica for discovery. Requires a complete authority snapshot before removal. |
-| `scripts/agents/staff_record.py` | read | Defines the default staff file path and validates staff rows. The guard ignores saved locations for retired test units. |
+| `scripts/agents/staff_record.py` | read | Defines the default staff file path and validates staff rows. Retains staff file contents during a guard read phase. |
 | `scripts/agents/test_agent_exec.sh` | read | staff.json (shell) |
 | `scripts/alerts/github_sign_in.py` | read | Uses `Duty.UNROUTED_ALERTS` and `duty_alert.recipient` to find the GitHub sign-in alert recipient. |
 | `scripts/astra/astra_review.py` | read and write | runtime_id, snapshot and reserve_document_job_host |

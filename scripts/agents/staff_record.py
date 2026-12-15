@@ -17,7 +17,6 @@ OWNER_MACHINE = "natedev"
 
 GUARD_ENROLLMENT_FIELDS = frozenset(("schema", "rows", "completeness"))
 GUARD_UNRELATED_FIELDS = frozenset(("pending_retire", "inputs", "retirement_cleanup", "retired_test_model_keys",
-                                   "retired_test_unit_worktrees",
                                    "priority_request_proofs", "design_workers", "sealed_design_starts",
                                    "publication_receipts"))
 Kind = Literal[BaseKind, TestKind]

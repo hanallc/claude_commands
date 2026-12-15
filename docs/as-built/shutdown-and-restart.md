@@ -534,12 +534,6 @@ Before active unit retirement removes the staff rows, it moves the unit's List i
 When staff removes a test unit, it records the model keys for the unit's current and former names.
 `agents prune-test-state` checks current owners and pilot reservations before it removes those overrides.
 Prune keeps a named unit override when its only test evidence is a name prefix.
-Staff also saves the worktree location when it removes a row with the `test_unit` kind.
-Retirement removes the test unit's empty worktree and build folders after checkout cleanup.
-`agents prune-test-state` uses the saved location to retry folder cleanup on the worktree host.
-Cleanup keeps a checkout with uncommitted work or a folder that another staff member holds.
-It prints `Kept <path> because <reason>` when it keeps a folder.
-It clears the saved location after folder cleanup completes.
 The move keeps each item in its List and adds one `agents retire` log entry.
 Retirement also moves the unit's change-review rows to its showrunner before staff removal.
 It changes the Producer cell in both review tables and makes both moves on natedev.
@@ -555,7 +549,7 @@ A confirmed close removes the saved pane launch record.
 
 `agents resume NAME` refuses a retired unit before dispatch and gives `agents retire STAFF_ID` to remove its record.
 `agents retire STAFF_ID` removes a retired unit record only when its local and origin branch tips are merged or absent.
-Removal of an old live staff record preserves files and Git refs.
+Removal of an old staff record preserves files and Git refs.
 If a replacement terminal uses the saved pane address, the command reports an anomaly and keeps that terminal open.
 The staff authority checks checkout absence and compares the origin tip immediately before it publishes the staff change.
 These checks share half the staff operation lock wait limit.

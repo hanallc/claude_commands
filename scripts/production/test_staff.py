@@ -37,7 +37,7 @@ from scripts.agents.stop_results import ClaudeStartState
 from scripts.production.cli_fixture import ImmutableGitSeed, invoke_cli
 from scripts.copies import copies
 from scripts.herdr import herdr, worker_panes
-from scripts.lib import atomic_file, build_folder_lock, build_folders, conf, transcripts, unit_runs, folder_publication
+from scripts.lib import atomic_file, build_folder_lock, build_folders, transcripts, unit_runs, folder_publication
 from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.message import review_hold, sessions, session_records
@@ -114,34 +114,6 @@ def concurrent_ensure(
 
 
 class StaffKindTests(StaffTestCase):
-    def test_staff_writes_skip_host_lookup_without_a_reused_retired_path(self) -> None:
-        parent = fixture_member("test_showrunner", name="fixture-test-parent")
-        location = staff.PresentWorktree("natedev", self.root / "unit")
-        unit = fixture_member("test_unit", name="fixture-test-unit", parent=parent.id, worktree=location)
-        live = fixture_member("showrunner", name="fixture-live-parent")
-        retired_id = staff.native_id(fixture_runtime_id("fixture-retired-unit"))
-        retired = staff.PresentWorktree("mac", self.root / "retired")
-        with mock.patch.object(staff, "worktree_host", side_effect=AssertionError("read machine configuration")):
-            self.assertEqual(staff.set_run(unit.id, staff.OpenRun(self.root / "test-run")).id, unit.id)
-            updated = staff.authority_snapshot()
-            _ = self.staff_file.write_text(replace(updated, retired_test_unit_worktrees={retired_id: retired}).encode())
-            self.assertEqual(staff.set_run(live.id, staff.OpenRun(self.root / "live-run")).id, live.id)
-        self.assertEqual(staff.authority_snapshot().retired_test_unit_worktrees, {retired_id: retired})
-
-    def test_staff_write_discards_cleanup_evidence_when_host_lookup_cannot_rule_out_reuse(self) -> None:
-        parent = fixture_member("showrunner", name="fixture-live-parent")
-        path = self.root / "unit"
-        unit = fixture_member("unit", name="fixture-live-unit", parent=parent.id,
-                              worktree=staff.PresentWorktree("natedev", path))
-        retired_id = staff.native_id(fixture_runtime_id("fixture-retired-unit"))
-        record = replace(staff.authority_snapshot(), retired_test_unit_worktrees={
-            retired_id: staff.PresentWorktree("other-host", path),
-        })
-        _ = self.staff_file.write_text(record.encode())
-        with mock.patch.object(staff, "same_worktree_host", side_effect=conf.Unusable("missing machine configuration")):
-            self.assertEqual(staff.set_run(unit.id, staff.OpenRun(self.root / "run")).id, unit.id)
-        self.assertNotIn(retired_id, staff.authority_snapshot().retired_test_unit_worktrees)
-
     def test_unit_process_is_checked_after_staff_file_sync(self) -> None:
         runner = fixture_member("test_showrunner", name="process-owner")
         before = self.staff_file.read_bytes()
@@ -1217,7 +1189,7 @@ class StaffTests(StaffCommandTestCase):
         self.assertFalse(relevant & unrelated)
         self.assertEqual(relevant | unrelated, frozenset(staff.StaffRecord.__annotations__))
 
-    def test_guard_skips_fields_that_do_not_affect_enrollment(self) -> None:
+    def test_guard_skips_priority_proofs_and_design_workers(self) -> None:
         runner, _, worker = self.tree()
         record = staff.snapshot()
         claim = f"{runner.id}/designer"
@@ -1230,7 +1202,6 @@ class StaffTests(StaffCommandTestCase):
             "rows": rows,
             "priority_request_proofs": {"review:" + "0" * 64: "saved"},
             "design_workers": {claim: worker.id},
-            "retired_test_unit_worktrees": {str(uuid4()): {"machine": "natedev", "path": str(self.root / "old")}},
             "publication_receipts": {str(uuid4()): ["unit location change", "committed"]},
         }
         _ = self.write_document(saved)
