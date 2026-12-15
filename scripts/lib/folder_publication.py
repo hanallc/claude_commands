@@ -18,10 +18,11 @@ import socket
 import stat
 import sys
 import time
+import traceback
 from typing import cast, final
 from unicodedata import normalize
 
-from scripts.lib import atomic_file, build_folder_lock, conf
+from scripts.lib import atomic_file, build_folder_lock, conf, file_lock
 from scripts.lib.boot_identity import boot_identity
 from scripts.lib.build_folder_names import InvalidFolderForm, build_folder_component as _form_name
 from scripts.lib.conf import ConfigRead, Unusable, UseConfiguredValue
@@ -555,6 +556,49 @@ class PublicationNameHeld(BlockingIOError):
     def __init__(self, key: PublicationKey, *, reason: str = "the staff publication name is held") -> None:
         super().__init__(f"{key.root.joinpath(*key.components)}: {reason}")
         self.key = key
+        self.reason = reason
+
+
+# Each frame of these files is part of the lock code, so the asking call is the first frame outside them.
+_LOCK_CODE_FILES = frozenset(("folder_publication.py", "build_folders.py", "build_folder_lock.py", "contextlib.py"))
+_PROC = Path("/proc")
+
+
+def _holder_text(descriptor: int, locks: str = file_lock.PROC_LOCKS, proc: Path = _PROC) -> str:
+    """Name each process that holds the lock file of the descriptor, from the kernel lock table (List 2887)."""
+    status = os.fstat(descriptor)
+    key = f"{os.major(status.st_dev):02x}:{os.minor(status.st_dev):02x}:{status.st_ino}"
+    try:
+        holders = file_lock.flock_holders(key, locks)
+    except OSError as error:
+        return f"the lock table is unreadable: {error.strerror}"
+    if not holders:
+        return "no holder in the lock table"
+    words: list[str] = []
+    for pid, mode in holders:
+        try:
+            command = " ".join((proc / str(pid) / "cmdline").read_bytes().decode(errors="replace").split("\0")).strip()
+        except OSError:
+            command = "command unreadable"
+        words.append(f"pid {pid} ({'exclusive' if mode == 'WRITE' else 'shared'}): {command}")
+    return "held by " + "; ".join(words)
+
+
+def _asking_call() -> str:
+    """The first caller outside the lock code, as file:line function."""
+    for frame in reversed(traceback.extract_stack()):
+        if Path(frame.filename).name not in _LOCK_CODE_FILES:
+            return f"{Path(frame.filename).name}:{frame.lineno} {frame.name}"
+    return "caller not found"
+
+
+def _named_holder(busy: BlockingIOError, descriptor: int, *, exclusive: bool) -> BlockingIOError:
+    """A held publication name says who holds it and which call asked (List 2887); other refusals stay as they are."""
+    if not isinstance(busy, PublicationNameHeld):
+        return busy
+    wanted = "exclusive" if exclusive else "shared"
+    reason = f"{busy.reason}; {_holder_text(descriptor)}; {wanted} use asked by {_asking_call()}"
+    return PublicationNameHeld(busy.key, reason=reason)
 
 
 @contextmanager
@@ -572,7 +616,7 @@ def publication_lock(state: Path, path: Path, *, exclusive: bool, wait: bool,
                 attempt = (timing if deadline is None else build_folder_lock.ProbeTiming(
                     max(0, deadline - time.monotonic()), timing.retry_seconds))
                 if not build_folder_lock.take_lock(descriptor, mode, attempt):
-                    raise busy
+                    raise _named_holder(busy, descriptor, exclusive=exclusive)
                 if _lock_file_current(path.name + ".lock", directory, descriptor):
                     break
             except BaseException:
