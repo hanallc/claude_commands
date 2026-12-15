@@ -3536,13 +3536,17 @@ LINT_COPY_ALLOCATION="" LINT_COPY_IDENTITY=""
 LINT_COPY_ARGS=()
 
 forward_mac_runner_signal() {
-    local signal_name=$1 exit_status=$2 runner_pid
+    local signal_name=$1 exit_status=$2 stop_context=${3:-attached} runner_pid
     # TERM stops the child even while Bash ignores INT.
     if [[ "$signal_name" == INT ]]; then signal_name=TERM; fi
     find_mac_runner_pid
     stop_tree_watch
     remove_tree_watch
-    trap - INT TERM HUP
+    if [[ "$stop_context" == resumed ]]; then
+        trap '' INT TERM HUP
+    else
+        trap - INT TERM HUP
+    fi
     if [[ -n "$runner_pid" ]]; then
         collect_child "$runner_pid" "$signal_name"
         if [[ -n "${MAC_RUNNER_SUPERVISOR_PID:-}" ]]; then
@@ -3561,6 +3565,8 @@ forward_mac_runner_signal() {
         if [[ -n "${MAC_LOG_FD:-}" ]]; then eval "exec $MAC_LOG_FD>&-"; MAC_LOG_FD=""; fi
         rm -f "$MAC_LOG_FILE"
     fi
+    # The wait exec removed the original EXIT trap.
+    if [[ "$stop_context" == resumed ]]; then verify_interrupted "$((exit_status - 128))"; fi
     note_event interrupted "$SECONDS" 0 "" 0 "$exit_status"
     finish_hana_gpu_cost
     exit "$exit_status"
@@ -4530,9 +4536,9 @@ continue_verify_wait() {
     fi
     if [[ "$VERIFY_WAIT_KIND" == mac-runner ]]; then
         case "$end" in
-            'stopped INT') forward_mac_runner_signal INT 130 ;;
-            'stopped HUP') forward_mac_runner_signal HUP 129 ;;
-            'stopped TERM') forward_mac_runner_signal TERM 143 ;;
+            'stopped INT') forward_mac_runner_signal INT 130 resumed ;;
+            'stopped HUP') forward_mac_runner_signal HUP 129 resumed ;;
+            'stopped TERM') forward_mac_runner_signal TERM 143 resumed ;;
         esac
     fi
     case "$end" in
