@@ -3249,7 +3249,8 @@ def _launch_supervisor(record: Path, log: IO[bytes], cwd: str, retry_delay: floa
     current = _read_record(record)
     if pin:
         environment.update(pin.environment())
-    source = pin.repository if pin else script.parents[2]
+    # The record names the main checkout, so a removed work tree cannot stop the finish.
+    source = Path(current.get("finish_source_root") or (pin.repository if pin else script.parents[2]))
     scope = _command_scope_unit(current.get("kind", DetachedRunKind.DETECT), record.stem)
     prefix = scope_prefix(Path(current["log"]), environment, kind=DetachedRunKind(current.get("kind", "detect")))
     plain = command_to_exec(current, record, environment, [], pin=pin)

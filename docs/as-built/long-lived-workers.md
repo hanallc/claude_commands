@@ -807,6 +807,7 @@ The machine lock lets one `finish-pending` process handle signals and complete t
 The launcher starts the finisher again if a signal kills the finisher. The launcher keeps the machine lock during the restart.
 A pinned Verify command runs from its pin. Its completion and retries use the source checkout.
 Other runs save the main checkout as their finish source, also when a work tree starts them. Code under change in a work tree never finishes a run.
+The waiter wakes the finisher from the saved finish source, so a removed work tree cannot stop the finish.
 `finish` records the command exit before it starts delivery.
 A slice read error keeps the exit file and requests another attempt.
 Worker restore reports a saved exit status and its log path while completion is pending.
