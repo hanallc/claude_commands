@@ -48,7 +48,8 @@ class ShellWatcher:
 @final
 class TreeWatchTests(TreeWatchFixture):
     def shell_watcher(self, parent: int, package: str = "sample", *,
-                      paced: bool = True, shell: str = "", python: str = sys.executable) -> tuple[ShellWatcher, Path, str]:
+                      paced: bool = True, shell: str = "", python: str = sys.executable,
+                      check_memory: bool = False) -> tuple[ShellWatcher, Path, str]:
         folder = Path(self.enterContext(tempfile.TemporaryDirectory(dir=self.root.parent)))
         start, fired, metadata = (folder / name for name in ("start", "fired", "metadata"))
         before = self.key(package, start=str(start))
@@ -93,6 +94,8 @@ fi
         watcher = ShellWatcher(process, ready, advance)
         if paced:
             watcher.observed()
+        if check_memory:
+            self.assert_shell_waiter_memory(process)
         return watcher, fired, before
 
     def assert_shell_fires(self, watcher: ShellWatcher, fired: Path, before: str) -> None:
@@ -328,15 +331,18 @@ fi
 
     @unittest.skipUnless(sys.platform == "linux", "requires Linux memory accounting")
     def test_shell_waiter_memory_stays_below_the_limit(self) -> None:
-        watcher, _, _ = self.shell_watcher(os.getpid())
-        pid = watcher.process.pid
+        _ = self.shell_watcher(os.getpid(), check_memory=True)
+
+    def assert_shell_waiter_memory(self, process: subprocess.Popen[str]) -> None:
+        pid = process.pid
         memory = module_budget.process_memory(pid)
         limit = waits.wait_memory_limit_kb()
         used = memory.pss_kb + memory.swap_kb
         print(f"tree watch Pss plus swap {used} kB, limit {limit} kB", file=sys.__stdout__)
         self.assertLessEqual(used, limit)
-        self.assertIn(b"tree_watch.sh", Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[1])
-        self.assertEqual(Path(f"/proc/{pid}/task/{pid}/children").read_text().strip(), "")
+        proc = Path("/proc") / str(pid)
+        self.assertIn(b"tree_watch.sh", (proc / "cmdline").read_bytes().split(b"\0")[1])
+        self.assertEqual((proc / "task" / str(pid) / "children").read_text().strip(), "")
 
     def test_in_scope_edit_table_fires(self) -> None:
         for relative in ("sample/src/lib.rs", "dep/src/lib.rs", "sample/fixtures/input.bin",

@@ -60,7 +60,12 @@ if (( builtin_pause )); then
 else
     trap 'stopping=1' INT HUP TERM
 fi
-trap 'if [[ -n "$child_pid" ]]; then kill -KILL -- "-$child_pid" 2>/dev/null; fi' EXIT
+stop_child_group() {
+    if [[ -n "$child_pid" ]]; then
+        "${script%/*}/../lib/py" "${script%/*}/../lib/process_group.py" "$child_pid" KILL 2>/dev/null || :
+    fi
+}
+trap 'stop_child_group' EXIT
 
 collect_child() {
     child_pid=$!
@@ -68,7 +73,7 @@ collect_child() {
     wait "$child_pid" 2>/dev/null
     local status=$?
     (( ! stopping )) || exit 0
-    if (( status > 128 )); then kill -KILL -- "-$child_pid" 2>/dev/null; fi
+    if (( status > 128 )); then stop_child_group; fi
     child_pid=
     return "$status"
 }
