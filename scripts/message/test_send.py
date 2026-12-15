@@ -7632,7 +7632,6 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         main = cast(Callable[[], None], runpy.run_path(str(hook))["main"])
         payload = json.dumps({"session_id": current, "source": "startup"})
         receipts = send.STATE / "keys.json"
-        saved = receipts.read_bytes() if receipts.exists() else b"{}"
         due = at + timedelta(minutes=16)
         with mock.patch.object(send, "now", return_value=due):
             for callback in timers.active_callbacks():
@@ -7655,6 +7654,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                     if fault == "lock":
                         self.assertTrue(fault_context.enter_context(review_hold.try_pause_lock(staff.StaffId(old_key.value))))
                     elif fault == "receipt":
+                        saved = receipts.read_bytes()
                         _ = receipts.write_bytes(b"{truncated")
                         _ = fault_context.callback(receipts.write_bytes, saved)
                     elif fault == "batch":
@@ -7682,10 +7682,11 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                     self.assertEqual(callback.callback, ["_recover-director-groups", row.id])
                     self.assertNotEqual(shutdown.main(callback.callback), 0)
                     self.assertEqual(timers.active_callbacks(), [callback])
-                    self.assertEqual(self.relayed, [])
+                    delivered, = self.relayed
+                    self.assertEqual(delivered.key, newer.receipt)
             self.assertEqual(shutdown.main(callback.callback), 0)
             self.assertEqual(shutdown.main(callback.callback), 0)
-        old, new = self.relayed
+        new, old = self.relayed
         self.assertEqual(old.key, batch.receipt)
         self.assertEqual(new.key, newer.receipt)
         self.assertIn("Old report before reboot.", old.text)

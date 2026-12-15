@@ -9044,12 +9044,15 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
             pending = row.resume_pending if row is not None else staff.NoPendingResume()
             while True:
                 completion.close()
+                if blocked is not None and time.monotonic() >= caller_deadline:
+                    return blocked
                 operation_deadline.check()
                 if review_hold.recover_batch_pause_transfer(
                         key, hold, at, STATE, pending_resume=pending.key if isinstance(pending, staff.ResumePending) else ""):
                     return Result("pending", "the group is in a pending pause follow-up")
                 batch = review_hold.reserve_producer_batch(
-                    key, now().timestamp(), force=force or stopped or isinstance(hold, review_hold.DirectorPauseHold),
+                    key, now().timestamp(),
+                    force=(force and blocked is None) or stopped or isinstance(hold, review_hold.DirectorPauseHold),
                     schedule=schedule, attempted=attempted)
                 if isinstance(batch, review_hold.NoReservedMessageBatch):
                     return blocked or released
@@ -9162,10 +9165,7 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
                         remove_undeliverable_director_queue(session, owner, batch.receipt, relay_limit_reached=True)
                         review_hold.settle_producer_batch(key, batch, now().timestamp(),
                             review_hold.BatchSettlement.UNDELIVERABLE, schedule=schedule)
-                        blocked = DirectorLimitUndeliverable("failed", report if new_archive else "the archived group is settled")
-                        if time.monotonic() >= caller_deadline:
-                            return blocked
-                        continue
+                        return DirectorLimitUndeliverable("failed", report if new_archive else "the archived group is settled")
                     if notice_complete:
                         review_hold.settle_producer_batch(key, batch, now().timestamp(),
                             review_hold.BatchSettlement.UNDELIVERABLE, schedule=schedule)
