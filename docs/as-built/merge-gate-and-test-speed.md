@@ -912,7 +912,10 @@ It fetches `origin/B` with no credential prompt.
 It runs `gate.py --types-only --nightly-report --merge-branch B --production <showrunner>` in a copy of that commit.
 The copy's gate script requests placement under the default placement rule.
 The copy owner is the configured `owner.nightly`.
-`gate.py --types-only` runs basedpyright over `NIGHTLY_TYPE_DIRS` and starts no test module.
+`gate.py --types-only` checks `NIGHTLY_TYPE_DIRS` in folder groups and starts no test module.
+For a worker check, commit locally and run
+`~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run --repo <worktree> --commit <sha> -- ./scripts/lib/py scripts/production/gate.py --types-only`.
+The queue reads the local commit. No push is needed.
 Only `--nightly-report` enables nightly reporting for a types-only run.
 The job name is the test nightly job.
 The Mac Linux guest runs the type check itself when it has `basedpyright` and `uv`.
@@ -944,7 +947,7 @@ A refused placement, a placement exit, or a gate failure before the check ends g
 The gate checks the types-only placement inside the type check, so a refused placement sends the notice once.
 The queue reads the gate job of the `copies.py basedpyright` owner as its gate command, `gate.py --types-only`.
 The notice names the files and gives a `basedpyright` command.
-When the file list exceeds 512 bytes, the notice shows part of the list and gives the command for all of `scripts`.
+When the file list exceeds 512 bytes, the notice shows part of the list and gives the queued command for the local commit.
 The notice to the production owner also shows up to 20 lines from the list of author units and their diagnostics.
 The gate saves a nightly red row for a failed type check on `main` with `--nightly-report` in `claude-nightly.service`.
 It saves the row in `${GATE_STATE_DIR:-~/.local/state/gate}/nightly-red/<id>.json`.
@@ -1162,18 +1165,21 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
 - Each test module gets a fresh `BUILDLOG_DIR` inside its temp root, so its log rows cannot reach the real build log.
 - Each test module starts with tripwires for `cargo`, `rustc`, `rustdoc`, `rustup` and `cargo-nextest` first on PATH: any call, including lookup commands, exits 99 and fails the module with the tool and arguments; a module can put its own stubs first. Each module also gets a private `BUILDLOG_LIVE_MEMORY_TRIPWIRE` record path: a recorded read of `/proc/meminfo` or `/proc/pressure/memory` fails the module with `a test read live memory`, the path and the arguments, even if its tests pass. Neither kind of tripwire failure runs again, including after a signal during a natedev hold. An incomplete or invalid memory record also fails the module and prints `a test read live memory (unreadable record):` with the raw line. The types job gets no live memory tripwire.
 - Exit 5 with `Ran 0 tests` and `NO TESTS RAN` counts as a pass: Python 3.13's exit for a helper module with no tests.
-- In the nightly run, the basedpyright job (`types`) starts first.
+- In the nightly run, the basedpyright jobs (`types`) start first.
+  Each top-level folder under `scripts` with Python files has one job.
+  Requested paths in the same top-level folder share one job.
   `--pythonpath` selects `typecheck-venv` in the state directory.
   The venv uses the pinned `fake-bpy-module==20260822` to resolve `bpy`.
   The gate builds the venv with uv under a lock when it is absent or its pins change.
   A failed build makes the types job red and prints the cause and build command.
   Basedpyright then does not run.
-  The job passes on exit 0 with the line `0 errors, 0 warnings, 0 notes`.
+  Each job passes on exit 0 with the line `0 errors, 0 warnings, 0 notes`.
+  The type check fails if one group fails. The result prints each exact diagnostic line once.
   The gate creates no `.venv` in the repository.
 - `GATE_PYTHON` and `GATE_BASEDPYRIGHT` override the interpreter and the type checker; tests use these.
 - **Ordering cache.** `${GATE_STATE_DIR:-~/.local/state/gate}/module_seconds.json` maps `suite/path/to/module.py` to the first pass's seconds. Nested paths also remain in retry and report identities, so same-named modules in one suite stay separate. Modules with no recorded time start first, then the rest longest first. The cache is rewritten atomically after every run, red ones included. `module_history.json` also records only the first pass; reruns do not change either file's module times.
 - **CPU records.** `module_cpu_seconds.json` maps each module path to the last completed attempt's CPU seconds.
-  The type-check job uses the `types/basedpyright` key.
+  Type-check group records use `types/basedpyright/<folder>` keys.
   The runner reads user and system CPU time with `os.wait4` when it reaps each leader.
   Signal deferral protects the reap and its stored status and CPU value.
   This includes children that the leader waited for.
@@ -1204,9 +1210,11 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   The governor samples resident and swapped memory from `/proc` at intervals of at least 0.25 seconds.
   It measures the full job tree and each job's tree separately.
   Each job reserves its last recorded peak multiplied by `MEMORY_PEAK_MARGIN` (1.2), using records loaded before this run.
-  `module_peak_mib.json` stores module peaks; `types_peak_mib.json` stores type-job peaks under the type directories.
+  `module_peak_mib.json` stores module peaks. `types_peak_mib.json` stores each group's peak under its directory list.
   An unrecorded module reserves the largest recorded module peak multiplied by 1.2, or 640 MiB without module records.
-  An unrecorded types job reserves 3072 MiB.
+  Each type group reserves the larger of the configured heap plus overhead and its recorded peak times 1.2.
+  Concurrent type groups fit within the reservation for the original directory list. One type group can always run on its own.
+  The gate admission still uses the original directory list and its recorded peak.
   Each running job retains `max(0, reservation − sampled memory)` as its remaining reservation.
   A new job starts when a CPU slot is free and `latest aggregate + remaining reservations + expected memory ≤ governor_mib`.
   With no job running, the governor always permits one job.
@@ -1776,7 +1784,7 @@ The status line reads assignments from staff rows instead of these environment n
 | Runner governor | `gate_memory_limit_gib=4`, read when the gate starts |
 | Recorded job reservation | Last sampled peak × 1.2 (`MEMORY_PEAK_MARGIN`) |
 | Unrecorded module reservation | Largest recorded module peak × 1.2, or 640 MiB without module records |
-| Unrecorded types reservation | 3072 MiB |
+| Unrecorded type group reservation | `type_checker_heap_mib` plus `TYPE_CHECK_OVERHEAD_MIB` |
 | Memory sampling interval | 0.25 s or more; scheduler loop sleeps 0.05 s |
 | Fixture hang guards | The one 600-second hang guard in `scripts/lib/test_hang_guard.py` (`wait_until`, `communicate_launcher`, script launches, follow tests) |
 | Agents quota-handoff start timeout | 30 s, so socket round trips under load never race the five-second task deadline |
