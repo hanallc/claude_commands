@@ -11,9 +11,12 @@ from typing import cast, override
 from unittest import mock
 
 from scripts.aws_target.aws_cli import AwsCli
-from scripts.natedev_door import door
+from scripts.second_door import door
 
-SETTINGS = door.Settings(name='natedev-door', region='us-east-2', profile='build-scaler', aws_timeout_seconds=30,
+SETTINGS = door.Settings(name='natedev-door', sshd_unit='natedev-door-sshd.service',
+                         tunnel_unit='natedev-door-tunnel.service', watch_timer='natedev-door-watch.timer',
+                         folder='.config/natedev-door', state_file='.local/state/natedev-door/watch.json',
+                         check_key='.ssh/natedev_door_check', region='us-east-2', profile='build-scaler', aws_timeout_seconds=30,
                          relay_wait_seconds=180, poll_seconds=5, tunnel_settle_seconds=90,
                          tunnel_settle_wait_seconds=180, alert_wait_seconds=300,
                          update_check_interval_seconds=86400, ssh_timeout_seconds=20)
@@ -57,15 +60,15 @@ class Fake:
         self.commands.append(words)
         if words[:2] == ['systemctl', '--user']:
             action = words[2]
-            if action == 'enable' and door.TUNNEL_UNIT in words:
+            if action == 'enable' and SETTINGS.tunnel_unit in words:
                 self.tunnel_started = self.now
-            if action == 'disable' and door.TUNNEL_UNIT in words:
+            if action == 'disable' and SETTINGS.tunnel_unit in words:
                 self.tunnel_started = 0.0
             if action == 'show':
                 active = 'active' if self.tunnel_started else 'inactive'
                 return self.done(f'ActiveState={active}\nExecMainStartTimestampMonotonic={int(self.tunnel_started * 1e6)}\n')
             if action == 'is-enabled':
-                return self.done('enabled\n' if ['enable', '--now', door.WATCH_TIMER] in
+                return self.done('enabled\n' if ['enable', '--now', SETTINGS.watch_timer] in
                                  [command[2:] for command in self.commands] else 'disabled\n')
             return self.done()
         if words[0] == 'tailscale':
@@ -92,8 +95,8 @@ class DoorTests(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         home = Path(folder.name)
-        (home / '.config/natedev-door').mkdir(parents=True)
-        self.paths = door.Paths.home(home)
+        (home / SETTINGS.folder).mkdir(parents=True)
+        self.paths = door.Paths.home(home, SETTINGS)
         self.lines = []
         allowed = mock.patch('scripts.alerts.switch.allowed', return_value=True)
         _ = allowed.start()
@@ -117,8 +120,8 @@ class DoorTests(unittest.TestCase):
         fake = Fake('stopped')
         self.door(fake).on()
         self.assertEqual(self.order(fake), [
-            'start-instances', f'enable --now {door.SSHD_UNIT} {door.TUNNEL_UNIT}', f'restart {door.TUNNEL_UNIT}',
-            f'enable --now {door.WATCH_TIMER}'])
+            'start-instances', f'enable --now {SETTINGS.sshd_unit} {SETTINGS.tunnel_unit}', f'restart {SETTINGS.tunnel_unit}',
+            f'enable --now {SETTINGS.watch_timer}'])
         self.assertEqual(self.paths.relay_env.read_text(), 'RELAY=2600:1f16::d00r\n')
         self.assertIn('relay natedev-door: running, IPv6 2600:1f16::d00r', self.lines)
         self.assertIn('alerts: on (Tailscale down, Second door down)', self.lines)
@@ -139,7 +142,7 @@ class DoorTests(unittest.TestCase):
         fake = Fake('running', refuse=True)
         self.door(fake).on()
         self.assertNotIn('start-instances', self.order(fake))
-        self.assertEqual(self.order(fake)[-1], f'enable --now {door.WATCH_TIMER}')
+        self.assertEqual(self.order(fake)[-1], f'enable --now {SETTINGS.watch_timer}')
 
     def test_off_stops_the_alerts_first_and_the_relay_last(self) -> None:
         fake = Fake('running')
@@ -147,7 +150,7 @@ class DoorTests(unittest.TestCase):
         _ = self.paths.state.write_text('{}')
         self.door(fake).off()
         self.assertEqual(self.order(fake), [
-            f'disable --now {door.WATCH_TIMER}', f'disable --now {door.TUNNEL_UNIT} {door.SSHD_UNIT}', 'stop-instances'])
+            f'disable --now {SETTINGS.watch_timer}', f'disable --now {SETTINGS.tunnel_unit} {SETTINGS.sshd_unit}', 'stop-instances'])
         self.assertFalse(self.paths.state.exists())
         self.assertEqual(self.lines[-1], 'relay natedev-door: stopped (disk only)')
 
@@ -158,7 +161,7 @@ class DoorTests(unittest.TestCase):
         self.assertIn('(EC2 > Instances > natedev-door > Instance state > Stop), then run door.py off again',
                       failure.exception.line)
 
-    def test_watch_sends_one_alert_after_the_wait_and_one_when_the_fault_ends(self) -> None:
+    def test_watch_sends_one_alert_after_the_wait_and_none_when_the_fault_ends(self) -> None:
         fake = Fake('running', tailscale=False)
         fake.tunnel_started = fake.now - 600
         watch = self.door(fake)
@@ -169,12 +172,15 @@ class DoorTests(unittest.TestCase):
         for _ in range(3):
             watch.watch()
             fake.now += 60
-        self.assertEqual([argv[argv.index('--text-id') + 1] for argv in fake.sent], ['natedev_door.tailscale_down'])
+        self.assertEqual([argv[argv.index('--text-id') + 1] for argv in fake.sent], ['second_door.tailscale_down'])
         fake.tailscale = True
         watch.watch()
-        watch.watch()
+        fake.tailscale = False
+        for _ in range(6):
+            watch.watch()
+            fake.now += 60
         self.assertEqual([argv[argv.index('--text-id') + 1] for argv in fake.sent],
-                         ['natedev_door.tailscale_down', 'natedev_door.tailscale_back'])
+                         ['second_door.tailscale_down', 'second_door.tailscale_down'])
 
     def test_a_short_fault_sends_no_alert(self) -> None:
         fake = Fake('running')

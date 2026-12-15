@@ -20,7 +20,7 @@ The unit files are in `~/.config/systemd/user`. The keepalive is 30 s x 3, and t
 
 ## door.py
 
-`scripts/natedev_door/door.py on|off|status|watch` reads `config/natedev_door.conf` and the AWS profile `credentials_profile` of `config/aws_target.conf`.
+`scripts/second_door/door.py on|off|status|watch` reads `config/second_door.conf` (relay name, unit names, paths and waits) and the AWS profile `credentials_profile` of `config/aws_target.conf`.
 
 1. `on` starts the relay, saves its address, enables the sshd and the tunnel, waits until the tunnel has run for `tunnel.settle_seconds`, then enables the watch. It prints the relay update status last.
 2. `off` disables the watch first and clears its state, then disables the tunnel and the sshd, then stops the relay.
@@ -38,7 +38,7 @@ Each run reads two states:
 - Tailscale: `tailscale status --json` gives `BackendState` Running and `Self.Online` true.
 - Tunnel: `natedev-door-tunnel.service` is active, and its ssh process has run for `tunnel.settle_seconds`.
 
-A state that stays bad for `alert.wait_seconds` sends one phone push: `natedev_door.tailscale_down` (alert 75) or `natedev_door.door_down` (alert 76).
+A state that stays bad for `alert.wait_seconds` sends one phone push: `second_door.tailscale_down` (alert 75) or `second_door.door_down` (alert 76).
 The push goes once per crossing. The end of a fault sends no push; it clears the state, so the next fault can alert again.
 The state is in `~/.local/state/natedev-door/watch.json`.
 Once in `update_check.interval_seconds`, the watch writes the relay update status to its journal: `journalctl --user -u natedev-door-watch`.

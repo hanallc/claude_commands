@@ -257,20 +257,6 @@
       "time": "2026-10-27T11:40:34.667654-04:00"
     }
   },
-  "natedev_door.door_down": {
-    "typical": {
-      "reviewer": "claude-opus-5-5",
-      "sha256": "ddb13571d102b0dc13da2dc811c851bede84ff11bf357171b97bdf89aff163c6",
-      "time": "2026-12-15T09:09:25.370997-05:00"
-    }
-  },
-  "natedev_door.tailscale_down": {
-    "typical": {
-      "reviewer": "claude-opus-5-5",
-      "sha256": "a667319e25d1ed4e028ac3094d50ce86e482892053db50d571a97d2add1a3546",
-      "time": "2026-12-15T09:09:17.783723-05:00"
-    }
-  },
   "nightly.not_run": {
     "cold_credentials": {
       "objections": [
@@ -1192,6 +1178,20 @@
       "reviewer": "user-spec: nate: Approved on the Images page (item 221 before/after pair), 11:14 PST Nov 24; reviewer: claude-opus-5-5",
       "sha256": "19d3b912a2e180db3ff0b903e88a8868053cf25c455c3850f7e9d0a5b2b326df",
       "time": "2026-11-24T14:21:21.235144-05:00"
+    }
+  },
+  "second_door.door_down": {
+    "typical": {
+      "reviewer": "claude-opus-5-5",
+      "sha256": "52875662e66624e3ce3cb9aa0d97a61c4baa2b0d26cee40a19846e286b0f1882",
+      "time": "2026-12-15T09:25:23.524364-05:00"
+    }
+  },
+  "second_door.tailscale_down": {
+    "typical": {
+      "reviewer": "claude-opus-5-5",
+      "sha256": "a667319e25d1ed4e028ac3094d50ce86e482892053db50d571a97d2add1a3546",
+      "time": "2026-12-15T09:25:16.988177-05:00"
     }
   },
   "session.needs_go": {

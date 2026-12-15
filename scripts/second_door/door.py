@@ -1,6 +1,6 @@
-"""Turn the natedev second door on or off, show it, and watch it (List 2880).
+"""Turn the second door on or off, show it, and watch it (List 2880).
 
-The door is a reverse ssh tunnel from natedev to the IPv6 relay natedev-door.
+The door is a reverse ssh tunnel from this machine to an IPv6 relay. config/second_door.conf names the relay and the units.
 `on` starts the relay first and the alerts last; `off` stops the alerts first.
 """
 from __future__ import annotations
@@ -25,10 +25,6 @@ from scripts.lib import conf
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.notify import push_texts, review
 
-SSHD_UNIT = 'natedev-door-sshd.service'
-TUNNEL_UNIT = 'natedev-door-tunnel.service'
-WATCH_TIMER = 'natedev-door-watch.timer'
-SENDER = 'natedev-door'
 TAILSCALE_ALERT = 75
 DOOR_ALERT = 76
 # AWS gives these codes when the caller has no right to the call, the budget block included.
@@ -71,6 +67,12 @@ class WatchState(TypedDict):
 @dataclass(frozen=True)
 class Settings:
     name: str
+    sshd_unit: str
+    tunnel_unit: str
+    watch_timer: str
+    folder: str
+    state_file: str
+    check_key: str
     region: str
     profile: str
     aws_timeout_seconds: float
@@ -84,9 +86,12 @@ class Settings:
 
     @staticmethod
     def read() -> Settings:
-        door = conf.read('natedev_door')
+        door = conf.read('second_door')
         return Settings(
             name=door.text('relay.name'), region=door.text('relay.region'),
+            sshd_unit=door.text('units.sshd'), tunnel_unit=door.text('units.tunnel'),
+            watch_timer=door.text('units.watch_timer'), folder=door.text('paths.folder'),
+            state_file=door.text('paths.state_file'), check_key=door.text('paths.check_key'),
             profile=conf.read('aws_target').text('credentials_profile'),
             aws_timeout_seconds=door.number('aws.timeout_seconds'),
             relay_wait_seconds=door.number('relay.wait_seconds'),
@@ -105,9 +110,8 @@ class Paths:
     check_key: Path
 
     @staticmethod
-    def home(home: Path) -> Paths:
-        return Paths(home / '.config/natedev-door', home / '.local/state/natedev-door/watch.json',
-                     home / '.ssh/natedev_door_check')
+    def home(home: Path, settings: Settings) -> Paths:
+        return Paths(home / settings.folder, home / settings.state_file, home / settings.check_key)
 
     @property
     def relay_env(self) -> Path:
@@ -149,7 +153,7 @@ class Door:
         except AwsUnavailable as error:
             if aws_error_code(error) in NO_RIGHT_CODES:
                 raise DoorFailed(f'relay {self.settings.name}: AWS refused the read (no right); '
-                                 + 'check the relay in the console (EC2 > Instances > natedev-door)') from None
+                                 + f'check the relay in the console (EC2 > Instances > {self.settings.name})') from None
             raise DoorFailed(f'relay {self.settings.name}: AWS read failed: {error}') from None
         instances = [cast(dict[str, object], instance)
                      for reservation in cast(list[dict[str, object]], reply.get('Reservations', []))
@@ -201,7 +205,7 @@ class Door:
 
     def _tunnel(self) -> tuple[bool, float]:
         """Give whether the tunnel runs and for how many seconds its ssh process has run."""
-        shown = self._systemctl('show', TUNNEL_UNIT, '-p', 'ActiveState', '-p', 'ExecMainStartTimestampMonotonic')
+        shown = self._systemctl('show', self.settings.tunnel_unit, '-p', 'ActiveState', '-p', 'ExecMainStartTimestampMonotonic')
         fields = dict(line.split('=', 1) for line in shown.stdout.splitlines() if '=' in line)
         started = int(fields.get('ExecMainStartTimestampMonotonic', '0') or '0') / 1e6
         active = fields.get('ActiveState') == 'active' and started > 0
@@ -212,7 +216,7 @@ class Door:
         return active and seconds >= self.settings.tunnel_settle_seconds
 
     def _alerts_on(self) -> bool:
-        return self._systemctl('is-enabled', WATCH_TIMER).stdout.strip() == 'enabled'
+        return self._systemctl('is-enabled', self.settings.watch_timer).stdout.strip() == 'enabled'
 
     def _write_relay(self, relay: Relay) -> bool:
         """Save the relay address for the tunnel unit; give True when it changed."""
@@ -273,27 +277,27 @@ class Door:
         self.out(self._relay_line(relay))
         changed = self._write_relay(relay)
         self._units('daemon-reload')
-        self._units('enable', '--now', SSHD_UNIT, TUNNEL_UNIT)
+        self._units('enable', '--now', self.settings.sshd_unit, self.settings.tunnel_unit)
         if changed:
-            self._units('restart', TUNNEL_UNIT)
+            self._units('restart', self.settings.tunnel_unit)
         deadline = self.monotonic() + self.settings.tunnel_settle_wait_seconds
         while not self._tunnel_settled():
             if self.monotonic() >= deadline:
                 raise DoorFailed(f'tunnel: not up for {round(self.settings.tunnel_settle_seconds)} s within '
                                  + f'{round(self.settings.tunnel_settle_wait_seconds)} s; alerts stay off; '
-                                 + f'read journalctl --user -u {TUNNEL_UNIT}')
+                                 + f'read journalctl --user -u {self.settings.tunnel_unit}')
             self.pause(self.settings.poll_seconds)
         self.out(self._tunnel_line())
-        self._units('enable', '--now', WATCH_TIMER)
+        self._units('enable', '--now', self.settings.watch_timer)
         self.out(self._alerts_line())
         self.out(self.update_line(relay))
 
     def off(self) -> None:
         self.out('door off')
-        self._units('disable', '--now', WATCH_TIMER)
+        self._units('disable', '--now', self.settings.watch_timer)
         self.paths.state.unlink(missing_ok=True)
         self.out('alerts: off')
-        self._units('disable', '--now', TUNNEL_UNIT, SSHD_UNIT)
+        self._units('disable', '--now', self.settings.tunnel_unit, self.settings.sshd_unit)
         self.out('tunnel: stopped')
         relay = self.relay()
         if relay.state in ('pending', 'running'):
@@ -345,18 +349,14 @@ class Door:
         if not switch.allowed(alert):
             return True
         rendered = push_texts.render(text_id, minutes=str(minutes))
-        return self.send(push_texts.user_send_argv(rendered, sender=SENDER, timeout=review.user_send_seconds())) == 0
+        return self.send(push_texts.user_send_argv(rendered, sender=self.settings.name, timeout=review.user_send_seconds())) == 0
 
     def _cross(self, fault: FaultState, healthy: bool, alert: int, kind: str) -> None:
-        """Send one alert when a fault passes the wait and one when it ends."""
+        """Send one alert when a fault passes the wait; the end of the fault clears it and sends nothing."""
         now = self.clock()
         if healthy:
-            if fault['alerted'] and fault['bad_since'] is not None:
-                minutes = max(1, round((now - fault['bad_since']) / 60))
-                if self._push(alert, f'natedev_door.{kind}_back', minutes):
-                    fault.update(_fresh_fault())
-                    self.out(f'{kind}: back up after {minutes} min; alert sent')
-                return
+            if fault['bad_since'] is not None:
+                self.out(f'{kind}: up again after {round((now - fault["bad_since"]) / 60)} min')
             fault.update(_fresh_fault())
             return
         if fault['bad_since'] is None:
@@ -364,7 +364,7 @@ class Door:
             self.out(f'{kind}: down; alert after {round(self.settings.alert_wait_seconds / 60)} min')
         if not fault['alerted'] and now - fault['bad_since'] >= self.settings.alert_wait_seconds:
             minutes = round((now - fault['bad_since']) / 60)
-            if self._push(alert, f'natedev_door.{kind}_down', minutes):
+            if self._push(alert, f'second_door.{kind}_down', minutes):
                 fault['alerted'] = True
                 self.out(f'{kind}: down for {minutes} min; alert sent')
 
@@ -385,11 +385,11 @@ class Door:
 
 
 def main(arguments: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description='Turn the natedev second door on or off, show it, or watch it.')
+    parser = argparse.ArgumentParser(description='Turn the second door on or off, show it, or watch it.')
     _ = parser.add_argument('command', choices=('on', 'off', 'status', 'watch'))
     command = cast(str, parser.parse_args(arguments).command)
     settings = Settings.read()
-    door = Door(settings, Paths.home(Path.home()),
+    door = Door(settings, Paths.home(Path.home(), settings),
                 AwsCli(settings.profile, settings.region, settings.aws_timeout_seconds))
     try:
         getattr(door, command)()

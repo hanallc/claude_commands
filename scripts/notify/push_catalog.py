@@ -610,15 +610,15 @@ ENTRIES = (
         (PushExample("typical", {"charge": "80"}),),
         purpose="Mains power returned to natedev after a battery alert.",
         header=False, expand_values=partial(hide_sender_values, hidden=("charge",))),
-    # List 2880: natedev-door watch; one alert when a fault passes alert.wait_seconds.
-    PushText("natedev_door.tailscale_down", "natedev-door", "note", "natedev is off Tailscale",
+    # List 2880: second door watch; one alert when a fault passes alert.wait_seconds.
+    PushText("second_door.tailscale_down", "natedev-door", "note", "natedev is off Tailscale",
         ActionTemplate("In Termius, open the host 'natedev via door', then run: sudo tailscale up"),
         "natedev has been off the tailnet for {minutes} min, so terminals and builds over Tailscale cannot reach it. "
         + "The 'natedev via door' host uses a relay tunnel, so it reaches natedev without Tailscale.",
         (PushExample("typical", {"minutes": "5"}),),
         purpose="natedev is off the tailnet; the second door is the way in."),
-    PushText("natedev_door.door_down", "natedev-door", "note", "natedev's backup way in is down",
-        ActionTemplate("In a natedev terminal, run: ~/.claude/scripts/lib/py ~/.claude/scripts/natedev_door/door.py on"),
+    PushText("second_door.door_down", "natedev-door", "note", "natedev's backup way in is down",
+        ActionTemplate("In a natedev terminal, run: ~/.claude/scripts/lib/py ~/.claude/scripts/second_door/door.py on"),
         "The relay tunnel natedev-door has been down for {minutes} min. Tailscale still reaches natedev, "
         + "but if Tailscale also fails, nothing can reach natedev. door.py on starts the relay and the tunnel again.",
         (PushExample("typical", {"minutes": "5"}),),
