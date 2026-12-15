@@ -313,6 +313,153 @@ class RestartTestCase(ShutdownTestCase):
             "panes": [], "tabs": [], "workspaces": []}))
 
 
+class IdleRestartTests(RestartTestCase):
+    def test_both_agents_resume_the_same_conversation_in_the_same_pane(self) -> None:
+        for kind in ("claude", "codex"):
+            with self.subTest(kind=kind):
+                self.check_restart(kind)
+
+    def test_both_agents_refuse_a_turn_that_starts_during_preparation(self) -> None:
+        for kind in ("claude", "codex"):
+            with self.subTest(kind=kind):
+                self.check_restart(kind, busy=True)
+
+    def test_both_agents_stop_at_the_shared_deadline(self) -> None:
+        for kind in ("claude", "codex"):
+            with self.subTest(kind=kind):
+                self.check_restart(kind, expired=True)
+
+    def test_worker_restart_keeps_the_turn_hook_and_read_only_tools(self) -> None:
+        self.check_restart("claude", worker_row=True)
+
+    def test_restart_one_looks_up_only_the_staff_id(self) -> None:
+        native = staff.native_id(fixture_runtime_id("idle-native"))
+        row = staff.StaffRow(staff.native_id(fixture_runtime_id("idle-member")), "session", "idle", staff.STAFF_ROOT, current_session=native)
+        for reference in (str(native), row.name):
+            with (self.subTest(reference=reference), redirect_stdout(io.StringIO()) as output,
+                  patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((row,))),
+                  patch.object(herdr, "read_conversation") as read):
+                self.assertEqual(shutdown.main(["restart-one", reference, "--why", "Memory is high."]), 1)
+                self.assertTrue(output.getvalue().startswith("failed: "))
+                self.assertEqual(len(output.getvalue().splitlines()), 1)
+                read.assert_not_called()
+
+    def check_restart(self, kind: Literal["claude", "codex"], *, busy: bool = False, expired: bool = False,
+                      worker_row: bool = False) -> None:
+        native = staff.native_id(fixture_runtime_id("idle-native"))
+        home = Path.home() / (".claude2" if kind == "claude" else ".codex1")
+        row = staff.StaffRow(staff.native_id(fixture_runtime_id("idle-member")), "session", "idle", staff.STAFF_ROOT, current_session=native,
+                             home=staff.SessionHome(home))
+        unrelated = replace(row, id=staff.native_id(fixture_runtime_id("other-member")),
+                            current_session=staff.native_id(fixture_runtime_id("other-native")))
+        if worker_row:
+            unrelated = replace(unrelated, kind="unit", name="owner", unit_type=staff.UnitDetails("direct"))
+            row = replace(row, kind="worker", name="review", parent=staff.ReportsTo(unrelated.id),
+                          role=staff.KnownWorkerRole("review"))
+        record = staff.StaffSnapshot((row, unrelated))
+        account = (accounts.NamedAccount("claude2", home) if kind == "claude" else
+                   accounts.CodexWorkersAccount("codex1", home))
+        pane = herdr.HerdrPlace("fixture", "w1:p2")
+        terminal = "saved-terminal"
+        pid = 8123
+        config_variable = "CLAUDE_CONFIG_DIR" if kind == "claude" else "CODEX_HOME"
+        process = herdr.NativeAgentProcess(herdr.EnvironmentThread(str(native)), "fixture-start",
+                                           {config_variable: str(home)})
+        worker_arguments = ["--permission-mode", "plan", "--tools", "Read,Grep,Glob", "--settings", '{"hooks":{}}']
+        foreground = herdr.ForegroundLaunch(process, pid, str(Path.home()), [kind, *worker_arguments] if worker_row else [kind])
+        idle: herdr.WorkerReadiness = {"agent_status": herdr.AgentStatus.IDLE, "interactive_ready": True}
+        last = {**idle, "agent_status": herdr.AgentStatus.WORKING} if busy else idle
+        clock = 1.0
+        stopped = False
+        why = "The agents reached the memory limit."
+
+        def read_session(identity: str, *_args: object, **_kwargs: object) -> herdr.LiveConversation | herdr.StoppedConversation:
+            self.assertEqual(identity, native)
+            return herdr.StoppedConversation() if stopped else herdr.LiveConversation(kind, (pid,))
+
+        def signal_fixture(selected: int, number: int) -> None:
+            nonlocal stopped
+            self.assertEqual((selected, number), (pid, signal.SIGTERM))
+            self.assertEqual(readiness.call_count, 2)
+            self.assertEqual(shutdown_record.read(), [str(unrelated.id), str(row.id)])
+            stopped = True
+
+        def prepare(*_args: object) -> herdr.PreparedAgentEnvironment:
+            nonlocal clock
+            if expired:
+                clock += 1000
+            return herdr.PreparedAgentEnvironment(Path.home(), {})
+
+        def same_process(_pid: int, _started: str) -> bool:
+            return not stopped
+
+        def launch(server: str, destination: herdr.ScopedRestartPane, _prepared: herdr.PreparedAgentEnvironment,
+                   backend: str, arguments: list[str], _opening: herdr.NoOpeningPrompt,
+                   timeout_ms: int, **_options: object) -> herdr.AgentLaunched:
+            self.assertTrue(stopped)
+            self.assertEqual((server, destination.pane, destination.terminal), (pane.session, pane.pane, terminal))
+            self.assertEqual((destination.identity, destination.why), (native, why))
+            self.assertEqual(backend, kind)
+            selector = "--resume" if kind == "claude" else "resume"
+            self.assertEqual(arguments[arguments.index(selector) + 1], native)
+            if worker_row:
+                self.assertEqual(arguments[2:2 + len(worker_arguments)], worker_arguments)
+            self.assertGreater(timeout_ms, 0)
+            self.assertLessEqual(timeout_ms, conf.read("shutdown").number("start_seconds") * 1000)
+            return herdr.AgentLaunched(pane.pane, herdr.PromptSubmissionNotRequired())
+
+        shutdown_record.save([str(unrelated.id)])
+        with ExitStack() as fixtures:
+            for fixture in (
+              patch.dict(os.environ, {"HERDR_PLATFORM": "linux"}),
+              patch.object(time, "monotonic", side_effect=lambda: clock),
+              patch.object(staff, "initial_snapshot", return_value=record),
+              patch.object(staff, "snapshot", return_value=record),
+              patch.object(herdr, "read_conversation", side_effect=read_session),
+              patch.object(herdr, "herdr_place_of", return_value=pane),
+              patch.object(herdr.Herdr, "command_terminal", return_value=terminal),
+              patch.object(herdr.Herdr, "foreground_launch", return_value=foreground),
+              patch.object(herdr.Herdr, "check_command_target"),
+              patch.object(herdr.Herdr, "composer", return_value=herdr.ComposerInput("")),
+              patch.object(herdr, "native_process", return_value=process),
+              patch.object(herdr, "check_native_target", return_value=True),
+              patch.object(stop_resume, "_same_process", side_effect=same_process),
+              patch.object(stop_resume, "_record_launches"),
+              patch.object(send, "release_director_batch_for_lifecycle"),
+              patch.object(accounts, "check_claude_launch_credit"),
+              patch.object(member_account, "resume_account", return_value=account),
+              patch.object(herdr, "prepare_session_environment", side_effect=prepare)):
+                _ = cast(object, fixtures.enter_context(fixture))
+            if worker_row:
+                configured = member_launch.ConfiguredLaunch(note_file.NumberedAccountLabel("claude", 2),
+                    member_launch.ModelId("fixture"), member_launch.Effort("high"))
+                _ = fixtures.enter_context(patch.object(member_launch, "configured_launch", return_value=configured))
+                _ = fixtures.enter_context(patch.object(accounts, "configured_launch_account", return_value=account))
+            with (patch.object(herdr.Herdr, "readiness", side_effect=(idle, last)) as readiness,
+                  patch.object(herdr.Herdr, "remember_row_tab") as remember,
+                  patch.object(herdr.Herdr, "open_tab") as open_tab,
+                  patch.object(stop_resume, "_signal_process", side_effect=signal_fixture) as send_signal,
+                  patch.object(herdr, "launch_prepared_agent", side_effect=launch) as start,
+                  redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+                code = shutdown.main(["restart-one", str(row.id), "--why", why])
+        self.assertEqual(errors.getvalue(), "")
+        self.assertEqual(shutdown_record.read(), [str(unrelated.id)])
+        open_tab.assert_not_called()
+        if busy or expired:
+            remember.assert_not_called()
+            send_signal.assert_not_called()
+            start.assert_not_called()
+            self.assertEqual(code, 2 if busy else 1, output.getvalue())
+            self.assertEqual(output.getvalue(), ("refused (busy): The agent reports working\n" if busy
+                                                 else "failed: deadline passed\n"))
+        else:
+            self.assertEqual(code, 0, output.getvalue())
+            start.assert_called_once()
+            send_signal.assert_called_once()
+            remember.assert_called_once_with(row.id, pane.pane)
+            self.assertEqual(output.getvalue(), f"restarted: {row.name} resumed in {pane.pane}. {why}\n")
+
+
 class ClaudeLaunchTrustTests(RestartTestCase):
     def test_concurrent_claude_launches_keep_both_repository_trust_keys(self) -> None:
         account = Path.home() / "account"
