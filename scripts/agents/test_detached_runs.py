@@ -11066,7 +11066,7 @@ class SignaledWaiterFinishTests(unittest.TestCase):
         for name in ("detached_runs", "shutdown"):
             _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / f"config/{name}.conf",
                                          config / f"{name}.conf")
-        _ = self.enterContext(patch.dict(os.environ, {"XDG_STATE_HOME": str(root / "state"), "CONF_DIR": str(config)}))
+        self.enterContext(patch.dict(os.environ, {"XDG_STATE_HOME": str(root / "state"), "CONF_DIR": str(config)}))
         queue = root / "state/detached-runs"
         queue.mkdir(parents=True)
         path = root / "run.json"
@@ -11077,8 +11077,11 @@ class SignaledWaiterFinishTests(unittest.TestCase):
         (queue / f"{path.stem}.signaled").touch()
         leader = subprocess.Popen(["true"])
         self.assertEqual(leader.wait(timeout=TEST_HANG_GUARD_SECS), 0)
-        record = cast(detached_runs.RunRecord, {"command_group": leader.pid, "command_pid": leader.pid,
-                                                "command_started": "fixture start", "pid": DEAD_PID})
+        record: detached_runs.RunRecord = {
+            "run_id": path.stem, "status": "running", "session_dir": str(root), "worker": "", "staff_id": "",
+            "label": "fixture", "command": ["true"], "log": str(root / "run.log"), "started_at": 0.0,
+            "pid": DEAD_PID, "director_dir": str(root), "done_message_file": str(root / "done.txt"),
+            "command_group": leader.pid, "command_pid": leader.pid, "command_started": "fixture start"}
         signal_command = detached_runs._signal_waiter_command  # pyright: ignore[reportPrivateUsage]
         calls: list[Path] = []
 

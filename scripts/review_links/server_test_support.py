@@ -14,6 +14,9 @@ from scripts.review_links import serve
 
 
 class ReviewLinksTestServer(serve.ReviewLinksServer):
+    # The test removes the served folder after close, so close joins each request thread before its writes end.
+    daemon_threads: bool = False
+
     @override
     def service_actions(self) -> None:
         """Let tests control when server maintenance runs."""
