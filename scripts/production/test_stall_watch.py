@@ -1003,6 +1003,30 @@ runpy.run_path(str(script), run_name='__main__')
         record, = self.checkpoint_records()
         self.assertEqual(record.reported, START + 60)
 
+    def test_retired_checkpoint_notifies_each_repository_showrunner(self) -> None:
+        self.configure({"showrunner": ["unit-one"], "second": []})
+        second = showrunner_relationship("second")
+        second_socket = self.record_session(os.getpid() + 1_000_001, second.current_session, second.name)
+        original = self.open_checkpoint()
+        self.assertTrue(checkpoint_store.update(self.state, original, None))
+        retired = original._replace(unit_id="00000000-0000-0000-0000-000000000009")
+        self.assertTrue(checkpoint_store.save(self.state, retired))
+        with (mock.patch.object(stall_watch, "read_production", return_value=mock.Mock(checkout=retired.repository)),
+              mock.patch.object(stranded_checkpoints, "refresh_main", wraps=stranded_checkpoints.refresh_main) as fetch):
+            for at in (START, START + 60, START + 120):
+                result = self.tick(at)
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+        fetch.assert_called_once()
+        notices = self.sent()
+        self.assertCountEqual([notice["to"] for notice in notices], [
+            f"uds:{self.root / (showrunner_relationship('showrunner').current_session + '.sock')}",
+            f"uds:{second_socket}",
+        ])
+        self.assertEqual(len({notice["key"] for notice in notices}), 2)
+        self.assertTrue(all(retired.unit_id in notice["text"] for notice in notices))
+        record, = self.checkpoint_records()
+        self.assertEqual(record.reported, START + 60)
+
     def test_checkpoint_skips_a_bad_file_and_missing_commit(self) -> None:
         record = self.open_checkpoint()
         missing = record._replace(phase="missing", commit="f" * 40, event_id="missing-event")
@@ -1492,7 +1516,10 @@ raise SystemExit(stall_watch.main())
               mock.patch.object(stranded_checkpoints, "refresh_main", side_effect=AssertionError("fetched during land"))):
             for at in (START, START + 60):
                 result = self.tick(at)
-                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual(result.stderr.splitlines(), [
+                    "stall-watch: checkpoint: an active land has no verified destination",
+                ])
         self.assertEqual(self.sent(), [])
         self.assertEqual(len(self.checkpoint_records()), 2)
         result = self.tick(START + 120)

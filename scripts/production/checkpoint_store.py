@@ -79,8 +79,6 @@ def _read(path: Path) -> Checkpoint | None:
         raise ValueError("invalid checkpoint tick")
     if path != checkpoint_path(path.parent.parent, checkpoint.unit_id, checkpoint.phase, checkpoint.commit):
         raise ValueError("checkpoint does not match its path")
-    if fields.get("unresolved") is True:
-        return None
     return checkpoint._replace(seen_tick=tick, reported=None if reported is None else finite_timestamp(reported))
 
 

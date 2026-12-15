@@ -31,6 +31,7 @@ from enum import Enum
 from functools import cache
 from importlib import import_module
 from pathlib import Path
+from sys import platform
 from typing import Literal, NoReturn, Protocol, TextIO, TypedDict, cast
 
 from scripts.agents import worker_lifecycle  # noqa: E402
@@ -359,8 +360,10 @@ def _recorder_lock_file(session_dir: Path, artifacts: RunArtifactWriter | Ordina
 def _recorder_lock(
     session_dir: Path, *, create_run: bool = False, director: str = "",
     prepared_owner: staff.StaffRow | unit_runs.RunOwnerUnrecorded = _NO_PREPARED_OWNER,
+    local_only: bool = False,
 ) -> Generator[TextIO]:
-    artifacts = _protected_recorder(session_dir, director=director, prepared_owner=prepared_owner)
+    artifacts = (OrdinaryRecorderRun.UNPROTECTED if local_only else
+                 _protected_recorder(session_dir, director=director, prepared_owner=prepared_owner))
     with _recorder_lock_file(session_dir, artifacts, create_run=create_run) as stream:
         if isinstance(artifacts, OrdinaryRecorderRun):
             yield stream
@@ -7107,6 +7110,9 @@ def _finished_phase(events: list[dict[str, object]], phase_id: str) -> _Finished
 
 def _checkpoint_file(state: dict[str, object], event: dict[str, object], *,
                      void: bool = False) -> None:
+    dropped = event.get("event_type") == "phase_dropped"
+    if platform == "darwin" and not (void or dropped):
+        return
     from scripts.production import checkpoint_store
     from scripts.production.stall_watch_config import stall_watch_state_dir
 
@@ -7119,8 +7125,9 @@ def _checkpoint_file(state: dict[str, object], event: dict[str, object], *,
             phase = pass_recorder.string(event.get("phase_id"))
             commit = pass_recorder.string(event.get("checkpoint_commit"))
             checkpoint_store.replace_void(directory, unit_id, event,
-                                          lambda: checkpoint_store.latest_checkpoint(unit_id, phase, commit))
-        elif event.get("event_type") == "phase_dropped":
+                                          lambda: None if platform == "darwin" else
+                                          checkpoint_store.latest_checkpoint(unit_id, phase, commit))
+        elif dropped:
             checkpoint_store.remove_phase(directory, unit_id, event)
         else:
             folder = checkpoint_store.event_repository(event, state)
@@ -8783,22 +8790,15 @@ def _run_recorder_command(args: argparse.Namespace) -> None:
         _ = handler(args)
         return
     session_dir = Path(session_text).expanduser().absolute()
-    if pass_recorder.arg_string(args, "command") in ("checkpoint", "void-checkpoint"):
-        if os.environ.get(PROBE_ENV) == "1":
-            return
-        lock_path = pass_recorder.recorder_lock_path(session_dir.resolve())
-        with open(lock_path, "a+", encoding="utf-8",
-                  opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as lock:
-            if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode):
-                raise SystemExit(f"{lock_path}: expected a regular recorder lock")
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-            _ = handler(args)
+    checkpoint_command = pass_recorder.arg_string(args, "command") in ("checkpoint", "void-checkpoint")
+    if checkpoint_command and os.environ.get(PROBE_ENV) == "1":
         return
     result: object = None
     director = (pass_recorder.arg_string(args, "main_session_id") or staff.runtime_id()
                 if pass_recorder.arg_string(args, "command") == "start-run" else "")
     try:
-        with _recorder_lock(session_dir, create_run=True, director=director) as lock:
+        with _recorder_lock(session_dir, create_run=not checkpoint_command, director=director,
+                            local_only=checkpoint_command) as lock:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
             try:
                 result = handler(args)

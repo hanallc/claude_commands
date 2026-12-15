@@ -1681,6 +1681,7 @@ def checkpoint_deliveries(now: float, stall_minutes: float, *, deadline: float) 
         try:
             line = stranded_checkpoints.merge_rows()
             if line.unknown_land:
+                checkpoint_diagnostic("an active land has no verified destination")
                 return []
             if line.problem:
                 checkpoint_diagnostic(line.problem)
@@ -1774,9 +1775,9 @@ def checkpoint_send_confirmed(result: subprocess.CompletedProcess[str]) -> bool:
             or header.outcome == "skipped" and is_once_accepted_skip(header.detail))
 
 
-def checkpoint_production_owner(checkpoint: checkpoint_store.Checkpoint, members: staff.StaffSnapshot,
-                                repositories: dict[Path, staff.StaffRow | None],
-                                deadline: float) -> staff.StaffRow | None:
+def checkpoint_production_owners(checkpoint: checkpoint_store.Checkpoint, members: staff.StaffSnapshot,
+                                 repositories: dict[Path, tuple[staff.StaffRow, ...]],
+                                 deadline: float) -> tuple[staff.StaffRow, ...]:
     repository = resolve_saved_path(checkpoint.repository)
     if repository in repositories:
         return repositories[repository]
@@ -1793,10 +1794,9 @@ def checkpoint_production_owner(checkpoint: checkpoint_store.Checkpoint, members
             same_checkout.append(runner)
         elif stranded_checkpoints.same_repository(source, target):
             same_origin.append(runner)
-    matches = same_checkout or same_origin
-    owner = matches[0] if len(matches) == 1 else None
-    repositories[repository] = owner
-    return owner
+    owners = tuple(same_checkout or same_origin)
+    repositories[repository] = owners
+    return owners
 
 
 def send_checkpoints(pending: list[checkpoint_store.Checkpoint], recipients: dict[staff.StaffId, CheckpointRecipient],
@@ -1805,24 +1805,30 @@ def send_checkpoints(pending: list[checkpoint_store.Checkpoint], recipients: dic
         return
     staff_rows = staff.snapshot()
     groups: dict[staff.StaffId, list[tuple[checkpoint_store.Checkpoint, str]]] = {}
-    repositories: dict[Path, staff.StaffRow | None] = {}
+    repositories: dict[Path, tuple[staff.StaffRow, ...]] = {}
+    awaiting: dict[checkpoint_store.Checkpoint, set[staff.StaffId]] = {}
+    shared: set[checkpoint_store.Checkpoint] = set()
     for checkpoint in pending:
         try:
             unit = staff_rows.by_id(staff.StaffId(checkpoint.unit_id))
             name = unit.name if unit is not None else checkpoint.unit_id
             parent = stranded_checkpoints.checkpoint_showrunner(unit, staff_rows)
-            if parent is None:
-                parent = checkpoint_production_owner(checkpoint, staff_rows, repositories, deadline)
-            if parent is None:
+            owners = ((parent,) if parent is not None else
+                      checkpoint_production_owners(checkpoint, staff_rows, repositories, deadline))
+            if not owners:
                 checkpoint_diagnostic(f"{name}: no showrunner for {checkpoint.repository}")
                 continue
-            recipient = recipients.get(parent.id)
-            if recipient is None:
-                checkpoint_diagnostic(f"{name}: no route to {parent.name}")
-                continue
-            when = datetime.fromtimestamp(checkpoint.time, recipient.zone).strftime("%Y-%m-%d %H:%M %Z")
-            groups.setdefault(parent.id, []).append(
-                (checkpoint, f"{name} phase {checkpoint.phase}: checkpoint {checkpoint.commit} from {when}."))
+            awaiting[checkpoint] = {owner.id for owner in owners}
+            if len(owners) > 1:
+                shared.add(checkpoint)
+            for owner in owners:
+                recipient = recipients.get(owner.id)
+                if recipient is None:
+                    checkpoint_diagnostic(f"{name}: no route to {owner.name}")
+                    continue
+                when = datetime.fromtimestamp(checkpoint.time, recipient.zone).strftime("%Y-%m-%d %H:%M %Z")
+                groups.setdefault(owner.id, []).append(
+                    (checkpoint, f"{name} phase {checkpoint.phase}: checkpoint {checkpoint.commit} from {when}."))
         except (*checkpoint_store.CHECKPOINT_ERRORS, RuntimeError, subprocess.TimeoutExpired) as error:
             checkpoint_diagnostic(str(error))
     if not groups:
@@ -1847,6 +1853,8 @@ def send_checkpoints(pending: list[checkpoint_store.Checkpoint], recipients: dic
             checkpoint_diagnostic("the message limit cannot fit the first checkpoint")
             continue
         names = sorted(checkpoint_cursor(checkpoint) for checkpoint, _ in items)
+        if any(checkpoint in shared for checkpoint, _ in items):
+            names.insert(0, identity)
         digest = hashlib.sha256("\n".join(names).encode()).hexdigest()
         key = f"stall-watch:checkpoint:group:{digest}"
         command = session_send.send_argv("--to", route, "--from", "stall-watch", "--key", key,
@@ -1866,6 +1874,9 @@ def send_checkpoints(pending: list[checkpoint_store.Checkpoint], recipients: dic
             checkpoint_diagnostic(f"send: {failure_detail(result)}")
             continue
         for checkpoint, _ in items:
+            awaiting[checkpoint].discard(identity)
+            if awaiting[checkpoint]:
+                continue
             try:
                 _ = checkpoint_store.update(STATE_DIR, checkpoint, checkpoint._replace(reported=now))
             except checkpoint_store.CHECKPOINT_ERRORS as error:

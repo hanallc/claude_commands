@@ -113,6 +113,7 @@ class ProgressHistoryTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.enterContext(patch.dict(os.environ, {"UNIT_SYNC_WRITES": "0"}))
+        _ = self.enterContext(patch.object(progress_history, "platform", "linux"))
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         isolate_fixture_git(self, self.root)
         _ = self.enterContext(patch.object(unit_runs, "RUN_ROOT", self.root / "unit"))
@@ -2933,6 +2934,32 @@ print('two homes isolated; recorder lock retained; caller restored')
         self.assertEqual(list((state / "checkpoints").glob("*.json")),
                          [checkpoint_store.checkpoint_path(state, str(owner), "6", commit)])
         self.assertEqual(len(self.phase_events(run.name, "checkpoint")), 1)
+
+    def test_checkpoint_and_void_use_the_shared_recorder_lock(self) -> None:
+        run = self.covered_wait_phase("checkpoint-shared-lock", unit_owned=True)
+        commit = self.fixture_commit("Checkpoint with the shared lock")
+        lock = pass_recorder.recorder_lock_path(run)
+        target = run / "shared-recorder-lock"
+        _ = lock.rename(target)
+        lock.symlink_to(target)
+        with patch.object(staff, "initial_snapshot", side_effect=AssertionError("read staff")):
+            event_id = self.run_command("checkpoint", "--session-dir", str(run), "--phase", "6",
+                                        "--commit", commit, at=1020)
+            _ = self.run_command("void-checkpoint", "--session-dir", str(run), "--event-id", event_id,
+                                 "--reason", "Correct the checkpoint", at=1030)
+        void, = self.phase_events(run.name, pass_recorder.CHECKPOINT_VOIDED)
+        self.assertEqual(void["voided_event_id"], event_id)
+        self.assertEqual(checkpoint_store.read_all(self.root / "stall-watch"), ([], []))
+
+    def test_mac_checkpoint_records_history_without_a_stranded_file(self) -> None:
+        run = self.covered_wait_phase("checkpoint-mac", unit_owned=True)
+        commit = self.fixture_commit("Checkpoint on the Mac")
+        with patch.object(progress_history, "platform", "darwin"):
+            event_id = self.run_command("checkpoint", "--session-dir", str(run), "--phase", "6",
+                                        "--commit", commit, at=1020)
+        saved, = self.phase_events(run.name, "checkpoint")
+        self.assertEqual((saved["event_id"], saved["checkpoint_commit"]), (event_id, commit))
+        self.assertFalse((self.root / "stall-watch" / "checkpoints").exists())
 
     def test_checkpoint_succeeds_when_its_local_file_write_fails(self) -> None:
         run = self.covered_wait_phase("checkpoint-local-failure", unit_owned=True)
