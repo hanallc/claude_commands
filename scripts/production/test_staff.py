@@ -113,6 +113,101 @@ def concurrent_ensure(
             result.send((False, repr(error)))
 
 
+class StaffKindTests(StaffTestCase):
+    def test_test_kinds_round_trip_in_the_staff_file(self) -> None:
+        producer = staff.ensure("producer", name="i1716-private-11-producer",
+                                runtime_id=fixture_runtime_id("i1716-private-11-producer"))
+        showrunner = fixture_member(
+            "test_showrunner", name="i1716-private-11-showrunner",
+            doc=staff.LiveDoc("natedev", self.root / "production.md"),
+            showrunner_log=staff.ShowrunnerLog(Path("log.md")),
+        )
+        unit = staff.ensure(
+            "unit", name="i1716-private-11-models", parent=staff.ReportsTo(showrunner.id),
+            worktree=staff.PresentWorktree("natedev", self.root / "unit"),
+            unit_type="merge", runtime_id=fixture_runtime_id("i1716-private-11-models"),
+        )
+        worker = fixture_member("test_worker", name="i1716-private-11-worker", parent=unit.id)
+
+        record = staff.authority_snapshot()
+        for row in (producer, showrunner, unit, worker):
+            with self.subTest(kind=row.kind):
+                self.assertEqual(record.by_id(row.id), row)
+                self.assertEqual(record.find(kind=row.kind), [row])
+        self.assertEqual((producer.kind, showrunner.kind, unit.kind, worker.kind),
+                         ("test_producer", "test_showrunner", "test_unit", "test_worker"))
+        self.assertEqual(record.children(showrunner.id, "unit"), [unit])
+        self.assertEqual(record.children(unit.id, "worker"), [worker])
+        self.assertEqual(record.owner_of(worker.id), unit)
+        self.assertEqual(unit.unit_type, staff.UnitDetails("merge"))
+        for kind in ("producer", "showrunner", "unit", "worker"):
+            self.assertEqual(record.find(kind=kind), [])
+
+    def test_prefixed_live_kinds_keep_their_parent_and_document_job(self) -> None:
+        live = fixture_member("showrunner", name="live")
+        prefix = "i1716-legacy"
+        producer = fixture_member("test_producer", name=f"{prefix}-producer")
+        runner = fixture_member("test_showrunner", name=f"{prefix}-runner")
+        unit = fixture_member("test_unit", name=f"{prefix}-unit", parent=runner.id)
+        native = staff.native_id(fixture_runtime_id(f"{prefix}-worker"))
+        worker = staff.publish_document_job(producer, native, f"{prefix}-worker",
+            staff.SessionHome(self.root), staff.NativeOwnerStart("codex", "natedev", datetime.now(timezone.utc)),
+            f"{prefix}-job", "designer")
+        producer = replace(producer, kind="producer")
+        runner = replace(runner, kind="showrunner", parent=staff.ReportsTo(live.id))
+        unit = replace(unit, kind="unit")
+        worker = replace(worker, kind="worker")
+        saved = (live, producer, runner, unit, worker)
+        _ = self.write_document({"schema": 2, "rows": [row.to_json() for row in saved]})
+
+        record = staff.local_snapshot()
+        self.assertCountEqual([row.to_json() for row in record.rows], [row.to_json() for row in saved])
+        self.assertCountEqual(record.find(kind="showrunner"), (live, runner))
+        [recorded_worker] = record.find(kind="worker")
+        self.assertEqual(recorded_worker.job_binding, worker.job_binding)
+        self.assertEqual(staff.resolve_owner(record, worker.id), staff.LegacyOwner(recorded_worker))
+        self.assertIsInstance(staff.resolve_document_job(record, worker.current_session), staff.NoDocumentJob)
+        added = fixture_member("showrunner", name="another-live")
+        written = cast(dict[str, list[dict[str, object]]], json.loads(self.staff_file.read_text(encoding="utf-8")))
+        self.assertCountEqual(written["rows"], [row.to_json() for row in (*saved, added)])
+        self.assertCountEqual(staff.local_snapshot().rows, (*record.rows, added))
+
+    def test_rename_preserves_pending_delivery_for_a_test_member(self) -> None:
+        member = fixture_member("test_showrunner", name="i1716-fixture-scheduled")
+        _ = staff.publish_owner(member, member.current_session, "codex", "natedev",
+                                started_at=datetime.now(timezone.utc))
+        owner = staff.resolve_owner(staff.local_snapshot(), member.id)
+        assert isinstance(owner, staff.StaffOwner)
+        reservation = staff.reserve_delivery(owner, "fixture-delivery")
+        assert isinstance(reservation, staff.DeliveryReservation)
+        self.assertTrue(staff.start_delivery(reservation))
+        before = staff.local_snapshot().by_id(member.id)
+        assert before is not None
+        self.assertIn("fixture-delivery", before.pending_deliveries)
+        renamed = staff.rename(member.id, "fixture-renamed-scheduled")
+        self.assertEqual(renamed.pending_deliveries, before.pending_deliveries)
+        self.assertEqual(staff.local_snapshot().by_id(member.id), renamed)
+
+    def test_admission_reuses_the_stored_kind_of_an_existing_member(self) -> None:
+        live = fixture_member("showrunner", name="live-runner")
+        live = staff.rename(live.id, "i1716-live-runner")
+        test = fixture_member("test_showrunner", name="renamed-test-runner")
+        for member in (live, test):
+            with self.subTest(kind=member.kind):
+                admitted = staff.ensure("showrunner", name=member.name)
+                self.assertEqual((admitted.id, admitted.kind), (member.id, member.kind))
+
+    def test_profile_rename_recovery_uses_the_stored_kind_in_a_legacy_registry(self) -> None:
+        live = staff.rename(fixture_member("showrunner", name="fixture-live").id, "i1716-fixture-live")
+        test = fixture_member("test_showrunner", name="fixture-test")
+        with (mock.patch.object(staff, "_approved_registry_profiles", return_value=False),
+              mock.patch.object(staff, "_profile_receipts", return_value=[]) as receipts):
+            self.assertIsNone(staff.pending_profile_rename(live.name, "i1716-destination"))
+            receipts.assert_not_called()
+            self.assertIsNone(staff.pending_profile_rename(test.name, "fixture-destination"))
+            receipts.assert_called_once_with()
+
+
 class NativeRuntimeIdentityTests(StaffCommandTestCase):
     def test_live_pid_without_registry_does_not_read_process_environment(self) -> None:
         pid = os.getpid()
@@ -968,6 +1063,9 @@ class StaffDutyTests(StaffCommandTestCase):
 
     def test_agents_duty_moves_one_holder_and_rejects_ineligible_recipients(self) -> None:
         runner, unit, worker = self.tree()
+        test_runner = fixture_member("test_showrunner", name="i1716-duty-runner")
+        test_unit = fixture_member("test_unit", name="i1716-duty-unit", parent=test_runner.id)
+        test_producer = fixture_member("test_producer", name="i1716-duty-producer")
         retired = fixture_member("unit", name="old", parent=runner.id,
                                  worktree=staff.RemovedWorktree("natedev", self.root / "old"))
         exited = fixture_member("producer", name="exited")
@@ -987,11 +1085,16 @@ class StaffDutyTests(StaffCommandTestCase):
         same = self.agents(*command, unit.id)
         self.assertEqual((same.stdout, same.stderr), (f"{duty}: {unit.name} -> {unit.name}\n", ""))
         self.assertEqual(self.staff_file.read_bytes(), before)
-        for rejected in (worker, retired, exited):
+        for rejected in (worker, retired, exited, test_runner, test_unit, test_producer):
             with self.subTest(recipient=rejected.name):
                 result = self.agents(*command, rejected.id, code=2)
                 self.assertIn("choose an active unit, showrunner, or producer", result.stderr)
                 self.assertEqual(self.staff_file.read_bytes(), before)
+        with self.assertRaises(staff.StaffRefused) as handover:
+            _ = staff.hand_over_retirement_duties(record, replace(unit, duties=(duty,)), None)
+        self.assertIn(f"--duty-to {runner.id}", str(handover.exception))
+        for test_member in (test_runner, test_unit, test_producer):
+            self.assertNotIn(test_member.name, str(handover.exception))
 
 
 class StaffTests(StaffCommandTestCase):
@@ -1619,7 +1722,7 @@ class StaffTests(StaffCommandTestCase):
         old.mkdir(parents=True)
         new.mkdir()
         machine = remote.local_machine()
-        producer = fixture_member("producer", name=f"{prefix}-producer", worktree=staff.PresentWorktree(machine, old))
+        producer = fixture_member("test_producer", name=f"{prefix}-producer", worktree=staff.PresentWorktree(machine, old))
         started = datetime(2026, 12, 6, tzinfo=timezone.utc)
         source = staff.publish_owner(producer, producer.current_session, "claude", machine, started_at=started)
         prior_receipts = staff.authority_snapshot().publication_receipts
@@ -2154,6 +2257,31 @@ class StaffTests(StaffCommandTestCase):
                 self.assert_refused(lambda: staff.change_director(retained.id, destination))
                 self.assertEqual((self.staff_file.read_bytes(), self.staff_file.stat().st_mtime_ns), unchanged)
 
+    def test_promotion_keeps_the_staff_id_profile_over_the_name_profile(self) -> None:
+        from scripts.lib import models_registry, registry_rows
+        from scripts.lib.test_models_registry import write_registry
+
+        parent = fixture_member("test_showrunner", name="fixture-parent")
+        location = staff.PresentWorktree("natedev", self.root / "models")
+        unit = fixture_member("test_unit", name="models", parent=parent.id, worktree=location)
+        owner = models_registry.resolve_profile_owner("unit", unit.id, staff.snapshot())
+        named = "unit.models.model"
+        compact = "unit.models.compact_window"
+        registry = write_registry(self.root / "promotion-models.conf", {"roles": {
+            owner.key: "codex:astra:xhigh",
+            named: "claude:opus:high",
+            compact: "120k",
+        }})
+        document = staff.LiveDoc("natedev", self.root / "child-production.md")
+        with mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}):
+            promoted = staff.promote_unit(unit.id, name=unit.name, parent=parent.id, doc=document)
+
+        self.assertEqual((promoted.id, promoted.kind), (unit.id, "test_showrunner"))
+        saved = registry_rows.role_values(registry.read_text())
+        self.assertEqual(saved[("roles", "showrunner.models.model")], "codex:astra:xhigh")
+        self.assertEqual(saved[("roles", "showrunner.models.compact_window")], "120k")
+        self.assertTrue(all(("roles", key) not in saved for key in (owner.key, named, compact)))
+
     def test_admission_publishes_identity_and_location_once_without_a_setter_window(self) -> None:
         runner = fixture_member("showrunner", name="sdlc")
         location = staff.PresentWorktree("natedev", self.root / "models")
@@ -2203,6 +2331,7 @@ class StaffTests(StaffCommandTestCase):
 
     def test_legacy_producer_recovery_uses_the_base_peer_admission_command(self) -> None:
         row = fixture_member("producer", name="legacy-recovery")
+        row = staff.rename(row.id, "i1716-live-recovery")
         successor = fixture_runtime_id("legacy-peer-recovery-successor")
         location = staff.PresentWorktree("mac", self.root / "producer-checkout")
         document = staff.LiveDoc("mac", self.root / "producer.md")
@@ -2212,18 +2341,41 @@ class StaffTests(StaffCommandTestCase):
         self.assertEqual(admitted, replace(row, current_session=staff.native_id(successor),
                                           worktree=location, doc=document))
         self.assertEqual(self.ssh_commands(), [
+            ["show", "--snapshot", "--gzip", "--json"],
             ["ensure", "producer", f"--name={row.name}", f"--runtime-id={successor}",
              "--worktree", "mac", str(location.path), "present", "--doc", "mac", str(document.path), "live", "--json"],
         ])
+
+    def test_generic_mac_producer_admission_probes_only_for_the_test_kind(self) -> None:
+        live = staff.rename(fixture_member("producer", name="fixture-live").id, "i1716-fixture-live")
+        test = fixture_member("test_producer", name="unprefixed-test-producer")
+        for name, kind in (("i1716-fixture-new", "test_producer"), (test.name, "test_producer"), (live.name, "producer")):
+            with self.subTest(kind=kind):
+                runtime = staff.native_id(fixture_runtime_id(name))
+                with (self.machine("mac"), mock.patch.dict(os.environ, {"CODEX_THREAD_ID": runtime}),
+                      mock.patch.object(staff, "_producer_start", wraps=staff._producer_start) as probe):
+                    admitted = staff.ensure("producer", name=name, runtime_id=runtime)
+                self.assertEqual((admitted.kind, admitted.current_session), (kind, runtime))
+                if kind == "test_producer":
+                    probe.assert_called_once_with(runtime)
+                    [receipt] = admitted.owner_receipts
+                    self.assertEqual((receipt.native_session, receipt.family, receipt.host), (runtime, "codex", "mac"))
+                else:
+                    probe.assert_not_called()
+                    self.assertEqual(admitted.id, live.id)
+                    self.assertEqual(admitted.owner_receipts, ())
+        commands = self.ssh_commands()
+        self.assertEqual([command[:2] for command in commands], [["show", "--snapshot"], ["ensure", "producer"]] * 3)
+        self.assertFalse(any(argument.startswith("--producer-start=") for argument in commands[-1]))
 
     def test_peer_admission_sends_the_recovery_flag_only_with_the_source_owner(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-1"
         name = f"{prefix}-producer"
         runtime = fixture_runtime_id(f"{prefix}-native")
         with self.machine("mac"):
-            row = staff.ensure("producer", name=name, runtime_id=runtime,
+            row = staff.ensure("test_producer", name=name, runtime_id=runtime,
                                producer_start=staff.UNPROVED_NATIVE_START, recover_committed=True)
-            admitted = staff.ensure("producer", name=name, runtime_id=runtime,
+            admitted = staff.ensure("test_producer", name=name, runtime_id=runtime,
                                     producer_start=staff.UNPROVED_NATIVE_START,
                                     expected_owner=row, recover_committed=True)
         self.assertEqual(admitted, row)
@@ -2264,6 +2416,15 @@ class StaffTests(StaffCommandTestCase):
         self.assertEqual(staff.retire(worker.id), worker)
         self.assertEqual(staff.by_id(unit.id), unit)
         self.assertEqual(staff.by_id(runner.id), runner)
+
+    def test_local_and_remote_test_producer_retirement_preserves_live_producers(self) -> None:
+        live = fixture_member("producer", name="live-producer")
+        for machine in ("natedev", "mac"):
+            with self.subTest(machine=machine), self.machine(machine):
+                test = fixture_member("test_producer", name="test-agent-" + machine)
+                self.assertEqual(staff.retire(test.id), test)
+                self.assertIsNone(staff.by_id(test.id))
+                self.assertEqual(staff.by_id(live.id), live)
 
     def test_unit_retirement_checks_liveness_under_the_record_and_row_locks(self) -> None:
         _, unit, worker = self.tree()
@@ -2858,7 +3019,7 @@ class StaffTests(StaffCommandTestCase):
         self.assertEqual(back, replace(morty, home=staff.SessionHome(self.root / ".codex2"), worktree=folder))
 
         prefix = f"i1716-{uuid4().hex[:8]}-1"
-        producer = fixture_member("producer", name=f"{prefix}-producer")
+        producer = fixture_member("test_producer", name=f"{prefix}-producer")
         started = datetime(2026, 12, 6, tzinfo=timezone.utc)
         original = staff.publish_owner(producer, producer.current_session, "claude", "natedev", started_at=started)
         owner = staff.resolve_owner(staff.snapshot(), producer.id)
@@ -2887,7 +3048,7 @@ class StaffTests(StaffCommandTestCase):
         mac_resume = staff.NativeOwnerStart("claude", "mac", started + timedelta(minutes=2))
         for write in (
                 lambda: staff.update_current_session(successor, newer, owner_start=mac_resume),
-                lambda: staff.ensure("producer", name=producer.name, runtime_id=newer, producer_start=mac_resume)):
+                lambda: staff.ensure("test_producer", name=producer.name, runtime_id=newer, producer_start=mac_resume)):
             with self.assertRaisesRegex(staff.StaffRefused, "owner observation"):
                 _ = write()
             self.assertEqual(staff.by_id(producer.id), transferred)
@@ -2906,9 +3067,9 @@ class StaffTests(StaffCommandTestCase):
         with self.machine("mac"):
             fenced = fence_fixture(resumed)
             with self.assertRaisesRegex(staff.StaffRefused, "owner changed"):
-                _ = staff.ensure("producer", name=producer.name, runtime_id=retried, producer_start=codex_retry,
+                _ = staff.ensure("test_producer", name=producer.name, runtime_id=retried, producer_start=codex_retry,
                                  expected_owner=resumed)
-            admitted = staff.ensure("producer", name=producer.name, runtime_id=retried, producer_start=codex_retry,
+            admitted = staff.ensure("test_producer", name=producer.name, runtime_id=retried, producer_start=codex_retry,
                                     expected_owner=fenced)
         self.assertEqual(admitted, replace(resumed, current_session=retried,
             ownership=staff.RecordedOwnership(owner.generation + 3, "codex", "mac"),
@@ -2919,7 +3080,7 @@ class StaffTests(StaffCommandTestCase):
         before = self.staff_file.read_bytes()
         for write in (
                 lambda: staff.update_current_session(retried, newer, owner_start=mac_resume),
-                lambda: staff.ensure("producer", name=producer.name, runtime_id=newer, producer_start=mac_resume)):
+                lambda: staff.ensure("test_producer", name=producer.name, runtime_id=newer, producer_start=mac_resume)):
             with self.assertRaisesRegex(staff.StaffRefused, "incomplete owner proof"):
                 _ = write()
             self.assertEqual(self.staff_file.read_bytes(), before)
@@ -2930,7 +3091,7 @@ class StaffTests(StaffCommandTestCase):
             for retry in (False, True):
                 with self.subTest(host=host, retry=retry):
                     prefix = f"i1716-{uuid4().hex[:8]}-1"
-                    producer = fixture_member("producer", name=f"{prefix}-producer")
+                    producer = fixture_member("test_producer", name=f"{prefix}-producer")
                     started = datetime(2026, 12, 6, tzinfo=timezone.utc)
                     folder = staff.PresentWorktree(host, self.root / prefix)
                     home = staff.SessionHome(self.root / ".codex4")
@@ -2953,8 +3114,8 @@ class StaffTests(StaffCommandTestCase):
 
     def test_document_job_plan_claim_spans_hosts_until_reply(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}"
-        source = fixture_member("producer", name=f"{prefix}-first")
-        peer = fixture_member("producer", name=f"{prefix}-second")
+        source = fixture_member("test_producer", name=f"{prefix}-first")
+        peer = fixture_member("test_producer", name=f"{prefix}-second")
         source_job, peer_job, reviewer_job, other_job = (uuid4().hex * 2 for _ in range(4))
         digest = "a" * 64
         plan = str(self.root / "plan.md")
@@ -2974,9 +3135,9 @@ class StaffTests(StaffCommandTestCase):
     def test_document_job_binding_requires_the_current_test_worker(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}"
         started = datetime.now(timezone.utc)
-        producer = fixture_member("producer", name=f"{prefix}-producer")
-        showrunner = fixture_member("showrunner", name=f"{prefix}-showrunner")
-        director = fixture_member("unit", name=f"{prefix}-director", parent=showrunner.id)
+        producer = fixture_member("test_producer", name=f"{prefix}-producer")
+        showrunner = fixture_member("test_showrunner", name=f"{prefix}-showrunner")
+        director = fixture_member("test_unit", name=f"{prefix}-director", parent=showrunner.id)
         placements: tuple[tuple[staff.NativeFamily, str], ...] = (("claude", "natedev"), ("codex", "mac"))
         for caller in (producer, showrunner, director):
             for family, host in placements:
@@ -3008,7 +3169,8 @@ class StaffTests(StaffCommandTestCase):
                             self.assertTrue(staff.retire_document_job(native, job_id))
                             self.assertEqual(staff.resolve_document_job(staff.snapshot(), native), staff.NoDocumentJob())
 
-        live = fixture_member("worker", name=f"live-{prefix}", parent=director.id)
+        live_parent = fixture_member("showrunner", name="fixture-live-showrunner")
+        live = fixture_member("worker", name=f"live-{prefix}", parent=live_parent.id)
         historical = replace(live, ownership=staff.RecordedOwnership(1, "codex", "natedev"),
                              job_binding=staff.DocumentJobBinding("old-job", "reviewer", 1))
         snapshot = staff.snapshot()
@@ -3020,7 +3182,7 @@ class StaffTests(StaffCommandTestCase):
         _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "staff.conf",
                                  "# range: 1..\ndelivery_receipt_days=3\n")
         prefix = f"i1716-{uuid4().hex[:8]}-1"
-        producer = fixture_member("producer", name=f"{prefix}-producer")
+        producer = fixture_member("test_producer", name=f"{prefix}-producer")
         now = datetime(2026, 12, 6, tzinfo=timezone.utc)
         expired_at = now - timedelta(days=4)
         recent_at = now - timedelta(days=2)
@@ -3072,7 +3234,7 @@ class StaffTests(StaffCommandTestCase):
             self.assertEqual(saved.delivery_settlements[expired_delayed], now)
             self.assertFalse(staff.delivery_recorded(producer.id, expired))
             self.assertTrue(staff.delivery_recorded(producer.id, recent))
-            peer = fixture_member("showrunner", name=f"i1716-{uuid4().hex[:8]}-peer")
+            peer = fixture_member("test_showrunner", name=f"i1716-{uuid4().hex[:8]}-peer")
             _ = staff.publish_owner(peer, peer.current_session, "codex", "mac", started_at=recent_at)
             peer_owner = staff.resolve_owner(staff.snapshot(), peer.id)
             assert isinstance(peer_owner, staff.StaffOwner)
@@ -3085,9 +3247,9 @@ class StaffTests(StaffCommandTestCase):
 
     def test_assignment_delivery_import_preserves_newer_proof_and_skips_live_rows(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-3"
-        showrunner = fixture_member("showrunner", name=f"{prefix}-showrunner")
-        unit = fixture_member("unit", name=f"{prefix}-director", parent=showrunner.id)
-        member = fixture_member("worker", name=f"{prefix}-review", parent=unit.id)
+        showrunner = fixture_member("test_showrunner", name=f"{prefix}-showrunner")
+        unit = fixture_member("test_unit", name=f"{prefix}-director", parent=showrunner.id)
+        member = fixture_member("test_worker", name=f"{prefix}-review", parent=unit.id)
         now = datetime.now(timezone.utc)
         prepared = staff.PendingDelivery("prepared", 1, staff.DeliveryPhase.PREPARED)
         started = staff.PendingDelivery("started", 1, staff.DeliveryPhase.STARTED, started_at=now)
@@ -3100,7 +3262,10 @@ class StaffTests(StaffCommandTestCase):
                 self.assertEqual(staff.assignment_delivery_evidence(member.id, key), evidence)
         self.assertEqual(staff.import_assignment_delivery(member.id, "rejected", started), rejected)
         self.assertEqual(staff.import_assignment_delivery(member.id, "accepted", started), accepted)
-        live = staff.rename(member.id, f"live-{prefix}")
+        renamed = staff.rename(member.id, f"renamed-{prefix}")
+        self.assertEqual(staff.import_assignment_delivery(renamed.id, "accepted", accepted), accepted)
+        live_parent = fixture_member("showrunner", name="fixture-live-parent")
+        live = fixture_worker(f"live-{prefix}", live_parent.id)
         self.assertEqual(staff.import_assignment_delivery(live.id, "accepted", accepted), staff.DeliveryEvidenceUnavailable.ROLE_CHANGED)
         self.assertEqual(staff.authority_snapshot().by_id(live.id), live)
 
@@ -3110,7 +3275,7 @@ class StaffTests(StaffCommandTestCase):
         for proved in (False, True):
             with self.subTest(proved=proved):
                 prefix = f"i1716-{uuid4().hex[:8]}-1"
-                source = fixture_member("producer", name=f"{prefix}-producer")
+                source = fixture_member("test_producer", name=f"{prefix}-producer")
                 name = f"{prefix}-clone"
                 identity = staff.native_id(fixture_runtime_id(name))
                 home = staff.SessionHome(self.root / name / ".codex4")
@@ -3124,7 +3289,7 @@ class StaffTests(StaffCommandTestCase):
                     before = len(self.ssh_commands())
                     clone = producer_creation.admit_clone(name, identity, clone_of, folder, home)
                 self.assertEqual([command[0] for command in self.ssh_commands()[before:]], ["create-producer-clone"])
-                expected = staff.StaffRow(identity, "producer", name, staff.StaffRoot(), worktree=folder,
+                expected = staff.StaffRow(identity, "test_producer", name, staff.StaffRoot(), worktree=folder,
                     current_session=identity, home=home, clone_of=clone_of,
                     owner_receipts=(staff.OwnerReceipt(identity, identity, "codex", "mac", started),) if proved else ())
                 self.assertEqual(clone, expected)
@@ -3470,7 +3635,7 @@ class StaffTests(StaffCommandTestCase):
 
     def test_profile_rename_requires_the_registry_before_changing_staff(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}"
-        owner = fixture_member("showrunner", name=f"{prefix}-original")
+        owner = fixture_member("test_showrunner", name=f"{prefix}-original")
         destination = f"{prefix}-renamed"
         registry = self.root / "rename" / "models.conf"
         before = self.staff_state()
@@ -3481,6 +3646,68 @@ class StaffTests(StaffCommandTestCase):
             self.assertEqual(self.staff_state(), before)
             _ = write_config_fixture(registry)
             self.assertEqual(staff.rename(owner.id, destination).name, destination)
+
+    def test_test_unit_rename_to_a_live_name_preserves_the_live_profile(self) -> None:
+        from scripts.lib import models_registry, registry_rows
+        from scripts.lib.test_models_registry import write_registry
+
+        live_parent = fixture_member("showrunner", name="fixture-live-parent")
+        test_parent = fixture_member("test_showrunner", name="fixture-test-parent")
+        live = fixture_member("unit", name="alpha", parent=live_parent.id)
+        test = fixture_member("test_unit", name="fixture-alpha", parent=test_parent.id)
+        bare = f"unit.{live.name}.model"
+        source = f"unit.{test.name}.model"
+        registry = write_registry(self.root / "rename-models.conf", {"roles": {
+            bare: "claude:haiku:high", source: "claude:opus:high",
+        }})
+        target = live.name
+        target_key = f"unit.{test_parent.name}/{target}.model"
+        with mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}):
+            renamed = staff.rename(test.id, target)
+            record = staff.snapshot()
+            owner = models_registry.resolve_profile_owner("unit", live.id, record)
+            profile = models_registry.resolve_owned_profile(owner, models_registry.preview_snapshot())
+        self.assertEqual((profile.key, profile.triple.value()), (bare, "claude:haiku:high"))
+        self.assertEqual(record.by_id(live.id), live)
+        self.assertEqual(renamed, replace(test, name=target, former_names=(test.name,)))
+        saved = registry_rows.role_values(registry.read_text())
+        self.assertNotIn(("roles", source), saved)
+        self.assertEqual(saved[("roles", target_key)], "claude:opus:high")
+
+    def test_pending_test_unit_receipt_holds_only_its_exact_destination(self) -> None:
+        from scripts.lib import models_registry
+        from scripts.lib.test_models_registry import write_registry
+
+        parent = fixture_member("test_showrunner", name="fixture-source-parent")
+        child = fixture_member("test_unit", name="alpha", parent=parent.id)
+        new_parent = "fixture-destination-parent"
+        source, destination = f"{parent.name}/{child.name}", f"{new_parent}/{child.name}"
+        old_key, new_key = f"unit.{source}.model", f"unit.{destination}.model"
+        registry = write_registry(self.root / "destination-models.conf", {"roles": {old_key: "claude:opus:high"}})
+        record_stage = staff.record_profile_stage
+
+        def interrupt(operation: str, stage: staff.ProfilePublished | staff.ProfileComplete | staff.ProfileRejected) -> None:
+            if isinstance(stage, staff.ProfileComplete):
+                raise OSError("fixture stopped after the staff write")
+            record_stage(operation, stage)
+
+        with (mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
+              mock.patch.object(staff, "record_profile_stage", side_effect=interrupt),
+              self.assertRaisesRegex(OSError, "fixture stopped after the staff write")):
+            _ = staff.rename(parent.id, new_parent)
+        record = staff.snapshot()
+        saved_parent = record.parent_of(child)
+        assert saved_parent is not None
+        self.assertEqual(saved_parent.name, new_parent)
+        for machine in ("natedev", "mac"):
+            with self.subTest(machine=machine), self.machine(machine):
+                self.assertEqual(staff.pending_profile_owner((old_key,), staff.StaffId(""), test_destination_only=True), ())
+                self.assertEqual(staff.pending_profile_owner((new_key,), staff.StaffId(""), test_destination_only=True),
+                                 (child.id,))
+                with self.assertRaisesRegex(ValueError, "^no unit owns "):
+                    _ = models_registry.resolve_profile_owner("unit", source, record)
+                with self.assertRaisesRegex(models_registry.ProfileChangePending, str(child.id)):
+                    _ = models_registry.resolve_profile_owner("unit", destination, record)
 
     def test_unit_rename_records_former_names_in_order(self) -> None:
         _, unit, _ = self.tree()
@@ -3793,7 +4020,7 @@ class StaffTests(StaffCommandTestCase):
         test_name = f"i1716-{uuid4().hex[:8]}-1-showrunner"
         for field, value in (("family", "other"), ("host", 8), ("started_at", "yesterday")):
             malformed.append({"schema": 2, "rows": [
-                {**valid, "name": test_name, "owner_receipts": [{**receipt, field: value}]},
+                {**valid, "kind": "test_showrunner", "name": test_name, "owner_receipts": [{**receipt, field: value}]},
             ]})
         operations: tuple[Callable[[], object], ...] = (
             lambda: staff.by_id(showrunner.id), lambda: staff.by_path("sdlc"), staff.find,

@@ -1,4 +1,4 @@
-"""Save the Mac idle reading, message builds about its outage and repair known waits.
+"""Save the Mac idle reading, report its outage and repair known waits.
 
 The machine watch reads the saved reading and sends the phone push.
 """
@@ -10,7 +10,6 @@ except FileNotFoundError:
     pass
 
 from collections.abc import Iterable, Mapping
-import fcntl
 import hashlib
 import json
 import math
@@ -165,7 +164,9 @@ def _waiting_evidence(call: VerifyCall, live: dict[int, LiveProcess],
         if (child.environment.get("BUILDLOG_CALL_ID") == call.call_id
                 and "wait-local" in child.argv and any(Path(word).name == "build_targets.py" for word in child.argv)):
             return "build_hold"
-        if (call.call_id in child.argv and any(Path(word).name == "local_release_wait.py" for word in child.argv)):
+        # verify.sh runs one check, then sleeps with BUILDLOG_ROUTING_WAIT until a watched path changes.
+        if (child.environment.get("BUILDLOG_ROUTING_WAIT") == call.call_id
+                or (call.call_id in child.argv and any(Path(word).name == "local_release_wait.py" for word in child.argv))):
             return "routing"
     return call.wait_state.value
 
@@ -234,35 +235,28 @@ def outage_repeat_minutes(since: float, now: float, settings: mac_idle_alert.Mac
     return max(settings.repeat_minutes, (now - since + settings.alert_seconds) / 60)
 
 
-def notify_showrunner(text: str, *, identity: OutageMessage | RepairMessage = REPAIR_MESSAGE) -> bool:
-    if TYPE_CHECKING:
-        from scripts.message import send_budget, session_send
-        from scripts.notify import push_texts
-        from scripts.lib.process_failure import failure_detail
-    else:
-        from scripts.message import send_budget
-        from scripts.message import session_send
-        from scripts.notify import push_texts
-        from scripts.lib.process_failure import failure_detail
+def notify_build_queue(text: str, *, identity: OutageMessage | RepairMessage = REPAIR_MESSAGE) -> bool:
+    from scripts.lib.process_failure import failure_detail
+    from scripts.message import send_budget, session_send
+    from scripts.notify import push_texts
+    from scripts.production import duty_alert, staff
 
     try:
-        result = subprocess.run([str(SCRIPTS / "lib/py"), str(SCRIPTS / "production/showrunners.py"), "address", "builds"],
-                                capture_output=True, text=True, timeout=send_budget.seconds(), check=False)
-        address = result.stdout.strip()
-        if result.returncode != 0 or not address:
-            raise ValueError("builds showrunner has no address")
-        command = session_send.send_argv("--to", address, "--from", "Mac idle watch", "--text", text, urgent=False)
+        duty = staff.Duty.BUILD_QUEUE_ALERTS
+        recipient = duty_alert.recipient(duty)
+        command = session_send.send_argv("--to", recipient.address, "--from", "Mac idle watch",
+                                         "--text", recipient.message(text), urgent=False)
         if isinstance(identity, OutageMessage):
             window = outage_repeat_minutes(identity.since, identity.now, mac_idle_alert.read_idle_config())
             command.extend(["--key", identity.key, "--repeat-minutes", str(window),
-                            "--recipient-key", "showrunner:builds"])
+                            "--recipient-key", f"duty:{duty}"])
         sent = subprocess.run(command, capture_output=True, text=True, timeout=send_budget.seconds(), check=False)
         if sent.returncode != push_texts.SEND_RETRY_EXIT and sent.returncode in (0, 1):
             return True
         reason = failure_detail(sent)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         reason = str(error)
-    print(f"Mac idle watch: showrunner message failed: {display_field(reason)}", file=sys.stderr)
+    print(f"Mac idle watch: build queue message failed: {display_field(reason)}", file=sys.stderr)
     return False
 
 
@@ -271,8 +265,8 @@ MAC_IDLE_ALERT = 3
 
 
 def notify_repair(call: VerifyCall, cause: str) -> bool:
-    """Send builds the repair message of one waiting call. A switched-off alert counts as sent."""
-    return not switch.allowed(MAC_IDLE_ALERT) or notify_showrunner(repair_message(call, cause))
+    """Report a repair for one waiting call. A switched-off alert counts as sent."""
+    return not switch.allowed(MAC_IDLE_ALERT) or notify_build_queue(repair_message(call, cause))
 
 
 def repair_message(call: VerifyCall, cause: str) -> str:
@@ -455,7 +449,7 @@ def notify_outage(paths: MacIdlePaths, saved: mac_idle_alert.SavedAlert, now: fl
         f"\nRepo {display_field(call.repo)}; {call.kind} "
         + f"{display_field(call.package)}; pid {call.pid}; "
         + f"wait {call.local_reason or _waiting_evidence(call, live, waiters)}" for call in calls)
-    return notify_showrunner(text, identity=OutageMessage(int(saved["since"]), now, outage_key(saved)))
+    return notify_build_queue(text, identity=OutageMessage(int(saved["since"]), now, outage_key(saved)))
 
 
 def push_outage(saved: mac_idle_alert.SavedAlert, now: float) -> bool:
@@ -524,11 +518,8 @@ def watch_once(paths: MacIdlePaths, now: float) -> None:
     """Save the one idle reading, notify its outage and repair free-Mac waits."""
     from scripts.mac_test import eligibility, mac_test
 
-    paths.state.mkdir(parents=True, exist_ok=True)
-    with (paths.state / "watch.lock").open("a+") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+    with mac_test.lock_if_available(paths.state / "watch.lock") as acquired:
+        if not acquired:
             return
         idle_file = paths.state / "idle.json"
         has_steps = any(step_record.record_directory().glob("*.json"))

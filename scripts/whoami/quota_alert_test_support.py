@@ -21,6 +21,7 @@ from unittest import mock
 from uuid import uuid4
 
 from scripts.lib import conf
+from scripts.lib.groups_file_test_support import fixture_groups_file
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
@@ -42,7 +43,7 @@ from scripts.whoami import usage_store
 from scripts.whoami.agent_notes import local_reset
 from scripts.whoami.note_file import read_note
 from scripts.accounts import accounts, moves, next_moves, role_map, worker_names
-from scripts.production import codex_hard_stop, showrunners
+from scripts.production import codex_hard_stop, showrunners, staff
 from scripts.production.codex_hard_stop_test_support import isolated_hard_stop
 from scripts.production.staff_test_support import isolated_staff_file, fixture_member
 
@@ -78,6 +79,8 @@ def manual_role_name(role: str) -> str:
 
 @contextmanager
 def manual_quota_role(name: str) -> Generator[None]:
+    if not isinstance(staff.local_snapshot().resolve_member_reference(name), staff.StaffRow):
+        _ = fixture_member("test_showrunner", name=name)
     with mock.patch.dict(os.environ, {"QUOTA_TEST_ROLE": name}):
         assert quota_alert.quota_test_role() == name
         yield
@@ -287,9 +290,9 @@ def running(*names: str) -> list[quota_alert.Showrunner]:
                                    zone="America/Los_Angeles", doc="") for name in names]
 
 
-def configured_recipients(config: quota_alert.Config, here: str | None = None) -> list[str]:
+def configured_recipients(config: quota_alert.Config, here: str | None = None) -> list[quota_alert.QuotaRecipient]:
     del config
-    return [name for name in ("natedev", "boss of bosses") if name != here]
+    return [quota_alert.QuotaRecipient(name) for name in ("natedev", "boss of bosses") if name != here]
 
 
 def setUpModule() -> None:
@@ -315,7 +318,7 @@ def fixture_configuration(root: Path) -> dict[str, str]:
         "no_worker_mode_on=Codex workers have no capacity. Send no assign. Do your current work yourself: "
         + "write the code, run the tests and do the reviews directly. Keep to this rule until the workers-back notice arrives.\n"
         + "no_worker_mode_off=Codex workers are up again. Use workers again. This notice ends no-worker mode.\n"
-        + "no_worker_mode_fyi=morty dwight\nusage_stale_minutes=10\nrefusal_reset_wait_minutes=20\n"
+        + "no_worker_mode_fyi=no-worker-mode-notices\nusage_stale_minutes=10\nrefusal_reset_wait_minutes=20\n"
         + "half_point_pace_minutes=30\nhold_default_minutes=40\n")
     return environment
 
@@ -402,7 +405,7 @@ threshold_percent=1
 # range: 0..
 stall_minutes=5
 faults_to=showrunner-faults
-always=natedev
+always=quota-notices
 """))
         _ = write_registry(self.root / "config/models.conf", base_text=REGISTRY)
         write_quota_cli_fixture(self.root / "config/cli.conf")
@@ -630,7 +633,8 @@ class CodexZeroEpisodeFixture(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(accounts, "_launch_worker_moves", return_value=None))
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
         _ = (self.root / "staff.json").write_text('{"schema":2,"rows":[]}\n')
-        _ = fixture_member("producer", name="director")
+        director = fixture_member("producer", name="director")
+        _ = staff.move_duty(staff.Duty.QUOTA_NOTICES, director.id)
         _ = fixture_member("showrunner", name="runner")
         self.now = datetime.now(timezone.utc).replace(microsecond=0)
         registry = select_fixture_registry(self, self.root)
@@ -650,7 +654,7 @@ threshold_percent=1
 # range: 0..
 stall_minutes=5
 faults_to=showrunner-faults
-always=director
+always=quota-notices
 """))
         _ = write_registry(registry, base_text=REGISTRY)
         write_quota_cli_fixture(registry.with_name("cli.conf"))
@@ -743,7 +747,7 @@ always=director
 
     def select_units(self, label: str) -> None:
         """Write the role map's units selection."""
-        path = role_map.groups_file()
+        path = fixture_groups_file(self.root)
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text(json.dumps({"units": label}) + "\n", encoding="utf-8")
 

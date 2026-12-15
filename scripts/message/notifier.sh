@@ -22,7 +22,7 @@ else
 fi
 
 die() { print -u2 -r -- "notifier.sh: $*"; exit 2 }
-usage() { die 'usage: notifier.sh new <instance> --every <min> (--run <cmd> | --to <target> (--command <text> | --prompt scheduled)) [--test-role <owner-name>] [--from <sender>] [--check <cmd>] [--hold] [--aligned] [--timeout <s>]; start|resume|stop|pause|unpause|status|fire|restart|remove|health <instance>; interval <instance> <min>; align <instance> on|off; status|tick' }
+usage() { die 'usage: notifier.sh new <instance> --every <min> (--run <cmd> | --to <target> (--command <text> | --prompt scheduled)) [--test-role <kind>] [--from <sender>] [--check <cmd>] [--hold] [--aligned] [--timeout <s>]; start|resume|stop|pause|unpause|status|fire|restart|remove|health <instance>; interval <instance> <min>; align <instance> on|off; status|tick' }
 
 [[ $NOW == <0-> ]] || die "invalid clock: $NOW"
 
@@ -163,7 +163,7 @@ cmd_new() {
   fi
   (( command_given )) && [[ -z $command ]] && usage
   (( prompt_given )) && [[ $prompt != scheduled ]] && usage
-  [[ -z $test_role || ( $prompt == scheduled && $test_role == i1716-* ) ]] || usage
+  [[ -z $test_role || $prompt == scheduled ]] || usage
   [[ $timeout == <1-> ]] || die "timeout must be whole seconds above 0: $timeout"
   [[ -n $sender ]] || sender=$name
   dir=$(instance_dir "$name")
@@ -306,7 +306,7 @@ instance_tick() {
     fi
   fi
 
-  if [[ ${conf[PROMPT]:-} == scheduled && ${conf[TEST_ROLE]:-} == i1716-* ]]; then
+  if [[ ${conf[PROMPT]:-} == scheduled && -n ${conf[TEST_ROLE]:-} ]]; then
     scheduled_route=$("$PY" "$SEND" scheduled-target "${conf[TARGET]}")
     if (( $? != 0 )); then
       log_skip 'scheduled staff lookup failed'

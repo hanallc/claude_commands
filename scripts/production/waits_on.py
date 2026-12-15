@@ -56,7 +56,7 @@ def on_main(repo: Path, commit: str) -> bool:
 
 
 def carried(repo: Path, commit: str) -> list[str]:
-    """The commits a land of this commit takes: the commit and its ancestors that are not on main."""
+    """Read the commits that the tip carries beyond main."""
     result = git(repo, "rev-list", commit, "--not", "origin/main")
     return result.stdout.split() if result.returncode == 0 else []
 

@@ -1,6 +1,7 @@
 """Test Claude launcher validation and artifact placement."""
 from __future__ import annotations
 
+from scripts.berth import work_name
 from scripts.lib.process_supervisor import launch as launch_process
 
 from collections.abc import Callable, Generator
@@ -370,9 +371,15 @@ exec python3 -c ''' + shlex.quote(GROUP_STOP_READY) + "\n")
     def test_phase_claim_precedes_the_claude_worker_open(self) -> None:
         session = self.start_phase("claim-before-open")
         environment, calls = self.claim_fixture(session, "clear")
+        key = work_name.legacy_work_name(environment["CODEX_THREAD_ID"], "3")
+        _ = (session / "phases/3" / work_name.WORK_NAME_FILE).write_text(key)
+        environment[work_name.SESSION_ENVIRONMENT] = "another-work"
         result = self.run_assignment(self.assign_command(session, "--phase", "3"), environment)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(calls.read_text().splitlines(), [f"{environment['CODEX_THREAD_ID']}.phase-3 check reviewed.txt --json"])
+        self.assertEqual(calls.read_text().splitlines(), [f"{key} check reviewed.txt --json"])
+        arguments = cast(list[str], json.loads((self.root / "launch_args.json").read_text()))
+        settings = cast(dict[str, object], json.loads(arguments[arguments.index("--settings") + 1]))
+        self.assertEqual(cast(dict[str, object], settings["env"])[work_name.SESSION_ENVIRONMENT], key)
         state = (session / "phases/3/delegated_phase_reservation_state.json").read_text()
         self.assertIn('"r1"', state)
         self.assertEqual((session / "dispatch_events.txt").read_text().splitlines(), ["claim", "open"])
@@ -397,6 +404,8 @@ exec python3 -c ''' + shlex.quote(GROUP_STOP_READY) + "\n")
     def test_refused_phase_claim_prevents_the_claude_worker_open(self) -> None:
         session = self.start_phase("claim-refused")
         environment, calls = self.claim_fixture(session, "blocked")
+        _ = (session / "phases/3" / work_name.WORK_NAME_FILE).write_text(
+            work_name.legacy_work_name(environment["CODEX_THREAD_ID"], "3"))
         result = self.run_assignment(self.assign_command(session, "--phase", "3"), environment)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("phase 3 could not claim its files", result.stderr)
@@ -407,6 +416,8 @@ exec python3 -c ''' + shlex.quote(GROUP_STOP_READY) + "\n")
     def test_unreadable_ledger_allows_the_worker_with_the_claim_pending(self) -> None:
         session = self.start_phase("claim-unreadable")
         environment, calls = self.claim_fixture(session, "ledger_unreadable")
+        _ = (session / "phases/3" / work_name.WORK_NAME_FILE).write_text(
+            work_name.legacy_work_name(environment["CODEX_THREAD_ID"], "3"))
         result = self.run_assignment(self.assign_command(session, "--phase", "3"), environment)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(calls.read_text().splitlines()), 1)

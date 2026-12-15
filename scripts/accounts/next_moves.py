@@ -9,11 +9,14 @@ import re
 import subprocess
 import sys
 import tempfile
-from collections.abc import Generator
+from collections import Counter
+from collections.abc import Generator, Iterable
 from contextlib import AbstractContextManager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from enum import StrEnum
+from hashlib import sha256
 from importlib import import_module
 from pathlib import Path
 from typing import Literal, Protocol, cast
@@ -71,7 +74,8 @@ class GroupPositionOutOfRange(NextMoveError):
         super().__init__(f"next: {group} has {size} entries; position {requested.value} is out of range")
 
 
-def _check_group_position(group: NextMoveGroup, position: GroupPosition, size: int, *, insert: bool = False) -> None:
+def _check_group_position(group: NextMoveGroup, position: GroupPosition, size: int,
+                          *, insert: bool = False) -> None:
     if position.value > size + int(insert):
         raise GroupPositionOutOfRange(group, position, size)
 
@@ -317,6 +321,7 @@ class WorkersMove:
 
 NextMove = ClaudeGroupMove | WorkersMove
 NextMoveGroup = role_map.Role
+NextMoveRemoveGroup = NextMoveGroup | Literal["profile-moves"]
 
 
 @dataclass(frozen=True)
@@ -346,6 +351,7 @@ class ProfileNextMove:
     outcome: Literal["", "completed", "cancelled", "refused"] = ""
     reason: str = ""
     registry_host: str = role_map.ROLE_MAP_HOST
+    scoped_receipt: bool = True
 
     def __post_init__(self) -> None:
         _check_move_input(0, self.added_at)
@@ -358,7 +364,8 @@ class ProfileNextMove:
 
     @property
     def controller_request(self) -> str:
-        return moves.queued_profile_request_id(self.registry, self.id)
+        return moves.queued_profile_request_id(
+            self.registry, self.id, scope=self.scope if self.scoped_receipt else None, host=self.registry_host)
 
 
 def encode_profile_next_move(entry: ProfileNextMove) -> dict[str, object]:
@@ -366,7 +373,7 @@ def encode_profile_next_move(entry: ProfileNextMove) -> dict[str, object]:
     when = ({"reset": trigger.at.isoformat()} if isinstance(trigger, TargetReset) else
             {"source": trigger.source, "percent": trigger.percent, "measure": trigger.measure.value})
     return dict(group="profile-moves", kind="profile", id=entry.id, registry=str(entry.registry),
-                registry_host=entry.registry_host, role=entry.scope.role,
+                registry_host=entry.registry_host, scoped_receipt=entry.scoped_receipt, role=entry.scope.role,
                 member=entry.scope.member, to=entry.target.account, family=entry.family,
                 model=entry.target.model, effort=entry.target.effort, when=when,
                 added_at=entry.added_at.isoformat(), started=entry.started, outcome=entry.outcome, reason=entry.reason)
@@ -386,10 +393,13 @@ def _decode_profile_next_move(fields: dict[str, object]) -> ProfileNextMove:
     outcome = word("outcome")
     if not isinstance(started, bool) or outcome not in ("", "completed", "cancelled", "refused"):
         raise NextMoveError("Invalid queued profile state.")
+    scoped_receipt = fields.get("scoped_receipt", False)
+    if not isinstance(scoped_receipt, bool):
+        raise NextMoveError("Invalid queued profile move receipt.")
     return ProfileNextMove(word("id"), Path(word("registry")), moves.ProfileMoveScope(word("role"), word("member")),
                            moves.ProfileMoveTarget(word("model"), word("effort"), word("to")), family,
                            parse_profile_trigger(fields.get("when")), datetime.fromisoformat(word("added_at")),
-                           started, outcome, word("reason"), word("registry_host", role_map.ROLE_MAP_HOST))
+                           started, outcome, word("reason"), word("registry_host", role_map.ROLE_MAP_HOST), scoped_receipt)
 
 
 def decode_profile_next_move(text: str) -> ProfileNextMove:
@@ -462,7 +472,7 @@ def _decode_next_moves(text: str) -> DecodedNextMoves:
         if not isinstance(raw, list):
             raise NextMoveError("next: expected an entry list")
         entries: list[NextMove] = []
-        profiles: list[ProfileNextMove] = []
+        profile_rows: list[tuple[ProfileNextMove, dict[str, object]]] = []
         unknown_groups: dict[str, list[dict[str, object]]] = {}
         ids: set[str] = set()
         for item in cast(list[object], raw):
@@ -470,11 +480,12 @@ def _decode_next_moves(text: str) -> DecodedNextMoves:
                 raise NextMoveError("next: expected an entry object")
             fields = cast(dict[str, object], item)
             if fields.get("kind") == "profile":
-                profile = _decode_profile_next_move(fields)
-                if profile.id in ids:
-                    raise NextMoveError("next: duplicate entry id")
-                ids.add(profile.id)
-                profiles.append(profile)
+                try:
+                    profile = _decode_profile_next_move(fields)
+                except (ValueError, TypeError, OverflowError):
+                    unknown_groups.setdefault("profile-moves", []).append(fields)
+                    continue
+                profile_rows.append((profile, fields))
                 continue
             name, group, target, added = (fields.get(key) for key in ("id", "group", "to", "added_at"))
             if not isinstance(group, str) or not group:
@@ -521,6 +532,20 @@ def _decode_next_moves(text: str) -> DecodedNextMoves:
                 raise NextMoveError("next: duplicate entry id")
             ids.add(entry.id)
             entries.append(entry)
+        profiles: list[ProfileNextMove] = []
+        scopes: set[tuple[str, moves.ProfileMoveScope]] = set()
+        requests: set[str] = set()
+        for profile, fields in profile_rows:
+            key = profile.id, profile.scope
+            if profile.id in ids or key in scopes:
+                unknown_groups.setdefault("profile-moves", []).append(
+                    {"group": "profile-moves", "kind": "duplicate-profile", "entry": fields})
+                continue
+            if profile.controller_request in requests:
+                profile = replace(profile, scoped_receipt=True)
+            scopes.add(key)
+            requests.add(profile.controller_request)
+            profiles.append(profile)
         return DecodedNextMoves(tuple(entries), unknown_groups, tuple(profiles))
     except (ValueError, TypeError, OverflowError) as error:
         raise NextMoveError(f"next: invalid log: {error}") from error
@@ -528,10 +553,41 @@ def _decode_next_moves(text: str) -> DecodedNextMoves:
 
 def decode_next_moves(text: str) -> tuple[NextMove, ...]:
     decoded = _decode_next_moves(text)
-    if decoded.unknown_groups:
-        names = ", ".join(repr(group) for group in sorted(decoded.unknown_groups))
-        print(f"next: anomaly: skipped entries for unknown groups {names}", file=sys.stderr)
+    _warn_unknown_groups(decoded.unknown_groups)
     return decoded.entries
+
+
+def _warn_unknown_groups(groups: Iterable[str]) -> None:
+    names = ", ".join(repr(group) for group in sorted(groups))
+    if names:
+        print(f"next: anomaly: skipped entries for unknown groups {names}", file=sys.stderr)
+
+
+def _set_aside_profile_key(row: dict[str, object]) -> str:
+    return sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
+
+
+def _set_aside_profile_notice(key: str) -> str:
+    return f"next: set aside profile row {key}. Remove it with next remove profile-moves {key}."
+
+
+def _profile_notices_dir() -> Path:
+    return next_moves_file().with_suffix(".profile-notices")
+
+
+def _warn_set_aside_profiles(rows: list[dict[str, object]]) -> None:
+    folder = _profile_notices_dir()
+    seen: Counter[str] = Counter()
+    for row in rows:
+        key = _set_aside_profile_key(row)
+        seen[key] += 1
+        try:
+            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with (folder / f"{key}-{seen[key]}").open("x", encoding="utf-8"):
+                pass
+        except OSError:
+            continue
+        print(_set_aside_profile_notice(key), file=sys.stderr)
 
 
 def read_next_move_log_text() -> str:
@@ -545,13 +601,23 @@ def read_next_move_log_text() -> str:
         raise NextMoveError(f"next: cannot read log: {error}") from error
 
 
-def read_next_moves() -> tuple[NextMove, ...]:
-    if role_map.is_role_map_host():
-        return decode_next_moves(read_next_move_log_text())
+def _read_next_move_queue() -> DecodedNextMoves:
     try:
-        return decode_next_moves(role_map.ssh_role_map(("next-read",)))
+        text = read_next_move_log_text() if role_map.is_role_map_host() else role_map.ssh_role_map(("next-read",))
     except (OSError, subprocess.TimeoutExpired) as error:
         raise NextMoveError(f"next: cannot read log: {error}") from error
+    return _decode_next_moves(text)
+
+
+_adding_next_move = ContextVar("adding_next_move", default=False)
+
+
+def read_next_moves() -> tuple[NextMove, ...]:
+    decoded = _read_next_move_queue()
+    _warn_unknown_groups(group for group in decoded.unknown_groups if group != "profile-moves")
+    if not _adding_next_move.get():
+        _warn_set_aside_profiles(decoded.unknown_groups.get("profile-moves", []))
+    return decoded.entries
 
 
 def _check_log_host() -> None:
@@ -600,14 +666,17 @@ def profile_next_move_status() -> tuple[ProfileNextMove, ...]:
 def write_next_moves(entries: tuple[NextMove, ...], *, profiles: tuple[ProfileNextMove, ...] | None = None) -> None:
     """Replace the local log; the caller holds next_moves_lock."""
     _check_log_host()
-    path = next_moves_file()
-    encoded = encode_next_moves(entries)
     previous = _decode_next_moves(read_next_move_log_text())
-    profile_entries = previous.profiles if profiles is None else profiles
-    if previous.unknown_groups or profile_entries:
+    _write_next_move_log(replace(previous, entries=entries, profiles=previous.profiles if profiles is None else profiles))
+
+
+def _write_next_move_log(queue: DecodedNextMoves) -> None:
+    path = next_moves_file()
+    encoded = encode_next_moves(queue.entries)
+    if queue.unknown_groups or queue.profiles:
         known_fields = cast(list[dict[str, object]], json.loads(encoded))
-        encoded = json.dumps([*known_fields, *(encode_profile_next_move(profile) for profile in profile_entries),
-                              *(item for group in previous.unknown_groups.values() for item in group)])
+        encoded = json.dumps([*known_fields, *(encode_profile_next_move(profile) for profile in queue.profiles),
+                              *(item for group in queue.unknown_groups.values() for item in group)])
     descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=".next-")
     try:
         with os.fdopen(descriptor, "w") as output:
@@ -618,9 +687,10 @@ def write_next_moves(entries: tuple[NextMove, ...], *, profiles: tuple[ProfileNe
 
 
 def matches_profile_next_move(saved: ProfileNextMove, entry: ProfileNextMove) -> bool:
-    if saved.id != entry.id:
+    if (saved.id, saved.scope) != (entry.id, entry.scope):
         return False
-    if replace(saved, added_at=entry.added_at, started=False, outcome="", reason="") != entry:
+    if replace(saved, added_at=entry.added_at, started=False, outcome="", reason="",
+               scoped_receipt=entry.scoped_receipt) != entry:
         raise NextMoveError("This request ID belongs to another move.")
     if saved.outcome in ("refused", "cancelled"):
         raise NextMoveError(saved.reason or "The queued move was cancelled.")
@@ -674,6 +744,13 @@ def add_profile_next_move(entry: ProfileNextMove) -> None:
         write_next_moves(current.entries, profiles=(*current.profiles, entry))
 
 
+def find_profile_next_move(entries: Iterable[ProfileNextMove], identity: str) -> ProfileNextMove | None:
+    """Find a queue entry by receipt key or by an unambiguous old ID."""
+    matches = [entry for entry in entries if identity in (entry.controller_request, entry.id)]
+    exact = next((entry for entry in matches if entry.controller_request == identity), None)
+    return exact if exact is not None else matches[0] if len(matches) == 1 else None
+
+
 def cancel_profile_next_move(registry: Path, request_id: str, *, registry_host: str = role_map.ROLE_MAP_HOST) -> None:
     """Cancel one profile move before the controller starts it."""
     if not registry.is_absolute() or not re.fullmatch(r"[A-Za-z0-9-]{1,64}", request_id):
@@ -682,19 +759,20 @@ def cancel_profile_next_move(registry: Path, request_id: str, *, registry_host: 
         _send_profile_queue_edit("next-profile-cancel", str(registry), request_id, registry_host)
         return
     with next_moves_lock():
-        for saved in read_profile_next_moves():
-            if (saved.registry_host, saved.registry, saved.id) == (registry_host, registry, request_id):
-                if profile_move_admitted(saved):
-                    raise NextMoveError("The queued move has started.")
-                update_profile_next_move(saved, replace(saved, outcome="cancelled"))
-                return
+        saved = find_profile_next_move(
+            (entry for entry in read_profile_next_moves()
+             if (entry.registry_host, entry.registry) == (registry_host, registry)), request_id)
+        if saved is not None:
+            if profile_move_admitted(saved):
+                raise NextMoveError("The queued move has started.")
+            update_profile_next_move(saved, replace(saved, outcome="cancelled", reason=""))
 
 
 @contextmanager
 def profile_queue_admission(entry: ProfileNextMove) -> Generator[None]:
     """Keep cancellation and the controller's first receipt in order."""
     if entry.registry_host != role_map.ROLE_MAP_HOST:
-        _send_profile_queue_edit("next-profile-admit", entry.id, entry.registry_host)
+        _send_profile_queue_edit("next-profile-admit", entry.controller_request, entry.registry_host)
         yield
         return
     with next_moves_lock():
@@ -706,11 +784,13 @@ def profile_queue_admission(entry: ProfileNextMove) -> Generator[None]:
 def admit_remote_profile_next_move(request_id: str, registry_host: str) -> None:
     """Record admission on the queue host before the remote controller runs."""
     with next_moves_lock():
-        for saved in read_profile_next_moves():
-            if saved.id == request_id and saved.registry_host == registry_host != role_map.ROLE_MAP_HOST:
-                if not saved.started:
-                    update_profile_next_move(saved, replace(saved, started=True))
-                return
+        saved = find_profile_next_move(
+            (entry for entry in read_profile_next_moves() if entry.registry_host == registry_host != role_map.ROLE_MAP_HOST),
+            request_id)
+        if saved is not None:
+            if not saved.started:
+                update_profile_next_move(saved, replace(saved, started=True))
+            return
     raise NextMoveError("The queued move was cancelled or changed.")
 
 
@@ -732,6 +812,7 @@ def update_profile_next_move(entry: ProfileNextMove, replacement: ProfileNextMov
 def insert_next_move(entry: NextMove, insertion: AppendToGroup | InsertAt = APPEND_TO_GROUP) -> None:
     """Insert a validated machine entry, resolving positions under both edit locks."""
     watcher = cast(NextMoveEdit, cast(object, import_module("scripts.accounts.refusal_watch")))
+    token = _adding_next_move.set(True)
     try:
         with watcher.editing_next_moves() as edit:
             entries = list(read_next_moves())
@@ -749,6 +830,8 @@ def insert_next_move(entry: NextMove, insertion: AppendToGroup | InsertAt = APPE
             edit.commit(tuple(entries))
     except OSError as error:
         raise NextMoveError(f"next: cannot add entry: {error}") from error
+    finally:
+        _adding_next_move.reset(token)
 
 
 def new_next_move(group: NextMoveGroup, at_percent: float, to: str, hold_minutes: float | HoldMode = 0, *,
@@ -831,14 +914,36 @@ def set_first_next_move(group: NextMoveGroup, at_percent: float, to: str, *,
     return entry
 
 
+def _remove_on_queue_host(group: NextMoveRemoveGroup, key: str) -> None:
+    try:
+        _ = role_map.ssh_role_map(("next", "remove", group, key))
+    except role_map.RemoteCommandRefused as error:
+        raise NextMoveError(str(error)) from error
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise NextMoveError(f"next: remote remove failed: {error}") from error
+
+
+def remove_set_aside_profile(key: str) -> None:
+    if not role_map.is_role_map_host():
+        _remove_on_queue_host("profile-moves", key)
+        return
+    try:
+        with next_moves_lock():
+            queue = _decode_next_moves(read_next_move_log_text())
+            rows = queue.unknown_groups.get("profile-moves", [])
+            matches = [index for index, row in enumerate(rows) if _set_aside_profile_key(row) == key]
+            if not matches:
+                raise NextMoveError(f"next: no set-aside profile row with key {key!r}")
+            del rows[matches[0]]
+            (_profile_notices_dir() / f"{key}-{len(matches)}").unlink(missing_ok=True)
+            _write_next_move_log(queue)
+    except OSError as error:
+        raise NextMoveError(f"next: cannot remove entry: {error}") from error
+
+
 def remove_next_move(group: NextMoveGroup, position: GroupPosition) -> None:
     if not role_map.is_role_map_host():
-        try:
-            _ = role_map.ssh_role_map(("next", "remove", group, str(position.value)))
-        except role_map.RemoteCommandRefused as error:
-            raise NextMoveError(str(error)) from error
-        except (OSError, subprocess.TimeoutExpired) as error:
-            raise NextMoveError(f"next: remote remove failed: {error}") from error
+        _remove_on_queue_host(group, str(position.value))
         return
     try:
         watcher = cast(NextMoveEdit, cast(object, import_module("scripts.accounts.refusal_watch")))
@@ -959,9 +1064,13 @@ def _with_watch_state_notice(text: str, holds: dict[str, StartedHold] | WatchSta
     return text
 
 
-def list_next_moves() -> str:
+def list_next_moves(*, include_set_aside: bool = True) -> str:
     if role_map.is_role_map_host():
-        return render_next_moves(read_next_moves())
+        queue = _read_next_move_queue()
+        _warn_unknown_groups(group for group in queue.unknown_groups if group != "profile-moves")
+        rows = queue.unknown_groups.get("profile-moves", []) if include_set_aside else []
+        return "\n".join([render_next_moves(queue.entries),
+                          *(_set_aside_profile_notice(_set_aside_profile_key(row)) for row in rows)])
     try:
         return role_map.ssh_role_map(("next", "list")).rstrip("\n")
     except role_map.RemoteCommandRefused as error:

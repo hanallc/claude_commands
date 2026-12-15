@@ -22,6 +22,12 @@ from scripts.build_targets.target_config import MAC_ONLY
 from scripts.buildlog import ci, cli, machine_facts, machine_watch, sample
 from scripts.lib import conf
 from scripts.lint.memory_test_support import admission_policy_fixture, config_environment, write_config_fixture
+from scripts.production import staff
+from scripts.production.staff_test_support import duty_holder_fixture
+
+HOLDER = duty_holder_fixture(staff.Duty.BUILD_QUEUE_ALERTS)
+HOLDER_ADDRESS = f"staff:{HOLDER.id}"
+DUTY = staff.Duty.BUILD_QUEUE_ALERTS.value
 
 GIB = records.GIB
 NOW = 1_800_000_000.0
@@ -63,6 +69,19 @@ STALLED = snapshot([waiter(NOW - 3 * 3600)], (holder(NOW - 3 * 3600),
     compiler_service(source=COMPILER_SCOPE)))
 
 
+def live_shortfall(available: int) -> QueueSnapshot:
+    """A 20 GiB head behind one holder that uses 0.1 GiB, on a host with this much available memory."""
+    queue = snapshot([{**waiter(NOW - 3600), "need": 20 * GIB}], (holder(NOW - 3600),))
+    return replace(queue, inputs=replace(queue.inputs, host=records.HostMemory(available, 60 * GIB)))
+
+
+def write_memory_group(group: Path, working_set: int) -> None:
+    group.mkdir(parents=True, exist_ok=True)
+    _ = (group / "memory.current").write_text(f"{working_set}\n")
+    _ = (group / "memory.stat").write_text("inactive_file 0\nanon 0\nshmem 0\n")
+    _ = (group / "memory.swap.current").write_text("0\n")
+
+
 def low_disk(waiters: list[records.Waiter], free_gib: int = 140) -> QueueSnapshot:
     queue = snapshot(waiters, ())
     return replace(queue, inputs=replace(queue.inputs, build_space=records.BuildSpaceLow(free_gib, 150)))
@@ -96,6 +115,24 @@ class FindStallTests(unittest.TestCase):
         unread = records.ReadingUnavailable("agents' memory unavailable")
         self.assertEqual(head_stall.find_stall(snapshot([waiter(NOW - 3600)], ()), 0.0, NOW, LIMIT, unread),
                          head_stall.NoStall())
+
+    def test_a_head_that_cannot_fit_with_zero_build_use_says_no_queue_event_ends_the_wait(self) -> None:
+        # natedev 08:04 HKT Dec 14: the head needed 20.26 GB, and natedev had 15.32 GB with zero build use (List 2856).
+        queue = live_shortfall(18 * GIB)
+        stall = head_stall.find_stall(queue, 0.0, NOW, LIMIT)
+        assert isinstance(stall, head_stall.HeadStall)
+        self.assertEqual(stall.shortfall, head_stall.OutsideShortfall(15 * GIB + GIB // 10))
+        self.assertEqual(head_stall.builds_text(stall).splitlines()[2:], [
+            "The head cannot start with zero build use: natedev then has 15.1 GiB of room, 4.9 GiB short.",
+            "No queue event ends this wait. The head starts only when memory outside the build queue is freed.",
+            "Act now:",
+            "1. Read the live queue: admission_client.py explain.",
+            "2. Find the holds and the largest memory users: the holds in the queue and the agent sessions above.",
+            "3. Send a stop request to the owner of each."])
+        fits = head_stall.find_stall(live_shortfall(24 * GIB), 0.0, NOW, LIMIT)
+        assert isinstance(fits, head_stall.HeadStall)
+        self.assertIsNone(fits.shortfall)
+        self.assertIn("Holders:", head_stall.builds_text(fits))
 
     def test_holder_time_starts_at_admission(self) -> None:
         queue = snapshot([waiter(NOW - 3600)], (holder(NOW - 62 * 60),))
@@ -277,6 +314,41 @@ class LastAdmissionTests(unittest.TestCase):
                         self.assertEqual(head_stall.last_admission(times, settings), expected)
                 self.assertEqual(head_stall.last_admission(root / "missing.jsonl", conf.read("build_admission")), 0.0)
 
+    def test_a_saved_scan_reads_only_added_bytes_and_keeps_the_tail_window(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            times, saved = root / "queue_times.jsonl", root / "scan.json"
+
+            def row(at: float, need: int, kind: str = "admitted") -> bytes:
+                return (json.dumps({"kind": kind, "admitted_at": at, "need": need}, separators=(",", ":")) + "\n").encode()
+
+            _ = times.write_bytes(row(NOW - 600, GIB))
+            with mock.patch.dict(os.environ, {"CONF_DIR": str(root)}):
+                write_tail_limit(root, 200)
+                settings = conf.read("build_admission")
+                self.assertEqual(head_stall.last_admission(times, settings, saved), NOW - 600)
+                # The scanned bytes are not read again: a blank in place of the row keeps its saved time.
+                with times.open("r+b") as stream:
+                    _ = stream.write(b" " * (times.stat().st_size - 1))
+                self.assertEqual(head_stall.last_admission(times, settings, saved), NOW - 600)
+                with times.open("ab") as stream:
+                    _ = stream.write(row(NOW - 60, GIB) + row(NOW - 30, 0) + b'{"kind":"admitted"')
+                self.assertEqual(head_stall.last_admission(times, settings, saved), NOW - 60)
+                # The cut row is read again when its end arrives.
+                with times.open("ab") as stream:
+                    _ = stream.write(b',"admitted_at":%d,"need":%d}\n' % (NOW - 10, GIB))
+                self.assertEqual(head_stall.last_admission(times, settings, saved), NOW - 10)
+                # An admission that leaves the tail window counts no more, as in a full tail read.
+                with times.open("ab") as stream:
+                    _ = stream.write(row(NOW, 0, "released") * 5)
+                self.assertEqual(head_stall.last_admission(times, settings, saved), 0.0)
+                self.assertEqual(head_stall.last_admission(times, settings), 0.0)
+                # A rewritten file is read again from its tail.
+                replacement = root / "new.jsonl"
+                _ = replacement.write_bytes(row(NOW - 5, GIB))
+                _ = replacement.replace(times)
+                self.assertEqual(head_stall.last_admission(times, settings, saved), NOW - 5)
+
 
 class WatchTests(unittest.TestCase):
     paths: head_stall.StallPaths = head_stall.StallPaths(Path(), Path())
@@ -293,6 +365,7 @@ class WatchTests(unittest.TestCase):
             os.environ, {**config_environment(config), "BUILDLOG_USER_CGROUP": str(Path(folder) / "user")})))
         write_tail_limit(config, 1024)
         _ = self.enterContext(mock.patch.object(ci, "check_runner_losses"))
+        _ = self.enterContext(mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((HOLDER,))))
         self.sent = []
 
     def run_send(self, result: bool) -> Callable[[list[str], str], bool]:
@@ -326,42 +399,71 @@ class WatchTests(unittest.TestCase):
     def sent_recipients(self) -> list[str]:
         return [command[command.index("--to") + 1] for command, _ in self.sent]
 
-    def test_only_the_failed_recipient_retries(self) -> None:
-        self.mock_send_outcomes((0, "SENT"), (3, "FAILED"), (0, "SENT"))
+    def test_a_head_that_cannot_fit_with_zero_build_use_names_the_largest_agent_sessions(self) -> None:
+        agents = Path(os.environ["BUILDLOG_USER_CGROUP"]) / "app.slice" / "app-agents.slice"
+        proc = agents.parents[2] / "proc"
+        write_memory_group(agents, 14 * GIB)
+        sessions = [(8, {"codex": 6_000_000, "zsh": 4_000}), (1, {"claude": 900_000}),
+                    (3, {"claude": 2_000_000, "python3": 2_500_000}), (2, {"claude": 1_500_000})]
+        for index, (size, programs) in enumerate(sessions):
+            scope = agents / f"run-p{index}-i{index}.scope"
+            write_memory_group(scope, size * GIB)
+            pids = [100 * (index + 1) + offset for offset in range(len(programs))]
+            for pid, (program, kib) in zip(pids, programs.items()):
+                (proc / str(pid)).mkdir(parents=True)
+                _ = (proc / str(pid) / "status").write_text(f"Name:\t{program}\nVmRSS:\t{kib} kB\nVmSwap:\t0 kB\n")
+                _ = (proc / str(pid) / "comm").write_text(f"{program}\n")
+            _ = (scope / "cgroup.procs").write_text("".join(f"{pid}\n" for pid in pids))
+        _ = self.enterContext(mock.patch.object(head_stall, "PROC", proc))
+
+        _ = self.observe(live_shortfall(18 * GIB), NOW)
+        self.assertEqual(self.sent_recipients(), [HOLDER_ADDRESS])
+        self.assertIn("\n".join([
+            "The head cannot start with zero build use: natedev then has 15.1 GiB of room, 4.9 GiB short.",
+            "Agent sessions hold 14.0 GiB, working set plus swap.",
+            "Largest agent sessions:",
+            "- codex (pid 100): 8.0 GiB",
+            "- python3 (pid 301): 3.0 GiB",
+            "- claude (pid 400): 2.0 GiB",
+            "No queue event ends this wait. The head starts only when memory outside the build queue is freed.",
+            *head_stall.ACT_NOW]),
+            self.sent[0][1])
+
+    def test_the_failed_alert_retries(self) -> None:
+        self.mock_send_outcomes((3, "FAILED"), (0, "SENT"))
         write_queue_snapshot(self.paths.admission, STALLED.inputs, STALLED.policy)
         _ = head_stall.watch_once(self.paths, NOW)
         _ = head_stall.watch_once(self.paths, NOW + 60)
-        self.assertEqual(self.sent_recipients(), ["builds", "bob", "bob"])
-        self.assertEqual(self.sent[1][0], self.sent[2][0])
+        self.assertEqual(self.sent_recipients(), [HOLDER_ADDRESS, HOLDER_ADDRESS])
+        self.assertEqual(self.sent[0][0], self.sent[1][0])
+
+    def test_missing_build_queue_duty_names_the_duty_for_the_console_owner(self) -> None:
+        owner = replace(HOLDER, duties=())
+        _ = write_config_fixture(conf.path("console"), f"owner.default={owner.id}\n")
+        with mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((owner,))):
+            _ = self.observe(STALLED, NOW)
+        self.assertEqual(self.sent_recipients(), [f"staff:{owner.id}"])
+        self.assertTrue(self.sent[0][1].startswith("No staff row holds build-queue-alerts;"))
 
     def test_a_queued_alert_does_not_repeat(self) -> None:
-        self.mock_send_outcomes((1, "QUEUED"), (1, "QUEUED"), (0, "SENT"), (0, "SENT"))
+        self.mock_send_outcomes((1, "QUEUED"))
         write_queue_snapshot(self.paths.admission, STALLED.inputs, STALLED.policy)
         _ = head_stall.watch_once(self.paths, NOW)
         _ = head_stall.watch_once(self.paths, NOW + 60)
-        self.assertEqual(self.sent_recipients(), ["builds", "bob"])
+        self.assertEqual(self.sent_recipients(), [HOLDER_ADDRESS])
         self.assertEqual([argv[argv.index("--key") + 1] for argv, _ in self.sent],
-                         [f"head-stall-{NOW - 3 * 3600}"] * 2)
-
-    def test_a_stop_between_recipients_does_not_resend_to_builds(self) -> None:
-        self.mock_send_outcomes((0, "SENT"), RuntimeError("watch stopped"), (0, "SENT"), (0, "SENT"))
-        write_queue_snapshot(self.paths.admission, STALLED.inputs, STALLED.policy)
-        with self.assertRaisesRegex(RuntimeError, "watch stopped"):
-            _ = head_stall.watch_once(self.paths, NOW)
-        self.assertEqual(json.loads(self.paths.state.read_text())["alerted"], {"builds": NOW - 3 * 3600})
-        _ = head_stall.watch_once(self.paths, NOW + 60)
-        self.assertEqual(self.sent_recipients(), ["builds", "bob", "bob"])
+                         [f"head-stall-{NOW - 3 * 3600}"])
 
     def test_pending_and_retry_outcomes_retry_until_acceptance(self) -> None:
-        self.mock_send_outcomes((5, "PENDING"), (6, "RETRY"), (0, "KEPT"), (0, "SKIPPED"))
+        self.mock_send_outcomes((5, "PENDING"), (6, "RETRY"), (0, "KEPT"))
         write_queue_snapshot(self.paths.admission, STALLED.inputs, STALLED.policy)
         _ = head_stall.watch_once(self.paths, NOW)
         self.assertFalse(self.paths.state.exists())
         _ = head_stall.watch_once(self.paths, NOW + 60)
         _ = head_stall.watch_once(self.paths, NOW + 120)
-        self.assertEqual(self.sent_recipients(), ["builds", "bob", "builds", "bob"])
+        self.assertEqual(self.sent_recipients(), [HOLDER_ADDRESS] * 3)
 
-    def test_four_heads_in_one_stall_alert_builds_and_bob_once(self) -> None:
+    def test_four_heads_in_one_stall_alert_the_holder_once(self) -> None:
         self.admit_at(NOW - 32 * 60)
         for index, minutes in enumerate((0, 18, 19, 32)):
             now = NOW + minutes * 60
@@ -371,27 +473,24 @@ class WatchTests(unittest.TestCase):
             stall = self.observe(queue, now)
             self.assertIsInstance(stall, head_stall.HeadStall)
 
-        self.assertEqual([command[command.index("--to") + 1] for command, _ in self.sent], ["builds", "bob"])
+        self.assertEqual([command[command.index("--to") + 1] for command, _ in self.sent], [HOLDER_ADDRESS])
 
     def test_one_alert_per_stall_and_a_new_stall_alerts_again(self) -> None:
         _ = self.observe(STALLED, NOW)
-        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(len(self.sent), 1)
         _ = self.observe(STALLED, NOW + 60)
-        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(len(self.sent), 1)
         admission = NOW + 120
         self.admit_at(admission)
         self.assertEqual(self.observe(STALLED, admission), head_stall.NoStall())
-        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(len(self.sent), 1)
         later = self.observe(STALLED, admission + LIMIT)
         assert isinstance(later, head_stall.HeadStall)
-        self.assertEqual(len(self.sent), 4)
-        (builds, builds_message), (bob, bob_message) = self.sent[2:]
-        recipient = builds.index("--to") + 1
-        self.assertEqual(builds[recipient], "builds")
-        self.assertEqual(bob, [*builds[:recipient], "bob", *builds[recipient + 1:]])
-        self.assertEqual(builds_message, head_stall.builds_text(later))
-        self.assertEqual(bob_message, builds_message)
-        self.assertEqual(builds[builds.index("--key") + 1], f"head-stall-{admission}")
+        self.assertEqual(len(self.sent), 2)
+        command, text = self.sent[-1]
+        self.assertEqual(command[command.index("--to") + 1], HOLDER_ADDRESS)
+        self.assertEqual(command[command.index("--key") + 1], f"head-stall-{admission}")
+        self.assertEqual(text, head_stall.builds_text(later))
 
     def test_failed_sends_retry_on_the_next_minute(self) -> None:
         last_start = NOW - 3600 + 0.25
@@ -399,39 +498,29 @@ class WatchTests(unittest.TestCase):
         _ = self.observe(STALLED, NOW, accept=False)
         self.assertFalse(self.paths.state.exists())
         _ = self.observe(STALLED, NOW + 60)
-        self.assertEqual(len(self.sent), 4)
-        self.assertEqual(json.loads(self.paths.state.read_text())["alerted"], {"builds": last_start, "bob": last_start})
+        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(json.loads(self.paths.state.read_text())["alerted"], {DUTY: last_start})
 
     def test_a_snapshot_gap_and_an_older_holder_do_not_repeat_an_alert(self) -> None:
         later_holder = replace(holder(NOW - 3600), pid=706238)
         queue = snapshot([waiter(NOW - 3600)], (*STALLED.inputs.running, later_holder))
         self.assertIsInstance(self.observe(queue, NOW), head_stall.HeadStall)
-        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(len(self.sent), 1)
         self.assertEqual(head_stall.watch_once(self.paths, NOW + 180, self.run_send(True)), head_stall.NoStall())
         self.assertIsInstance(self.observe(STALLED, NOW + 240), head_stall.HeadStall)
-        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(len(self.sent), 1)
 
-    def test_the_previous_state_format_suppresses_an_alert_for_the_same_stall(self) -> None:
+    def test_a_legacy_stall_record_allows_the_first_duty_alert(self) -> None:
         last_start = NOW - 3600 + 0.25
         self.admit_at(last_start)
         for saved in (f"1618939:19509458:{int(last_start)}", last_start):
             with self.subTest(saved=saved):
                 _ = self.paths.state.write_text(json.dumps({"alerted": saved, "at": NOW}))
                 self.assertIsInstance(self.observe(STALLED, NOW + 60), head_stall.HeadStall)
-                self.assertEqual(self.sent_recipients(), ["bob"])
+                self.assertEqual(self.sent_recipients(), [HOLDER_ADDRESS])
                 self.sent.clear()
                 self.assertIsInstance(self.observe(STALLED, NOW + 120), head_stall.HeadStall)
                 self.assertEqual(self.sent, [])
-
-    def test_a_legacy_delivery_record_still_allows_bobs_first_alert(self) -> None:
-        last_start = NOW - 3600 + 0.25
-        self.admit_at(last_start)
-        _ = self.paths.state.write_text(json.dumps({"alerted": last_start, "at": NOW}))
-        self.assertIsInstance(self.observe(STALLED, NOW), head_stall.HeadStall)
-        self.assertEqual(self.sent_recipients(), ["bob"])
-        self.assertEqual(json.loads(self.paths.state.read_text())["alerted"], {"builds": last_start, "bob": last_start})
-        self.assertIsInstance(self.observe(STALLED, NOW + 60), head_stall.HeadStall)
-        self.assertEqual(self.sent_recipients(), ["bob"])
 
     def space_sends(self) -> list[tuple[str, str, str]]:
         return [(command[command.index("--to") + 1], command[command.index("--key") + 1], text)
@@ -440,7 +529,7 @@ class WatchTests(unittest.TestCase):
     def space_alert(self) -> object:
         return cast(dict[str, object], json.loads(self.paths.state.read_text())).get("space_alert")
 
-    def test_a_low_build_disk_with_a_waiting_step_alerts_builds_and_bob_once(self) -> None:
+    def test_a_low_build_disk_with_a_waiting_step_alerts_the_holder_once(self) -> None:
         queue = low_disk([waiter(NOW)])
         hold = head_stall.find_space_hold(queue)
         assert isinstance(hold, head_stall.SpaceHold)
@@ -452,9 +541,9 @@ class WatchTests(unittest.TestCase):
         self.assertIsInstance(self.observe(queue, NOW), head_stall.NoStall)
         _ = self.observe(low_disk([waiter(NOW)], 120), NOW + 60)
         key = f"build-space-low-{NOW}"
-        self.assertEqual(self.space_sends(), [("builds", key, text), ("bob", key, text)])
+        self.assertEqual(self.space_sends(), [(HOLDER_ADDRESS, key, text)])
         self.assertEqual(self.space_alert(),
-                         {"since": NOW, "floor_gib": 150, "alerted": {"builds": NOW, "bob": NOW}, "cleared": {}})
+                         {"since": NOW, "floor_gib": 150, "alerted": {DUTY: NOW}, "cleared": {}})
 
     def test_a_low_build_disk_without_a_local_waiter_does_not_alert(self) -> None:
         _ = self.observe(low_disk([]), NOW)
@@ -470,10 +559,10 @@ class WatchTests(unittest.TestCase):
         fine = snapshot([waiter(NOW)], ())
         write_queue_snapshot(self.paths.admission, fine.inputs, fine.policy)
         _ = head_stall.watch_once(self.paths, NOW + silence + 1, self.run_send(True))
-        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(len(self.sent), 1)
         self.assertIsInstance(self.space_alert(), dict)
 
-    def test_the_clear_line_goes_once_to_each_alerted_recipient(self) -> None:
+    def test_the_clear_line_goes_once_to_the_duty_holder(self) -> None:
         _ = self.observe(low_disk([waiter(NOW)]), NOW)
         self.sent.clear()
         fine = snapshot([waiter(NOW)], ())
@@ -482,26 +571,26 @@ class WatchTests(unittest.TestCase):
         text = head_stall.space_clear_text(150)
         self.assertEqual(text, "/build is at or above the 150 GiB floor again; local steps can start.")
         key = f"build-space-clear-{NOW}"
-        self.assertEqual(self.space_sends(), [("builds", key, text), ("bob", key, text)])
+        self.assertEqual(self.space_sends(), [(HOLDER_ADDRESS, key, text)])
         self.assertIsNone(self.space_alert())
 
-    def test_a_failed_send_retries_only_that_recipient_in_the_same_period(self) -> None:
-        def fail_bob_once(command: list[str], text: str) -> bool:
+    def test_a_failed_send_retries_in_the_same_period(self) -> None:
+        def fail_once(command: list[str], text: str) -> bool:
             self.sent.append((command, text))
-            return command[command.index("--to") + 1] != "bob" or len(self.sent) > 2
+            return len(self.sent) > 1
         for now in (NOW, NOW + 60, NOW + 120):
             write_queue_snapshot(self.paths.admission, replace(low_disk([waiter(NOW)]).inputs, now=now),
                                  STALLED.policy)
-            _ = head_stall.watch_once(self.paths, now, fail_bob_once)
+            _ = head_stall.watch_once(self.paths, now, fail_once)
         key = f"build-space-low-{NOW}"
         self.assertEqual([(recipient, sent_key) for recipient, sent_key, _ in self.space_sends()],
-                         [("builds", key), ("bob", key), ("bob", key)])
+                         [(HOLDER_ADDRESS, key)] * 2)
 
     def test_a_period_with_no_delivered_alert_ends_without_a_clear_line(self) -> None:
         _ = self.observe(low_disk([waiter(NOW)]), NOW, accept=False)
-        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(len(self.sent), 1)
         _ = self.observe(snapshot([waiter(NOW)], ()), NOW + 60)
-        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(len(self.sent), 1)
         self.assertIsNone(self.space_alert())
 
     def test_a_new_low_period_after_a_clear_alerts_again(self) -> None:
@@ -511,7 +600,7 @@ class WatchTests(unittest.TestCase):
         _ = self.observe(low_disk([waiter(NOW)]), NOW + 120)
         key = f"build-space-low-{NOW + 120}"
         self.assertEqual([(recipient, sent_key) for recipient, sent_key, _ in self.space_sends()],
-                         [("builds", key), ("bob", key)])
+                         [(HOLDER_ADDRESS, key)])
 
     def test_a_space_alert_keeps_the_stall_alert_record(self) -> None:
         _ = self.observe(STALLED, NOW)
@@ -521,7 +610,7 @@ class WatchTests(unittest.TestCase):
         self.assertEqual(record["alerted"], alerted)
         self.assertIsInstance(record["space_alert"], dict)
 
-    def test_state_write_failures_do_not_stop_sends_and_report_once(self) -> None:
+    def test_state_write_failure_after_a_send_reports_once(self) -> None:
         diagnostics = StringIO()
         self.mock_send_outcomes((0, "SENT"), (0, "SENT"))
         write_queue_snapshot(self.paths.admission, STALLED.inputs, STALLED.policy)
@@ -540,7 +629,7 @@ class WatchTests(unittest.TestCase):
               mock.patch.object(head_stall, "write_text_atomic", side_effect=fail_write),
               redirect_stderr(diagnostics)):
             self.assertEqual(cli.main(["sample"]), 0)
-        self.assertEqual(attempts, [["builds"], ["builds", "bob"]])
+        self.assertEqual(attempts, [[HOLDER_ADDRESS]])
         self.assertEqual(diagnostics.getvalue().splitlines(),
                          ["buildlog sample: head-stall check failed: fixture cannot write alert state"])
 

@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 import threading
 import unittest
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -29,7 +29,7 @@ from uuid import uuid4
 
 from scripts.agents.remote import local_machine
 from scripts.console_text.test_support import accepting_console_text, real_review_question
-from scripts.lib import conf, file_lock, main_publish, prompt_ledger
+from scripts.lib import conf, file_lock, main_publish, prompt_ledger, transcripts
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.notify import review
@@ -73,6 +73,32 @@ MEMBERS = staff.StaffSnapshot((*ROWS, staff.StaffRow.from_json({
 })))
 ADDRESS = for_you.ConsoleAddress("192.0.2.1", 8765)
 EXCHANGE = new_item.exchange
+
+
+def typed_new_item_row(arguments: str, moment: datetime) -> dict[str, object]:
+    # Claude Code omits promptSource on this command row.
+    return {
+        "type": "user", "origin": {"kind": "human"}, "turnOrigin": "human",
+        "isSidechain": False, "turnPosition": {"promptIndex": 1, "turnIndex": 1},
+        "timestamp": moment.isoformat(), "message": {
+            "role": "user",
+            "content": "\n".join(("<command-message>new_item</command-message>",
+                                 "<command-name>/new_item</command-name>",
+                                 f"<command-args>{arguments}</command-args>")),
+        },
+    }
+
+
+class CountedTranscript(io.BytesIO):
+    def __init__(self, content: bytes) -> None:
+        super().__init__(content)
+        self.bytes_read: int = 0
+
+    @override
+    def read(self, size: int | None = -1, /) -> bytes:
+        data = super().read(size)
+        self.bytes_read += len(data)
+        return data
 
 
 class SilentConnection:
@@ -437,6 +463,31 @@ class NewItemTests(ServerFixture):
                         "filing": {"filer": {"staff_id": SPACETIME.id}, "words": author},
                     })
 
+    def test_typed_new_item_requires_the_full_command_and_reads_only_the_transcript_tail(self) -> None:
+        session = SPACETIME.current_session
+        transcript = self.folder / ".claude" / "projects" / "fixture" / f"{session}.jsonl"
+        transcript.parent.mkdir(parents=True)
+        _ = write_config_fixture(conf.path("prompt_ledger"), f"directory={self.folder / 'ledger'}\n")
+        now = datetime.now(UTC)
+        description = "Keep the chart labels."
+        pasted = "Hide the chart totals."
+        arguments = f"bug bob {description}\n<pasted_content>\n{pasted}\n</pasted_content>"
+        row = json.dumps(typed_new_item_row(arguments, now)).encode()
+        _ = transcript.write_bytes(row)
+        filing_words = cast(Callable[[str, str], new_item_dialog.FilingWords], getattr(new_item, "_filing_words"))
+        with mock.patch.object(pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(self.folder))):
+            prompt_ledger.append(session, arguments, now)
+            prompt_ledger.append(session, f"/new_item bug bob {description}", now)
+            self.assertEqual(filing_words(session, description), new_item_dialog.FilingWords.FILER)
+            prompt_ledger.append(session, f"/new_item {arguments}", now)
+            self.assertEqual(filing_words(session, pasted), new_item_dialog.FilingWords.FILER)
+
+            history = (json.dumps({"type": "assistant", "message": "x" * 1024}) + "\n").encode() * 8192
+            stream = CountedTranscript(history + row)
+            with mock.patch.object(transcripts, "open_transcript", return_value=stream):
+                self.assertEqual(filing_words(session, description), new_item_dialog.FilingWords.NATE)
+            self.assertEqual(stream.bytes_read, 64 * 1024)
+
     def test_new_item_presents_the_first_line_to_the_model_once(self) -> None:
         title = "the new item tool must not refuse you"
         facts = "1. The preview stays open.\n2. The List keeps your words."
@@ -717,17 +768,18 @@ class NewItemTests(ServerFixture):
         self.assertEqual(self.server.posts[0]["notice"], {"kind": "bug", "from_command": True,
                          "filing": {"filer": {"staff_id": filer.id}, "words": "nate"}})
 
-    def test_the_mac_forwards_a_live_named_caller_without_reading_staff(self) -> None:
-        session = str(uuid4())
+    def test_the_mac_forwards_a_prefixed_live_caller_without_reading_the_authority(self) -> None:
+        session = staff.StaffId(str(uuid4()))
+        caller = replace(BOB, name="i1716-live-caller", current_session=session)
         arguments = ["bug", "models", "Fix the chart."]
         with (mock.patch("platform.system", return_value="Darwin"),
               mock.patch.dict(os.environ, {"CODEX_THREAD_ID": session, "CLAUDE_CODE_SESSION_ID": "",
-                                           "CLAUDE_SESSION_NAME": "live-caller"}),
-              mock.patch.object(staff, "local_by_current_session", side_effect=staff.StaffUnreadable("Unavailable")) as local,
+                                           "CLAUDE_SESSION_NAME": caller.name}),
+              mock.patch.object(staff, "local_by_current_session", return_value=caller) as local,
               mock.patch.object(staff, "snapshot", side_effect=staff.StaffUnreadable("Unavailable")) as authority,
               mock.patch.object(main_publish, "ssh", return_value=subprocess.CompletedProcess([], 0, "", "")) as ssh):
             self.assertEqual(new_item.main(arguments), 0)
-        local.assert_not_called()
+        local.assert_called_once_with(session)
         authority.assert_not_called()
         self.assertEqual(shlex.split(cast(str, ssh.call_args.args[0])), [
             "env", "CODEX_THREAD_ID=", f"CLAUDE_CODE_SESSION_ID={session}",
@@ -760,7 +812,7 @@ class NewItemTests(ServerFixture):
 
     def test_mac_codex_caller_without_pane_metadata_forwards_the_recorded_owner(self) -> None:
         identity, thread = (staff.StaffId(str(uuid4())) for _ in range(2))
-        member = staff.StaffRow(identity, "producer", f"i1716-{uuid4().hex[:8]}-4-caller", staff.StaffRoot(),
+        member = staff.StaffRow(identity, "test_producer", f"i1716-{uuid4().hex[:8]}-4-caller", staff.StaffRoot(),
                                 current_session=thread, ownership=staff.RecordedOwnership(7, "codex", "mac"))
         staff_file = self.folder / "staff.json"
         _ = staff_file.write_text(json.dumps({"schema": 2, "rows": [member.to_json()]}), encoding="utf-8")
@@ -780,17 +832,22 @@ class NewItemTests(ServerFixture):
 
     def test_mac_codex_caller_keeps_the_thread_and_rejects_stale_proof(self) -> None:
         caller_id, thread = (staff.StaffId(str(uuid4())) for _ in range(2))
-        caller = staff.StaffRow(caller_id, "producer", f"i1716-{uuid4().hex[:8]}-4-caller", staff.StaffRoot(),
+        caller = staff.StaffRow(caller_id, "test_producer", "fixture-codex-caller", staff.StaffRoot(),
                                 current_session=thread, ownership=staff.RecordedOwnership(7, "codex", "mac"))
         record = staff.StaffSnapshot((*MEMBERS.rows, caller))
         self.map_row(MODELS, BOB)
         arguments = ["bug", "models", "The chart has a gap."]
         with (mock.patch("platform.system", return_value="Darwin"),
               mock.patch.object(staff, "snapshot", return_value=record),
+              mock.patch.object(staff, "local_by_current_session", side_effect=record.by_current_session),
               mock.patch.dict(os.environ, {"CODEX_THREAD_ID": thread, "CLAUDE_CODE_SESSION_ID": "",
                                            "CLAUDE_SESSION_NAME": caller.name}),
               mock.patch.object(main_publish, "ssh", return_value=subprocess.CompletedProcess([], 0, "", "")) as ssh):
             self.assertEqual(new_item.main(arguments), 0)
+            live = replace(caller, kind="producer", name="i1716-live-caller")
+            with (mock.patch.object(staff, "local_by_current_session", return_value=live),
+                  mock.patch.dict(os.environ, {"CLAUDE_SESSION_NAME": live.name})):
+                self.assertFalse(new_item.test_filing_caller(thread))
         command = shlex.split(cast(str, ssh.call_args.args[0]))
         self.assertEqual(command[1:3], [f"CODEX_THREAD_ID={thread}", "CLAUDE_CODE_SESSION_ID="])
         variables = dict(variable.split("=", 1) for variable in command[1:4])
@@ -814,7 +871,7 @@ class NewItemTests(ServerFixture):
 
     def test_a_conflict_keeps_the_test_caller_draft_for_a_new_owner(self) -> None:
         thread = staff.StaffId(str(uuid4()))
-        caller = staff.StaffRow(staff.StaffId(str(uuid4())), "producer", f"i1716-{uuid4().hex[:8]}-4-caller",
+        caller = staff.StaffRow(staff.StaffId(str(uuid4())), "test_producer", f"i1716-{uuid4().hex[:8]}-4-caller",
                                 staff.StaffRoot(), current_session=thread,
                                 ownership=staff.RecordedOwnership(1, "codex", "mac"))
         filer_id = caller.id
@@ -1513,15 +1570,15 @@ class NewItemServerTests(unittest.TestCase):
         _ = conf.path("prompt_ledger").write_text(
             f"# text: nonempty path\ndirectory={ledger}\n# whole: 1..120\nmatch_seconds=10\n", encoding="utf-8")
         now = datetime.now(UTC)
-        typed = f"<command-name>/new_item</command-name><command-args>bug {owner.name} Add a chart title.</command-args>"
+        arguments = f"bug {owner.name} Add a chart title."
         queued = "File a bug for morty. Keep the   axis visible."
         other = "Include the totals in the chart."
         without_transcript = "Keep the chart title visible."
         command_id = str(uuid4())
         _ = transcript.write_text("\n".join(json.dumps(row) for row in (
-            typed_row(typed, now), queued_row(queued, now, command_id), absorbed_row(command_id),
+            typed_new_item_row(arguments, now), queued_row(queued, now, command_id), absorbed_row(command_id),
             typed_row(other, now))) + "\n", encoding="utf-8")
-        for text in (typed, queued):
+        for text in (f"/new_item {arguments}", queued):
             prompt_ledger.append(filer.current_session, text, now)
         prompt_ledger.append(owner.current_session, other, now)
         prompt_ledger.append(owner.current_session, without_transcript, now)
@@ -1620,14 +1677,30 @@ class NewItemServerTests(unittest.TestCase):
                     self.assertIs(item.state, the_list.ItemState.NEW)
                     snapshot = cache.get()
                     self.assertFalse(any(entry["key"] == key for entry in snapshot.entries))
-                    self.assertIn(b"Open List item", snapshot.body(key))
-                    self.assertNotIn(b"Mark as read", snapshot.body(key))
-                    origin = review_items.submission_origin(snapshot.records[key])
+                    record = snapshot.records[key]
+                    origin = review_items.submission_origin(record)
                     assert isinstance(origin, new_item_dialog.ReviewSubmission)
                     image, = origin.images
+                    if kind == new_item_dialog.SubmissionKind.BUG:
+                        attachment = review_page.attachment_url(key, image)
+                        card = snapshot.body(key)
+                        self.assertIn(b"Open List item", card)
+                        self.assertNotIn(b"Mark as read", card)
+                    else:
+                        destination = investigation.ListDestination(keeper.id, item.number)
+                        studio_url = review_page.report_url(destination) + "&reveal=1"
+                        redirect = server.request(review_page.card_url(key))
+                        self.assertEqual((redirect.status, redirect.headers.get("location")), (303, studio_url))
+                        self.assertEqual(fields["studio_report"], studio_url)
+                        detail = server.studio_detail(keeper.id, item).body
+                        self.assertIn(words.encode(), detail)
+                        attachment = review_page.attachment_url(key, image, list_copy=review_page.list_review_copy(record))
+                        self.assertIn(f'<a href="{attachment}"'.encode(), detail)
+                        self.assertIn(f'src="{attachment}"'.encode(), detail)
+                        self.assertNotIn(b"data-review-form", detail)
                     connection = HTTPConnection("127.0.0.1", server.port, timeout=5)
                     self.addCleanup(connection.close)
-                    connection.request("GET", review_page.attachment_url(key, image).replace("&amp;", "&"))
+                    connection.request("GET", attachment.replace("&amp;", "&"))
                     image_reply = connection.getresponse()
                     self.assertEqual(image_reply.status, 200)
                     self.assertEqual(image_reply.read(), b64decode(test_review_submissions.PNG))
@@ -1635,16 +1708,21 @@ class NewItemServerTests(unittest.TestCase):
                     self.assertEqual((primary.args[0], copy.args[0]), (keeper.id, owner.id))
                     self.assertIn("Evidence on the List", cast(str, primary.args[2]))
                     self.assertIn(words, cast(str, copy.args[2]))
-                    source = snapshot.records[key].source
+                    source = record.source
                     assert isinstance(source, review_items.InvestigationSource)
                     scoped = new_item_dialog.read_submission_key(source.record.submission_scope)
                     self.assertTrue(investigation.answer_submission(
                         source.path, scoped, "Check the menu again.", origin.reply_token, owner=keeper.id))
-                    answered = review_page.build_snapshot(case.root).body(key)
+                    if kind == new_item_dialog.SubmissionKind.BUG:
+                        answered = review_page.build_snapshot(case.root).body(key)
+                        self.assertNotIn(b">Mark read</button>", answered)
+                        self.assertNotIn(b"data-later-toggle", answered)
+                    else:
+                        answered = server.studio_detail(keeper.id, item).body
+                        self.assertNotIn(b'name="outcome" value="read"', answered)
+                        self.assertIn(b'data-later-toggle>Park ', answered)
                     self.assertIn(b"Check the menu again.", answered)
                     self.assertNotIn(b"data-review-form", answered)
-                    self.assertNotIn(b"data-later-toggle", answered)
-                    self.assertNotIn(b">Mark read</button>", answered)
 
     def test_report_recovery_waits_for_the_list_row_before_it_sends(self) -> None:
         server = test_serve.ReviewLinksServerTests()

@@ -10,24 +10,28 @@ import os
 import select
 import shlex
 import signal
+import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast, override
+from typing import TYPE_CHECKING, cast, override
 from unittest.mock import call, patch
 
 from scripts.agents import (
     pane_record, remote, restart, restart_support, shutdown, shutdown_record, stop_resume, test_stop_resume,
 )
-from scripts.herdr import herdr, pane_launch
+from scripts.herdr import herdr, herdr_types, pane_launch
 from scripts.herdr.test_herdr import codex_foreground_cases
 from scripts.herdr.test_worker_panes import PaneWorld
-from scripts.lib import atomic_file, build_folders, conf, finished_output, git_exclude, waiting_rows
+from scripts.lib import atomic_file, build_folders, conf, finished_output, git_exclude, module_budget, waiting_rows, waits
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
+from scripts.lib.groups_file_test_support import checked_groups_file, fixture_groups_file
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import roster, send as message_send, send_budget, sessions
 from scripts.production import (
@@ -37,8 +41,70 @@ from scripts.production.staff_test_support import StaffTestCase, fixture_member,
 from scripts.production.test_production_doc import enrolled_document
 from scripts.whoami import quota_state
 
+if TYPE_CHECKING:
+    from scripts.accounts.test_accounts import PaneWorkerMoveTests
+
 
 NATIVE_PROCESS = herdr.native_process
+
+
+class DirectorGroupRecoveryShellTests(StaffTestCase):
+    def recovery_command(self) -> list[str]:
+        agents, lib = self.root / "agents", self.root / "lib"
+        agents.mkdir()
+        lib.mkdir()
+        launcher = agents / "director_group_recovery.sh"
+        _ = shutil.copy2(Path(shutdown.__file__).with_name(launcher.name), launcher)
+        python = lib / "py"
+        _ = python.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\" >> " + shlex.quote(str(self.root / "calls")) + "\n")
+        python.chmod(0o755)
+        self.enterContext(patch.dict(os.environ, HOME=str(self.root), XDG_STATE_HOME=str(self.root / "xdg")))
+        return [str(launcher), "director"]
+
+    def test_no_saved_group_starts_no_python(self) -> None:
+        result = subprocess.run(self.recovery_command(), capture_output=True, text=True,
+                                check=False, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        self.assertFalse((self.root / "calls").exists())
+
+    def test_each_timer_tick_finds_new_groups_and_the_staff_mailbox(self) -> None:
+        command = self.recovery_command()
+        groups = self.root / ".local/state/adhoc_review/.batches"
+        groups.mkdir(parents=True)
+        damaged = groups / "director:damaged.json"
+        _ = damaged.write_text("{")
+        _ = subprocess.run(command, check=True, timeout=TEST_HANG_GUARD_SECS)
+        damaged.unlink()
+        saved = groups / "director:later.json"
+        saved.touch()
+        _ = subprocess.run(command, check=True, timeout=TEST_HANG_GUARD_SECS)
+        saved.unlink()
+        mailbox = self.root / "xdg/message/queue/staff_director.jsonl"
+        mailbox.parent.mkdir(parents=True)
+        mailbox.touch()
+        _ = subprocess.run(command, check=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual((self.root / "calls").read_text().splitlines(),
+                         [str(self.root / "agents/shutdown.py"), "_recover-director-groups", "director"] * 3)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux memory accounting")
+    def test_empty_recovery_tick_shell_memory_stays_below_the_limit(self) -> None:
+        command = self.recovery_command()
+        # Keep this shell open after the empty check so the test can measure it.
+        with subprocess.Popen(["/bin/sh", "-c", '. "$0"; printf "ready\\n"; read -r _', *command],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as process:
+            assert process.stdout is not None
+            try:
+                ready, _, _ = select.select([process.stdout], [], [], TEST_HANG_GUARD_SECS)
+                self.assertTrue(ready)
+                self.assertEqual(process.stdout.readline(), "ready\n")
+                memory = module_budget.process_memory(process.pid)
+                limit = waits.wait_memory_limit_kb()
+                used = memory.pss_kb + memory.swap_kb
+                print(f"director recovery shell Pss plus swap {used} kB, limit {limit} kB", file=sys.__stdout__)
+                self.assertLessEqual(used, limit)
+                self.assertFalse((self.root / "calls").exists())
+            finally:
+                _ = process.communicate("\n", timeout=TEST_HANG_GUARD_SECS)
 
 
 def local_unit(name: str, parent: staff.StaffId) -> staff.StaffRow:
@@ -653,7 +719,7 @@ class PauseWorkersTests(StaffTestCase):
 
         def ssh(command: list[str], text: str, _timeout: float) -> tuple[int, str, str]:
             nonlocal attempts
-            self.assertEqual(command[3], "mac")
+            self.assertEqual(command[-2], "mac")
             args = shlex.split(command[-1])[2:]
             if args == ["once-receipt", key]:
                 if not receipt_visible:
@@ -699,6 +765,202 @@ class PauseWorkersTests(StaffTestCase):
         self.assertEqual(staff.by_id(director.id), director)
         self.assertEqual(attempts, 2)
         self.assertEqual(output.getvalue(), "selected: active\n")
+
+
+class ProfileResumeTests(StaffTestCase):
+    @override
+    def setUp(self) -> None:
+        from scripts.accounts.test_accounts import write_pane_move_staff_settings
+        from scripts.lib import testing_folders
+        from scripts.lib.test_models_registry import write_registry
+
+        config = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        private = write_pane_move_staff_settings(config)
+        private["MODELS_CONFIG_FILE"] = str(write_registry(config / "models.conf"))
+        _ = cast(object, self.enterContext(patch.dict(os.environ, private)))
+        environment = testing_folders.run_environment() | private
+        with patch.object(testing_folders, "run_environment", return_value=environment):
+            super().setUp()
+
+    def private_pane_move(self) -> PaneWorkerMoveTests:
+        from scripts.agents.test_set_model import set_up_pane_move
+
+        fixture = set_up_pane_move(self, self.root / "move-templates")
+        config = fixture.root / "conf"
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {
+            "CONF_DIR": str(config), "MODELS_CONFIG_FILE": str(config / "models.conf"),
+        })))
+        return fixture
+
+    def test_resume_publishes_the_staged_profile_before_starting_a_worker(self) -> None:
+        self.assert_resume_publishes_the_staged_profile(legacy_group=False)
+
+    def test_resume_refuses_a_legacy_pilot_receipt_without_a_registry(self) -> None:
+        self.assert_resume_publishes_the_staged_profile(legacy_group=True)
+
+    def test_resume_refuses_a_receipt_from_another_registry(self) -> None:
+        self.assert_resume_publishes_the_staged_profile(legacy_group=False, alternate_registry=True)
+
+    def test_resume_refuses_a_receipt_from_another_host(self) -> None:
+        self.assert_resume_publishes_the_staged_profile(legacy_group=False, remote_receipt=True)
+
+    def test_resume_reports_profile_publication_failures_on_one_line(self) -> None:
+        director = local_unit("i1716-fixture-publication", fixture_member("test_showrunner", name="i1716-fixture-12-production").id)
+        pause = staff.Paused("2026-11-24T08:31:00-08:00", "director", "review")
+        _ = staff.set_hold(director.id, pause)
+        for error, reason in (
+            (herdr_types.HerdrFailure("Fixture pane failed.\nNo reply."), "Fixture pane failed. No reply."),
+            (staff.StaffNotFound(director.id), f"staff member not found: {director.id}"),
+        ):
+            with (self.subTest(error=type(error).__name__),
+                  patch.object(shutdown, "_forward_resume", return_value=None),
+                  patch.object(shutdown, "_finish_paused_profile_publication", side_effect=error),
+                  patch.object(stop_resume, "resume") as start,
+                  redirect_stderr(io.StringIO()) as errors):
+                self.assertEqual(shutdown.main(["resume", director.name]), 1)
+                self.assertEqual(errors.getvalue(), f"{director.name}: {reason}\n")
+                start.assert_not_called()
+
+    def assert_resume_publishes_the_staged_profile(self, *, legacy_group: bool, alternate_registry: bool = False,
+                                                  remote_receipt: bool = False) -> None:
+        from datetime import datetime, timezone
+
+        from scripts.accounts import accounts, moves, role_map
+        from scripts.accounts.test_moves import ProfileWorkerGroupTests
+        from scripts.agents.test_set_model import set_fixture_test_route
+        from scripts.agents import member_launch
+        from scripts.lib import models_registry
+
+        fixture = self.private_pane_move()
+        member = fixture.worker("i1716-fixture-paused-publication", live=False)
+        fixture.dispatch(member, status="completed")
+        registry = ProfileWorkerGroupTests.profile_registry(fixture, "claude")
+        at = datetime.now(timezone.utc).isoformat()
+        member_with_pause = staff.set_hold(member.id, staff.Paused(at, "", "Fixture pause."))
+        _ = checked_groups_file(role_map.groups_file())
+        role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude2", "Fixture account.", at))
+        set_fixture_test_route(fixture.root / "home", claude="claude2")
+        self.assertTrue(moves.pin_member(member.id, "showrunners", "claude2", test_pin=True))
+        scope = (moves.ProfileMoveScope("impl") if legacy_group else
+                 moves.ProfileMoveScope("worker", member.name if alternate_registry else member.id))
+        if legacy_group or alternate_registry:
+            _ = cast(object, self.enterContext(patch.dict(os.environ, {moves.PROFILE_PILOT_REGISTRY_ENV: str(registry)})))
+        target = moves.ProfileMoveTarget("sonnet", "medium", "claude2")
+        request = "paused-profile-resume-fixture"
+        preview = accounts.preview_move(scope, target, request, pilot=legacy_group)
+        self.assertTrue(preview["eligible"], preview)
+        before = registry.read_bytes()
+
+        with patch.object(models_registry, "apply_profile_edit", side_effect=OSError("Fixture interruption.")):
+            with self.assertRaisesRegex(OSError, "Fixture interruption"):
+                _ = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target, pilot=legacy_group)
+        self.assertEqual(registry.read_bytes(), before)
+        marker = moves.paused_profile_publication(member.id, "showrunners")
+        assert marker is not None
+        self.assertIs(marker.action, moves.MemberPinAction.PROFILE if legacy_group else moves.MemberPinAction.MOVE)
+        self.assertEqual(marker.registry_host, role_map.ROLE_MAP_HOST)
+        if alternate_registry:
+            saved = moves.profile_submission_for_request(request)
+            assert saved is not None
+            self.assertIs(saved.pilot, True)
+        if legacy_group:
+            (receipt,) = (moves.store_file().parent / "profile-move-requests").glob("*.json")
+            data = cast(dict[str, object], json.loads(receipt.read_text()))
+            del data["pilot"]
+            del data["registry"]
+            _ = receipt.write_text(json.dumps(data))
+            saved = moves.profile_submission_for_request(request)
+            assert saved is not None
+            self.assertIsNone(saved.pilot)
+
+        other_registry = self.root / "other-models.conf"
+        _ = other_registry.write_bytes(before)
+        if remote_receipt:
+            groups = fixture_groups_file(fixture.root / "home")
+            data = cast(dict[str, object], json.loads(groups.read_text()))
+            pins = cast(dict[str, dict[str, object]], data["paused_profile_pins"])
+            pins[member.id]["registry_host"] = "registry-fixture"
+            _ = groups.write_text(json.dumps(data))
+            marker = replace(marker, registry_host="registry-fixture")
+
+        def start(_identity: str, **_options: object) -> stop_resume.ClaudeUp:
+            self.assertEqual(moves.paused_profile_operation(member.id, "showrunners"), "")
+            self.assertNotEqual(registry.read_bytes(), before)
+            launch = member_launch.configured_launch(member.id)
+            self.assertEqual(launch.account.label, "claude2")
+            self.assertEqual(launch.arguments(), ["--model", "sonnet", "--effort", "medium"])
+            return stop_resume.ClaudeUp(member.current_session, "w1:p0", "claude2")
+
+        with (ExitStack() as stack,
+              patch.object(accounts, "run_profile_on_registry_host", side_effect=AssertionError("Resume contacted a peer.")),
+              patch.object(stop_resume, "member_machine", return_value=remote.local_machine()),
+              patch.object(shutdown, "unit_machine_is_local", return_value=True),
+              patch.object(herdr, "reboot_lock", side_effect=ExitStack),
+              patch.object(shutdown, "_paused_resume_needs_message", return_value=False),
+              patch.object(stop_resume, "resume", side_effect=start) as resume,
+              patch.object(quota_state, "no_worker_mode", return_value=False),
+              patch.object(shutdown, "_message", return_value={"kind": "accepted"}),
+              patch.object(shutdown_record, "remove_started"), redirect_stdout(io.StringIO()),
+              redirect_stderr(io.StringIO()) as errors):
+            if alternate_registry:
+                _ = cast(object, stack.enter_context(patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(other_registry)})))
+            if alternate_registry or legacy_group or remote_receipt:
+                self.assertEqual(shutdown.main(["resume", member.name]), 1, errors.getvalue())
+                resume.assert_not_called()
+                self.assertIn(moves.PAUSED_PROFILE_PUBLICATION_PENDING, errors.getvalue())
+                self.assertEqual(staff.by_id(member.id), member_with_pause)
+                self.assertEqual(registry.read_bytes(), before)
+                self.assertEqual(other_registry.read_bytes(), before)
+                self.assertEqual(moves.paused_profile_publication(member.id, "showrunners"), marker)
+                return
+            self.assertEqual(shutdown.main(["resume", member.name]), 0, errors.getvalue())
+            self.assertEqual(other_registry.read_bytes(), before)
+        resume.assert_called_once()
+        current = staff.by_id(member.id)
+        assert current is not None
+        self.assertIsInstance(current.paused, staff.Active)
+
+    def test_queued_profile_waits_when_quota_drops_at_the_launch_check(self) -> None:
+        from datetime import datetime, timezone
+
+        from scripts.accounts import accounts, moves, next_moves, role_map
+        from scripts.accounts.test_moves import ProfileWorkerGroupTests
+        from scripts.agents.test_set_model import set_fixture_test_route
+
+        fixture = self.private_pane_move()
+        worker = fixture.worker("i1716-fixture-queued-launch-check")
+        fixture.dispatch(worker, status="active")
+        registry = ProfileWorkerGroupTests.profile_registry(fixture, "claude")
+        fixture.account_home("claude2").mkdir(exist_ok=True)
+        now = datetime.now(timezone.utc)
+        _ = staff.set_home(worker.id, staff.SessionHome(fixture.account_home("claude1")))
+        choice = accounts.PickReason("claude2", accounts.NoWindow(), accounts.NoWindow(), "ready", has_room=True)
+        entry = next_moves.ProfileNextMove("queued-quota-fixture", registry, moves.ProfileMoveScope("worker", worker.id),
+            moves.ProfileMoveTarget("opus", "medium", "claude2"), "claude", next_moves.TargetReset(now), now)
+        set_fixture_test_route(fixture.root / "home", claude="claude2")
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(showrunners="claude2"), "codex2",
+                                  test=role_map.TestAccounts(claude="claude2"))
+        refusal = accounts.MoveRefused("claude2 is out of usage", quota=True)
+
+        def run_local(request: next_moves.ProfileNextMove) -> subprocess.CompletedProcess[str]:
+            command = ["run-queued-profile", request.controller_request]
+            with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+                status = accounts.main(command)
+            return subprocess.CompletedProcess(command, status, output.getvalue(), errors.getvalue())
+
+        with (patch.object(next_moves, "next_moves_file", return_value=fixture.root / "next_moves.json"),
+              patch.object(accounts, "read_authoritative_role_map", return_value=routes),
+              patch.object(accounts, "_profile_reset_usage_ready", return_value=True),
+              patch.object(accounts, "profile_account_capacity",
+                           return_value=accounts.ProfileAccountCapacity("claude2", (choice,))),
+              patch.object(accounts, "check_move_target", return_value=refusal) as launch_check,
+              patch.object(accounts, "_run_queued_profile_move", side_effect=run_local),
+              patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), moves.PROFILE_PILOT_REGISTRY_ENV: str(registry)})):
+            next_moves.add_profile_next_move(entry)
+            self.assertEqual(accounts.run_queued_profile_moves(now), ["worker: claude2 is out of usage"])
+            launch_check.assert_called_once()
+            self.assertEqual(next_moves.read_profile_next_moves(), (replace(entry, reason=refusal.reason),))
+            self.assertIsNone(moves.profile_submission_for_request(entry.controller_request))
 
 
 class ProductionResumeTests(StaffTestCase):

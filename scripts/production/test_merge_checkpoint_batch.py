@@ -20,7 +20,7 @@ from unittest.mock import Mock, call, patch
 
 from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT_FLAG, OutsideDailyLimit, command_daily_limit
 from scripts.build_queue.admission_records import ItemRecord
-from scripts.production import change_review, checkpoint_gate, land_queue, land_runs, merge_bisect, merge_checkpoint, merge_group_record, merge_records, staff, the_list
+from scripts.production import change_review, checkpoint_gate, delivery_store, land_queue, land_runs, merge_bisect, merge_checkpoint, merge_group_record, merge_records, staff, the_list
 from scripts.production.change_review_test_support import fixture_list_items, registered_fixture_image
 from scripts.production.production_doc import ProductionDocument, read_production
 from scripts.production.staff_test_support import fixture_member, recorded_showrunner, unit_membership
@@ -383,6 +383,22 @@ print("still waiting for memory: src/alpha.txt", file=sys.stderr, flush=True)
                     self.assertIn(f"{beta_review} has no `## To review` section", result.stdout)
                     self.assertEqual(result.stdout.count("main did not move"), 2, result.stdout)
                     continue
+                if outcome == "second directory sync fails":
+                    # List 2467 rule 1 (astra P1-6): rows of an unconfirmed list write can lack their item links,
+                    # so the run fails. The merges are on main, and the next merge run binds the rows.
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    _ = self.assert_landed(start, [first, second])
+                    self.assertIn(f"change review: failed — {beta_review}: durability unconfirmed", result.stdout)
+                    self.assertIn("fixture directory sync failed", result.stdout)
+                    self.assertNotIn(f"{beta_review} not written", result.stdout)
+                    lines = [line for line in result.stdout.splitlines() if "row(s) added to" in line]
+                    self.assertEqual(len(lines), 2, result.stdout)
+                    for path, change in ((review, "Alpha changes"), (beta_review, "Beta changes")):
+                        self.assertTrue(any(f"1 row(s) added to {path}; | C1 | {change} |" in line for line in lines), lines)
+                    for unit in ("alpha", "beta"):
+                        self.assertIn(f"send {unit}: phase 2 (", result.stdout)
+                    self.assertEqual(result.stdout.count("nothing to resend: the merge is on main"), 2, result.stdout)
+                    continue
                 if push_failed:
                     self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                     self.assertEqual(self.showrunner_state(), showrunner)
@@ -434,19 +450,34 @@ print("still waiting for memory: src/alpha.txt", file=sys.stderr, flush=True)
                         self.assertIn(f" · {merges[1][:9]} |", beta_review.read_text(), result.stdout + result.stderr)
                     self.assertIn("alpha phase 2", self.log.read_text())
                     self.assertIn("beta phase 2", beta_log.read_text())
-                    if outcome == "second directory sync fails":
-                        self.assertIn(f"change review: warning — {beta_review}: durability unconfirmed", result.stdout)
-                        self.assertIn("fixture directory sync failed", result.stdout)
-                        self.assertNotIn(f"{beta_review} not written", result.stdout)
-                    if outcome in ("separate lists", "second directory sync fails"):
+                    if outcome == "separate lists":
                         lines = [line for line in result.stdout.splitlines() if "row(s) added to" in line]
                         self.assertEqual(len(lines), 2, result.stdout)
                         for path, change in ((review, "Alpha changes"), (beta_review, "Beta changes")):
                             self.assertTrue(any(f"1 row(s) added to {path}; | C1 | {change} |" in line
                                                 for line in lines), lines)
 
+    def stub_checkout_messages(self) -> None:
+        common = Path(self.git("rev-parse", "--path-format=absolute", "--git-common-dir"))
+        lock_path = common / "main-push.lock"
+        lock_probe = f'''
+import fcntl
+from pathlib import Path
+with Path({str(lock_path)!r}).open("a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+'''
+        registry = self.bin / "showrunners.py"
+        self.executable(registry, "#!/usr/bin/env python3\nimport sys\n"
+                        + lock_probe
+                        + "assert sys.argv[1:] == ['address', 'example']\n"
+                        + "print('session:fake-showrunner')\n")
+        self.env["MERGE_CHECKPOINT_SHOWRUNNERS"] = str(registry)
+        self.executable(self.bin / "send.py", STUB + lock_probe)
+        self.env["MERGE_CHECKPOINT_SEND"] = str(self.bin / "send.py")
+
     def test_checkout_moves_wait_for_review_publication(self) -> None:
         for use_installed_code in self.batch_cases((True, False)):
+            self.stub_checkout_messages()
             with self.subTest(use_installed_code=use_installed_code), patch.dict(os.environ, self.env, clear=True):
                 self.production_doc()
                 production = merge_checkpoint.open_gate_checkout(read_production("example"))
@@ -490,6 +521,7 @@ print("still waiting for memory: src/alpha.txt", file=sys.stderr, flush=True)
                     move.result(timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual(observations, [(True, start)])
                 self.assertEqual(self.git("rev-parse", "HEAD"), tip)
+                self.assertEqual(self.events("send.py"), [])
 
     def test_failed_review_publication_leaves_the_git_batch_pending(self) -> None:
         for outcome in self.batch_cases(("deadline", "git stop")):
@@ -546,6 +578,8 @@ with open(sys.argv[1], "a") as lock:
                           else "publication exited 23")
                 report = f"change review: failed — {review}: {reason}"
                 self.assertIn(report, failed.stdout)
+                self.assertIn(f"{reason}; {merge_checkpoint.PUBLICATION_RETRY}", failed.stdout)
+                self.assertNotIn("resend the checkpoint", failed.stdout)
                 self.assertLess(failed.stdout.index("publisher output"), failed.stdout.index(report))
                 self.assert_entries_added(review, *self.git("rev-list", "--first-parent", "-n", "2", "HEAD").split())
                 completed = self.checkout / self.git("rev-parse", "--git-path", "checkpoint-completed")
@@ -566,35 +600,87 @@ with open(sys.argv[1], "a") as lock:
                 _ = self.assert_landed(start, [first, second])
                 self.assertEqual([row["Change"] for row in change_review.pending(review)], ["Alpha changes", "Beta changes"])
 
+    def test_a_publication_deadline_after_this_runs_merges_does_not_fail_the_batch(self) -> None:
+        """List 2607 harden (sdlc 12-11): a slow scan record save past the deadline keeps the merge run green."""
+        for _ in self.batch_cases((None,)):
+            self.push = "git"
+            self.promotions = str(self.promote)
+            review = Path(self.env["HOME"]) / "rust/hanadocs/change-review/change-review - example.md"
+            self.production_doc(change_review=review)
+            start = self.git("rev-parse", "HEAD")
+            first = self.checkpoint(subject="checkpoint(alpha): batch change\n\n"
+                                    + "Change-Review: Alpha changes | Open alpha | Result | image 012345abcdef")
+            second = self.beta_checkpoint("src/beta.txt", "beta change\n", visible=True)
+            batch = [self.batch_line("alpha", "2", first), self.batch_line("beta", "2", second)]
+            code = self.root / "publisher"
+            config = Path(self.env["CONF_DIR"]) / "merge_checkpoint.conf"
+            _ = config.write_text("# whole: 1..\nreview_publication_timeout_seconds=2\n")
+            # The publisher has the merges of this run on the lists, then its save of older merges is slow.
+            self.write(code, "scripts/production/merge_checkpoint.py", f"""\
+import signal
+import sys
+
+assert sys.stdin.read()
+print("change review: ok — {merge_checkpoint.OWN_MERGES_PUBLISHED}", flush=True)
+signal.pause()
+""")
+            with patch.object(code_pin, "CODE_ROOT", code):
+                landed = self.land_batch(batch)
+            config.unlink()
+            self.assertEqual(landed.returncode, 0, landed.stdout + landed.stderr)
+            self.assertIn("change review: warning — publication passed its 2-second deadline after the merges of this "
+                          + "run were published; the next merge run reads the older merges", landed.stdout)
+            self.assertNotIn("change review: failed", landed.stdout)
+            _ = self.assert_landed(start, [first, second])
+
     def test_rerun_resumes_promotion_of_merged_items_before_new_items_land(self) -> None:
-        self.promotions = str(self.promote) + " — live checkout"
-        self.production_doc()
-        start = self.git("rev-parse", "HEAD")
-        marker = self.root / "reject-main"
-        _ = marker.touch()
-        self.executable(self.origin / "hooks/pre-receive", "#!/bin/sh\nwhile read old new ref; do\n"
-                        + f'  if [ "$ref" = "refs/heads/main" ] && [ -e "{marker}" ]; then exit 1; fi\n'
-                        + "done\nexit 0\n")
-        first = self.checkpoint(content="alpha batch change\n")
-        second = self.beta_checkpoint("src/beta.txt", "beta batch change\n")
-        lines = [self.batch_line("alpha", "2", first), self.batch_line("beta", "2", second)]
-        failed = self.land_batch(lines)
-        self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
-        self.assertIn("promote: failed", failed.stdout)
-        self.assertFalse(self.batch_record().exists())
-        pushed = self.git("rev-parse", "production", cwd=self.origin)
-        self.assertEqual(self.git("rev-parse", "main", cwd=self.origin), start)
-        marker.unlink()
-        third = self.checkpoint("src/third.txt", "later alpha change\n")
-        rerun = self.land_batch([*lines, self.batch_line("alpha", "3", third)])
-        self.assertEqual(rerun.returncode, 0, rerun.stdout + rerun.stderr)
-        self.assertNotIn("resume it alone with the single command", rerun.stdout)
-        self.assertEqual(rerun.stdout.count(f"already pushed at {pushed}"), 2)
-        tip = self.git("rev-parse", "production", cwd=self.origin)
-        self.assertEqual(self.git("rev-parse", "main", cwd=self.origin), tip)
-        self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.promote), tip)
-        self.assertEqual(self.git("rev-parse", "HEAD^1"), pushed)
-        self.assertEqual(self.git("rev-parse", "HEAD^2"), third)
+        for dirty in self.batch_cases((False, True)):
+            with self.subTest(dirty=dirty):
+                self.stub_checkout_messages()
+                self.promotions = str(self.promote) + " — live checkout"
+                self.production_doc()
+                start = self.git("rev-parse", "HEAD")
+                marker = self.root / "reject-main"
+                _ = marker.touch()
+                self.executable(self.origin / "hooks/pre-receive", "#!/bin/sh\nwhile read old new ref; do\n"
+                                + f'  if [ "$ref" = "refs/heads/main" ] && [ -e "{marker}" ]; then exit 1; fi\n'
+                                + "done\nexit 0\n")
+                first = self.checkpoint(content="alpha batch change\n")
+                second = self.beta_checkpoint("src/beta.txt", "beta batch change\n")
+                lines = [self.batch_line("alpha", "2", first), self.batch_line("beta", "2", second)]
+                failed = self.land_batch(lines)
+                self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
+                self.assertIn("promote: failed", failed.stdout)
+                self.assertFalse(self.batch_record().exists())
+                pushed = self.git("rev-parse", "production", cwd=self.origin)
+                self.assertEqual(self.git("rev-parse", "main", cwd=self.origin), start)
+                marker.unlink()
+                if dirty:
+                    self.write(self.checkout, "operator.txt", "Keep this draft\n")
+                before_rerun = self.showrunner_state()
+                third = self.checkpoint("src/third.txt", "later alpha change\n")
+                rerun = self.land_batch([*lines, self.batch_line("alpha", "3", third)])
+                self.assertEqual(rerun.returncode, 0, rerun.stdout + rerun.stderr)
+                self.assertNotIn("resume it alone with the single command", rerun.stdout)
+                self.assertEqual(rerun.stdout.count(f"already pushed at {pushed}"), 2)
+                tip = self.git("rev-parse", "production", cwd=self.origin)
+                self.assertEqual(self.git("rev-parse", "main", cwd=self.origin), tip)
+                self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.promote), tip)
+                self.assertEqual(self.git("rev-parse", f"{tip}^1"), pushed)
+                self.assertEqual(self.git("rev-parse", f"{tip}^2"), third)
+                if dirty:
+                    self.assertEqual(self.showrunner_state(), before_rerun)
+                    kept = "showrunner checkout: kept — the checkout has local changes"
+                    self.assertEqual(rerun.stdout.splitlines().count(kept), 2)
+                    message = (f"showrunner checkout {self.checkout} kept at {pushed[:7]} "
+                               f"(the merged tip is {pushed[:7]}): "
+                               "the checkout has local changes. Clear the cause; the next merge moves it.")
+                    self.assertEqual(self.events("send.py"), [
+                        ["--to", "session:fake-showrunner", "--from", "example", "--text", message, "--timeout", "10"],
+                    ])
+                else:
+                    self.assertEqual(self.git("rev-parse", "HEAD^1"), pushed)
+                    self.assertEqual(self.git("rev-parse", "HEAD^2"), third)
 
     def merged_rows_with_failed_promotion(self) -> list[str]:
         """Two rows that are merged and pushed, with the main promotion refused once."""
@@ -1048,20 +1134,58 @@ raise SystemExit(1)
         self.assertEqual(self.git("rev-parse", "production^2", cwd=self.origin), commit)
 
     def test_docs_only_batch_pushes_without_tests(self) -> None:
+        self.production_doc(merge_tests_line="- **Merge tests:** `missing-checkpoint-gate`")
         alpha = self.checkpoint("docs/plans/alpha.md", "# Plan\n")
-        beta = self.beta_checkpoint("docs/as-built/beta.md", "# As built\n")
+        beta = self.beta_checkpoint("doc/README.md", "# As built\n")
         main = self.push_main_change("scripts/main.py", "VALUE = 1\n")
         rows = [self.batch_line("alpha", "2", alpha), self.batch_line("beta", "2", beta)]
 
         result = self.land_batch(rows)
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(result.stdout.count("test: skipped — docs-only (2 Markdown paths no test names)"), 1)
+        self.assertEqual(result.stdout.count("test: skipped — docs-only (2 Markdown files)"), 1)
         self.assertEqual(self.events("checkpoint-test"), [])
         tip = self.git("rev-parse", "production", cwd=self.origin)
         for commit in (alpha, beta, main):
             self.assertEqual(self.git("merge-base", commit, tip), commit)
         self.assertFalse(self.batch_record().exists())
+
+    def test_a_missing_batch_test_program_records_a_failure_for_each_row(self) -> None:
+        self.production_doc(merge_tests_line="- **Merge tests:** `missing-checkpoint-gate`")
+        published = self.git("rev-parse", "production", cwd=self.origin)
+        alpha = self.checkpoint()
+        beta = self.beta_checkpoint("src/beta.txt", "Beta change\n")
+
+        result = self.land_batch([self.batch_line("alpha", "2", alpha), self.batch_line("beta", "2", beta)])
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("test: failed — Merge tests entry `missing-checkpoint-gate`", result.stdout)
+        self.assertIn("send alpha:", result.stdout)
+        self.assertIn("send beta:", result.stdout)
+        with patch.dict("os.environ", self.env):
+            records = land_runs.last_results()
+        for checkpoint in (alpha, beta):
+            record = records[checkpoint]
+            self.assertEqual((record["landed"], record["step"], record["state"]), (False, "test", "failed"))
+            self.assertIn("missing-checkpoint-gate", record["detail"])
+        self.assertFalse(self.batch_record().exists())
+        self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), published)
+
+    def test_as_built_batch_with_a_markdown_symlink_runs_no_tests(self) -> None:
+        path = "docs/as-built/alpha.md"
+        link = self.unit / path
+        link.parent.mkdir(parents=True)
+        link.symlink_to("../../README.md")
+        _ = self.git("add", path, cwd=self.unit)
+        _ = self.git("commit", "-m", "docs(alpha): as-built", cwd=self.unit)
+        alpha = self.git("rev-parse", "HEAD", cwd=self.unit)
+        _ = self.git("push", "origin", "alpha-branch", cwd=self.unit)
+
+        result = self.land_batch([self.batch_line("alpha", "2", alpha, "--as-built")])
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.events("checkpoint-test"), [])
+        self.assertIn("test: ok — shrink and as-built have no package tests", result.stdout)
 
     def test_a_stale_batch_with_a_pruned_checkpoint_allows_new_rows(self) -> None:
         tree = self.git("rev-parse", "HEAD^{tree}")
@@ -1462,6 +1586,8 @@ raise SystemExit(1)
         self.assertTrue(origin_stalled)
         self.assertEqual(stopped.returncode, 1, stopped.stdout + stopped.stderr)
         self.assertIn("batch: stopped — the batch run was stopped", stopped.stdout)
+        self.assertIn("the batch run was stopped; the row waits in the line; send nothing", stopped.stdout)
+        self.assertNotIn("send this checkpoint again", stopped.stdout)
         self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), start)
         self.assertFalse(self.batch_record().exists())
 
@@ -1652,8 +1778,7 @@ if "--validate-only" in args:
     def test_a_live_publisher_holds_the_merge_lock_after_the_batch_dies(self) -> None:
         self.push = "validate_and_push"
         start, alpha, beta, rows = self.interrupted_batch()
-        fixture_list_items(self.env, 2)
-        rows = [f"{line} --list-item L{number}" for number, line in enumerate(rows, 1)]
+        rows = [f"{line} --list-item L1" for line in rows]
         self.env["GATE_STATE_DIR"] = str(self.root / "gate-state")
         with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
             for label, line in zip(("alpha 2", "beta 2"), rows, strict=True):
@@ -1710,7 +1835,9 @@ if "--validate-only" in args:
 
         self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), green)
         self.assertEqual(self.git("rev-parse", "HEAD"), start)
-        result = self.invoke(["--production", "example", "--batch", str(batch)])
+        # The recovered group reloads its code with exec, so it runs in its own process.
+        result = subprocess.run(command, cwd=self.checkout, env=self.env, capture_output=True, text=True,
+                                check=False, timeout=TEST_HANG_GUARD_SECS)
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
@@ -1743,7 +1870,7 @@ if "--validate-only" in args:
                 def test_then_move_main(
                         reference: merge_checkpoint.MergeRequest, paths: tuple[str, ...],
                         requests: Iterable[merge_checkpoint.MergeRequest],
-                        paths_for_row: Callable[[merge_checkpoint.MergeRequest], tuple[str, ...]],
+                        paths_for_row: Callable[[merge_checkpoint.MergeRequest], tuple[str, ...] | None],
                         log: Path, rollback: merge_checkpoint.BatchGateRun,
                 ) -> str:
                     result = test(reference, paths, requests, paths_for_row, log, rollback)
@@ -1814,13 +1941,15 @@ if "--validate-only" in args:
                 self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), pushed)
 
     def test_retained_batch_with_a_docs_first_row_reports_a_red_retest_for_all_rows(self) -> None:
-        for kind, path in self.batch_cases((("--shrink", "docs/plans/alpha.md"),
+        for kind, path in self.batch_cases((("", "doc/README.md"),
+                                            ("--shrink", "docs/plans/alpha.md"),
                                             ("--as-built", "docs/as-built/alpha.md"))):
             with self.subTest(kind=kind):
                 start = self.git("rev-parse", "HEAD")
                 alpha = self.checkpoint(path, "Phase 2 is complete\n")
                 beta = self.beta_checkpoint("src/beta.txt", "beta change\n")
-                rows = [self.batch_line("alpha", "2", alpha, kind), self.batch_line("beta", "2", beta)]
+                flags = (kind,) if kind else ()
+                rows = [self.batch_line("alpha", "2", alpha, *flags), self.batch_line("beta", "2", beta)]
                 with (patch.object(merge_checkpoint, "publish_checkpoint", side_effect=KeyboardInterrupt),
                       self.assertRaises(KeyboardInterrupt)):
                     _ = self.land_batch(rows)
@@ -1906,8 +2035,14 @@ raise SystemExit(1)
         _ = self.assert_landed(start, [beta])
 
     def test_batch_publication_keeps_showrunner_work_added_during_tests(self) -> None:
-        for edit in self.batch_cases(("dirty files", "diverged tip")):
-            with self.subTest(edit=edit):
+        cases = (("dirty files", False), ("diverged tip", False), ("dirty files", True))
+        for edit, send_fails in self.batch_cases(cases):
+            with self.subTest(edit=edit, send_fails=send_fails):
+                self.stub_checkout_messages()
+                if send_fails:
+                    sender = self.bin / "send.py"
+                    self.executable(sender, sender.read_text() + 'print("fixture send failed", file=sys.stderr)\n'
+                                    + 'raise SystemExit(1)\n')
                 self.push = "validate_and_push"
                 self.production_doc()
                 start = self.git("rev-parse", "HEAD")
@@ -1958,6 +2093,16 @@ subprocess.run(["git", "commit", "-am", "Format alpha"], check=True, timeout=TES
                 self.assertEqual(self.git("rev-parse", "production^", cwd=self.origin), tested_tip)
                 self.assertEqual(self.git("show", "production:src/formatter-trigger.txt", cwd=self.origin), "formatted")
                 self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.gate_checkout), published)
+                reason = ("the checkout has local changes" if edit == "dirty files"
+                          else f"the checkout cannot fast-forward to {published}")
+                message = (f"showrunner checkout {self.checkout} kept at {expected_checkout.head[:7]} "
+                           f"(the merged tip is {published[:7]}): {reason}. Clear the cause; the next merge moves it.")
+                self.assertEqual(self.events("send.py"), [
+                    ["--to", "session:fake-showrunner", "--from", "example", "--text", message, "--timeout", "10"],
+                ])
+                errors = [line for line in result.stdout.splitlines() if line.startswith("showrunner checkout message:")]
+                self.assertEqual(errors, ["showrunner checkout message: send.py: stderr: fixture send failed"]
+                                 if send_fails else [])
 
     def test_a_branch_switch_during_validation_preserves_the_showrunner_checkout(self) -> None:
         for switch in self.batch_cases(("-c operator", "--detach")):
@@ -2321,7 +2466,8 @@ class GroupBatchFixture(MergeCheckpointFixture):
         self.production_doc(merge_tests_line=f"- **Merge tests:** `{GROUP_GATE}`", change_review=self.review)
 
     def row(self, unit: str, number: int, *, path: str = "", content: str = "Change\n",
-            ancestor: GroupRow | None = None, additional_item: int | None = None, names_item: bool = True) -> GroupRow:
+            ancestor: GroupRow | None = None, additional_item: int | None = None, names_item: bool = True,
+            review_line: bool = True, subject: str = "", review_text: str = "") -> GroupRow:
         path = path or f"src/{unit}-part.txt"
         fixture_list_items(self.env, number)
         image = registered_fixture_image(Path(self.env["REVIEW_LINKS_ROOT"]), "012345abcdef")
@@ -2341,8 +2487,9 @@ class GroupBatchFixture(MergeCheckpointFixture):
         _ = self.git("add", "--", path, cwd=folder)
         item = f"L{number}"
         trailer = f"Change-Review-Item: {item}\n" if names_item else ""
-        message = (f"Change {unit}\n\n{trailer}"
-                   f"Change-Review: Change {unit} | Open the change | The change appears | image {image}")
+        review = review_text.replace("{image}", image) or (
+            f"Change-Review: Change {unit} | Open the change | The change appears | image {image}")
+        message = f"{subject or f'Change {unit}'}\n\n{trailer}{review if review_line else ''}".rstrip()
         _ = self.git("commit", "-m", message, cwd=folder, fixture_trailer=False)
         if additional_item is not None:
             fixture_list_items(self.env, additional_item)
@@ -2357,11 +2504,11 @@ class GroupBatchFixture(MergeCheckpointFixture):
         return row
 
     def batch(self, *rows: GroupRow, scratch: Path | None = None,
-              approve: bool = True) -> subprocess.CompletedProcess[str]:
+              approve: bool = True, phase: str = "2") -> subprocess.CompletedProcess[str]:
         if approve:
-            self.queue_rows(*(row for row in rows if row.commit not in self.queued_commits))
+            self.queue_rows(*(row for row in rows if row.commit not in self.queued_commits), phase=phase)
         path = self.root / "group-batch.txt"
-        lines = [shlex.join((row.unit, "2", row.commit, "--started", STARTED, "--review-trial", TRIAL,
+        lines = [shlex.join((row.unit, phase, row.commit, "--started", STARTED, "--review-trial", TRIAL,
                              "--list-item", row.item, "--delivers", f"Delivers List {row.item[1:]}." if row.names_item else "Change code.",
                              "--scratch", str(scratch or self.state))) for row in rows]
         _ = path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -2369,13 +2516,16 @@ class GroupBatchFixture(MergeCheckpointFixture):
         self.last_batch_output = result.stdout + result.stderr
         return result
 
-    def queue_rows(self, *rows: GroupRow, approved_by: str | None = "fixture-producer") -> None:
+    def queue_rows(self, *rows: GroupRow, approved_by: str | None = "fixture-producer",
+                   delivers: str | None = None, phase: str = "2") -> None:
+        # The queued line matches the line that batch() sends, so a resend changes no input (List 2467 rule D).
         with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
             for row in rows:
-                invocation = shlex.join((row.unit, "2", row.commit, "--started", STARTED, "--review-trial", TRIAL,
-                                         "--list-item", row.item, "--delivers", DELIVERS if row.names_item else "Change code.",
+                words = delivers or f"Delivers List {row.item[1:]}."
+                invocation = shlex.join((row.unit, phase, row.commit, "--started", STARTED, "--review-trial", TRIAL,
+                                         "--list-item", row.item, "--delivers", words if row.names_item else "Change code.",
                                          "--scratch", str(self.state)))
-                land_queue.add(f"{row.unit} 2", invocation=invocation, destination="example", branch="production",
+                land_queue.add(f"{row.unit} {phase}", invocation=invocation, destination="example", branch="production",
                                policy="all", approved_by=approved_by)
                 self.queued_commits.add(row.commit)
 
@@ -2439,6 +2589,47 @@ class GroupBatchFixture(MergeCheckpointFixture):
 
 @final
 class MergeGroupBatchTests(GroupBatchFixture):
+    def test_next_group_publishes_rows_after_a_review_scan_failure(self) -> None:
+        alpha = self.row("alpha", 1)
+        with (self.gate(lambda _: self.red()),
+              patch.object(merge_checkpoint, "_run_review_publisher",
+                           return_value="publication exceeded its 120-second deadline") as publisher):
+            first = self.batch(alpha)
+
+        self.assertEqual(first.returncode, 0, self.last_batch_output)
+        publisher.assert_called_once()
+        notices = [line for line in first.stdout.splitlines() if line.startswith("change review: deferred")]
+        self.assertEqual(notices, [f"change review: deferred — {self.review}: publication exceeded its 120-second deadline. "
+                                   + "The next scan for this branch adds the remaining rows."])
+        done = self.group()
+        self.assertIs(done.step, merge_group_record.Step.DONE)
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED)
+        self.assertEqual(done.members[0].published_tip, self.origin_tip())
+        self.assertNotIn("Change alpha", [row["Change"] for row in change_review.pending(self.review)])
+        beta = self.row("beta", 2)
+
+        with self.gate(lambda _: self.red()):
+            second = self.batch(beta)
+
+        self.assertEqual(second.returncode, 0, self.last_batch_output)
+        self.assertNotEqual(done.members[0].published_tip, self.origin_tip())
+        self.assertCountEqual([row["Change"] for row in change_review.pending(self.review)], ["Change alpha", "Change beta"])
+        self.assert_group_entries(alpha, beta)
+
+    def test_group_member_saves_the_explicit_list_item_from_the_queue(self) -> None:
+        alpha = self.row("alpha", 2467, names_item=False)
+        beta = self.row("beta", 2468)
+        self.queue_rows(alpha, beta, delivers="Delivers the checkpoint work.")
+
+        with self.gate(lambda _: self.red()):
+            result = self.batch(beta, approve=False)
+
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        self.assert_group_entries(alpha, beta)
+        with patch.dict(os.environ, {"UNIT_HISTORY_DIR": self.env["UNIT_HISTORY_DIR"]}):
+            records = delivery_store.records()
+        self.assertEqual({record.item for record in records if record.source == alpha.commit}, {alpha.item})
+
     def test_pre_group_resume_refuses_to_run_without_a_claim(self) -> None:
         alpha = self.row("alpha", 1)
         line = shlex.join((alpha.unit, "2", alpha.commit, "--started", STARTED, "--review-trial", TRIAL,
@@ -2472,18 +2663,48 @@ class MergeGroupBatchTests(GroupBatchFixture):
                          [(alpha.commit, alpha.item), (beta.commit, beta.item)])
         self.assert_group_entries(alpha, beta)
 
+    def test_direct_batch_lands_the_other_rows_after_returning_a_bad_review_trial(self) -> None:
+        alpha, beta, delta = self.row("alpha", 1), self.row("beta", 2), self.row("delta", 3)
+        self.queue_rows(alpha, beta, delta)
+        bad_trial = "review trial: none (docs only, director-written)"
+        with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}), land_queue.edited() as rows:
+            saved_beta = rows[1]
+            self.assertEqual(saved_beta["commits"], [beta.commit])
+            invocation = saved_beta.get("invocation", "")
+            saved_beta["invocation"] = invocation.replace(shlex.quote(TRIAL), shlex.quote(bad_trial))
+
+        with self.gate(lambda _: self.red()):
+            result = self.batch(alpha, beta, delta, approve=False)
+
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        self.assertIn(f"send beta: phase 2 ({beta.commit[:12]}): --review-trial must read:", result.stderr)
+        tested, = self.gates
+        self.assertEqual(tested.present, frozenset({"alpha", "delta"}))
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, delta=merge_bisect.Outcome.MERGED)
+        self.assert_group_entries(alpha, delta)
+
     def test_direct_batch_claim_skips_invalid_invocations_and_lists_the_reasons(self) -> None:
         alpha, beta = self.row("alpha", 1), self.row("beta", 2)
+        bad_rows = (
+            ("bad unit", "alpha/typo", "example", "production"),
+            ("bad destination", alpha.unit, "no-such-production", "production"),
+            ("bad branch", alpha.unit, "example", "no-such-branch"),
+        )
+
+        def invocation(unit: str) -> str:
+            return shlex.join((unit, "2", alpha.commit, "--started", STARTED, "--review-trial", TRIAL,
+                               "--delivers", DELIVERS, "--list-item", alpha.item))
+
         with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
-            for label, unit, destination, branch in (
-                ("bad unit", "alpha/typo", "example", "production"),
-                ("bad destination", alpha.unit, "no-such-production", "production"),
-                ("bad branch", alpha.unit, "example", "no-such-branch"),
-            ):
-                invocation = shlex.join((unit, "2", alpha.commit, "--started", STARTED, "--review-trial", TRIAL,
-                                         "--delivers", DELIVERS, "--list-item", alpha.item))
-                land_queue.add(label, invocation=invocation, destination=destination, branch=branch, policy="all",
-                               approved_by="fixture-producer")
+            # Add resolves the items of a row, so it refuses an invalid row at once (List 2467 one source).
+            with self.assertRaisesRegex(land_queue.Refusal, "alpha/typo"):
+                land_queue.add("bad unit", invocation=invocation("alpha/typo"), destination="example",
+                               branch="production", policy="all", approved_by="fixture-producer")
+            # A row saved before that check, or one whose production changed later, can still reach the claim.
+            with patch.object(land_queue, "_resolve_row_items", return_value=()):
+                for label, unit, destination, branch in bad_rows:
+                    land_queue.add(label, invocation=invocation(unit), destination=destination, branch=branch,
+                                   policy="all", approved_by="fixture-producer")
         self.queue_rows(beta)
 
         with self.gate(lambda _: self.red()):
@@ -2499,8 +2720,10 @@ class MergeGroupBatchTests(GroupBatchFixture):
 
     def test_direct_batch_keeps_a_legacy_row_without_a_saved_request_id(self) -> None:
         alpha = self.row("alpha", 1)
+        # The saved line matches the line the batch submits: a started group takes no changed merge message.
         line = shlex.join((alpha.unit, "2", alpha.commit, "--started", STARTED, "--review-trial", TRIAL,
-                           "--list-item", alpha.item, "--delivers", DELIVERS, "--scratch", str(self.state)))
+                           "--list-item", alpha.item, "--delivers", f"Delivers List {alpha.item[1:]}.",
+                           "--scratch", str(self.state)))
         path = self.root / "legacy-batch.txt"
         _ = path.write_text(line + "\n", encoding="utf-8")
         row = land_queue.BatchCommit(alpha.unit, "2", alpha.commit)
@@ -2549,21 +2772,10 @@ class MergeGroupBatchTests(GroupBatchFixture):
         self.assertEqual(results[beta.commit]["state"], "stopped")
         self.assertEqual(results[beta.commit].get("group_id"), group.group_id)
 
-    def test_direct_batch_requires_exact_queue_approval_before_claim(self) -> None:
+    def test_direct_batch_claims_rows_with_no_go(self) -> None:
+        # nate, Dec 11 (List 2467): no row waits for a producer go before its claim and test run.
         alpha, beta = self.row("alpha", 1), self.row("beta", 2)
         self.queue_rows(alpha, beta, approved_by=None)
-        with self.gate(lambda _: self.red()):
-            result = self.batch(alpha, beta, approve=False)
-        self.assertEqual(result.returncode, 1, self.last_batch_output)
-        refusal, = [line for line in result.stdout.splitlines() if "Unapproved checkpoints" in line]
-        for row in (alpha, beta):
-            self.assertIn(row.commit, refusal)
-        self.assertEqual(self.gates, [])
-        self.assertEqual(list((Path(self.env["GATE_STATE_DIR"]) / "groups").rglob("g-*.json")), [])
-
-        with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
-            for row in (alpha, beta):
-                land_queue.approve(f"{row.unit} 2", row.commit, "fixture-producer")
 
         def gate(_: GroupGateCall) -> tuple[int, str]:
             group = self.group()
@@ -2577,7 +2789,7 @@ class MergeGroupBatchTests(GroupBatchFixture):
             result = self.batch(alpha, beta, approve=False)
         self.assertEqual(result.returncode, 0, self.last_batch_output)
         self.assertEqual([(member.approved_by, member.approved_commit) for member in self.group().members],
-                         [("fixture-producer", row.commit) for row in (alpha, beta)])
+                         [("", "") for _ in (alpha, beta)])
 
     def test_missing_list_item_releases_an_unstarted_claim(self) -> None:
         alpha = self.row("alpha", 1)
@@ -2602,6 +2814,111 @@ class MergeGroupBatchTests(GroupBatchFixture):
             self.assertIsNone(land_queue.recover_group())
             land_queue.withdraw("alpha 2")
             self.assertEqual(land_queue.read_items(), [])
+
+    def test_a_legacy_row_without_items_returns_alone_and_the_rest_merge(self) -> None:
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2, names_item=False)
+        # Rows and a claim saved before List 2467 one source, with no items, as recovery finds them.
+        with (patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}),
+              patch.object(merge_checkpoint, "validate_queued_checkpoint", return_value=())):
+            for row in (alpha, beta):
+                invocation = shlex.join((row.unit, "2", row.commit, "--started", STARTED, "--review-trial", TRIAL,
+                                         "--delivers", f"Delivers the {row.unit} change.", "--scratch", str(self.state)))
+                land_queue.add(f"{row.unit} 2", invocation=invocation, destination="example", branch="production",
+                               policy="all", approved_by="fixture-producer")
+            claim = land_queue.claim_group()
+        assert claim is not None
+        unchecked = claim.group_id
+        self.assertEqual([member.row.unit for member in self.group().members], ["alpha", "beta"])
+
+        def run_group() -> int:
+            return land_queue.main(["run-group", unchecked])
+
+        with self.gate(lambda _: self.red()), patch.object(merge_checkpoint, "main", run_group):
+            _ = invoke_checkpoint([], self.env, self.checkout, self.root)
+
+        # Rule B: the row whose items are not clear returns alone; the other row merges.
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.SENT_BACK)
+        returned, = self.group().returns
+        self.assertEqual(returned.row.commit, beta.commit)
+        self.assertIn("names no List item", returned.detail)
+        self.assertTrue(self.gates)
+        self.assertTrue(all("beta" not in call.present for call in self.gates))
+
+    def test_a_row_with_no_review_line_returns_alone_and_the_rest_merge(self) -> None:
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2, review_line=False)
+        with self.gate(lambda _: self.red()):
+            _ = self.batch(alpha, beta)
+        # Rule B: a refused row input returns the row alone. It does not hold the group.
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.SENT_BACK)
+        returned, = self.group().returns
+        self.assertEqual(returned.row.commit, beta.commit)
+        self.assertIn(f"{beta.commit[:8]} Change beta: no Change-Review line", returned.detail)
+
+    def test_a_row_with_review_lines_on_a_merge_commit_returns_alone_and_the_rest_merge(self) -> None:
+        # astra round 2 P1-5 (List 2467): review lines on a merge commit are a row input fault, not a group hold.
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2)
+        _ = self.git("checkout", "-q", "-b", "beta-side", self.start, cwd=self.other)
+        self.write(self.other, "src/beta-side.txt", "Side change\n")
+        _ = self.git("add", "--", "src/beta-side.txt", cwd=self.other)
+        _ = self.git("commit", "-m", "Side change\n\nChange-Review-Item: L2\nChange-Review: none — fixture",
+                     cwd=self.other, fixture_trailer=False)
+        _ = self.git("checkout", "-q", "beta-branch", cwd=self.other)
+        _ = self.git("merge", "--no-ff", "beta-side", "-m",
+                     "Merge the side\n\nChange-Review-Item: L2\nChange-Review: Side | Open the side | It appears",
+                     cwd=self.other)
+        _ = self.git("push", "origin", "beta-branch", cwd=self.other)
+        beta = beta._replace(commit=self.git("rev-parse", "HEAD", cwd=self.other))
+        self.group_rows["beta"] = beta
+        with self.gate(lambda _: self.red()):
+            _ = self.batch(alpha, beta)
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.SENT_BACK)
+        returned, = self.group().returns
+        self.assertEqual(returned.row.commit, beta.commit)
+        self.assertIn("Make the merge again without the lines", returned.detail)
+
+    def test_a_held_ancestry_stop_of_one_row_returns_that_row_alone(self) -> None:
+        # astra round 3 P1-5 (List 2467 rule 2): a closing-ancestry refusal of one row does not hold the group.
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2)
+        original = merge_checkpoint.ancestry
+
+        def ancestry(request: merge_checkpoint.MergeRequest) -> bool:
+            if request.commit == beta.commit:
+                raise checkpoint_gate.Stop("ancestry", "held", f"unmerged commit {beta.commit[:12]}: Change beta",
+                                           "wait for it to merge, then resend the shrink")
+            return original(request)
+
+        with self.gate(lambda _: self.red()), patch.object(merge_checkpoint, "ancestry", side_effect=ancestry):
+            _ = self.batch(alpha, beta)
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.SENT_BACK)
+        returned, = self.group().returns
+        self.assertEqual(returned.row.commit, beta.commit)
+        self.assertIn(f"unmerged commit {beta.commit[:12]}", returned.detail)
+
+    def test_a_row_whose_list_item_and_trailer_differ_is_refused_at_add(self) -> None:
+        alpha = self.row("alpha", 1)
+        invocation = shlex.join((alpha.unit, "2", alpha.commit, "--started", STARTED, "--review-trial", TRIAL,
+                                 "--list-item", "L6", "--delivers", DELIVERS, "--scratch", str(self.state)))
+        with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+            with self.assertRaises(land_queue.Refusal) as refused:
+                land_queue.add("alpha 2", invocation=invocation, destination="example", branch="production",
+                               policy="all", approved_by="fixture-producer")
+            self.assertIsInstance(land_queue.read_items(), land_queue.NoLine)
+        self.assertIn(f"names {alpha.item}, but --list-item is L6", str(refused.exception))
+
+    def test_a_shrink_outside_its_scope_is_refused_at_add(self) -> None:
+        alpha = self.row("alpha", 1)
+        invocation = shlex.join((alpha.unit, "2", alpha.commit, "--shrink", "--started", STARTED,
+                                 "--review-trial", TRIAL, "--list-item", alpha.item, "--scratch", str(self.state)))
+        with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+            with self.assertRaises(land_queue.Refusal) as refused:
+                land_queue.add("alpha 2", invocation=invocation, destination="example", branch="production",
+                               policy="all", approved_by="fixture-producer")
+            self.assertIsInstance(land_queue.read_items(), land_queue.NoLine)
+        self.assertIn("shrink paths must be", str(refused.exception))
 
     def test_run_group_passes_the_claim_to_the_batch_runner(self) -> None:
         alpha = self.row("alpha", 1)
@@ -2705,6 +3022,34 @@ class MergeGroupBatchTests(GroupBatchFixture):
         self.assertTrue(any(run.purpose is merge_bisect.Purpose.SUBSET and run.base_commit == main
                             for run in current.evidence), self.last_batch_output)
 
+    def test_a_main_move_returns_a_row_that_no_longer_merges_before_any_gate(self) -> None:
+        # List 2467 (group 7, Dec 11): after each main move the group ran only a main check, which has no rows, so a row
+        # that no longer merged on main never went back. The move now checks each pending row and returns it at once.
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2, path="src/shared.txt", content="Beta\n")
+        delta = self.row("delta", 3)
+        # Main adds the file of beta during the first gate, so beta conflicts with the new main.
+        fixed = beta.path
+        self.extra_markers.add(fixed)
+        moved: list[str] = []
+
+        def gate(call: GroupGateCall) -> tuple[int, str]:
+            if not moved:
+                moved.append(self.push_main_change(fixed, "Main\n"))
+                return self.red(GROUP_X)
+            # On the new main the file of beta is the file of main, so the marker of beta shows in each gate.
+            return self.red(GROUP_X) if call.present - {fixed, "beta"} - {"alpha", "delta"} else self.red()
+
+        with self.gate(gate):
+            _ = self.batch(alpha, beta, delta)
+        main, = moved
+        group = self.group()
+        returned = next(entry for entry in group.returns if entry.row.commit == beta.commit)
+        self.assertEqual(returned.detail, f"Conflicts with main {main[:12]} by itself. Merge main into it and send a new tip.")
+        self.assertIn(f"Merge check on main move: {beta.commit} on ", Path(returned.log).read_text(encoding="utf-8"))
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.NEEDS_REBASE,
+                      delta=merge_bisect.Outcome.MERGED)
+
     def test_unrelated_legacy_batch_does_not_stop_green_group_parts(self) -> None:
         alpha = self.row("alpha", 1)
         beta = self.row("beta", 2)
@@ -2735,6 +3080,19 @@ class MergeGroupBatchTests(GroupBatchFixture):
         self.assertEqual(self.receipts(), first_receipts)
         self.assertEqual(self.reload_part.call_args_list, [call(self.group().group_id)] * 2)
         self.assert_group_entries(alpha, beta)
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.MERGED)
+
+    def test_docs_only_group_skips_missing_merge_test_program(self) -> None:
+        self.production_doc(merge_tests_line="- **Merge tests:** `missing-checkpoint-gate`", change_review=self.review)
+        alpha = self.row("alpha", 1, path="docs/alpha.md")
+        beta = self.row("beta", 2, path="doc/README.md")
+
+        with self.gate(lambda _: self.red("unexpected test")):
+            result = self.batch(alpha, beta)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("test: skipped — docs-only (2 Markdown files)", result.stdout)
+        self.assertEqual(self.gates, [])
         self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.MERGED)
 
     def invoke_group_reload_image(self, script: str) -> subprocess.CompletedProcess[str]:
@@ -2986,6 +3344,36 @@ if not changed.exists():
         self.assertEqual(len(self.gates), 1)
         self.outcomes(alpha=merge_bisect.Outcome.MERGED)
 
+    def test_a_group_whose_only_red_passed_alone_merges_whole_and_files_it(self) -> None:
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2)
+        self.queue_rows(alpha, beta)
+        load_red = (1, f"--- {GROUP_Y} passed on rerun alone; first run exit=1 ---\nTest failed under load.\n"
+                    + "types or suites failed\n")
+        with self.gate(lambda _: load_red):
+            result = self.batch(alpha, beta)
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        self.assertEqual(len(self.gates), 1)
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.MERGED)
+        filed, = self.blocking_items()
+        self.assertIn(GROUP_Y, filed.item.title)
+
+    def test_a_group_red_that_fails_again_alone_starts_the_bisect(self) -> None:
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2)
+        self.queue_rows(alpha, beta)
+
+        def verdict(call: GroupGateCall) -> tuple[int, str]:
+            if "beta" not in call.present:
+                return self.red()
+            return (1, f"--- {GROUP_Y} first run exit=1 ---\nTest failed.\n"
+                    + f"--- {GROUP_Y} rerun alone exit=1 ---\nTest failed.\ntypes or suites failed\n")
+
+        with self.gate(verdict):
+            _ = self.batch(alpha, beta)
+        self.assertGreater(len(self.gates), 1)
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.SENT_BACK)
+
     def test_green_group_with_a_filing_failure_does_not_push(self) -> None:
         alpha = self.row("alpha", 1)
         beta = self.row("beta", 2)
@@ -3078,8 +3466,11 @@ if not changed.exists():
         self.assertEqual(group.group_id, initial.group_id)
         first, second = (member.published_tip for member in group.members)
         self.assertEqual(tested_parts, [(self.start, first), (first, second)])
+        # The first gate tests the whole group. When the second part merges in the same second, its tip is
+        # the same commit, so only the gates after the first one count.
+        self.assertEqual(self.gates[0].present, frozenset({"alpha", "beta"}))
         for tip in (first, second):
-            self.assertEqual(len([gate for gate in self.gates if gate.commit == tip]), 1)
+            self.assertEqual(len([gate for gate in self.gates[1:] if gate.commit == tip]), 1)
         self.assertEqual(self.origin_tip("production"), second)
         self.assertEqual(self.origin_tip(), self.start)
 
@@ -3122,26 +3513,186 @@ if not changed.exists():
         self.assertTrue(all(call.present == frozenset({"alpha", "delta"}) for call in self.gates))
         self.assertNotIn(beta.path, group.scope)
 
+    def test_a_requested_return_takes_one_claimed_row_out_and_the_rest_merge(self) -> None:
+        # Group 8 (Dec 12): the line asks the running group to return beta. The group returns it after its step.
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2)
+        delta = self.row("delta", 3)
+
+        def gate(call: GroupGateCall) -> tuple[int, str]:
+            if len(self.gates) == 1:
+                with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+                    _ = land_queue.return_member("beta 2")
+            return self.red(GROUP_X) if "beta" in call.present else self.red()
+
+        with self.gate(gate):
+            _ = self.batch(alpha, beta, delta)
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.SENT_BACK,
+                      delta=merge_bisect.Outcome.MERGED)
+        self.assert_group_entries(alpha, delta)
+        group = self.group()
+        returned, = group.returns
+        self.assertEqual((returned.row.commit, returned.failures, returned.receipt, returned.requested),
+                         (beta.commit, (), beta.commit, True))
+        detail = f"The land line asked the group to return this row. Group {group.group_id}."
+        self.assertIn(f"send beta: phase 2 ({beta.commit[:12]}). List item {beta.item}. {detail}", self.last_batch_output)
+        with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+            self.assertEqual(land_runs.last_results()[beta.commit]["state"], "returned")
+            self.assertEqual(land_queue.read_items(), [])
+        self.assertEqual(self.gates[0].present, frozenset({"alpha", "beta", "delta"}))
+        self.assertTrue(all(call.present == frozenset({"alpha", "delta"}) for call in self.gates[1:]))
+
+    def fail_validation_while(self, marker: str, *, span: str) -> None:
+        """Fail the push validation with a cargo-mend warning while the tested tree holds the marker file."""
+        self.push = "validate_and_push"
+        self.production_doc(merge_tests_line=f"- **Merge tests:** `{GROUP_GATE}`", change_review=self.review)
+        write_stdlib_tool(self.bin / "validate_and_push.sh", VALIDATION_STUB + f"""
+if Path({marker!r}).is_file() and not (state / "validation-green").exists():
+    print("=== STEP: cargo-mend (in-repo build) ===", flush=True)
+    print("warning: `pub` is broader than this nested module boundary", flush=True)
+    print(" --> {span}:5:1", flush=True)
+    print("summary: 1 mend warning", flush=True)
+    print("!!! VALIDATION FAILED at step: cargo-mend (in-repo build) !!!", flush=True)
+    raise SystemExit(1)
+""")
+
+    def test_a_push_validation_failure_in_one_row_returns_that_row_and_the_rest_merge(self) -> None:
+        # Group 52 (Dec 13): a cargo-mend warning in the row's own file stopped the group at adding_entries.
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2)
+        self.fail_validation_while(beta.path, span=beta.path)
+
+        with self.gate(lambda _: self.red()):
+            _ = self.batch(alpha, beta)
+
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.SENT_BACK)
+        self.assert_group_entries(alpha)
+        group = self.group()
+        self.assertIs(group.step, merge_group_record.Step.DONE)
+        returned, = group.returns
+        self.assertEqual((returned.row.commit, returned.receipt, returned.requested), (beta.commit, beta.commit, False))
+        self.assertIn("The push validation failed in the files of this row: ", returned.detail)
+        self.assertIn(f"send beta: phase 2 ({beta.commit[:12]})", self.last_batch_output)
+        with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+            self.assertEqual(land_runs.last_results()[beta.commit]["state"], "returned")
+            self.assertEqual(land_queue.read_items(), [])
+
+    def test_a_group_publish_wakes_the_merge_unit_of_its_destination(self) -> None:
+        # List 2467 (Dec 14): a group published to cargo-liner-merges-integration, and its CI and land began 54 min late.
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2)
+        wakes: list[tuple[str, str, str, str]] = []
+
+        def wake(production: str, branch: str, group_id: str, tip: str) -> None:
+            wakes.append((production, branch, group_id, tip))
+
+        with self.gate(lambda _: self.red()), patch.object(land_queue, "wake_published", side_effect=wake):
+            _ = self.batch(alpha, beta)
+
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.MERGED)
+        group = self.group()
+        tips = {member.published_tip for member in group.members}
+        self.assertEqual(len(tips), 1)
+        self.assertEqual(wakes, [(group.pinned.production, group.pinned.merge_branch, group.group_id, *tips)])
+
+    def test_a_push_with_no_connection_keeps_the_group_open_for_run_group(self) -> None:
+        # List 2831 (Dec 14): a DNS fault failed a group push, and the stop told the units the showrunner would inspect it.
+        alpha = self.row("alpha", 1)
+        real_git = merge_checkpoint.git
+        failed: list[tuple[str, ...]] = []
+
+        def git(checkout: Path, *args: str, berth_session: str = "") -> subprocess.CompletedProcess[str]:
+            if args[:1] == ("push",) and not failed:
+                failed.append(args)
+                return subprocess.CompletedProcess(["git", *args], 128, "", (
+                    "ssh: Could not resolve hostname github.com: Temporary failure in name resolution\n"
+                    "fatal: Could not read from remote repository.\n"))
+            return real_git(checkout, *args, berth_session=berth_session)
+
+        with self.gate(lambda _: self.red()), patch.object(merge_checkpoint, "git", side_effect=git):
+            stopped = self.batch(alpha)
+        self.assertEqual(stopped.returncode, 1, self.last_batch_output)
+        self.assertTrue(failed, self.last_batch_output)
+        group = self.group()
+        self.assertIsNot(group.step, merge_group_record.Step.DONE)
+        self.assertIn(f"Group {group.group_id} stays open: the next claim-group returns it", self.last_batch_output)
+        self.assertNotIn("send alpha:", self.last_batch_output)
+        with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+            self.assertNotIn(alpha.commit, land_runs.last_results())
+            # The next line pass returns the open group with no hand step.
+            claim = land_queue.claim_group()
+        self.assertEqual(claim.group_id if claim is not None else "", group.group_id)
+
+        with self.gate(lambda _: self.red()):
+            resumed = self.batch(alpha, approve=False)
+        self.assertEqual(resumed.returncode, 0, self.last_batch_output)
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED)
+        with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+            self.assertIsNone(land_queue.claim_group())
+
+    def test_a_requested_return_at_adding_entries_takes_the_row_out(self) -> None:
+        # Group 52 (Dec 13): a failure in no row's own files stops the group at adding_entries.
+        # The line then asks it to return beta; the next run returns beta there and merges alpha.
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2)
+        self.fail_validation_while(beta.path, span="src/shared.txt")
+
+        with self.gate(lambda _: self.red()):
+            stopped = self.batch(alpha, beta)
+            self.assertEqual(stopped.returncode, 1, self.last_batch_output)
+            self.assertIs(self.group().step, merge_group_record.Step.ADDING_ENTRIES)
+            with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+                _ = land_queue.return_member("beta 2")
+            _ = (self.state / "validation-green").write_text("", encoding="utf-8")
+            _ = self.batch(alpha, beta, approve=False)
+
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.SENT_BACK)
+        self.assert_group_entries(alpha)
+        returned, = self.group().returns
+        self.assertEqual((returned.row.commit, returned.requested), (beta.commit, True))
+
     def test_refused_merge_record_returns_one_row_and_merges_the_rest(self) -> None:
         alpha = self.row("alpha", 1)
         beta = self.row("beta", 2, names_item=False)
         delta = self.row("delta", 3)
-        with self.gate(lambda _: self.red()):
+        with self.gate(lambda _: self.red()), self.legacy_refusal(alpha, beta, delta):
             result = self.batch(alpha, beta, delta)
         self.assertEqual(result.returncode, 1, self.last_batch_output)
         self.assert_input_refusal_returns_only_beta(alpha, beta, delta)
 
-    def save_legacy_merge_record_hold(self, *rows: GroupRow) -> merge_group_record.GroupRecord:
+    def legacy_refusal(self, *rows: GroupRow) -> AbstractContextManager[object]:
+        """Refuse the merge record of each row whose commit names no item, at the gate merge.
+
+        Add and the claim save the items of a row now, so only a row saved before that reaches this refusal.
+        """
         delivery_items = merge_records.delivery_items
+        unnamed = {row.commit for row in rows if not row.names_item}
 
         def old_refusal(repo: Path, kind: merge_records.DeliveryKind, source: str, base: str, *, phase: str = "",
-                        subject: str = "") -> tuple[str, ...]:
-            try:
-                return delivery_items(repo, kind, source, base, phase=phase, subject=subject)
-            except merge_records.DeliveryInputRefused as error:
-                raise merge_records.MergeRecordRefused(str(error)) from error
+                        subject: str = "", list_item: str | None = None) -> tuple[str, ...]:
+            # The old code raised the plain MergeRecordRefused for a row whose commit names no item.
+            # The --list-item fallback now names one, so the fixture makes the old refusal itself.
+            if source in unnamed:
+                raise merge_records.MergeRecordRefused(merge_records.refusal(kind, source))
+            return delivery_items(repo, kind, source, base, phase=phase, subject=subject, list_item=list_item)
 
-        with patch.object(merge_records, "delivery_items", side_effect=old_refusal):
+        # The old claim and group start saved no items, so the refusal came at the gate merge of the row.
+        def no_items(_batch: object, members: tuple[merge_group_record.Member, ...], *_: object
+                     ) -> tuple[merge_group_record.Member, ...]:
+            return members
+
+        @contextmanager
+        def patched() -> Generator[None]:
+            with (patch.object(merge_records, "delivery_items", side_effect=old_refusal),
+                  patch.object(merge_checkpoint, "validate_queued_checkpoint", return_value=()),
+                  patch.object(merge_checkpoint, "_resolve_member_items", side_effect=no_items)):
+                yield
+
+        return patched()
+
+    def save_legacy_merge_record_hold(self, *rows: GroupRow) -> merge_group_record.GroupRecord:
+        # The old code had no row refusal class, so the refused record held the whole group.
+        with self.legacy_refusal(*rows), patch.object(merge_checkpoint, "_row_refusal", return_value=False):
             result = self.batch(*rows)
         self.assertEqual(result.returncode, 1, self.last_batch_output)
         held = self.group()
@@ -3162,6 +3713,23 @@ if not changed.exists():
         self.assertEqual(self.group().group_id, held.group_id)
         self.assert_input_refusal_returns_only_beta(alpha, beta, delta)
 
+    def test_saved_refusal_refuses_a_corrected_line_and_keeps_the_group(self) -> None:
+        # A started group takes no changed merge message (List 2467 rule D). The row returns on a resend first.
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2, names_item=False)
+        delta = self.row("delta", 3)
+        with self.gate(lambda _: self.red()):
+            held = self.save_legacy_merge_record_hold(alpha, beta, delta)
+            result = self.batch(alpha, GroupRow(beta.unit, beta.commit, beta.item, beta.path, True), delta)
+        self.assertEqual(result.returncode, 1, self.last_batch_output)
+        self.assertIn(f"Group {held.group_id} has started", self.last_batch_output)
+        self.assertIn("merge message for beta 2", self.last_batch_output)
+        group = self.group()
+        self.assertEqual(group.group_id, held.group_id)
+        self.assertFalse(group.returns)
+        self.assertEqual([member.outcome for member in group.members], [merge_bisect.Outcome.PENDING] * 3)
+        self.assertFalse(self.gates)
+
     def test_saved_group_completes_a_row_already_on_main_and_merges_the_rest(self) -> None:
         alpha = self.row("alpha", 1)
         beta = self.row("beta", 2, names_item=False)
@@ -3180,7 +3748,8 @@ if not changed.exists():
         self.assertFalse(self.blocking_items())
         self.assertEqual([member.outcome for member in group.members], [merge_bisect.Outcome.MERGED] * 3)
         self.assertEqual(group.members[1].published_tip, main)
-        self.assert_group_entries(alpha, delta)
+        # The row on main gets an entry for its --list-item too (List 2467 rule A2).
+        self.assertCountEqual([item for item, _ in self.entries()], [alpha.item, beta.item, delta.item])
         with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
             landed = land_runs.last_results()[beta.commit]
             self.assertEqual((landed.get("group_id"), landed["landed"], landed["state"]), (group.group_id, True, ""))
@@ -3190,7 +3759,7 @@ if not changed.exists():
         alpha = self.row("alpha", 1, names_item=False)
         beta = self.row("beta", 2, ancestor=alpha)
         delta = self.row("delta", 3)
-        with self.gate(lambda _: self.red()):
+        with self.gate(lambda _: self.red()), self.legacy_refusal(alpha, beta, delta):
             result = self.batch(alpha, beta, delta)
         self.assertEqual(result.returncode, 1, self.last_batch_output)
         self.outcomes(alpha=merge_bisect.Outcome.SENT_BACK, beta=merge_bisect.Outcome.HELD_WITH_ANCESTOR,
@@ -3268,6 +3837,25 @@ if not changed.exists():
         self.assertIn(f"Merge check {beta.commit} exit=0\n", log)
         self.assertNotIn(f"Merge check {alpha.commit} ", log)
 
+    def test_a_row_that_conflicts_with_main_by_itself_returns_and_the_others_merge_whole(self) -> None:
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2, path="src/shared.txt", content="Beta\n")
+        delta = self.row("delta", 3)
+        main = self.push_main_change("src/shared.txt", "Main\n")
+
+        with self.gate(lambda _: self.red()):
+            _ = self.batch(alpha, beta, delta)
+
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.NEEDS_REBASE,
+                      delta=merge_bisect.Outcome.MERGED)
+        # Main adds src/shared.txt, so the marker of beta shows in every gate.
+        self.assertEqual([call.present for call in self.gates], [frozenset({"alpha", "beta", "delta"})])
+        group = self.group()
+        returned, = group.returns
+        self.assertEqual(returned.row.commit, beta.commit)
+        self.assertEqual(returned.detail, f"Conflicts with main {main[:12]} by itself. Merge main into it and send a new tip.")
+        self.assertIn(f"Merge check {beta.commit} alone exit=1\n", Path(returned.log).read_text(encoding="utf-8"))
+
     def test_conflict_return_cites_the_run_that_found_the_conflict(self) -> None:
         alpha = self.row("alpha", 1, path="src/shared.txt", content="Alpha\n")
         beta = self.row("beta", 2, path=alpha.path, content="Beta\n")
@@ -3283,7 +3871,8 @@ if not changed.exists():
         log = Path(returned.log).read_text(encoding="utf-8")
         conflict_base = group.members[0].published_tip
         self.assertIn(f" on {conflict_base}\n", log)
-        self.assertIn(f"Merge check {beta.commit} exit=1\n", log)
+        # Beta conflicts with alpha, so it does not merge alone on the tip that holds alpha.
+        self.assertIn(f"Merge check {beta.commit} alone exit=1\n", log)
         self.assertEqual(group.members[1].log, returned.log)
         self.assertIn(f"List item {beta.item}. {returned.detail} Decided on pinned main {self.start}. "
                       + f"Test log {returned.log}.", self.last_batch_output)
@@ -3316,6 +3905,132 @@ if not changed.exists():
         self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.SENT_BACK)
         self.assert_group_entries(alpha)
         self.assertEqual(self.git("merge-base", beta.commit, self.origin_tip()), alpha.commit)
+
+    def test_a_green_part_records_the_item_of_a_shared_ancestor_whose_other_row_failed(self) -> None:
+        fixture_list_items(self.env, 1, 2)
+        gamma = self.row("gamma", 3)
+        alpha = self.row("alpha", 1, ancestor=gamma)
+        beta = self.row("beta", 2, ancestor=gamma)
+        with self.gate(lambda call: self.red(GROUP_X) if "alpha" in call.present else self.red()):
+            _ = self.batch(alpha, beta)
+        self.outcomes(alpha=merge_bisect.Outcome.SENT_BACK, beta=merge_bisect.Outcome.MERGED)
+        published = next(member for member in self.group().members if member.row.commit == beta.commit)
+        keys = self.entries()
+        for item in ("L2", "L3"):
+            self.assertTrue(change_review.entry_added(keys, item, published.completion_receipt), keys)
+        self.assertEqual(sorted(receipt.split()[0] for receipt in published.entry_receipts), ["L2", "L3"])
+
+    def test_one_row_with_a_shared_ancestor_of_another_item_shows_both_changes(self) -> None:
+        # nate, List 2607: a merge never finishes without adding its items. The row names only L1.
+        fixture_list_items(self.env, 1, 2)
+        gamma = self.row("gamma", 3)
+        alpha = self.row("alpha", 1, ancestor=gamma)
+        with self.gate(lambda _: self.red()):
+            result = self.batch(alpha)
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        self.assertEqual(sorted(item for item, _ in self.entries()), ["L1", "L3"], self.last_batch_output)
+
+    def test_a_checkpoint_tip_of_an_item_phase_keeps_the_change_of_a_carried_item(self) -> None:
+        # astra P1-1 (List 2467): the phase l1 resolves only L1, and the checkpoint tip replaces its own ancestors.
+        # The carried L3 ancestor is not work of the checkpoint, so its change still goes on L3 in the same run.
+        fixture_list_items(self.env, 1)
+        gamma = self.row("gamma", 3)
+        alpha = self.row("alpha", 1, ancestor=gamma, subject="checkpoint(alpha): phase l1")
+        with self.gate(lambda _: self.red()):
+            result = self.batch(alpha, phase="l1")
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        self.assertEqual(sorted(item for item, _ in self.entries()), ["L1", "L3"], self.last_batch_output)
+
+    def test_a_checkpoint_tip_of_an_item_phase_gives_an_entry_to_a_carried_item_with_no_visible_change(self) -> None:
+        # astra round 2 P1-2 (List 2467): the carried L3 ancestor has only a Change-Review: none line.
+        # L3 has no delivery record, so the scan writes a text entry for L3 from that line.
+        fixture_list_items(self.env, 1)
+        gamma = self.row("gamma", 3, review_text="Change-Review: none — internal repair")
+        alpha = self.row("alpha", 1, ancestor=gamma, subject="checkpoint(alpha): phase l1")
+        with self.gate(lambda _: self.red()):
+            result = self.batch(alpha, phase="l1")
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        self.assertEqual(sorted(item for item, _ in self.entries()), ["L1", "L3"], self.last_batch_output)
+
+    def test_a_checkpoint_tip_of_an_item_phase_keeps_a_carried_item_named_in_an_item_cell(self) -> None:
+        # astra round 2 P1-3 (List 2467): the carried L3 ancestor names L3 only in the item cell of its line.
+        fixture_list_items(self.env, 1)
+        gamma = self.row("gamma", 3, names_item=False,
+                         review_text="Change-Review: Change gamma | Open the change | It appears | item L3 | image {image}")
+        alpha = self.row("alpha", 1, ancestor=gamma, subject="checkpoint(alpha): phase l1")
+        with self.gate(lambda _: self.red()):
+            result = self.batch(alpha, phase="l1")
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        self.assertEqual(sorted(item for item, _ in self.entries()), ["L1", "L3"], self.last_batch_output)
+
+    def assert_carried_entry(self, gamma: GroupRow) -> None:
+        alpha = self.row("alpha", 1, ancestor=gamma, subject="checkpoint(alpha): phase l1")
+        with self.gate(lambda _: self.red()):
+            result = self.batch(alpha, phase="l1")
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        self.assertEqual(sorted(item for item, _ in self.entries()), ["L1", "L3"], self.last_batch_output)
+
+    def test_a_carried_checkpoint_with_no_visible_change_gets_an_entry(self) -> None:
+        # astra round 3 P1-2 (List 2467 rule 1): the checkpoint(...) subject of the carried commit changes nothing.
+        fixture_list_items(self.env, 1)
+        self.assert_carried_entry(self.row("gamma", 3, subject="checkpoint(gamma): phase l3",
+                                           review_text="Change-Review: none — internal repair"))
+
+    def test_a_trailer_does_not_hide_a_different_item_cell_on_a_carried_commit(self) -> None:
+        # astra round 3 P1-3 (List 2467 rule 1): the ancestor trailer names L1, and its line names L3.
+        fixture_list_items(self.env, 3)
+        self.assert_carried_entry(self.row(
+            "gamma", 1, review_text="Change-Review: Change gamma | Open the change | It appears | item L3 | image {image}"))
+
+    def test_a_carried_change_that_waits_for_a_step_gets_an_entry_now(self) -> None:
+        # astra round 3 P1-4 (List 2467 rule 1): an after deploy line does not cover its item in this run.
+        fixture_list_items(self.env, 1)
+        self.assert_carried_entry(self.row(
+            "gamma", 3, review_text="Change-Review: Change gamma | Open the change | It appears | after deploy | image {image}"))
+
+    def test_two_carried_commits_on_one_item_each_get_an_entry(self) -> None:
+        # astra round 4 P1-2 (List 2467 rule 1): an entry answers one (commit, item) pair, not the item.
+        fixture_list_items(self.env, 1)
+        gamma = self.row("gamma", 3, review_text="Change-Review: none — first repair")
+        delta = self.row("delta", 3, ancestor=gamma, path="src/delta-part.txt",
+                         review_text="Change-Review: none — second repair")
+        alpha = self.row("alpha", 1, ancestor=delta, subject="checkpoint(alpha): phase l1")
+        with self.gate(lambda _: self.red()):
+            result = self.batch(alpha, phase="l1")
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        text = self.review.read_text(encoding="utf-8")
+        self.assertIn("No visible change: first repair", text, self.last_batch_output)
+        self.assertIn("No visible change: second repair", text, self.last_batch_output)
+
+    def test_a_carried_commit_with_the_title_of_its_checkpoint_keeps_its_item(self) -> None:
+        # astra round 4 P1-3 (List 2467 rule 1): the checkpoint replaces only the items it names itself.
+        fixture_list_items(self.env, 1)
+        line = "Change-Review: Same change | Open the change | It appears | image {image}"
+        gamma = self.row("gamma", 3, review_text=line)
+        alpha = self.row("alpha", 1, ancestor=gamma, subject="checkpoint(alpha): phase l1", review_text=line)
+        with self.gate(lambda _: self.red()):
+            result = self.batch(alpha, phase="l1")
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        self.assertEqual(sorted(item for item, _ in self.entries()), ["L1", "L3"], self.last_batch_output)
+
+    def test_a_carried_merge_commit_trailer_gets_an_entry(self) -> None:
+        # astra round 4 P1-4 (List 2467 rule 1): a merge commit that the row carries names L3 in its trailer.
+        fixture_list_items(self.env, 1, 3)
+        gamma = self.row("gamma", 3, names_item=False, review_text="Change-Review: none — gamma part")
+        _ = self.git("merge", "--no-ff", gamma.commit, "-m",
+                     "Merge gamma\n\nChange-Review-Item: L3\nChange-Review: none — carried merge",
+                     cwd=self.unit, fixture_trailer=False)
+        alpha = self.row("alpha", 1, subject="checkpoint(alpha): phase l1")
+        with self.gate(lambda _: self.red()):
+            result = self.batch(alpha, phase="l1")
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        self.assertEqual(sorted(item for item, _ in self.entries()), ["L1", "L3"], self.last_batch_output)
+
+    def test_a_carried_line_whose_image_fails_still_gets_an_entry(self) -> None:
+        # astra round 4 P1-5 (List 2467 rule 1): a ready line counts only when its row is written.
+        fixture_list_items(self.env, 1)
+        self.assert_carried_entry(self.row(
+            "gamma", 3, review_text="Change-Review: Change gamma | Open the change | It appears | image fedcba987654"))
 
     def test_two_changes_on_one_list_item_get_distinct_entries(self) -> None:
         alpha = self.row("alpha", 1)

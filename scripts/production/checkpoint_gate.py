@@ -19,7 +19,7 @@ from glob import escape as glob_escape
 from itertools import takewhile
 from pathlib import Path
 from threading import Thread
-from typing import Literal, NamedTuple, TypedDict, cast, overload
+from typing import Literal, NamedTuple, NotRequired, TypedDict, cast, overload
 
 from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT_FLAG
 from scripts.buildlog.parse import PASSED as NEXTEST_PASSED, TEST_LINE as NEXTEST_RESULT, TIMED_OUT as NEXTEST_TIMED_OUT
@@ -47,6 +47,13 @@ class Stop(Exception):
         self.state: str = state
         self.detail: str = detail
         self.message: str = message
+
+
+class OriginUnreachable(Stop):
+    """ssh opened no connection to the remote, so the command sent nothing (List 2831)."""
+
+    def __init__(self, step: str, detail: str) -> None:
+        super().__init__(step, "failed", detail, "no connection opened, so nothing was sent; run the same command again")
 
 
 def tool(name: str, fallback: Path, override: str) -> str:
@@ -435,10 +442,9 @@ def verify_retry_names(output: str) -> frozenset[str]:
     return frozenset(names)
 
 
-# A failed module in the gate output: `--- accounts/test_accounts.py exit=1 ---`.
-GATE_RED = re.compile(r"^--- (\S+) (?:rerun alone )?exit=(-?\d+) ---$", re.MULTILINE)
-# A module that passed when the gate ran it again alone.
-GATE_GREEN_ALONE = re.compile(r"^--- (\S+) passed on rerun alone; first run exit=", re.MULTILINE)
+# The gate starts its headings at column 0 and indents module output.
+GATE_RED = re.compile(r"^--- (\S+) (?:rerun alone )?exit=(?P<status>-?\d+) ---$", re.MULTILINE)
+GATE_GREEN_ALONE = re.compile(r"^--- (\S+) passed on rerun alone; first run exit=-?\d+ ---$", re.MULTILINE)
 
 
 def runs_gate(command: Sequence[str]) -> bool:
@@ -450,7 +456,7 @@ def red_names(command: Sequence[str], output: str) -> frozenset[str]:
     if not runs_gate(command):
         return failed_tests(output)
     green = frozenset(GATE_GREEN_ALONE.findall(output))
-    return frozenset(match[1] for match in GATE_RED.finditer(output) if match[2] != "0") - green
+    return frozenset(match[1] for match in GATE_RED.finditer(output) if match["status"] != "0") - green
 
 
 def mac_gate_red(step: CheckpointTestStep, result: subprocess.CompletedProcess[str],
@@ -463,7 +469,7 @@ def mac_gate_red(step: CheckpointTestStep, result: subprocess.CompletedProcess[s
     if "Mac Linux guest gate failed" not in lines or any(line.startswith("REFUSED: ") for line in lines):
         return False
     guest_jobs = "\n".join(lines[lines.index("Mac Linux guest gate failed") + 1:])
-    failures = [(match[1], match[2]) for match in GATE_RED.finditer(guest_jobs) if match[2] != "0"]
+    failures = [(match[1], match["status"]) for match in GATE_RED.finditer(guest_jobs) if match["status"] != "0"]
     return (names == frozenset(name for name, _ in failures)
             and all(name.endswith(".py") and status == "1" for name, status in failures))
 
@@ -516,7 +522,7 @@ def batch_module_command(red: RedStep, checkout: Path, probe: Path) -> list[str]
 def batch_probe_reproduced(command: Sequence[str], output: str, modules: frozenset[str]) -> bool:
     """Require an ordinary test failure for each selected module."""
     return (red_names(command, output) == modules
-            and all(match[2] == "1" for match in GATE_RED.finditer(output) if match[1] in modules))
+            and all(match["status"] == "1" for match in GATE_RED.finditer(output) if match[1] in modules))
 
 
 def only_tests(command: list[str], names: frozenset[str]) -> list[str]:
@@ -598,7 +604,7 @@ def stop_test_without_result(step: CheckpointTestStep, result: subprocess.Comple
         raise Stop("test", "blocked", f"{step.label} waits for launch settlement with gate status {result.returncode}. Log {log}",
                    f"Check the launch settlement in {log}.")
     if result.returncode in (GATE_MACHINE_FAILURE_STATUS, GATE_PRELAUNCH_REFUSED_STATUS):
-        raise Stop("test", "blocked", f"{step.label} could not complete placement. Gate status {result.returncode}. Log {log}",
+        raise Stop("test", "blocked", f"{step.label} {PLACEMENT_FAULT}. Gate status {result.returncode}. Log {log}",
                    f"Check the gate placement in {log}.")
     if merge_head and result.returncode in (copies.COPY_ERROR_STATUS, 127):
         raise Stop("test", "blocked", f"{step.label} could not start. Copy status {result.returncode}. Log {log}",
@@ -799,9 +805,11 @@ def _gate_failure(step: CheckpointTestStep, result: subprocess.CompletedProcess[
         gate_output.append(preamble)
         for heading, body in zip(sections[::2], sections[1::2], strict=True):
             if match := GATE_RED.fullmatch(heading):
-                if match[2] != "0" and match[1] not in retried:
-                    modules[match[1]] = heading + body
+                if match["status"] != "0" and match[1] not in retried:
+                    modules[match[1]] = heading + re.sub(r"^  ", "", body, flags=re.MULTILINE)
             elif not heading.startswith("--- ") or heading == "--- end module failure ---":
+                if heading.startswith("basedpyright: "):
+                    body = re.sub(r"^  ", "", body, flags=re.MULTILINE)
                 gate_output.append(heading + body)
     summary = "\n".join(gate_output)
     if GATE_DID_NOT_START.search(summary) or any(GATE_DID_NOT_START.match(output) for output in modules.values()):
@@ -822,6 +830,13 @@ def _gate_failure(step: CheckpointTestStep, result: subprocess.CompletedProcess[
     ):
         return merge_bisect.Failed(frozenset({command}))
     return merge_bisect.NoVerdict(failure_detail(result))
+
+
+def _only_load_reds(output: str, retried: frozenset[str]) -> bool:
+    """Tell if the red modules of a gate all passed again alone, with no other red step (List 2467 Phase 10)."""
+    red = {match[1] for match in GATE_RED.finditer(output) if match[2] != "0"}
+    return (bool(retried) and red <= retried and "basedpyright: RED" not in output
+            and not GATE_IMPORT_ERROR.search(output) and not GATE_DID_NOT_START.search(output))
 
 
 def _run_full_step(step: CheckpointTestStep, log: Path, merge_head: str, checkout: Path) -> CommandRun:
@@ -846,6 +861,9 @@ def _run_full_step(step: CheckpointTestStep, log: Path, merge_head: str, checkou
     if (status in (GATE_MACHINE_FAILURE_STATUS, GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS)
             or not 0 < status < 125 or status == TREE_CHANGED_STATUS):
         return CommandRun(step, merge_bisect.NoVerdict(failure_detail(result)), retried)
+    if gate and _only_load_reds(output, retried):
+        # Each red module passed when it ran again alone. The group merges whole and files each module at once.
+        return CommandRun(step, merge_bisect.PASSED, retried)
     if gate:
         return CommandRun(step, _gate_failure(step, result, checkout, merge_head, retried), retried)
     names = _nextest_failures(output) - retried
@@ -936,6 +954,10 @@ def test_passed(result: subprocess.CompletedProcess[str]) -> bool:
     return result.returncode == 0
 
 
+# The detail of a gate that ran no tests because placement failed; such a bump gate can run once more.
+PLACEMENT_FAULT = "could not complete placement"
+
+
 class BumpGateRecord(TypedDict):
     """The gate plan and its process or completed result, owned by one merge."""
 
@@ -959,6 +981,10 @@ class BumpGateRecord(TypedDict):
     started: str
     pid: int
     proc_start: str
+    # The transient unit under builds.slice that holds the gate; older records have none.
+    scope: NotRequired[str]
+    # True after the one run again that a placement fault allows.
+    placement_retry: NotRequired[bool]
     result: Literal["pending", "green", "red", "blocked"]
     detail: str
     log: str
@@ -1033,13 +1059,15 @@ def send_result(path: Path, record: BumpGateRecord) -> None:
                     print(f"bump gate send {recipient} attempt {attempt} failed: {error}", flush=True)
 
 
-def complete_gate(path: Path, record: BumpGateRecord, result: Literal["green", "red", "blocked"], detail: str) -> None:
+def complete_gate(path: Path, record: BumpGateRecord, result: Literal["green", "red", "blocked"], detail: str) -> bool:
+    """Save the result and send its notice. Return False when another gate runner superseded this one."""
     with record_lock(path):
         current = read_record(path)
         if not same_gate_runner(current, record):
             print("bump gate completion superseded; no result saved or notice sent", flush=True)
-            return
+            return False
         current["result"] = result
         current["detail"] = " ".join(detail.splitlines())
         save_record(path, current)
     send_result(path, current)
+    return True

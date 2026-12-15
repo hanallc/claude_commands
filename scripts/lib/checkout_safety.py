@@ -89,7 +89,8 @@ def linux_process_directories(proc: Path) -> ProcessDirectoriesRead | ProcessDir
                 if not cwd.is_absolute():
                     return ProcessDirectoriesUnreadable()
                 paths.append(cwd)
-            if len(paths) == before and not permission_denied:
+            # Each thread is in exit. The process is in exit too, unless its own stat shows a live process.
+            if len(paths) == before and not permission_denied and not thread_in_exit(process / "stat"):
                 state = process_start.proc_table_start(int(process.name), proc)
                 if not isinstance(state, (process_start.Gone, process_start.Zombie)):
                     return ProcessDirectoriesUnreadable()
@@ -130,6 +131,8 @@ def process_directories() -> ProcessDirectoriesRead | ProcessDirectoriesUnreadab
 
 class WorktreeKeepReason(Enum):
     UNIT_HOME = "the worktree is a unit home"
+    CHECKPOINT_GROUP = "a checkpoint group ref points at the worktree HEAD, or Git could not check the refs"
+    PRODUCTION_CHECKOUT = "a production registers the worktree or its branch, or the production check failed"
     MERGE_GATE = "the worktree is the gate checkout of a merge checkpoint"
     LOCK_HELD = "a process holds the checkout lock"
     UNSTARTED = "the worktree has no recorded commit of its own"
@@ -198,6 +201,12 @@ def checkout_keep_reason(path: Path, *,
         return WorktreeKeepReason.DIRTY
     if kept_ignored_files(entries, generated=generated):
         return WorktreeKeepReason.IGNORED_FILES
+    return checkout_use_reason(path, read_directories=read_directories)
+
+
+def checkout_use_reason(path: Path, *,
+                        read_directories: ProcessDirectoryScan = process_directories) -> WorktreeKeepReason | None:
+    """Keep a checkout when a process works in it or the process scan cannot prove that none does."""
     directories = read_directories()
     if isinstance(directories, ProcessDirectoriesUnreadable):
         return WorktreeKeepReason.PROCESS_SCAN_UNAVAILABLE

@@ -199,6 +199,7 @@ class CreateProducerTests(unittest.TestCase):
         for case, model in (("create", "gpt-test"), ("adopt", "gpt-test"), ("adopt", "gpt-wrong")):
             name = f"i1716-launch-5-{case}-{model}"
             with self.subTest(case=case, model=model), producer_first_fixture("codex") as world:
+                world.case.set_test_accounts()
                 world.folder = world.folder.rename(world.folder.with_name(name))
                 registry = world.case.root / "configuration/models.conf"
                 _ = write_registry(registry, {"producer_defaults": {"model": "claude:opus:high"},
@@ -452,6 +453,22 @@ class ProducerLifecycleTests(unittest.TestCase):
             self.assertIn(str(missing), command("add-producer", "new")[2])
         self.assertEqual(self.registry.read_bytes(), before)
         self.assertFalse((self.root / "documents").exists())
+
+    def test_create_continues_when_a_machine_is_not_reached(self) -> None:
+        unreached = roster.PeerNotReachedProblem("mac: not reached: ssh: connect to host mac: No route to host")
+        taken = fixture_member("showrunner", name="taken")
+        live = roster.RosterEntry("natedev", "claude", "freestanding", "live", "running",
+            roster.Messageable("session:live"), "", roster.NoShowrunner(), roster.NoDirector(), roster.NotAWorker())
+        with patch.object(roster, "roster", return_value=roster.Roster([live], [unreached])):
+            self.assertIn("staff row", command("add-producer", taken.name)[2])
+            self.assertIn("live session", command("add-producer", "live")[2])
+            errors = io.StringIO()
+            with redirect_stderr(errors):
+                producer_lifecycle.require_free_name("free", staff.snapshot())
+        self.assertIn("not checked on mac: not reached", errors.getvalue())
+        with (patch.object(roster, "roster", return_value=roster.Roster([], ["Claude session records: cannot read x"])),
+              self.assertRaisesRegex(ValueError, "cannot check live session names")):
+            producer_lifecycle.require_free_name("free", staff.snapshot())
 
     def test_rename_keeps_identity_and_doc(self) -> None:
         old = self.producer("dwight")

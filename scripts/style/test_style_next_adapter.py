@@ -16,7 +16,7 @@ import tempfile
 import time
 import unittest
 from collections.abc import Callable, Iterable
-from contextlib import closing, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
@@ -27,10 +27,10 @@ from scripts.production.issues import Issue
 from scripts.production import record_store, staff
 from scripts.style import rules, unit_files
 from scripts.style import style_config, style_ledger, style_next_adapter, style_plan, style_proposals, style_reader, style_stage_times
-from scripts.style.ledger_test_support import LedgerTestCase, PARENT_FILE, ticket_owner_id
+from scripts.style.ledger_test_support import DEFAULT_STYLE_ASSIGNMENTS, LedgerTestCase, PARENT_FILE, ticket_owner_id
 from scripts.style.style_plan_test_support import StylePlanFixture
 from scripts.style.style_next_adapter import NoLedgerRevision, Observation, PresentLedgerRevision, StaleSelection
-from scripts.style.style_selection_compare_support import SelectionEffects, differences, effect_files, ledger_rows
+from scripts.style.style_reader_test_support import fixed_reader
 from scripts.style.unit_plans import AllCrates, PilotCrates
 
 OBSERVED = Observation("a" * 40, "b" * 40, "c" * 40, {"global:rust/rule.md": "d" * 40}, NoLedgerRevision())
@@ -429,6 +429,7 @@ class FollowEffectTests(LedgerTestCase):
         ledger, effect, mutations = self.mixed_follow()
         baseline = self.root / "python.sqlite"
         style_ledger.backup_ledger(ledger.database, baseline)
+        before = {row[0]: row for row in self.held_rows(ledger.database)}
         identities = tuple(map(style_reader.json_text, style_reader.json_list(effect["finding_ids"])))
         tip = style_reader.json_text(effect["tip"])
         with mock.patch.object(style_ledger, "_now", return_value="2026-12-05T15:00:00+00:00"):
@@ -444,7 +445,44 @@ class FollowEffectTests(LedgerTestCase):
             writer.assert_called_once()
             args = cast(tuple[dict[str, object], str, object], writer.call_args.args)
             self.assertEqual(tuple(args[0]), mutations)
-        self.assertEqual(self.held_rows(ledger.database), self.held_rows(baseline))
+        after = self.held_rows(ledger.database)
+        self.assertEqual(after, self.held_rows(baseline))
+        self.assertEqual({row[0] for row in after if before[row[0]] != row}, set(mutations))
+
+    def test_follow_refuses_a_claim_missing_from_the_locked_read(self) -> None:
+        ledger, effect, mutations = self.mixed_follow()
+        plan = ledger.declaration_reading(mutations, style_proposals.approved_decision)
+        missing = replace(plan, outcomes=plan.outcomes[:-1])
+        context = style_next_adapter.EffectContext(ledger, self.repo)
+        before = self.held_rows(ledger.database)
+        with (mock.patch.object(ledger, "_declaration_reading", side_effect=[plan, missing]) as read,
+              self.assertRaisesRegex(StaleSelection, "different follow candidates"), ledger.selection_write()):
+            style_next_adapter.apply_effects(context, [effect])
+        self.assertEqual(read.call_count, 2)
+        self.assertEqual(self.held_rows(ledger.database), before)
+
+    def test_a_removed_rename_source_replays_without_a_declaration_anchor(self) -> None:
+        ledger = self.ledger()
+        path = "crates/alpha/src/rate_limit/quotas.rs"
+        parent = "crates/alpha/src/rate_limit.rs"
+        source = "pub fn check() {}"
+        _ = self.commit_tip(ledger, {path: source + "\n"})
+        _, (identity,) = self.hold_parent(ledger, ((1, source),), before="quotas.rs",
+                                         after="Rename quotas.rs to github.rs.", path=path)
+        tip = self.commit_tip(ledger, {path: None, parent: source + "\n"})
+        declaration = {"status": "declaration_removed", "declaration": path}
+        claim = {"finding_id": identity, "anchor": {"status": "needs_judgment"}, "declaration": declaration}
+        effect = {"kind": "follow_declarations", "tip": tip, "outcomes": [claim], "finding_ids": [identity]}
+        context = style_next_adapter.EffectContext(ledger, self.repo)
+        with ledger.selection_write():
+            style_next_adapter.apply_effects(context, [effect])
+        withdrawn, = ledger.named_held((identity,))
+        self.assertEqual((withdrawn.path, withdrawn.state),
+                         (path, style_ledger.Withdrawn(style_ledger.NoDecision(), style_ledger.DeclarationGone(tip))))
+        note_line = style_plan._note_line  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(note_line({"kind": "follow", "finding_id": identity, "rule": withdrawn.rule,
+                                    "path": path, "line": 1, "tip": tip, "outcome": {"declaration": declaration}}),
+                         f"withdraw {identity} {withdrawn.rule} {path}:1: {path} declaration gone at {tip[:7]}")
 
     def test_follow_refuses_a_stale_finding_without_writing(self) -> None:
         ledger, effect, (move_id, _, _, _) = self.mixed_follow()
@@ -464,7 +502,10 @@ class FollowEffectTests(LedgerTestCase):
         assert isinstance(anchor, style_ledger.FindingAnchor)
         tip = style_reader.json_text(effect["tip"])
         expected = {self.git("rev-parse", f"{commit}:{finding.path}") for commit in (anchor.commit, tip)}
+        client = style_reader.ReaderClient(fixed_reader(self.root, "follow"))
         with (mock.patch.object(style_config, "refill_reader", return_value=style_config.ReaderSource.RUST),
+              mock.patch.dict(os.environ, {"LC_ALL": "C"}),
+              style_reader.use_client(client),
               mock.patch.object(style_reader, "read_blob_facts", wraps=style_reader.read_blob_facts) as facts,
               style_ledger.Ledger(self.repo, ledger.database) as cold):
             reading = cold.follow_declarations((rename_id,), tip, style_proposals.approved_decision)
@@ -565,6 +606,103 @@ class RefusedAssignmentTests(StylePlanFixture):
         return {"main_tip": observed.main_tip, "synced_tip": observed.synced_tip, "unit_tip": observed.unit_tip,
                 "rule_pins": dict(observed.rule_pins), "ledger_revision": revision.value}
 
+    def test_refill_and_queue_refuse_python_before_opening_the_ledger(self) -> None:
+        original = self.plan.read_bytes()
+        with (mock.patch.dict(os.environ, {"STYLE_TEST_SELECTION_SOURCE": "python"}),
+              mock.patch.object(berth_board, "read_board") as board,
+              mock.patch.object(style_ledger, "open_ledger") as ledger):
+            for arguments in (["queue"], ["next-phase", "--unit", "names", "--plan", str(self.plan)]):
+                with self.subTest(command=arguments[0]):
+                    errors = io.StringIO()
+                    with redirect_stderr(errors):
+                        code = style_plan.main([*arguments, "--repo", str(self.repo)])
+                    self.assertEqual(code, 2)
+                    self.assertIn("selection=python is no longer supported", errors.getvalue())
+        self.assertEqual(self.plan.read_bytes(), original)
+        board.assert_not_called()
+        ledger.assert_not_called()
+
+    def test_resume_at_capacity_with_unread_decisions(self) -> None:
+        rule = self.rule("read")
+        issue = self.approved_decision(rule, (), "rename")
+        unit = ticket_owner_id("names")
+        self.sync()
+        with self.ledger() as ledger:
+            ledger.ticket_add("1", unit, "read", "names", "crates/alpha", [self.sources[0]], [rule])
+            ledger.ticket_assign("1", "demo-style-names")
+        self.seed_sync_wait()
+
+        def select(_command: str, _repo: Path, _database: Path, _unit: str,
+                   state: style_next_adapter.SelectionState) -> dict[str, object]:
+            self.assertIsInstance(state.board, style_next_adapter.BoardNotRead)
+            with self.ledger() as ledger:
+                return {"status": "resume", "ticket": "1", "observed": self.reply_observation(ledger),
+                        "decisions_read": [], "effects": [{"kind": "clear_sync_wait", "unit": unit}]}
+
+        with mock.patch.object(style_next_adapter, "run_cargo_style", side_effect=select):
+            code, output, errors = self.run_next()
+
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(output, "resume 1\n")
+        self.assertEqual(self.sync_wait_rows(), [])
+        self.assertTrue(issue.is_file())
+
+    def test_merge_wait_after_selection_reports_the_ticket_and_reason(self) -> None:
+        self.style_units(tuple(replace(row, open_tickets=2) if row.unit == "names" else row
+                               for row in DEFAULT_STYLE_ASSIGNMENTS))
+        ticket = self.verification_ticket()
+        issue = self.approved_decision(self.rule("decision"), (), "rename")
+        reason = "no disjoint ticket available"
+        with self.ledger() as ledger:
+            reply: dict[str, object] = {
+                "status": "merge_wait", "ticket": ticket, "checkpoint": self.tip, "reason": reason,
+                "observed": self.reply_observation(ledger), "changed": {"status": "known", "paths": []},
+                "decisions_read": decision_reads(issue.parent, self.doc, issue), "effects": [],
+            }
+        with mock.patch.object(style_next_adapter, "run_cargo_style", return_value=reply):
+            self.assertEqual(self.run_next(), (5, f"waiting for merge: {ticket} checkpointed at {self.tip[:7]}; {reason}\n", ""))
+
+    def test_waits_check_decisions_at_the_same_stage_as_rust(self) -> None:
+        rule = self.rule("read")
+        issue = self.approved_decision(rule, (), "rename")
+        unit = ticket_owner_id("names")
+        self.sync()
+        reported = decision_reads(issue.parent, self.doc, issue)
+        known: dict[str, object] = {"status": "known", "paths": []}
+        unknown = {"status": "unknown", "reason": "branch point cannot be resolved"}
+        wait = [{"kind": "wait_for_sync", "unit": unit}]
+        merge: dict[str, object] = {"status": "merge_wait", "ticket": "1", "checkpoint": self.tip,
+                                    "reason": "two waiting checkpoints", "changed": {"status": "unread"}}
+        sync_wait = {"status": "sync_wait", "count": 0, "changed": known, "effects": wait}
+        unavailable: dict[str, object] = {"status": "unavailable", "changed": known,
+                                          "prerequisite": {"kind": "board", "reason": "board down"}}
+        cases: tuple[tuple[str, dict[str, object], int], ...] = (
+            ("merge wait before selection", merge, 5),
+            ("merge wait with unknown main changes", {**merge, "changed": unknown, "reason": "footprint unknown"}, 5),
+            ("merge wait before selection with extra reads", {**merge, "decisions_read": reported}, 2),
+            ("initial board unavailable", unavailable, 4),
+            ("second board unavailable", {**unavailable, "effects": wait, "decisions_read": reported}, 4),
+            ("main changes unknown", {**sync_wait, "changed": unknown, "reason": "touched set unknown"}, 3),
+            ("pending sync", {**sync_wait, "reason": "queued main sync"}, 3),
+            ("main moved", {**sync_wait, "reason": "main moved while tickets are assigned",
+                            "effects": [{"kind": "write_pending_sync", "target": self.tip}, *wait]}, 3),
+            ("selection found no work", {**sync_wait, "reason": "", "decisions_read": reported}, 3),
+        )
+        for name, fields, expected_code in cases:
+            with self.subTest(name=name):
+                with self.ledger() as ledger:
+                    reply: dict[str, object] = {
+                        "observed": self.reply_observation(ledger), "decisions_read": [], "effects": [], **fields,
+                    }
+                with (mock.patch.object(style_next_adapter, "run_cargo_style", return_value=reply),
+                      mock.patch.object(style_next_adapter, "apply_effects")):
+                    code, _, errors = self.run_next()
+                self.assertEqual(code, expected_code, errors)
+                if expected_code == 2:
+                    self.assertIn("stale selection: cargo style decision reads differ from the current inputs", errors)
+                else:
+                    self.assertEqual(errors, "")
+
     def test_refused_rust_assignment_skips_the_ticket_and_selects_other_work(self) -> None:
         rule = self.rule("read")
         probe, gauge = "crates/alpha/src/probe.rs", "crates/alpha/src/gauge.rs"
@@ -599,9 +737,7 @@ class RefusedAssignmentTests(StylePlanFixture):
                 return {"observed": observed, "status": "selected", "ticket": {"id": ticket, "phase": phase},
                         "decisions_read": decision_reads(issue.parent, self.doc, issue), "effects": effects}
 
-        with (mock.patch.object(style_config, "refill_selection", return_value=style_config.ReaderSource.RUST),
-              mock.patch.object(style_next_adapter, "run_cargo_style", side_effect=select) as rust_select,
-              mock.patch.object(style_plan, "select_family_work", side_effect=AssertionError("Python selected work")),
+        with (mock.patch.object(style_next_adapter, "run_cargo_style", side_effect=select) as rust_select,
               mock.patch.object(style_proposals, "proposal_command") as proposal_command):
             code, output, errors = self.run_next()
         self.assertEqual(code, 0, errors)
@@ -641,9 +777,7 @@ class RefusedAssignmentTests(StylePlanFixture):
         def select(*_args: object) -> dict[str, object]:
             return reply(next(numbers))
 
-        with (mock.patch.object(style_config, "refill_selection", return_value=style_config.ReaderSource.RUST),
-              mock.patch.object(style_next_adapter, "run_cargo_style", side_effect=select),
-              mock.patch.object(style_plan, "select_family_work", side_effect=AssertionError("Python selected work"))):
+        with mock.patch.object(style_next_adapter, "run_cargo_style", side_effect=select):
             code, output, errors = self.run_next()
         self.assertEqual(code, 3, errors)
         reason = f"skipped {first}: {finding.finding_id}: cannot parse all file renames in {probe}"
@@ -655,22 +789,10 @@ class RefusedAssignmentTests(StylePlanFixture):
 
 
 class InstalledBinaryTests(StylePlanFixture):
-    """The Rust selection through the installed `cargo style next` writes what the Python selection writes."""
-
     def ledger_revision_row(self, database: Path) -> tuple[int, int]:
         with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
             row, = cast(list[tuple[int, int]], connection.execute("SELECT id,revision FROM ledger_revision").fetchall())
         return row
-
-    def selection(self, source: style_config.ReaderSource) -> SelectionEffects:
-        with mock.patch.object(style_config, "refill_selection", return_value=source):
-            code, output, errors = self.run_next()
-        self.assertEqual(code, 0, errors)
-        paths = (style_ledger.publication_path(self.unit, "pending-sync"), self.root / "proposals", self.root / "issues",
-                 self.root / "archive", self.plan.parent.parent / "rules")
-        return SelectionEffects(code, output, self.plan.read_text(),
-                                ledger_rows(style_ledger.ledger_location(self.repo).database),
-                                effect_files((path, path) for path in paths))
 
     def assert_changed_approvals_refuse(self, paths: tuple[Path, ...], change: Callable[[], None],
                                         effects: list[dict[str, object]], notes: list[dict[str, object]], *,
@@ -692,8 +814,6 @@ class InstalledBinaryTests(StylePlanFixture):
                                  "ledger_revision": {"revision": revision.value}}}
 
         with (mock.patch.object(style_next_adapter, "run_cargo_style", side_effect=select) as selector,
-              mock.patch.object(style_config, "refill_selection", return_value=style_config.ReaderSource.RUST),
-              mock.patch.object(style_plan, "select_family_work", side_effect=AssertionError("Python selected work")),
               mock.patch.object(style_next_adapter, "apply_effects", wraps=style_next_adapter.apply_effects) as publish):
             code, _, errors = self.run_next()
         self.assertEqual(code, 2, errors)
@@ -881,9 +1001,7 @@ class InstalledBinaryTests(StylePlanFixture):
                                  "ledger_revision": {"revision": revision.value}}}
 
         with (mock.patch.object(style_next_adapter, "run_cargo_style", side_effect=select) as reader,
-              mock.patch.object(style_config, "refill_selection", return_value=style_config.ReaderSource.RUST),
-              mock.patch.object(berth_board, "read_board", return_value=board) as board_read,
-              mock.patch.object(style_plan, "select_family_work", side_effect=AssertionError("Python selected work"))):
+              mock.patch.object(berth_board, "read_board", return_value=board) as board_read):
             if matches:
                 result = refill("names", self.plan, self.repo, style_plan.NoWorkerDispatch())
                 self.assertEqual(result, style_plan.Resumed("1"))
@@ -1043,13 +1161,13 @@ class InstalledBinaryTests(StylePlanFixture):
         decisions = style_plan._refill_decisions  # pyright: ignore[reportPrivateUsage]
         checks: list[bool] = []
 
-        def read_paths(folder: Path, unit: str, *, reads: list[style_next_adapter.DecisionInput] | None = None,
-                       direct: Iterable[Path] = ()) -> tuple[Issue, ...]:
+        def read_paths(folder: Path, unit: str, *, reads: list[style_next_adapter.DecisionInput],
+                       direct: Iterable[Path] = ()) -> None:
             with self.assertRaises(sqlite3.OperationalError) as locked:
                 move_revision()
             self.assertEqual(locked.exception.sqlite_errorcode, sqlite3.SQLITE_BUSY)
             checks.append(True)
-            return decisions(folder, unit, reads=reads, direct=direct)
+            decisions(folder, unit, reads=reads, direct=direct)
 
         def check(expected: Observation, live: Observation) -> None:
             check_current(expected, live)
@@ -1171,34 +1289,31 @@ class InstalledBinaryTests(StylePlanFixture):
         self.assertNotEqual(committed.selection_revision(), revision.value)
         self.assertFalse(pending.exists())
 
-    def test_the_rust_selection_writes_the_python_ledger_rows_and_phase(self) -> None:
+    def test_the_installed_selector_assigns_a_ticket_and_writes_its_phase(self) -> None:
         if INSTALLED_CARGO_STYLE is None or not _selects_next(INSTALLED_CARGO_STYLE):
             self.skipTest("the installed cargo-style has no next command")
-        _ = self.rule("read")
+        rule = self.rule("read")
         self.proposals_field(self.root / "proposals")
         self.sync()
         self.finish_judging()
         database = style_ledger.ledger_location(self.repo).database
         revision_id, initial_revision = self.ledger_revision_row(database)
-        saved = self.root.parent / "before-selection"
-        _ = shutil.copytree(self.root, saved, symlinks=True)
-        self.addCleanup(shutil.rmtree, saved)
-        python = self.selection(style_config.ReaderSource.PYTHON)
-        python_revision = self.ledger_revision_row(database)
-        shutil.rmtree(self.root)
-        _ = shutil.copytree(saved, self.root, symlinks=True)
         self.addCleanup(style_reader.reset_reader_cache)
         style_reader.reset_reader_cache()
         with (mock.patch.dict(os.environ, {"STYLE_READER_BINARY": INSTALLED_CARGO_STYLE}),
               mock.patch.object(style_config, "reader_protocol", return_value=_installed_protocol(INSTALLED_CARGO_STYLE))):
-            rust = self.selection(style_config.ReaderSource.RUST)
-        rust_revision = self.ledger_revision_row(database)
-        for row_id, revision in (python_revision, rust_revision):
-            self.assertEqual(row_id, revision_id)
-            self.assertNotEqual(revision, initial_revision)
-        changes = tuple(differences(python, rust))
-        self.assertFalse(changes, "".join(changes))
-        self.assertTrue(python.tables["tickets"])
+            code, output, errors = self.run_next()
+        self.assertEqual((code, output, errors), (0, "phase written: 1\n", ""))
+        with self.ledger() as ledger:
+            ticket = ledger.ticket_get("1")
+            self.assertEqual(ticket["state"], "assigned")
+            self.assertEqual(ticket["rules"], [rule])
+            self.assertEqual(ticket["files"], list(self.sources[:2]))
+        phase, = style_plan.PHASE.finditer(self.plan.read_text())
+        self.assertEqual(phase.group("id"), "1")
+        row_id, revision = self.ledger_revision_row(database)
+        self.assertEqual(row_id, revision_id)
+        self.assertNotEqual(revision, initial_revision)
 
 
 if __name__ == "__main__":

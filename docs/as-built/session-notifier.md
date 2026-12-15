@@ -127,8 +127,8 @@ The notifier sends the prompt with `send.py --text`.
 For a live role, the key `notifier-<instance>` limits each instance to one queued tick.
 An undelivered tick replaces the previous queued tick for that instance.
 
-A scheduled test timer stores the role name in `TEST_ROLE`.
-Only an `i1716-` role name enables the `send.py scheduled-target` lookup.
+A scheduled test timer stores the staff kind in `TEST_ROLE`.
+A nonempty `TEST_ROLE` enables the `send.py scheduled-target` lookup.
 The notifier reads the staff address and owner generation from standard output.
 It sends to the staff address when the lookup returns a recorded owner.
 Each such tick has its own delivery ID.
@@ -190,7 +190,7 @@ With `HOLD=1`, a tick skips (`skip hold`) while `LAST_SENT > LAST_RESTART`, that
 `update_registration.py register` creates or retargets `showrunner-<staff id>` and stops it.
 The timer retains its owner's fixed staff id for discovery.
 Its configuration stores `PROMPT=scheduled` and targets `session:<staff id>`.
-For a test role, registration also passes `--test-role <name>`.
+For a test role, registration also passes `--test-role <kind>`.
 It stores no sender name.
 Registration creates no prompt file.
 The staff id preserves the instance across production renames and session changes.

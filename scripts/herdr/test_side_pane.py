@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Callable, Literal, cast, override
 from unittest.mock import patch
 
-from scripts.herdr import herdr, pane_launch, side_pane, worker_panes
+from scripts.herdr import foreground_test_support, herdr, pane_launch, side_pane, worker_panes
 from scripts.herdr import herdr_types
 from scripts.herdr.test_herdr import ClaudeForegroundSocket, codex_foreground_cases
 from scripts.herdr.test_worker_panes import PaneWorld
@@ -487,6 +487,8 @@ class SidePaneTests(StaffTestCase):
                 processes = [case.world.foreground[first.pane]]
                 case.world.activate(fixture_runtime_id("other-consultation"), first.pane, "claude")
                 processes.append(case.world.foreground[first.pane])
+                for pid, _, argv in processes:
+                    foreground_test_support.write_argv(case.world.process_root, pid, argv)
                 read = case.world.result
 
                 def ambiguous(*arguments: str, deadline: float = math.inf) -> dict[str, object]:

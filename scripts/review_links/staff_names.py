@@ -11,6 +11,7 @@ from typing import Literal, TypedDict
 from scripts.accounts import accounts
 from scripts.build_queue.snapshot_codec import public_queue_text, row_text, select_queue_name
 from scripts.production import staff
+from scripts.production.development_roles import base_kind, is_test_kind
 
 
 @dataclass(frozen=True)
@@ -109,7 +110,7 @@ class StaffNames:
         member = self.rows.get(reference)
         if member is None:
             return ""
-        color = accounts.staff_role_color(member, self.colors)
+        color = self._member_color(member)
         return f' style="color:{color.css}"' if isinstance(color, accounts.StaffRoleColor) else ""
 
     def html(self, reference: str, text: str = "") -> str:
@@ -118,10 +119,15 @@ class StaffNames:
         member = self.rows.get(reference)
         if member is None:
             return label
-        color = accounts.staff_role_color(member, self.colors)
+        color = self._member_color(member)
         if not isinstance(color, accounts.StaffRoleColor):
             return label
         return _role_span_open(color) + label + "</span>"
+
+    def _member_color(self, member: staff.StaffRow) -> accounts.StaffRoleColor | accounts.NoAccountColor:
+        if is_test_kind(member.kind):
+            return self.label_color(base_kind(member.kind))
+        return accounts.staff_role_color(member, self.colors)
 
     def label_color(self, role: str) -> accounts.StaffRoleColor | accounts.NoAccountColor:
         """Resolve the configured color for an explicit role label."""
@@ -134,6 +140,14 @@ class StaffNames:
         color = self.label_color(role)
         return _role_span_open(color) + label + "</span>" if isinstance(color, accounts.StaffRoleColor) else label
 
+    def showrunner_kind(self, recipients: tuple[staff.StaffId, ...]) -> Literal["showrunner", "test_showrunner"]:
+        """Name the role of a change's showrunner."""
+        if len(recipients) == 1:
+            row = self.members.by_id(recipients[0])
+            if row is not None and row.kind == "test_showrunner":
+                return row.kind
+        return "showrunner"
+
     def role_labels(self) -> dict[str, RoleLabel]:
         """Supply validated label colors and spans to JavaScript."""
         return {role: {"opening": _role_span_open(color), "css": color.css}
@@ -144,7 +158,7 @@ class StaffNames:
         member = self.members.by_id(identity)
         if member is None:
             return html.escape(identity)
-        parent = self.members.parent_of(member) if member.kind == "unit" else None
+        parent = self.members.parent_of(member) if base_kind(member.kind) == "unit" else None
         lead = self.html(parent.id, parent.name) + " · " if parent is not None else ""
         return lead + self.html(member.id, member.name)
 

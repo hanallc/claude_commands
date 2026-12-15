@@ -276,6 +276,26 @@ class EnsureTests(NixFixture):
         self.assertEqual(environment["REMOVE"], "old")
         self.assertEqual(self.direnv_calls(), [])
 
+    def test_verify_requires_the_flake_export_to_supply_a_shell(self) -> None:
+        _ = self.flake(self.work)
+        program = self.bin / "verify"
+        self.script(program, 'raise SystemExit("unexpected verification")\n')
+        result = self.cli("exec", str(program), extra={"VERIFY_NIX_ENV_REEXEC": str(self.work),
+                                                      "IN_NIX_SHELL": "impure", "DIRENV_DIFF": "{}"})
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.stderr,
+                         f"nix_env: {self.work}: .envrc loaded but no nix shell (IN_NIX_SHELL unset)\n")
+
+    def test_verify_refuses_a_cached_shell_when_evaluation_fell_back(self) -> None:
+        _ = self.flake(self.work)
+        program = self.bin / "verify"
+        self.script(program, 'raise SystemExit("unexpected verification")\n')
+        result = self.cli("exec", str(program),
+                          extra={"VERIFY_NIX_ENV_REEXEC": str(self.work),
+                                 "DIRENV_DIFF": json.dumps({"IN_NIX_SHELL": "impure", "NIX_DIRENV_DID_FALLBACK": "1"})})
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.stderr, f"nix_env: {self.work}: direnv loaded an older nix shell\n")
+
     def test_no_envrc_cli_import_budget(self) -> None:
         result = subprocess.run(
             [str(ROOT / "scripts/lib/py"), "-S", "-X", "importtime", str(HELPER), "ensure", str(self.work)],

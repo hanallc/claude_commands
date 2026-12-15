@@ -703,6 +703,7 @@ class StepRecoveryTests(VerifyLintScopeFixture):
         # The gate can set TMPDIR inside a scratch root that rejects fixed build folders.
         private = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="mac-build-", dir="/tmp"))).resolve()
         build_root = private / "build"
+        build_root.mkdir()
         # The fake Mac keeps its publication locks in the private folder, as a test run.
         self.environment[build_folders.GATE_MODULE_TEMP_DIR] = str(private)
         build_config = self.root / "build_folders.conf"

@@ -33,6 +33,7 @@ from scripts.lib.mac_process_executable import MacProcessExecutable
 from scripts.lib.process_stop import ProcessLifetime, pin_process, supported
 from scripts.whoami import usage_store
 from scripts.whoami.agent_accounts import ClaudeConfigHome, ClaudeConfigLayout
+from scripts.production.development_roles import base_kind
 
 
 CLEANUP_HOME_ENV = "CODEX_HARD_STOP_HOME"
@@ -551,7 +552,7 @@ def _owner_stop_signal(home: Path | ClaudeConfigHome, agent: AgentKind,
             continue
         if isinstance(owner, (staff.StaffOwner, staff.OwnerFenced, staff.OwnerStopped)):
             recorded = owner if isinstance(owner, staff.StaffOwner) else owner.owner
-            if recorded.family != agent or recorded.row.kind not in ("producer", "unit", "showrunner", "worker"):
+            if recorded.family != agent or base_kind(recorded.row.kind) not in ("producer", "unit", "showrunner", "worker"):
                 continue
             owners[leader] = owner
             if (recovery and isinstance(owner, staff.StaffOwner)
@@ -573,10 +574,10 @@ def _owner_stop_signal(home: Path | ClaudeConfigHome, agent: AgentKind,
             unowned[leader] = identity
 
     @cache
-    def unowned_claim(leader: ProcessLifetime) -> bool | OSError:
+    def unowned_claim(leader: ProcessLifetime) -> moves.AdmittedMoveClaimLease | moves.NoAdmittedMemberMove | OSError:
         identity = unowned.get(leader)
         try:
-            return identity is not None and moves.has_native_group_claim(identity)
+            return moves.NoAdmittedMemberMove.NONE if identity is None else moves.native_group_claim_lease(identity)
         except OSError as error:
             return error
 
@@ -589,7 +590,7 @@ def _owner_stop_signal(home: Path | ClaudeConfigHome, agent: AgentKind,
             claim = unowned_claim(leader)
             if isinstance(claim, OSError):
                 raise claim
-            if claim:
+            if isinstance(claim, moves.AdmittedMoveClaimLease) and claim.is_fresh():
                 raise PermissionError("an account move owns the session")
             kill(process)
             return
@@ -1158,9 +1159,11 @@ def _observe_mac_codex_claim(reader: MacProcesses, leader: MacSignalTarget, shut
                 row = staff.local_snapshot().by_current_session(identity)
             except (OSError, ValueError, staff.StaffRefused, RecursionError):
                 row = None
-            claim = moves.observe_member_move_claim(row.id, identity) if row is not None else moves.NoAdmittedMemberMove.NONE
+            lease_seconds = shutdown.number("moves.admitted_claim_lease_seconds")
+            claim = (moves.observe_member_move_claim(row.id, identity, lease_seconds)
+                     if row is not None else moves.NoAdmittedMemberMove.NONE)
             if isinstance(claim, moves.NoAdmittedMemberMove):
-                claim = moves.observe_native_group_claim(identity)
+                claim = moves.observe_native_group_claim(identity, lease_seconds)
             if isinstance(claim, moves.ObservedAdmittedMoveClaim) and reader.identity(pid) == leader:
                 operation_deadline.check()
                 return claim

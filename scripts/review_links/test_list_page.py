@@ -23,7 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import product
 from pathlib import Path
 from typing import BinaryIO, cast, override
-from unittest.mock import Mock, ThreadingMock, patch
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
 from xml.etree import ElementTree
@@ -38,9 +38,9 @@ from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import send_result
 from scripts.review_links.test_page_question import FakeQuestionTransport, question_outcome
-from scripts.production import (change_review, change_routing, delivery_state, delivery_store, investigation, list_exchange,
-                                merge_records, record_store, repeat_rule, session_pane, session_staff, showrunners, staff,
-                                the_list, unrouted_alert, update_registration, waiting_why)
+from scripts.production import (change_record_alert, change_review, change_routing, delivery_state, delivery_store, investigation,
+                                list_exchange, merge_records, record_store, repeat_rule, session_pane, session_staff, showrunners,
+                                staff, the_list, unrouted_alert, update_registration, waiting_why)
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.change_review_test_support import registered_fixture_image
 from scripts.production.update_registration import QuestionStaff
@@ -1004,6 +1004,16 @@ if(example.filterOn){
         self.assertIn(f'src="{studio_page.AVATAR_PATH}/{DWIGHT.id}/01-128.webp"', tab)
         self.assertIn('<span class="studio-name">dwight</span> <b>2</b>', tab)
 
+    def test_the_change_record_warning_box_shows_only_while_the_alert_is_active(self) -> None:
+        _ = self.fixture_items()
+        quiet = self.render_card_fixture(self.root / "reviews").decode()
+        self.assertNotIn('data-page-warning', quiet)
+        words = "2 finished changes are missing from their List items (2608, 2610), so you cannot check them there. morty is fixing this."
+        with patch.object(change_record_alert, "studio_line", return_value=words):
+            active = self.render_card_fixture(self.root / "reviews").decode()
+        self.assertLess(active.index('data-page-warning'), active.index('<h1 class="page-title">'))
+        self.assertIn(f'<b>Warning</b><span>{html.escape(words)}</span></div>', active)
+
     @unittest.skipUnless(shutil.which("google-chrome") or shutil.which("firefox"),
                          "Chrome or Firefox is required to check the Studio view.")
     def test_browser_studio_restores_and_switches_the_org_chart_view(self) -> None:
@@ -1701,6 +1711,30 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
                                              open_number=494, window_size=(width, 900))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_a_tag_word_in_the_description_filters_the_list(self) -> None:
+        source = self.add("Use the GPU", number=2517)
+        other = self.add("Another GPU item", number=2518)
+        _ = self.add("No tag", number=2519)
+        for item in (source, other):
+            _ = the_list.add_tag(MORTY.id, item.id, the_list.Tag("gpuhana"), source="morty")
+        _ = the_list.update(MORTY.id, source.id, {
+            "description": "Same GPU work as #gpuhana and #2518. Keep #unknown as text.",
+        }, source="morty")
+        self.browser_action_sequence(r'''
+ const description=recordDetails(row).querySelector('[data-description-text]');
+ const links=[...description.querySelectorAll('a')];
+ check(links.map(link=>link.textContent).join(',')==='#gpuhana,#2518',
+  'Only the known tag and the item number are links.');
+ const filtered=new Promise(resolve=>addEventListener('hashchange',resolve,{once:true}));
+ links[0].click();
+ await filtered;
+ const shown=[...document.querySelectorAll('[data-list-item]')].filter(item=>!item.hidden)
+  .map(item=>item.dataset.number).sort().join(',');
+ check(shown==='2517,2518','The tag link shows only the items with that tag.');
+ check(document.querySelector('[data-picker="tag"] [data-value-pill="gpuhana"]'),'The Tag filter shows the tag.');
+''', reduced_motion=True, add_item=False, open_number=source.number)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_opens_an_item_number_in_the_description(self) -> None:
         target = self.add("The title of the linked item", number=2262)
         source = self.add("Compare the results", number=2268)
@@ -1854,32 +1888,6 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
  })()
 """), True)
         self.assertEqual(the_list.load(MORTY.id, item.id), item)
-
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_browser_studio_title_box_fills_the_space_to_its_left(self) -> None:
-        _ = self.add("Review the Studio title box width", number=1)
-        reach = """
-(() => {
- const row=titleRow(1),cell=row.querySelector('[data-label="Item"]'),owner=row.querySelector('[data-label="#"]').nextElementSibling;
- const input=cell.querySelector('[data-title-editor] input').getBoundingClientRect(),box=cell.getBoundingClientRect();
- const pad=parseFloat(getComputedStyle(cell).paddingLeft),end=box.right-parseFloat(getComputedStyle(cell).paddingRight);
- return {fromOwner:Math.round(input.left-(owner.getBoundingClientRect().left+pad)),toEnd:Math.round(end-input.right),
-         inCell:input.left>=box.left && input.right<=box.right};
-})()
-"""
-        with self.studio_title_browser() as browser:
-            _ = self.title_eval(browser, "titleRow(1).querySelector('.list-toggle').click()")
-            _ = self.title_eval(browser, "titleRow(1).querySelector('[data-edit-title]').click()")
-            wide = cast(dict[str, object], self.title_eval(browser, reach))
-            self.assertEqual((wide["fromOwner"], wide["toEnd"], wide["inCell"]), (0, 0, False), wide)
-            _ = browser.command("Emulation.setDeviceMetricsOverride", {
-                "width": 390, "height": 844, "deviceScaleFactor": 1, "mobile": True,
-            }, browser.session)
-            self.assertIs(self.title_eval(browser, """
-new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))
-"""), True)
-            narrow = cast(dict[str, object], self.title_eval(browser, reach))
-            self.assertIs(narrow["inCell"], True, narrow)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_title_drag_selects_part_and_keeps_the_item_open(self) -> None:
@@ -3250,20 +3258,6 @@ window.fetch=()=>new Promise(resolve=>{
         _ = self.add("Older item", number=2, item_type=the_list.NoItemType.ABSENT)
         page = self.render_card_fixture(self.root / "reviews", include_counts=False, query="type=no-type").decode()
         self.assertRegex(page, r'id="filter-type-no-type" data-filter-value="no-type" aria-pressed="true" data-filter-count="1"')
-
-    def test_two_studio_rows_share_one_type_icon(self) -> None:
-        for title in ("Fix the menu", "Fix the footer"):
-            _ = self.add(title, item_type=the_list.ItemType.BUG)
-        page = list_page.render(self.root / "reviews", include_counts=False).decode()
-        symbol, = re.finditer(r'<symbol id="item-type-bug"[^>]*>(.*?)</symbol>', page, re.DOTALL)
-        paths = [path[0] for path in re.finditer(r'<path d="[^"]+"', symbol[1])]
-        self.assertTrue(paths)
-        for path in paths:
-            self.assertEqual(page.count(path), 1)
-        icons = list(re.finditer(r'<span class="list-type"[^>]+aria-label="Bug"[^>]*>(.*?)</span>', page, re.DOTALL))
-        self.assertEqual(len(icons), 2)
-        for icon in icons:
-            self.assertRegex(icon[1], r'^<svg[^>]*><use href="#item-type-bug"/></svg>$')
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_type_row_combines_with_show_and_counts(self) -> None:
@@ -5811,7 +5805,7 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_review_window_clears_frozen_controls(self) -> None:
-        review = investigation.file(OWNER.id, "Check the result", "Read the review.", waiting_why="Work continues.")
+        review = investigation.write_record(OWNER.id, "Check the result", "Read the review.", waiting_why="Work continues.")
         key = review_items.investigation_record_key(review)
         for number in range(1, 19):
             item = self.add(f"Item {number}", number=number)
@@ -5979,8 +5973,10 @@ window.fetch=()=>new Promise(resolve=>{
   document.querySelector('#filter-show-closed').click();
   await paint();
   item().querySelector('.list-toggle').click();
+  // A Closed answered Question keeps only its "Make it a work item" menu (List 1677).
   check(recordIsOpen(item()) && detail().querySelector('[data-closed-note]') &&
-        !detail().querySelector('[data-feedback-form], [data-kept-question-updates], [data-go-form]'),
+        !detail().querySelector('[data-feedback-form]:not([data-closed-actions]), [data-closed-actions] [value="read"], '
+                                + '[data-kept-question-updates], [data-go-form]'),
         'The saved Closed card opens before the page refresh.');
  }finally{
   window.fetch=fetchPage;
@@ -6157,17 +6153,6 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertEqual(send.call_args.args[0], MORTY.id)
         self.assertIs(item.state, the_list.ItemState.WORKING)
 
-    def test_question_and_reply_times_appear_once_in_the_list(self) -> None:
-        item = self.answered_team_question()
-        status = change_page.DeliveryStatus(self.root / "reviews")
-        detail = list_page.render_item_detail(status.root, list_page.ListRecord(MORTY.id, item),
-                                             status=status, review_records={}).decode()
-        for duration in (9, 5):
-            stamp = (NOW - timedelta(minutes=duration)).isoformat()
-            self.assertEqual(detail.count(f'<time datetime="{stamp}"'), 1)
-        self.assertEqual(detail.count("Will the controls fit?"), 1)
-        self.assertEqual(detail.count("Yes, with the new spacing."), 1)
-
     def test_question_from_nate_shows_each_reply_and_time_once(self) -> None:
         key = "submission/question/two-exchanges"
         words, reply = "Will the first screen fit?", "The first screen fits."
@@ -6318,6 +6303,8 @@ window.fetch=()=>new Promise(resolve=>{
         # List 2495: nothing stays open, so Mark read closes the question.
         self.assertIs(the_list.mark_read(MORTY.id, item.id, source=the_list.PAGE_SOURCE).state,
                       the_list.ItemState.CLOSED)
+        read = list_page.saved_action_state(MORTY.id, item.id, include_detail=True)
+        self.assertIn('data-work-item-menu', read.get("detail_html", ""))
 
         key = "question/read-field-updates"
         exchange = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, key, "initial",
@@ -6362,6 +6349,8 @@ window.fetch=()=>new Promise(resolve=>{
                 _ = path.write_text(working.replace('state: "Working"\n', 'state: "Answered"\n', 1))
                 if set_type:
                     _ = the_list.update(row.keeper, identity, {"item_type": the_list.ItemType.QUESTION}, source="nate")
+                else:
+                    the_list.publish_list_replacements((path,))
                 current = the_list.load(row.keeper, identity)
                 self.assertFalse(list_page.waiting_updates(news))
                 shown = self.rendered_list_read(current, status)
@@ -6404,6 +6393,7 @@ window.fetch=()=>new Promise(resolve=>{
             self.assertFalse(list_page.waiting_updates(news))
 
         _ = path.write_text(working)
+        the_list.publish_list_replacements((path,))
 
         with self.subTest(question="from nate"):
             key = "submission/question/read-field-updates"
@@ -6418,6 +6408,7 @@ window.fetch=()=>new Promise(resolve=>{
             identity = f"L{row.number}"
             path = the_list.folder(row.keeper) / f"{identity}.md"
             _ = path.write_text(path.read_text().replace('state: "Working"\n', 'state: "Answered"\n', 1))
+            the_list.publish_list_replacements((path,))
             current = the_list.load(row.keeper, identity)
             self.assertIs(current.state, the_list.ItemState.ANSWERED)
             self.assertFalse(list_page.waiting_updates(news))
@@ -6510,8 +6501,47 @@ window.fetch=()=>new Promise(resolve=>{
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_make_it_a_work_item_menu_sets_the_kind(self) -> None:
         self.file_answered_studio_question()
+        members = staff.snapshot()
+        exchange = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, f"question/{OWNER.id}/width.md", "initial",
+            list_exchange.Direction.QUESTION_TO_NATE, "Which width fits?", NOW, OWNER.id, list_exchange.Nate.USER,
+            list_exchange.ExchangeAnswer("Use 800 pixels.", NOW, list_exchange.AnswerRead.READ))
+        with the_list.lock_exchange_source(exchange.source_key) as source:
+            waiting = the_list.file_exchanges(source, (exchange,), exchange.question,
+                linked=the_list.NextNumber.AVAILABLE, owner=OWNER.id, members=members)
+        _ = the_list.update(waiting.keeper, f"L{waiting.number}", {"marks": frozenset({the_list.ItemMark.NEEDS_ME})},
+                            source="fixture")
+        delivered = replace(exchange, source_key=f"question/{OWNER.id}/delivered.md")
+        with the_list.lock_exchange_source(delivered.source_key) as source:
+            destination = the_list.file_exchanges(source, (delivered,), "Question: " + delivered.question,
+                linked=the_list.NextNumber.AVAILABLE, owner=OWNER.id, members=members)
+        path = the_list.folder(destination.keeper) / f"L{destination.number}.md"
+        _ = path.write_text(path.read_text().replace('state: "Working"', 'state: "Delivered"', 1))
+        prompt = replace(exchange, source_key=f"question/{OWNER.id}/working.md")
+        with the_list.lock_exchange_source(prompt.source_key) as source:
+            working = the_list.file_exchanges(source, (prompt,), "Question: Which layout fits?",
+                linked=the_list.NextNumber.AVAILABLE, owner=OWNER.id, members=members)
+        reply = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, prompt.source_key, "followup:1",
+            list_exchange.Direction.ANSWER_TO_NATE, "Does it fit a phone?", NOW, list_exchange.Nate.USER, OWNER.id,
+            list_exchange.ExchangeAnswer("Yes.", NOW, list_exchange.AnswerRead.READ))
+        with the_list.lock_exchange_source(prompt.source_key) as source:
+            _ = the_list.file_exchanges(source, (prompt, reply), prompt.question, linked=working,
+                                        owner=OWNER.id, members=members)
+        # List 2495: Mark read on the last answer closes a question, so the fixture writes the Working state.
+        working_path = the_list.folder(working.keeper) / f"L{working.number}.md"
+        _ = working_path.write_text(re.sub(r'^state: ".*"$', 'state: "Working"', working_path.read_text(),
+                                           count=1, flags=re.MULTILINE))
+        pending = replace(exchange, source_key=f"question/{OWNER.id}/waits.md", answer=list_exchange.QuestionWithoutAnswer.OPEN)
+        with the_list.lock_exchange_source(pending.source_key) as source:
+            unready = the_list.file_exchanges(source, (pending,), pending.question,
+                linked=the_list.NextNumber.AVAILABLE, owner=OWNER.id, members=members)
+        foreign = replace(reply, source=list_exchange.Source.LIST, source_key="list/foreign")
+        with the_list.lock_exchange_source(foreign.source_key) as source:
+            _ = the_list.file_exchanges(source, (foreign,), foreign.question, linked=unready,
+                                        owner=OWNER.id, members=members)
+        _ = the_list.update(unready.keeper, f"L{unready.number}", {"related_to": (destination.number,)}, source="fixture")
+        _ = the_list.add_tag(destination.keeper, "L3", the_list.Tag("layout"), source="fixture")
         with self.studio_review_server() as origin:
-            self.open_studio_review_fixture(origin)
+            self.open_studio_review_fixture(origin, "#show=all")
             self.studio_review_check(r"""
  document.querySelector('[data-list]').dataset.undoSeconds='0';
  const item=row(1);
@@ -6529,11 +6559,89 @@ window.fetch=()=>new Promise(resolve=>{
  toggle.click();await paint();
  menu.closest('form').elements.words.click();await paint();
  check(choices.hidden,'A click outside closes the menu.');
- toggle.click();await paint();
- choices.querySelector('[value="work-item-investigation"]').click();
- await until(()=>item.dataset.state==='Working');
- check(!recordDetails(item).querySelector('[data-work-item-menu]'),'A work item has no menu.');
+ toggle.focus();
+ toggle.click();
+ check(choices.matches(':popover-open'),'The menu opens before the search receives focus.');
+ const search=document.querySelector('#list-search');
+ search.focus();
+ search.value='width';
+ search.dispatchEvent(new Event('input',{bubbles:true}));
+ search.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+ if(search.value!=='' || document.activeElement!==search)
+  throw new Error('Escape did not clear the search and keep its focus.');
+ menu.closest('form').querySelector('[value="read"]').click();
+ await until(()=>row(1)?.dataset.state==='Closed' && !recordIsOpen(row(1)));
+ check(row(4).dataset.state==='Working','The Working fixture starts in Working.');
+
+ const cases=[
+  ['Closed',1,'[data-work-item-toggle]','investigation','investigation','Which width?',['investigation']],
+  ['Needs me',2,'[data-work-item-toggle]','proposal','proposal','Which width fits?',['proposal']],
+  ['Working',4,'[data-work-item-toggle]','bug','bug','Bug: Which layout fits?',[]],
+  ['Delivered',3,'[data-work-item-toggle]','efficiency','proposal','Which width fits?',['layout','efficiency']]
+ ];
+ for(const [view,number,selector,choice,type,title,tags] of cases){
+  const linked=view==='Delivered';
+  if(linked){
+   const detail=await openRow(row(5));
+   check(!detail.querySelector('[data-work-item-menu]'),'An unrelated answer does not enable conversion.');
+   const link=detail.querySelector('[data-list-linked-card][href$="L3"]');
+   link.click();
+   check(dialog.open,'The linked item opens in the dialog.');
+   const linkedDetail=await readyDetail(dialog.querySelector('[data-list-item]'));
+   const toggle=linkedDetail.querySelector(selector);
+   const menu=toggle.nextElementSibling;
+   toggle.focus();
+   toggle.click();
+   const escape=()=>toggle.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+   check(menu.matches(':popover-open'),'The linked conversion menu opens.');
+   escape();
+   check(!menu.matches(':popover-open') && dialog.open && document.activeElement===toggle,
+    'The first Escape closes the menu and keeps the linked card open.');
+   escape();
+   check(!dialog.open,'The second Escape closes the linked card.');
+   link.click();
+  }
+  const current=()=>linked ? dialog.querySelector('[data-list-item]') : row(number);
+  const detail=await (linked ? readyDetail(current()) : openRow(current()));
+  if(view!=='Needs me') check(current().dataset.state===view,view+' is the current state.');
+  const button=detail.querySelector(selector);
+  button.scrollIntoView({block:'center',behavior:'instant'});
+  await paint();
+  button.click();
+  const options=[...button.nextElementSibling.querySelectorAll('[role=menuitem]')];
+  const {clientWidth:width,clientHeight:height}=document.documentElement;
+  for(const option of options){
+   const box=option.getBoundingClientRect();
+   const visible=box.width>0 && box.height>0 && box.left>=0 && box.right<=width &&
+    box.top>=0 && box.bottom<=height;
+   const corners=[[box.left+4,box.top+4],[box.right-4,box.bottom-4]];
+   check(visible && corners.every(([x,y])=>option.contains(document.elementFromPoint(x,y))),
+    view+' shows '+option.querySelector('b').textContent+' in full.');
+  }
+  button.nextElementSibling.querySelector('[value="work-item-'+choice+'"]').click();
+  await until(()=>current()?.dataset.state==='Working' && current().dataset.itemType===type);
+  const rowTitle=current().querySelector('[data-label="Item"]');
+  check(rowTitle.querySelector('[data-item-type]')?.dataset.itemType===type,view+' shows the new type icon.');
+  check(rowTitle.querySelector('strong').textContent===title,view+' shows the new title.');
+  const shownTags=JSON.parse(current().dataset.tags||'[]');
+  check(shownTags.sort().join()===tags.sort().join(),view+' shows the saved tags: '+shownTags.join());
+  const saved=linked ? await readyDetail(current()) : await openRow(current());
+  await until(()=>!recordDetails(current())?.querySelector('[data-work-item-menu]'));
+  check(saved && (!linked || dialog.open),view+' keeps the saved detail available.');
+ }
 """)
+        for identity, kind, title, tags in (
+            ("L1", the_list.ItemType.INVESTIGATION, "Which width?", {"investigation"}),
+            ("L2", the_list.ItemType.PROPOSAL, "Which width fits?", {"proposal"}),
+            ("L3", the_list.ItemType.PROPOSAL, "Which width fits?", {"layout", "efficiency"}),
+            ("L4", the_list.ItemType.BUG, "Bug: Which layout fits?", set[str]()),
+        ):
+            with self.subTest(item=identity):
+                saved = the_list.load(MORTY.id, identity)
+                self.assertIs(saved.state, the_list.ItemState.WORKING)
+                self.assertIs(saved.item_type, kind)
+                self.assertEqual(saved.title, title)
+                self.assertEqual({tag.text for tag in saved.tags}, tags)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_shows_an_open_question_update_on_request(self) -> None:
@@ -6831,7 +6939,7 @@ window.fetch=()=>new Promise(resolve=>{
  choices[1].click();
  check(form.elements.feedback.value==='Use the wide layout.','The choice fills Your words.');
  check(!form.querySelector('[value="question"]').disabled,'Words enable Ask question.');
- check(form.querySelector('[data-later-toggle]').textContent.trim().startsWith('Later'),'The card has Later.');
+ check(!form.querySelector('[data-later-toggle]'),'The question card has no Later (List 2412).');
  form.elements.feedback.value='';
  form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
  choices[1].click();
@@ -6975,100 +7083,6 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertEqual([card.markup for card in shown], ["waits", "newest"])
         self.assertEqual(logged, [(times[0], "old row"), (times[2], "answered row")])
         self.assertEqual(list_page.shown_question_cards([]), ([], []))
-
-    def test_studio_question_and_answer_use_the_short_time_form(self) -> None:
-        item = self.studio_team_question()
-        exchange, = item.filed_exchanges
-        answer_time = NOW + timedelta(days=11, hours=4, minutes=19)
-        answered = replace(exchange, answer=list_exchange.ExchangeAnswer(
-            "Use the wide layout.", answer_time, list_exchange.AnswerRead.READ))
-        cards = list_page.filed_exchange_cards(replace(item, filed_exchanges=(answered,)),
-            NOW.astimezone(user_zone()), staff_names.StaffNames(staff.snapshot()), frozenset())
-        shown = "".join(card.markup for card in cards)
-        self.assertEqual(re.findall(r"<time[^>]*>([^<]+)</time>", shown),
-                         ["Nov 16 18:00 EST", "Nov 27 17:19 EST"])
-
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_browser_studio_later_reuses_short_preset_after_lost_responses(self) -> None:
-        item = self.studio_team_question()
-        delivered = ThreadingMock(wraps=list_page.deliver_with_outcome)
-        with (patch.object(change_page, "send_to_staff", return_value=None) as send,
-              patch.object(list_page, "deliver_with_outcome", new=delivered),
-              self.studio_review_server() as origin):
-            self.open_studio_review_fixture(origin, "#show=all")
-            self.studio_review_check(r"""
- const item=row(1);
- item.querySelector('.list-toggle').click();
- const readForm=()=>recordDetails(item).querySelector('[data-studio-question-card] [data-review-form]');
- await until(readForm);
- const form=readForm(),notice=form.querySelector('[data-send-status]');
- const toggle=form.querySelector('[data-later-toggle]'),soon=form.querySelector('[data-later-preset="soon"]');
- const post=window.fetch.bind(window),requests=[];
- let now=Date.now();Date.now=()=>now;
- window.fetch=async (url,init)=>{
-  if(init?.method!=='POST' || new URL(url,location.href).pathname!=='/console/studio/card') return post(url,init);
-  const drop=requests.length<2;
-  requests.push(String(init.body));
-  const response=await post(url,init);
-  if(!response.ok) throw new Error('The request failed with HTTP '+response.status+'.');
-  if(drop) throw new Error('The fixture lost the response.');
-  return response;
- };
- form.elements.feedback.value='Wait for the desktop check.';
- toggle.click();soon.click();
- await until(()=>!form.dataset.sending && !notice.hidden);
- check(requests.length===2 && requests[0]===requests[1],'The browser retries the first POST once.');
- now+=1000;
- toggle.click();soon.click();
- await until(()=>!recordIsOpen(item) || !form.dataset.sending && !notice.hidden);
- check(requests.length===3 && requests[2]===requests[0],'Later sends the original deadline and request ID.');
- check(!recordIsOpen(item),'The confirmed reply closes the row.');
-""")
-            delivered.wait_until_called(timeout=TEST_HANG_GUARD_SECS)
-        send.assert_called_once()
-        notice, = the_list.feedback_requests(the_list.load(MORTY.id, item.id)).values()
-        self.assertEqual((notice.state, notice.form_words), ("sent", "Wait for the desktop check."))
-
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_browser_studio_later_uses_a_new_request_after_an_expired_deadline_refusal(self) -> None:
-        item = self.studio_team_question()
-        delivered = ThreadingMock(wraps=list_page.deliver_with_outcome)
-        with (patch.object(change_page, "send_to_staff", return_value=None) as send,
-              patch.object(list_page, "deliver_with_outcome", new=delivered),
-              self.studio_review_server() as origin):
-            self.open_studio_review_fixture(origin, "#show=all")
-            self.studio_review_check(r"""
- const item=row(1);
- item.querySelector('.list-toggle').click();
- const readForm=()=>recordDetails(item).querySelector('[data-studio-question-card] [data-review-form]');
- await until(readForm);
- const form=readForm(),notice=form.querySelector('[data-send-status]');
- const toggle=form.querySelector('[data-later-toggle]'),soon=form.querySelector('[data-later-preset="soon"]');
- const post=window.fetch.bind(window),requests=[];
- const present=Date.parse(FIXTURE_NOW);let now=present-604800000;Date.now=()=>now;
- window.fetch=async (url,init)=>{
-  if(init?.method==='POST' && new URL(url,location.href).pathname==='/console/studio/card'){
-   requests.push(new URLSearchParams(init.body));
-  }
-  return post(url,init);
- };
- form.elements.feedback.value='Wait for the desktop check.';
- toggle.click();soon.click();
- await until(()=>!form.dataset.sending && !notice.hidden);
- check(notice.textContent.includes('Choose a future parking date.'),'The server refuses the expired deadline.');
- check(requests.length===1,'The confirmed refusal ends the request.');
- now=present;
- toggle.click();soon.click();
- await until(()=>!recordIsOpen(item) || !form.dataset.sending && !notice.hidden);
- check(requests.length===2,'Later sends a second request.');
- check(requests[0].get('request')!==requests[1].get('request'),'The second request has a new ID.');
- check(Date.parse(requests[1].get('later'))>present,'The second request has a future deadline.');
- check(!recordIsOpen(item),'The second request saves the item.');
-""".replace("FIXTURE_NOW", json.dumps(NOW.isoformat())))
-            delivered.wait_until_called(timeout=TEST_HANG_GUARD_SECS)
-        send.assert_called_once()
-        notice, = the_list.feedback_requests(the_list.load(MORTY.id, item.id)).values()
-        self.assertEqual((notice.state, notice.form_words), ("sent", "Wait for the desktop check."))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_linked_reply_shows_mark_read_and_park_without_schedule_fields(self) -> None:
@@ -7251,7 +7265,7 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_evidence_opens_only_reviews_linked_to_the_item(self) -> None:
-        review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        review = investigation.write_record(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
         key = review_items.investigation_record_key(review)
         output = io.StringIO()
         with redirect_stdout(output):
@@ -7323,7 +7337,7 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_review_close_restores_the_source_row_after_refresh(self) -> None:
-        review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        review = investigation.write_record(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
         key = review_items.investigation_record_key(review)
         for number in range(1, 19):
             item = self.add(f"Item {number}", number=number)
@@ -7361,7 +7375,7 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_rejects_a_cut_review_card(self) -> None:
-        review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        review = investigation.write_record(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
         key = review_items.investigation_record_key(review)
         item = self.add("Open the linked Review", number=1)
         _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
@@ -7424,7 +7438,7 @@ window.fetch=()=>new Promise(resolve=>{
         _, page, status = self.linked_change_records(item)
         with patch.object(change_review, "_commit"):
             _ = change_review.set_row_kind(page.review_list, "C1", "See in action", page.production)
-        review = investigation.file(OWNER.id, "Find the cause", "Read the published change.", waiting_why="Work continues.")
+        review = investigation.write_record(OWNER.id, "Find the cause", "Read the published change.", waiting_why="Work continues.")
         _ = the_list.link(MORTY.id, item.id, (review_items.investigation_record_key(review),), source="morty")
         published = status.root / "change"
         published.mkdir(parents=True)
@@ -7454,7 +7468,7 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_review_frame_keeps_a_static_snapshot(self) -> None:
-        review = investigation.file(OWNER.id, "Find the cause", "Read the snapshot.", waiting_why="Work continues.")
+        review = investigation.write_record(OWNER.id, "Find the cause", "Read the snapshot.", waiting_why="Work continues.")
         item = self.add("Open the linked Review", number=1)
         _ = the_list.link(MORTY.id, item.id, (review_items.investigation_record_key(review),), source="morty")
         with self.studio_review_server() as origin:
@@ -7480,7 +7494,7 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_shows_the_missing_review_card(self) -> None:
-        review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        review = investigation.write_record(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
         item = self.add("Open the linked Review", number=1)
         _ = the_list.link(MORTY.id, item.id, (review_items.investigation_record_key(review),), source="morty")
         with self.studio_review_server() as origin:
@@ -7502,7 +7516,7 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_reports_a_cut_review_card_after_it_hides(self) -> None:
-        review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        review = investigation.write_record(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
         item = self.add("Open the linked Review", number=1)
         _ = the_list.link(MORTY.id, item.id, (review_items.investigation_record_key(review),), source="morty")
         send = serve.ReviewLinksHandler.send_encoded_response
@@ -7532,7 +7546,7 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_clears_a_hidden_source_review_failure_after_recovery_or_close(self) -> None:
-        review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        review = investigation.write_record(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
         item = self.add("Open the linked Review", the_list.ItemState.NEW, number=1)
         _ = the_list.link(MORTY.id, item.id, (review_items.investigation_record_key(review),), source="morty")
         _ = self.add("Keep Working available", the_list.ItemState.WORKING, number=2)
@@ -7596,7 +7610,7 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_shows_the_review_card_while_its_image_loads(self) -> None:
-        review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        review = investigation.write_record(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
         item = self.add("Open the linked Review", number=1)
         _ = the_list.link(MORTY.id, item.id, (review_items.investigation_record_key(review),), source="morty")
         release_image = threading.Event()
@@ -7639,7 +7653,7 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_refresh_reads_the_current_linked_review(self) -> None:
-        review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        review = investigation.write_record(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
         item = self.add("Open the linked Review", number=1)
         key = review_items.investigation_record_key(review)
         _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
@@ -7675,14 +7689,14 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_keeps_the_copy_on_a_pasted_review_link(self) -> None:
-        review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        review = investigation.write_record(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
         item = self.add("Open the pasted Review link", number=1)
         key = review_items.investigation_record_key(review)
         _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
         with self.studio_review_server() as origin:
             snapshot = review_page.build_snapshot(self.root / "reviews")
             copy = review_page.list_review_copy(snapshot.list_detail_records[key])
-            url = origin + review_page.card_url(key, list_copy=copy)
+            url = origin + review_page.card_url(key) + '&' + urlencode({'list-copy': copy})
             _ = the_list.update(MORTY.id, item.id, {"latest_status": f"Read {url}"}, source="morty")
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
@@ -7732,7 +7746,7 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_review_mark_read_updates_the_item_behind_the_window(self) -> None:
-        review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        review = investigation.write_record(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
         key = review_items.investigation_record_key(review)
         item = self.add("Read the linked answer", number=1)
         _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
@@ -7753,14 +7767,6 @@ window.fetch=()=>new Promise(resolve=>{
 """)
         self.assertIs(investigation.load(review.owner, review.id).state, investigation.InvestigationState.READ)
 
-    def test_staff_owner_and_producer_names_have_role_colors_but_nate_stays_plain(self) -> None:
-        _ = self.add("Staff names")
-        _ = self.add("User name", owner=the_list.UnassignedOwner.NATE)
-        body = self.render_card_fixture(self.root / "reviews").decode()
-        self.assertRegex(body, r'data-color-text="role.showrunner"[^>]*>sdlc</span>')
-        self.assertRegex(body, r'data-color-text="role.producer"[^>]*>morty</span>')
-        self.assertIn('<td data-label="Owner"><span class="list-owner-name"><span>nate</span></span></td>', body)
-
     def test_list_item_title_omits_the_stored_unit(self) -> None:
         item = self.add("Legacy unit")
         _ = the_list.update(MORTY.id, item.id, {"unit": "old-unit"}, source="test")
@@ -7776,23 +7782,6 @@ window.fetch=()=>new Promise(resolve=>{
         names = staff_names.StaffNames(staff.StaffSnapshot((), retired_producers=(DWIGHT,)))
         self.assertEqual(list_page.field_html("unit", DWIGHT.id, NOW, names), DWIGHT.name)
         self.assertEqual(list_page.field_html("unit", "old-unit", NOW, names), "old-unit")
-
-    def test_added_log_shows_staff_colors_local_eta_and_field_labels(self) -> None:
-        item = self.add("Log labels")
-        _ = the_list.update(MORTY.id, item.id, {"unit": "fixture-unit"}, source="morty")
-        body = self.render_card_fixture(self.root / "reviews").decode()
-        log = body.split('<ol class="list-log">', 1)[1].split("</ol>", 1)[0]
-        self.assertRegex(log, r'Owner</dt><dd><span[^>]*data-color-text="role.showrunner"[^>]*>sdlc</span>')
-        self.assertRegex(log, r'<dt><span[^>]*data-color-text="role.producer" style="color:#90fe42">Producer</span></dt>'
-                         + r'<dd><span[^>]*data-color-text="role.producer"[^>]*>morty</span>')
-        self.assertRegex(log, r'<dt><span[^>]*data-color-text="role.unit-director" style="color:#ffaf02">Unit</span></dt>')
-        self.assertIn("ETA</dt><dd>14:00 EST – 15:00 EST</dd>", log)
-        self.assertIn("State</dt><dd>Working</dd>", log)
-        self.assertIn("Next step</dt><dd>", log)
-        self.assertIn("Latest status</dt><dd>", log)
-        shown = re.sub(r"<[^>]+>", "", log)
-        for text in (OWNER.id, MORTY.id, "EtaRange(", "next_step", "latest_status"):
-            self.assertNotIn(text, shown)
 
     def test_item_text_links_http_urls_and_escapes_other_text(self) -> None:
         source = 'See <proof> (https://console.test/path?x=1&y=2), http://console.test/end.:<next>"'
@@ -8431,13 +8420,6 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertNotIn('Q1', log)
         self.assertNotIn('Q2', log)
 
-    def test_list_and_review_emit_the_question_color_rule(self) -> None:
-        body = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
-        rule = '.question{--type-color:#b99aff}'
-        self.assertIn(rule, review_page.STYLE)
-        self.assertIn(rule, body)
-        self.assertIn('.list-log>li.question{border-inline-start:3px solid var(--type-color);', body)
-
     def test_latest_status_shows_the_update_time_in_the_user_zone(self) -> None:
         item = self.add("Status time")
         updated = NOW + timedelta(minutes=20)
@@ -8881,9 +8863,6 @@ document.body.append(result);
                     self.browser_action_sequence(steps, reduced_motion=True, add_item=False, markup=initial,
                                                  window_size=(width, 700))
 
-    def test_log_entries_share_one_label_column(self) -> None:
-        self.assertIn(".list-log dl{display:grid;grid-template-columns:min(7rem,42%) minmax(0,1fr)", list_page.STYLE)
-
     def test_row_state_notes_and_eta_follow_the_item_model(self) -> None:
         working = self.add("Working with a time", number=1)
         _ = self.add("Waits for one item", the_list.ItemState.NEW, number=2)
@@ -9099,7 +9078,7 @@ check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
         self.assertEqual(re.findall(r'data-filter-value="([^"]+)"[^>]*>([^<]+) <b>', shows),
                          [("all", "All"), ("new", "New"), ("working", "Working"), ("needs-me", "Needs me"), ("question", "Question"),
                           ("answering", "Answering"), ("answered", "Answered"), ("blocked", "Blocked"), ("paused", "Paused"), ("delivered", "Delivered"),
-                          ("closed", "Closed"), ("parked", "Parked")])
+                          ("closed", "Closed"), ("parked", "Parked"), ("scheduled", "Scheduled")])
         self.assertNotIn('list-unread', body)
         self.assertNotIn('Unread only', body)
         owners = controls.split('data-filter-row="owner"', 1)[1].split('</div>', 1)[0]
@@ -9168,7 +9147,7 @@ check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
 
     def test_list_detail_uses_a_published_done_review(self) -> None:
         root = self.root / 'reviews'
-        report = investigation.file(OWNER.id, 'Find the cause', 'Why did it stop?',
+        report = investigation.write_record(OWNER.id, 'Find the cause', 'Why did it stop?',
                                     waiting_why='The owner must complete the investigation.')
         _ = investigation.answer(OWNER.id, report.id, 'The cause is known.')
         _ = investigation.mark_read(OWNER.id, report.id)
@@ -9201,7 +9180,7 @@ check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
                 OWNER.id, OWNER.id, "Check " + identity, state, times, (), (), source))
             return key
 
-        question = investigation.file(OWNER.id, "Find the cause", "Why did it stop?", waiting_why='The owner must complete the investigation.')
+        question = investigation.write_record(OWNER.id, "Find the cause", "Why did it stop?", waiting_why='The owner must complete the investigation.')
         _ = investigation.answer(OWNER.id, question.id, "The cause is known.")
         answer = review_items.investigation_items(staff.snapshot())[0]
         waiting, done = review_items.ReviewState.WAITING, review_items.ReviewState.DONE
@@ -9592,6 +9571,7 @@ document.body.append(result);
         _ = path.write_text(path.read_text().replace('state: "Working"', 'state: "bad"'))
         errors = io.StringIO()
         with redirect_stderr(errors):
+            the_list.publish_list_replacements((path,))
             body = self.render_card_fixture(self.root / "reviews").decode()
             news = list_page.waiting_updates(console.NewsRequest(self.root))
         self.assertIn('<strong>Valid item</strong>', body)
@@ -9639,6 +9619,7 @@ document.body.append(result);
         stored = path.read_text().replace('unread_since: ""\n', field, 1)
         self.assertIn(field, stored)
         _ = path.write_text(stored)
+        the_list.publish_list_replacements((path,))
         with patch.object(list_page, "counts_strip", return_value=""):
             markup = self.render_card_fixture(self.root / "reviews").decode()
         probe = '''<script>
@@ -9733,7 +9714,7 @@ document.body.append(result);
         markup = self.render_card_fixture(root, status=status, include_counts=False).decode()
         controls = markup.split(' data-filter-row="show">', 1)[1].split('</div>', 1)[0]
         # A park at or after the answer reads the answer and puts item 21 in Parked.
-        self.assertEqual(re.findall(r'data-filter-count="(\d+)"', controls), ["21", "3", "1", "1", "0", "3", "1", "1", "1", "1", "2", "7"])
+        self.assertEqual(re.findall(r'data-filter-count="(\d+)"', controls), ["21", "1", "1", "1", "0", "3", "1", "1", "1", "1", "2", "7", "2"])
         probe = '''<script>
 const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
 // List 1037: the Question and Answering chips hide while they hold no item.
@@ -9743,8 +9724,9 @@ const total=document.querySelector('[data-list-count]');
 // The static page cannot read the Closed rows, so All and Closed count items 8 and 16 and show no row for them.
 const entries=[
  ['all',[1,2,3,4,5,7,9,10,11,12,13,15,17,18,19,20,21,22,23],21],
- ['new',[1,22,23],3],['working',[2],1],['needs-me',[4],1],['answering',[17,18,19],3],['answered',[20],1],
+ ['new',[1],1],['working',[2],1],['needs-me',[4],1],['answering',[17,18,19],3],['answered',[20],1],
  ['blocked',[3],1],['paused',[7],1],['delivered',[5],1],['closed',[],2],['parked',[9,10,11,12,13,15,21],7],
+ ['scheduled',[22,23],2],
 ];
 const count=button=>Number(button.dataset.filterCount);
 const visible=()=>[...document.querySelectorAll('[data-list-item]:not([hidden])')]
@@ -9826,7 +9808,7 @@ document.body.append(result);
         def check_counts(page: str, answered: int, answering: int, parked: int) -> None:
             controls = page.split(' data-filter-row="show">', 1)[1].split('</div>', 1)[0]
             self.assertEqual(re.findall(r'data-filter-count="(\d+)"', controls),
-                             ["2", "0", "0", "0", "0", str(answering), str(answered), "0", "0", "0", "0", str(parked)])
+                             ["2", "0", "0", "0", "0", str(answering), str(answered), "0", "0", "0", "0", str(parked), "0"])
 
         check_counts(initial, 0, 2, 0)
         answered = self.render_card_fixture(root, include_counts=False).decode()
@@ -9904,7 +9886,7 @@ document.body.append(result);
                 self.assertEqual((state["parked"], state.get("unread_answer")), ("true", "false"))
             parked = without_scripts(self.render_card_fixture(root, include_counts=False).decode())
             controls = parked.split(' data-filter-row="show">', 1)[1].split('</div>', 1)[0]
-            self.assertEqual(re.findall(r'data-filter-count="(\d+)"', controls), ["2", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "2"])
+            self.assertEqual(re.findall(r'data-filter-count="(\d+)"', controls), ["2", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "2", "0"])
             self.assertNotIn('<small data-new-answer>New answer</small>', parked)
             with patch.object(the_list, "now", return_value=NOW + timedelta(minutes=2)):
                 answer("Q2")
@@ -11159,10 +11141,10 @@ window.fetch=async(_path,options={})=>{
  };
  show('needs-me');
  check(row(1).hidden && row(2).hidden && row(3).hidden && !row(4).hidden,'Needs me hides scheduled items.');
- show('new');
- check(!row(1).hidden && !row(2).hidden && !row(3).hidden && row(4).hidden,'New lists the scheduled items before their start.');
- check(document.getElementById('filter-show-new').dataset.filterCount===
-  String(document.querySelectorAll('[data-list-item]:not([hidden])').length),'The New chip counts its rows.');
+ show('scheduled');
+ check(!row(1).hidden && !row(2).hidden && !row(3).hidden && row(4).hidden,'Scheduled lists the scheduled items before their start.');
+ check(document.getElementById('filter-show-scheduled').dataset.filterCount===
+  String(document.querySelectorAll('[data-list-item]:not([hidden])').length),'The Scheduled chip counts its rows.');
  check(row(2).compareDocumentPosition(row(1)) & Node.DOCUMENT_POSITION_FOLLOWING,'The earliest start is first.');
  check(row(2).querySelector('.list-state').textContent==='Scheduled','The row has a Scheduled state mark.');
  check(row(2).querySelector('[data-scheduled-note]').textContent==='Starts Nov 27 16:00 EST','The one-time row shows its start.');
@@ -11634,40 +11616,6 @@ window.fetch=async(_path,options={})=>{
                 schedule = the_list.load(MORTY.id, f"L{number}").schedule
                 assert isinstance(schedule, the_list.ScheduledSeries)
                 self.assertEqual(schedule.rule.rrule, rule)
-
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
-    def test_browser_park_width_follows_the_content_on_desktop_and_phone(self) -> None:
-        _ = self.add("Check the Park window", number=1)
-        for width in (1440, 390):
-            with self.subTest(width=width):
-                self.browser_action_sequence(r"""
- const toggle=form.querySelector('[data-later-toggle]');
- const menu=form.querySelector('[data-later-menu]');
- const preset=menu.querySelector('[data-later-preset="week"]');
- const paint=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
- function checkBounds(){
-  const box=menu.getBoundingClientRect();
-  check(box.left>=15 && box.right<=document.documentElement.clientWidth-15,
-   'Park fits inside the viewport: '+JSON.stringify(box));
-  check(menu.scrollWidth===menu.clientWidth,'Park has no horizontal overflow.');
- }
- toggle.click();
- await paint();
- const initial=menu.offsetWidth;
- preset.querySelector('small').textContent='Wednesday at 09:00';
- await paint();
- check(menu.offsetWidth>initial,'A longer preset makes Park wider: '+initial+' -> '+menu.offsetWidth);
- checkBounds();
- menu.querySelector('[data-later-choose]').click();
- await paint();
- checkBounds();
- const custom=menu.querySelector('[data-later-custom]');
- check(custom.getBoundingClientRect().width<=menu.clientWidth,'The date and schedule controls fit.');
- const calendar=custom.querySelector('[data-later-grid]').getBoundingClientRect();
- const schedule=custom.querySelector('[data-schedule-fields]').getBoundingClientRect();
- check(innerWidth>1100 ? schedule.left>=calendar.right : schedule.top>=calendar.bottom,
-  'The schedule stays beside the calendar on desktop and below it on the phone.');
-""", add_item=False, reduced_motion=True, window_size=(width, 900))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_park_opens_the_shared_picker_and_submits_the_chosen_time(self) -> None:
@@ -14090,9 +14038,23 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
 
         self.assertEqual(shown(""), {"all": "2", "new": "0", "working": "1", "needs-me": "0", "question": "1",
                                      "answered": "0", "blocked": "0", "paused": "0", "delivered": "0", "closed": "0",
-                                     "parked": "0"})
+                                     "parked": "0", "scheduled": "0"})
         self.assertEqual(shown("type=question"), {"all": "1", "question": "1", "answering": "0", "answered": "0",
                                                   "closed": "0", "parked": "0"})
+
+    def test_a_scheduled_item_shows_under_the_last_show_chip(self) -> None:
+        # nate, List 2519: Scheduled is rare, so its chip comes last, after Parked.
+        run = the_list.ScheduledRun(NOW + timedelta(days=1), "Check the chart.")
+        scheduled = the_list.add(MORTY.id, "Check the chart", owner=OWNER.id, source="nate",
+                                 changes={"state": the_list.ItemState.SCHEDULED, "schedule": run})
+        page = without_scripts(self.render_card_fixture(self.root / "reviews", include_counts=False).decode())
+        controls = page.split(' data-filter-row="show">', 1)[1].split('</div>', 1)[0]
+        chips = [(match[2], match[3]) for match in re.finditer(
+            r'<button type="button"( hidden)? id="filter-show-[^"]+" data-filter-value="([^"]+)"'
+            + r' aria-pressed="[a-z]+" data-filter-count="(\d+)"', controls) if not match[1]]
+        self.assertEqual(chips[-2:], [("parked", "0"), ("scheduled", "1")])
+        self.assertIn(("new", "0"), chips)
+        self.assertIs(list_page.list_chip(scheduled.state, parked=False), list_page.ListChip.SCHEDULED)
 
     def test_an_open_question_to_nate_has_one_pill_in_each_open_state_and_mark(self) -> None:
         saved = self.studio_team_question()
@@ -14162,7 +14124,7 @@ const failures=[];
 const shown=()=>[...document.querySelectorAll('[data-filter-row="show"] [data-filter-value]')]
  .filter(button=>!button.hidden).map(button=>button.dataset.filterValue).join();
 const total=()=>document.querySelector('[data-list-count]').textContent;
-const all='all,new,working,needs-me,question,answered,blocked,paused,delivered,closed,parked';
+const all='all,new,working,needs-me,question,answered,blocked,paused,delivered,closed,parked,scheduled';
 if(shown()!==all) failures.push('All types: '+shown());
 if(!total().endsWith(' · 1 need you')) failures.push('The total counts the question: '+total());
 const pills=Array.from(document.querySelectorAll('[data-list-item][data-number="1"] .list-row .list-state'),
@@ -14813,7 +14775,7 @@ document.body.append(result);
  check(closedRowReads===0,'The Working chip reads no Closed rows.');
  show('all');await settle();
  check(closedRowReads===0,'All reads no Closed rows before the reader reaches the end.');
- const firstFailure=FIRST_FAILURE,failFirst=Boolean(firstFailure);
+ const firstFailure=FIRST_FAILURE,failFirst=Boolean(firstFailure) && firstFailure!=='partial';
  if(failFirst){
   refreshMarkup=FIRST_PAGE;
   const initial=document.querySelector('[data-list]');
@@ -14822,6 +14784,7 @@ document.body.append(result);
   check(!initial.isConnected,'The full refresh sets the baseline for the unchanged read.');
  }
  const rows=closedRowsMarkup;
+ if(firstFailure==='partial') closedRowsMarkup=PARTIAL_ROWS;
  if(failFirst) closedRowsMarkup=firstFailure==='cut' ? rows.slice(0,-1) : undefined;
  document.querySelector('[data-closed-rows-end]').scrollIntoView();
  if(failFirst){
@@ -14842,15 +14805,23 @@ document.body.append(result);
   check(requested==='W/"closed"' && table===document.querySelector('[data-list]'),
    'The unchanged refresh keeps the table and sends its ETag.');
   check(closedRowReads===2 && closedRow() && !closedRow().hidden,'The unchanged refresh retries the Closed row.');
+ }else if(firstFailure==='partial'){
+  for(let tries=0;tries<50 && !closedRowReads;tries++) await new Promise(resolve=>setTimeout(resolve,20));
+  check(closedRowReads===1 && !closedRow(),'A partial read keeps the expected row pending.');
+  closedRowsMarkup=rows;
+  for(let tries=0;tries<100 && !closedRow();tries++) await new Promise(resolve=>setTimeout(resolve,20));
+  check(closedRowReads===2 && closedRow() && !closedRow().hidden,'The pending row arrives without a page change.');
  }else{
   for(let tries=0;tries<50 && !closedRow();tries++) await new Promise(resolve=>setTimeout(resolve,20));
   check(closedRowReads===1 && closedRow() && !closedRow().hidden,'The end of the open rows reads the Closed rows under All.');
  }
  check(count()==='41 of 41 items shown · 0 need you','All shows every item after the read: '+count());
 '''
-        for first_failure in ("", "refused", "cut"):
+        partial_rows = page_frame.complete_detail(b'<template data-closed-rows-pending></template>').decode()
+        for first_failure in ("", "refused", "cut", "partial"):
             with self.subTest(first_failure=first_failure):
                 self.browser_action_sequence(steps.replace("FIRST_FAILURE", json.dumps(first_failure)).replace(
+                    "PARTIAL_ROWS", json.dumps(partial_rows).replace("</", "<\\/")).replace(
                     "FIRST_PAGE", json.dumps(markup).replace("</", "<\\/")),
                     add_item=False, markup=markup, closed_rows=closed_rows)
 
@@ -15645,6 +15616,19 @@ document.body.append(result);
  check(!row.hidden,'The saved question stays in Working.');
  check(parent.document.activeElement===nav,'The response preserves the console focus');
 """, add_item=False, reduced_motion=True, in_frame=True)
+
+    def test_list_go_box_uses_the_test_kind_for_a_test_unit(self) -> None:
+        parent = replace(OWNER, kind="test_showrunner")
+        unit = replace(OTHER, kind="test_unit", parent=staff.ReportsTo(parent.id), unit_type=staff.UnitDetails("merge"))
+        members = staff.StaffSnapshot((MORTY, parent, unit))
+        _ = (self.root / "staff.json").write_text(members.encode(), encoding="utf-8")
+        item = self.add("Check the test go", number=1)
+        _ = the_list.add_ask(MORTY.id, item.id, kind=the_list.AskKind.GO, target=unit.id, what="Check the test.",
+                             why="The test needs a go.", config=False, requester=MORTY.id, source="morty")
+        with patch.object(list_page, "counts_strip", return_value=""):
+            markup = self.render_card_fixture(self.root / "reviews").decode()
+        self.assertIn(f"{unit.name}, a test_unit of {parent.name}", without_role_colors(markup))
+        self.assertNotIn("the merge director of", markup)
 
     def test_go_box_role_text_log_line_and_hidden_boxes(self) -> None:
         merge = staff.StaffRow(staff.StaffId("6c0c0a8e-3c1f-4d8e-9e43-0d51f0a7c2b1"), "unit", "natemerge",

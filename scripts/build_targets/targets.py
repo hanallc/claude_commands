@@ -276,8 +276,14 @@ def local_hold_states() -> tuple[TargetState, ...]:
     """Read the local hold without importing remote claim readers."""
     from scripts.build_hold import build_hold
 
+    return hold_states(build_hold.holder_directory())
+
+
+def hold_states(directory: Path, kept: tuple[KeptClaim, ...] = ()) -> tuple[TargetState, ...]:
+    from scripts.build_hold import build_hold
+
     try:
-        holds = build_hold.home_holds(build_hold.holder_directory())
+        holds = build_hold.home_holds(directory)
         if not holds.in_force:
             return (Free(),)
         now = utc_now()
@@ -286,7 +292,7 @@ def local_hold_states() -> tuple[TargetState, ...]:
             (ReleaseOverdue(holder.release.at) if build_hold.release_overdue(holder.release, now)
              else ReleaseEstimated(holder.release.at))
             if isinstance(holder.release, build_hold.KnownReleaseEta) else UntilReleased(),
-            HolderSession(build_hold.holder_session(holder.key)), words=holder.words) for holder in holds.in_force)
+            HolderSession(build_hold.holder_session(holder.key)), kept, holder.words) for holder in holds.in_force)
     except build_hold.ReleaseRecordReadError as error:
         return (StateUnreadable(build_hold.release_record_error_line(error)),)
     except (OSError, UnicodeError, ConfigError) as error:
@@ -300,6 +306,7 @@ def ssh_target_state(target: SshTarget) -> TargetState:
 def ssh_target_snapshot(target: SshTarget) -> TargetSnapshot:
     """Read remote claim, block and backoff records once, without probing the target."""
     from scripts.build_hold import build_hold
+    from scripts.build_hold.shared_state_defaults import target_directory
     from scripts.mac_test import mac_test
 
     claims: tuple[mac_test.HeldClaim, ...] = ()
@@ -315,6 +322,9 @@ def ssh_target_snapshot(target: SshTarget) -> TargetSnapshot:
         backoff = eligibility.read_backoff(utc_now().timestamp(), target.name, strict=True)
         shown = status_claims(target, claims)
         kept = tuple(kept_claim(claim) for claim in shown if mac_test.run_is_kept(claim.record))
+        holds = hold_states(target_directory(target.name) / "holders", kept)
+        if not isinstance(holds[0], Free):
+            return TargetSnapshot(target, holds, claims, backoff)
         if not isinstance(block, mac_test.NoMacBlock):
             block_end = ExpiresAt(block.expires) if block.expires > utc_now() else AwaitingBlockRemoval(block.expires)
             session = (HolderSession(block.delivery.name)

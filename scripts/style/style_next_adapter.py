@@ -458,8 +458,12 @@ def _follow_matches(claim: Mapping[str, object], outcome: style_ledger.Declarati
             return (reply_declaration(declaration["declaration"]) == outcome.declaration
                     and (json_text(declaration["path"]), json_integer(declaration["line"])) == (outcome.path, outcome.line))
         case style_ledger.DeclarationRemoved():
-            return (status == "declaration_removed"
-                    and reply_declaration(declaration["declaration"]) == outcome.declaration)
+            if status != "declaration_removed":
+                return False
+            subject = declaration["declaration"]
+            if isinstance(outcome.declaration, str):
+                return subject == outcome.declaration
+            return reply_declaration(subject) == outcome.declaration
         case style_ledger.FindingSite(evidence=style_ledger.UnchangedSite() as evidence):
             if status != "finding_site":
                 return False
@@ -489,7 +493,9 @@ def _follow_claimed_mutations(ledger: style_ledger.Ledger, identities: tuple[str
             finding = outcome.finding
             identity = finding.finding_id
             claim = mutations[identity]
-            if ledger.finding_anchor(finding) != _follow_anchor(claim["anchor"]) or not _follow_matches(claim, outcome):
+            file_removed = isinstance(outcome, style_ledger.DeclarationRemoved) and isinstance(outcome.declaration, str)
+            if (not _follow_matches(claim, outcome)
+                    or (not file_removed and ledger.finding_anchor(finding) != _follow_anchor(claim["anchor"]))):
                 raise StaleSelection(f"stale selection: the follow proof for {identity} changed")
             if isinstance(finding.state, style_ledger.Filed) and not isinstance(outcome, style_ledger.DeclarationRenamed):
                 issue = finding.state.proposal

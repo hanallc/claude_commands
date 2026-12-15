@@ -15,7 +15,7 @@ import sys
 from scripts.agents.remote import local_machine
 from scripts.lib import build_folder_lock, build_folders, checkout_safety, finished_output, git_files, merged_branch, removal_guard
 from scripts.lib.checkout_safety import WorktreeKeepReason as WorktreeKeepReason
-from scripts.production import staff
+from scripts.production import production_doc, staff
 from scripts.worktree import worktree_records, worktrees
 
 
@@ -121,6 +121,12 @@ def assess_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot: 
         if any(home.is_relative_to(path) for home in homes):
             rows.append(KeptWorktree(path, WorktreeKeepReason.UNIT_HOME))
             continue
+        if production_checkout(path):
+            rows.append(KeptWorktree(path, WorktreeKeepReason.PRODUCTION_CHECKOUT))
+            continue
+        if checkpoint_group_head(path):
+            rows.append(KeptWorktree(path, WorktreeKeepReason.CHECKPOINT_GROUP))
+            continue
         if (in_use := gate_or_lock_keep(path)) is not None:
             rows.append(KeptWorktree(path, in_use))
             continue
@@ -134,6 +140,31 @@ def assess_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot: 
     return tuple(rows)
 
 
+def production_checkout(path: Path) -> bool:
+    """Tell if a production registers the checkout or its branch; a check that fails counts as registered.
+
+    A merge integration checkout is clean and on origin/main after each promotion, but it is never finished.
+    """
+    try:
+        head = git_files.head(git_files.at(path))
+        branch = head.name if isinstance(head, git_files.OnBranch) else ""
+        production_doc.require_removable_checkout(path, path, branch)
+    except (production_doc.ProductionPathsError, OSError, ValueError, RuntimeError):
+        return True
+    return False
+
+
+def checkpoint_group_head(path: Path) -> bool:
+    """Tell if a merge checkpoint group ref points at HEAD; a check that fails counts as pointed at.
+
+    A checkpoint group names its merge tips with refs under refs/checkpoint-groups; a checkout on such a tip
+    is merge work, not a finished unit worktree.
+    """
+    result = worktree_records.git(path, "for-each-ref", "--points-at", "HEAD", "--format=%(refname)",
+                                  "refs/checkpoint-groups", check=False)
+    return bool(result.returncode or result.stdout.strip())
+
+
 def gate_or_lock_keep(path: Path) -> WorktreeKeepReason | None:
     """Keep the gate checkout of a merge checkpoint and a checkout whose lock a process holds."""
     if (git_files.at(path).git_dir / worktrees.CHECKPOINT_GATE_OWNER).exists():
@@ -145,8 +176,11 @@ def gate_or_lock_keep(path: Path) -> WorktreeKeepReason | None:
 
 @contextmanager
 def hold_checkout_lock(path: Path) -> Generator[None]:
-    """Hold the lock beside the checkout through its removal; raise BlockingIOError when a process holds it."""
-    with build_folder_lock.hold_named_lock(path, path.parent, mode=fcntl.LOCK_EX, create=False,
+    """Hold the lock beside the checkout through its removal; raise BlockingIOError when a process holds it.
+
+    A checkout with no lock file gets one, so a process that opens the lock later waits for the removal.
+    """
+    with build_folder_lock.hold_named_lock(path, path.parent, mode=fcntl.LOCK_EX, create=True,
                                            busy=BlockingIOError(WorktreeKeepReason.LOCK_HELD.value),
                                            changed=BlockingIOError(WorktreeKeepReason.LOCK_HELD.value)):
         yield
@@ -270,6 +304,13 @@ def finish(path: Path, *, discard: bool = False,
     if Path(record.path).resolve() != path:
         return worktrees.Kept(path, f"the worktree record names {record.path}")
     if os.path.lexists(path):
+        adopted = worktrees.adopt_head_branch(path, record)
+        if isinstance(adopted, worktrees.Kept):
+            return adopted
+        if adopted != record:
+            print(f"{path}: HEAD is on branch {adopted.branch}, not the recorded branch {record.branch}; "
+                  + f"the record now names {adopted.branch}, and branch {record.branch} stays")
+            record, revision = adopted, worktrees.worktree_record_revision(record_path)
         if (refusal := check_finish(path, record, discard=discard)) is not None:
             return refusal
         if (kept := remove_checkout(path, record, discard=discard)) is not None:
@@ -315,7 +356,8 @@ def main(arguments: list[str]) -> int:
         source = build_folders.verified_main_checkouts().get(repo)
         if source is None:
             raise worktrees.UnknownRepoWord(f"repo name is not approved: {repo}")
-        snapshot = worktrees.staff_record()
+        snapshot = worktrees.make_staff_record()
+        _ = worktrees.require_make_owner(unit, snapshot)
         finished = finished_worktrees(source, checkout.resolve(), unit, snapshot)
         if not finished:
             root = build_folders.build_root()

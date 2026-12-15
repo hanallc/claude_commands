@@ -35,7 +35,9 @@ from scripts.direct.wait_for_test_state import wait_until
 from scripts.direct.recorder_fixture import invoke_recorder, record_wait_workers
 from scripts.production import staff
 from scripts.production.staff_test_support import build_fixture_sessions, fixture_runtime_id
-from scripts.direct.verify_mac_offload_test_support import RUSTC_STUB, stub_build_tool_path
+from scripts.direct.verify_mac_offload_test_support import (
+    RUSTC_STUB, fake_mac_berth_install, start_berth_install_on_fake_mac_answer, stub_build_tool_path,
+)
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.shell_test_support import shell_functions
 
@@ -83,10 +85,12 @@ class VerifyTokenWaitFixture(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.root)
         _ = shutil.copytree(self.fixture_snapshot, self.root, symlinks=True)
         self.environment = self.fixture_environment.copy()
+        fake_mac_berth_install(self)
         admission = caller_admission(self, self.root, self.environment)
         admission.configure(waiting_pass_seconds=0.05)
         admission.server.host_probe = lambda key: private_caller_provider(admission, self.environment, key)
         _ = caller_provider_controls(self, admission)
+        start_berth_install_on_fake_mac_answer(admission.server)
 
     def build_fixture(self) -> None:
         _ = (self.root / "build_targets.conf").write_text(

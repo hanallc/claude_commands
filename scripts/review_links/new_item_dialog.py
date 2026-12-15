@@ -9,7 +9,9 @@ import json
 import re
 import sys
 import zlib
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Generator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from enum import Enum, StrEnum
@@ -769,7 +771,11 @@ def read_evidence(value: object, limits: PageDataLimits | None = None) -> Eviden
         case "none":
             return NoEvidence()
         case "page-data":
-            limits = limits if limits is not None else _page_data_limits(conf.read("review_links").whole_upper_bound)
+            if limits is None:
+                settings = _submission_settings.get(None)
+                if settings is None:
+                    settings = conf.read("review_links")
+                limits = _page_data_limits(settings.whole_upper_bound)
             rows = tuple(_page_cells(row) for row in _entries(data.get("rows"), "Page rows", limits.rows))
             sections = tuple(
                 PageDataSection(_text(section.get("label"), "Page section", 240), _page_cells(section.get("columns")),
@@ -1061,11 +1067,31 @@ def _read_capture_intent(value: object) -> DeferredCaptureIntent:
     return DeferredCaptureIntent(key, draft, request)
 
 
+_submission_settings: ContextVar[conf.ConfigRead] = ContextVar("saved_submission_settings")
+
+
+@contextmanager
+def saved_submission_settings(settings: conf.ConfigRead) -> Generator[None]:
+    """Use one set of validation settings for a batch of saved submissions."""
+    scope = _submission_settings.set(settings)
+    try:
+        yield
+    finally:
+        _submission_settings.reset(scope)
+
+
+def _saved_submission_upper_bound(key: str) -> int:
+    settings = _submission_settings.get(None)
+    if settings is None:
+        settings = conf.read("review_links")
+    return settings.whole_upper_bound(key)
+
+
 def read_submission(value: object) -> ReviewSubmission:
     row = _mapping(value, "Review submission")
     image_rows = row.get("images")
     image_entries = () if image_rows in ((), []) else _entries(
-        image_rows, "Image references", conf.read("review_links").whole_upper_bound("new_item.max_images"))
+        image_rows, "Image references", _saved_submission_upper_bound("new_item.max_images"))
     images = tuple(read_image_reference(image) for image in image_entries)
     image_ids = {image.id for image in images}
     image_digests: list[tuple[str, str]] = []
@@ -1079,7 +1105,7 @@ def read_submission(value: object) -> ReviewSubmission:
     revision = read_reply_wait_revision(row)
     page_state: BugPageState | NoBugPageState = NoBugPageState()
     if row.get("page_state") is not None:
-        url_chars = conf.read("review_links").whole_upper_bound("new_item.max_page_url_chars")
+        url_chars = _saved_submission_upper_bound("new_item.max_page_url_chars")
         page_state = read_bug_page_state(row["page_state"], url_chars) or NoBugPageState()
     return ReviewSubmission(
         read_request_id(row.get("request_id")), _text(row.get("request_digest"), "Request digest", 64),
@@ -1883,7 +1909,7 @@ function bindDraft(dialog, fresh = false) {
   input.name = name;
   input.value = choice.id;
   input.checked = choice.id === selected;
-  const face = node('span', choice.name);
+  const face = node('span', choice.label || choice.name);
   face.setAttribute('data-button-face', '');
   label.append(input, face);
   return label;
@@ -1937,7 +1963,7 @@ function bindDraft(dialog, fresh = false) {
   const alphabetical = new Intl.Collator(undefined, {sensitivity: 'base'});
   const ordered = [...assignees].sort((a, b) => alphabetical.compare(a.name, b.name));
   const chips = ordered.map(choice => {
-   const chip = node('button', choice.name, 'new-item-chip');
+   const chip = node('button', choice.label || choice.name, 'new-item-chip');
    chip.type = 'button';
    chip.value = choice.id;
    chip.setAttribute('aria-pressed', String(choice.id === pageAssignee));
@@ -1964,10 +1990,10 @@ function bindDraft(dialog, fresh = false) {
    input.checked = input.value === (selectedAssignee ?? '');
   const producer = recipients.find(choice => choice.id === selectedRecipient);
   const assignee = assignees.find(choice => choice.id === selectedAssignee);
-  const subject = producer?.name || 'The producer';
+  const subject = producer?.label || producer?.name || 'The producer';
   // List 1114: the owner of a Task does it, so a Task has no "assigns it" step.
   const task = form.elements.kind.value === 'task';
-  routeAssignee.textContent = assignee?.name || (task ? subject : subject + ' assigns it');
+  routeAssignee.textContent = assignee?.label || assignee?.name || (task ? subject : subject + ' assigns it');
   routeAssigned.textContent = task ? 'does it' : 'assigned';
   routeAssigned.hidden = !assignee && !task;
   changeAssignee.hidden = !producer || !assignees.length;
@@ -2099,7 +2125,7 @@ function bindDraft(dialog, fresh = false) {
  }
 
  function listFilingSkipped(data) {
-  // New item receipts have a Review version. A receipt without a List number saved only the Review item.
+  // A receipt with a version and no List number confirms only the record save.
   return typeof data.version === 'string' && (!Number.isInteger(data.list_number) || data.list_number < 1);
  }
 
@@ -2853,19 +2879,30 @@ function bindDraft(dialog, fresh = false) {
   savedItem = item;
   const saved = Boolean(item);
   const scheduled = saved && item.id.startsWith('L');
+  const url = item?.studio_report;
+  const place = typeof url === 'string' && URL.canParse(url, location.origin)
+   ? new URL(url, location.origin) : null;
+  const studio = place?.origin === location.origin && place.pathname === '/console/studio.html';
+  const locationText = studio ? ' in Studio' : missingListRow && !item.attachment_warning ? ' in Review' : '';
   confirmation.textContent = scheduled
    ? ['Saved List item ' + item.id.slice(1) + '.', item.receipt?.replace(/ List item [1-9][0-9]*\.$/, ''),
       ...(item.readback || []), item.notice_warning].filter(Boolean).join('\n')
-   : missingListRow ? 'Saved ' + item.id + ' in Review. No List row was filed.'
-   : saved ? ['Saved ' + item.id + '.', item.attachment_warning].filter(Boolean).join('\n') : '';
-  const url = studioReceiptUrl(item);
-  if (url) {
+   : saved ? ['Saved ' + item.id + locationText + '.' +
+      (missingListRow && locationText ? ' No List row was filed.' : ''), item.attachment_warning]
+      .filter(Boolean).join('\n') : '';
+  const receiptUrl = studioReceiptUrl(item);
+  if (receiptUrl) {
    const text = confirmation.textContent;
    const end = text.indexOf('.');
    const link = node('a', text.slice(0, end + 1));
-   link.href = url;
+   link.href = receiptUrl;
    link.target = '_top';
    confirmation.replaceChildren(link, text.slice(end + 1));
+  } else if (studio) {
+   const link = node('a', 'Open ' + item.id + ' on Studio');
+   link.href = __STUDIO_PLACE__ + encodeURIComponent(place.pathname + place.search + place.hash);
+   link.target = '_top';
+   confirmation.append('\n', link);
   }
   confirmation.hidden = savedControls.hidden = !saved;
   body.hidden = saved && !scheduled;
@@ -3255,7 +3292,7 @@ function bindDraft(dialog, fresh = false) {
   }
   if (saved?.attachment_warning) {
    if (!dialog.open) showDialog();
-   showConfirmation(saved);
+   showConfirmation(saved, {missingListRow: onList && listFilingSkipped(saved)});
    dialog.dispatchEvent(new CustomEvent('review-item-saved', {bubbles: true, detail: saved}));
   } else if (saved) {
    releasePageCapture(usedPreview);

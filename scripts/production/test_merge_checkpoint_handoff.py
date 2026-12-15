@@ -279,16 +279,36 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                          "merge_checkpoint: example-style reports to example; --root-self needs a root")
         self.assertEqual(self.git("rev-parse", "HEAD"), before)
         self.assertEqual(self.events("send.py"), [])
-    def test_untracked_parent_file_does_not_refuse_a_handoff(self) -> None:
+    def prepare_kept_checkout_handoff(self) -> None:
         _ = self.child_production()
+        registry = self.bin / "showrunners.py"
+        self.executable(registry, registry.read_text().replace(
+            "print('session:fake-child')",
+            "print({'example': 'session:fake-showrunner', 'example-style': 'session:fake-child'}[sys.argv[2]])",
+        ))
+
+    def assert_kept_checkout_messages(self, checkpoint: str, before: str, tip: str) -> None:
+        self.assertEqual(self.events("send.py"), [
+            ["--to", "session:fake-showrunner", "--from", "example", "--text",
+             f"showrunner checkout {self.checkout} kept at {before[:7]} (the merged tip is {tip[:7]}): "
+             + "the checkout has local changes. Clear the cause; the next merge moves it.",
+             "--timeout", "10"],
+            ["--to", "session:fake-child", "--from", "example", "--text",
+             f"hand-off {checkpoint[:7]} merged as {tip[:7]}.", "--timeout", "10"],
+        ])
+
+    def test_untracked_parent_file_does_not_refuse_a_handoff(self) -> None:
+        self.prepare_kept_checkout_handoff()
         checkpoint = self.checkpoint()
+        before = self.git("rev-parse", "HEAD")
         self.write(self.checkout, "untracked.txt", "unrelated local note\n")
         result = self.run_handoff(checkpoint)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual((self.checkout / "untracked.txt").read_text(), "unrelated local note\n")
-        self.assertEqual(len(self.events("send.py")), 1)
+        tip = self.git("rev-parse", "production", cwd=self.origin)
+        self.assert_kept_checkout_messages(checkpoint, before, tip)
     def test_handoff_publishes_without_the_staged_showrunner_file(self) -> None:
-        _ = self.child_production()
+        self.prepare_kept_checkout_handoff()
         checkpoint = self.checkpoint()
         staged_path = "staged.txt"
         self.write(self.checkout, staged_path, "unrelated staged change\n")
@@ -306,7 +326,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         self.assertEqual(self.showrunner_state(), before)
         self.assertEqual((self.checkout / staged_path).read_text(), "unrelated staged change\n")
         self.assertEqual((self.state / "notified-tip").read_text(), tip)
-        self.assertEqual(len(self.events("send.py")), 1)
+        self.assert_kept_checkout_messages(checkpoint, before.head, tip)
     def test_handoff_promotes_after_push_before_acknowledgment(self) -> None:
         self.promotions = str(self.promote)
         self.production_doc()

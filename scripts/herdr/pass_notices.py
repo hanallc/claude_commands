@@ -222,7 +222,8 @@ def stage_status(run: Path, route: Route, notice: Notice, *, legacy: LegacyNotic
             _publish(path, route, imported)
             return "status:1" if legacy.matches_replay else "status:2"
         saved = {} if record is None else record.notices
-        if any(entry.kind == NoticeKind.RESULT for entry in saved.values()):
+        if any(entry.kind == NoticeKind.RESULT and not key.startswith("detached-result:")
+               for key, entry in saved.items()):
             return ""
         statuses = [(key, entry) for key, entry in saved.items() if entry.kind == NoticeKind.STATUS]
         replay_key = "" if record is None else record.status_replays.get(notice.source_event_id, "")

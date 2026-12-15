@@ -47,6 +47,10 @@ branches on it.
 `N` is a bare integer, numbered from 1, contiguous, in execution order. Never
 `4a`, `0c`, `2b1a`. This holds in compile mode, in reconcile mode, and after
 every spine edit.
+The phase reader also accepts `### Phase <N>: <title>`; write the em-dash form.
+
+The reader accepts existing phase IDs such as `5p2`. See the reader rules in
+`docs/direct_plan_format.md` for supported phase IDs and status values.
 
 Letter suffixes look free at insert time and are not. They encode insertion
 *history* into the identifier, so the sequence stops sorting, ranges stop being
