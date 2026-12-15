@@ -65,6 +65,9 @@
     "test_machines": 78,
     "unmeasured_region_extra_seconds": 99
   },
+  "codex_daemon": {
+    "agent_memory.high_gib": 135
+  },
   "console": {
     "page.accounts.owner": 7,
     "page.aws.owner": 10
@@ -102,6 +105,6 @@
     "selection": 132
   },
   "user_zone": {
-    "zone": 121
+    "zone": 134
   }
 }

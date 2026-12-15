@@ -356,7 +356,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         fixture = set_up_fixture(self.addCleanup, test_stop_resume.StopResumeTests(configuration=configuration))
         machine = remote.local_machine()
         name = "i1716-gomez-13-peer-producer"
-        member = fixture_member("producer", name=name, worktree=staff.PresentWorktree(machine, fixture.root))
+        member = fixture_member("test_producer", name=name, worktree=staff.PresentWorktree(machine, fixture.root))
         member = staff.set_home(member.id, staff.SessionHome(fixture.root / ".claude3"))
         member = staff.publish_owner(member, member.current_session, "claude", machine,
                                      started_at=datetime.now(timezone.utc))
@@ -365,6 +365,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         _ = write_registry(registry, {"roles": {f"producer.{name}.model": "claude:opus:high"}},
                            base_text=registry.read_text() + APPROVED_MODEL_PROFILES)
         fixture.select_launch_account("workers", "codex1")
+        fixture.set_test_accounts()
         account = accounts.CodexWorkersAccount("codex1", fixture.root / ".codex1")
         peer = test_stop_resume.ProfileSwitchRevision(self)
         with (peer.connected((member,)), mock.patch.object(accounts, "check_profile_switch_account", return_value=account)):
@@ -387,7 +388,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         fixture = set_up_fixture(self.addCleanup, test_stop_resume.StopResumeTests(configuration=configuration))
         machine = remote.local_machine()
         name = "i1716-gomez-8-cli-open-switch"
-        member = fixture_member("producer", name=name, worktree=staff.PresentWorktree(machine, fixture.root))
+        member = fixture_member("test_producer", name=name, worktree=staff.PresentWorktree(machine, fixture.root))
         member = staff.set_home(member.id, staff.SessionHome(fixture.root / ".claude3"))
         member = staff.publish_owner(member, member.current_session, "claude", machine,
                                      started_at=datetime.now(timezone.utc))
@@ -395,6 +396,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         _ = write_registry(registry, {"roles": {f"producer.{name}.model": "claude:opus:high"}},
                            base_text=registry.read_text() + APPROVED_MODEL_PROFILES)
         fixture.select_launch_account("workers", "codex1")
+        fixture.set_test_accounts()
         destination = staff.native_id(fixture_runtime_id(name + "-destination"))
         account = accounts.CodexWorkersAccount("codex1", fixture.root / ".codex1")
         pane = "w1:p6"
@@ -443,10 +445,17 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual((owner.native_session, owner.family, owner.generation), (destination, "codex", 2))
 
     def test_account_only_cli_binds_source_and_replays_the_same_move(self) -> None:
-        from scripts.agents.test_set_model import FakeHerdr, FakePane, SetModelTests
+        from scripts.accounts import role_map
+        from scripts.agents.test_set_model import FakeHerdr, FakePane, SetModelTests, set_fixture_test_route
+        from scripts.agents.test_stop_resume import profile_switch_configuration
         from scripts.lib.fixture_test_support import set_up_fixture
 
         fixture = set_up_fixture(self.addCleanup, SetModelTests())
+        configuration = profile_switch_configuration()
+        _ = (fixture.registry.parent / "accounts.conf").write_bytes(dict(configuration.files)["accounts.conf"])
+        _ = self.enterContext(mock.patch.object(role_map, "groups_file", return_value=fixture.root / "groups.json"))
+        _ = self.enterContext(mock.patch.object(role_map, "is_role_map_host", return_value=True))
+        set_fixture_test_route(claude="claude2")
         name = "i1716-gomez-2-cli-account"
         row = replace(fixture.member(name), id=staff.native_id(fixture_runtime_id(name + "-staff")),
                       current_session=staff.native_id(fixture_runtime_id(name + "-source")),
@@ -515,7 +524,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
     def check_combined_director_submission(self, kind: staff.Kind) -> None:
         from scripts.accounts import moves, role_map
-        from scripts.agents.test_set_model import FakeHerdr, SetModelTests
+        from scripts.agents.test_set_model import FakeHerdr, SetModelTests, set_fixture_test_route
         from scripts.lib import conf_fixture
         from scripts.lib.fixture_test_support import set_up_fixture
 
@@ -602,6 +611,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
               mock.patch.object(models_registry, "apply_profile_edit", wraps=models_registry.apply_profile_edit) as published):
             at = datetime.now(timezone.utc).isoformat()
             role_map.write_role_map(role_map.RoleMapChange("workers", "codex2", "Fixture workers.", at))
+            set_fixture_test_route(claude="claude2")
             members = staff.authority_snapshot().rows
             before = source.read_bytes(), fixture.registry.read_bytes()
             preview = fixture.profile_preview(*request, "--dry-run", members=members)
@@ -613,7 +623,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             ineligible = fixture.profile_preview(*wrong, "--dry-run", members=members)
             status, _output, errors = fixture.invoke(*wrong, "--preview-id", ineligible["preview_id"], absent=members)
             self.assertEqual(status, 2, errors)
-            self.assertIn("the selected codex account is codex2", errors)
+            self.assertIn("the codex test account is codex2", errors)
             self.assertEqual((source.read_bytes(), fixture.registry.read_bytes()), before)
             stale = registry_before + "\n# Change the preview revision.\n"
             _ = fixture.registry.write_text(stale)
@@ -988,18 +998,19 @@ class NamedModelCommandTests(StaffTestCase):
 
 class RetiredTestStateTests(StaffTestCase):
     def test_retiring_a_test_producer_removes_its_override_and_pins(self) -> None:
-        enrolled = fixture_member("producer", name="i1716-retiring-producer")
+        enrolled = fixture_member("test_producer", name="fixture-retiring-producer")
         member = staff_test_support.legacy_producer_fixture(enrolled.id, "codex:sol:high")
         with (mock.patch.object(producer_lifecycle, "_machinery_stop"),
               mock.patch.object(staff, "require_stopped"),
               mock.patch.object(producer_lifecycle, "_require_local"),
               mock.patch.object(producer_lifecycle, "_protect_morty")):
-            self.check_cleanup(member, ["retire", member.name])
+            self.check_cleanup(member, ["retire", member.name], retry=True)
         self.assertIsNone(staff.authority_snapshot().by_id(member.id))
 
     def test_prune_removes_the_override_and_pins_of_an_absent_test_member(self) -> None:
         member = replace(fixture_member("producer", name="live-source"),
-                         id=staff.native_id(fixture_runtime_id("absent-test-producer")), name="i1716-absent-producer")
+                         kind="test_producer", id=staff.native_id(fixture_runtime_id("absent-test-producer")),
+                         name="i1716-absent-producer")
         self.check_cleanup(member, ["prune-test-state"])
 
     def test_prune_removes_only_worker_rows_with_test_pin_evidence(self) -> None:
@@ -1024,9 +1035,12 @@ class RetiredTestStateTests(StaffTestCase):
         self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"], profiles)
         self.assertEqual(json.loads(groups.read_text()), {role_map.TEST_MEMBER_PINS: {}})
 
-    def check_cleanup(self, member: staff.StaffRow, command: list[str]) -> None:
-        live = fixture_member("producer", name="live-producer")
+    def check_cleanup(self, member: staff.StaffRow, command: list[str], *, retry: bool = False) -> None:
+        live = replace(fixture_member("producer", name="fixture-live-producer"), name="i1716-live-producer")
         other = fixture_member("producer", name="i1716-enrolled-producer")
+        snapshot = staff.authority_snapshot()
+        _ = self.staff_file.write_text(replace(snapshot, rows=tuple(
+            live if row.id == live.id else row for row in snapshot.rows)).encode())
         registry = self.root / "models.conf"
         retired_key = f"producer.{member.name}"
         live_key = f"producer.{live.name}"
@@ -1046,6 +1060,11 @@ class RetiredTestStateTests(StaffTestCase):
               mock.patch.object(role_map, "groups_file", return_value=groups),
               mock.patch.object(role_map, "is_role_map_host", return_value=True),
               redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+            if retry:
+                with mock.patch.object(models_registry, "remove_retired_test_models",
+                                       side_effect=OSError("registry unavailable")):
+                    self.assertNotEqual(shutdown.main(command), 0)
+                self.assertIsNone(staff.authority_snapshot().by_id(member.id))
             self.assertEqual(shutdown.main(command), 0, output.getvalue() + errors.getvalue())
         saved = models_registry.parse_registry(registry.read_text())["roles"]
         self.assertNotIn(retired_key, saved)
@@ -5765,12 +5784,15 @@ class NamedProfileRenameTests(StaffTestCase):
 import json, sys
 from scripts.lib import models_registry
 from scripts.production import staff
+from scripts.production.development_roles import base_kind
 
 record = staff.snapshot()
 configuration = models_registry.preview_snapshot()
 profiles = []
 for kind, identity in zip(sys.argv[1::2], sys.argv[2::2], strict=True):
-    owner = models_registry.resolve_profile_owner(kind, identity, record)
+    member = record.by_id(staff.StaffId(identity))
+    assert member is not None and member.kind == kind
+    owner = models_registry.resolve_profile_owner(base_kind(member.kind), identity, record)
     profile = models_registry.resolve_owned_profile(owner, configuration)
     profiles.append([profile.key, profile.triple.value(), profile.settings.service_tier])
 print(json.dumps(profiles))
@@ -5825,7 +5847,8 @@ print(json.dumps(profiles))
         unique = fixture_member("unit", name=self.prefix + "unique-name", parent=owner.id)
         worker = fixture_worker(self.prefix + "worker", unit.id)
         worker = staff.set_worker_role(worker.id, staff.KnownWorkerRole("review"))
-        control = fixture_member("unit", name="control-old", parent=owner.id)
+        control_parent = fixture_member("showrunner", name="control-parent")
+        control = fixture_member("unit", name="control-old", parent=control_parent.id)
         unit_key, worker_key = f"unit.{unit.name}.model", f"worker.{worker.id}.model"
         unique_key, namesake_key = f"unit.{unique.name}.model", f"unit.{namesake_owner.name}/{namesake.name}.model"
         new_unit = self.prefix + "renamed-unit-member"
@@ -5849,7 +5872,8 @@ print(json.dumps(profiles))
 
     def test_live_rename_to_a_test_name_skips_profile_receipts(self) -> None:
         runner = fixture_member("showrunner", name=self.prefix + "gate-owner")
-        live = fixture_member("unit", name="control-live", parent=runner.id)
+        live_parent = fixture_member("showrunner", name="control-parent")
+        live = fixture_member("unit", name="control-live", parent=live_parent.id)
         test = fixture_member("unit", name=self.prefix + "gate-source", parent=runner.id)
         live_target, test_target = self.prefix + "from-live", self.prefix + "from-test"
         _ = write_registry(self.registry, {"roles": {

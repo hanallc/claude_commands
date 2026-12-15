@@ -1450,7 +1450,7 @@ def local_directors(machine: str) -> dict[Agent, tuple[Assignment, ...]]:
 
 def import_test_usage_sessions(db: sqlite3.Connection) -> set[Agent]:
     from scripts.production import staff
-    from scripts.production.development_roles import is_test_role
+    from scripts.production.development_roles import is_test_kind
 
     try:
         membership = staff.local_snapshot()
@@ -1462,7 +1462,7 @@ def import_test_usage_sessions(db: sqlite3.Connection) -> set[Agent]:
     sessions: set[Agent] = set()
     starts: list[tuple[str, Family, str, str]] = []
     for row in membership.rows:
-        if not is_test_role(row.name):
+        if not is_test_kind(row.kind):
             continue
         if isinstance(row.ownership, staff.RecordedOwnership):
             host = staff.worktree_host(row.ownership.host)
@@ -1474,7 +1474,7 @@ def import_test_usage_sessions(db: sqlite3.Connection) -> set[Agent]:
             host = staff.worktree_host(start.host)
             sessions.add(ClaudeSession(host, start.native_session) if start.family == "claude" else
                          CodexThread(host, start.native_session))
-            if row.kind == "producer":
+            if row.kind == "test_producer":
                 starts.append((host, start.family, start.native_session, start.started_at.astimezone(timezone.utc).isoformat()))
     with db:
         _ = db.executemany("INSERT OR IGNORE INTO producer_usage_starts VALUES (?, ?, ?, ?)", starts)

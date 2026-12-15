@@ -26,8 +26,9 @@ from scripts.lib import conf
 from scripts.lib.file_lock import exclusive
 from scripts.lib.user_zone import user_zone
 from scripts.production import investigation, list_exchange, new_item_answer, record_store
-from scripts.production import change_record_alert, change_review, delivery_state, duty_alert, footer_counts, repeat_rule, staff
-from scripts.production import the_list, update_registration
+from scripts.production import change_record_alert
+from scripts.production import change_review, delivery_state, duty_alert, footer_counts, repeat_rule, staff, the_list, update_registration
+from scripts.production.development_roles import is_test_kind
 from scripts.production.the_list import list_time
 from scripts.review_links import list_question_delivery
 from scripts.review_links import change_browser, change_page, console, console_theme, fuzzy_search, go_ledger
@@ -1854,7 +1855,8 @@ def staff_role_html(member: staff.StaffRow, names: staff_names.StaffNames) -> st
     """Show the staff role and parent in the Go box."""
     if member.kind == "producer" and member.name == "morty":
         return "the " + names.role_label("producer", "List producer")
-    article, role = (UNIT_ROLES[member.unit_type.value] if isinstance(member.unit_type, staff.UnitDetails)
+    article, role = (UNIT_ROLES[member.unit_type.value]
+                     if isinstance(member.unit_type, staff.UnitDetails) and not is_test_kind(member.kind)
                      else ("a", KIND_ROLES.get(member.kind, member.kind)))
     parent = names.members.by_id(member.parent.id) if isinstance(member.parent, staff.ReportsTo) else None
     return article + " " + names.role_label(role, role) + (" of " + names.html(parent.id, parent.name) if parent is not None else "")

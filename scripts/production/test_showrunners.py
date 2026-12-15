@@ -726,6 +726,26 @@ class ShowrunnerRegistryTests(ShowrunnerFixture):
                     self.assertEqual((result.returncode, result.stdout), (1, ""))
                     self.assertIn(f"the showrunner of {production_name} is not running", result.stderr)
 
+    def test_current_address_keeps_the_live_showrunner_when_a_test_name_matches(self) -> None:
+        self.showrunner("live")
+        before = self.staff_file.read_bytes()
+        with self.assertRaisesRegex(staff.StaffRefused, "another staff row has this name"):
+            _ = fixture_member("test_showrunner", name="live")
+        self.assertEqual(self.staff_file.read_bytes(), before)
+        record = staff.local_snapshot()
+        identity = staff.native_id(fixture_runtime_id("legacy-test-showrunner"))
+        test = staff.StaffRow(identity, "test_showrunner", "live", staff.STAFF_ROOT, current_session=identity)
+        _ = self.write_document({"schema": 2, "rows": [test.to_json(), *(row.to_json() for row in record.rows)]})
+
+        instance = self.notifier / f"showrunner-{test.id}"
+        _ = self.record("legacy-test-showrunner", identity)
+        with (mock.patch.dict(os.environ, self.environment()),
+              mock.patch.multiple(showrunners, NOTIFIER_STATE_DIR=self.notifier, SESSIONS=self.sessions_script)):
+            self.assertEqual(showrunners.current_address("live"), f"uds:{self.root / 'live-id.sock'}")
+            instance.mkdir()
+            write_text_atomic(instance / "conf", f"TARGET=session:{test.id}\n")
+            self.assertEqual(showrunners.current_address("live"), f"uds:{self.root / 'live-id.sock'}")
+
     def test_unreadable_session_records_are_an_error_not_a_stopped_showrunner(self) -> None:
         self.instance("showrunner-show", doc=self.doc)
         self.assertIn("show\t<not running>", self.successful("list"))
