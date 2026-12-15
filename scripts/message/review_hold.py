@@ -15,7 +15,7 @@ import shlex
 import subprocess
 import sys
 from collections import Counter
-from collections.abc import Generator
+from collections.abc import Collection, Generator
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
@@ -422,7 +422,7 @@ def batch_wait(kind: Kind) -> BatchWait | NoBatchWait:
 class RecipientBatchState:
     typed_at: float | NoTypedPrompt = NoTypedPrompt.UNRECORDED
     messages: tuple[ReviewMessage, ...] = ()
-    releasing: ReservedMessageBatch | NoReservedMessageBatch = NoReservedMessageBatch.EMPTY
+    reservations: tuple[ReservedMessageBatch, ...] = ()
     ready: bool = False
     timer: ScheduledProducerTimer | NoScheduledProducerTimer = NoScheduledProducerTimer.UNSCHEDULED
     paused: tuple[SavedBatchPauseTransfer, ...] = ()
@@ -434,9 +434,7 @@ class RecipientBatchState:
     @property
     def committed(self) -> tuple[ReviewMessage, ...]:
         paused = tuple(message for transfer in self.paused for message in transfer.messages)
-        if isinstance(self.releasing, ReservedMessageBatch):
-            return (*paused, *self.releasing.messages)
-        return paused
+        return (*paused, *(message for batch in self.reservations for message in batch.messages))
 
     @property
     def saved(self) -> tuple[ReviewMessage, ...]:
@@ -542,6 +540,12 @@ def _read_state(path: Path) -> RecipientBatchState:
     return _decode_state(path, _read_batch_record(path))
 
 
+def _reservation_records(record: dict[str, object]) -> tuple[dict[str, object], ...]:
+    release = cast(dict[str, object] | None, record.get("releasing"))
+    additional = cast(list[dict[str, object]], record.get("additional_reservations", []))
+    return (release, *additional) if release else tuple(additional)
+
+
 def _decode_state(path: Path, value: dict[str, object]) -> RecipientBatchState:
     from scripts.production.staff import StaffId
 
@@ -557,12 +561,9 @@ def _decode_state(path: Path, value: dict[str, object]) -> RecipientBatchState:
         except FileNotFoundError:
             pass
     messages = read_review_messages(value.get("messages", []))
-    releasing: ReservedMessageBatch | NoReservedMessageBatch = NoReservedMessageBatch.EMPTY
-    release = cast(dict[str, object], value.get("releasing") or {})
-    if release:
-        releasing = ReservedMessageBatch(str(release["id"]),
-                                  read_review_messages(release["messages"]),
-                                  str(release.get("urgent_id", "")))
+    reservations = tuple(ReservedMessageBatch(str(release["id"]), read_review_messages(release["messages"]),
+                                             str(release.get("urgent_id", "")))
+                         for release in _reservation_records(value))
     legacy = read_review_messages(value.get("reserved", []))
     timer: ScheduledProducerTimer | NoScheduledProducerTimer = NoScheduledProducerTimer.UNSCHEDULED
     timer_record = cast(dict[str, object], value.get("timer") or {})
@@ -579,7 +580,7 @@ def _decode_state(path: Path, value: dict[str, object]) -> RecipientBatchState:
         saved = _identify_review_messages(path, saved)
     generation = cast(dict[str, object], value.get("generation") or {})
     pid, started = generation.get("pid"), generation.get("started")
-    return RecipientBatchState(typed_at, saved, releasing,
+    return RecipientBatchState(typed_at, saved, reservations,
                               value.get("ready") is True or value.get("release_pending") is True, timer, paused,
                               next((wait for wait in BatchWait if wait.value == value.get("wait")), BatchWait.GROUP),
                               DirectorBatchGeneration(pid, started)
@@ -608,18 +609,19 @@ def read_review_messages(value: object) -> tuple[ReviewMessage, ...]:
 
 
 def _write_state(path: Path, state: RecipientBatchState) -> None:
-    release = state.releasing
     timer = state.timer
     record: dict[str, object] = {
         "typed_at": None if isinstance(state.typed_at, NoTypedPrompt) else state.typed_at,
         "messages": [asdict(item) for item in state.messages],
-        "releasing": asdict(release) if isinstance(release, ReservedMessageBatch) else None,
+        "releasing": asdict(state.reservations[0]) if state.reservations else None,
         "ready": state.ready,
         "timer": {"unit": timer.unit, "epoch": timer.release.epoch}
         if isinstance(timer, ScheduledProducerTimer) else None,
         "paused": [asdict(transfer) for transfer in state.paused],
         "wait": state.wait.value,
     }
+    if len(state.reservations) > 1:
+        record["additional_reservations"] = [asdict(batch) for batch in state.reservations[1:]]
     if isinstance(state.generation, DirectorBatchGeneration):
         record["generation"] = asdict(state.generation)
     if not isinstance(state.director_owner, NoDirectorBatchOwner):
@@ -656,18 +658,16 @@ class SeparateBatchReservations(ValueError):
 
 def _merged_batch_state(source: Path, current: RecipientBatchState, incoming: RecipientBatchState
                         ) -> RecipientBatchState:
-    releasing = current.releasing
-    if isinstance(releasing, NoReservedMessageBatch):
-        releasing = incoming.releasing
-    elif isinstance(incoming.releasing, ReservedMessageBatch) and releasing != incoming.releasing:
-        if releasing.id == incoming.releasing.id:
+    reservations = current.reservations or incoming.reservations
+    if current.reservations and incoming.reservations and current.reservations != incoming.reservations:
+        if {batch.id for batch in current.reservations} == {batch.id for batch in incoming.reservations}:
             raise ValueError("the same release receipt has different reservations")
         raise SeparateBatchReservations("the batches have different release reservations")
     paused: dict[str, SavedBatchPauseTransfer] = {}
     for transfer in (*current.paused, *incoming.paused):
         if paused.setdefault(transfer.receipt, transfer) != transfer:
             raise ValueError("the batches have different pause transfers for the same receipt")
-    staged = replace(current, releasing=releasing, paused=tuple(paused.values()))
+    staged = replace(current, reservations=reservations, paused=tuple(paused.values()))
     saved = Counter(json.dumps(asdict(message), sort_keys=True) for message in staged.saved)
     messages = list(staged.messages)
     for message in _identify_review_messages(source, incoming.messages):
@@ -1238,7 +1238,7 @@ def _schedule(key: BatchRecipientKey, state: RecipientBatchState, release: Produ
     if (not replace_active and isinstance(timer, ScheduledProducerTimer)
             and timer.unit.startswith(_timer_prefix(key))
             and (timer.release == release or timer.release.epoch <= time()
-                 or (state.ready or isinstance(state.releasing, ReservedMessageBatch)) and timer.release.epoch <= release.epoch)
+                 or (state.ready or state.reservations) and timer.release.epoch <= release.epoch)
             and _timer_active(timer.unit)):
         return state
     unit = _timer_prefix(key) + uuid4().hex
@@ -1306,7 +1306,7 @@ def _pause_transfer_needs_recovery(key: BatchRecipientKey, state: RecipientBatch
 
 def _stop_completed_timer(key: BatchRecipientKey, state: RecipientBatchState, *,
                           unit: str | None = None) -> RecipientBatchState | None:
-    if state.messages or isinstance(state.releasing, ReservedMessageBatch) or _pause_transfer_needs_recovery(key, state):
+    if state.messages or state.reservations or _pause_transfer_needs_recovery(key, state):
         return None
     timer = state.timer
     if unit is None and isinstance(timer, ScheduledProducerTimer):
@@ -1324,8 +1324,12 @@ def _schedule_pending(key: BatchRecipientKey, state: RecipientBatchState, at: fl
         return completed
     if not schedule:
         return state
-    if isinstance(state.releasing, ReservedMessageBatch):
-        return _schedule(key, state, ProducerReleaseTime(at + batch_retry_seconds()))
+    if state.reservations:
+        retry = at + batch_retry_seconds()
+        release = _release_time(state) if state.wait is BatchWait.DIRECTOR else NoReservedMessageBatch.EMPTY
+        if isinstance(release, ProducerReleaseTime):
+            retry = min(retry, max(at, release.epoch))
+        return _schedule(key, state, ProducerReleaseTime(retry))
     if state.ready or _pause_transfer_needs_recovery(key, state):
         return _schedule(key, state, ProducerReleaseTime(at))
     release = _release_time(state)
@@ -1463,7 +1467,7 @@ def record_user_prompt(key: BatchRecipientKey, at: float) -> None:
         typed = at if isinstance(state.typed_at, NoTypedPrompt) else max(at, state.typed_at)
         state = replace(state, typed_at=typed, ready=ready)
         _write_state(path, state)
-        if ready or isinstance(state.releasing, ReservedMessageBatch) or _pause_transfer_needs_recovery(key, state):
+        if ready or state.reservations or _pause_transfer_needs_recovery(key, state):
             _start_release(_release_command(key))
         else:
             _ = _schedule_pending(key, state, at)
@@ -1479,7 +1483,7 @@ def deliver_at_session_start(key: BatchRecipientKey, *, session: str = "", previ
                     state = _read_state(path)
                     at = time()
                     _ = _schedule_pending(key, state, at)
-                    due |= (_ready(state, at) or isinstance(state.releasing, ReservedMessageBatch)
+                    due |= (_ready(state, at) or bool(state.reservations)
                             or _pause_transfer_needs_recovery(key, state))
     except ReviewFileError as error:
         report_review_error(error)
@@ -1505,7 +1509,7 @@ def producer_timer_fired(key: BatchRecipientKey, unit: str) -> bool:
             return False
         at = time()
         director = key.value.startswith(DIRECTOR_BATCH_PREFIX)
-        if ((not director or isinstance(state.releasing, NoReservedMessageBatch))
+        if ((not director or not state.reservations)
                 and not _pause_transfer_needs_recovery(key, state)):
             release = _release_time(state)
             if isinstance(release, ProducerReleaseTime) and release.epoch > at and not state.ready:
@@ -1564,6 +1568,11 @@ def producer_message_is_saved(key: BatchRecipientKey, message: ReviewMessage) ->
         return any(item.message_id == message.message_id for item in _read_state(key.state_path).saved)
 
 
+def producer_batch_release_time(key: BatchRecipientKey) -> ProducerReleaseTime | NoReservedMessageBatch:
+    with _locked(key.state_path):
+        return _release_time(_read_state(key.state_path))
+
+
 def keep_producer_message(key: BatchRecipientKey, message: ReviewMessage, *,
                           urgent: bool, replace_reserved_key: bool = False,
                           wait: BatchWait = BatchWait.GROUP,
@@ -1592,8 +1601,10 @@ def keep_producer_message(key: BatchRecipientKey, message: ReviewMessage, *,
                           generation=generation, director_owner=director_owner)
         release = _release_time(updated)
         assert isinstance(release, ProducerReleaseTime)
-        if urgent or isinstance(state.releasing, ReservedMessageBatch):
+        if urgent or state.reservations:
             retry = ProducerReleaseTime(message.sent + batch_retry_seconds())
+            if wait is BatchWait.DIRECTOR and release.epoch < retry.epoch:
+                retry = release
         elif updated.ready:
             retry = ProducerReleaseTime(message.sent)
         else:
@@ -1605,7 +1616,8 @@ def keep_producer_message(key: BatchRecipientKey, message: ReviewMessage, *,
 
 def reserved_batch(key: BatchRecipientKey) -> ReservedMessageBatch | NoReservedMessageBatch:
     with _locked(key.state_path):
-        return _read_state(key.state_path).releasing
+        reservations = _read_state(key.state_path).reservations
+        return reservations[0] if reservations else NoReservedMessageBatch.EMPTY
 
 
 def reserved_batch_path(group_id: str) -> Path | None:
@@ -1626,13 +1638,11 @@ def reserved_batch_path(group_id: str) -> Path | None:
             if path.suffix != ".json":
                 continue
             try:
-                release = _read_batch_record(path).get("releasing")
-            except (OSError, ValueError, RecursionError, AttributeError) as error:
+                if any(release.get("id") == group_id for release in _reservation_records(_read_batch_record(path))):
+                    return path
+            except BATCH_READ_ERRORS as error:
                 if directory == batches:
                     read_error = error
-                continue
-            if isinstance(release, dict) and cast(dict[str, object], release).get("id") == group_id:
-                return path
     if read_error is not None:
         raise ValueError("A batch reservation is unreadable.") from read_error
     return None
@@ -1714,14 +1724,9 @@ def director_batch_needs_retry(session: str) -> bool:
         return True
 
 
-def director_batch_has_pending_delivery(key: BatchRecipientKey) -> bool:
-    with _locked(key.state_path):
-        state = _read_state(key.state_path)
-        return bool(state.messages) or isinstance(state.releasing, ReservedMessageBatch)
-
-
 def reserve_producer_batch(key: BatchRecipientKey, at: float, *,
-                           urgent_id: str = "", force: bool = False, schedule: bool = True
+                           urgent_id: str = "", force: bool = False, schedule: bool = True,
+                           attempted: Collection[str] = (),
                            ) -> ReservedMessageBatch | NoReservedMessageBatch:
     """Reserve a batch while the caller holds the pause lock."""
     path = key.state_path
@@ -1729,10 +1734,11 @@ def reserve_producer_batch(key: BatchRecipientKey, at: float, *,
         return NoReservedMessageBatch.EMPTY
     with _locked(path):
         state = _read_state(path)
-        if isinstance(state.releasing, ReservedMessageBatch):
+        reserved = next((batch for batch in state.reservations if batch.receipt not in attempted), None)
+        if reserved is not None:
             if schedule:
                 _ = _schedule_pending(key, state, at)
-            return state.releasing
+            return reserved
         if not state.messages or not (force or _ready(state, at)):
             _ = _schedule_pending(key, state, at, schedule=schedule)
             return NoReservedMessageBatch.EMPTY
@@ -1741,7 +1747,7 @@ def reserve_producer_batch(key: BatchRecipientKey, at: float, *,
         if schedule:
             state = _schedule(key, state, ProducerReleaseTime(at + batch_retry_seconds()))
         batch = ReservedMessageBatch(uuid4().hex, state.messages, urgent_id)
-        _write_state(path, replace(state, messages=(), releasing=batch, ready=False))
+        _write_state(path, replace(state, messages=(), reservations=(*state.reservations, batch), ready=False))
         return batch
 
 
@@ -1757,12 +1763,12 @@ def merge_pending_urgent(key: BatchRecipientKey, batch: ReservedMessageBatch) ->
     with _locked(path):
         state = _read_state(path)
         urgent_id = next((item.message_id for item in reversed(state.messages) if item.text.startswith(URGENT_PREFIX)), "")
-        if not urgent_id or state.releasing != batch:
+        if not urgent_id or state.reservations != (batch,):
             return batch
         replaced_keys = {item.key for item in state.messages if item.key}
         remaining = tuple(item for item in batch.messages if item.key not in replaced_keys)
         replacement = ReservedMessageBatch(uuid4().hex, (*remaining, *state.messages), urgent_id)
-        _write_state(path, replace(state, messages=(), releasing=replacement, ready=False))
+        _write_state(path, replace(state, messages=(), reservations=(replacement,), ready=False))
         return replacement
 
 
@@ -1791,14 +1797,12 @@ def settle_producer_batch(key: BatchRecipientKey, batch: ReservedMessageBatch, a
         if any(transfer.receipt == batch.receipt for transfer in state.paused):
             _ = _schedule_pending(key, state, at, schedule=schedule)
             return
-        if state.releasing != batch:
+        if batch not in state.reservations:
             raise ValueError("the producer batch reservation changed")
         if settlement is BatchSettlement.UNCERTAIN:
             _record_uncertain_batch(path, batch, at)
-            state = replace(state, releasing=NoReservedMessageBatch.EMPTY)
-            _write_state(path, state)
-        elif settlement in (BatchSettlement.ACCEPTED, BatchSettlement.UNDELIVERABLE):
-            state = replace(state, releasing=NoReservedMessageBatch.EMPTY)
+        if settlement is not BatchSettlement.RETRY:
+            state = replace(state, reservations=tuple(item for item in state.reservations if item != batch))
             _write_state(path, state)
         _ = _schedule_pending(key, state, at, schedule=schedule)
 
@@ -1812,7 +1816,7 @@ def transfer_batch_to_pause(key: BatchRecipientKey, batch: ReservedMessageBatch,
             resume_key = hold.followup_key if hold.sealed_path.exists() else hold.continuation_key
             transfer = SavedBatchPauseTransfer(batch.receipt, resume_key, batch.messages, batch.urgent_id, marked=True)
             _write_state(path, replace(state, paused=(*state.paused, transfer),
-                                       releasing=NoReservedMessageBatch.EMPTY))
+                                       reservations=tuple(item for item in state.reservations if item.id != batch.id)))
         hold.keep_review(batch.messages, at, batch_receipt=batch.receipt)
 
 
@@ -1895,7 +1899,7 @@ def recover_batch_pause_transfer(key: BatchRecipientKey, hold: DirectorPauseHold
                 _write_state(path, replace(state, paused=transfers))
             for transfer in transfers:
                 hold.keep_review(transfer.messages, at, batch_receipt=transfer.receipt)
-        elif isinstance(state.releasing, NoReservedMessageBatch):
+        elif not state.reservations:
             transfer, *remaining = state.paused
             if key.value.startswith(DIRECTOR_BATCH_PREFIX):
                 files = PauseFiles.for_key(transfer.resume_key)
@@ -1907,7 +1911,7 @@ def recover_batch_pause_transfer(key: BatchRecipientKey, hold: DirectorPauseHold
                 return False
             batch = ReservedMessageBatch(transfer.receipt.removeprefix("producer-batch:"),
                                          transfer.messages, transfer.urgent_id)
-            _write_state(path, replace(state, releasing=batch, paused=tuple(remaining)))
+            _write_state(path, replace(state, reservations=(batch,), paused=tuple(remaining)))
     return False
 
 
@@ -1933,14 +1937,13 @@ def record_resumed_producer_batches(key: BatchRecipientKey, at: float, directory
             return
         keys = read_message_keys(directory, require_readable=True)
         pending: list[SavedBatchPauseTransfer] = []
-        releasing = state.releasing
+        reservations = state.reservations
         recipient = review_batch_recipient(key) if pause is None else pause.identity
         for transfer in state.paused:
             if pause is not None and not pause.owns_transfer(transfer.resume_key):
                 pending.append(transfer)
                 continue
-            if isinstance(releasing, ReservedMessageBatch) and releasing.receipt == transfer.receipt:
-                releasing = NoReservedMessageBatch.EMPTY
+            reservations = tuple(batch for batch in reservations if batch.receipt != transfer.receipt)
             if _pause_transfer_was_accepted(transfer, keys):
                 record_released_acceptances(transfer.messages, f"staff:{recipient}", at, directory=directory,
                                             require_readable=True)
@@ -1950,11 +1953,11 @@ def record_resumed_producer_batches(key: BatchRecipientKey, at: float, directory
             if not _continuation_accepted(keys, completed_pause.continuation_key):
                 raise ValueError("the director continuation has no receipt")
             arm_director_group_retry(completed_pause.identity)
-            if isinstance(releasing, NoReservedMessageBatch) and completed_pause.owns_transfer(pending[0].resume_key):
+            if not reservations and completed_pause.owns_transfer(pending[0].resume_key):
                 transfer = pending.pop(0)
-                releasing = ReservedMessageBatch(transfer.receipt.removeprefix("producer-batch:"),
-                                                 transfer.messages, transfer.urgent_id)
-        if releasing != state.releasing or len(pending) != len(state.paused):
-            state = replace(state, releasing=releasing, paused=tuple(pending))
+                reservations = (ReservedMessageBatch(transfer.receipt.removeprefix("producer-batch:"),
+                                                     transfer.messages, transfer.urgent_id),)
+        if reservations != state.reservations or len(pending) != len(state.paused):
+            state = replace(state, reservations=reservations, paused=tuple(pending))
             _write_state(path, state)
             _ = _schedule_pending(key, state, at, schedule=schedule)

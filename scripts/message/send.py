@@ -8999,6 +8999,8 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
         schedule = schedule and not stopped
         key = review_hold.BatchRecipientKey.director(session)
         released = Result("skipped", "no director messages are due")
+        blocked: Result | None = None
+        attempted: set[str] = set()
         if not key.state_path.exists():
             return released
         with review_hold.try_director_release_locks(), ExitStack() as locks, ExitStack() as completion:
@@ -9033,15 +9035,17 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
             review_hold.record_resumed_producer_batches(key, at, STATE, schedule=schedule)
             pending = row.resume_pending if row is not None else staff.NoPendingResume()
             while True:
+                completion.close()
                 operation_deadline.check()
                 if review_hold.recover_batch_pause_transfer(
                         key, hold, at, STATE, pending_resume=pending.key if isinstance(pending, staff.ResumePending) else ""):
                     return Result("pending", "the group is in a pending pause follow-up")
                 batch = review_hold.reserve_producer_batch(
                     key, now().timestamp(), force=force or stopped or isinstance(hold, review_hold.DirectorPauseHold),
-                    schedule=schedule)
+                    schedule=schedule, attempted=attempted)
                 if isinstance(batch, review_hold.NoReservedMessageBatch):
-                    return released
+                    return blocked or released
+                attempted.add(batch.receipt)
                 archive = key.state_path.with_suffix(".undeliverable") / file_name(batch.receipt)
                 report_timeout: float | None = None
                 try:
@@ -9056,10 +9060,16 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
                         report_timeout = prior.timeout
                         prior = DirectorBatchUndeliverable("failed", prior.reason)
                     if isinstance(prior, RepeatPending):
-                        return Result("pending", prior.reason)
-                    remaining = replace(batch, messages=undelivered_director_messages(batch, session, owner))
+                        blocked = blocked or Result("pending", prior.reason)
+                        continue
+                    try:
+                        remaining = replace(batch, messages=undelivered_director_messages(batch, session, owner))
+                    except DirectorFallbackUnconfirmed as error:
+                        blocked = blocked or Result("pending", str(error))
+                        continue
                 except (OSError, ValueError) as error:
-                    return Result("retry", f"the undeliverable group record is unreadable at {archive}: {error}")
+                    blocked = blocked or Result("retry", f"the undeliverable group record is unreadable at {archive}: {error}")
+                    continue
                 else:
                     remaining = replace(batch, messages=archived.messages)
                     relay_limit_reached = archived.relay_limit_reached
@@ -9144,14 +9154,22 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
                         remove_undeliverable_director_queue(session, owner, batch.receipt, relay_limit_reached=True)
                         review_hold.settle_producer_batch(key, batch, now().timestamp(),
                             review_hold.BatchSettlement.UNDELIVERABLE, schedule=schedule)
-                        return DirectorLimitUndeliverable("failed", report if new_archive else "the archived group is settled")
+                        blocked = DirectorLimitUndeliverable("failed", report if new_archive else "the archived group is settled")
+                        if time.monotonic() >= caller_deadline:
+                            return blocked
+                        continue
                     if notice_complete:
                         review_hold.settle_producer_batch(key, batch, now().timestamp(),
                             review_hold.BatchSettlement.UNDELIVERABLE, schedule=schedule)
-                    return DirectorBatchUndeliverable("failed", report)
+                    blocked = blocked or DirectorBatchUndeliverable("failed", report)
+                    continue
                 if not transferred and result.outcome not in ("sent", "queued") and not (
                             result.outcome == "skipped" and is_once_accepted_skip(result.detail)):
-                    return Result("failed", result.detail) if result.outcome in ("kept", "skipped", "replaced") else result
+                    blocked = blocked or (Result("failed", result.detail)
+                                          if result.outcome in ("kept", "skipped", "replaced") else result)
+                    if time.monotonic() >= caller_deadline:
+                        return blocked
+                    continue
                 if not transferred:
                     fallback = f"session:{row.current_session if row is not None else session}"
                     record_released_acceptances(remaining.messages, fallback, now().timestamp())
@@ -9161,9 +9179,7 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
                     released = result
                 completion.close()
                 if isinstance(prior, RepeatAccepted) and time.monotonic() >= caller_deadline:
-                    return released
-    except DirectorFallbackUnconfirmed as error:
-        return Result("pending", str(error))
+                    return blocked or released
     except (staff.StaffUnreadable, DirectorBatchQueueUnreadable, review_hold.DirectorBatchScanIncomplete) as error:
         return Result("retry", str(error))
     except review_hold.DirectorReleaseLockBusy as error:
@@ -9198,16 +9214,14 @@ def release_due_director_batches(session: str, *, timer: bool = False, report_li
 def release_director_conversations(conversations: tuple[str, ...], *, schedule: bool = True,
                                    report_limit_stdout: bool = False) -> Result:
     result = Result("skipped", "no director messages are due")
-    with review_hold.try_director_release_locks():
-        for conversation in conversations:
-            attempt = release_director_batch(conversation, schedule=schedule, report_limit_stdout=report_limit_stdout)
-            if attempt.outcome not in ("sent", "queued", "kept", "skipped"):
-                return attempt
-            if attempt.outcome != "skipped":
-                result = attempt
-            if review_hold.director_batch_has_pending_delivery(review_hold.BatchRecipientKey.director(conversation)):
-                break
-    return result
+    blocked: Result | None = None
+    for conversation in conversations:
+        attempt = release_director_batch(conversation, schedule=schedule, report_limit_stdout=report_limit_stdout)
+        if attempt.outcome not in ("sent", "queued", "kept", "skipped"):
+            blocked = blocked or attempt
+        elif attempt.outcome != "skipped":
+            result = attempt
+    return blocked or result
 
 
 def recover_director_groups(row: staff.StaffRow) -> Result:
@@ -9240,7 +9254,6 @@ def release_director_batch_for_lifecycle(session: str, *, stopped: bool = False)
                   if stopped else release_director_batch(conversation, force=True))
         if not isinstance(result, DirectorBatchUndeliverable) and result.outcome not in ("sent", "queued", "kept", "skipped"):
             print(f"director group for {conversation}: {one_line(result.detail)}", file=sys.stderr)
-            break
 
 
 def release_legacy_review(session: str, membership: staff.StaffSnapshot, *, previous_session: str = "") -> Result:
@@ -9577,6 +9590,17 @@ class DirectorBatchFallback:
     receipt: str
 
 
+def kept_for_batch(name: str, release: review_hold.ProducerReleaseTime | review_hold.NoReservedMessageBatch) -> BatchHandoff:
+    reason = f"saved for the batch to {name}"
+    if isinstance(release, review_hold.ProducerReleaseTime):
+        with suppress(OSError, ValueError):
+            at = datetime.fromtimestamp(release.epoch, user_zone())
+            offset = at.strftime("%z")
+            zone = offset[:3] if offset[3:] == "00" else f"{offset[:3]}:{offset[3:]}"
+            return BatchHandoff("kept", f"{reason}; release by {at:%H:%M} {zone}")
+    return BatchHandoff("kept", reason + "; release time unavailable")
+
+
 def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableRecipient,
                        attempt: StableRecipient, started: datetime, window: timedelta | None, *,
                        urgent: bool, wait: review_hold.BatchWait = review_hold.BatchWait.GROUP,
@@ -9640,7 +9664,11 @@ def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableReci
                 try:
                     if review_hold.producer_message_is_saved(batch_key, saved):
                         _save_transport_proof(message.acceptance, "accepted")
-                        return BatchHandoff("kept", f"saved for the next batch to {row.name}")
+                        release: review_hold.ProducerReleaseTime | review_hold.NoReservedMessageBatch = (
+                            review_hold.NoReservedMessageBatch.EMPTY)
+                        with suppress(OSError, ValueError):
+                            release = review_hold.producer_batch_release_time(batch_key)
+                        return kept_for_batch(row.name, release)
                 except (OSError, ValueError) as error:
                     print(f"director group for {row.current_session}: {one_line(str(error))}", file=sys.stderr)
                     return DirectorBatchFallback(held, director_fallback_receipt(saved))
@@ -9661,7 +9689,7 @@ def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableReci
                 result = release_producer_batch(batch_key, urgent_id=saved.message_id)
             if result.outcome in ("sent", "kept") and not review_hold.producer_message_is_saved(batch_key, saved):
                 return result
-        return BatchHandoff("kept", f"saved for the next batch to {row.name}")
+        return kept_for_batch(row.name, kept)
     except (OSError, ValueError, staff.StaffRefused) as error:
         if is_director:
             print(f"director group for {row.current_session}: {one_line(str(error))}", file=sys.stderr)

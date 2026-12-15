@@ -3504,6 +3504,16 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertIn("First report.", delivered.text)
         self.assertIn("Second report.", delivered.text)
 
+    def test_director_kept_line_reports_the_batch_release_time_in_the_user_zone(self) -> None:
+        at = self.director_batch()
+        _ = write_config_fixture(self.root / "config/send.conf", "session_batch_minutes=21")
+        with mock.patch.dict(os.environ, {"USER_ZONE": "Asia/Bangkok"}):
+            first = self.send_director("First report.")
+            with mock.patch.object(send, "now", return_value=at + timedelta(minutes=2)):
+                second = self.send_director("Second report.")
+        for result in (first, second):
+            self.assertEqual(result, send.BatchHandoff("kept", "saved for the batch to Recipient; release by 14:21 +07"))
+
     def test_forced_director_release_with_an_uncertain_reply_retries_after_the_setting(self) -> None:
         at = self.director_batch()
         self.assertEqual(self.send_director("Report with a lost reply.").outcome, "kept")
@@ -3607,6 +3617,24 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             self.assertIn("the wait for the busy lock ended after 0 seconds: sent.", error.getvalue())
         self.assertEqual(timers.active_callbacks(), [])
         self.assertEqual(len(self.relayed), 1)
+
+    def test_busy_director_batch_lock_does_not_block_other_releases(self) -> None:
+        at = self.director_batch()
+        self.session("other", "Other director", listen=True)
+        self.assertEqual(self.send_director("First report.").outcome, "kept")
+        self.assertEqual(self.send_director("Other director's report.", recipient="other").outcome, "kept")
+        key = review_hold.BatchRecipientKey.director("recipient")
+        with mock.patch.object(send, "now", return_value=at + timedelta(minutes=16)):
+            with file_lock.exclusive(key.state_path.with_suffix(".lock")):
+                for _ in range(2):
+                    result = send.release_director_conversations(("recipient", "other"))
+                    self.assertIsInstance(result, send.DirectorBatchLockBusy)
+                    self.assertEqual(len(self.relayed), 1)
+                    self.assertIn("Other director's report.", self.relayed[0].text)
+            self.assertEqual(send.release_director_conversations(("recipient", "other")).outcome, "sent")
+            self.assertEqual(send.release_director_conversations(("recipient", "other")).outcome, "skipped")
+        self.assertEqual(len(self.relayed), 2)
+        self.assertIn("First report.", self.relayed[1].text)
 
     def test_early_director_timer_rearms_without_starting_a_release(self) -> None:
         at = self.director_batch()
@@ -6898,6 +6926,30 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(send.release_director_batch("recipient", stopped=True).outcome, "pending")
         self.assertEqual(review_hold.reserved_batch(key), reservation)
         self.assertFalse(send.queue_path("session-recipient").exists())
+
+    def test_director_group_delivers_a_newer_batch_while_the_oldest_receipt_is_unconfirmed(self) -> None:
+        at = self.director_batch()
+        self.assertEqual(self.send_director("Original report.").outcome, "kept")
+        key = review_hold.BatchRecipientKey.director("recipient")
+        old = review_hold.reserve_producer_batch(key, at.timestamp(), force=True)
+        assert isinstance(old, review_hold.ReservedMessageBatch)
+        with send.key_states() as states:
+            states[old.receipt] = {"last": {}, "once_delivery_interrupted": True}
+        with mock.patch.object(send, "now", return_value=at + timedelta(seconds=1)):
+            self.assertEqual(self.send_director("New report.").outcome, "kept")
+        with mock.patch.object(send, "now", return_value=at + timedelta(minutes=16)):
+            for _ in range(2):
+                result = send.release_director_batch("recipient")
+                self.assertEqual(result.outcome, "pending", result.detail)
+                delivered, = self.relayed
+                self.assertIn("New report.", delivered.text)
+                self.assertNotIn("Original report.", delivered.text)
+                self.assertNotEqual(delivered.key, old.receipt)
+                self.assertEqual(review_hold.reserved_batch(key), old)
+            send.record_once(old.receipt)
+            self.assertEqual(send.release_director_batch("recipient").outcome, "skipped")
+        self.assertEqual(len(self.relayed), 1)
+        self.assertFalse(review_hold.has_producer_batch(key))
 
     def test_offline_director_group_queues_one_copy_for_the_current_session(self) -> None:
         _ = self.director_batch()
