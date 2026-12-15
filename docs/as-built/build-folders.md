@@ -404,6 +404,7 @@ The build log records each removal with the cause `leftover part`.
 `LeftoverPartProofTests` in `scripts/lint/test_sweep_finished.py` proves both modes in bubblewrap.
 A kind 3 row removes only when its proof record `old-unit-removal-proof.json` exists (`target_leftovers.OLD_UNIT_RULE`, the session proof idiom below).
 Until then remove mode prints `kept <path>: kind 3 rows wait for the old-unit proof record` for each kind 3 row.
+With the record, a kind 3 row also waits for nate's approval of `old-unit` ("nate's approval of each kind" below).
 `sweep.remove_old_unit` uses the part lock form: it takes the Cargo locks of the profile, not the output lease.
 A merge copy holds its lease for most of each day, so a kind 3 part under the lease form would never go.
 Cargo selects units and crate folders only under its locks, and the rule runs again under them.
@@ -509,6 +510,7 @@ Report mode prints `kept for a manual removal list: <path> (sweep, ended session
 and `kept <path>: <reason>` for each other folder and target.
 Session rows stay report rows until the session proof record exists, as the Mac rows wait for the macOS sandbox proof.
 Until then `removal.mode=remove` removes in `/build` and prints `session sweep: report only. The session proof record is missing or invalid.`
+With the record, session rows also wait for nate's approval of `session` ("nate's approval of each kind" below).
 After the tests are on main and testcut passed three report runs in a row, `scripts/lint/sweep.py prove session <list> <list> <list>`
 writes `session-removal-proof.json` in the sweep state folder. It names the three removal lists; each must be in the removal list folder and hold a session row.
 `sweep.py prove old-unit <list> <list> <list>` writes the kind 3 record the same way (`scripts/lib/removal_proof.py`).
@@ -610,6 +612,21 @@ The recheck uses the supplied scan and leaves the copy and its files in place.
 The unused inventory and the removal checks continue to treat the kept copy as in use after a clear result.
 
 See [Repository copies](copies.md) for the copy commands and [Worktrees](worktrees.md) for worktree removal.
+
+### nate's approval of each kind
+
+A proof record alone does not start a kind. Each kind also needs its own approval record (`scripts/lib/removal_approval.py`, List 2828).
+The kinds are `build-output`, `finished-worktree`, `idle-copy`, `session`, `old-unit`, `mac` and `outside`.
+`sweep.row_kind` gives the kind of each removal list row. On the Mac each row is `mac`.
+The record is `/var/lib/claude-removal/approvals/<kind>.json`. It holds `kind`, nate's `words`, and `first_run_sha256`.
+Root must own the record, its folder and each folder above it, and no group or other user may write them.
+An agent has no sudo, so an agent cannot write a record. The check reads only the record, so a sudo command or a session record of nate's word can write it.
+Without a valid record, remove mode keeps each row of the kind and prints `<kind> (<words>) waits for nate's approval: <path> is missing or not valid`.
+The worktree, session and Mac sweeps print `... sweep: report only. <that text>.` and remove nothing of the kind.
+Inside a user namespace root cannot be checked. There the record is `~/.local/state/removal-approvals/<kind>.json`, owned by the user.
+The bubblewrap proofs write these records (`removal_bwrap_test_support`). The live sweep runs in the first user namespace and reads only the root record.
+`sweep.py first-run <kind>` prints the rows of one kind from the newest sweep removal list: path, size and reason, the total, and `first_run_sha256`.
+The digest is the SHA-256 of the list lines of those rows. It removes nothing. `outside` has no report yet.
 
 ## Cleanup of places outside the model
 
