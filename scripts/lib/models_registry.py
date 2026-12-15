@@ -650,7 +650,8 @@ def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
             elif address.role == "worker":
                 if staff.StaffId(name) in worker_ids:
                     stale[location] = row.value
-            elif (address.role, name) in retired_names:
+            elif ((address.role, name) in retired_names
+                  or (members is None and address.role == "unit" and is_test_role(name))):
                 namesakes = (owner for owner in enrolled
                              if base_kind(owner.kind) == address.role and name in owner.current_and_former_names)
                 if len(address.components) == 2:
