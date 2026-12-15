@@ -1592,19 +1592,23 @@ When an older event lacks a repository path, the recorder resolves it from the s
 `void-checkpoint` restores the latest valid event for the same unit, phase, and commit.
 It excludes events at or before the latest phase drop.
 It removes the file when no valid event remains.
-It marks the file unresolved when an unreadable ledger could hold an earlier event.
-The watcher skips unresolved files.
-A successful void repair or a checkpoint for the same unit, phase, and commit clears the mark.
+If the earlier history is unreadable, it removes the voided file and prints a diagnostic.
+Run the seed command after the history becomes readable to restore proven checkpoints.
 `drop-phase` removes local checkpoint files for the phase that are no newer than the drop.
 
-Each stall-watch tick reads the checkpoint files on its machine.
+Showrunner registration can install stall-watch on natedev and the Mac.
+Only natedev runs the checkpoint check, using its local files and merge line.
+Neither machine reports a checkpoint from the Mac through this check.
+The natedev board can show Mac checkpoint history through its usual sources.
+It shows no Mac report time from the checkpoint watcher.
 The child process starts after pane alerts and RCA reminders.
 It has a separate deadline that leaves time before the notifier watchdog.
 It limits the time for each repository check and resumes after the last attempt on the next tick.
 A checkpoint must exceed `stall_minutes` at two consecutive ticks before it needs a fetch.
 The watcher follows the local move journal to resolve the repository path.
-The watcher checks that the repository holds the commit.
-It fetches `origin/main` once per repository in that tick.
+The watcher checks the merge line before it fetches.
+It skips the checkpoint check if it cannot read the merge line.
+It fetches `origin/main` once per repository for eligible checkpoints outside the merge line.
 It removes a file when its commit is on `origin/main`.
 A reported file can close when the local tracking ref shows its commit on `origin/main`.
 A reported file does not cause a fetch.
@@ -1624,15 +1628,19 @@ An unreadable checkpoint file does not stop checks for other files.
 
 A checkpoint outside main and the merge line can get one notice.
 The watcher groups checkpoints by their unit's current showrunner.
+For a retired unit or a unit without a showrunner, it uses the showrunner of the repository's production.
+If the watcher cannot identify one production, it prints a diagnostic.
+The board lists local checkpoints without a unit showrunner and shows their report status.
 It sends one group per showrunner per tick.
 The watcher rotates the first showrunner and bounds each attempt with the configured Send timeout.
 The existing `director_batch_bytes` limit sets the message size.
 When the full list exceeds the limit, the message names the first checkpoint and counts the rest.
 The watcher saves the report time after Send confirms delivery or durable handoff.
 After a timeout or an unconfirmed result, the next tick checks main and the merge line before retrying.
-A lost reply can cause a duplicate notice.
+The Send key uses the sorted checkpoint file names.
+A retry of the same group uses the same key and can recover durable acceptance.
 
-Run the seed command on each machine that holds unit run histories.
+Run the seed command on natedev to recover files from its local histories.
 
 ```sh
 ~/.claude/scripts/lib/py ~/.claude/scripts/production/stranded_checkpoints.py seed

@@ -512,10 +512,6 @@ def _append_event(state: dict[str, object], event: dict[str, object]) -> None:
     if (not isinstance(artifacts, OrdinaryRecorderRun)
             and history_file.is_relative_to(artifacts.run.absolute())):
         output = artifacts.append(history_file)
-    elif isinstance(artifacts, OrdinaryRecorderRun) and event.get("event_type") in (
-            "checkpoint", pass_recorder.CHECKPOINT_VOIDED):
-        output = open(history_file, "a", encoding="utf-8",
-                      opener=lambda name, flags: os.open(name, (flags & ~os.O_CREAT) | os.O_NOFOLLOW | os.O_NONBLOCK))
     else:
         if (not isinstance(artifacts, OrdinaryRecorderRun)
                 and history_file not in (plan_history.run_events_path(artifacts.run), _external_wait_file())):
@@ -524,9 +520,6 @@ def _append_event(state: dict[str, object], event: dict[str, object]) -> None:
         output = history_file.open("a", encoding="utf-8")
     line = json.dumps(_stored_fields(event), separators=(",", ":"), sort_keys=True) + "\n"
     with output as handle:
-        if event.get("event_type") in ("checkpoint", pass_recorder.CHECKPOINT_VOIDED):
-            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-                raise OSError(f"{history_file}: expected a regular history file")
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
         _ = handle.write(line)
         handle.flush()
@@ -7137,17 +7130,9 @@ def _checkpoint_file(state: dict[str, object], event: dict[str, object], *,
 
 
 def _checkpoint_run(session_dir: Path) -> tuple[dict[str, object], list[dict[str, object]]]:
-    """Read the local run and verify its existing history without resolving staff."""
+    """Read the run without resolving staff."""
     state = _read_state(session_dir, resolve_staff=False)
-    history = plan_history.run_events_path(session_dir)
-    if (Path(pass_recorder.string(state.get("history_file"))) != history or history.is_symlink()
-            or not history.is_file()):
-        raise SystemExit(f"{session_dir}: checkpoint requires the local run history")
     events = _recorded_run_events(state, record=staff.StaffSnapshot(()))
-    if (not events or events[0].get("event_type") != "run_started"
-            or events[0].get("run_id") != session_dir.name
-            or events[0].get(unit_runs.OWNER_FIELD) != state.get(unit_runs.OWNER_FIELD)):
-        raise SystemExit(f"{history}: checkpoint run identity does not match")
     return state, events
 
 

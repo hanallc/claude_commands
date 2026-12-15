@@ -45,7 +45,7 @@ from scripts.style import style_config
 from scripts.direct import phase_table, phase_waits
 from scripts.direct import plan_history, recorder_state
 
-from scripts.production import checkpoint_store, display_cells, land_queue, land_runs
+from scripts.production import checkpoint_store, display_cells, land_queue, land_runs, stranded_checkpoints
 from scripts.production.stall_watch_config import stall_watch_state_dir
 from scripts.production import unit_queue, waits_on
 from scripts.lib import unit_runs
@@ -534,7 +534,7 @@ def unit_lands(unit: str, land: land_queue.LandView, *, open_sent: dict[str, Pha
                stored: Sequence[checkpoint_store.Checkpoint] = ()) -> UnitMergeNotes:
     """Describe each merge group once and retain failed results without open rows."""
     prefix = f"{unit} "
-    stored = tuple(checkpoint for checkpoint in stored if checkpoint.unresolved or checkpoint.reported is not None)
+    stored = tuple(checkpoint for checkpoint in stored if checkpoint.reported is not None)
     stored_phases = {checkpoint.phase for checkpoint in stored}
     hidden = set(merged_ids) | set(dropped_ids) | stored_phases
     titles = dict(phase_titles)
@@ -673,12 +673,9 @@ def unit_lands(unit: str, land: land_queue.LandView, *, open_sent: dict[str, Pha
     reported_rows: list[WorkItem] = []
     for checkpoint in stored:
         when = event_time({"timestamp_epoch": checkpoint.time}, now=now, zone=zone)
-        if checkpoint.unresolved:
-            detail = "void unresolved"
-        else:
-            reported = event_time({"timestamp_epoch": checkpoint.reported}, now=now, zone=zone)
-            detail = f"reported {reported}"
-        reported_rows.append(WorkItem(named(checkpoint.phase), f"Checkpoint {checkpoint.commit[:9]} at {when}; {detail}"))
+        reported = event_time({"timestamp_epoch": checkpoint.reported}, now=now, zone=zone)
+        reported_rows.append(WorkItem(named(checkpoint.phase),
+                                      f"Checkpoint {checkpoint.commit[:9]} at {when}; reported {reported}"))
         pending = True
     return UnitMergeNotes(frozenset(grouped), tuple(parts), pending, frozenset(wait_targets), tuple(reported_rows))
 
@@ -1636,7 +1633,7 @@ def table(units: list[live_units.LiveUnit], records: dict[str, object], *,
     for problem in problems:
         print(f"unit_phases: checkpoint file: {problem}", file=sys.stderr)
     for checkpoint in checkpoints:
-        if checkpoint.unresolved or checkpoint.reported is not None:
+        if checkpoint.reported is not None:
             stored_checkpoints.setdefault(checkpoint.unit_id, []).append(checkpoint)
 
     machines = display_cells.machine_column([unit.machine for unit in units])
@@ -1653,7 +1650,7 @@ def table(units: list[live_units.LiveUnit], records: dict[str, object], *,
         source = member_repository(member) if isinstance(member, staff.StaffRow) else repository
         unit_evidence = repository_evidence(source) if isinstance(source, Path) else current_evidence
         repository_available = isinstance(source, Path)
-        land = unit_evidence.land
+        land = unit_evidence.land if repository_available else recorded_land
         on_main: Callable[[str], bool] = unit_evidence.on_main if repository_available else lambda _commit: False
         status = director_status(unit)
         busy = status == "busy"
@@ -1877,6 +1874,21 @@ def send_anomalies(lines: tuple[str, ...]) -> None:
         print(f"anomaly: could not send unit anomalies: {' '.join(str(error).splitlines())}")
 
 
+def orphan_checkpoint_lines(checkpoints: Sequence[checkpoint_store.Checkpoint], snapshot: staff.StaffSnapshot,
+                            *, now: float, zone: ZoneInfo) -> list[str]:
+    lines: list[str] = []
+    for checkpoint in checkpoints:
+        member = snapshot.by_id(staff.StaffId(checkpoint.unit_id))
+        if stranded_checkpoints.checkpoint_showrunner(member, snapshot) is not None:
+            continue
+        name = member.name if member is not None else checkpoint.unit_id
+        when = event_time({"timestamp_epoch": checkpoint.time}, now=now, zone=zone)
+        reported = event_time({"timestamp_epoch": checkpoint.reported}, now=now, zone=zone)
+        status = f"reported {reported}" if checkpoint.reported is not None else "report pending"
+        lines.append(f"{name} phase {checkpoint.phase}: checkpoint {checkpoint.commit[:9]} at {when}; {status}")
+    return lines
+
+
 def main(arguments: list[str], columns: int | None = None) -> int:
     match arguments:
         case ["--help"] | ["-h"]:
@@ -1931,6 +1943,11 @@ def main(arguments: list[str], columns: int | None = None) -> int:
                         from scripts.production import style_units
                         sections.append(style_units.table(ticket_units, records, doc=doc, ledger_paths=paths))
                     output = "\n\n".join(sections)
+                checkpoints, _ = checkpoint_store.read_all(stall_watch_state_dir())
+                orphaned = orphan_checkpoint_lines(checkpoints, snapshot, now=pass_recorder.now_epoch(),
+                                                  zone=production.zone)
+                if orphaned:
+                    output += "\n\nCheckpoints without a unit showrunner\n" + "\n".join(orphaned)
         except recorder_state.OldRecorderState as error:
             print(str(error), file=sys.stderr)
             return 1

@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import ClassVar, Literal, TextIO, cast, override
 from unittest.mock import ANY, patch
 
-from scripts.production import change_review, checkpoint_store, session_staff, staff, unit_config, unit_phases
+from scripts.production import change_review, checkpoint_store, session_staff, staff, stranded_checkpoints, unit_config, unit_phases
 from scripts.production.staff_test_support import (
     StaffTestCase, isolated_staff_file, isolated_source_readers, source_environment,
     fixture_member, fixture_worker, fixture_runtime_id, fixture_session, recorded_showrunner, recorded_unit,
@@ -2955,6 +2955,17 @@ print('two homes isolated; recorder lock retained; caller restored')
         self.assertEqual((saved.event_id, saved.time), (event_id, 1020))
         self.assertEqual(len(self.phase_events(run.name, "checkpoint")), 1)
 
+    def test_checkpoint_accepts_a_run_history_without_a_start_event(self) -> None:
+        run = self.covered_wait_phase("checkpoint-history", unit_owned=True)
+        commit = self.fixture_commit("Checkpoint with a phase event")
+        ledger = self.history_dir / "runs" / f"{run.name}.jsonl"
+        lines = ledger.read_text().splitlines(keepends=True)
+        _ = ledger.write_text("".join(lines[1:]))
+        event_id = self.run_command("checkpoint", "--session-dir", str(run), "--phase", "6",
+                                    "--commit", commit, at=1020)
+        saved, = self.phase_events(run.name, "checkpoint")
+        self.assertEqual((saved["event_id"], saved["checkpoint_commit"]), (event_id, commit))
+
     def test_void_and_drop_remove_only_their_local_checkpoint_files(self) -> None:
         run = self.covered_wait_phase("checkpoint-local-removal", unit_owned=True)
         state = self.root / "stall-watch"
@@ -2995,7 +3006,7 @@ print('two homes isolated; recorder lock retained; caller restored')
         _ = self.run_command(*void, third, at=1100)
         self.assertEqual(checkpoint_store.read_all(directory), ([], []))
 
-    def test_void_preserves_the_file_until_an_unreadable_older_ledger_is_repaired(self) -> None:
+    def test_seed_restores_a_checkpoint_after_a_void_cannot_read_its_older_ledger(self) -> None:
         run = self.covered_wait_phase("checkpoint-unreadable-history", unit_owned=True)
         directory = self.root / "stall-watch"
         commit = self.fixture_commit("Repeated checkpoint")
@@ -3011,13 +3022,13 @@ print('two homes isolated; recorder lock retained; caller restored')
                 "--reason", "Correct the checkpoint")
         _ = self.run_command(*args, at=1050)
         self.assertIn("earlier.jsonl: incomplete history", self.last_recorder_stderr)
-        unresolved, = checkpoint_store.read_all(directory)[0]
-        self.assertEqual((unresolved.event_id, unresolved.unresolved), (latest, True))
+        self.assertEqual(checkpoint_store.read_all(directory), ([], []))
 
         _ = ledger.write_text("".join(json.dumps(event) + "\n" for event in (start, earlier)))
-        _ = self.run_command(*args, at=1060)
+        with (patch.dict(os.environ, {"UNIT_HISTORY_DIR": str(self.history_dir)}), redirect_stdout(io.StringIO())):
+            self.assertEqual(stranded_checkpoints.seed(directory), 0)
         restored, = checkpoint_store.read_all(directory)[0]
-        self.assertEqual((restored.event_id, restored.unresolved), ("earlier-checkpoint", False))
+        self.assertEqual(restored.event_id, "earlier-checkpoint")
 
     def test_checkpoint_repeat_rebuilds_a_file_from_an_event_without_a_repository(self) -> None:
         run = self.covered_wait_phase("checkpoint-before-upgrade", unit_owned=True)

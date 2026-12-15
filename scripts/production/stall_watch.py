@@ -35,7 +35,8 @@ from zoneinfo import ZoneInfo
 from uuid import uuid4
 
 
-from scripts.agents import detached_runs
+from scripts.agents import detached_runs, remote
+from scripts.agents.staff_record import OWNER_MACHINE
 from scripts.alerts import switch
 from scripts.build_targets.target_config import pinned_target_names
 from scripts.build_targets.targets import (
@@ -1666,8 +1667,6 @@ def checkpoint_deliveries(now: float, stall_minutes: float, *, deadline: float) 
         if time.monotonic() >= deadline:
             break
         try:
-            if record.unresolved:
-                continue
             if record.reported is not None:
                 work.append(record)
             elif now - record.time > stall_minutes * 60 and record.seen_tick != tick:
@@ -1688,6 +1687,8 @@ def checkpoint_deliveries(now: float, stall_minutes: float, *, deadline: float) 
             queue = line.rows
         except (*checkpoint_store.CHECKPOINT_ERRORS, TypeError) as error:
             checkpoint_diagnostic(str(error))
+    if queue is None:
+        return []
     if queue and any(row.destination for row in queue):
         try:
             members = staff.snapshot()
@@ -1695,7 +1696,7 @@ def checkpoint_deliveries(now: float, stall_minutes: float, *, deadline: float) 
             checkpoint_diagnostic(str(error))
             return []
     fetched: dict[Path, bool] = {}
-    exact_tips = {tip for row in queue or () for tip in row.tips}
+    exact_tips = {tip for row in queue for tip in row.tips}
     destinations: dict[str, Path | None] = {}
     identities: dict[Path, stranded_checkpoints.Repository | None] = {}
     closures: list[checkpoint_store.Checkpoint] = []
@@ -1711,7 +1712,10 @@ def checkpoint_deliveries(now: float, stall_minutes: float, *, deadline: float) 
         try:
             write_text_atomic(cursor, checkpoint_cursor(record) + "\n")
             repo = resolve_saved_path(record.repository)
-            if record.reported is None:
+            carried = record.reported is None and (
+                commit in exact_tips or checkpoint_carried(repo, record, queue, members, destinations,
+                                                           identities, record_deadline, on_main=False))
+            if record.reported is None and not carried:
                 if not stranded_checkpoints.known_tips(repo, (commit,), record_deadline):
                     raise ValueError(f"{repo}: missing checkpoint {commit}")
                 if repo not in fetched:
@@ -1721,14 +1725,13 @@ def checkpoint_deliveries(now: float, stall_minutes: float, *, deadline: float) 
                 if not fetched[repo]:
                     continue
             on_main = stranded_checkpoints.contains(repo, commit, main_ref, record_deadline)
-            carried = commit in exact_tips
             # Unknown repository scope prevents closure. Main proves ancestry.
-            if queue and (on_main or record.reported is None and not carried):
-                carried = checkpoint_carried(repo, record, queue, members, destinations, identities, record_deadline,
-                                             on_main=on_main)
+            if queue and on_main and record.reported is not None:
+                _ = checkpoint_carried(repo, record, queue, members, destinations, identities, record_deadline,
+                                       on_main=True)
             if on_main:
                 closures.append(record)
-            elif record.reported is None and queue is not None and not carried:
+            elif record.reported is None and not carried:
                 deliveries.append(record)
         except CheckpointScopeUnavailable as error:
             if not scope_unavailable:
@@ -1761,10 +1764,39 @@ def checkpoint_message(lines: list[str], limit: int) -> str:
 
 
 def checkpoint_send_confirmed(result: subprocess.CompletedProcess[str]) -> bool:
+    from scripts.message.send import is_once_accepted_skip
+
     reply = send_outcome(result.returncode, result.stdout)
     if not isinstance(reply, ConfirmedSendOutcome):
         return False
-    return reply.header.outcome == "sent" or handoff_wait(reply.header) is not None
+    header = reply.header
+    return (header.outcome == "sent" or handoff_wait(header) is not None
+            or header.outcome == "skipped" and is_once_accepted_skip(header.detail))
+
+
+def checkpoint_production_owner(checkpoint: checkpoint_store.Checkpoint, members: staff.StaffSnapshot,
+                                repositories: dict[Path, staff.StaffRow | None],
+                                deadline: float) -> staff.StaffRow | None:
+    repository = resolve_saved_path(checkpoint.repository)
+    if repository in repositories:
+        return repositories[repository]
+    source = stranded_checkpoints.repository_identity(repository, deadline)
+    same_checkout: list[staff.StaffRow] = []
+    same_origin: list[staff.StaffRow] = []
+    for runner in staff.active(members, "showrunner"):
+        try:
+            checkout = resolve_saved_path(read_production(runner, record=members).checkout)
+            target = stranded_checkpoints.repository_identity(checkout, deadline)
+        except (ProductionRefusal, staff.StaffRefused, OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
+            continue
+        if source.common_dir == target.common_dir:
+            same_checkout.append(runner)
+        elif stranded_checkpoints.same_repository(source, target):
+            same_origin.append(runner)
+    matches = same_checkout or same_origin
+    owner = matches[0] if len(matches) == 1 else None
+    repositories[repository] = owner
+    return owner
 
 
 def send_checkpoints(pending: list[checkpoint_store.Checkpoint], recipients: dict[staff.StaffId, CheckpointRecipient],
@@ -1773,20 +1805,25 @@ def send_checkpoints(pending: list[checkpoint_store.Checkpoint], recipients: dic
         return
     staff_rows = staff.snapshot()
     groups: dict[staff.StaffId, list[tuple[checkpoint_store.Checkpoint, str]]] = {}
+    repositories: dict[Path, staff.StaffRow | None] = {}
     for checkpoint in pending:
-        if checkpoint.unresolved:
-            continue
         try:
             unit = staff_rows.by_id(staff.StaffId(checkpoint.unit_id))
-            if unit is None or unit.kind != "unit" or (parent := staff_rows.parent_of(unit)) is None:
+            name = unit.name if unit is not None else checkpoint.unit_id
+            parent = stranded_checkpoints.checkpoint_showrunner(unit, staff_rows)
+            if parent is None:
+                parent = checkpoint_production_owner(checkpoint, staff_rows, repositories, deadline)
+            if parent is None:
+                checkpoint_diagnostic(f"{name}: no showrunner for {checkpoint.repository}")
                 continue
             recipient = recipients.get(parent.id)
             if recipient is None:
+                checkpoint_diagnostic(f"{name}: no route to {parent.name}")
                 continue
             when = datetime.fromtimestamp(checkpoint.time, recipient.zone).strftime("%Y-%m-%d %H:%M %Z")
             groups.setdefault(parent.id, []).append(
-                (checkpoint, f"{unit.name} phase {checkpoint.phase}: checkpoint {checkpoint.commit} from {when}."))
-        except checkpoint_store.CHECKPOINT_ERRORS as error:
+                (checkpoint, f"{name} phase {checkpoint.phase}: checkpoint {checkpoint.commit} from {when}."))
+        except (*checkpoint_store.CHECKPOINT_ERRORS, RuntimeError, subprocess.TimeoutExpired) as error:
             checkpoint_diagnostic(str(error))
     if not groups:
         return
@@ -1809,7 +1846,9 @@ def send_checkpoints(pending: list[checkpoint_store.Checkpoint], recipients: dic
         if not text:
             checkpoint_diagnostic("the message limit cannot fit the first checkpoint")
             continue
-        key = f"stall-watch:checkpoint:group:{uuid4().hex}"
+        names = sorted(checkpoint_cursor(checkpoint) for checkpoint, _ in items)
+        digest = hashlib.sha256("\n".join(names).encode()).hexdigest()
+        key = f"stall-watch:checkpoint:group:{digest}"
         command = session_send.send_argv("--to", route, "--from", "stall-watch", "--key", key,
                                          "--once-per-key", "--text", text, send_script=SEND, urgent=False)
         try:
@@ -1907,6 +1946,8 @@ def tick(now: float, *, deadline: float = math.inf) -> int:
 
 def checkpoint_tick(now: float, *, deadline: float) -> None:
     try:
+        if remote.local_machine() != OWNER_MACHINE:
+            return
         from scripts.production.update_registration import STALL_WATCH_INTERVAL_MINUTES
 
         began = time.monotonic()

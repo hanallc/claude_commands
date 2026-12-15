@@ -31,7 +31,7 @@ from uuid import uuid4
 from typing import cast, override
 from zoneinfo import ZoneInfo
 
-from scripts.agents import detached_run_process, detached_run_record
+from scripts.agents import detached_run_process, detached_run_record, remote
 from scripts.build_hold.build_hold_test_support import write_holder
 from scripts.buildlog.test_holds import write_mac_block
 from scripts.lib import unit_runs
@@ -864,6 +864,7 @@ runpy.run_path(str(script), run_name='__main__')
         return [ast.literal_eval(line) for line in self.send_log.read_text().splitlines()]
 
     def open_checkpoint(self, at: float = START - 900) -> checkpoint_store.Checkpoint:
+        _ = self.enterContext(mock.patch.object(stall_watch, "OWNER_MACHINE", local_machine()))
         checkout = self.root / "worktrees" / "unit-one"
         checkout.mkdir(parents=True, exist_ok=True)
         git_environment = fixture_git_environment(self.root)
@@ -952,7 +953,7 @@ runpy.run_path(str(script), run_name='__main__')
         self.assertEqual(len(self.sent()), 1)
         self.assertEqual(self.checkpoint_records()[0].reported, START + 120)
 
-    def test_checkpoint_closes_on_main_even_when_the_merge_line_cannot_be_read(self) -> None:
+    def test_checkpoint_waits_for_a_readable_merge_line_on_natedev(self) -> None:
         record = self.open_checkpoint()
         later_commit = commit_repository(record.repository, "Unmerged checkpoint", allow_empty=True,
                                          env=fixture_git_environment(self.root))
@@ -960,18 +961,47 @@ runpy.run_path(str(script), run_name='__main__')
         self.assertTrue(checkpoint_store.save(self.state, later))
         self.checkpoint_main(record.repository, record.commit)
         line = Path(self.environment["GATE_STATE_DIR"]) / "land_queue.json"
-        _ = line.write_text("{")
+        line.unlink()
         self.assertEqual(self.tick(START).returncode, 0)
-        result = self.tick(START + 60)
-        self.assertEqual(result.returncode, 0)
-        self.assertIn("Expecting", result.stderr)
-        pending, = self.checkpoint_records()
-        self.assertEqual(pending.event_id, later.event_id)
+        with mock.patch.object(stranded_checkpoints, "refresh_main", side_effect=AssertionError("fetched main")):
+            result = self.tick(START + 60)
+            self.assertEqual(result.returncode, 0)
+            self.assertIn("merge line unavailable", result.stderr)
+            _ = line.write_text("{")
+            result = self.tick(START + 120)
+            self.assertEqual(result.returncode, 0)
+            self.assertIn("Expecting", result.stderr)
+        self.assertCountEqual([item.event_id for item in self.checkpoint_records()], [record.event_id, later.event_id])
         self.assertEqual(self.sent(), [])
         _ = line.write_text("[]")
-        result = self.tick(START + 120)
+        result = self.tick(START + 180)
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         self.assertEqual(len(self.sent()), 1)
+        pending, = self.checkpoint_records()
+        self.assertEqual(pending.event_id, later.event_id)
+
+    def test_mac_skips_the_checkpoint_pass(self) -> None:
+        with (mock.patch.object(remote, "local_machine", return_value="mac"),
+              mock.patch.object(stall_watch, "run_checkpoint_pass") as run):
+            stall_watch.checkpoint_tick(START, deadline=time.monotonic() + TEST_HANG_GUARD_SECS)
+        run.assert_not_called()
+
+    def test_retired_checkpoint_notifies_the_repository_showrunner_once(self) -> None:
+        original = self.open_checkpoint()
+        self.assertTrue(checkpoint_store.update(self.state, original, None))
+        retired = original._replace(unit_id="00000000-0000-0000-0000-000000000009")
+        self.assertTrue(checkpoint_store.save(self.state, retired))
+        with (mock.patch.object(stall_watch, "read_production", return_value=mock.Mock(checkout=retired.repository)),
+              mock.patch.object(stranded_checkpoints, "refresh_main", wraps=stranded_checkpoints.refresh_main) as fetch):
+            for at in (START, START + 60, START + 120):
+                result = self.tick(at)
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+        fetch.assert_called_once()
+        notice, = self.sent()
+        self.assertIn(retired.unit_id, notice["text"])
+        self.assertEqual(notice["to"], f"uds:{self.root / (showrunner_relationship('showrunner').current_session + '.sock')}")
+        record, = self.checkpoint_records()
+        self.assertEqual(record.reported, START + 60)
 
     def test_checkpoint_skips_a_bad_file_and_missing_commit(self) -> None:
         record = self.open_checkpoint()
@@ -1162,7 +1192,7 @@ raise SystemExit(stall_watch.main())
             stranded_checkpoints.refresh_main(record.repository, time.monotonic() + TEST_HANG_GUARD_SECS)
             self.assertTrue(checkpoint_store.save(self.state, record._replace(
                 phase="reported", event_id="reported", reported=START)))
-            _ = line.write_text(json.dumps([{"destination": "showrunner", "commits": ["f" * 40]}]))
+            _ = line.write_text("[]")
             result = self.tick(START + 120)
             self.assertEqual((result.returncode, result.stderr), (0, ""))
             self.assertEqual(self.checkpoint_records(), [])
@@ -1216,10 +1246,12 @@ raise SystemExit(stall_watch.main())
             self.assertIn("recipient lookup", errors.getvalue())
             self.assertCountEqual(self.checkpoint_records(), [record, second])
             run.side_effect = None
-            run.return_value = subprocess.CompletedProcess([], 1, "QUEUED: fixture", "")
-            stall_watch.send_checkpoints([record, second], recipients, START + 60,
+            run.return_value = subprocess.CompletedProcess([], 0, "SKIPPED: the earlier copy has durable acceptance", "")
+            stall_watch.send_checkpoints([second, record], recipients, START + 60,
                                          deadline=time.monotonic() + TEST_HANG_GUARD_SECS)
             self.assertEqual(run.call_count, 2)
+            first, second_call = (cast(list[str], call.args[0]) for call in run.call_args_list)
+            self.assertEqual(first[first.index("--key") + 1], second_call[second_call.index("--key") + 1])
         self.assertEqual([item.reported for item in self.checkpoint_records()], [START + 60, START + 60])
 
     def test_checkpoint_verifies_each_group_member_before_send(self) -> None:
@@ -1248,8 +1280,11 @@ raise SystemExit(stall_watch.main())
 
     def test_checkpoint_rechecks_the_merge_line_and_main_after_a_send_refusal(self) -> None:
         record = self.open_checkpoint()
+        git_environment = fixture_git_environment(self.root)
+        _ = subprocess.run(["git", "-C", str(record.repository), "checkout", "-qb", "queued", "main"],
+                           env=git_environment, capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS)
         later_commit = commit_repository(record.repository, "Queued checkpoint", allow_empty=True,
-                                         env=fixture_git_environment(self.root))
+                                         env=git_environment)
         queued = record._replace(phase="queued", commit=later_commit, event_id="queued")
         self.assertTrue(checkpoint_store.save(self.state, queued))
         self.assertEqual(self.tick(START).returncode, 0)
@@ -1380,7 +1415,7 @@ raise SystemExit(stall_watch.main())
             result = self.tick(START + 60)
         self.assertIn("foreign identity", result.stderr)
         self.assertEqual(attempts, [foreign])
-        self.assertEqual(contains.call_count, 2)
+        self.assertEqual(contains.call_count, 1)
         self.assertEqual(self.sent(), [])
         self.assertCountEqual([item.event_id for item in self.checkpoint_records()], [record.event_id, reported.event_id])
 
@@ -1406,7 +1441,7 @@ raise SystemExit(stall_watch.main())
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         self.assertEqual(len(self.sent()), 1)
 
-    def test_checkpoint_skips_an_unresolved_void_until_a_checkpoint_replaces_it(self) -> None:
+    def test_checkpoint_discards_a_voided_file_when_history_is_unreadable(self) -> None:
         record = self.open_checkpoint()
         event = {"phase_id": record.phase, "checkpoint_commit": record.commit, "event_id": record.event_id}
 
@@ -1415,7 +1450,7 @@ raise SystemExit(stall_watch.main())
 
         with self.assertRaisesRegex(ValueError, "fixture ledger unreadable"):
             checkpoint_store.replace_void(self.state, record.unit_id, event, unreadable)
-        self.assertTrue(self.checkpoint_records()[0].unresolved)
+        self.assertEqual(self.checkpoint_records(), [])
         for at in (START, START + 60):
             result = self.tick(at)
             self.assertEqual((result.returncode, result.stderr), (0, ""))
@@ -1498,24 +1533,18 @@ raise SystemExit(stall_watch.main())
         self.assertEqual(self.checkpoint_records(), [])
         self.assertEqual(self.sent(), [])
 
-    def test_checkpoint_reads_the_merge_line_before_fetch(self) -> None:
+    def test_checkpoint_skips_fetch_while_the_merge_line_carries_it(self) -> None:
         record = self.open_checkpoint()
         line = Path(self.environment["GATE_STATE_DIR"]) / "land_queue.json"
         _ = line.write_text(json.dumps([{"destination": "showrunner", "commits": [record.commit]}]))
         self.assertEqual(self.tick(START).returncode, 0)
-        refresh = stranded_checkpoints.refresh_main
-
-        def land_after_fetch(repository: Path, deadline: float) -> None:
-            refresh(repository, deadline)
-            self.checkpoint_main(repository, record.commit)
-            _ = line.write_text("[]")
-
-        with (mock.patch.object(stall_watch, "read_production", return_value=mock.Mock(checkout=record.repository)),
-              mock.patch.object(stranded_checkpoints, "refresh_main", side_effect=land_after_fetch)):
+        with mock.patch.object(stranded_checkpoints, "refresh_main", side_effect=AssertionError("fetched main")):
             result = self.tick(START + 60)
             self.assertEqual((result.returncode, result.stderr), (0, ""))
         self.assertEqual(self.sent(), [])
         self.assertEqual(len(self.checkpoint_records()), 1)
+        self.checkpoint_main(record.repository, record.commit)
+        _ = line.write_text("[]")
         self.assertEqual(self.tick(START + 120).returncode, 0)
         self.assertEqual(self.checkpoint_records(), [])
 

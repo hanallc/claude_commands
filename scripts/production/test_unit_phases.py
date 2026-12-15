@@ -1315,8 +1315,7 @@ class UnitPhasesTests(unittest.TestCase):
             member.id, "acctload", "a" * 40, now - 600, self.root, "first", reported=now - 120)
         second = first._replace(commit="c" * 40, time=now - 540, event_id="second")
         unreported = first._replace(phase="release", commit="d" * 40, event_id="unreported", reported=None)
-        unresolved = first._replace(commit="e" * 40, time=now - 480, event_id="voided", reported=None, unresolved=True)
-        for record in (first, second, unreported, unresolved):
+        for record in (first, second, unreported):
             self.assertTrue(checkpoint_store.save(state, record))
         before = {path: path.read_bytes() for path in state.rglob("*.json")}
         view = land_queue.LandView({}, {}, {}, frozenset(), {})
@@ -1325,11 +1324,22 @@ class UnitPhasesTests(unittest.TestCase):
         self.assertCountEqual([row.state for row in rows if row.work == "Load the account (acctload)"], [
             "Checkpoint aaaaaaaaa at 17:50; reported 17:58",
             "Checkpoint ccccccccc at 17:51; reported 17:58",
-            "Checkpoint eeeeeeeee at 17:52; void unresolved",
         ])
         self.assertEqual([row.state for row in rows if row.work == "Release the package (release)"],
                          ["Checkpoint bbbbbbbbb at 17:55; not in sdlc's merge line"])
         self.assertEqual({path: path.read_bytes() for path in state.rglob("*.json")}, before)
+
+    def test_board_lists_checkpoints_without_a_unit_showrunner(self) -> None:
+        member = self.member("devtools")
+        snapshot = staff.StaffSnapshot((member,))
+        now = datetime(2026, 11, 15, 18, tzinfo=UTC).timestamp()
+        pending = checkpoint_store.Checkpoint(member.id, "6", "a" * 40, now - 600, self.root, "first")
+        reported = pending._replace(phase="7", commit="b" * 40, event_id="second", reported=now - 120)
+        self.assertEqual(unit_phases.orphan_checkpoint_lines([pending, reported], snapshot,
+                                                            now=now, zone=ZoneInfo("UTC")), [
+            "devtools phase 6: checkpoint aaaaaaaaa at 17:50; report pending",
+            "devtools phase 7: checkpoint bbbbbbbbb at 17:50; reported 17:58",
+        ])
 
     def test_finished_checkpoints_remain_visible_until_they_merge(self) -> None:
         member = self.member("finished")

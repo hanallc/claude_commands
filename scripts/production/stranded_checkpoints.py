@@ -18,7 +18,7 @@ from typing import NamedTuple, cast
 from urllib.parse import unquote, urlsplit
 
 from scripts.buildlog.repository import remote_identity
-from scripts.production import checkpoint_store, land_queue, land_runs
+from scripts.production import checkpoint_store, land_queue, land_runs, staff
 from scripts.production.stall_watch_config import stall_watch_state_dir
 
 MERGE_TIP = re.compile(r"[0-9a-f]{7,64}")
@@ -114,9 +114,11 @@ def merge_rows() -> MergeLine:
     problem = ""
     try:
         items = land_queue.read_items()
-        if not isinstance(items, land_queue.NoLine) and not isinstance(cast(object, items), list):
+        if isinstance(items, land_queue.NoLine):
+            return MergeLine(None, problem=f"{land_queue.line_path()}: merge line unavailable")
+        if not isinstance(cast(object, items), list):
             raise ValueError("expected a list of merge rows")
-        rows = [] if isinstance(items, land_queue.NoLine) else items
+        rows = items
         if (bump := land_queue._pending_bump()) is not None:  # pyright: ignore[reportPrivateUsage]
             rows = [*rows, bump]
     except (*checkpoint_store.CHECKPOINT_ERRORS, TypeError) as error:
@@ -156,6 +158,13 @@ def repository_identity(path: Path, deadline: float) -> Repository:
 
 def same_repository(left: Repository, right: Repository) -> bool:
     return left.common_dir == right.common_dir or bool(left.origin and left.origin == right.origin)
+
+
+def checkpoint_showrunner(unit: staff.StaffRow | None, members: staff.StaffSnapshot) -> staff.StaffRow | None:
+    if unit is None or unit not in staff.active(members, "unit"):
+        return None
+    parent = members.parent_of(unit)
+    return parent if parent in staff.active(members, "showrunner") else None
 
 
 def seed(state_dir: Path) -> int:
