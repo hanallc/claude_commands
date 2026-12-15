@@ -438,7 +438,7 @@ Phase 5 connects the endpoint and its recovery. This phase changes the live page
 
 **Acceptance gate:** Run `./scripts/lib/py -m unittest scripts.review_links.test_serve scripts.review_links.test_accounts_page` and the affected gate. Recheck the full control table at 1400 × 900 against the approved mockup.
 
-### Phase 11 — Add the test role kinds  · status: todo
+### Phase 11 — Add the test role kinds  · status: done
 
 **Ruling:** brain, Dec 14 20:06 HKT, after nate stopped the pilot ("i wanted test roles - i told ou taht"). A test role is its own kind. No group, move, automatic move, broadcast, board or page treats it as a real role.
 
@@ -456,7 +456,7 @@ Phase 5 connects the endpoint and its recovery. This phase changes the live page
 
 **Acceptance gate:** Run the staff and development role tests and the affected gate.
 
-### Phase 12 — Run test kinds on their own role code  · status: todo
+### Phase 12 — Run test kinds on their own role code  · status: done
 
 **Depends on:** Phase 11
 
@@ -470,10 +470,17 @@ Phase 5 connects the endpoint and its recovery. This phase changes the live page
 2. Each place that runs a role's own code reads `base_kind`: launch, resume, prompts, hooks, permissions, parent links, the production document, worker passes and catch-up.
 3. Replace each `is_test_role(row.name)` site (307 sites in 55 files) with a kind check. Keep `is_test_role` only for a name with no row.
 4. A place that selects a real group (`kind == "unit"`, `"showrunner"`, `"producer"`, `"worker"`) keeps the real kind. It never reads `base_kind`.
+5. gomez's `agents prune-test-state` and the L2451 retire cleanup select test roles by the test kinds, not by the `i1716-` name start (brain, Dec 14 20:54 HKT).
+
+6. Update the tests that make `i1716-` rows to use the test kinds (was Phase 15: the kind change breaks them at once, so they ship in this phase).
+
+**Workers:** 2 writers. `impl` owns `scripts/accounts`, `scripts/agents`, `scripts/herdr`, `scripts/lib`. `impl3` owns every other folder.
 
 **Acceptance gate:** Run the affected gate.
 
-### Phase 13 — Give test kinds their own accounts  · status: todo
+### Phase 13 — Give test kinds their own accounts  · status: done
+
+**Merge rule:** Merges together with Phases 12 and 14. Until Phase 12, `i1716-` rows sit in the live groups, so a test refusal can fail a live group move or director restart.
 
 #### Work Order
 
@@ -488,7 +495,7 @@ Phase 5 connects the endpoint and its recovery. This phase changes the live page
 
 **Acceptance gate:** Run the accounts, moves and member account tests and the affected gate.
 
-### Phase 14 — Keep test kinds out of real groups  · status: todo
+### Phase 14 — Keep test kinds out of real groups  · status: done
 
 **Depends on:** Phase 12, Phase 13
 **Merge rule:** This phase is part of the first merge that can start a test session.
@@ -503,18 +510,34 @@ Phase 5 connects the endpoint and its recovery. This phase changes the live page
 2. `agents status` and the Roles table show a test kind under its own kind name, never under a real kind.
 3. Group move (`accounts.py:3863`), group set-model (`set_model.py:85`, `:626`), automatic moves (`refusal_watch.py:1470`, `:1523`) and broadcast (`broadcast.py:241`) select no test kind.
 4. The unit watchdog treats a test unit by its own kind.
+5. brain's Phase 13 points (Dec 14 23:49 HKT), closed in the joint 12+13+14 tip:
+   1. Mixed move: a real move never waits for or reports a test row (`stop_resume.py:5800-5806`, `:5865`, `:6007`). Prove with a test that no real group batch holds a test row.
+   2. `accounts.py:2091` and `claude_worker.py:170` select the staff row by its kind, not by the `i1716-` name start.
+   3. Remove the test key from the status and roster data (`role_map.py:630-631`, `status_entry.py:135`, `roster.py:1683`).
+   4. Rollback (`stop_resume.py:2026`) resumes a test member on its old account: state the intent and why, or route it to the test route.
+   5. Put back the live pin proofs in `test_models_registry.py:597-632` and `:1015-1020` beside the test pin cases. Add a test for a test worker with no known role (`accounts.py:2098-2102`).
+   6. Add the command that sets the `groups.json` test key (for nate's go). No hand edit.
 
 **Acceptance gate:** One test for each path in specs 1–4, and the affected gate.
 
-### Phase 15 — Update the tests to test kinds  · status: todo
+**Joint tip (Phases 12–14):** `bc8f4d0b5d`, affected gate PASS (866 modules). Three repair rounds. Decisions: no read-time conversion of `i1716-` rows (the live record holds none, and a live rename to an `i1716-` name keeps its live kind); Claude worker launch takes the admitted kind as a required argument. Open minor findings (rare or operator-only): test pane discovery runs under the watchdog lock; a manual move of one worker can pin a live worker to the reserved test account; a live showrunner renamed to `i1716-` cannot refresh its document binding.
 
-**Depends on:** Phase 12
+### Phase 16 — Remove the i1716- name rule  · status: todo
+
+**Depends on:** the Phase 12–14 merge.
 
 #### Work Order
 
-**Goal:** The 63 test files that use `i1716-` names make their rows with the test kinds.
+**Goal:** One model: the staff kind decides test status. The `i1716-` name start decides nothing where a row exists (brain, Dec 15 03:43 HKT).
 
-**Acceptance gate:** Run the affected gate.
+**Spec:**
+
+1. Replace the name rule with the kind at `staff.py:3648`, `:1028`, `:1116`, `:1203`, `:1238`; `broadcast.py:376`, `:480`; `quota_alert.py:103`; `stall_watch.py:1349`.
+2. Keep `is_test_role` only for a new name with no row (creation).
+
+**Acceptance gate:** One test per site, and the affected gate.
+
+### Phase 15 — Update the tests to test kinds  · status: merged into Phase 12
 
 ## Sequencing
 

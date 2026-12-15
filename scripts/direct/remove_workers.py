@@ -12,6 +12,7 @@ import subprocess
 import sys
 from typing import cast
 
+from scripts.production.development_roles import base_kind
 from scripts.agents import worker_lifecycle
 from scripts.production import staff, worker_admission
 from scripts.lib import unit_runs
@@ -29,7 +30,7 @@ def run_workers(run: Path, record: staff.StaffSnapshot, owner: staff.StaffRow) -
         for item in fields.values() if isinstance(item, dict)]
     members.update(staff.StaffId(value) for entry in entries
                    if isinstance(value := entry.get("worker_id"), str) and value)
-    members.intersection_update(row.id for row in record.find(kind="worker", parent=owner.id))
+    members.intersection_update(row.id for row in record.children(owner.id, "worker"))
     return members
 
 
@@ -43,7 +44,7 @@ def remove_selected_workers(
     record = staff.local_snapshot()
     parents = {run: worker_admission.cleanup_parent(record, run, prepared) for run in pane_runs}
     caller = record.by_current_session(staff.runtime_id())
-    if caller is None or caller.kind not in ("unit", "showrunner") or {row.id for row in parents.values()} != {caller.id}:
+    if caller is None or base_kind(caller.kind) not in ("unit", "showrunner") or {row.id for row in parents.values()} != {caller.id}:
         print("remove_workers: the selected run does not belong to the native caller; nothing removed.", file=sys.stderr)
         return 2
     selected = {identity for run, owner in parents.items() for identity in run_workers(run, record, owner)}

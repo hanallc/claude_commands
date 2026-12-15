@@ -280,7 +280,7 @@ class WorkerCapacityTests(StaffTestCase):
                     "Passes ended as canceled: implementer. Continue that work yourself from the worktree."]))])
 
     def test_no_worker_mode_stops_a_continuing_worker_and_cancels_its_pass(self) -> None:
-        member = replace(self.codex, name="i1716-fixture-worker")
+        member = replace(self.codex, kind="test_worker", name="i1716-fixture-worker")
         opened = self.open_worker(member)
         stopped = worker_panes.StoppedWorker(member, "p1", "t1")
         with (mock.patch.object(worker_panes, "worker_lock", return_value=nullcontext(self.lock)),

@@ -33,7 +33,7 @@ from scripts.lib.user_zone import shown_time
 from scripts.message import send_result
 from scripts.message.address import STAFF_PREFIX
 from scripts.production.delivery_state import QuestionSendState
-from scripts.production.development_roles import is_test_role
+from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.production import new_item_answer, record_store, staff, the_list
 from scripts.review_links import pasted_image, picture_links, staff_names
 from scripts.review_links import question_record
@@ -1269,7 +1269,7 @@ def _legacy_image_delivery_address(members: staff.StaffSnapshot, row: staff.Staf
     if isinstance(row.exited, staff.Exited):
         return UnavailableImageRecipient(f"{row.name} has stopped.")
     address = f"session:{row.current_session}"
-    if row.kind == "worker":
+    if base_kind(row.kind) == "worker":
         from scripts.message import roster, send
 
         participants = roster.MessageParticipants(frozenset({row.current_session}))
@@ -1289,7 +1289,7 @@ def _image_delivery_address(members: staff.StaffSnapshot, recipient: staff.Staff
     row = members.by_id(recipient)
     if row is None:
         return UnavailableImageRecipient(f"{recipient} has no staff record.")
-    if is_test_role(row.name):
+    if is_test_kind(row.kind):
         members = staff.authority_snapshot()
     owner = page_frame.console_owner(members, recipient)
     if isinstance(owner, staff.LegacyOwner):

@@ -783,7 +783,7 @@ def require_deferred_branch(unit_fields: dict[str, object], parent_fields: dict[
 
 def units(runner: staff.StaffRow, record: staff.StaffSnapshot) -> tuple[UnitRow, ...]:
     resolver = session_staff.RowResolver(record)
-    rows = record.find(kind="unit", parent=runner.id)
+    rows = record.children(runner.id, "unit")
     permanent = [row.name for row in rows
                  if isinstance(config := resolver.unit_config(row), unit_config.UnitConfig)
                  and isinstance(config.plan, unit_config.PermanentPlan)]
@@ -861,7 +861,7 @@ def load(production: Production, lines: list[str], resume: bool, scratch: Path |
     except OSError as error:
         raise LifecycleStop("session", "failed", str(error)) from error
     checkpoints = {entry.unit: entry for entry in merged_checkpoints(production, record=record)} if isinstance(state, PlanLanded) else {}
-    for row in record.find(kind="unit", parent=production.owner.id):
+    for row in record.children(production.owner.id, "unit"):
         name = row.name
         entry = checkpoints.get(name)
         detail = f"phase {entry.phase} ({entry.commit[:7]})" if entry is not None else "no code checkpoint"
@@ -899,7 +899,7 @@ def open_production(production: Production, lines: list[str]) -> None:
     if isinstance(enrolled, production_doc.EnrolledPaths):
         for path in (enrolled.live_doc, enrolled.log):
             require_untracked_ignored(main, path.relative_to(main).as_posix())
-    rows = tuple(record.find(kind="unit", parent=production.owner.id))
+    rows = tuple(record.children(production.owner.id, "unit"))
     resolver = session_staff.RowResolver(record)
     state = checkout_ready(production)
     if isinstance(state, PlanPending):
@@ -1184,7 +1184,10 @@ def refuse_running_children(production_name: str, record: staff.StaffSnapshot) -
     try:
         children = showrunner_tree.stored_children(production_name, record=record)
         running: list[str] = []
-        discovered = showrunners.registered_showrunners()
+        if any(row.name == production_name for row in record.find(kind="test_showrunner")):
+            discovered = showrunners.registered_showrunners(membership=record, kind="test_showrunner")
+        else:
+            discovered = showrunners.registered_showrunners()
         failures = [failure.reason for failure in discovered.lookup_failures if failure.production in children]
         if failures:
             raise OSError("; ".join(failures))
@@ -1294,7 +1297,7 @@ def require_unused_wrap_branch(production: Production, unit: UnitRow, branch: st
     registered: dict[Path, str] | None = None
     for row in snapshot.rows:
         location = row.worktree
-        if (row.kind == "unit" and row.id != unit.member.id and row.reports_to(production.owner.id)
+        if (row.kind == unit.member.kind and row.id != unit.member.id and row.reports_to(production.owner.id)
                 and isinstance(location, staff.PresentWorktree) and location.machine == local_machine()
                 and not os.path.lexists(location.path) and (saved := saved_wrap_branch(row))):
             if registered is None:
@@ -1377,7 +1380,7 @@ def clean_wrap_unit(production: Production, item: PreparedWrapUnit, record: staf
         if reasons:
             raise LifecycleStop("retire", "held", "\n".join(reasons))
         current_record = staff.authority_snapshot()
-        workers = current_record.find(kind="worker", parent=member.id)
+        workers = current_record.children(member.id, "worker")
         remaining = worker_panes.observe(member.id, current_record) if workers else []
         if any(isinstance(state, (worker_panes.OpenWorker, worker_panes.UncertainWorker,
                                   worker_panes.ProcessUnknownWorker)) for state in remaining):
@@ -1598,7 +1601,7 @@ def wrap(production: Production, lines: list[str], no_ci: bool,
             )
         for unit in rows:
             held = not finish_wrap_unit(production, unit) or held
-    if record.find(kind="worker", parent=runner.id):
+    if record.children(runner.id, "worker"):
         staff.defer_retire((runner.id,))
         held = True
     if isinstance(status, ProductionRunning):
@@ -1726,7 +1729,7 @@ def main() -> int:
                 raise Refusal("approve-move requires --executor, --window-start and --window-end")
             record = staff.snapshot()
             owner = move_member(name, record)
-            if owner.kind != "showrunner":
+            if owner.kind not in ("showrunner", "test_showrunner"):
                 raise Refusal(f"{name}: the target must be a showrunner")
             production = read_production(owner, record)
             approve_move(production, move_member(executor, record), offset_time(start), offset_time(end),

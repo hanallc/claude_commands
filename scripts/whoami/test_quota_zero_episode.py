@@ -51,7 +51,7 @@ class WorkersFamilyPolicyTests(unittest.TestCase):
             with self.subTest(marked=marked), ExitStack() as scope:
                 case = set_up_fixture(scope.callback, support.CodexZeroEpisodeFixture())
                 _ = scope.enter_context(mock.patch("socket.gethostname", return_value=role_map.ROLE_MAP_HOST))
-                _ = fixture_member("showrunner", name="live-quota-runner")
+                live_runner = fixture_member("showrunner", name="live-quota-runner")
                 role = support.manual_role_name("runner") if marked else ""
                 _ = cast(object, scope.enter_context(mock.patch.dict(os.environ, {"QUOTA_TEST_ROLE": role})))
                 self.assertEqual(quota_alert.quota_test_role(), role)
@@ -72,11 +72,11 @@ class WorkersFamilyPolicyTests(unittest.TestCase):
                     (case.now + timedelta(days=2)).isoformat()})
                 self.assertEqual(push.values["outcome"], "Codex workers are paused.")
                 if marked:
-                    test_runner = fixture_member("showrunner", name=role)
-                    _ = staff.move_duty(staff.Duty.QUOTA_NOTICES, test_runner.id)
+                    test_runner = fixture_member("test_showrunner", name=role)
                     config = quota_alert.load_config()
-                    with mock.patch.object(quota_alert, "registered_showrunners", return_value=support.running("live-quota-runner")):
-                        self.assertEqual([recipient.address for recipient in quota_alert.recipients(config)], [f"staff:{test_runner.id}"])
+                    with mock.patch.object(quota_alert, "showrunners_now",
+                                           return_value=support.running(live_runner.name, test_runner.name)):
+                        self.assertEqual([recipient.address for recipient in quota_alert.recipients(config)], [test_runner.id])
                     with quota_alert.state_file() as state:
                         state["no_worker_stop_at"] = (case.now - timedelta(days=1)).isoformat()
                     broadcast, stop = case.broadcasts.commands

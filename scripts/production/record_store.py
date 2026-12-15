@@ -28,6 +28,7 @@ from scripts.lib import conf, git_files
 from scripts.lib.showrunner_state import state_root as state_root
 from scripts.agents.remote import local_machine
 from scripts.production import issues, staff
+from scripts.production.development_roles import base_kind
 from scripts.production.issues import ALL_FIELDS, Issue, source_paths
 from scripts.production.production_doc import (
     Refusal, document_history_file, former_live_documents, legacy_document_path,
@@ -112,7 +113,7 @@ def configured_list_producer(settings: conf.ConfigRead, members: staff.StaffSnap
     if isinstance(configured, conf.UnavailableValue):
         return None
     row = members.by_id(staff.StaffId(configured.value))
-    return row if row is not None and row.kind == "producer" else None
+    return row if row is not None and row.kind in ("producer", "test_producer") else None
 
 
 def list_keeper(settings: conf.ConfigRead, members: staff.StaffSnapshot) -> staff.StaffRow | None:
@@ -1330,7 +1331,7 @@ def store_owners(kind: RecordKind, members: staff.StaffSnapshot | None = None, *
 
 def local_document(row: staff.StaffRow | None) -> Path | None:
     """Identify the production document on this machine, if present."""
-    doc = row.doc if row is not None and row.kind == "showrunner" else None
+    doc = row.doc if row is not None and base_kind(row.kind) == "showrunner" else None
     return doc.path if isinstance(doc, (staff.LiveDoc, staff.WrappedDoc)) and doc.machine == local_machine() else None
 
 

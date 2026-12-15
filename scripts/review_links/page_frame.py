@@ -144,10 +144,10 @@ class NoShownOwner:
 
 def console_owner(members: staff.StaffSnapshot, identity: staff.StaffId) -> staff.OwnerResolution:
     """Resolve test ownership and keep the existing route for live rows."""
-    from scripts.production.development_roles import is_test_role
+    from scripts.production.development_roles import is_test_kind
 
     row = members.by_id(identity)
-    if row is not None and not is_test_role(row.name):
+    if row is not None and not is_test_kind(row.kind):
         return staff.LegacyOwner(row)
     return staff.resolve_owner(members, identity)
 
