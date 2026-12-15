@@ -60,7 +60,7 @@ def model_names(home: Path, build: Path) -> tuple[tuple[str, ...], tuple[str, ..
 
 def areas() -> tuple[Area, ...]:
     """The areas that this machine's table names. An area with no known names is not read."""
-    settings = conf.read_or_repository("folder_model")
+    settings = conf.read("folder_model")
     home, build = Path.home(), build_folders.build_root()
     home_model, build_model = model_names(home, build)
     found = [("home", home, settings.words("areas.home"), home_model),
@@ -156,7 +156,14 @@ def write_seen(paths: list[Path]) -> None:
 def outside_rows(plan: removal_guard.RemovalList | removal_guard.ListMode, cutoff: float) -> list[Path]:
     """Print each entry outside the model and list each one that passes the checks. NEW marks a first report."""
     rows: list[Path] = []
-    found = [entry for area in areas() for entry in outside_entries(area)]
+    # A configuration folder with no folder model table, such as a test fixture, has no outside sweep.
+    if not conf.path("folder_model").exists():
+        return rows
+    try:
+        found = [entry for area in areas() for entry in outside_entries(area)]
+    except removal_guard.Refused as error:
+        print(f"kept every entry outside the folder model: {error}")
+        return rows
     paths = list(dict.fromkeys((*found, *dead_paths())))
     previous = read_seen()
     if isinstance(plan, removal_guard.RemovalList):

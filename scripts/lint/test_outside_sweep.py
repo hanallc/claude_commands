@@ -92,13 +92,10 @@ class VerdictTests(unittest.TestCase):
         folder.mkdir()
         make_old(folder)
         with (self.root / ".removing-1-abc.lock").open("w") as lock:
+            # flock locks belong to one open file, so the check's own open conflicts with this one.
             fcntl.flock(lock, fcntl.LOCK_EX)
-            pid = os.fork()
-            if pid == 0:
-                code = 0 if outside_sweep.entry_verdict(folder, NO_USES, self.cutoff) == "a process holds its lock" else 1
-                os._exit(code)
-            _, status = os.waitpid(pid, 0)
-        self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+            verdict = outside_sweep.entry_verdict(folder, NO_USES, self.cutoff)
+        self.assertEqual(verdict, "a process holds its lock")
 
     def test_a_clone_with_unsaved_work_stays(self) -> None:
         clone = self.root / "port-gate-tree"
