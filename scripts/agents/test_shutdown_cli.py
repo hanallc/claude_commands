@@ -5900,15 +5900,17 @@ print(json.dumps(profiles))
         bare_key = f"unit.{live.name}.model"
         test_key = f"unit.{test_parent.name}/{test.name}.model"
         _ = write_registry(self.registry, {"roles": {bare_key: "claude:haiku:high", test_key: "claude:opus:high"}})
-        before = self.registry.read_bytes()
+        target = self.prefix + "renamed-alpha"
+        target_key = f"unit.{test_parent.name}/{target}.model"
 
-        with self.assertRaisesRegex(staff.StaffRefused, f"ambiguous profile {bare_key}"):
-            _ = staff.rename(test.id, self.prefix + "renamed-alpha")
+        result = self.invoke_rename(test.id, target)
 
-        self.assertEqual(self.registry.read_bytes(), before)
-        self.assertEqual(staff.by_id(test.id), test)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn(f"{test_key}=", self.registry.read_text())
+        self.assertEqual(staff.by_id(live.id), live)
+        self.assertEqual(staff.by_id(test.id), replace(test, name=target, former_names=(test.name,)))
         self.assertEqual(self.resolve_profiles(live, test), [
-            [bare_key, "claude:haiku:high", ""], [test_key, "claude:opus:high", ""],
+            [bare_key, "claude:haiku:high", ""], [target_key, "claude:opus:high", ""],
         ])
 
     def test_pending_live_renames_do_not_hold_unowned_test_unit_addresses(self) -> None:

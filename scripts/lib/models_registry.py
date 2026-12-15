@@ -739,7 +739,7 @@ def _profile_staff_snapshot() -> staff.StaffSnapshot:
 
 def _require_available_profile(keys: Sequence[str], staff_id: str = "", *, test_member: bool | None = None,
                                selector: str = "", operation: str = "",
-                               test_units: staff.StaffSnapshot | None = None) -> None:
+                               test_destination_only: bool = False) -> None:
     from scripts.production import staff
 
     named_keys = tuple(key for key in keys if key not in ROLE_DEFAULT_KEYS and key != "worker.model")
@@ -753,10 +753,8 @@ def _require_available_profile(keys: Sequence[str], staff_id: str = "", *, test_
             test_member = is_test_kind(row.kind)
     if not test_member:
         return
-    pending = staff.pending_profile_owner(named_keys, staff.StaffId(staff_id), selector, operation=operation)
-    if test_units is not None:
-        pending = tuple(identity for identity in pending
-                        if (row := test_units.by_id(identity)) is not None and row.kind == "test_unit")
+    pending = staff.pending_profile_owner(named_keys, staff.StaffId(staff_id), selector, operation=operation,
+                                          test_destination_only=test_destination_only)
     if pending:
         raise ProfileChangePending(f"profile change pending for {', '.join(pending)}")
 
@@ -788,7 +786,7 @@ def resolve_profile_owner(role: str, selector: str,
             if not matches and parent_name and name:
                 address = registry_rows.RoleKey("unit", (parent_name, name), "model")
                 if _unowned_test_unit_address(address, record):
-                    _require_available_profile((address.encoded(),), test_member=True, test_units=record)
+                    _require_available_profile((address.encoded(),), test_member=True, test_destination_only=True)
         else:
             matches = [row for row in candidates if row.name == selector]
         if len(matches) > 1:
@@ -3306,7 +3304,7 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
                 _require_available_profile(profile_keys, test_member=True, operation=profile_operation)
             if unowned_keys:
                 _require_available_profile(unowned_keys, test_member=True, operation=profile_operation,
-                                           test_units=record)
+                                           test_destination_only=True)
 
         check_profiles()
         if (profile_keys or unowned_keys) and staff.is_owner():

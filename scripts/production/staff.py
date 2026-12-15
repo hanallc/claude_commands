@@ -5086,6 +5086,8 @@ class ProfileRowTransition(NamedTuple):
 
 
 class _ProfileRegistry(Protocol):
+    TEST_UNIT_PROFILE_SCOPE: str
+
     def registry_path(self) -> Path: ...
     def registry_text(self, registry: Path | None = None) -> str: ...
     def roles_configured(self, configuration: str) -> bool: ...
@@ -5279,12 +5281,21 @@ def _profile_aliases(receipt: ProfileOperationReceipt) -> set[str]:
 
 
 def pending_profile_owner(keys: Sequence[str], identity: StaffId, selector: str = "", *,
-                          operation: str = "") -> tuple[StaffId, ...]:
+                          operation: str = "", test_destination_only: bool = False) -> tuple[StaffId, ...]:
     """Return the IDs whose profile change holds this address."""
     if not is_owner():
+        request: list[object] = [keys, identity, selector, operation]
+        if test_destination_only:
+            request.append(True)
         value = _remote(["profile-operation", "read-fence"],
-                        input_text=json.dumps([keys, identity, selector, operation]))
+                        input_text=json.dumps(request))
         return tuple(StaffId(item) for item in cast(list[str], value))
+    if test_destination_only:
+        destinations = {*keys, *(key.removesuffix(".model") for key in keys)}
+        return tuple(dict.fromkeys(member.after.id for receipt in _profile_receipts()
+                                  if receipt.pending and receipt.identity != operation
+                                  for member in receipt.members if member.after.kind == "test_unit"
+                                  and destinations.intersection(member.new_keys)))
     return tuple(dict.fromkeys(member_id for receipt in _profile_receipts()
                               if receipt.pending and receipt.identity != operation
                                    and (identity in receipt.member_ids or receipt.keys.intersection(keys)
@@ -5334,10 +5345,9 @@ def _require_unfenced_staff(previous: Sequence[StaffRow], proposed: Sequence[Sta
 
 
 def test_unit_profile_key(identity: StaffId) -> str:
-    from scripts.lib.models_registry import TEST_UNIT_PROFILE_SCOPE
     from scripts.lib.registry_rows import RoleKey
 
-    return RoleKey("unit", (TEST_UNIT_PROFILE_SCOPE, identity), "model").encoded()
+    return RoleKey("unit", (_profile_registry().TEST_UNIT_PROFILE_SCOPE, identity), "model").encoded()
 
 
 def _staff_profile_keys(row: StaffRow, record: StaffSnapshot) -> tuple[str, ...]:
@@ -5351,7 +5361,10 @@ def _staff_profile_keys(row: StaffRow, record: StaffSnapshot) -> tuple[str, ...]
     parent = record.parent_of(row)
     if parent is None or base_kind(parent.kind) != "showrunner":
         raise StaffRefused(f"{row.id}: unit profile has no verified showrunner")
-    return f"unit.{encode_component(parent.name)}/{encode_component(row.name)}.model", bare
+    qualified = f"unit.{encode_component(parent.name)}/{encode_component(row.name)}.model"
+    if row.kind == "test_unit" and any(unit.name == row.name for unit in active(record, "unit")):
+        return (qualified,)
+    return qualified, bare
 
 
 def _profile_member_changes(original: StaffSnapshot, desired: StaffSnapshot,
@@ -5390,8 +5403,9 @@ def _registry_profile_changes(text: str, members: Sequence[ProfileMemberChange],
             staff_key = test_unit_profile_key(member.before.id)
             prior_keys = (*prior_keys, staff_key)
         if base_kind(member.before.kind) == "unit" and base_kind(member.after.kind) == "unit":
-            # A qualified override keeps its scope. A bare override follows the verified owner.
-            pairs = ((old[0], new[0]), (old[-1], owner_keys[-1]))
+            pairs = ((old[0], new[0]),)
+            if len(old) > 1:
+                pairs = (*pairs, (old[-1], owner_keys[-1]))
         elif base_kind(member.after.kind) == "unit":
             pairs = ((old[0], owner_keys[-1]),)
         else:
@@ -7895,6 +7909,9 @@ def _profile_owner_command(action: str, request: object) -> object:
             return row.to_json() if row is not None else None
         case "read-fence", [keys, str() as identity, str() as selector, str() as operation] if isinstance(keys, list):
             return pending_profile_owner(cast(list[str], keys), StaffId(identity), selector, operation=operation)
+        case "read-fence", [keys, str() as identity, str() as selector, str() as operation, True] if isinstance(keys, list):
+            return pending_profile_owner(cast(list[str], keys), StaffId(identity), selector, operation=operation,
+                                         test_destination_only=True)
         case "recover-transfer", [str() as giving, str() as unit, str() as receiving]:
             saved = recover_profile_transfer(StaffId(giving), unit, StaffId(receiving))
             return saved.encode() if saved is not None else None

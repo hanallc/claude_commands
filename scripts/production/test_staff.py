@@ -3632,6 +3632,68 @@ class StaffTests(StaffCommandTestCase):
             _ = write_config_fixture(registry)
             self.assertEqual(staff.rename(owner.id, destination).name, destination)
 
+    def test_test_unit_rename_to_a_live_name_preserves_the_live_profile(self) -> None:
+        from scripts.lib import models_registry, registry_rows
+        from scripts.lib.test_models_registry import write_registry
+
+        live_parent = fixture_member("showrunner", name="fixture-live-parent")
+        test_parent = fixture_member("test_showrunner", name="fixture-test-parent")
+        live = fixture_member("unit", name="alpha", parent=live_parent.id)
+        test = fixture_member("test_unit", name="fixture-alpha", parent=test_parent.id)
+        bare = f"unit.{live.name}.model"
+        source = f"unit.{test.name}.model"
+        registry = write_registry(self.root / "rename-models.conf", {"roles": {
+            bare: "claude:haiku:high", source: "claude:opus:high",
+        }})
+        target = live.name
+        target_key = f"unit.{test_parent.name}/{target}.model"
+        with mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}):
+            renamed = staff.rename(test.id, target)
+            record = staff.snapshot()
+            owner = models_registry.resolve_profile_owner("unit", live.id, record)
+            profile = models_registry.resolve_owned_profile(owner, models_registry.preview_snapshot())
+        self.assertEqual((profile.key, profile.triple.value()), (bare, "claude:haiku:high"))
+        self.assertEqual(record.by_id(live.id), live)
+        self.assertEqual(renamed, replace(test, name=target, former_names=(test.name,)))
+        saved = registry_rows.role_values(registry.read_text())
+        self.assertNotIn(("roles", source), saved)
+        self.assertEqual(saved[("roles", target_key)], "claude:opus:high")
+
+    def test_pending_test_unit_receipt_holds_only_its_exact_destination(self) -> None:
+        from scripts.lib import models_registry
+        from scripts.lib.test_models_registry import write_registry
+
+        parent = fixture_member("test_showrunner", name="fixture-source-parent")
+        child = fixture_member("test_unit", name="alpha", parent=parent.id)
+        new_parent = "fixture-destination-parent"
+        source, destination = f"{parent.name}/{child.name}", f"{new_parent}/{child.name}"
+        old_key, new_key = f"unit.{source}.model", f"unit.{destination}.model"
+        registry = write_registry(self.root / "destination-models.conf", {"roles": {old_key: "claude:opus:high"}})
+        record_stage = staff.record_profile_stage
+
+        def interrupt(operation: str, stage: staff.ProfilePublished | staff.ProfileComplete | staff.ProfileRejected) -> None:
+            if isinstance(stage, staff.ProfileComplete):
+                raise OSError("fixture stopped after the staff write")
+            record_stage(operation, stage)
+
+        with (mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
+              mock.patch.object(staff, "record_profile_stage", side_effect=interrupt),
+              self.assertRaisesRegex(OSError, "fixture stopped after the staff write")):
+            _ = staff.rename(parent.id, new_parent)
+        record = staff.snapshot()
+        saved_parent = record.parent_of(child)
+        assert saved_parent is not None
+        self.assertEqual(saved_parent.name, new_parent)
+        for machine in ("natedev", "mac"):
+            with self.subTest(machine=machine), self.machine(machine):
+                self.assertEqual(staff.pending_profile_owner((old_key,), staff.StaffId(""), test_destination_only=True), ())
+                self.assertEqual(staff.pending_profile_owner((new_key,), staff.StaffId(""), test_destination_only=True),
+                                 (child.id,))
+                with self.assertRaisesRegex(ValueError, "^no unit owns "):
+                    _ = models_registry.resolve_profile_owner("unit", source, record)
+                with self.assertRaisesRegex(models_registry.ProfileChangePending, str(child.id)):
+                    _ = models_registry.resolve_profile_owner("unit", destination, record)
+
     def test_unit_rename_records_former_names_in_order(self) -> None:
         _, unit, _ = self.tree()
         self.assertNotIn("former_names", unit.to_json())

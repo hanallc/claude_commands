@@ -1734,7 +1734,8 @@ class LaunchSettingsTests(unittest.TestCase):
             self.assertEqual(models_registry.producer_launch_settings(name=live.name, configuration=configuration).model, "opus")
             pending.assert_not_called()
             self.assertEqual(models_registry.producer_launch_settings(name=test.name, configuration=configuration).model, "sonnet")
-            pending.assert_called_once_with((f"producer.{test.name}.model",), staff.StaffId(""), "", operation="")
+            pending.assert_called_once_with((f"producer.{test.name}.model",), staff.StaffId(""), "",
+                                            operation="", test_destination_only=False)
 
     def test_missing_message_reviewer_keeps_the_legacy_lookup_result(self) -> None:
         _ = self.path.write_text("[roles]\nunit=claude:opus:high\nmessage_review.reviewer=claude:opus:medium\n" +
