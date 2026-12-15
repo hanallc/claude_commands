@@ -136,11 +136,16 @@ class RoleMapTests(unittest.TestCase):
                 self.assertIn(reason, error)
                 self.assertEqual(path.read_bytes(), saved)
             selections: tuple[tuple[role_map.Role, str], ...] = (("units", "claude3"), ("workers", "codex3"))
+            now = datetime.now(timezone.utc)
             for group, label in selections:
-                change = role_map.RoleMapChange(group, label, "Fixture selection.", datetime.now(timezone.utc).isoformat())
-                with self.assertRaisesRegex(role_map.RoleMapWriteRefused, "test route uses this account"):
-                    role_map.write_role_map(change)
-                self.assertEqual(path.read_bytes(), saved)
+                role_map.write_role_map(role_map.RoleMapChange(group, label, "Fixture selection.", now.isoformat()))
+            workers_claude = role_map.NamedWorkersClaudeAccount("claude3", now + timedelta(days=1))
+            role_map.write_role_map(role_map.WorkersClaudeRouteChange(workers_claude, "Fixture selection.", now.isoformat()))
+            routes = role_map.read_role_map()
+            self.assertEqual(accounts.group_accounts().get("units"), "claude3")
+            self.assertEqual(routes.workers, "codex3")
+            self.assertEqual(routes.workers_claude, workers_claude)
+            self.assertEqual(routes.test, role_map.TestAccounts("claude3", "codex3"))
 
     def test_named_workers_route_reaches_a_mac_launch_and_its_offline_cache(self) -> None:
         self.seed(self.home, groups={"showrunners": "claude1"})

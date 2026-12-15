@@ -810,6 +810,7 @@ class AccountsPageTests(unittest.TestCase):
             self.test_accounts_move_form_keeps_a_test_worker_out_of_the_live_workers_line.__name__,
             self.test_document_jobs_show_local_counts_and_names_independently_of_the_peer.__name__,
             self.test_roles_shows_the_test_route_without_changing_live_rows.__name__,
+            self.test_codex_pair_keeps_its_test_worker_account.__name__,
             self.test_served_profile_dialog_uses_the_shared_account_frame.__name__,
             self.test_pilot_model_search_fits_the_next_dialog.__name__,
             self.test_pilot_account_selects_its_family_default.__name__,
@@ -3518,6 +3519,28 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
         total = roles_table.split("<tr data-summary>", 1)[1].split("</tr>", 1)[0]
         self.assertEqual(warning(total), "4 not running: 3 paused (tile, 2 names unknown), 1 exited (fix2)")
         self.assertEqual(roles_table.count('<span class="not-running" id="role-not-running-'), 3)
+
+    def test_codex_pair_keeps_its_test_worker_account(self) -> None:
+        home = self.review_root.parent / ".codex1"
+        observed = accounts.LocalRoleSessions({(home, "test_worker"): {"fixture-worker": "busy"}},
+                                              {}, (), (), (), False, frozenset())
+        for working in ("codex1", "codex2"):
+            with self.subTest(working=working):
+                rows = tuple(replace(status_row(label), tool="codex", folder=str(home.with_name(f".{label}")),
+                                     roles=("workers" if label == working else "spare",))
+                             for label in ("codex1", "codex2"))
+                counted, _ = accounts._count_role_sessions(rows, observed, include_test=True)  # pyright: ignore[reportPrivateUsage]
+                reading = accounts.StatusReading(counted, (), (), timezone.utc, AT, test_routes=role_map.TestAccounts(codex="codex1"),
+                                                 first_next_moves=accounts.FirstNextMoveEntries())
+                with patch.object(quota_state, "no_worker_mode", return_value=False):
+                    table = accounts_page.board(reading).split('<h2>Roles</h2>', 1)[0]
+                tip = f"codex1 and codex2 alternate when available. {working} is working right now."
+                self.assertEqual(table.count(tip), 2)
+                self.assertIn('id="pair-auto-codex1-tip"', table)
+                self.assertIn('id="pair-auto-codex2-tip"', table)
+                test_row, = [row for row in table.split("</tr>") if ">test_worker</span>" in row]
+                self.assertIn('data-account-row="codex1"', test_row)
+                self.assertNotIn("pair-auto-", test_row)
 
     def test_codex_pair_rows_carry_the_tint_and_the_hover_text(self) -> None:
         statusline = Path(os.environ["CONF_DIR"]) / "statusline.conf"

@@ -751,8 +751,11 @@ def _forecast_dash(reason: str) -> str:
 
 
 def _shown_lines(lines: list[accounts.BoardRow]) -> list[accounts.BoardRow]:
-    """The role lines of one account; an account with no role but spare keeps its first line."""
-    return [line for line in lines if line["cells"]["roles"][0]["text"] != "spare"] or lines[:1]
+    """Keep the spare line when the account has no live role."""
+    roles = [line["cells"]["roles"][0]["text"] for line in lines]
+    if all(role == "spare" or role in development_roles.TEST_KINDS for role in roles):
+        return lines
+    return [line for line, role in zip(lines, roles, strict=True) if role != "spare"]
 
 
 def _shown_moves(reading: accounts.StatusReading, rows_by_account: dict[str, list[accounts.BoardRow]],

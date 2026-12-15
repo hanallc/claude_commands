@@ -12367,6 +12367,14 @@ class PickerTests(unittest.TestCase):
         self.assertTrue((self.home / ".claude2").exists())
         self.assertEqual(accounts.group_note_labels(), {"units": "claude2"})
 
+    def test_live_units_can_move_to_the_test_claude_account(self) -> None:
+        path = self.groups()
+        _ = path.write_text('{"units":"claude1","test":{"claude":"claude3","codex":"codex1"}}')
+        code, output, error = self.group_cli("move", "units", "claude3")
+        self.assertEqual((code, error), (0, ""), output)
+        self.assertEqual(accounts.group_accounts().get("units"), "claude3")
+        self.assertEqual(role_map.read_role_map().test, role_map.TestAccounts("claude3", "codex1"))
+
     def test_legacy_groups_resolve_home_number_without_rewriting_until_next_group_write(self) -> None:
         path = self.groups(units="default", showrunners="claude3")
         history = accounts.roles_history_file()
@@ -12723,11 +12731,10 @@ class PickerTests(unittest.TestCase):
     def test_placement_units_choose_soonest_reset_and_break_ties_by_most_left(self) -> None:
         self.assertEqual(accounts.placement("units", self.now, exclude=frozenset()).label, "claude3")
         path = self.groups()
-        previous = path.read_text()
-        routes = cast(dict[str, object], json.loads(previous))
+        routes = cast(dict[str, object], json.loads(path.read_text()))
         _ = path.write_text(json.dumps({**routes, "test": {"claude": "claude3"}}))
-        self.assertEqual(accounts.placement("units", self.now).label, "claude1")
-        _ = path.write_text(previous)
+        self.assertEqual(accounts.placement("units", self.now).label, "claude3")
+        self.assertEqual(accounts.placement("units", self.now, exclude=frozenset({"claude3"})).label, "claude1")
         self.reading("Claude", "first@example.invalid", 4, 2)
         self.assertEqual(accounts.placement("units", self.now, exclude=frozenset()).label, "claude1")
 
@@ -12738,6 +12745,8 @@ class PickerTests(unittest.TestCase):
 
     def test_placement_no_room_stays_on_stored_group_account(self) -> None:
         path = self.groups()
+        routes = cast(dict[str, object], json.loads(path.read_text()))
+        _ = path.write_text(json.dumps({**routes, "test": {"claude": "claude3"}}))
         for login in ("main@example.invalid", "first@example.invalid", "third@example.invalid"):
             refusals.write_refusal(refusals.AccountRefusal("claude", login,
                 refusals.KnownWindow("weekly"), refusals.KnownReset(self.now + timedelta(days=2)), self.now))
@@ -13157,6 +13166,15 @@ class PickerTests(unittest.TestCase):
         self.reading("Codex", "main@example.invalid", 0, 1)
         self.reading("Codex", "second@example.invalid", 1, 2)
         self.assert_picked("codex2", tool="codex")
+
+    def test_codex_picker_can_pick_the_test_account_for_live_workers(self) -> None:
+        path = self.groups()
+        _ = path.write_text('{"test":{"claude":"claude3","codex":"codex1"}}')
+        self.codex("default", "main@example.invalid")
+        self.codex("codex2", "second@example.invalid")
+        self.reading("Codex", "main@example.invalid", 30, 1)
+        self.reading("Codex", "second@example.invalid", 30, 2)
+        self.assert_picked("codex1", tool="codex")
 
     def test_worker_recovery_picks_only_the_account_that_can_admit_the_move(self) -> None:
         """A worker destination is eligible only if worker admission accepts it."""
