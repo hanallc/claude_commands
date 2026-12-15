@@ -93,6 +93,7 @@ class ReviewSubmissionTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.enterContext(accepting_console_text())
+        _ = self.enterContext(patch("scripts.review_links.decision_items.file_proposal"))
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.checkout = self.root / "checkout"
         _ = subprocess.run(["git", "init", "-q", "--initial-branch=main", str(self.checkout)],
@@ -109,7 +110,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         members = staff.StaffSnapshot((
             staff.StaffRow(OWNER, "showrunner", "builds", staff.StaffRoot(),
                            current_session=OWNER, doc=staff.LiveDoc(local_machine(), self.doc),
-                           showrunner_log=staff.ShowrunnerLog(Path("log.md"))),
+                           showrunner_log=staff.ShowrunnerLog(Path("log.md")), duties=(staff.Duty.UNROUTED_ALERTS,)),
             staff.StaffRow(PRODUCER, "producer", "producer", staff.StaffRoot(), current_session=PRODUCER)))
         self.members = members
         _ = self.enterContext(patch.object(submissions, "_identify_image", autospec=True,
@@ -152,7 +153,7 @@ class ReviewSubmissionTests(unittest.TestCase):
     def test_scheduled_alert_asks_the_showrunner_to_relay_the_notice_after_retry(self) -> None:
         _ = write_config_fixture(conf.path("review_links"),
             "review_attachments_root=attachments\ndelivery_tries=1\ndelivery_pause_seconds=0\n"
-            + "unrouted_alert_recipient=builds\nunrouted_alert_retry_seconds=5\n")
+            + "unrouted_alert_recipient=unrouted-alerts\nunrouted_alert_retry_seconds=5\n")
         root = self.root / "review"
         draft = new_item_dialog.ScheduledDraftId("s1-" + "a" * 32)
         notice = submissions.ListAssignmentNotice(PRODUCER, "producer", "Check the scheduled build.")
@@ -183,7 +184,7 @@ class ReviewSubmissionTests(unittest.TestCase):
             submissions.deliver_list_notices(root, draft, offline)
         send.assert_called_once()
         recipient, _, message = cast(tuple[str, str, str], send.call_args.args)
-        self.assertEqual(recipient, "builds")
+        self.assertEqual(recipient, f"staff:{OWNER}")
         self.assertIn("Check the scheduled build.", message)
         self.assertIn(f"The assignment notice to {PRODUCER} could not be delivered.", message)
         self.assertIn(f"Pass the notice on to {PRODUCER}.", message)
@@ -655,7 +656,7 @@ class ReviewSubmissionTests(unittest.TestCase):
                                    side_effect=AssertionError("Retry scanned proposals.")),
                       patch.object(update_registration, "find_review_question_in_folder",
                                    side_effect=AssertionError("Retry scanned questions.")),
-                      patch.object(investigation, "file", side_effect=AssertionError("Retry filed a report."))):
+                      patch.object(investigation, "write_record", side_effect=AssertionError("Retry filed a report."))):
                     saved = submissions.submit(payload)
                 self.assertEqual(saved, first)
                 self.assertEqual(saved.id, identity)
@@ -1697,7 +1698,8 @@ class ReviewSubmissionTests(unittest.TestCase):
         row = self.members.by_id(OWNER)
         assert row is not None
         identity = staff.native_id(fixture_runtime_id("review-wrap-recovery"))
-        row = replace(row, id=identity, current_session=identity, doc=staff.LiveDoc(local_machine(), active_doc))
+        row = replace(row, id=identity, current_session=identity, doc=staff.LiveDoc(local_machine(), active_doc),
+                      duties=())
         active = staff.StaffSnapshot((row,))
         _ = self.enterContext(patch.object(staff, "snapshot", return_value=active))
         _ = self.enterContext(patch.object(staff, "authority_snapshot", return_value=active))
@@ -2460,7 +2462,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         item = update_registration.OutstandingItem(since='2026-11-17T12:00', text='Legacy', question='Legacy',
                                                   asked_by=PRODUCER, review_id='Q7')
         update_registration.write_question_record(update_registration.QuestionRecord(path, PRODUCER, PRODUCER, item, 'open'))
-        report = investigation.file(PRODUCER, 'Other owner', 'Check this.', waiting_why='Await the findings.')
+        report = investigation.write_record(PRODUCER, 'Other owner', 'Check this.', waiting_why='Await the findings.')
         self.assertEqual(report.id, 'I1')
         self.assertEqual(submissions.submit(request()).id, 'I2')
         self.assertEqual(submissions.submit(request(submissions.SubmissionKind.QUESTION)).id, 'Q8')
@@ -2814,9 +2816,9 @@ class ReviewSubmissionTests(unittest.TestCase):
             return cast('Callable[..., TextIO]', original)(path_to_read, *args, **kwargs)
 
         with (patch.object(Path, 'open', read), self.assertRaisesRegex((OSError, investigation.InvestigationError), 'I1.md')):
-            _ = investigation.file(OWNER, 'Second report', 'Words', waiting_why='Owner answers this')
+            _ = investigation.write_record(OWNER, 'Second report', 'Words', waiting_why='Owner answers this')
         self.assertEqual(list(store.glob('*.md')), [path])
-        newer = investigation.file(OWNER, 'Second report', 'Words', waiting_why='Owner answers this')
+        newer = investigation.write_record(OWNER, 'Second report', 'Words', waiting_why='Owner answers this')
         self.assertEqual(newer.id, 'I2')
 
     def test_f021_sent_key_cannot_bypass_the_reply_requirements(self) -> None:
@@ -2877,7 +2879,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         with patch.object(record_store.NumberedRecords, 'write', side_effect=OSError('Native write interrupted.')):
             with self.assertRaisesRegex(OSError, 'Native write interrupted'):
                 _ = submissions.submit(payload)
-        ordinary = investigation.file(OWNER, 'Ordinary investigation', 'Check the ordinary case.', waiting_why='Wait for a check.')
+        ordinary = investigation.write_record(OWNER, 'Ordinary investigation', 'Check the ordinary case.', waiting_why='Wait for a check.')
         self.assertEqual(ordinary.id, 'I2')
         saved = submissions.submit(payload)
         self.assertEqual(saved.id, 'I3')
@@ -3196,13 +3198,13 @@ class ReviewSubmissionTests(unittest.TestCase):
     def test_f030_investigation_allocation_skips_archive_ids(self) -> None:
         saved = submissions.submit(request())
         self.assertEqual(saved.id, 'I1')
-        native = investigation.file(PRODUCER, 'Archive seed', 'Keep this record.', waiting_why='Check it.')
+        native = investigation.write_record(PRODUCER, 'Archive seed', 'Keep this record.', waiting_why='Check it.')
         self.assertEqual(native.id, 'I2')
         active = investigation.folder(PRODUCER) / 'I2.md'
         archive = active.parent / 'archive'
         archive.mkdir()
         _ = active.rename(archive / active.name)
-        second = investigation.file(PRODUCER, 'Archive', 'Keep this record too.', waiting_why='Check it.')
+        second = investigation.write_record(PRODUCER, 'Archive', 'Keep this record too.', waiting_why='Check it.')
         self.assertEqual(second.id, 'I3')
 
     def test_f031_archived_bug_stays_in_place_and_returns_to_the_open_queue(self) -> None:
@@ -3481,6 +3483,18 @@ class PageOwnerReasonTests(unittest.TestCase):
         route = submissions.page_owners("rebuilds", conf.read(config), self.members).route
         assert isinstance(route, submissions.PageOwnerRoute)
         self.assertEqual(route.reason, "(why natedev? because natedev owns the Rebuilds page!)")
+
+    def test_new_item_options_name_the_configured_test_kind(self) -> None:
+        owner = replace(self.morty, id=staff.StaffId("test-producer"), name="fixture", kind="test_producer")
+        members = replace(self.members, rows=(*self.members.rows, owner))
+        config = self.root / "console.conf"
+        _ = config.write_text(f"page.accounts.owner={owner.id}\n", encoding="utf-8")
+        options = submissions.new_item_routing("accounts", conf.read(config), members)
+        for choices in (options["recipients"], options["assignees"]):
+            test, = [choice for choice in choices if choice["id"] == owner.id]
+            self.assertEqual(test["name"], owner.name)
+            self.assertEqual(test.get("label"), "fixture (test_producer)")
+            self.assertTrue(all("label" not in choice for choice in choices if choice["id"] != owner.id))
 
     def test_reason_names_the_showrunner_of_a_unit_owner(self) -> None:
         route = self.route("aws_machines", self.aws.id, self.members)

@@ -33,13 +33,13 @@ from enum import Enum
 from functools import cached_property, partial
 from importlib import import_module
 from itertools import chain
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, cast
 from uuid import uuid4
 
 from scripts.lib import (
-    build_folder_lock, build_folders, cancellation, conf, conf_reads, copy_record, file_lock, finished_output,
-    git_exclude, git_files, merged_branch, origin_branches, session_folder,
+    build_folder_lock, build_folders, cancellation, checkout_safety, conf, conf_reads, copy_record, file_lock,
+    finished_output, git_exclude, git_files, merged_branch, origin_branches, session_folder,
 )
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
 from scripts.lib.process_failure import failure_detail
@@ -602,7 +602,40 @@ def staff_record() -> staff.StaffSnapshot:
         return staff.StaffSnapshot(())
 
 
-def caller_branch(repo: Path, caller: Path, snapshot: staff.StaffSnapshot) -> tuple[str, str]:
+def make_staff_record() -> staff.StaffSnapshot:
+    from scripts.production import staff
+
+    try:
+        return staff.local_snapshot()
+    except staff.StaffAbsent:
+        return staff.StaffSnapshot(())
+
+
+class NoStaffCaller(Enum):
+    """The caller session has no staff row: make takes the typed unit, as it did before the staff check."""
+    SESSION = "no staff row"
+
+
+def require_make_owner(unit: str, snapshot: staff.StaffSnapshot) -> staff.StaffRow | NoStaffCaller:
+    """The caller session's row decides the unit. The working directory cannot change it."""
+    from scripts.agents import remote
+    from scripts.production import staff
+
+    owner = snapshot.owner_of(staff.caller_identity())
+    if owner is None:
+        return NoStaffCaller.SESSION
+    folder = snapshot.by_worktree(remote.local_machine(), Path.cwd())
+    folder_owner = snapshot.owner_of(folder.id) if folder is not None else None
+    if folder_owner is not None and folder_owner.id != owner.id:
+        raise Refused(1, f"make: the working directory belongs to {folder_owner.name!r}, "
+                      + f"not to the caller {owner.name!r}")
+    if unit != owner.name:
+        raise Refused(1, f"make: unit {unit!r} differs from the caller's current name {owner.name!r}")
+    return owner
+
+
+def folder_branch(repo: Path, caller: Path, snapshot: staff.StaffSnapshot) -> tuple[str, str]:
+    """The owner and merge branch of the staff row whose worktree holds the caller's folder."""
     from scripts.agents import remote
     from scripts.production import session_staff
 
@@ -615,6 +648,16 @@ def caller_branch(repo: Path, caller: Path, snapshot: staff.StaffSnapshot) -> tu
     # With no merge branch, no production merge ends the tree: it stays.
     head = git(repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD", check=False)
     return "", head.stdout.strip().removeprefix("origin/") if head.returncode == 0 else ""
+
+
+def caller_branch(repo: Path, owner: staff.StaffRow, snapshot: staff.StaffSnapshot) -> str:
+    from scripts.production import session_staff
+
+    branch = session_staff.RowResolver(snapshot).merge_branch(owner)
+    if isinstance(branch, session_staff.Branch):
+        return branch.name
+    head = git(repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD", check=False)
+    return head.stdout.strip().removeprefix("origin/") if head.returncode == 0 else ""
 
 
 def has_branch(repo: Path, branch: str) -> bool:
@@ -788,23 +831,12 @@ def check_origin_landing(record: WorktreeRecord, origin: CheckedOriginTip) -> Ch
     return origin
 
 
-# Ignored entries that a build or a tool makes again: caches, the direnv cache and the output link.
-_REGENERATED_IGNORED_FOLDERS = frozenset({"__pycache__", ".pytest_cache", ".direnv"})
-
-
 def ignored_files_check(path: Path) -> Kept | Clean:
     """Keep a checkout with ignored files that no build or tool makes again; a removal would delete them."""
     entries = git(path, "--no-optional-locks", "status", "--porcelain=v1", "-z", "--ignored=matching",
                   "--untracked-files=all").stdout.split("\0")
-    kept = [name for entry in entries if entry.startswith("!! ")
-            if not _regenerated_ignored_entry(name := entry.removeprefix("!! "))]
+    kept = checkout_safety.kept_ignored_files(entries)
     return Kept(path, "ignored files that only the worktree holds: " + " ".join(kept)) if kept else Clean()
-
-
-def _regenerated_ignored_entry(name: str) -> bool:
-    if name == "target":
-        return True
-    return name.endswith("/") and PurePosixPath(name).name in _REGENERATED_IGNORED_FOLDERS
 
 
 def dirty_check(path: Path, *, all_untracked: bool = False) -> Kept | Clean:
@@ -897,17 +929,36 @@ def release_worktree_pair(path: Path) -> None:
         print(f"Worktree pair kept for {str(path)!r}: {result.value}", file=sys.stderr)
 
 
-def recorded_worktree_change(path: Path, repo: Path, branch: str) -> str:
+def recorded_worktree_change(path: Path, repo: Path, branch: str, *, discard: bool = False) -> str:
     if path.exists():
         if git_files.at(path).common_dir != git_files.at(repo).common_dir:
             return "the worktree belongs to a different repository"
-        if isinstance(dirty := dirty_check(path, all_untracked=True), Kept):
+        if not discard and isinstance(dirty := dirty_check(path, all_untracked=True), Kept):
             return dirty.reason
         head = git(path, "symbolic-ref", "-q", "HEAD", check=False)
         expected = f"refs/heads/{branch}"
         if head.returncode or head.stdout.strip() != expected:
             return head.stderr.strip() or f"HEAD is {head.stdout.strip() or 'detached'}; expected {expected}"
     return ""
+
+
+def adopt_head_branch(path: Path, record: WorktreeRecord) -> WorktreeRecord | Kept:
+    """Record the branch at HEAD when a clean checkout changed its branch after make and HEAD is on main.
+
+    The recorded branch stays as it is, so no work on it is lost.
+    """
+    head = git(path, "symbolic-ref", "-q", "HEAD", check=False)
+    ref = head.stdout.strip()
+    if head.returncode or not ref.startswith("refs/heads/") or ref == f"refs/heads/{record.branch}":
+        return record
+    if isinstance(dirty_check(path, all_untracked=True), Kept) or isinstance(ignored_files_check(path), Kept):
+        return record
+    adopted = replace(record, branch=ref.removeprefix("refs/heads/"))
+    found = main_cleanup_tips(adopted, merged_branch.AdvertisedHeads())
+    if isinstance(found, (NotOnMain, Kept)):
+        return Kept(path, f"HEAD is {ref}, not the recorded branch {record.branch}: {found.reason}")
+    write_record(adopted)
+    return adopted
 
 
 def remote_saved_branches(machine: str, paths: list[Path]) -> list[str]:
@@ -990,7 +1041,8 @@ def branch_keep_reason(checkout: Path, branch: str, snapshot: staff.StaffSnapsho
 
 
 def check_landed_record(record: WorktreeRecord, snapshot: staff.StaffSnapshot,
-                        registered: dict[Path, str], *, keep_without_own_work: bool = True) -> Kept | None:
+                        registered: dict[Path, str], *, keep_without_own_work: bool = True,
+                        discard: bool = False) -> Kept | None:
     """Check the worktree and its branch before landing cleanup.
 
     A scan keeps a tree with no work of its own, because a unit can use it before its first commit.
@@ -1011,7 +1063,7 @@ def check_landed_record(record: WorktreeRecord, snapshot: staff.StaffSnapshot,
     member = resolver.member_by_folder(remote.local_machine(), path)
     if isinstance(member, session_staff.MemberFound):
         return Kept(path, f"staff member {member.row.name} holds this worktree")
-    if reason := recorded_worktree_change(path, repo, record.branch):
+    if reason := recorded_worktree_change(path, repo, record.branch, discard=discard):
         return Kept(path, reason)
     holder = next((peer for peer, name in registered.items()
                    if peer != path and name == record.branch), None)
@@ -1068,8 +1120,38 @@ def main_cleanup_tips(record: WorktreeRecord, heads: merged_branch.AdvertisedHea
     return run, evidence
 
 
+def discard_cleanup_tips(record: WorktreeRecord, heads: merged_branch.AdvertisedHeads,
+                         ) -> tuple[git_merge_tree.GitRunner, merged_branch.CleanupTips] | Kept:
+    """Read the local and origin tips of a branch whose work the producer and the showrunner drop."""
+    run = partial(git, Path(record.repo), "--no-replace-objects", check=False)
+    try:
+        return run, merged_branch.read_cleanup_tips(run, record.branch, heads)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        return Kept(Path(record.path), f"{record.branch}: {' '.join(str(error).splitlines())}")
+
+
+DISCARD_LOG = "discarded.log"
+
+
+def discard_log() -> Path:
+    """The file that keeps one line per discarded branch, so each branch can be made again."""
+    return state_folder().parent / DISCARD_LOG
+
+
+def record_discard(branch: str, local: str, origin: str) -> None:
+    """Write the branch and its two tips before a discard deletes commits that main does not have."""
+    path = discard_log()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    line = f"{stamp} branch={branch} local={local or '-'} origin={origin or '-'}\n"
+    with path.open("a", encoding="utf-8") as log:
+        _ = log.write(line)
+        log.flush()
+        os.fsync(log.fileno())
+
+
 def end_absent_record(pending: PendingWorktreeEnd, heads: merged_branch.AdvertisedHeads, *,
-                      keep_without_own_work: bool = True) -> Ended | Kept:
+                      keep_without_own_work: bool = True, discard: bool = False) -> Ended | Kept:
     from scripts.lib import origin_deletion
 
     record = pending.record
@@ -1081,7 +1163,7 @@ def end_absent_record(pending: PendingWorktreeEnd, heads: merged_branch.Advertis
         return kept
     branch = record.branch
     ref = f"refs/heads/{branch}"
-    found = main_cleanup_tips(record, heads)
+    found = discard_cleanup_tips(record, heads) if discard else main_cleanup_tips(record, heads)
     if isinstance(found, NotOnMain):
         return Kept(path, found.reason)
     if isinstance(found, Kept):
@@ -1102,6 +1184,9 @@ def end_absent_record(pending: PendingWorktreeEnd, heads: merged_branch.Advertis
     if reason := protection(snapshot):
         return Kept(path, reason)
     local = tips.local.commit if isinstance(tips.local, merged_branch.PresentTip) else ""
+    if discard:
+        origin = evidence.push_tip.commit if isinstance(evidence.push_tip, merged_branch.PresentTip) else ""
+        record_discard(branch, local, origin)
     if isinstance(evidence.push_tip, merged_branch.PresentTip):
         if merged_branch.local_tip(run, ref) != local:
             return Kept(path, "the local branch changed after the cleanup check")
@@ -1176,15 +1261,17 @@ def end_landed(repo: Path, merge_branch: str, *, present: bool | None = None) ->
                 if present is not False:
                     results.append(check_landed_record(record, snapshot, registered) or review_present_record(record, heads))
             elif present is not True:
-                results.append(finish_absent_record(PendingWorktreeEnd(record, path, revision), absent_heads))
+                # A gone tree has no user, so a branch with no work of its own ends too.
+                results.append(finish_absent_record(PendingWorktreeEnd(record, path, revision), absent_heads,
+                                                    keep_without_own_work=False))
         except (Refused, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as record_error:
             results.append(Kept(tree_path, " ".join(str(record_error).splitlines())))
     return results
 
 
 def finish_absent_record(pending: PendingWorktreeEnd, heads: merged_branch.AdvertisedHeads, *,
-                         keep_without_own_work: bool = True) -> Ended | Kept:
-    """Keep a failed record for the next scan."""
+                         keep_without_own_work: bool = True, discard: bool = False) -> Ended | Kept:
+    """Keep a failed record for the next scan; discard ends a branch with work that is not on main."""
     from scripts.production import staff
 
     path = Path(pending.record.path)
@@ -1196,7 +1283,7 @@ def finish_absent_record(pending: PendingWorktreeEnd, heads: merged_branch.Adver
             record = staff.authority_snapshot()
             if record.completeness is staff.StaffCompleteness.INCOMPLETE:
                 return Kept(path, "the staff authority snapshot is incomplete")
-            return end_absent_record(pending, heads, keep_without_own_work=keep_without_own_work)
+            return end_absent_record(pending, heads, keep_without_own_work=keep_without_own_work, discard=discard)
     except (Refused, OSError, ValueError, KeyError, TypeError, staff.StaffRefused, subprocess.SubprocessError) as error:
         return Kept(path, " ".join(str(error).splitlines()))
 
@@ -1443,16 +1530,21 @@ def make(repo: str, unit: str, short_name: str, snapshot: staff.StaffSnapshot | 
     configured = build_folders.verified_main_checkouts().get(repo)
     if configured is None:
         raise UnknownRepoWord(f"repo name is not approved: {repo}")
-    path = checked_paths.checkout if checked_paths is not None else build_folders.worktree_path(repo, unit, short_name)
     if isinstance(snapshot, FrozenWorktreeSource):
         source = main_checkout(snapshot.checkout)
         if build_folders.repo_word(source) != repo:
             raise ValueError(f"{source}: the repo word {repo!r} differs from origin")
-        owner, merge_branch, start = unit, "", snapshot.commit
+        owner, merge_branch, start, fixed_base = unit, "", snapshot.commit, True
     else:
         source = configured
-        owner, merge_branch = caller_branch(source, Path.cwd(), snapshot)
-        start = "HEAD"
+        row = require_make_owner(unit, snapshot)
+        start, fixed_base = "HEAD", False
+        if isinstance(row, NoStaffCaller):
+            owner, merge_branch = folder_branch(source, Path.cwd(), snapshot)
+        else:
+            owner, merge_branch = row.name, caller_branch(source, row, snapshot)
+    # A caller with a staff row has the typed unit as its current name.
+    path = checked_paths.checkout if checked_paths is not None else build_folders.worktree_path(repo, unit, short_name)
     branch = extra_unit_branch(unit, short_name)
     # A first make names a new branch; a recorded make keeps its branch.
     if checkout_record(path) is None:
@@ -1462,7 +1554,7 @@ def make(repo: str, unit: str, short_name: str, snapshot: staff.StaffSnapshot | 
     layout = checked_paths.layout if checked_paths is not None else output_record(repo, unit, short_name)
     return create_checkout(path, source, build_folders.NewWorktreeBranch(branch, start),
                            layout, owner=owner, merge_branch=merge_branch,
-                           fixed_base=isinstance(snapshot, FrozenWorktreeSource), use_recorded_branch=True,
+                           fixed_base=fixed_base, use_recorded_branch=True,
                            carry_envrc_permission=True,
                            planned_root=checked_paths.build_root if checked_paths is not None else None)
 
@@ -5057,7 +5149,7 @@ def print_retirement(local: CheckedLocalTip, origin: OriginBranchAbsent | Origin
 class _FinishedWorktrees(Protocol):
     def make_refusal(self, repo: str, unit: str, short_name: str, snapshot: staff.StaffSnapshot) -> str: ...
 
-    def finish_command(self, path: Path) -> int: ...
+    def finish_command(self, path: Path, *, discard: bool = False) -> int: ...
 
 
 def _finished_worktrees() -> _FinishedWorktrees:
@@ -5085,6 +5177,8 @@ def main() -> int:
     _ = repair_branch.add_argument("path", type=Path)
     finish = commands.add_parser("finish", help="remove a finished worktree, its build output and its branches")
     _ = finish.add_argument("path", type=Path)
+    _ = finish.add_argument("--discard", action="store_true",
+                            help="drop the uncommitted work and the branch work that is not on main")
     remove = commands.add_parser("remove")
     _ = remove.add_argument("path", type=Path)
     _ = remove.add_argument("--repo", metavar="WORD", help="select the repository by name (default: use the path)")
@@ -5265,13 +5359,15 @@ def main() -> int:
                 retire(cast(str, arguments.unit))
             case "make":
                 repo, unit, short_name = cast(str, arguments.repo), cast(str, arguments.unit), cast(str, arguments.short_name)
-                snapshot = staff_record()
+                snapshot = make_staff_record()
+                _ = require_make_owner(unit, snapshot)
                 if refusal := _finished_worktrees().make_refusal(repo, unit, short_name, snapshot):
                     print(refusal, file=sys.stderr)
                     return 1
                 print(make(repo, unit, short_name, snapshot))
             case "finish":
-                return _finished_worktrees().finish_command(cast(Path, arguments.path))
+                return _finished_worktrees().finish_command(cast(Path, arguments.path),
+                                                     discard=cast(bool, arguments.discard))
             case "move":
                 with redirect_stdout(sys.stderr):
                     path = move_worktree(cast(Path, arguments.path), MoveRepository.FROM_ORIGIN,

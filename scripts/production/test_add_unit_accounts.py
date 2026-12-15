@@ -9,7 +9,7 @@ import os
 import tomllib
 import unittest
 from contextlib import redirect_stderr
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import cast, final, override
@@ -19,6 +19,7 @@ from subprocess import CompletedProcess
 
 from scripts.production import add_unit
 from scripts.lib import autocompact, models_registry
+from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.test_models_registry import registry_text, write_registry
 from scripts.agents import inventory, member_launch, pane_record
 from scripts.accounts import accounts, role_map, worker_names
@@ -32,7 +33,7 @@ from scripts.whoami.account_test_support import write_codex_auth
 from scripts.production.add_unit_test_support import AddUnitTestCase, configure_test_zone
 from scripts.production import staff
 from scripts.production.cli_fixture import ImmutableGitSeed, invoke_cli
-from scripts.production.production_doc import read_production
+from scripts.production.production_doc import Production, read_production
 from scripts.production.staff_test_support import fixture_runtime_id, unit_membership
 
 
@@ -97,7 +98,15 @@ def write_pilot_account(environment: dict[str, str]) -> tuple[Path, Path, Path]:
     workers = worker_names.migrated_accounts_state(home).file
     workers.parent.mkdir(parents=True, exist_ok=True)
     _ = workers.write_text('{"workers":"codex2"}')
+    write_test_codex_route(workers, "codex2")
     return codex, note, workers
+
+
+def write_test_codex_route(workers: Path, label: str) -> None:
+    groups = checked_groups_file(workers.with_name("groups.json"))
+    stored = cast(dict[str, object], json.loads(groups.read_text())) if groups.exists() else {}
+    stored["test"] = {"codex": label}
+    _ = groups.write_text(json.dumps(stored))
 
 
 def write_pilot_account_catalog(home: Path, model: str, effort: str) -> None:
@@ -121,6 +130,35 @@ class AddUnitAccountsTests(AddUnitTestCase):
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"HERDR_PROC": "/proc"})))
         super().setUp()
         write_main_checkout_fixture(Path(self.env["CONF_DIR"]), "origin", self.checkout)
+
+    def test_existing_unit_profile_and_account_follow_its_stored_kind(self) -> None:
+        production = read_production(self.production_name)
+        test_parent = replace(production.owner, id=staff.StaffId(str(uuid4())), current_session=staff.StaffId(str(uuid4())),
+                              kind="test_showrunner", name="fixture-test-parent")
+        test_production = replace(production, owner=test_parent, name=test_parent.name)
+        cases: tuple[tuple[Production, staff.Kind, str], ...] = (
+            (production, "unit", "i1716-prefixed-live"), (test_production, "test_unit", "fixture-test"))
+        for parent, kind, name in cases:
+            with self.subTest(kind=kind):
+                identity = staff.StaffId(str(uuid4()))
+                row = staff.StaffRow(identity, kind, name, staff.ReportsTo(parent.owner.id),
+                                     current_session=identity, unit_type=staff.UnitDetails("direct"))
+                record = staff.StaffSnapshot((production.owner, test_parent, row))
+                request = add_unit.RequestedUnitLaunch(production=parent, branch=name, worktree=self.checkout,
+                    requested_name=name, unit=name, plan=add_unit.PlanGiven(Path("docs/plans/given.md")),
+                    port=add_unit.OmittedCell(),
+                    session=add_unit.ResumedSession(identity, self.checkout), timeout=10)
+                registry = write_registry(self.root / "models.conf", {"roles": {f"unit.{name}.model": "claude:opus:medium"}})
+                with (staff.supplied_snapshot(record), patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
+                      patch.object(accounts, "account_for_group_launch", return_value=accounts.NamedAccount("claude1", self.root)) as select):
+                    snapshot = models_registry.preview_snapshot()
+                    selected = add_unit.unit_profile_owner(request, record, "fixture-intent")
+                    assert isinstance(selected, models_registry.EnrolledProfileOwner)
+                    self.assertEqual(selected.kind, kind)
+                    is_test = kind == "test_unit"
+                    self.assertEqual(add_unit.has_unit_launch_profile(parent, name, record, snapshot), is_test)
+                    _ = add_unit.account_for_launch(request)
+                    self.assertEqual(cast(dict[str, object], select.call_args.kwargs).get("test_role", False), is_test)
 
     def test_account_fixture_refuses_an_unexpected_pid_probe(self) -> None:
         self.assertEqual(os.environ["HERDR_PROC"], str(self.root / "proc"))
@@ -419,7 +457,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
     def test_unconfigured_units_refuse_new_standby_and_resume_without_writes(self) -> None:
         """F004: every unit launch mode requires explicit configuration."""
         with patch.dict(os.environ, self.env):
-            accounts.groups_file().unlink()
+            checked_groups_file(accounts.groups_file()).unlink()
         document = self.doc.read_text()
         head = self.git("rev-parse", "HEAD")
         for mode in (("--plan", "docs/plans/given.md"), ("--standby",),
@@ -447,7 +485,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
         caller = self.prepare_unit_account("claude3")
         directory = self.prepare_unit_account("claude1")
         self.env["CLAUDE_CONFIG_DIR"] = str(caller)
-        path = Path(self.env["HOME"]) / ".local/state/accounts/groups.json"
+        path = checked_groups_file(Path(self.env["HOME"]) / ".local/state/accounts/groups.json")
         _ = path.write_text(json.dumps({"units": "claude1", "showrunners": "claude3"}))
         for name, mode in (("alpha", ("--plan", "docs/plans/given.md")), ("beta", ("--standby",))):
             with self.subTest(mode=mode):
@@ -478,7 +516,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
     def test_units_and_showrunners_may_share_the_launch_account(self) -> None:
         """F004: sharing one account is valid configuration."""
         directory = self.prepare_unit_account("claude1")
-        path = Path(self.env["HOME"]) / ".local/state/accounts/groups.json"
+        path = checked_groups_file(Path(self.env["HOME"]) / ".local/state/accounts/groups.json")
         _ = path.write_text(json.dumps({"units": "claude1", "showrunners": "claude1"}))
         _ = self.successful("alpha", "--plan", "docs/plans/given.md")
         self.assertEqual(self.pane_environment()["CLAUDE_CONFIG_DIR"], str(directory))
@@ -525,7 +563,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
         unsupported = "does not support gpt-6-astra at xhigh"
         for label, login, model, effort, full, other_support, problem in (
             ("claude2", "pilot@example.invalid", "gpt-6-astra", "xhigh", False, False, "not a numbered codex account"),
-            ("codex3", "pilot@example.invalid", "gpt-6-astra", "xhigh", False, False, "selected codex account is codex2"),
+            ("codex3", "pilot@example.invalid", "gpt-6-astra", "xhigh", False, False, "the codex test account is codex2"),
             ("codex2", "wrong@example.invalid", "gpt-6-astra", "xhigh", False, False, "logged in as pilot@example.invalid, not codex2"),
             ("codex2", "pilot@example.invalid", "gpt-6-sol", "xhigh", False, False, unsupported),
             ("codex2", "pilot@example.invalid", "gpt-6-astra", "high", False, False, unsupported),
@@ -560,11 +598,13 @@ class AddUnitAccountsTests(AddUnitTestCase):
                 self.assertFalse(self.unit_tree(pilot.name).exists())
                 self.assertFalse(production.log.exists())
 
+        self.production_name = "build-followups"
         _ = self.successful("fixture-claude-control", "--standby")
         self.assert_director_flags("opus", "high")
         self.assertEqual(Path(self.pane_environment()["CLAUDE_CONFIG_DIR"]), pilot.account_home.with_name(".claude2"))
 
     def test_named_codex_unit_reuses_its_pending_account_after_authority_returns(self) -> None:
+        self.use_test_production()
         name = "i1716-00e4a339-5-codex-director"
         identity = fixture_runtime_id(name)
         _ = write_registry(self.agent_config, {
@@ -579,11 +619,12 @@ class AddUnitAccountsTests(AddUnitTestCase):
         workers = worker_names.migrated_accounts_state(home).file
         workers.parent.mkdir(parents=True, exist_ok=True)
         _ = workers.write_text('{"workers":"codex2"}')
+        write_test_codex_route(workers, "codex2")
         attempts: list[list[str]] = []
         prompts: list[bool] = []
         native_arguments: list[str] = []
         native_environment: dict[str, str] = {}
-        pane = "w1:p1"
+        pane, terminal, pid = "w1:p1", "term-director", 199100
         running = False
         process = herdr.NativeAgentProcess(herdr.EnvironmentThread(identity), "fixture-start", native_environment)
 
@@ -596,12 +637,13 @@ class AddUnitAccountsTests(AddUnitTestCase):
             self.assertEqual(kind, "codex")
             self.assertIsInstance(opening, herdr.NoOpeningPrompt)
             self.assertNotIn("--remote-control", agent_arguments)
-            self.assertEqual(destination, herdr.ExistingPane(pane, "term-director"))
+            self.assertEqual(destination, herdr.ExistingPane(pane, terminal))
             self.assertEqual(prepared.directory, self.unit_tree(name))
             self.assertEqual(Path(prepared.env[member_launch.UNIT_LAUNCH_INTENT_ENV]), intent_file)
             claim = cast(dict[str, str], json.loads(opening_file.read_text()))
-            self.assertEqual((claim["pane"], claim["terminal"]), (pane, "term-director"))
-            native_arguments[:] = ["codex", *configured.arguments()]
+            self.assertEqual((claim["pane"], claim["terminal"]), (pane, terminal))
+            self.assertIn(claim["launch_marker"], agent_arguments)
+            native_arguments[:] = member_launch.codex_command(agent_arguments, settings=configured).argv
             native_environment.update(accounts.configured_launch_environment(configured),
                                       HERDR_SESSION=host, HERDR_PANE_ID=pane)
             running = True
@@ -618,14 +660,19 @@ class AddUnitAccountsTests(AddUnitTestCase):
         def foreground(_pane: str) -> pane_launch.CurrentLaunch:
             entry = pane_launch.launch(pane, identity, str(self.unit_tree(name)), native_environment,
                                        native_arguments, kind="codex")
-            entry.update(pid=199100, proc_start="fixture-start")
+            entry.update(pid=pid, proc_start=process.started)
             return entry
 
         def activity(_pane: str) -> herdr.PaneRunning | herdr.PaneAtShell:
             return herdr.PaneRunning(("codex",)) if running else herdr.PaneAtShell()
 
         def reach(_session: str, _kind: str) -> herdr.LiveConversation | herdr.StoppedConversation:
-            return herdr.LiveConversation("codex", (199100,)) if running else herdr.StoppedConversation()
+            return herdr.LiveConversation("codex", (pid,)) if running else herdr.StoppedConversation()
+
+        def foreground_process(target: str, claimed_terminal: str) -> herdr.AgentProcessIdentity:
+            self.assertEqual((target, claimed_terminal), (pane, terminal))
+            self.assertTrue(running)
+            return herdr.AgentProcessIdentity(pid, len(attempts))
 
         def arguments(_pid: int) -> list[str]:
             return native_arguments
@@ -640,11 +687,14 @@ class AddUnitAccountsTests(AddUnitTestCase):
               patch.object(herdr, "start_server"),
               patch.object(herdr, "launch_prepared_agent", side_effect=start),
               patch.object(herdr.Herdr, "open_tab", return_value=pane) as opened,
-              patch.object(herdr.Herdr, "command_terminal", return_value="term-director"),
-              patch.object(herdr.Herdr, "pane_row", return_value={"terminal_id": "term-director"}),
+              patch.object(herdr.Herdr, "command_terminal", return_value=terminal),
+              patch.object(herdr.Herdr, "pane_row", return_value={"terminal_id": terminal}),
               patch.object(herdr.Herdr, "pane_activity", side_effect=activity),
               patch.object(herdr, "read_conversation", side_effect=reach),
               patch.object(herdr.Herdr, "codex_launch", side_effect=foreground),
+              patch.object(herdr.Herdr, "pane_agent_process", side_effect=foreground_process),
+              patch.object(herdr, "local_process_generation_matches", return_value=True),
+              patch.object(herdr.Herdr, "wait_turn_end", return_value=herdr.ObservedAgentState(herdr.AgentStatus.DONE)),
               patch.object(herdr, "native_process", return_value=process),
               patch.object(pane_record, "process_arguments", side_effect=arguments),
               patch.object(herdr.Herdr, "submit_opening_prompt", side_effect=submit)):
@@ -658,13 +708,13 @@ class AddUnitAccountsTests(AddUnitTestCase):
             with (patch.object(role_map, "is_role_map_host", return_value=False),
                   patch.object(role_map, "ssh_role_map", side_effect=OSError("fixture authority is offline"))):
                 self.assertIn("fixture authority is offline", self.cli(*command).stderr)
-            _ = workers.write_text('{"workers":"codex3"}')
+            write_test_codex_route(workers, "codex3")
             changed = self.cli(*command)
             self.assertNotEqual(changed.returncode, 0)
             self.assertEqual(intent_file.read_bytes(), saved)
             self.assertEqual(self.staff.staff_file.read_bytes(), roster)
             self.assertEqual(len(attempts), 1)
-            _ = workers.write_text('{"workers":"codex2"}')
+            write_test_codex_route(workers, "codex2")
             failure = self.cli(*command)
             self.assertIn("destination never became ready", failure.stderr)
             recovered = self.cli(*command)

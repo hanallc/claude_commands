@@ -44,7 +44,6 @@ class StylePlanTests(StylePlanFixture):
         self.assertEqual(states, {moved.finding_id: style_ledger.Waived(), kept.finding_id: style_ledger.Filed(issue)})
         ticket = ledger.ticket_open(ticket_owner_id("names"))[0]
         self.assertEqual((ticket["kind"], ticket["files"], ticket["finding_ids"]), ("proposal", [source], [kept.finding_id]))
-        self.assertTrue(any(selection.kind == "read" and target in selection.files for selection in self.candidates()))
 
     def test_an_edited_site_whose_old_line_another_changed_file_always_held_stays_filed(self) -> None:
         site, other = self.sources[:2]

@@ -376,9 +376,15 @@ class SourceWatcher:
             self._file_descriptors.clear()
 
 
-# Python raises these audit events before it opens a file or lists a folder.
-_READ_EVENTS = frozenset(("open", "os.listdir", "os.scandir"))
-_reads = threading.local()
+# Cached reads can report a source without opening it.
+_READ_EVENTS = frozenset(("open", "os.listdir", "os.scandir", "review_links.source"))
+
+
+class _ReadCapture(threading.local):
+    stamps: ReadStamps | None = None
+
+
+_reads = _ReadCapture()
 _hook_lock = threading.Lock()
 _hook_installed = False
 _NO_STAMP: record_store.FileStamp = (-1, -1, -1, -1, -1, -1)
@@ -386,8 +392,8 @@ _NO_STAMP: record_store.FileStamp = (-1, -1, -1, -1, -1, -1)
 
 def _record_read(event: str, args: tuple[object, ...]) -> None:
     """Stamp each file and folder that the recording thread reads, before it reads it."""
-    stamps = getattr(_reads, "stamps", None)
-    if not isinstance(stamps, dict) or event not in _READ_EVENTS or not args:
+    stamps = _reads.stamps
+    if stamps is None or event not in _READ_EVENTS or not args:
         return
     target = args[0]
     # Skip write-only files such as config read logs.
@@ -424,6 +430,11 @@ def recorded_reads() -> Generator[ReadStamps]:
         yield stamps
     finally:
         _reads.stamps = None
+
+
+def source_stamps() -> ReadStamps | None:
+    """Give the active capture for reads that only check a file stamp."""
+    return _reads.stamps
 
 
 @dataclass(frozen=True, eq=False)

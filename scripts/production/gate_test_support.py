@@ -7,14 +7,16 @@ from scripts.production.change_review_test_support import registered_fixture_ima
 from scripts.lib.checkout_test_support import copy_runtime, copy_test_runner
 
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
-from scripts.build_queue import admission_records
+from scripts.build_queue import admission_client, admission_records
 
 from scripts.agents import remote
+from scripts.copies import copies
 from scripts.copies.copies_test_support import CALLER_RUN_VARIABLES, copies_environment, copy_fixture_snapshot
 
 from collections.abc import Callable, Generator, Mapping, Sequence
 from dataclasses import dataclass
 from textwrap import dedent
+import argparse
 import json
 import contextlib
 import os
@@ -40,6 +42,7 @@ from scripts.lint import memory_admit, sweep
 from scripts.lint.memory_test_support import config_environment, fake_memory_readings, write_config_fixture
 from scripts.production import change_review, gate, showrunners, staff, unit_lookup
 from scripts.production.checkpoint_gate import PromotionCiPolicy
+from scripts.production.change_review_test_support import fixture_list_items
 from scripts.production.staff_test_support import build_fixture_sessions, fixture_member, isolated_staff_file
 from scripts.production.cli_fixture import invoke_cli
 from scripts.test_times.gate_record import GateRunRecord
@@ -76,6 +79,29 @@ def install_test_runner(checkout: Path) -> Path:
     """Install the runner, its bootstrap, and its descendant helper in the copy."""
     copy_test_runner(checkout)
     return checkout / "scripts/test_times/module_run.py"
+
+
+def prepared_gate_main(arguments: Sequence[str]) -> int:
+    """Run fixture suites on their private runner or supplied queue placement."""
+    if not {"--tests-only", "--affected", "--types-only"}.intersection(arguments):
+        return gate.main(arguments)
+    if os.environ.get(admission_client.RESERVED_STEP_ENV) and "BUILDLOG_PLACEMENT_FILE" not in os.environ:
+        return gate.main(arguments)
+    parsed = gate.parse_gate_arguments(arguments, argparse.ArgumentParser(), repo_default=str(Path.cwd()))
+    reader, writer = os.pipe()
+    try:
+        _ = os.write(writer, f"{os.getpid()}\n".encode("ascii"))
+    finally:
+        os.close(writer)
+    target = (contextlib.nullcontext() if "BUILDLOG_PLACEMENT_FILE" in os.environ
+              else mock.patch.object(gate, "checked_gate_target", return_value="natedev"))
+    with (target, mock.patch.dict(os.environ, {"BUILDLOG_PREPARED_COPY": str(Path(parsed.repo).resolve()),
+                                              copies.PREPARED_GATE_FD: str(reader)})):
+        try:
+            return gate.main(arguments)
+        finally:
+            if os.environ.pop(copies.PREPARED_GATE_FD, ""):
+                os.close(reader)
 
 
 def write_nightly_child_fixture(checkout: Path) -> None:
@@ -534,7 +560,8 @@ class MergeGateFixture(unittest.TestCase):
         # prepared copy and placement. A gate under test then asks the caller's queue for a placement.
         # A test run from a session also inherits that session's owner, which the fixture queue cannot resolve.
         # The fixture gets the owner that a gate box gives a module.
-        for key in ("BASH_ENV", "STAFF_CONFIG", *CALLER_RUN_VARIABLES, *admission_records.OWNER_VARIABLES):
+        for key in ("BASH_ENV", "STAFF_CONFIG", admission_client.RESERVED_STEP_ENV,
+                    *CALLER_RUN_VARIABLES, *admission_records.OWNER_VARIABLES):
             _ = environment.pop(key, None)
         environment.update(admission_records.named_owner(environment, gate.GATE_MODULE_OWNER))
         environment.update(cls.fixture_configuration(configuration))
@@ -562,6 +589,11 @@ class MergeGateFixture(unittest.TestCase):
         self.admission = caller_admission(self, self.root, self.environment)
         self.admission_started = True
 
+    @property
+    def gate_alert_address(self) -> str:
+        record = staff.StaffSnapshot.decode(Path(self.environment["STAFF_FILE"]).read_text())
+        return f"staff:{staff.require_duty_holder(record, staff.Duty.GATE_ALERTS).id}"
+
     def restore_fixture(self, folders: tuple[str, ...]) -> None:
         """Restore a clean private tree with only the test folders this case needs."""
         restart_admission = self.admission_started
@@ -587,7 +619,7 @@ class MergeGateFixture(unittest.TestCase):
         self.configure_gate("program_first_peak_gib.gate=4\n")
         # The fixture tree has few sources. Extraction in the gate process costs less than
         # nine spawned workers; test_affected_modules covers the worker pool.
-        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "gate.conf", "affected.extract.processes=1\n")
+        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "gate.conf", "affected_tests.extract.processes=1\n")
         seed = self.fixture_seeds[folders]
         self.base, self.checkpoint = seed.base, seed.checkpoint
         if restart_admission:
@@ -704,6 +736,9 @@ class MergeGateFixture(unittest.TestCase):
             descriptor = os.open(self.environment["BUILDLOG_JOBSERVER_FIFO"], os.O_RDWR | os.O_NONBLOCK)
             self.addCleanup(os.close, descriptor)
             _ = os.write(descriptor, b"+" * 31)
+            # List 2607: the fixture changes go on List items L1 and L2; the List lives under this case's root.
+            with isolated_staff_file(Path(self.environment["STAFF_FILE"]), self.environment):
+                fixture_list_items(self.environment, 1, 2, 3, 4)
 
     def jobserver_tokens(self) -> bytes:
         """Read the private pool without changing the available slots."""
@@ -817,10 +852,12 @@ class MergeGateFixture(unittest.TestCase):
                 VALUES (?, '2000-01-01', 'gate', ?, ?, 0, 0, 'full', 1000000)""",
                 [(f"fixture-normal-{jobs}", vcpus, jobs) for jobs in range(1, vcpus + 1)]).close()
         (self.root / "home").mkdir()
-        # A production with no Change review line: a gate always names one, and these write no rows.
-        self.write(self.quiet_production, "# Quiet production\n")
+        # A gate always names a production. List 2607: a merge with a change for an item needs a change list,
+        # so the fixture production has one, found from its showrunner, and the List has the fixture items.
+        self.write(self.quiet_production, "# Quiet production\n\n- **Change review:**\n")
         with isolated_staff_file(Path(self.environment["STAFF_FILE"]), self.environment):
-            _ = fixture_member("showrunner", name="quiet", doc=staff.LiveDoc(remote.local_machine(), self.quiet_production))
+            owner = fixture_member("showrunner", name="quiet", doc=staff.LiveDoc(remote.local_machine(), self.quiet_production))
+            _ = staff.move_duty(staff.Duty.GATE_ALERTS, owner.id)
         _ = self.git(self.root, "init", "--bare", str(self.origin))
         _ = self.git(self.root, "init", "-b", "main", str(self.checkout))
         with (self.checkout / ".git/info/exclude").open("a", encoding="utf-8") as stream:
@@ -908,7 +945,7 @@ class MergeGateFixture(unittest.TestCase):
              "--merge-branch", "integration", "--unit-branch", "unit-phase",
              "--checkpoint", checkpoint or self.checkpoint,
              "--previous-checkpoint", previous or self.base,
-             "--unit", "fixture", "--phase", "phase-2",
+             "--unit", "fixture", "--phase", "l2",
              "--body", "Fixture checkpoint gate.",
              "--main-repo", str(self.main),
              "--ssh", str(self.bin / "ssh"),
@@ -940,8 +977,7 @@ class MergeGateFixture(unittest.TestCase):
                     promote(args)
 
                 _ = scope.enter_context(mock.patch.object(gate, "promote", side_effect=promote_after_collection))
-            entry = gate
-            return invoke_cli(entry, lambda: entry.main(arguments), arguments,
+            return invoke_cli(gate, lambda: prepared_gate_main(arguments), arguments,
                               self.environment, self.root)
 
     def gate_command(self, *, ignored_signals: bool = False, preamble: str = "") -> list[str]:
@@ -952,9 +988,9 @@ class MergeGateFixture(unittest.TestCase):
         source += ("from scripts.production import gate; \n"
                    + "from pathlib import Path\nimport os\nfrom scripts.message import session_send\n"
                    + "session_send.SEND_SCRIPT = Path(os.environ['GATE_TEST_STATE']).parent / 'bin/send.py'\n"
-                   + "entry = gate\n"
+                   + "from scripts.production.gate_test_support import prepared_gate_main\n"
                    + preamble + "\n"
-                   + "raise SystemExit(entry.main(sys.argv[1:]))")
+                   + "raise SystemExit(prepared_gate_main(sys.argv[1:]))")
         return [str(SCRIPT.parents[1] / "lib/py"), "-c", source]
 
     def run_gate_fork(self, *arguments: str, ignored_signals: bool = False,
@@ -968,7 +1004,6 @@ class MergeGateFixture(unittest.TestCase):
         def forget_parent_descriptors() -> None:
             # forked_main closes the parent's descriptors, as a new interpreter has none of them.
             _ = COMMAND_LOCKS.set(())
-            gate._gate_program_source.cache_clear()  # pyright: ignore[reportPrivateUsage]
 
         def main() -> int:
             exec(compile(source, "<gate child>", "exec"), {"__name__": "__main__"})
@@ -1055,8 +1090,12 @@ class MergeGateFixture(unittest.TestCase):
         with (self.checkout / ".git/info/exclude").open("a", encoding="utf-8") as stream:
             _ = stream.write(f"\n/{doc.name}\n")
         self.write(doc, f"# p\n\n## Production Context\n\n- **Change review:** `{review}`\n")
+        # The quiet production merges into the same branch. With a list of its own it would take this merge.
+        self.write(self.quiet_production, "# Quiet production\n")
         with isolated_staff_file(Path(self.environment["STAFF_FILE"]), self.environment):
             _ = fixture_member("showrunner", name="fixture-showrunner", doc=staff.LiveDoc(remote.local_machine(), doc))
+            # The fixture unit runs phase l2, so its change goes on List item L2.
+            fixture_list_items(self.environment, 2)
         return review, doc
 
     def save_ci_receipt(self, tip: str, *, production: str = "quiet",

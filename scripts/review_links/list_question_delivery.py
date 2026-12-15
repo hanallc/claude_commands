@@ -23,13 +23,15 @@ class QuestionAttention:
 
 
 def question_visibility(keeper: staff.StaffId, item: the_list.ListItem,
-                        status: change_page.DeliveryStatus) -> WaitingForAnswer | QuestionAttention:
+                        status: change_page.DeliveryStatus, *, answer_seen: bool | None = None
+                        ) -> WaitingForAnswer | QuestionAttention:
     """Read the published state of each unanswered question."""
     unanswered = tuple(question for question in item.questions if question.answer is None)
     if not unanswered:
         return WaitingForAnswer() if the_list.native_answer_pending(item) else QuestionAttention()
-    waiting = (item.question_kind is the_list.NoQuestionItem.ORDINARY
-               or not the_list.question_can_mark_read(item, the_list.unread_answer_ids(item)))
+    if answer_seen is None:
+        answer_seen = the_list.question_can_mark_read(item, the_list.unread_answer_ids(item))
+    waiting = item.question_kind is the_list.NoQuestionItem.ORDINARY or not answer_seen
     failed: set[str] = set()
     for question in unanswered:
         target = list_question_target(keeper, item, question.recipient_id(keeper))

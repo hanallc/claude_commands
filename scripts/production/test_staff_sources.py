@@ -1,6 +1,7 @@
 """Test staff membership and native worker identity sources."""
 from __future__ import annotations
 
+from scripts.herdr import foreground_test_support
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, fixture_worker
 from scripts.herdr import herdr_types
 from scripts.herdr import worker_panes
@@ -75,6 +76,7 @@ class StaffSourcesTests(StaffTestCase):
                                        worktree=staff.PresentWorktree("mac", self.root / "remote-tree"))
         remote_worker = fixture_worker("remote-worker", remote_parent.id)
         world = PaneWorld()
+        world.bind_process_root(self)
         world.add(fixture.unit, "w1:p0")
         world.add(rows[0], "w1:p1")
         world.add(rows[1], "w1:p2", live=False)
@@ -347,7 +349,7 @@ class StaffSourcesTests(StaffTestCase):
             with self.subTest(source=source):
                 arguments = (["codex", "resume", worker.current_session] if source == "resume"
                              else ["codex", "--no-daemon"])
-                _ = (process / "cmdline").write_bytes("\0".join(arguments).encode() + b"\0")
+                foreground_test_support.write_argv(process.parent, 42401, arguments)
                 table = {42401: process_table.Process(42401, 1, "codex", " ".join(arguments))}
                 environment = {"HERDR_PANE_ID": "test:pane"}
                 if source == "environment":
@@ -415,7 +417,11 @@ class StaffSourcesTests(StaffTestCase):
         sources = MemberSources((launch,))
         table = {42401: process_table.Process(42401, 1, "codex", "codex task")}
         environment = {"HERDR_PANE_ID": place.pane}
-        with (mock.patch.object(process_table, "snapshot", return_value=table),
+        proc = self.root / "proc"
+        foreground_test_support.write_argv(proc, 42401, ["codex"])
+        foreground_test_support.write_argv(proc, 42402, ["codex"])
+        with (mock.patch.dict(os.environ, {"HERDR_PROC": str(proc)}),
+              mock.patch.object(process_table, "snapshot", return_value=table),
               mock.patch.object(herdr, "process_environment", return_value=environment),
               mock.patch.object(herdr, "process_placement", return_value=place),
               mock.patch.object(herdr.Herdr, "result") as read,
@@ -455,7 +461,8 @@ class StaffSourcesTests(StaffTestCase):
             "pane": {"agent_session": {"value": worker.current_session}},
             "process_info": {"foreground_processes": [{"pid": 42402, "argv": ["codex", "--no-daemon"]}]},
         }
-        with (mock.patch.object(herdr, "codex_resume_thread", side_effect=ValueError("no resume argument")),
+        with (foreground_test_support.process_table(self.root / "proc", payload),
+              mock.patch.object(herdr, "codex_resume_thread", side_effect=ValueError("no resume argument")),
               mock.patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(
                   herdr.PaneSessionReport(worker.current_session), "1", {})),
               mock.patch.object(herdr, "process_placement", return_value=herdr.HerdrPlace("agents", "test:pane")),
@@ -486,7 +493,8 @@ class StaffSourcesTests(StaffTestCase):
         for evidence in ("resume", "another foreground process", "herdr read failure"):
             with self.subTest(evidence=evidence):
                 arguments = ["codex", "resume", current.current_session] if evidence == "resume" else ["codex"]
-                write_text_atomic(process / "cmdline", "\0".join(arguments) + "\0")
+                foreground_test_support.write_argv(process.parent, 42401, arguments)
+                foreground_test_support.write_argv(process.parent, 42402, arguments)
                 table = {42401: process_table.Process(42401, 1, "codex", " ".join(arguments))}
                 with (mock.patch.dict(os.environ, {"HERDR_PROC": str(process.parent), "HERDR_PLATFORM": "linux"}),
                       mock.patch.object(herdr, "process_environment", return_value=environment),

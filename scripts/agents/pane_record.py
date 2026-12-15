@@ -45,7 +45,7 @@ from scripts.lib import legacy_identity, models_registry
 from scripts.lib.transcripts import open_transcript, transcript_paths, transcript_source
 from scripts.message import sessions
 from scripts.production import staff
-from scripts.production.development_roles import is_test_role
+from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.herdr.pane_launch import PaneLaunch as PaneLaunch
 from scripts.herdr.pane_launch import (
     KEPT_NAMES as KEPT_NAMES,
@@ -113,8 +113,8 @@ def producer_launch_request(row: staff.StaffRow, native: staff.StaffId, folder: 
                             fork: pane_launch.ProducerForkReceipt | pane_launch.ProducerOwnerFromStaff =
                             pane_launch.ProducerOwnerFromStaff.CURRENT) -> pane_launch.ProducerLaunchRequest:
     """Bind a producer publication to the staff owner and launch profile."""
-    if not is_test_role(row.name) or (not isinstance(fork, pane_launch.ProducerForkReceipt)
-                                     and not models_registry.producer_profile_is_bound(row.name, configuration)):
+    if not is_test_kind(row.kind) or (not isinstance(fork, pane_launch.ProducerForkReceipt)
+                                     and not models_registry.producer_profile_is_bound(row.name, configuration, kind=row.kind)):
         return pane_launch.ProducerLaunchRequest(row.id, native, settings.kind, folder, home)
     generation = (row.ownership.generation if isinstance(row.ownership, staff.RecordedOwnership)
                   else pane_launch.ProducerOwnerFromStaff.CURRENT)
@@ -291,10 +291,15 @@ def member_compact_window(session_id: str, record: staff.StaffSnapshot | None = 
     """Give the `--autocompact` option for a Claude launch of the staff member that owns `session_id`."""
     from scripts.production import staff
 
-    owner = (staff.initial_snapshot() if record is None else record).by_member_reference(session_id)
-    if owner is None or owner.kind == "session":
+    record = staff.initial_snapshot() if record is None else record
+    owner = record.by_member_reference(session_id)
+    if owner is None:
         return []
-    return models_registry.compact_window_arguments(owner.kind, session_id=session_id, configuration=configuration)
+    role = base_kind(owner.kind)
+    if role == "session":
+        return []
+    return models_registry.compact_window_arguments(
+        role, member=owner, record=record, session_id=session_id, configuration=configuration)
 
 
 class ResumeModeSource(Enum):
@@ -380,7 +385,7 @@ def configured_resume_arguments(entry: PaneLaunch, identity: str, name: str,
     arguments = _resume_arguments(current, claude_settings=ClaudeResumeSettings(model=settings.model), mode=mode)
     if settings.effort:
         arguments.extend(("--effort", settings.effort))
-    arguments.extend(models_registry.compact_window_arguments("producer", configuration=configuration))
+    arguments.extend(models_registry.compact_window_arguments("producer", instance=name, configuration=configuration))
     return arguments
 
 
@@ -473,7 +478,7 @@ def forget_unit(unit_id: str) -> list[str]:
 
     record = staff.snapshot()
     owner = record.by_member_reference(unit_id)
-    if owner is None or owner.kind != "unit":
+    if owner is None or base_kind(owner.kind) != "unit":
         print(f"{unit_id}: no unit staff row; launch records retained", file=sys.stderr)
         return []
     dropped: list[str] = []
@@ -483,6 +488,21 @@ def forget_unit(unit_id: str) -> list[str]:
                 pane_launch.retire_launch(path, pane, entry)
                 dropped.append(f"{path.stem}:{pane}")
     return dropped
+
+
+def forget_retired_producer(row: staff.StaffRow) -> None:
+    """Remove the stopped producer's pane records after staff retirement."""
+    references = (row.id, row.current_session)
+    for path in sorted(record_directory().glob("*.json")):
+        try:
+            entries = pane_launch.read_strict(path)
+        except (OSError, ValueError) as error:
+            reason = " ".join(str(error).splitlines())
+            print(f"anomaly: {path}: cannot read pane records: {reason}", file=sys.stderr)
+            continue
+        for pane, entry in entries.items():
+            if pane_launch.reference_id(entry) in references:
+                pane_launch.retire_launch(path, pane, entry)
 
 
 def _needed(name: str) -> bool:

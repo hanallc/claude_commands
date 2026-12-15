@@ -20,7 +20,7 @@ from pathlib import Path
 import re
 import socket
 import sys
-from threading import Lock
+from threading import Lock, RLock
 from typing import TYPE_CHECKING, Literal, Protocol, TypeVar, cast
 
 from scripts.lib import conf_reads
@@ -35,6 +35,10 @@ if TYPE_CHECKING:
 _LIMIT_PREFIXES = ("# whole:", "# range:", "# one of:", "# agent:")
 _CONF_WHITESPACE = " \t\n\v\f\r"
 RECOVERY_COMMITS_ENV = "CLAUDE_CONFIG_RECOVERY_COMMITS"
+_AWS_TARGET_KEY_RENAMES = {
+    "refresh_interval_s": "account_refresh_interval_seconds",
+    "refresh_timeout_s": "account_refresh_timeout_seconds",
+}
 
 
 _warning_sink: ContextVar[Callable[[str, bool], None] | None] = ContextVar("configuration_warning_sink", default=None)
@@ -109,6 +113,21 @@ def report_key_changes() -> Generator[None]:
         yield
     finally:
         _report_changes.reset(token)
+
+
+_one_read: ContextVar[dict[tuple[str | Path, Path, bool], ConfigRead] | None] = ContextVar("one_read_per_file", default=None)
+# Threads that copy the scope share its reads.
+_one_read_lock = RLock()
+
+
+@contextmanager
+def one_read_per_file() -> Generator[None]:
+    """Read each live file once in the scope. An edit in the scope applies to the next scope."""
+    token = _one_read.set({})
+    try:
+        yield
+    finally:
+        _one_read.reset(token)
 
 
 def _key_warning(source: Path, key: str, reason: str, bad: str,
@@ -453,6 +472,19 @@ def read(file: str | Path, *, load: Callable[[Path], ConfigurationBytes] | None 
 
 def _read_file(file: str | Path, source: Path, *, load: Callable[[Path], ConfigurationBytes] | None = None,
                fixture_stem: str | None = None) -> ConfigRead:
+    reads = _one_read.get()
+    if reads is None or load is not None or fixture_stem is not None:
+        return _read_now(file, source, load=load, fixture_stem=fixture_stem)
+    key = (file, source, _report_changes.get())
+    with _one_read_lock:
+        config = reads.get(key)
+        if config is None:
+            config = reads[key] = _read_now(file, source)
+    return config
+
+
+def _read_now(file: str | Path, source: Path, *, load: Callable[[Path], ConfigurationBytes] | None = None,
+              fixture_stem: str | None = None) -> ConfigRead:
     repository_allowed = not _uses_directory_override()
     stamp: ConfigurationStamp | UnstampedConfiguration = UnstampedConfiguration.UNSTAMPED
     recording = conf_reads.input_enabled()
@@ -556,6 +588,14 @@ def _parse(source: str) -> dict[str, Setting]:
     return dict(_parsed(source))
 
 
+def current_setting_key(stem: str, key: str) -> str:
+    """Return the current key and keep its host suffix."""
+    if stem != "aws_target":
+        return key
+    name, dot, host = key.partition(".")
+    return _AWS_TARGET_KEY_RENAMES.get(name, name) + dot + host
+
+
 def may_have_host_override(source: str) -> bool:
     """Treat every dotted setting as a possible override for a different host."""
     return any("." in key for key, _ in _parsed(source))
@@ -578,7 +618,7 @@ def _parsed(source: str) -> tuple[tuple[str, Setting], ...]:
 
 
 def _read_settings(contents: str, source: Path) -> dict[str, Setting]:
-    """Attach shift marks to actual settings only when a test traces reads."""
+    """Read settings with current keys and attach shift marks for test tracing."""
     settings = _parse(contents)
     if conf_reads.shift_reads_enabled():
         for shift in conf_reads.shifted_values(contents):
@@ -586,6 +626,11 @@ def _read_settings(contents: str, source: Path) -> dict[str, Setting]:
             if setting is not None and setting.line == shift.line:
                 origin = conf_reads.ShiftedConfigKey(source.name, shift)
                 settings[shift.key] = _ShiftedSetting(setting.value, setting.limit, setting.line, origin)
+    if source.name == "aws_target.conf":
+        for key in tuple(settings):
+            current = current_setting_key(source.stem, key)
+            if current != key:
+                _ = settings.setdefault(current, settings.pop(key))
     return settings
 
 
@@ -827,7 +872,7 @@ def effective_line(file: str | Path, key: str) -> tuple[int, str]:
     _require_lower_case(key)
     source = path(file)
     try:
-        setting = _setting(_parse(source.read_text(encoding="utf-8")), key)
+        setting = _setting(_read_settings(source.read_text(encoding="utf-8"), source), key)
     except (OSError, UnicodeError, ValueError) as error:
         raise Unusable(f"{source}: {key}: {error}") from error
     return setting.line, setting.value
@@ -876,11 +921,11 @@ def host_override(settings: dict[str, Setting], key: str) -> str | None:
 
 
 def editable_line(file: str | Path, key: str) -> tuple[int, str]:
-    """Return an exact stored key's line and value when no host override exists."""
+    """Return the key's line and value when no host override exists."""
     _require_lower_case(key)
     source = path(file)
     try:
-        settings = _parse(source.read_text(encoding="utf-8"))
+        settings = _read_settings(source.read_text(encoding="utf-8"), source)
         if key not in settings:
             raise ValueError("exact stored key is missing")
         setting = settings[key]
@@ -898,7 +943,7 @@ def check(file: str | Path, key: str, value: str) -> None:
     _require_lower_case(key)
     source = path(file)
     try:
-        setting = _setting(_parse(source.read_text(encoding="utf-8")), key)
+        setting = _setting(_read_settings(source.read_text(encoding="utf-8"), source), key)
         _limits(setting.limit, value, source, key)
     except (OSError, UnicodeError, ValueError) as error:
         raise Unusable(f"{source}: {key}={value!r}: {error}") from error

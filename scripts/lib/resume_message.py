@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, NamedTuple, TypedDict
 
+from scripts.production.development_roles import base_kind
 from scripts.direct import assign_gate, phase_reservation, progress_history
 from scripts.lib.script_envelope import script_prompt
 from scripts.production import staff
@@ -137,7 +138,7 @@ def resume_message(why: str, *, pause: staff.Paused | staff.Active = _ACTIVE,
         lines.append(opening.rstrip() + " First run `~/.claude/scripts/lib/py ~/.claude/scripts/message/send.py pending` "
                      + "for messages kept while you were down, then continue from there; if you were waiting on the user, keep waiting. "
                      + "Background commands can still be running or can have finished. Follow ~/.claude/docs/direct/restart_takeover.md before repeating one.")
-    if unit is not None and unit.kind == "unit":
+    if unit is not None and base_kind(unit.kind) == "unit":
         command = staff.unit_command(unit)
         path = command.removeprefix("/").replace(":", "/")
         lines.append(f"Read ~/.claude/commands/{path}.md for {command} before continuing.")

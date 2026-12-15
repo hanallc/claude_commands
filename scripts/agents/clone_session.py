@@ -10,12 +10,13 @@ from time import monotonic
 from typing import Literal
 from urllib.parse import quote
 
+from scripts.accounts import accounts
 from scripts.agents import member_launch, pane_record, producer_creation, producer_lifecycle, remote, stop_resume
 from scripts.herdr import herdr, herdr_types, pane_launch
 from scripts.lib import build_folders, claude_flags, models_registry, session_footer
 from scripts.message import sessions
 from scripts.production import staff
-from scripts.production.development_roles import is_test_role
+from scripts.production.development_roles import base_kind, is_test_role
 from scripts.whoami.account import NAMED_ACCOUNT_VARIABLES
 
 
@@ -47,6 +48,7 @@ class CloneSource:
     kind: AgentKind
     launch: herdr.ForegroundLaunch
     producer_clone: staff.ProducerClone | staff.NotAClone
+    owner_kind: staff.Kind | None = None
 
     @property
     def identity(self) -> str:
@@ -116,19 +118,22 @@ def _source(reference: str, record: staff.StaffSnapshot) -> tuple[CloneSource, h
         raise ValueError(f"{reference}: the source pane changed sessions")
     member = record.by_current_session(identity)
     label = next((tab.label for tab in tabs if tab.pane_id == place.pane and tab.label), reference)
-    producer_clone = staff.ProducerClone(member.id) if member is not None and member.kind == "producer" else staff.NotAClone()
-    return CloneSource(member.name if member is not None else label, place.pane, live.kind, launch, producer_clone), client
+    producer_clone = staff.ProducerClone(member.id) if member is not None and base_kind(member.kind) == "producer" else staff.NotAClone()
+    return CloneSource(member.name if member is not None else label, place.pane, live.kind, launch, producer_clone,
+                       member.kind if member is not None else None), client
 
 
 def _live_settings(source: CloneSource, client: herdr.Herdr, home: Path) -> models_registry.LaunchSettings:
     terminal = client.command_terminal(source.pane)
-    footer = client.command_footer(source.pane, terminal, target=source.identity, codex=source.kind == "codex")
+    footer = client.command_footer(source.pane, terminal, target=source.identity, codex=source.kind == "codex",
+                                   owner_kind=source.owner_kind)
     if source.kind == "claude":
         current = session_footer.current_claude_model(footer)
         model = f"claude-{current.model}" if current.model else ""
         effort = current.effort
     else:
-        pairs = session_footer.current_codex_models(footer, session_footer.codex_models(home))
+        pairs = accounts.codex_pane_models(
+            client, source.pane, terminal, source.identity, home, footer, retry_rollout=True, owner_kind=source.owner_kind)
         if len(pairs) > 1:
             raise ValueError(f"{source.name}: the live pane reports conflicting model and effort")
         shown = next(iter(pairs), session_footer.ScreenModel())
@@ -329,11 +334,14 @@ def run(reference: str, name: str) -> int:
         profile: ProducerForkProfile | staff.NotAClone = staff.NotAClone()
         if isinstance(source.producer_clone, staff.ProducerClone):
             configuration = models_registry.launch_configuration(os.environ)
-            bound = is_test_role(name) and (models_registry.producer_profile_is_bound(source.name, configuration)
-                                            or models_registry.producer_profile_is_bound(name, configuration))
+            owner = record.by_id(source.producer_clone.source)
+            source_kind = owner.kind if owner is not None else None
+            bound = is_test_role(name) and (models_registry.producer_profile_is_bound(source.name, configuration,
+                                                                                    kind=source_kind)
+                                            or models_registry.producer_profile_is_bound(name, configuration,
+                                                                                        kind="test_producer"))
             settings = models_registry.producer_launch_settings(
-                name=source.name if bound else "", configuration=configuration)
-            owner = record.by_id(source.producer_clone.source) if bound else None
+                name=source.name if bound else "", kind=source_kind if bound else None, configuration=configuration)
             if bound and (owner is None or owner.current_session != source.identity):
                 raise ValueError(f"{source.name}: the producer owner changed before the fork")
             if settings.kind != source.kind:

@@ -156,12 +156,13 @@ border-color:var(--filter-selected-bg);--button-hover-tint:rgb(255 255 255 / 10%
 '''
 
 REQUEST_SCRIPT = r'''
-async function requestSettingSave(fields){
+async function requestSettingSave(fields,undoText=''){
  const path='/console/tune';
  const tokenResponse=await fetch(path,{cache:'no-store'});
  const {token,reason}=await tokenResponse.json();
  if(!tokenResponse.ok || typeof token!=='string' || !token) throw new Error(reason || 'The Go token is not available.');
- const response=await fetch(path,{method:'POST',body:new URLSearchParams({...fields,token})});
+ const request={method:'POST',body:new URLSearchParams({...fields,token})};
+ const response=await (undoText ? heldFetch(path,{...request,undoText},null) : fetch(path,request));
  return {response,result:await response.json()};
 }
 '''

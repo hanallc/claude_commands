@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import socket
 import subprocess
 import sys
 import time
@@ -14,17 +13,15 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from stat import S_ISDIR
-from typing import TYPE_CHECKING, NotRequired, TypedDict, cast
+from typing import NotRequired, TypedDict, cast
 
-from scripts.lib import build_folders, conf, copy_record
+from scripts.lib import build_folders, cargo_output, conf, copy_record
+from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.cargo_output import CargoOutputRoots, CargoOutputUnavailable, read_cargo_output_roots
 from scripts.lib.user_zone import user_zone
 
-from scripts.buildlog import store
-from scripts.buildlog import filesystem
-
-if TYPE_CHECKING:
-    from scripts.lint.sweep import InodeKey
+from scripts.buildlog import filesystem, store
+from scripts.buildlog.filesystem import InodeKey, InvalidFloor as InvalidFloor, read_floor as read_floor
 
 
 class DiskRow(TypedDict):
@@ -124,32 +121,16 @@ type PreviousOutsideMeasurement = EarlierOutsideMeasurement | NoEarlierOutsideMe
 NO_EARLIER_OUTSIDE_MEASUREMENT = NoEarlierOutsideMeasurement()
 
 
-class InvalidFloor(ValueError):
-    """A configured disk floor that cannot be measured in GiB."""
-
-
-def read_floor() -> int | None:
-    from scripts.lint import sweep
-
-    config = str(conf.path("lint"))
-    floor, key = sweep.floor_bytes(conf.read(Path(config)).values(), socket.gethostname())
-    if floor is None and key is not None:
-        raise InvalidFloor(f"{key} in {config} must be a non-negative number of GiB")
-    return floor
-
-
 def outside_directory_bytes(folders: list[tuple[str, str]]) -> tuple[dict[str, int], dict[str, int]]:
     """Allocated bytes under folder roots and shallow directories, excluding cargo targets."""
-    from scripts.lint import sweep
-
     sizes: dict[str, int] = {}
     depths: dict[str, int] = {}
-    seen: set[sweep.InodeKey] = set()
+    seen: set[InodeKey] = set()
     for _, root in folders:
         frontier: list[tuple[str, int, tuple[str, ...]]] = [(os.path.expanduser(root), 0, ())]
         while frontier:
             directory, depth, parents = frontier.pop()
-            if sweep.is_cargo_target(directory):
+            if cargo_output.is_cargo_target(directory):
                 continue
             counted = (*parents, directory) if depth in (0, 1, 2, 3) else parents
             if depth in (0, 1, 2, 3):
@@ -283,8 +264,6 @@ def _foreign_file_mount_inodes(root: Path, mounts: set[Path]) -> set[InodeKey]:
 
 def drive_rows(root: Path, seen: set[InodeKey], fixed_labels: Mapping[Path, str]) -> list[DiskRow]:
     """Measure the build root and list each parent before its children."""
-    from scripts.lint import sweep
-
     mounts: set[Path] = set()
     if sys.platform == "linux":
         mounts.update(mount.point for mount in build_folders.linux_mounts()
@@ -303,7 +282,7 @@ def drive_rows(root: Path, seen: set[InodeKey], fixed_labels: Mapping[Path, str]
         rows.append(row)
         child_bytes = sum(walk(child, label) for child in folder.children)
         excluded = excluded_mounts.union(str(child.path) for child in folder.children)
-        row["bytes"] = child_bytes + sweep.directory_blocks(str(folder.path), seen, excluded=excluded)
+        row["bytes"] = child_bytes + filesystem.directory_blocks(str(folder.path), seen, excluded=excluded)
         return row["bytes"]
 
     try:
@@ -316,15 +295,13 @@ def drive_rows(root: Path, seen: set[InodeKey], fixed_labels: Mapping[Path, str]
 
 def _folder_rows(folders: list[tuple[str, str]], seen: set[InodeKey], *,
                  drive_root: Path | None = None) -> list[DiskRow]:
-    from scripts.lint import sweep
-
     rows: list[DiskRow] = []
     for label, path in folders:
         expanded = os.path.expanduser(path)
         if drive_root is not None and drive_root.is_relative_to(resolved := Path(expanded).resolve()):
-            size = sweep.directory_blocks(str(resolved), seen, excluded=(str(drive_root),))
+            size = filesystem.directory_blocks(str(resolved), seen, excluded=(str(drive_root),))
         else:
-            size = sweep.directory_blocks(expanded, seen)
+            size = filesystem.directory_blocks(expanded, seen)
         rows.append({"label": label, "bytes": size})
     return rows
 
@@ -400,9 +377,7 @@ def manifest_key(checkout: Path) -> tuple[int, int] | None:
 
 
 def unreadable_path() -> Path:
-    from scripts.lint import sweep
-
-    return sweep.cargo_output_cache_path().with_name(UNREADABLE_FILE)
+    return cargo_output.cargo_output_cache_path().with_name(UNREADABLE_FILE)
 
 
 def saved_unreadable() -> dict[Path, UnreadableCheckout]:
@@ -422,8 +397,6 @@ def saved_unreadable() -> dict[Path, UnreadableCheckout]:
 
 
 def save_unreadable(rows: dict[Path, UnreadableCheckout]) -> None:
-    from scripts.lib.atomic_file import write_text_atomic
-
     path = unreadable_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     write_text_atomic(path, json.dumps({str(checkout): {
@@ -436,12 +409,11 @@ def mapped_output_paths(folders: list[tuple[str, str]]) -> tuple[list[Path], lis
 
     A checkout that Cargo could not read is read again only after its manifest changes.
     """
-    from scripts.lint import sweep
-
-    saved = sweep.saved_cargo_output_roots()
+    cache_path = cargo_output.cargo_output_cache_path()
+    saved = cargo_output.read_saved_output_roots(cache_path)
     mappings = list((*saved.workspaces, *saved.history))
     checkouts: list[str] = []
-    _ = sweep.target_dirs([path for _, path in folders], checkouts=checkouts)
+    _ = cargo_output.target_dirs([path for _, path in folders], checkouts=checkouts)
     mapped = {item.workspace_root.resolve() for item in saved.workspaces}
     found: list[CargoOutputRoots] = []
     unavailable: list[str] = []
@@ -467,7 +439,7 @@ def mapped_output_paths(folders: list[tuple[str, str]]) -> tuple[list[Path], lis
             mapped.add(roots.workspace_root)
     if found:
         # The next walk reads these rows and skips the Cargo reads.
-        sweep.save_cargo_output_roots(sweep.CargoOutputIndex(tuple(found)))
+        cargo_output.write_saved_output_roots(cache_path, found)
     if unreadable != before:
         save_unreadable(unreadable)
     return sorted({path for roots in (*mappings, *found)

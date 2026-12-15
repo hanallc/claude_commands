@@ -115,15 +115,18 @@ REFERENCE_NAME = r"[A-Za-z_][A-Za-z0-9_]*"
 RUST_ITEM_TARGET = re.compile(rf"(?:::)?(?:{REFERENCE_NAME}::)*(?:r#)?{REFERENCE_NAME}")
 FILE_INSTRUCTION_VERB = re.compile(r"(?:rename|move|relocate)\s+", re.IGNORECASE)
 REFERENCE_TARGET = (
-    rf"(?:the\s+|all\s+)?(?:"
-    + r"module declarations?|mod(?: declarations?| lines?)?|use/pub use paths?|pub use(?: lines?)?|"
-    + r"imports?|path attributes?|tests?|documentation references?|"
+    rf"(?:the\s+|all\s+|any\s+|its\s+|both\s+)?(?:"
+    + r"(?:parent\s+)?(?:module declarations?|mod(?: declarations?| lines?)?|declarations?)|use/pub use paths?|"
+    + r"pub use(?: lines?| paths?)?|(?:caller\s+)?imports?|"
+    + rf"(?:(?:two|three|four|five)\s+)?(?:{REFERENCE_NAME}\s+)?re-?export paths?|re-?exports?|"
+    + r"path attributes?|tests?|matching test paths?|"
+    + r"documentation references?|(?:module\s+)?path references?|"
     + rf"`{RUST_FILE}`|{RUST_FILE}|(?:{REFERENCE_NAME}::)+{REFERENCE_NAME}\s+paths?)(?=$|[\s;,]|\.(?:\s|$))"
 )
 REFERENCE_UPDATE = re.compile(
     rf"(?:{SENTENCE_SEPARATOR}|{PAIR_SEPARATOR})(?:keep the\s+{REFERENCE_NAME}\s+cluster together and\s+)?"
     + rf"update\s+{REFERENCE_TARGET}(?:(?:\s*,\s*(?:and\s+)?|\s+and\s+){REFERENCE_TARGET})*"
-    + r"(?:\s+crate-wide)?",
+    + rf"(?:\s+in\s+(?:`{RUST_FILE}`|{RUST_FILE}))?(?:\s+crate-wide)?",
     re.IGNORECASE,
 )
 RENAME_DESCRIPTION = re.compile(
@@ -262,6 +265,14 @@ class AppliedInCode:
     For a file rename, the old file is gone and the new file is there.
     For a binding rename, its declaration and every visible use have the approved name without a collision.
     """
+
+
+@dataclass(frozen=True)
+class AppliedInlineModuleRename(AppliedInCode):
+    """The recorded inline module and its references in the file have the new name."""
+
+    pair: ApprovedRename
+    parent_modules: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -858,6 +869,14 @@ class _BindingScan:
             begin = finish + 1
         return sites
 
+    def wrapped_parameter_comma(self, index: int) -> bool:
+        """Identify a comma before the closing parenthesis of a wrapped function signature."""
+        if self.words[index:index + 2] != (",", ")") or self.tokenized.lines[index] == self.tokenized.lines[index + 1]:
+            return False
+        opening = self.parents.get(index)
+        return opening is not None and self.ends[opening] == index + 1 and any(
+            site.kind == "fn parameter" and self.parents.get(site.start) == opening for site in self.sites)
+
     def _pattern_sites(self) -> tuple[PatternSite, ...]:
         sites: list[PatternSite] = []
         words, size = self.words, len(self.words)
@@ -1433,6 +1452,12 @@ def _binding_alignment(before: _BindingScan, after: _BindingScan,
     old, new = before.words, after.words
     a, b = 0, 0
     while a < len(old) and b < len(new):
+        if old[a] == ")" and after.wrapped_parameter_comma(b):
+            b += 1
+            continue
+        if new[b] == ")" and before.wrapped_parameter_comma(a):
+            a += 1
+            continue
         aligned[a] = b
         if (b + 2 < len(new) and new[b:b + 2] == (old[a], ":") and (old[a], new[b + 2]) in pairs
                 and before.shorthand(a)):
@@ -1470,6 +1495,105 @@ def _binding_alignment(before: _BindingScan, after: _BindingScan,
     return a == len(old) and b == len(new), tuple(edits), aligned
 
 
+def _inline_module_declaration(scan: _BindingScan, rename: BindingRename) -> int | None:
+    for index in scan.name_indexes.get(rename.old, ()):
+        if (scan.tokenized.lines[index] == rename.line
+                and scan.words[index - 1:index + 2] == ("mod", rename.old, "{")):
+            declaration = scan.declaration_on_line(rename, rename.line)
+            if (isinstance(declaration, RenameDeclaration) and declaration.scope.kind == "item"
+                    and declaration.scope.declaration == index):
+                return index
+    return None
+
+
+def _inline_module_result(path: str, words: tuple[str, ...], declaration: int,
+                          rename: BindingRename) -> AppliedInlineModuleRename:
+    modules = inline_modules(words, style_footprint.code_item_starts(words))
+    parents = tuple(module.name for module in enclosing(modules, declaration))
+    qualifier, parent = (parents[:-1], parents[-1]) if parents else ((), file_module(path))
+    return AppliedInlineModuleRename(ApprovedRename(qualifier, parent, rename.old, rename.new), parents)
+
+
+def _inline_module_check(path: str, before: _BindingScan, after: _BindingScan, rename: BindingRename,
+                         declaration: int, edits: tuple[_BindingEdit, ...], aligned: Mapping[int, int]) -> AppliedCheck:
+    current = aligned[declaration]
+    if after.words[current] == rename.old:
+        return RenameNotApplied(path)
+    mentions = {edit.before for edit in edits
+                if (edit.old, edit.new, edit.form) == (rename.old, rename.new, "name")}
+    if (after.words[current - 1:current + 2] != ("mod", rename.new, "{")
+            or "r#" + rename.old in before.name_indexes or rename.old in after.plain_word_set
+            or before.plain_word_set & NAME_MACROS or after.plain_word_set & NAME_MACROS
+            or set(before.name_indexes[rename.old]) != mentions):
+        return NoAppliedCheck("rename")
+    starts = style_footprint.code_item_starts(before.words)
+    imports = style_footprint.use_trees(before.words, starts).prefixes
+    for index in mentions - {declaration}:
+        if (index not in imports and before.words[index - 1:index] != ("::",)
+                and before.words[index + 1:index + 2] != ("::",)):
+            return NoAppliedCheck("rename")
+        if any(start < index < end for start, end in before.macros):
+            return NoAppliedCheck("rename")
+    return _inline_module_result(path, before.words, declaration, rename)
+
+
+def _module_item_form(words: tuple[str, ...], scope: tuple[str, ...], name: str) -> str | None:
+    starts = style_footprint.code_item_starts(words)
+    modules = inline_modules(words, starts)
+    matches = [index for index in starts if words[index:index + 2] == ("mod", name)
+               and tuple(module.name for module in enclosing(modules, index)) == scope]
+    if not matches:
+        return None
+    if len(matches) != 1:
+        return ""
+    index = matches[0]
+    if "path" in style_footprint.decorated_items(words).get(index, ()):
+        return ""
+    return words[index + 2] if index + 2 < len(words) else ""
+
+
+def _split_child_file(folder: PurePosixPath, read: FileReader) -> bytes | MissingFile:
+    files = [source for path in (folder.with_suffix(".rs"), folder / "mod.rs")
+             if isinstance(source := read(str(path)), bytes)]
+    return files[0] if len(files) == 1 else MissingFile()
+
+
+def split_inline_module_check(path: str, before: str, rename: BindingRename, read: FileReader) -> AppliedCheck:
+    """Prove an inline module rename at the same module path after an approved split."""
+    folder = PurePosixPath(path).with_suffix("")
+    root = read(str(folder / "mod.rs"))
+    if not isinstance(root, bytes):
+        return NoAppliedCheck("rename")
+    try:
+        original = _BindingScan(before)
+    except style_footprint.UnreadableTokenSpans:
+        return NoAppliedCheck("rename")
+    declaration = _inline_module_declaration(original, rename)
+    if declaration is None:
+        return NoAppliedCheck("rename")
+    proof = _inline_module_result(path, original.words, declaration, rename)
+    if _module_item_form(original.words, proof.parent_modules, rename.new) is not None:
+        return NoAppliedCheck("rename")
+    scope: tuple[str, ...] = ()
+    words = style_footprint.plain_words(root.decode(errors="replace"))
+    for name in proof.parent_modules:
+        form = _module_item_form(words, scope, name)
+        folder /= name
+        if form == "{":
+            scope += (name,)
+        elif form == ";" and isinstance(child := _split_child_file(folder, read), bytes):
+            words = style_footprint.plain_words(child.decode(errors="replace"))
+            scope = ()
+        else:
+            return NoAppliedCheck("rename")
+    form = _module_item_form(words, scope, rename.new)
+    if form == "{" or (form == ";" and isinstance(_split_child_file(folder / rename.new, read), bytes)):
+        return proof
+    if _module_item_form(words, scope, rename.old) in {"{", ";"}:
+        return RenameNotApplied(path)
+    return NoAppliedCheck("rename")
+
+
 def binding_rename_check(path: str, before: str, after: str, renames: tuple[BindingRename, ...]) -> BindingProof:
     """Prove each scoped rename and whether those proven renames explain every token edit in the file."""
     try:
@@ -1483,6 +1607,11 @@ def binding_rename_check(path: str, before: str, after: str, renames: tuple[Bind
     explained: set[_BindingEdit] = set()
     comment_plans: dict[BindingRename, BindingComments] = {}
     for rename in renames:
+        declaration = _inline_module_declaration(original, rename)
+        if declaration is not None:
+            checks[rename] = (_inline_module_check(path, original, edited, rename, declaration, edits, aligned)
+                              if alignment else NoAppliedCheck("rename"))
+            continue
         scope = original.locate(rename)
         reason = original.file_refusal(rename)
         if reason:
@@ -1715,6 +1844,20 @@ def classify_rename(path: str, before: str, after: str) -> FileRenamePlan | Item
             return UnparsedFileRenames()
         moves.append(FileRename(old, new))
     return FileRenamePlan(moves[0], tuple(moves[1:]))
+
+
+def file_rename_sources(path: str, before: str, after: str) -> tuple[str, ...]:
+    """Read the source paths of a file rename at its judged site."""
+    if FIRST_FILE_RENAME.match(after.strip()):
+        plan = classify_rename(path, before, after)
+        if isinstance(plan, FileRenamePlan):
+            return tuple(move.old for move in plan.moves)
+    name = before.strip()
+    if not RUST_FILE_SIDE.fullmatch(name):
+        return ()
+    name = name.strip("`")
+    folder = PurePosixPath(path).parent
+    return (path if path == name or path.endswith("/" + name) else str(folder / name),)
 
 
 def reused_file_rename_paths(moves: Iterable[FileRename]) -> frozenset[str]:

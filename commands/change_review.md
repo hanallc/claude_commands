@@ -240,6 +240,56 @@ A step with no matching line gives an error.
 A repeated call adds nothing.
 A hash outside `origin/main` takes the same refusal as `add --merged`.
 
+## add-changes
+
+Each merge tool adds the entries of its main push.
+This command adds them again by hand, for example after a withdraw with `--off-item`:
+
+```sh
+… add-changes --repo <checkout> --production <showrunner> --merged <tip>
+```
+
+It fetches `origin main`, then adds an entry for each recorded merge in `origin/main..<tip>` that has none.
+A merge with a change for an item stops the push when the production has no change list.
+The refusal names the fix: the `- **Change review:**` line and a root showrunner on staff.
+A repeated call adds nothing.
+Each git step of the add stops after `git_step_timeout_seconds` in `config/change_review.conf`.
+The push then stops, and the main push lock is free again.
+
+## Backfill delivery records
+
+A merge to main from before the delivery records has no record, so it gets no entry.
+Rehearse the backfill first. It lists each record it would save and saves nothing:
+
+```sh
+~/.claude/scripts/lib/py ~/.claude/scripts/production/merge_records.py backfill --since <date> --repo <checkout>
+```
+
+Each line gives the kind, the commit, its subject, the items and the commit count.
+`foreign:` names a commit whose own item trailer names another item.
+`fast-track:` names a fast-track commit inside another delivery; the fast track is also its own delivery.
+`refused:` names a delivery that names no List item, or an item that is not on the List.
+Read the flagged lines, then run the same command with `--write` to save the records.
+A delivery that already has a record is not listed.
+
+## Change record alert
+
+At the end of each merge tool (merge_checkpoint, gate.py and fast_track), and in the nightly run, `change_record_alert.py` counts the deliveries to main.
+The count starts on `change_record_count_since` in `config/change_review.conf`.
+A finished change counts when it has a visible Change-Review line and no entry on its List item.
+A record that waits for its reviewer does not count. A delivery that needs no entry does not count: all lines say none, it names no item, or an outer merge to main has its entry.
+The number counts changes: one change for two items counts once.
+The holder of the duty in `change_record_alert_recipient` gets alert 72 once, and again only for a new missing change.
+A change that clears and comes back sends no second alert. With no duty holder, nothing is sent and stderr names the duty.
+add-entries uses the same rule: it records each change that the count names, then adds its entry.
+For a change that main already has, the entry takes the title and steps of the Change-Review line of its commit.
+add-entries also fills each entry on main that still has no check steps, when its commit has such a line.
+The fill changes the entry row and adds no new row. A rerun changes nothing.
+The count keeps what each merge brought and the files of each commit in `delivery_walk.json` in the history folder.
+A push then asks git only about its new commits.
+While the alert is active, a warning box at the top of the Studio names the items and the holder.
+A clean count clears the box. A fault in the count is named on stderr and does not stop the merge tool.
+
 ## edit
 
 To rewrite a row still to review, such as one that lacks where to try it or
@@ -497,7 +547,7 @@ refused; it still ends the row's scratch folders.
 Use this action when the user withdraws an open or reviewed change.
 
 ```sh
-… withdraw [--production <name>] --row <id> --reason "<the user's words>"
+… withdraw [--production <name>] --row <id> --reason "<the user's words>" [--off-item]
 ```
 
 Pass the displayed ID, such as `hana/C386`.
@@ -505,7 +555,13 @@ The row moves to Reviewed with the verdict `withdrawn`.
 The Review log keeps the user's words, the withdrawal time and any previous verdict.
 A repeat with the same words leaves the history unchanged.
 Like a verdict, it ends the row's scratch task and sends the row's try folder to removal.
+The row stays on its List item as withdrawn.
 Wait for any pending verdict message before you withdraw the row.
+
+An entry that a merge added from its delivery record can be on the wrong item.
+move-item refuses such an entry, so withdraw it with `--off-item` to repair it.
+`--off-item` also takes the row's link off its List item.
+The delivery record keeps its item, so add-changes for that merge adds the entry to the same item again.
 
 ## Validate
 

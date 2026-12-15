@@ -8,14 +8,44 @@ from unittest.mock import patch
 
 from scripts.accounts import accounts, moves, pane_moves, role_map, test_accounts, test_moves, unit_watchdog
 from scripts.agents import restart, stop_results, stop_resume
-from scripts.herdr import herdr
+from scripts.herdr import herdr, worker_panes
+from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.production import staff
 
 
 class PaneMoveRecoveryTests(unittest.TestCase):
+    def test_failed_test_destination_recovers_on_the_current_test_account(self) -> None:
+        fixture = set_up_fixture(self.addCleanup, test_accounts.PaneWorkerMoveTests(test_roles=True))
+        worker = fixture.worker("i1716-fixture-legacy-pane")
+        fixture.dispatch(worker)
+        worker = staff.set_home(worker.id, staff.SessionHome(fixture.account_home("claude1")))
+        record = staff.snapshot()
+        start = worker_panes.start_or_resume
+        attempts: list[str] = []
+
+        def fail_destination(parent: staff.StaffId, name: staff.WorkerName, role: staff.WorkerRole, *,
+                             account: worker_panes.DestinationWorkerAccount, lock: worker_panes.WorkerLockHold,
+                             policy: worker_panes.LaunchPolicy) -> worker_panes.WorkerStart:
+            attempts.append(account.label)
+            if len(attempts) == 1:
+                return worker_panes.StartRefused(worker_panes.StartRefusal.ACCOUNT_UNAVAILABLE, "fixture destination failure")
+            return start(parent, name, role, account=account, lock=lock, policy=policy)
+
+        with patch.object(role_map, "is_role_map_host", return_value=True):
+            path = checked_groups_file(role_map.groups_file())
+            path.parent.mkdir(parents=True, exist_ok=True)
+            _ = path.write_text('{"showrunners":"claude1","test":{"claude":"claude2"}}')
+            with patch.object(worker_panes, "start_or_resume", side_effect=fail_destination):
+                result = pane_moves.move_worker(worker, record, "claude2", "Fixture move.", fixture.run_dir)
+            self.assertEqual(moves.test_member_account("showrunners").label, "claude2")
+        assert isinstance(result, accounts.SessionMoveRefused), result
+        self.assertIn("source resumed on claude2", result.reason)
+        self.assertEqual(attempts, ["claude2", "claude2"])
+        self.assertEqual(fixture.world.requests[-1][2]["CLAUDE_CONFIG_DIR"], str(fixture.account_home("claude2")))
+
     def test_next_pane_move_completes_the_claim_after_host_loss(self) -> None:
-        fixture = set_up_fixture(self.addCleanup, test_accounts.PaneWorkerMoveTests())
+        fixture = set_up_fixture(self.addCleanup, test_accounts.PaneWorkerMoveTests(test_roles=True))
         worker = fixture.worker("i1716-gomez-2-pane-host-loss")
         fixture.dispatch(worker)
         worker = staff.set_home(worker.id, staff.SessionHome(fixture.account_home("claude1")))
@@ -35,6 +65,8 @@ class PaneMoveRecoveryTests(unittest.TestCase):
             raise SystemExit("Fixture member host stopped.")
 
         with patch.object(role_map, "is_role_map_host", return_value=True):
+            path = checked_groups_file(role_map.groups_file())
+            _ = path.write_text('{"showrunners":"claude1","test":{"claude":"claude2"}}')
             with (patch.object(restart, "stop_row", side_effect=lose_host),
                   self.assertRaisesRegex(SystemExit, "Fixture member host stopped")):
                 _ = move()

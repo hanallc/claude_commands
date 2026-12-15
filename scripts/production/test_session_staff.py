@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest import mock
 from uuid import uuid4
 
+from scripts.herdr import foreground_test_support
 from scripts.agents import pane_record, remote
 from scripts.hooks import staff_start
 from scripts.lib import process_start, unit_runs
@@ -27,9 +28,29 @@ from scripts.herdr.test_herdr import codex_foreground_cases
 
 
 class StatusDiscoveryTests(StaffTestCase):
-    def test_rename_to_a_live_name_removes_pending_deliveries(self) -> None:
+    def test_names_select_live_rows_before_test_rows_with_the_same_names(self) -> None:
+        showrunner = fixture_member("showrunner", name="show")
+        unit = fixture_member("unit", name="unit", parent=showrunner.id)
+        test_showrunner = replace(showrunner, id=staff.StaffId("test-show"), kind="test_showrunner",
+                                  current_session=staff.StaffId("test-show-session"))
+        test_unit = replace(unit, id=staff.StaffId("test-unit"), kind="test_unit",
+                            current_session=staff.StaffId("test-unit-session"), parent=staff.ReportsTo(test_showrunner.id))
+        members = staff.StaffSnapshot((test_showrunner, test_unit, showrunner, unit))
+        sources = labels.MemberSources(())
+        unit_name = labels.ObservedUnit(unit.name)
+        self.assertEqual(sources.member(labels.ShowrunnerMember(showrunner.name), members), labels.MemberFound(showrunner))
+        self.assertEqual(sources.member(labels.UnitMember(showrunner.name, unit.name), members), labels.MemberFound(unit))
+        self.assertEqual(labels.unit_match(unit_name, members), labels.MemberFound(unit))
+        for reference in (labels.LiveSession(test_unit.current_session), labels.StoredReference(test_unit.id)):
+            with self.subTest(reference=reference):
+                self.assertEqual(labels.unit_match(unit_name, members, reference), labels.MemberFound(test_unit))
+        test_members = staff.StaffSnapshot((test_showrunner, test_unit))
+        self.assertEqual(sources.member(labels.UnitMember(showrunner.name, unit.name), test_members),
+                         labels.MemberFound(test_unit))
+
+    def test_rename_to_an_unprefixed_name_preserves_pending_deliveries(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-1"
-        producer = fixture_member("producer", name=f"{prefix}-producer")
+        producer = fixture_member("test_producer", name=f"{prefix}-producer")
         _ = staff.publish_owner(producer, producer.current_session, "codex", remote.local_machine(),
                                 started_at=datetime.now(timezone.utc))
         owner = staff.resolve_owner(staff.snapshot(), producer.id)
@@ -42,17 +63,17 @@ class StatusDiscoveryTests(StaffTestCase):
 
         renamed = staff.rename(producer.id, f"legacy-{prefix}")
 
-        self.assertEqual(renamed, replace(producer, name=f"legacy-{prefix}"))
+        self.assertEqual(renamed, replace(before, name=f"legacy-{prefix}"))
         record = staff.snapshot()
         self.assertEqual(record.by_id(producer.id), renamed)
-        self.assertEqual(staff.resolve_owner(record, producer.id), staff.LegacyOwner(renamed))
-        self.assertFalse(staff.start_delivery(reservation))
+        self.assertIsInstance(staff.resolve_owner(record, producer.id), staff.StaffOwner)
+        self.assertTrue(staff.start_delivery(reservation))
 
     def test_retry_expires_accepted_receipts_and_unproved_starts(self) -> None:
         _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "staff.conf",
                                  "# range: 1..\ndelivery_receipt_days=7\n")
         prefix = f"i1716-{uuid4().hex[:8]}-1"
-        producer = fixture_member("producer", name=f"{prefix}-producer")
+        producer = fixture_member("test_producer", name=f"{prefix}-producer")
         began = datetime(2026, 12, 6, tzinfo=timezone.utc)
         _ = staff.publish_owner(producer, producer.current_session, "codex", "natedev", started_at=began)
         owner = staff.resolve_owner(staff.snapshot(), producer.id)
@@ -96,7 +117,7 @@ class StatusDiscoveryTests(StaffTestCase):
         _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "staff.conf",
                                  "# range: 1..\ndelivery_receipt_days=7\n")
         prefix = f"i1716-{uuid4().hex[:8]}-1"
-        producer = fixture_member("producer", name=f"{prefix}-producer")
+        producer = fixture_member("test_producer", name=f"{prefix}-producer")
         replacement = staff.native_id(fixture_runtime_id(f"{prefix}-successor"))
         started = datetime(2026, 12, 6, tzinfo=timezone.utc)
         self.assertEqual(staff.resolve_owner(staff.snapshot(), producer.id), staff.LegacyOwner(producer))
@@ -237,8 +258,8 @@ class StatusDiscoveryTests(StaffTestCase):
 
     def test_worker_row_with_old_document_job_fields_is_readable(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-1"
-        runner = fixture_member("showrunner", name=f"{prefix}-showrunner")
-        unit = fixture_member("unit", name=f"{prefix}-unit", parent=runner.id)
+        runner = fixture_member("test_showrunner", name=f"{prefix}-showrunner")
+        unit = fixture_member("test_unit", name=f"{prefix}-unit", parent=runner.id)
         worker = fixture_worker(f"{prefix}-designer", unit.id)
         old_job = {"job_id": f"{prefix}-job", "role": "designer", "owner_generation": 1}
         for job in (old_job, {**old_job, "owner_generation": 0}):
@@ -258,7 +279,7 @@ class StatusDiscoveryTests(StaffTestCase):
         started = datetime(2026, 12, 6, tzinfo=timezone.utc)
         for family in ("claude", "codex"):
             with self.subTest(family=family, test_role=True):
-                row = fixture_member("producer", name=f"{prefix}-{family}")
+                row = fixture_member("test_producer", name=f"{prefix}-{family}")
                 with (mock.patch.object(os, "getppid", return_value=200),
                       mock.patch.object(session_records, "process_start", return_value="1234"),
                       mock.patch.object(pane_record, "process_arguments", return_value=[family]),
@@ -292,7 +313,7 @@ class StatusDiscoveryTests(StaffTestCase):
 
     def test_session_update_accepts_a_producer_that_awaits_legacy_removal(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-1"
-        producer = fixture_member("producer", name=f"{prefix}-producer")
+        producer = fixture_member("test_producer", name=f"{prefix}-producer")
         retired = replace(producer, retirement=staff.RetiredProducer("fixture"))
         _ = self.write_document({"schema": 2, "rows": [retired.to_json()]})
         replacement = staff.native_id(fixture_runtime_id(f"{prefix}-successor"))
@@ -532,7 +553,11 @@ class StatusDiscoveryTests(StaffTestCase):
             return {"process_info": {"shell_pid": pid, "foreground_process_group_id": pid,
                                      "foreground_processes": [{"pid": pid, "argv": [program]}]}}
 
-        with (mock.patch.object(herdr, "live_sessions", return_value=[{"name": "agents"}]),
+        proc = self.root / "proc"
+        foreground_test_support.write_argv(proc, 910001, ["claude"])
+        foreground_test_support.write_argv(proc, 910002, ["zsh"])
+        with (mock.patch.dict(os.environ, {"HERDR_PROC": str(proc)}),
+              mock.patch.object(herdr, "live_sessions", return_value=[{"name": "agents"}]),
               mock.patch.object(herdr.Herdr, "listed", return_value=[{"pane_id": "w1:p1"}, {"pane_id": "w2:p1"}]),
               mock.patch.object(herdr.Herdr, "result", side_effect=read),
               mock.patch.object(process_table, "snapshot", return_value={
@@ -579,14 +604,15 @@ class StatusDiscoveryTests(StaffTestCase):
         self.assertEqual(unreadable.checked_unit("show", row.name), labels.UnknownUnit("pane list unreadable"))
 
         prefix = f"i1716-{uuid4().hex[:8]}-1"
-        parent = fixture_member("showrunner", name=f"{prefix}-show")
-        unit = fixture_member("unit", name=f"{prefix}-unit", parent=parent.id)
+        parent = fixture_member("test_showrunner", name=f"{prefix}-show")
+        unit = fixture_member("test_unit", name=f"{prefix}-unit", parent=parent.id)
         _ = staff.publish_owner(unit, unit.current_session, "codex", remote.local_machine(),
                                 started_at=datetime.now(timezone.utc))
         membership = staff.snapshot()
         owner = staff.resolve_owner(membership, unit.id)
         assert isinstance(owner, staff.StaffOwner)
-        recorded = labels.group_labeled_sessions((), record=membership, sources=labels.MemberSources(()))
+        recorded = labels.retained_session_labels((), unit, parent.name, record=membership,
+                                                 sources=labels.MemberSources(()))
         self.assertEqual(recorded.checked_unit(parent.name, unit.name), labels.ProvedAbsentOwner(owner=owner))
         unreadable = replace(recorded, unreadable_pane_lists=(labels.UnreadablePaneList("agents", "pane list unreadable"),))
         self.assertEqual(unreadable.checked_unit(parent.name, unit.name), labels.UnknownUnit("pane list unreadable"))
@@ -761,7 +787,8 @@ class StatusDiscoveryTests(StaffTestCase):
             with self.subTest(reason=str(failure), start=type(start).__name__, has_holder=has_holder):
                 holders = [holder] if has_holder else []
                 starts = {foreground_pid: start, holder_pid: process_start.Gone()}
-                with (mock.patch.object(herdr, "live_sessions", return_value=[{"name": place.session}]),
+                with (foreground_test_support.process_table(self.root / "proc", info),
+                      mock.patch.object(herdr, "live_sessions", return_value=[{"name": place.session}]),
                       mock.patch.object(herdr.Herdr, "listed", return_value=[{"pane_id": place.pane}]),
                       mock.patch.object(herdr.Herdr, "result", return_value={"process_info": info}),
                       mock.patch.object(herdr, "herdr_processes", return_value=holders),

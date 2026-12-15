@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
-from typing import Literal, TypeVar, cast
+from typing import TYPE_CHECKING, Literal, TypeVar, cast
 from collections.abc import Callable
 import json
 from zoneinfo import ZoneInfo
@@ -12,6 +12,8 @@ from zoneinfo import ZoneInfo
 from scripts.aws_target import machines
 from scripts.lib import conf
 from scripts.build_targets import target_config
+if TYPE_CHECKING:
+    from scripts.production import staff
 
 
 @dataclass(frozen=True)
@@ -183,8 +185,8 @@ class SpendingSettings:
     cost_explorer_lookback_days: int
     cost_explorer_watch_days: int
     cost_explorer_unchanged_reads: int
-    cost_explorer_change_recipient: str
-    notification_recipient: str
+    cost_explorer_change_recipient: staff.Duty
+    notification_recipient: staff.Duty
     notification_timeout_s: int
     notification_retry_s: int
     cost_explorer_tag_key: str
@@ -277,14 +279,17 @@ def read_settings(path: Path | conf.ConfigRead) -> SpendingSettings:
     if watch_days < lookback_days:
         raise SpendingConfigurationUnavailable(
             'cost_explorer_watch_days must be at least cost_explorer_lookback_days', tuple(limits))
-    cost_explorer_change_recipient = live_text('cost_explorer_change_recipient').strip()
-    if not cost_explorer_change_recipient or cost_explorer_change_recipient.casefold() == 'user':
-        raise SpendingConfigurationUnavailable('cost_explorer_change_recipient must name a session', tuple(limits))
+    from scripts.production import duty_alert
+    try:
+        cost_duty = duty_alert.parse("cost_explorer_change_recipient", live_text("cost_explorer_change_recipient"))
+        notice_duty = duty_alert.parse("notification_recipient", live_text("notification_recipient"))
+    except conf.Unusable as error:
+        raise SpendingConfigurationUnavailable(str(error), tuple(limits)) from error
     return SpendingSettings(daily, monthly, fallback, max(fixed, sum((cost for _, cost in components), Decimal(0))),
                             components, zone, seconds("price_refresh_seconds"), seconds("price_max_age_seconds"),
                             seconds("observation_max_age_seconds"), seconds("cost_explorer_interval_seconds"),
-                            explorer, lookback_days, watch_days, unchanged_reads, cost_explorer_change_recipient,
-                            live_text("notification_recipient"), seconds("notification_timeout_s"),
+                            explorer, lookback_days, watch_days, unchanged_reads, cost_duty,
+                            notice_duty, seconds("notification_timeout_s"),
                             seconds("notification_retry_s"), live_text("cost_explorer_tag_key"),
                             live_text("cost_explorer_tag_value"), tuple(limits), seconds('box_minimum_seconds'),
                             live_text('instance_type'), spot_bid, daily_reads)

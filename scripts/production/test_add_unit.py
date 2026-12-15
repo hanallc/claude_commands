@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from scripts.berth import work_name
 from scripts.production.staff_test_support import (
     ClaudeBackendFixture, StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_runtime_id, unit_membership,
 )
 
 from scripts.lib import build_folders, names
+from scripts.lib.groups_file_test_support import fixture_groups_file
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.test_names import fixture_names
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
@@ -30,6 +32,7 @@ from uuid import UUID
 from unittest.mock import call, patch
 from zoneinfo import ZoneInfo
 
+from scripts.accounts import accounts, role_map
 from scripts.agents import member_launch
 from scripts.production import add_unit
 from scripts.production.cli_fixture import invoke_cli
@@ -62,7 +65,7 @@ def setUpModule() -> None:
 
 
 from scripts.production import staff, unit_config
-from scripts.production.production_doc import Production, read_production
+from scripts.production.production_doc import Production, Refusal, read_production
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 class NativeClaudeUnitTests(StaffTestCase):
@@ -291,8 +294,51 @@ class NativeClaudeUnitTests(StaffTestCase):
 
 @final
 class AddUnitLaunchTests(AddUnitTestCase):
+    def test_pilot_profile_rechecks_the_stored_unit_kind_before_clearing_an_intent(self) -> None:
+        pilot = prepare_pilot_launch(self)
+        with patch.dict(os.environ, self.env):
+            initial = staff.authority_snapshot()
+        identity = staff.native_id(fixture_runtime_id(pilot.name))
+        enrolled = staff.StaffRow(identity, "unit", pilot.name, staff.ReportsTo(pilot.parent.id),
+                                  current_session=identity, unit_type=staff.UnitDetails("direct"))
+        authority = staff.StaffSnapshot((*initial.rows, enrolled))
+        with (patch.object(staff, "initial_snapshot", return_value=initial),
+              patch.object(staff, "authority_snapshot", return_value=authority),
+              patch.object(add_unit, "_clear_retired_pilot_intent") as clear,
+              patch.object(add_unit, "_clear_unit_intent") as drop):
+            refused = pilot_cli(self, pilot.name, "--standby", "--account", "codex2")
+            arguments = ["--production", pilot.parent.name, pilot.name, "--drop-launch-intent"]
+            refused_drop = invoke_cli(add_unit, lambda: add_unit.main(arguments), arguments, self.env, self.checkout,
+                                      production_state=True)
+        self.assertEqual(refused.returncode, 2, refused.stderr)
+        self.assertIn("--profile requires a test unit", refused.stderr)
+        clear.assert_not_called()
+        self.assertEqual(refused_drop.returncode, 2, refused_drop.stderr)
+        self.assertIn("--drop-launch-intent requires a test unit", refused_drop.stderr)
+        drop.assert_not_called()
+
+    def test_new_test_unit_selects_the_test_account_before_pilot_validation(self) -> None:
+        pilot = prepare_pilot_launch(self)
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(), "codex2")
+        selected = accounts.SelectableCodexAccount(self.root / ".codex9", "test@example.invalid", "codex9")
+        with (patch.object(accounts, "read_authoritative_role_map", return_value=routes) as read,
+              patch.object(accounts, "check_codex_target", return_value=selected) as check,
+              patch.object(accounts, "check", return_value=[]),
+              patch.object(add_unit, "check_pilot_codex_account", side_effect=Refusal("fixture validation")) as validate):
+            refused = pilot_cli(self, pilot.name, "--standby")
+            self.assertIn("missing codex test account", refused.stderr)
+            check.assert_not_called()
+            validate.assert_not_called()
+            read.return_value = role_map.RoleMap(routes.groups, routes.workers, test=role_map.TestAccounts(codex="codex9"))
+            requested = pilot_cli(self, pilot.name, "--standby", "--account", "codex9")
+            self.assertIn("fixture validation", requested.stderr)
+            self.assertEqual(check.call_args.args[0], "codex9")
+            self.assertEqual(validate.call_args.args[0], selected)
+        self.assertEqual(self.herdr_calls(), [])
+
     def test_pilot_profile_refuses_conflicts_and_leaves_ordinary_launch_available(self) -> None:
         pilot = prepare_pilot_launch(self)
+        self.set_test_accounts()
         occupied = pilot.name + "-occupied"
         member = fixture_member("unit", name=occupied, parent=pilot.parent.id)
         override = pilot.name + "-override"
@@ -318,6 +364,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
                 self.assertFalse(self.unit_tree(name).exists())
         self.assertEqual(staff.by_id(member.id), member)
         self.assertEqual(self.herdr_calls(), [])
+        self.production_name = "build-followups"
         for name in ("fixture-control", "pilot-assignment"):
             with self.subTest(name=name):
                 self.prepare_herdr_launch(name, "--standby")
@@ -333,6 +380,28 @@ class AddUnitLaunchTests(AddUnitTestCase):
     def setUp(self) -> None:
         super().setUp()
         self.configure_main_checkout(self.checkout)
+
+    def set_test_accounts(self) -> None:
+        path = fixture_groups_file(Path(self.env["HOME"]))
+        groups = cast(dict[str, object], json.loads(path.read_text()))
+        groups["test"] = {"claude": "claude2", "codex": "codex2"}
+        _ = path.write_text(json.dumps(groups))
+
+    def test_set_test_accounts_uses_the_fixture_home(self) -> None:
+        fixture_path = Path(self.env["HOME"]) / ".local/state/accounts/groups.json"
+        other_home = self.root / "other-home"
+        other_path = other_home / ".local/state/accounts/groups.json"
+        other_path.parent.mkdir(parents=True)
+        _ = other_path.write_text("{}")
+        with patch.object(Path, "home", return_value=other_home):
+            self.set_test_accounts()
+            with self.assertRaisesRegex(KeyError, "HOME"):
+                AddUnitLaunchTests().set_test_accounts()
+        groups = cast(dict[str, object], json.loads(fixture_path.read_text()))
+        self.assertEqual(groups, {
+            "units": "claude2", "showrunners": "claude2", "test": {"claude": "claude2", "codex": "codex2"},
+        })
+        self.assertEqual(other_path.read_text(), "{}")
 
     def configure_main_checkout(self, checkout: Path) -> None:
         write_main_checkout_fixture(Path(self.env["CONF_DIR"]), "origin", checkout)
@@ -552,6 +621,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
             _ = (run / recorder_state.STATE_FILENAME).write_text(json.dumps({
                 "owner_staff_id": row.id, "open_phases": [{"id": "1", "status": "active"}]}))
             _ = phase_reservation.enroll(phase, "1", "board_ready")
+            _ = (phase / work_name.WORK_NAME_FILE).write_text(work_name.legacy_work_name(row.current_session, "1"))
             _ = (phase / phase_reservation.FILES_FILE).write_text("docs/plans/given.md\n")
             with (patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": row.current_session, "CODEX_THREAD_ID": ""}),
                   redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
@@ -560,7 +630,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
 
         self.assertEqual(code, 0, errors.getvalue())
         self.assertIn("Active, reservation r1", output.getvalue())
-        self.assertEqual(calls.read_text().splitlines(), [str(worktree), row.current_session + ".phase-1",
+        self.assertEqual(calls.read_text().splitlines(), [str(worktree), work_name.legacy_work_name(row.current_session, "1"),
                                                        "check", "docs/plans/given.md", "--json"])
         self.assertEqual(phase_reservation.read_state(phase), {
             "kind": phase_reservation.ACTIVE, "active_phase_reservation": {**facts, "phase": "1"}})
@@ -741,18 +811,33 @@ class AddUnitLaunchTests(AddUnitTestCase):
         old_doc = self.staff.production("old", "alpha", workspace="original")
         original = fixture_member("showrunner", name="original", doc=staff.LiveDoc("natedev", old_doc))
         old = fixture_member("unit", name="alpha", parent=original.id)
+        prefixed = staff.rename(fixture_member("unit", name="beta", parent=original.id).id, "i1716-beta")
         before = self.staff.staff_file.read_bytes()
         document = old_doc.read_bytes()
-        for attempt in range(2):
-            with self.subTest(attempt=attempt):
-                result = self.cli("alpha", "--plan", "docs/plans/given.md")
+        for row in (old, prefixed):
+            with self.subTest(name=row.name):
+                result = self.cli(row.name, "--plan", "docs/plans/given.md")
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                 self.assertEqual(result.stderr,
-                    "add_unit: alpha is under original; to move it, run: staff.py move original/alpha build-followups\n")
-                self.assertEqual(staff.by_id(old.id), old)
+                    f"add_unit: {row.name} is under original; to move it, run: "
+                    + f"staff.py move original/{row.name} build-followups\n")
+                self.assertEqual(staff.by_id(row.id), row)
                 self.assertEqual(self.staff.staff_file.read_bytes(), before)
                 self.assertEqual(old_doc.read_bytes(), document)
         self.assertEqual(self.herdr_calls(), [])
+
+    def test_live_unit_admission_allows_a_test_unit_with_the_same_name(self) -> None:
+        test_parent = fixture_member("test_showrunner", name="fixture-test-production")
+        test_unit = fixture_member("test_unit", name="fixture-test-unit", parent=test_parent.id)
+        renamed = staff.rename(test_unit.id, "alpha")
+
+        _ = self.successful("alpha", "--plan", "docs/plans/given.md")
+
+        record = staff.snapshot()
+        owner = staff.showrunner_owner(self.production_name, record)
+        [live] = record.find(kind="unit", parent=owner.id)
+        self.assertEqual(live.name, "alpha")
+        self.assertEqual(record.by_id(test_unit.id), renamed)
 
     def test_reserved_unit_names_stop_before_admission(self) -> None:
         before = self.staff.staff_file.read_bytes()
@@ -1171,6 +1256,8 @@ class AddUnitLaunchTests(AddUnitTestCase):
         for name, named in (("alpha", False), ("i1716-00e4a339-5-ordinary", True)):
             with self.subTest(named_sibling=named):
                 if named:
+                    self.use_test_production()
+                    self.set_test_accounts()
                     _ = write_registry(self.agent_config, {
                         "production.claude": {"director": "opus:xhigh"},
                         "roles": {"unit.i1716-00e4a339-5-sibling.model": "codex:gpt-test:high"},
@@ -1181,7 +1268,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
                 self.assertNotIn("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE", self.pane_environment())
                 self.assertNotIn(member_launch.UNIT_LAUNCH_INTENT_ENV, self.pane_environment())
                 with patch.dict(os.environ, self.env):
-                    row = next(row for row in staff.find(kind="unit") if row.name == name)
+                    row = next(row for row in staff.find(kind="test_unit" if named else "unit") if row.name == name)
                 self.assertEqual(row.code_mode, staff.NoCodeMode())
                 self.assertIsInstance(row.ownership, staff.LegacyOwnership)
 
@@ -1318,6 +1405,8 @@ class AddUnitLaunchTests(AddUnitTestCase):
 
     def test_a_bound_claude_unit_requires_the_bridge_before_staff_admission(self) -> None:
         name = "i1716-00e4a339-5-bridge"
+        self.use_test_production()
+        self.set_test_accounts()
         _ = write_registry(self.agent_config, {"roles": {f"unit.{name}.model": "claude:opus:high"}})
         (self.state / "ready").unlink()
         before = self.staff.staff_file.read_bytes()

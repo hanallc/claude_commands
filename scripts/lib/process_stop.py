@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import select
+import shutil
 import signal
 import subprocess
 import sys
@@ -94,6 +95,20 @@ def supported() -> bool:
     return sys.platform == "linux" and hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")
 
 
+def user_scope_available(environment: Mapping[str, str] = os.environ) -> bool:
+    """The user manager can start a scope: Linux, systemd-run and the manager's private socket."""
+    runtime = environment.get("XDG_RUNTIME_DIR", "")
+    return (supported() and environment.get("BUILDLOG_SCOPE", "1") != "0" and bool(runtime)
+            and Path(runtime, "systemd", "private").is_socket() and shutil.which("systemd-run") is not None)
+
+
+def own_scope_prefix() -> list[str]:
+    """Start a command in a new user scope, outside the caller's cgroup and its memory limit; [] with no scope."""
+    if not user_scope_available():
+        return []
+    return ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--expand-environment=no", "--"]
+
+
 def _require_live(process: ProcessLifetime) -> None:
     if process_start.proc_table_start(process.pid, PROC) != process_start.Started(process.start):
         raise ProcessLookupError(f"the lifetime of pid {process.pid} changed")
@@ -135,6 +150,11 @@ def _cgroup_path(pid: int) -> Path:
         if line.startswith(b"0::"):
             return Path(os.fsdecode(line[3:]))
     raise FileNotFoundError("the process has no cgroup v2 entry")
+
+
+def cgroup_path(pid: int) -> Path:
+    """Read the cgroup v2 path for a process."""
+    return _cgroup_path(pid)
 
 
 def _directory_identity(unit: str, path: Path, directory: int) -> RunSliceIdentity:
@@ -290,7 +310,7 @@ class GateController:
         slice_name = os.environ.get(DETACHED_SLICE_ENV, "")
         if slice_name:
             if not any(parent.name == slice_name and _is_run_slice_path(parent)
-                       for parent in _cgroup_path(os.getpid()).parents):
+                       for parent in cgroup_path(os.getpid()).parents):
                 raise GateControllerStopFailed(f"{unit}: the caller is outside its run slice")
         controller = cls(unit, timeout, folder / (uuid4().hex + ".controller"), folder, slice_name)
         atomic_file.write_text_atomic(controller.record, json.dumps({
@@ -390,13 +410,25 @@ class GateController:
                         print(f"Gate controller stop failed. {error}", file=sys.stderr, flush=True)
                         raise interrupted from error
                 raise
-            with cancellation.defer_cleanup_signals():
-                invocation = _saved_invocation(controller.record.with_suffix(".started"))
-                if controller._has_receipt(invocation):
-                    controller._forget()
-                else:
-                    controller._stop_locked()
+            controller._finish_locked()
             return status
+
+    @classmethod
+    def resume(cls, record: Path) -> None:
+        """Finish a submission whose gate waited in wait.sh, under the same lock as a stop."""
+        controller = cls.read(record)
+        with file_lock.exclusive(gate_controller_lock(controller.folder), wait=False) as access:
+            if access is file_lock.LockResult.BUSY:
+                raise GateControllerBusy(f"{controller.unit}: the controller submission is busy")
+            controller._finish_locked()
+
+    def _finish_locked(self) -> None:
+        with cancellation.defer_cleanup_signals():
+            invocation = _saved_invocation(self.record.with_suffix(".started"))
+            if self._has_receipt(invocation):
+                self._forget()
+            else:
+                self._stop_locked()
 
     def stop(self, *, wait_for_submission: bool = False) -> None:
         """Stop the recorded invocation while submissions are excluded.
@@ -456,7 +488,7 @@ class GateController:
         except (OSError, subprocess.SubprocessError) as error:
             raise GateControllerStopFailed(f"{self.unit}: {error}") from error
         raise GateControllerCleanupUnconfirmed(
-            f"{self.unit}: AWS cleanup is not confirmed. No cleanup receipt for {invocation}.")
+            "No cleanup receipt: the cleanup did not finish. Its cause is in the cleanup log: " + f"{self.unit}.")
 
 
 def start_gate_controller() -> bool:
@@ -474,12 +506,19 @@ def start_gate_controller() -> bool:
     return (saved or _saved_invocation(started) == invocation) and not fence.exists() and record.is_file()
 
 
-def record_gate_controller_cleanup() -> None:
+def _gate_controller_invocation() -> tuple[Path, str] | None:
     value = os.environ.get(GATE_CONTROLLER_ENV)
     if value and (record := Path(value)).is_file():
         invocation = os.environ.get("INVOCATION_ID", "")
         if not _INVOCATION_ID.fullmatch(invocation):
             raise OSError("ExecStopPost has no invocation ID")
+        return record, invocation
+    return None
+
+
+def record_gate_controller_cleanup() -> None:
+    if saved := _gate_controller_invocation():
+        record, invocation = saved
         atomic_file.write_text_atomic(record.with_suffix(".clean"), invocation + "\n", new_file_mode=0o600)
 
 
@@ -527,7 +566,7 @@ def command_slice(pid: int, scope: ScopeUnit) -> RunSliceIdentity:
     """Identify the run slice while the launcher is in its command scope."""
     if sys.platform != "linux":
         raise SliceStopFailed("run slices require Linux")
-    path = _cgroup_path(pid)
+    path = cgroup_path(pid)
     if (path.name != scope.unit or path.suffix != ".scope" or path.parent.name != scope.slice
             or not _is_run_slice_path(path.parent)):
         raise ValueError("the command did not enter its dedicated slice")
@@ -719,7 +758,7 @@ def _cgroup_processes(directory: int) -> set[ProcessLifetime]:
 
 def _in_slice(process: ProcessLifetime, scope: RunSliceIdentity) -> bool:
     with suppress(FileNotFoundError, ProcessLookupError):
-        path = _cgroup_path(process.pid)
+        path = cgroup_path(process.pid)
         return path.is_relative_to(scope["path"])
     return False
 

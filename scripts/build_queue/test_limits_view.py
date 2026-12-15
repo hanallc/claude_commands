@@ -490,6 +490,50 @@ class BuildLimitsTests(unittest.TestCase):
                     metric = next(metric for metric in shown.aws.shared if metric.label == "cloud")
                     self.assertEqual((metric.limit, metric.qualifier), (count, qualifier))
 
+    def test_mac_lanes_are_editable_down_to_zero(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {"CONF_DIR": directory}):
+            _ = write_config_fixture(Path(directory) / "build_targets.conf",
+                "enabled.mac=on\n# whole: 0..1\nlanes.mac.bevy_brp=1\n# whole: 0..1\nlanes.mac.hana=0\n"
+                + "enabled.mac-linux=on\n# whole: 0..1\nlanes.mac-linux.claude_commands=1\n")
+            settings = limits_view.lane_settings(conf.read("build_targets"))
+            _ = write_config_fixture(Path(directory) / "build_targets.conf",
+                "enabled.mac=on\n# whole: 0..1\nlanes.mac.bevy_brp=1\n"
+                + "enabled.mac-linux=off\n# whole: 0..1\nlanes.mac-linux.claude_commands=1\n")
+            guest_off = limits_view.lane_settings(conf.read("build_targets"))
+        self.assertEqual(settings["mac"]["bevy_brp"], limits_view.LaneSetting("lanes.mac.bevy_brp", "1", "0", "1"))
+        self.assertEqual(settings["mac"]["hana"], limits_view.LaneSetting("lanes.mac.hana", "0", "0", "1"))
+        self.assertEqual(settings["mac_linux"]["claude_commands"],
+                         limits_view.LaneSetting("lanes.mac-linux.claude_commands", "1", "0", "1"))
+        self.assertEqual(guest_off["mac_linux"], {})
+        self.assertIn("bevy_brp", guest_off["mac"])
+
+    def test_disabled_mac_shows_its_stored_quota_and_refuses_placement(self) -> None:
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(directory)}))
+        _ = (directory / "build_targets.conf").write_text("enabled.mac=off\nlanes.mac.hana=1\n")
+        registry = conf.read("build_targets")
+        snapshot = targets.TargetSnapshot(target_config.SshTarget("mac", "macos", directory / "mac.conf"),
+                                          (targets.Free(),), (), eligibility.NO_BACKOFF)
+        table = limits_view.lane_table_settings(registry)
+        saved = limits_view.Background(frozenset({"hana"}), limits_view.Metric("money", None, None))
+        shown = limits_view.build_limits(head_reading(), (snapshot,), (), {}, {}, saved, UTC,
+            mac=limits_view.read_mac(snapshot), settings=table.edits, table_settings=table)
+        row, = shown.repositories
+
+        self.assertEqual(eligibility.mac_step_eligibility(registry, directory, "hana", "nextest"),
+                         eligibility.IneligibleMacStep("off"))
+        self.assertEqual(row.mac.limit, 1)
+        html = test_memory_hover.MemoryHoverTests().page_expression("""(() => {
+            renderBuildLimits(data.build_limits);
+            return $('build-limits-content').innerHTML;
+        })()""", {"build_limits": snapshot_codec.snapshot_value(shown)}, limits=True)
+        assert isinstance(html, str)
+        cell = ElementTree.fromstring(f"<root>{html}</root>").find(".//td[@data-tip='limit:cell:mac:hana']")
+        assert cell is not None
+        self.assertEqual(cell.get("class"), "build-limit-target-off")
+        self.assertEqual(cell.findtext(".//span[@class='build-limit-value']"), "1")
+        self.assertEqual(len(cell.findall(".//button[@disabled]")), 2)
+
     def test_aws_parent_closures_override_configured_and_saved_values(self) -> None:
         with (tempfile.TemporaryDirectory() as directory,
               mock.patch.dict(os.environ, {"CONF_DIR": directory, "BUILD_TARGETS_STATE_DIR": directory})):

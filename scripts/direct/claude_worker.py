@@ -17,13 +17,12 @@ from io import TextIOWrapper
 from pathlib import Path
 from typing import cast
 
-from scripts.accounts import accounts
+from scripts.accounts import accounts, moves
 from scripts.agents import member_launch, worker_lifecycle
 from scripts.lib import agent_program, conf, models_registry, nix_env, session_folder
 from scripts.lib.transcripts import open_transcript
 from scripts.message import send_result, session_send, sessions
 from scripts.production import staff, worker_admission
-from scripts.production.development_roles import is_test_role
 from scripts.usage import agents_log
 
 
@@ -51,6 +50,7 @@ class PreparedClaudeLaunch:
     loaded: nix_env.Loaded | nix_env.NoEnvrc
     compact_window: tuple[str, ...]
     role: staff.KnownWorkerRole | staff.WorkerRoleUnknown = field(default_factory=staff.WorkerRoleUnknown)
+    test_role: bool = False
 
 
 class ClaudeLaunchPreparation(Enum):
@@ -152,7 +152,8 @@ def _banner_identity(banner: str) -> str:
 
 
 def _prepare_launch(turn: ClaudeTurn, environment: dict[str, str], *,
-                    member: staff.StaffRow | staff.StaffId | member_launch.LaunchWithoutStaff = member_launch.LAUNCH_WITHOUT_STAFF,
+                    member: staff.StaffRow | staff.StaffId | member_launch.LaunchWithoutStaff,
+                    kind: member_launch.WorkerStaffKind,
                     ) -> PreparedClaudeLaunch:
     role: staff.KnownWorkerRole | staff.WorkerRoleUnknown = staff.WorkerRoleUnknown()
     if turn.role in staff.WORKER_ROLES:
@@ -164,18 +165,22 @@ def _prepare_launch(turn: ClaudeTurn, environment: dict[str, str], *,
     configuration: models_registry.LaunchModelConfiguration | models_registry.FreshLaunchConfiguration = (
         models_registry.FRESH_LAUNCH_CONFIGURATION)
     try:
+        test_role = kind == "test_worker"
         if isinstance(role, staff.KnownWorkerRole):
             configuration = models_registry.launch_snapshot(environment)
-            if isinstance(member, str) and is_test_role(turn.name):
-                row = staff.local_snapshot().by_id(member)
-                if row is not None and is_test_role(row.name):
-                    member = row
-            configured = member_launch.worker_launch(role.value, "claude", member=member, configuration=configuration)
-            account = accounts.prepare_claude_launch(configured.account.label, resume=False)
+            configured = member_launch.worker_launch(role.value, "claude", member=member, name=turn.name, kind=kind,
+                                                     configuration=configuration)
+            label = configured.account.label
+            model = configured.model
+        elif test_role:
+            label = moves.test_member_account("showrunners").label
+        else:
+            label = ""
+        if label:
+            account = accounts.prepare_claude_launch(label, resume=False)
             for key in account.remove:
                 _ = environment.pop(key, None)
             environment.update(account.variables)
-            model = configured.model
         else:
             selected = accounts.account_for_unscoped_launch(environment, workers=turn.workers)
             if isinstance(selected, accounts.NamedAccount):
@@ -202,25 +207,49 @@ def _prepare_launch(turn: ClaudeTurn, environment: dict[str, str], *,
         model = turn.model
     if model and not isinstance(configuration, models_registry.UnreadableLaunchModelConfiguration):
         model = models_registry.claude_model(model, configuration.environment(loaded.env))
-    window = models_registry.compact_window_arguments("worker", configuration=configuration)
-    return PreparedClaudeLaunch(model, environment, loaded, tuple(window), role)
+    window = models_registry.compact_window_arguments(
+        "worker", configuration=configuration, instance=turn.staff_id,
+        worker_kind=role.value if isinstance(role, staff.KnownWorkerRole) else "")
+    return PreparedClaudeLaunch(model, environment, loaded, tuple(window), role, test_role)
 
 
-def prepare_launch(turn: ClaudeTurn) -> PreparedClaudeLaunch | NotDelivered:
+def prepare_launch(turn: ClaudeTurn, *, member: staff.StaffRow | None = None) -> PreparedClaudeLaunch | NotDelivered:
     """Read the launch configuration before assign writes its records."""
     with _environment(turn) as environment:
         try:
-            member = staff.StaffId(turn.staff_id) if turn.staff_id else member_launch.LAUNCH_WITHOUT_STAFF
-            return _prepare_launch(turn, environment, member=member)
+            name = turn.name
+            if member is None:
+                allowed = worker_admission.admit(turn.name, turn.run, reference=turn.staff_id)
+                name = allowed.name
+                if isinstance(allowed.slot, worker_admission.ExistingWorkerSlot):
+                    member = allowed.slot.row
+            kind = _worker_kind(member.kind if member is not None else staff.admission_kind("worker", name))
+            owner: staff.StaffRow | staff.StaffId | member_launch.LaunchWithoutStaff = member_launch.LAUNCH_WITHOUT_STAFF
+            if member is not None:
+                owner = member if kind == "test_worker" else member.id
+            return _prepare_launch(turn, environment, member=owner, kind=kind)
+        except worker_admission.AdmissionRefused as error:
+            print(f"ERROR: {error}", file=sys.stderr)
+            return NotDelivered(1)
         except _LaunchFailed as error:
             return NotDelivered(error.code)
 
 
+def _worker_kind(kind: staff.Kind) -> member_launch.WorkerStaffKind:
+    if kind not in ("worker", "test_worker"):
+        raise worker_admission.AdmissionRefused("the admitted row is not a worker")
+    return kind
+
+
 def _start(turn: ClaudeTurn, binary: str, environment: dict[str, str],
            member: session_folder.Member | NewWorkerFolderOwner,
-           launch: PreparedClaudeLaunch | ClaudeLaunchPreparation) -> BackgroundClaudeStart:
+           launch: PreparedClaudeLaunch | ClaudeLaunchPreparation, *,
+           kind: member_launch.WorkerStaffKind,
+           ) -> BackgroundClaudeStart:
     staff_id = staff.StaffId(member.id) if isinstance(member, session_folder.Member) else member_launch.LAUNCH_WITHOUT_STAFF
-    prepared = _prepare_launch(turn, environment, member=staff_id) if isinstance(launch, ClaudeLaunchPreparation) else launch
+    if isinstance(launch, ClaudeLaunchPreparation) or launch.test_role != (kind == "test_worker"):
+        launch = _prepare_launch(turn, environment, member=staff_id, kind=kind)
+    prepared = launch
     environment.update(prepared.environment)
     loaded = prepared.loaded
     settings = {name: value for name, value in loaded.env.items()
@@ -229,7 +258,7 @@ def _start(turn: ClaudeTurn, binary: str, environment: dict[str, str],
     settings.update({name: "" for name in environment if name not in loaded.env and name != "CONF_DIR"})
     settings.update({name: environment.get(name, "") for name in
                      ("UNIT_RUN_DIR", "UNIT_TEAM_ROLE", "MODELS_CONFIG_FILE")})
-    if isinstance(prepared.role, staff.KnownWorkerRole):
+    if isinstance(prepared.role, staff.KnownWorkerRole) or prepared.test_role:
         for name in accounts.ACCOUNT_LAUNCH_VARIABLES:
             _ = settings.pop(name, None)
     else:
@@ -268,7 +297,7 @@ def _start(turn: ClaudeTurn, binary: str, environment: dict[str, str],
                 _ = start_env.pop("NIX_ENV_ENVRC", None)
             if isinstance(staff_id, str):
                 start_env["STAFF_ID"] = staff_id
-            command = accounts.prepared_worker_exec_command(prepared.role, binary, arguments)
+            command = accounts.prepared_worker_exec_command(prepared.role, binary, arguments, kind=kind)
             process = subprocess.Popen(command, cwd=turn.cwd, env=start_env,
                                        stdout=output, stderr=subprocess.STDOUT)
             try:
@@ -344,7 +373,8 @@ def _deliver(turn: ClaudeTurn, native_id: str, environment: Mapping[str, str]) -
             print("agents_log: " + " ".join(str(error).splitlines()), file=sys.stderr)
     script = environment.get("CLAUDE_WORKER_SEND_SCRIPT") or str(session_send.SEND_SCRIPT)
     result = subprocess.run(session_send.send_argv("--to", f"session:{native_id}", "--from", "launcher",
-                             "--file", str(turn.prompt), send_script=Path(script), python_interpreter=session_send.PYTHON_LAUNCHER),
+                             "--file", str(turn.prompt), send_script=Path(script), python_interpreter=session_send.PYTHON_LAUNCHER,
+                             urgent=False),
                             env=environment, text=True, stdout=subprocess.PIPE, check=False)
     if result.returncode:
         raise _LaunchFailed(2)
@@ -369,6 +399,8 @@ def open_worker(turn: ClaudeTurn, *,
             member = (session_folder.Member(str(allowed.slot.row.id), turn.name)
                       if isinstance(allowed.slot, worker_admission.ExistingWorkerSlot)
                       else NewWorkerFolderOwner.PENDING_ADMISSION)
+            kind = _worker_kind(allowed.slot.row.kind if isinstance(allowed.slot, worker_admission.ExistingWorkerSlot)
+                                else staff.admission_kind("worker", allowed.name))
             request = worker_admission.assignment_id(turn.prompt)
             register_seconds = conf.read("direct").whole("claude_worker_register_wait_secs")
 
@@ -382,7 +414,7 @@ def open_worker(turn: ClaudeTurn, *,
                 if (not starting.role and isinstance(allowed.slot, worker_admission.ExistingWorkerSlot)
                         and isinstance(allowed.slot.row.role, staff.KnownWorkerRole)):
                     starting = replace(starting, role=allowed.slot.row.role.value)
-                started = _start(starting, binary, environment, member, launch)
+                started = _start(starting, binary, environment, member, launch, kind=kind)
                 created, pending = started.short_id, started.folder
                 return _registered(created, register_seconds)
 

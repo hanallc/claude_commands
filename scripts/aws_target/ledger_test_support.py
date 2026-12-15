@@ -1,7 +1,8 @@
 """Private configuration and fixed times for cost tests."""
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Generator, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 import json
 import os
@@ -24,6 +25,16 @@ from scripts.aws_target import ledger
 REAL_RUN = subprocess.run
 REAL_POPEN = subprocess.Popen
 FIXTURES = Path(__file__).with_name('fixtures')
+_START_LIMIT_NOTICE_DELIVERY = ledger.CostLedger.start_limit_notice_delivery
+_SEND_LIMIT_EVENT = ledger.send_limit_event
+
+
+def _deliver_limit_notices_now(book: ledger.CostLedger, settings_path: Path, now: float,
+                               notify: Callable[[ledger.LimitEvent], bool] | None = None,
+                               **_thread_options: bool) -> None:
+    if notify is _SEND_LIMIT_EVENT:
+        notify = None
+    book.deliver_limit_notices(settings_path, now, notify)
 
 
 def git_only(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
@@ -71,7 +82,8 @@ def account_fixture_path(home: Path) -> Path:
 def install_cost_settings(path: Path) -> None:
     """Install complete settings with exact, private test prices."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    _ = path.write_bytes((FIXTURES / 'aws_target.conf').read_bytes())
+    settings = (FIXTURES / 'aws_target.conf').read_text()
+    _ = path.write_text(settings + '\n# whole: 1..\nrefresh_interval_s=5\n# whole: 1..\nrefresh_timeout_s=45\n')
 
 
 def write_gate_config(path: Path) -> None:
@@ -99,8 +111,6 @@ def override_fixture_settings(path: Path, overrides: str) -> None:
         else:
             lines[current.line] = line
     _ = path.write_text('\n'.join(lines) + '\n')
-
-
 
 
 def install_aws_fixture_settings(folder: Path) -> None:
@@ -162,9 +172,10 @@ class AwsSettingsFixture(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        # A limit refusal sends its notice at once; the fixture keeps it instead of the real sender.
+        # Complete notice writes before the next test step or cleanup.
         self.limit_notices = []
         _ = self.enterContext(mock.patch.object(ledger, 'send_limit_event', side_effect=self.keep_limit_notice))
+        _ = self.enterContext(mock.patch.object(ledger.CostLedger, 'start_limit_notice_delivery', _deliver_limit_notices_now))
         # The fixture state lives in a temporary folder, so a sync to disk only costs time.
         _ = self.enterContext(fsync_skipped())
         self.settings = account_fixture_path(self.root)
@@ -188,6 +199,12 @@ class AwsSettingsFixture(unittest.TestCase):
     def keep_limit_notice(self, event: ledger.LimitEvent) -> bool:
         self.limit_notices.append(event)
         return True
+
+    @contextmanager
+    def background_limit_notices(self) -> Generator[None]:
+        """Use real background delivery in a test that controls the sender."""
+        with mock.patch.object(ledger.CostLedger, 'start_limit_notice_delivery', _START_LIMIT_NOTICE_DELIVERY):
+            yield
 
     def fixture_environment(self) -> dict[str, str]:
         return {"CONF_DIR": str(self.root)}

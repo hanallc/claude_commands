@@ -20,6 +20,7 @@ from unittest import mock
 
 from scripts.buildlog import cli, disk, filesystem, report
 from scripts.buildlog import store
+from scripts.lib import cargo_output
 from scripts.lint import sweep
 from scripts.buildlog import test_index
 from scripts.message.session_send_test_support import forbid_real_sender
@@ -509,7 +510,7 @@ class DiskTests(unittest.TestCase):
             return 1_000.0
 
         with (
-            mock.patch.object(sweep, "directory_blocks", side_effect=walk),
+            mock.patch.object(filesystem, "directory_blocks", side_effect=walk),
             mock.patch.object(time, "time", side_effect=now),
         ):
             result = disk.measure([("first", "first"), ("second", "second")], usage, None)
@@ -551,7 +552,7 @@ class DiskTests(unittest.TestCase):
                 mock.patch.object(disk, "read_floor", return_value=None),
                 mock.patch.object(disk, "read_snapshot", return_value=previous),
                 mock.patch.object(disk, "datetime", wraps=datetime, now=clock),
-                mock.patch.object(sweep, "directory_blocks", side_effect=walk),
+                mock.patch.object(filesystem, "directory_blocks", side_effect=walk),
                 mock.patch.object(filesystem, "filesystem_usage", side_effect=usage),
             ):
                 events.clear()
@@ -600,6 +601,24 @@ class DiskTests(unittest.TestCase):
         )
         self.assertEqual(previous.read_text(), "last good snapshot\n")
         measure.assert_not_called()
+
+    def test_cli_runs_the_floor_check_after_the_snapshot(self) -> None:
+        from scripts.lint import sweep
+
+        calls: list[str] = []
+
+        def write(snapshot: object) -> None:
+            del snapshot
+            calls.append("write")
+
+        with (
+            mock.patch.object(disk, "snapshot"),
+            mock.patch.object(disk, "write_snapshot", side_effect=write),
+            mock.patch.object(sweep, "check_floor", side_effect=lambda: calls.append("check")),
+            mock.patch.object(sweep, "start_low_disk_sweep", side_effect=lambda: calls.append("low disk") or False),
+        ):
+            self.assertEqual(cli.main(["disk"]), 0)
+        self.assertEqual(calls, ["write", "check", "low disk"])
 
     def test_snapshot_round_trip_in_suite_log(self) -> None:
         root = self.base()
@@ -876,9 +895,9 @@ class DiskTests(unittest.TestCase):
                 with (
                     self.subTest(age=elapsed, request_age=request_age),
                     mock.patch.object(disk, "mapped_output_paths", side_effect=AssertionError("unexpected walk")),
-                    mock.patch.object(sweep, "target_dirs", side_effect=AssertionError("unexpected walk")),
+                    mock.patch.object(cargo_output, "target_dirs", side_effect=AssertionError("unexpected walk")),
                     mock.patch.object(disk, "read_cargo_output_roots", side_effect=AssertionError("unexpected walk")),
-                    mock.patch.object(sweep, "directory_blocks", side_effect=AssertionError("unexpected walk")),
+                    mock.patch.object(filesystem, "directory_blocks", side_effect=AssertionError("unexpected walk")),
                     mock.patch.object(disk, "outside_directory_bytes", side_effect=AssertionError("unexpected walk")),
                     mock.patch.object(disk, "read_floor", return_value=42),
                     mock.patch.object(filesystem, "filesystem_usage", side_effect=capacity),

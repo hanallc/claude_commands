@@ -12,6 +12,7 @@ from scripts.build_queue import admission_protocol as wire, admission_service as
 from scripts.build_queue.admission_test_support import caller_admission
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.direct.verify_token_wait_test_support import VerifyTokenWaitFixture, VERIFY, BOARD
+from scripts.direct.verify_machine_pin_test_support import machine_pin
 from scripts.lib.process_supervisor import launch
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
@@ -75,8 +76,9 @@ class VerifyTokenMemoryHistoryTests(VerifyTokenWaitFixture):
         _ = self.enterContext(mock.patch.object(admission.server, "handle_request", side_effect=interrupt_first_placement))
         errors = self.root / "connection.err"
         with errors.open("wb") as stream:
-            process = self.enterContext(launch(["bash", str(VERIFY), "check", "sample", "--local", "connection wait fixture", "--no-cache"], cwd=self.root,
-                env={**self.environment, "UNIT_RUN_DIR": str(board), "UNIT_TEAM_ROLE": "impl"},
+            words, pin = machine_pin(("check", "sample", "--local", "connection wait fixture", "--no-cache"))
+            process = self.enterContext(launch(["bash", str(VERIFY), *words], cwd=self.root,
+                env={**self.environment, **pin, "UNIT_RUN_DIR": str(board), "UNIT_TEAM_ROLE": "impl"},
                 stdout=stream, stderr=subprocess.STDOUT))
         try:
             self.wait_for_output(errors, "build queue not reachable; trying for", process)
@@ -174,10 +176,10 @@ class VerifyTokenMemoryHistoryTests(VerifyTokenWaitFixture):
 observe_attempt_status() {
     if [[ "${FUNCNAME[1]:-}" == buildlog_exec && ! -e "$TEST_TOKEN_RELEASED" ]]; then
         : > "$TEST_TOKEN_RELEASED"
-        bash "$TEST_BOARD" release "$UNIT_RUN_DIR" impl cargo --pid $$ >/dev/null 2>&1
+        bash "$TEST_BOARD" release "$UNIT_RUN_DIR" impl cargo --pid "${TOKEN_OWNER_PID:-$$}" >/dev/null 2>&1
     fi
     if [[ "${FUNCNAME[1]:-}" == run_step_attempt && "$BASH_COMMAND" == 'buildlog_retry_unstarted_step "$@"' ]]; then
-        printf '%s\\n' "$status" >> "$TEST_ATTEMPT_STATUSES"
+        printf '%s\\n' "$attempt_status" >> "$TEST_ATTEMPT_STATUSES"
     fi
 }
 trap observe_attempt_status DEBUG

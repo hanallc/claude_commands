@@ -23,7 +23,7 @@ from enum import Enum
 from pathlib import Path, PurePath
 from typing import NotRequired, TypedDict, cast
 
-from scripts.buildlog import disk, filesystem
+from scripts.buildlog import filesystem
 from scripts.disks import disks_page
 from scripts.disks.disks_page import DATA_FILE, LOCK_FILE
 from scripts.lib import conf, file_lock, process_stop
@@ -226,10 +226,8 @@ def collapse(node: Folder, keep_bytes: int) -> None:
 
 def drive_floors(mounts: Sequence[str]) -> dict[int, int | None]:
     """The sweep's free-space floor of each drive's filesystem, by device."""
-    from scripts.lint import sweep
-
-    floor = disk.read_floor()
-    floors = sweep.filesystem_floors(floor or 0, mounts, lint_settings=conf.read("lint"))
+    floor = filesystem.read_floor()
+    floors = filesystem.filesystem_floors(floor or 0, mounts, lint_settings=conf.read("lint"))
     return {entry.device: None if entry.root_device and floor is None else entry.floor_bytes for entry in floors}
 
 

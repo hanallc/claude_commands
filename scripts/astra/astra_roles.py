@@ -13,7 +13,6 @@ except FileNotFoundError:
 import argparse
 import fcntl
 import json
-import os
 import sys
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -23,12 +22,16 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict, cast
 
+from scripts.astra.design_roles import census_state_root
 from scripts.lib import process_start
 from scripts.agents import worker_lifecycle
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import staff
 from scripts.herdr import worker_panes
 from scripts.usage import agents_log
+from scripts.production.development_roles import base_kind
+
+state_root = census_state_root
 
 AstraRole = Literal["designer", "reviewer"]
 RoleState = Literal["busy", "idle", "unknown"]
@@ -95,10 +98,6 @@ class RoleArguments(argparse.Namespace):
     json: bool = False
 
 
-def state_root() -> Path:
-    return Path(os.environ.get("ASTRA_ROLES_STATE") or "~/.local/state/astra/roles").expanduser()
-
-
 @contextmanager
 def role_lock() -> Generator[None]:
     """Serialize hold writes, removals, and state migration."""
@@ -142,7 +141,7 @@ def hold(role: AstraRole, lifetime: ExecProcess | HeldDesignRole,
     elif isinstance(lifetime.pid, bool) or lifetime.pid <= 0 or not isinstance(lifetime.start, process_start.Started):
         raise ValueError("exec process start is unavailable; no hold was saved")
     member = membership.by_id(staff.StaffId(staff_id))
-    if member is None or member.kind != "worker":
+    if member is None or base_kind(member.kind) != "worker":
         reason = f"{staff_id}: Astra hold has no worker staff row"
         print(f"anomaly: {reason}", file=sys.stderr)
         return HoldWorkerUnavailable(reason)
@@ -193,7 +192,7 @@ def _parse_record(record: dict[str, object] | RoleRecord, path: Path, membership
         raise ValueError("invalid Astra hold fields")
     reference = fields.get("staff_id")
     member = membership.by_id(staff.StaffId(str(reference)))
-    if member is None or member.kind != "worker" or not isinstance(member.parent, staff.ReportsTo):
+    if member is None or base_kind(member.kind) != "worker" or not isinstance(member.parent, staff.ReportsTo):
         raise ValueError("Astra hold has no worker staff row")
     backend = membership.backends.get(member.id)
     parent = membership.by_id(member.parent.id)
