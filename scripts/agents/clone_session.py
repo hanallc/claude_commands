@@ -330,11 +330,14 @@ def run(reference: str, name: str) -> int:
         profile: ProducerForkProfile | staff.NotAClone = staff.NotAClone()
         if isinstance(source.producer_clone, staff.ProducerClone):
             configuration = models_registry.launch_configuration(os.environ)
-            bound = is_test_role(name) and (models_registry.producer_profile_is_bound(source.name, configuration)
-                                            or models_registry.producer_profile_is_bound(name, configuration))
+            owner = record.by_id(source.producer_clone.source)
+            source_kind = owner.kind if owner is not None else None
+            bound = is_test_role(name) and (models_registry.producer_profile_is_bound(source.name, configuration,
+                                                                                    kind=source_kind)
+                                            or models_registry.producer_profile_is_bound(name, configuration,
+                                                                                        kind="test_producer"))
             settings = models_registry.producer_launch_settings(
-                name=source.name if bound else "", configuration=configuration)
-            owner = record.by_id(source.producer_clone.source) if bound else None
+                name=source.name if bound else "", kind=source_kind if bound else None, configuration=configuration)
             if bound and (owner is None or owner.current_session != source.identity):
                 raise ValueError(f"{source.name}: the producer owner changed before the fork")
             if settings.kind != source.kind:

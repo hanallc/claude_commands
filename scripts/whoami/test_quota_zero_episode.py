@@ -46,6 +46,17 @@ def setUpModule() -> None:
 
 
 class WorkersFamilyPolicyTests(unittest.TestCase):
+    def test_private_quota_marker_uses_the_stored_kind(self) -> None:
+        with ExitStack() as scope:
+            _ = set_up_fixture(scope.callback, support.CodexZeroEpisodeFixture())
+            live = fixture_member("showrunner", name="quota-live")
+            test = fixture_member("test_showrunner", name="quota-test")
+            live = replace(live, name="i1716-quota-live")
+            with mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((live, test))):
+                for name, expected in ((live.name, ""), (test.name, test.name), ("i1716-absent", "")):
+                    with self.subTest(name=name), mock.patch.dict(os.environ, {"QUOTA_TEST_ROLE": name}):
+                        self.assertEqual(quota_alert.quota_test_role(), expected)
+
     def test_empty_codex_pool_preserves_assignments_and_test_isolation(self) -> None:
         for marked in (False, True):
             with self.subTest(marked=marked), ExitStack() as scope:
@@ -53,6 +64,8 @@ class WorkersFamilyPolicyTests(unittest.TestCase):
                 _ = scope.enter_context(mock.patch("socket.gethostname", return_value=role_map.ROLE_MAP_HOST))
                 live_runner = fixture_member("showrunner", name="live-quota-runner")
                 role = support.manual_role_name("runner") if marked else ""
+                if marked:
+                    _ = fixture_member("test_showrunner", name=role)
                 _ = cast(object, scope.enter_context(mock.patch.dict(os.environ, {"QUOTA_TEST_ROLE": role})))
                 self.assertEqual(quota_alert.quota_test_role(), role)
                 _ = case.note(1, "off")

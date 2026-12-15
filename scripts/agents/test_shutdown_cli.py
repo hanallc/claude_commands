@@ -333,11 +333,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             (["units", "sol", "--member", "live-option-unit", "--account", "codex2", "--request-id", "request", "--preview-id", "preview"],
              "--account requires --dry-run"),
         ):
-            with (self.subTest(arguments=arguments),
-                  mock.patch.object(staff, "local_snapshot", side_effect=AssertionError("read local staff")),
-                  mock.patch.object(staff, "initial_snapshot", side_effect=AssertionError("read initial staff")),
+            with (self.subTest(arguments=arguments), staff.supplied_snapshot(staff.StaffSnapshot(())),
                   mock.patch.object(staff, "authority_snapshot", side_effect=AssertionError("read the staff authority")),
-                  mock.patch.object(moves, "store_file", side_effect=AssertionError("read a saved submission"))):
+                  mock.patch.object(moves, "profile_submission_for_request", return_value=None)):
                 status, output, errors = self.invoke(["set-model", *arguments])
                 self.assertEqual((status, output), (2, ""))
                 self.assertTrue(errors.startswith("usage: agents"))
@@ -981,8 +979,9 @@ def session(session_id: str, name: str, pid: int) -> SessionRecord:
 
 class NamedModelCommandTests(StaffTestCase):
     def test_a_live_role_or_profile_refuses_a_named_model_edit(self) -> None:
-        name = "fixture-i1716-model-5-producer"
-        row = fixture_member("producer", name=name, runtime_id=fixture_runtime_id(name))
+        row = fixture_member("producer", name="fixture-i1716-model-5-producer")
+        name = "i1716-model-live-producer"
+        _ = staff.rename(row.id, name)
         registry = write_registry(self.root / "models.conf", {"producer_defaults": {"model": "claude:opus:high"}})
         before = registry.read_bytes()
         with mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"}):
@@ -1007,11 +1006,11 @@ class RetiredTestStateTests(StaffTestCase):
             self.check_cleanup(member, ["retire", member.name], retry=True)
         self.assertIsNone(staff.authority_snapshot().by_id(member.id))
 
-    def test_prune_removes_the_override_and_pins_of_an_absent_test_member(self) -> None:
+    def test_prune_keeps_a_named_override_without_staff_evidence(self) -> None:
         member = replace(fixture_member("producer", name="live-source"),
                          kind="test_producer", id=staff.native_id(fixture_runtime_id("absent-test-producer")),
                          name="i1716-absent-producer")
-        self.check_cleanup(member, ["prune-test-state"])
+        self.check_cleanup(member, ["prune-test-state"], keep_profile=True)
 
     def test_prune_removes_only_worker_rows_with_test_pin_evidence(self) -> None:
         _ = fixture_member("producer", name="live-producer")
@@ -1035,7 +1034,8 @@ class RetiredTestStateTests(StaffTestCase):
         self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"], profiles)
         self.assertEqual(json.loads(groups.read_text()), {role_map.TEST_MEMBER_PINS: {}})
 
-    def check_cleanup(self, member: staff.StaffRow, command: list[str], *, retry: bool = False) -> None:
+    def check_cleanup(self, member: staff.StaffRow, command: list[str], *, retry: bool = False,
+                      keep_profile: bool = False) -> None:
         live = replace(fixture_member("producer", name="fixture-live-producer"), name="i1716-live-producer")
         other = fixture_member("producer", name="i1716-enrolled-producer")
         snapshot = staff.authority_snapshot()
@@ -1067,7 +1067,10 @@ class RetiredTestStateTests(StaffTestCase):
                 self.assertIsNone(staff.authority_snapshot().by_id(member.id))
             self.assertEqual(shutdown.main(command), 0, output.getvalue() + errors.getvalue())
         saved = models_registry.parse_registry(registry.read_text())["roles"]
-        self.assertNotIn(retired_key, saved)
+        if keep_profile:
+            self.assertEqual(saved[retired_key], "codex:sol:high")
+        else:
+            self.assertNotIn(retired_key, saved)
         for key, value in profiles.items():
             self.assertEqual(saved[key], value)
         self.assertEqual(json.loads(groups.read_text()), {
@@ -5874,7 +5877,7 @@ print(json.dumps(profiles))
         runner = fixture_member("showrunner", name=self.prefix + "gate-owner")
         live_parent = fixture_member("showrunner", name="control-parent")
         live = fixture_member("unit", name="control-live", parent=live_parent.id)
-        test = fixture_member("unit", name=self.prefix + "gate-source", parent=runner.id)
+        test = fixture_member("test_unit", name="gate-test-source", parent=runner.id)
         live_target, test_target = self.prefix + "from-live", self.prefix + "from-test"
         _ = write_registry(self.registry, {"roles": {
             f"unit.{live.name}.model": "claude:haiku:high", f"unit.{test.name}.model": "claude:opus:high",
@@ -5924,8 +5927,8 @@ print(json.dumps(profiles))
         document, log = checkout / "plan.md", checkout / "existing.log"
         write_text_atomic(document, "# Test plan\n")
         write_text_atomic(log, "Keep the log entry.\n")
-        old, new = self.prefix + "log-source", self.prefix + "log-target"
-        owner = fixture_member("showrunner", name=old, doc=staff.LiveDoc("natedev", document),
+        old, new = "test-log-source", self.prefix + "log-target"
+        owner = fixture_member("test_showrunner", name=old, doc=staff.LiveDoc("natedev", document),
                                showrunner_log=staff.ShowrunnerLog(Path(log.name)))
         owner = staff.publish_owner(owner, owner.current_session, "claude", "natedev",
                                     started_at=datetime.now(timezone.utc))
@@ -6011,7 +6014,7 @@ print(json.dumps(profiles))
         _ = write_shutdown_fixture_setting(self.registry.parent / "machines.conf")
         _ = self.enterContext(mock.patch.object(roster, "peer_roster", return_value=roster.Roster([], [])))
         _ = self.enterContext(mock.patch.object(herdr, "live_sessions", return_value=[]))
-        members = [fixture_member("producer", name=self.prefix + "producer-" + selector)
+        members = [fixture_member("test_producer", name="test-producer-" + selector)
                    for selector in ("id", "name")]
         control = fixture_member("producer", name="control-producer")
         profile = "claude:opus:high"
@@ -6026,7 +6029,7 @@ print(json.dumps(profiles))
 
         for member, retry in zip(members, (members[0].id, members[1].name), strict=True):
             with self.subTest(retry=retry):
-                target = member.name + "-new"
+                target = self.prefix + member.name + "-new"
                 with mock.patch.object(staff, "record_profile_stage", side_effect=interrupt_completion):
                     failed = self.invoke_rename(member.id, target)
                 self.assertNotEqual(failed.returncode, 0, failed.stdout)

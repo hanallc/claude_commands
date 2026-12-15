@@ -7023,6 +7023,7 @@ class StopResumeTests(unittest.TestCase):
 
                 self.process.side_effect = [sessions.LiveSessionProcess(123), sessions.SessionNotLive()]
                 with (redirect_stderr(attachment_errors),
+                      patch.object(add_unit, "read_production", return_value=production),
                       patch.object(add_unit, "launch_request", return_value=request),
                       patch.object(add_unit, "account_for_launch", side_effect=attach_account) as select_account,
                       patch.object(stop_resume, "_record_launches"),

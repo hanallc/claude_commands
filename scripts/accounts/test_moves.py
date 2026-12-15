@@ -161,6 +161,20 @@ class GroupMoveLockTests(unittest.TestCase):
         }, clear=True)))
         _ = self.enterContext(redirect_stderr(io.StringIO()))
 
+    def test_group_progress_identifies_test_staff_by_id(self) -> None:
+        live = self.add_director("live")
+        test = staff.StaffId("test-director")
+        live_row = staff.local_snapshot().by_id(live)
+        assert live_row is not None
+        test_row = replace(live_row, id=test, current_session=test, name="test-director", kind="test_unit")
+        members = tuple(moves.MoveMemberProgress(moves.MoveMember(identity, name), moves.MoveQueued(),
+                                                 moves.MoveMemberKind.STAFF)
+                        for identity, name in ((live, "i1716-live"), (test, test_row.name), ("missing", "i1716-missing")))
+        progress = moves.MoveProgress("b" * 32, "units", "claude2", "", moves.MoveInitiator.CONSOLE,
+                                      datetime.now(timezone.utc), members)
+        with patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((live_row, test_row))):
+            self.assertEqual(moves.development_group_members(progress), (test,))
+
     def add_director(self, name: str) -> staff.StaffId:
         identity = staff.native_id(fixture_runtime_id(name))
         parent_id = staff.native_id(fixture_runtime_id("i1716-gomez-4-parent-" + name))
@@ -378,7 +392,7 @@ class GroupMoveLockTests(unittest.TestCase):
         for native, request in unrelated.items():
             self.assertEqual(moves.read_latest_request(native), request)
 
-    def test_live_drain_and_clear_use_the_base_admission_receipt_without_staff_reads(self) -> None:
+    def test_live_drain_and_clear_use_the_base_admission_receipt(self) -> None:
         identity = self.add_director("director")
         batch, target = "a" * 32, "claude5"
         moves.write_latest_request(identity, moves.LatestMoveRequest(batch, "group:units"), name="director")
@@ -401,7 +415,8 @@ class GroupMoveLockTests(unittest.TestCase):
         assert isinstance(request, moves.LatestMoveRequest)
         self.assertNotEqual(request.request_id, batch)
         self.assertEqual((request.target, request.explicit_group_scope), (target, True))
-        self.assertEqual(trace.staff_reads, [])
+        self.assertTrue(trace.staff_reads)
+        self.assertTrue(all(source == "local" for source, _caller in trace.staff_reads))
 
     def test_live_clear_reports_a_missing_admission_directory(self) -> None:
         identity = self.add_director("director")
@@ -865,6 +880,21 @@ class MoveRegistryTests(unittest.TestCase):
 
         moves.end_hand_move(self.identity, request_id)
         self.assertIsInstance(moves.queue_hand_move(self.identity, request_id, owner), moves.NoSavedMoveRetry)
+
+    def test_claim_owner_transfer_retains_only_the_saved_generation(self) -> None:
+        for name, test in (("i1716-live-director", False), ("test-director", True)):
+            with self.subTest(name=name):
+                request = moves.LatestMoveRequest("a" * 32, "claude3", False, moves.ClaimOwner(123, "parent"))
+                moves.write_latest_request(self.identity, request, name=name, test_role=test)
+                saved = moves.read_latest_request(self.identity)
+                assert isinstance(saved, moves.LatestMoveRequest)
+                self.assertEqual(bool(saved.generation), test)
+                child = moves.ClaimOwner(456, "child")
+                self.assertTrue(moves.set_claim_owner(self.identity, request.request_id, child))
+                transferred = moves.read_latest_request(self.identity)
+                assert isinstance(transferred, moves.LatestMoveRequest)
+                self.assertEqual(transferred.owner, child)
+                self.assertEqual(bool(transferred.generation), test)
 
     def test_invalid_retry_metadata_does_not_block_a_new_hand_move(self) -> None:
         request_id = "a" * 32
@@ -2680,9 +2710,7 @@ class ProfileWorkerGroupTests(unittest.TestCase):
             for args, message in forms:
                 with (self.subTest(selector=selector, args=args), staff.supplied_snapshot(staff.StaffSnapshot((live,))),
                       patch.object(staff, "authority_snapshot", side_effect=AssertionError("Read staff authority.")),
-                      patch.object(staff, "initial_snapshot", side_effect=AssertionError("Read initial staff.")),
-                      patch.object(moves, "saved_test_profile_member", create=True,
-                                   side_effect=AssertionError("Read a saved submission.")),
+                      patch.object(moves, "profile_submission_for_request", return_value=None),
                       redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()) as output):
                     try:
                         status = shutdown.main(["set-model", "units", "--member", selector, *args])
@@ -3379,8 +3407,8 @@ class NativeGroupAdmissionTests(unittest.TestCase):
         return staff.StaffSnapshot(tuple(staff.StaffRow.from_json(row) for row in rows))
 
     @staticmethod
-    def unit(fixture: StopMoveTests, name: str) -> staff.StaffRow:
-        row = replace(fixture.group_members("units").live[0].row, kind=staff.admission_kind("unit", name),
+    def unit(fixture: StopMoveTests, name: str, *, kind: staff.Kind | None = None) -> staff.StaffRow:
+        row = replace(fixture.group_members("units").live[0].row, kind=kind or staff.admission_kind("unit", name),
                       name=name, id=staff.StaffId(fixture_runtime_id(name)),
                       current_session=staff.StaffId(fixture_runtime_id(name + "-native")),
                       worktree=staff.PresentWorktree(remote.local_machine(), fixture.home))
@@ -4286,7 +4314,7 @@ class NativeGroupAdmissionTests(unittest.TestCase):
         for stopped in (False, True):
             with self.subTest(stopped=stopped), ExitStack() as scope:
                 fixture = set_up_fixture(scope.callback, StopMoveTests())
-                owner = self.unit(fixture, "i1716-gomez-4-group-retry-director")
+                owner = self.unit(fixture, "test-group-retry-director", kind="test_unit")
                 identity = owner.current_session
                 batch, later = "a" * 32, "b" * 32
                 self.assertIsInstance(self.admit(owner, batch, "claude5"), moves.MemberMoveClaim)
@@ -4301,7 +4329,7 @@ class NativeGroupAdmissionTests(unittest.TestCase):
         from scripts.accounts.test_stop_move import StopMoveTests
 
         fixture = set_up_fixture(self.addCleanup, StopMoveTests())
-        owner = self.unit(fixture, "i1716-gomez-4-hand-retry-director")
+        owner = self.unit(fixture, "test-hand-retry-director", kind="test_unit")
         identity = owner.current_session
         batch = "a" * 32
         _ = accounts.set_group_account("units", "claude5", why="Fixture group selection.", move_id=batch)

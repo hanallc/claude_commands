@@ -48,8 +48,8 @@ from scripts.message.codex_test_support import write_codex_account
 from scripts.whoami import quota_state
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
-from scripts.accounts import accounts, role_map
-from scripts.whoami import agent_accounts
+from scripts.accounts import accounts, moves, role_map
+from scripts.whoami import agent_accounts, note_file
 from scripts.herdr import foreground_test_support, herdr, pane_launch, worker_panes
 from scripts.direct import progress_history
 from scripts.agents import detached_run_process, detached_runs, worker_lifecycle
@@ -695,6 +695,21 @@ class WorkerPaneTests(StaffTestCase):
                 self.assertTrue(all("service_tier" not in argument for argument in native))
                 if approved:
                     self.assertTrue(all("model_reasoning_effort" not in argument for argument in native))
+
+    def test_worker_account_pin_uses_the_saved_kind(self) -> None:
+        identity = staff.StaffId("worker-profile")
+        settings = models_registry.LaunchSettings("codex", "gpt-test", "high", "")
+        cases: tuple[tuple[staff.Kind, str, bool], ...] = (
+            ("worker", "i1716-live-worker", False), ("test_worker", "test-worker", True))
+        for kind, name, test in cases:
+            worker = staff.StaffRow(identity, kind, name, staff.ReportsTo(self.parent.id), current_session=identity)
+            pin = note_file.NumberedAccountLabel("codex", 9 if test else 2)
+            with (self.subTest(name=name), patch.object(moves, "member_pin", return_value=pin) as read,
+                  patch.object(moves, "test_member_account") as unbound):
+                launch = worker_panes._configured_worker_profile(worker, settings, name=name)  # pyright: ignore[reportPrivateUsage]
+                self.assertEqual(launch.account, pin)
+                read.assert_called_once_with(identity, "workers", test_pin=test)
+                unbound.assert_not_called()
 
     def test_worker_admission_checks_the_resolved_profile_in_the_launch_receipt(self) -> None:
         self.use_test_parent()

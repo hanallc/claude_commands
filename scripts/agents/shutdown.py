@@ -978,8 +978,16 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     _ = command.add_argument("--session", dest="account", required=True)
     options = parser.parse_args(arguments, namespace=CommandLine())
     if options.command == set_model.COMMAND:
-        extended_account = bool(options.account) and (not options.model or not options.dry_run) and (
-            options.dry_run or bool(options.preview_id and options.request_id)) and set_model.is_test_member_name(options.member)
+        extended_account = False
+        if options.account and options.member and (not options.model or not options.dry_run):
+            try:
+                if options.dry_run:
+                    extended_account = set_model.is_test_member_name(options.member)
+                elif options.preview_id and options.request_id:
+                    extended_account = (moves.profile_submission_for_request(options.request_id) is not None
+                                        or set_model.is_test_member_name(options.member))
+            except (OSError, ValueError, conf.Unusable, staff.StaffRefused) as error:
+                model_command.error(str(error))
         if not options.model and not options.remove_override and not extended_account:
             model_command.error("the following arguments are required: MODEL")
         if options.account is not None and not (options.dry_run or extended_account):
@@ -4967,8 +4975,8 @@ def _finish_test_review_rename(row: staff.StaffRow) -> bool:
         return False
     saved = unit_move.json_object(read_json(receipt))
     old, new = saved.get("old"), saved.get("new")
-    if not isinstance(old, str) or not is_test_role(old) or not isinstance(new, str) or not is_test_role(new):
-        raise RenameRefused(f"{receipt}: expected two test showrunner names")
+    if row.kind != "test_showrunner" or not isinstance(old, str) or not isinstance(new, str) or not is_test_role(new):
+        raise RenameRefused(f"{receipt}: expected a test showrunner and a valid new name")
     if row.name == old:
         return False
     if row.name != new:
@@ -5023,19 +5031,15 @@ def _recover_named_profile_rename(old: str, new: str) -> staff.StaffRow | None:
 def rename_apply(old: str, new: str, *, to_doc: str = "", to_branch: str = "") -> RenamePlan:
     """Rename worker panes before the owner, then repair the other displays."""
     recovered = None
-    move_profile = False
-    if is_test_role(new):
-        record = staff.snapshot()
-        with staff.supplied_snapshot(record):
-            request = rename_plan(old, new, to_doc=to_doc, to_branch=to_branch)
-        row = request.member
-        move_profile = _test_profile_rename(row, request.name, record)
-        if move_profile and (old in (row.id, row.current_session) or all(is_test_role(part) for part in old.split("/"))):
-            recovered = _recover_named_profile_rename(row.id, request.name)
-            if recovered is not None:
-                request = rename_plan(recovered.id, new, to_doc=to_doc, to_branch=to_branch)
-    else:
+    record = staff.snapshot()
+    with staff.supplied_snapshot(record):
         request = rename_plan(old, new, to_doc=to_doc, to_branch=to_branch)
+    row = request.member
+    move_profile = _test_profile_rename(row, request.name, record)
+    if move_profile:
+        recovered = _recover_named_profile_rename(row.id, request.name)
+        if recovered is not None:
+            request = rename_plan(recovered.id, new, to_doc=to_doc, to_branch=to_branch)
     if base_kind(request.member.kind) == "unit":
         return rename_apply_unit(request)
     with staff.operation():
@@ -5349,7 +5353,7 @@ def _rename_command(options: CommandLine) -> int:
         raise ValueError("producer rename keeps the document folder and has no branch option")
 
     def repair_producer_displays(row: staff.StaffRow, previous: str) -> bool:
-        if previous != row.name and is_test_role(previous) and is_test_kind(row.kind):
+        if previous != row.name and is_test_kind(row.kind):
             _ = staff.recover_profile_rename(row.id, row.name)
         return rename_repair_displays(row)
 

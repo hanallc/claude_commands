@@ -1204,7 +1204,7 @@ mac.hosts=mac-fixture.local
         showrunner_id = staff.StaffId("i1716-registry-5-showrunner")
         worker_id = staff.StaffId("i1716-registry-5-worker")
         record = staff.StaffSnapshot((
-            staff.StaffRow(producer_id, "producer", "fixture-i1716-producer", staff.StaffRoot(),
+            staff.StaffRow(producer_id, "producer", "i1716-live-producer", staff.StaffRoot(),
                            current_session=producer_id),
             staff.StaffRow(showrunner_id, "showrunner", "fixture-i1716-showrunner", staff.StaffRoot(),
                            current_session=showrunner_id),
@@ -1213,7 +1213,7 @@ mac.hosts=mac-fixture.local
         ))
         for key, role in (("unit.fixture-i1716-unit.model", "unit"),
                           ("unit.i1716-test-parent/fixture-i1716-unit.model", "unit"),
-                          ("producer.fixture-i1716-producer.model", "producer"),
+                          ("producer.i1716-live-producer.model", "producer"),
                           ("showrunner.fixture-i1716-showrunner.model", "showrunner"),
                           (f"worker.{worker_id}.model", "worker")):
             with self.subTest(key=key), patch.object(staff, "initial_snapshot", return_value=record):
@@ -1223,6 +1223,22 @@ mac.hosts=mac-fixture.local
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(f"named {role} profiles require a test role", result.stderr)
                 self.assertEqual(path.read_bytes(), before)
+
+    def test_role_store_accepts_a_test_unit_without_a_reserved_name(self) -> None:
+        path = write_registry(self.repo / "config/models.conf", {"roles": {"unit.model": "claude:opus:high"}})
+        self.seed()
+        environment = {**self.environment, "CONF_DIR": str(path.parent), "MODELS_CONFIG_PUBLISH": "0"}
+        parent = staff.StaffRow(staff.StaffId("parent"), "test_showrunner", "test-parent", staff.StaffRoot(),
+                                current_session=staff.StaffId("parent"))
+        row = staff.StaffRow(staff.StaffId("unit"), "test_unit", "test-unit", staff.ReportsTo(parent.id),
+                             current_session=staff.StaffId("unit"), unit_type=staff.UnitDetails("direct"))
+        key = f"unit.{parent.name}/{row.name}.model"
+        with staff.supplied_snapshot(staff.StaffSnapshot((parent, row))):
+            result = invoke_cli(models_registry, models_registry.main,
+                                ["role-store", "--task", key, "--value", "codex:gpt-test:high"],
+                                environment, self.repo)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(registry_rows.role_values(path.read_text())[("roles", key)], "codex:gpt-test:high")
 
     def test_role_store_saves_profiles_with_local_or_deferred_publication(self) -> None:
         path = write_registry(self.repo / "config/models.conf", {"roles": {"designer.model": "codex:gpt-test:medium"}})
@@ -1699,6 +1715,23 @@ class LaunchSettingsTests(unittest.TestCase):
         if (section, key) == models_registry.PRODUCER_PROFILE_ROW:
             return models_registry.producer_launch_settings()
         return models_registry.launch_settings(section, key)
+
+    def test_legacy_producer_profile_and_fence_use_the_stored_kind(self) -> None:
+        live_id, test_id = staff.StaffId("live"), staff.StaffId("test")
+        live = staff.StaffRow(live_id, "producer", "i1716-live-producer", staff.StaffRoot(), current_session=live_id)
+        test = staff.StaffRow(test_id, "test_producer", "test-producer", staff.StaffRoot(), current_session=test_id)
+        _ = write_registry(self.path, {"producer_defaults": {"model": "claude:opus:high"},
+            "roles": {f"producer.{row.name}.model": "claude:sonnet:high" for row in (live, test)},
+            "claude.agents": {"opus": "high", "sonnet": "high"}})
+        with (staff.supplied_snapshot(staff.StaffSnapshot((live, test))),
+              patch.object(staff, "pending_profile_owner", return_value=()) as pending):
+            configuration = models_registry.launch_snapshot()
+            self.assertFalse(models_registry.producer_profile_is_bound(live.name, configuration))
+            self.assertTrue(models_registry.producer_profile_is_bound(test.name, configuration))
+            self.assertEqual(models_registry.producer_launch_settings(name=live.name, configuration=configuration).model, "opus")
+            pending.assert_not_called()
+            self.assertEqual(models_registry.producer_launch_settings(name=test.name, configuration=configuration).model, "sonnet")
+            pending.assert_called_once_with((f"producer.{test.name}.model",), staff.StaffId(""), "", operation="")
 
     def test_missing_message_reviewer_keeps_the_legacy_lookup_result(self) -> None:
         _ = self.path.write_text("[roles]\nunit=claude:opus:high\nmessage_review.reviewer=claude:opus:medium\n" +
