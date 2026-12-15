@@ -6486,6 +6486,8 @@ def remove_finished_kinds(finished: finished_output.FinishedBuildFolders, worktr
                           session_rows: session_sweep.SessionRows, cutoff: float, notices: SweepNotices,
                           steps: StepTimes, *, remove_copies: bool) -> int:
     """Remove finished worktrees, ended sessions and idle copies, each kind with its own approval."""
+    from scripts.lint import session_sweep
+
     status = 0
     # A removed worktree makes its build output finished; the next sweep removes that output.
     with steps.step("worktrees"):
