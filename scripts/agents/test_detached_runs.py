@@ -2169,6 +2169,38 @@ sys.exit(1)
         self.assertEqual(detached_runs.reap_orphans(str(self.session)), [])
         self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["status"], "running")
 
+    def test_unit_gate_activity_checks_the_command_and_owner(self) -> None:
+        command = ["scripts/lib/py", "scripts/production/gate.py", "--affected"]
+        copied = ["scripts/lib/py", "scripts/copies/copies.py", "run", "--repo", ".", "--", *command]
+        unit_id = self.unit.id
+        started = datetime.fromisoformat(OLD_END).timestamp()
+        path = self.record(copied, run_id=f"gate@{unit_id}")
+        self.update_record(path, staff_id=unit_id, started_at=started, command_pid=DEAD_PID, command_group=DEAD_PID)
+        other_worker = self.record(command, run_id=f"worker@{self.worker_id}")
+        self.update_record(other_worker, command_pid=DEAD_PID, command_group=DEAD_PID)
+        other_command = self.record(["echo", command[1]], run_id=f"other-command@{unit_id}")
+        self.update_record(other_command, staff_id=unit_id, command_pid=DEAD_PID, command_group=DEAD_PID)
+        with patch.object(detached_runs, "director_run_folder", return_value=self.session) as folder:
+            for argv in (command, copied):
+                with self.subTest(argv=argv):
+                    self.update_record(path, command=argv)
+                    with patch.object(detached_runs, "_group_is_live", return_value=True) as group:
+                        self.assertEqual(detached_runs.unit_gate_activity(unit_id), detached_runs.GateActivity(live=True))
+                        group.assert_called_once()
+                    with (patch.object(detached_runs, "_group_is_live", return_value=False) as group,
+                          patch.object(detached_runs, "_supervisor_alive", return_value=True)):
+                        self.assertEqual(detached_runs.unit_gate_activity(unit_id),
+                                         detached_runs.GateActivity(unstamped_start=started))
+                        group.assert_called_once()
+            finished = datetime.fromisoformat(OLD_END) + timedelta(minutes=1)
+            for exit_code in (0, 1):
+                with self.subTest(exit_code=exit_code):
+                    self.update_record(path, status="finished", exit_code=exit_code,
+                                       finished_at=finished.isoformat(timespec="microseconds"))
+                    self.assertEqual(detached_runs.unit_gate_activity(unit_id),
+                                     detached_runs.GateActivity(finished_at=finished.timestamp()))
+        folder.assert_called_with(unit_id)
+
     def test_failed_ps_does_not_reap_a_run(self) -> None:
         absent = subprocess.CompletedProcess(["ps"], 1, "", "")
         exists = Path.exists
