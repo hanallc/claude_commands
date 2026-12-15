@@ -3574,7 +3574,7 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
             for identity, holder in holders.items():
                 if identity not in pending_starts or identity not in stopped_holders:
                     continue
-                if stop_failed or start_failed:
+                if stop_failed:
                     continue
                 if stop_requested():
                     defer_resume(identity)

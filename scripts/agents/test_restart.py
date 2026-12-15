@@ -2771,6 +2771,8 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         file_io = io.FileIO
         read_bytes = Path.read_bytes
         write = restart._write_log  # pyright: ignore[reportPrivateUsage]
+        resume_failed = Event()
+        record_row_failure = restart.BulkReport.detached_row_failure
 
         def fail_at(check: str, error: BaseException) -> None:
             nonlocal injected
@@ -2815,8 +2817,15 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
             fail_at(f"{action} {index}", BaseException(detail))
 
         def stop_row(row: staff.StaffRow, *_args: object, **_options: object) -> bool:
+            if step == "resume 0" and row == rows[1]:
+                self.assertTrue(resume_failed.wait(2), "The first resume must fail while the second stop waits")
             fail_row("stop", row)
             return True
+
+        def record_resume_failure(report: restart.BulkReport, identity: str, error: BaseException) -> None:
+            record_row_failure(report, identity, error)
+            if identity == rows[0].id:
+                resume_failed.set()
 
         def start_row(row: staff.StaffRow, *_args: object, **_options: object) -> str:
             fail_row("resume", row)
@@ -2844,6 +2853,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
               patch.object(io, "FileIO", side_effect=open_log),
               patch.object(stop_resume, "notify_ready", side_effect=ready),
               patch.object(staff, "initial_snapshot", side_effect=snapshot),
+              patch.object(restart.BulkReport, "detached_row_failure", new=record_resume_failure),
               patch.object(restart, "live_rows", return_value=restart.CompleteLiveRows(list(rows))),
               patch.object(restart, "stop_row", side_effect=stop_row) as stop,
               patch.object(restart, "start_row", side_effect=start_row) as start,
