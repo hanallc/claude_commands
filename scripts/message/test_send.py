@@ -6728,8 +6728,8 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 self.assertIsInstance(group.stamp, send.UnavailableSender)
                 text = self.batch_text(group)
                 for number, author in enumerate(("linus", "brain"), start=1):
-                    self.assertRegex(text, rf"(?m)^{number}\. {author}\n   Sent: [^\n]+\n"
-                                           rf"   Sender native id: session:{author}-session\n   Report from {author}\.$")
+                    header = rf"(?m)^{number}\. {author}\n   Sent: [^\n]+\n"
+                    self.assertRegex(text, header + rf"   Sender native id: session:{author}-session\n   Report from {author}\.$")
 
     def test_showrunner_messages_wait_only_while_nate_types(self) -> None:
         at = self.producer_batch()
