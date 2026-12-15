@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NoReturn, cast, final, overload
 
 # Each function imports the modules that it uses. Help and the refusals load only these two.
+from scripts.production.development_roles import base_kind
 from scripts.direct import recorder_state
 from scripts.usage.agents_log import PHASE_REVIEW_LENSES
 
@@ -142,14 +143,14 @@ def absolute_reply_file(value: str) -> str:
 def recovery_options_allowed() -> bool:
     """Check the local caller before adding the recovery options."""
     from scripts.production import staff
-    from scripts.production.development_roles import is_test_role
+    from scripts.production.development_roles import is_test_kind
 
     try:
         session = staff.runtime_id()
         row = staff.local_by_current_session(session) if session else None
     except (OSError, ValueError, staff.StaffRefused):
         return False
-    return row is not None and row.kind in ("unit", "showrunner") and is_test_role(row.name)
+    return row is not None and base_kind(row.kind) in ("unit", "showrunner") and is_test_kind(row.kind)
 
 
 def parse_arguments(arguments: list[str] | None = None) -> Arguments:
@@ -271,7 +272,7 @@ def require_as_built_home(owner: staff.StaffRow | unit_runs.RunOwnerUnrecorded, 
     from scripts.direct import phase_reservation
     from scripts.production import staff
 
-    if not isinstance(owner, staff.StaffRow) or owner.kind != "unit":
+    if not isinstance(owner, staff.StaffRow) or base_kind(owner.kind) != "unit":
         refuse("Run as-built requires a unit staff owner.")
     if not isinstance(owner.worktree, staff.PresentWorktree):
         refuse(f"{owner.name}: unit has no active home checkout.")
@@ -321,7 +322,7 @@ def prepare_run(args: Arguments, cwd: Path, prompt: Path, env: dict[str, str]) -
         elif unit_runs.environ("RUN_DIR"):
             session = unit_runs.environ("RUN_DIR")
         else:
-            if owner is not None and owner.kind == "showrunner" and staff_worker.CompletionArtifacts(owner, Path.cwd()).protected:
+            if owner is not None and base_kind(owner.kind) == "showrunner" and staff_worker.CompletionArtifacts(owner, Path.cwd()).protected:
                 refuse("showrunner reviews require the owner's recorded run directory")
             result = call(["bash", str(SCRIPTS / "prepare_session.sh")], env, capture=True)
             session = result.stdout.strip().splitlines()[-1].removeprefix("Session ready at ")
@@ -342,7 +343,7 @@ def prepare_run(args: Arguments, cwd: Path, prompt: Path, env: dict[str, str]) -
             refuse(binding.detail)
         if isinstance(binding, worker_panes.WorkerLaunchBinding) and (held := binding.hold()):
             refuse(held.refusal())
-    if (owner is not None and owner.kind == "showrunner"
+    if (owner is not None and base_kind(owner.kind) == "showrunner"
             and (artifacts := staff_worker.initializing_review_run_artifacts(owner, run)).protected):
         paths = worker_panes.enrolled_worker_owner(owner)
         if not isinstance(paths, worker_panes.OrdinaryWorkerOwner) and (refusal := worker_panes.review_run_refusal(owner, run, paths)):
@@ -1258,7 +1259,7 @@ def start_durable(args: Arguments) -> int:
             record = staff.snapshot()
             if args.parent:
                 owner = record.by_id(staff.StaffId(args.parent))
-                if owner is None or owner.kind not in ("unit", "showrunner"):
+                if owner is None or base_kind(owner.kind) not in ("unit", "showrunner"):
                     refuse("the specified parent is not a unit or showrunner")
                 parent = owner.id
             else:
@@ -1423,7 +1424,7 @@ def execute_retry_assignment(args: Arguments, env: dict[str, str], instance: uui
     row = record.by_id(staff.StaffId(text(passed.get("worker_id"))))
     role = "impl" if args.role == "implement" else cast(staff.WorkerRole, args.role)
     if (passed.get("dispatch_kind") != "assign" or passed.get("kind") != role
-            or row is None or row.kind != "worker" or not row.reports_to(owner.id)):
+            or row is None or base_kind(row.kind) != "worker" or not row.reports_to(owner.id)):
         refuse("The requested assignment pass is unavailable")
     launcher = pass_record.string_list(passed.get("launcher_command"))
     if len(launcher) < 2 or launcher[0] != "bash" or Path(launcher[1]).name != "assign.sh":

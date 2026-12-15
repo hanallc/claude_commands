@@ -40,7 +40,7 @@ from scripts.lib import atomic_file, names as display_names, peer_reach  # noqa:
 from scripts.message import send_result, session_send, sessions, unit_labels
 from scripts.message.review_hold import SessionMessageKind
 from scripts.production import staff
-from scripts.production.development_roles import is_test_role
+from scripts.production.development_roles import TEST_KINDS, is_test_kind, is_test_role
 
 SEND = Path(os.environ.get("BROADCAST_SEND") or session_send.SEND_SCRIPT)
 RETRY_LINE = "Retry with: "
@@ -240,6 +240,13 @@ def _native_id(entry: roster.RosterEntry) -> str:
 
 def selects(group: BroadcastGroup, entry: roster.RosterEntry, producer_sessions: Collection[str] = (), *,
             membership: staff.StaffSnapshot | None = None) -> bool:
+    if entry.role in TEST_KINDS or entry.test_role:
+        return False
+    if membership is not None:
+        row = (membership.by_id(staff.StaffId(entry.staff_address.removeprefix("staff:")))
+               if entry.staff_address else membership.by_current_session(_native_id(entry)))
+        if row is not None and is_test_kind(row.kind):
+            return False
     match group:
         case AllRoles():
             return True
@@ -492,10 +499,14 @@ def _save_peer_proof(delivery_id: str, request: str, chosen: Sequence[tuple[rost
 
 
 def _retry_peer_proof(sender: str, kind: SessionMessageKind, delivery_id: str,
-                      proof: PeerBroadcastProof, scope: roster.RosterScope) -> list[Delivery]:
+                      proof: PeerBroadcastProof, scope: roster.RosterScope,
+                      membership: staff.StaffSnapshot | None) -> list[Delivery]:
     deliveries: list[Delivery] = []
     staff_problems: dict[str, None] = {}
     for address, text in proof.recipients.items():
+        row = membership.by_id(staff.StaffId(address.removeprefix("staff:"))) if membership is not None else None
+        if row is not None and is_test_kind(row.kind):
+            continue
         try:
             options = ("--delivery-id", f"broadcast:{delivery_id}:{address}", "--broadcast-retry")
             if isinstance(scope, roster.ThisMachine) and not os.environ.get("BROADCAST_CLOSING_MACHINES"):
@@ -525,7 +536,7 @@ def _peer_has_recorded_tests(host: str, membership: staff.StaffSnapshot | staff.
         record = membership if isinstance(membership, staff.StaffSnapshot) else staff.local_snapshot()
     except (OSError, ValueError, staff.StaffRefused):
         return False
-    return any(is_test_role(row.name) and isinstance(row.ownership, staff.RecordedOwnership)
+    return any(is_test_kind(row.kind) and isinstance(row.ownership, staff.RecordedOwnership)
                and staff.worktree_host(row.ownership.host) == staff.worktree_host(host) for row in record.rows)
 
 
@@ -545,7 +556,7 @@ def _broadcast(
         if proof is not None:
             if proof.request != _peer_request(sender, texts, message_kind):
                 return [Delivery(Recipient("saved broadcast"), "NOT sent", "The saved broadcast inputs changed.")]
-            return _retry_peer_proof(sender, message_kind, delivery_id, proof, scope)
+            return _retry_peer_proof(sender, message_kind, delivery_id, proof, scope, membership)
         if peer and os.environ.get("BROADCAST_REQUIRE_PROOF") == "1":
             return [Delivery(Recipient("saved broadcast"), "NOT sent", "The peer has no saved recipient proof.")]
         return []
@@ -822,7 +833,7 @@ def _retry_delivery_id(deliveries: list[Delivery]) -> str:
 
 
 def _unit_group(target: str, entries: Sequence[roster.RosterEntry]) -> WorkersOfUnit:
-    directors = [(entry, address) for entry in entries if entry.role == "unit director"
+    directors = [(entry, address) for entry in entries if entry.role == "unit director" and not entry.test_role
                  and (address := roster.hierarchy_address(entry))]
     matches = [(entry, address) for entry, address in directors
                if entry.name == target or address == target or roster.native_session_address(entry) == target
@@ -865,7 +876,7 @@ def _unit_with_partial_roster(
 
 
 def _production_group(target: str, entries: Sequence[roster.RosterEntry]) -> UnitsOfProduction:
-    showrunners = [(entry, address) for entry in entries if entry.role == "showrunner"
+    showrunners = [(entry, address) for entry in entries if entry.role == "showrunner" and not entry.test_role
                    and (address := roster.hierarchy_address(entry))]
     matches = [(entry, address) for entry, address in showrunners if entry.name == target or address == target]
     if len(matches) != 1:

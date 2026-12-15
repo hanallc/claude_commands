@@ -133,7 +133,7 @@ class CollectTests(CollectorFixture):
         _ = self.collect()
         self.assertEqual(self.values(self.turns("claude", native), "role"), [("interactive",)] * 3)
         receipt = staff.OwnerReceipt(producer, native, "claude", "natedev", start)
-        row = staff.StaffRow(producer, "producer", f"i1716-{producer[:8]}-4-producer", staff.StaffRoot(),
+        row = staff.StaffRow(producer, "test_producer", f"i1716-{producer[:8]}-4-producer", staff.StaffRoot(),
                              current_session=native, owner_receipts=(receipt,),
                              ownership=staff.RecordedOwnership(1, "claude", "natedev"))
         live = staff.StaffRow(live_id, "producer", "live-legacy-producer", staff.StaffRoot(), current_session=live_native,
@@ -152,7 +152,7 @@ class CollectTests(CollectorFixture):
         rows: list[staff.StaffRow] = []
         for native in native_ids:
             member = staff.StaffId(str(uuid4()))
-            rows.append(staff.StaffRow(member, "producer", f"i1716-{member[:8]}-4-producer", staff.StaffRoot(),
+            rows.append(staff.StaffRow(member, "test_producer", f"i1716-{member[:8]}-4-producer", staff.StaffRoot(),
                                        current_session=staff.StaffId(native),
                                        ownership=staff.RecordedOwnership(1, "codex", "natedev")))
         _ = (self.root / "staff.json").write_text(staff.StaffSnapshot(tuple(rows)).encode())

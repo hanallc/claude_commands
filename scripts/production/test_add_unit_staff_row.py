@@ -75,6 +75,11 @@ class AddUnitStaffRowTests(AddUnitTestCase):
                 self.check_namesake_launch(suffix, already_qualified, rerun)
 
     def check_namesake_launch(self, suffix: str, already_qualified: bool, rerun: bool) -> None:
+        from scripts.accounts.test_role_map import set_fixture_test_route
+
+        with patch.dict(os.environ, self.env):
+            set_fixture_test_route(claude="claude2")
+        self.use_test_production()
         name = f"i1716-00e4a339-5-duplicate-{suffix}"
         parent = f"i1716-00e4a339-5-east-{suffix}"
         first_checkout = self.root / f"{suffix}-trunk"
@@ -121,7 +126,7 @@ class AddUnitStaffRowTests(AddUnitTestCase):
                 with (patch.object(self, "production_name", parent), patch.object(self, "checkout", first_checkout)):
                     _ = self.successful(name, "--standby", "--code-mode", "--timeout", "10")
                 self.assert_director_flags("sonnet", "high")
-            original, = [row for row in staff.snapshot().find(kind="unit") if row.name == name]
+            original, = [row for row in staff.snapshot().find(kind="test_unit") if row.name == name]
             self.assertEqual(original.current_session, self.env["FAKE_CLAUDE_SESSION_ID"])
             first_arguments = self.agent_arguments()
             # Reset the transport for the next private pane.
@@ -138,7 +143,7 @@ class AddUnitStaffRowTests(AddUnitTestCase):
                 self.assertEqual(self.staff.staff_file.read_bytes(), before)
                 self.assertEqual(self.herdr_calls(), calls)
                 self.assertIn(f"{bare}=claude:sonnet:medium", registry.read_text())
-                self.assertEqual([row for row in staff.snapshot().find(kind="unit") if row.name == name], [original])
+                self.assertEqual([row for row in staff.snapshot().find(kind="test_unit") if row.name == name], [original])
                 pending = list(parent_dir.glob(f"*/{name}.json"))
                 self.assertEqual([path.name for path in pending], [name + ".json"])
                 if suffix == "drop":
@@ -179,7 +184,7 @@ class AddUnitStaffRowTests(AddUnitTestCase):
             if already_qualified:
                 self.assertEqual(registry.read_bytes(), before_registry)
         snapshot = staff.authority_snapshot()
-        owners = [row for row in snapshot.find(kind="unit") if row.name == name]
+        owners = [row for row in snapshot.find(kind="test_unit") if row.name == name]
         self.assertCountEqual([row.name for row in owners], [name, name])
         with self.assertRaisesRegex(ValueError, f"ambiguous unit.*{parent}/{name}"):
             _ = models_registry.resolve_profile_owner("unit", name, snapshot)

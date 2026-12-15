@@ -28,6 +28,7 @@ from scripts.message.sessions import SessionRecord
 from scripts.herdr.place import HerdrPlace
 from scripts.herdr.pane_launch import without_staff_labels
 from scripts.herdr import pane_launch, herdr_types
+from scripts.production.development_roles import base_kind
 if TYPE_CHECKING:
     from scripts.herdr import herdr
     from scripts.herdr.pane_launch import PaneLaunch
@@ -139,7 +140,7 @@ class WorkerBackendUnavailable:
 def worker_backend(record: staff.StaffSnapshot, identity: staff.StaffId
                    ) -> RecordedWorker | WorkerBackendUnavailable:
     row = record.by_id(identity)
-    if row is None or row.kind != "worker":
+    if row is None or base_kind(row.kind) != "worker":
         return WorkerBackendUnavailable(f"{identity}: no worker staff row")
     backend = record.backends.get(row.id)
     if backend is None:
@@ -161,7 +162,7 @@ def codex_thread(entry: Mapping[str, object], record: staff.StaffSnapshot | None
 def worker_row(entry: Mapping[str, object], record: staff.StaffSnapshot | None = None) -> staff.StaffRow | None:
     record = record if record is not None else staff.local_snapshot()
     row = record.by_id(staff.StaffId(str(entry.get("staff_id", ""))))
-    return row if row is not None and row.kind == "worker" else None
+    return row if row is not None and base_kind(row.kind) == "worker" else None
 
 
 def worker_session(entry: Mapping[str, object], record: staff.StaffSnapshot | None = None) -> str:
@@ -210,7 +211,7 @@ def _worker_runs(record: staff.StaffSnapshot, rows: Iterable[staff.StaffRow]) ->
             report_anomaly(f"{run}: {error}")
         for identity in records.keys() | marked.get(run, set[staff.StaffId]()):
             row = record.by_id(identity)
-            if row is None or row.kind != "worker" or row.parent != staff.ReportsTo(owner.id):
+            if row is None or base_kind(row.kind) != "worker" or row.parent != staff.ReportsTo(owner.id):
                 continue
             evidence = found.setdefault(identity, WorkerRunEvidence([], []))
             evidence.runs.append(run)
@@ -223,18 +224,23 @@ def worker_run_entries(record: staff.StaffSnapshot, rows: Iterable[staff.StaffRo
     return {identity: tuple(evidence.entries) for identity, evidence in _worker_runs(record, rows).items() if evidence.entries}
 
 
+def staff_workers(record: staff.StaffSnapshot) -> tuple[staff.StaffRow, ...]:
+    """Read worker rows for run history."""
+    return tuple(row for row in record.rows if base_kind(row.kind) == "worker")
+
+
 def worker_run_index(record: staff.StaffSnapshot) -> dict[staff.StaffId, tuple[Path, ...]]:
-    return {identity: tuple(evidence.runs) for identity, evidence in _worker_runs(record, record.find(kind="worker")).items()}
+    return {identity: tuple(evidence.runs) for identity, evidence in _worker_runs(record, staff_workers(record)).items()}
 
 
 def pane_parents(record: staff.StaffSnapshot) -> list[staff.StaffRow]:
     """Select local parents whose workers use panes."""
-    parents = {row.parent.id for row in record.find(kind="worker") if isinstance(row.parent, staff.ReportsTo)}
+    parents = {row.parent.id for row in staff_workers(record) if isinstance(row.parent, staff.ReportsTo)}
     found: list[staff.StaffRow] = []
     for row in record.rows:
         if row.id not in parents:
             continue
-        location = row.doc if row.kind == "showrunner" else row.worktree
+        location = row.doc if base_kind(row.kind) == "showrunner" else row.worktree
         if (isinstance(location, (staff.LiveDoc, staff.WrappedDoc, staff.PresentWorktree, staff.RemovedWorktree))
                 and location.machine == remote.local_machine()):
             found.append(row)
@@ -266,22 +272,22 @@ def run_workers(state: Mapping[str, object], record: staff.StaffSnapshot) -> tup
     owner = unit_runs.run_owner(state, record)
     if isinstance(owner, unit_runs.RunOwnerUnrecorded):
         return ()
-    return tuple(record.find(kind="worker", parent=owner.id))
+    return tuple(record.children(owner.id, "worker"))
 
 
 def worker_directory(record: staff.StaffSnapshot, reference: staff.StaffId) -> Path:
     row = record.by_id(reference)
     if row is not None:
-        owner = record.parent_of(row) if row.kind == "worker" else row
+        owner = record.parent_of(row) if base_kind(row.kind) == "worker" else row
         if owner is not None:
-            if owner.kind == "showrunner" and isinstance(owner.doc, staff.LiveDoc):
+            if base_kind(owner.kind) == "showrunner" and isinstance(owner.doc, staff.LiveDoc):
                 from scripts.production.production_doc import read_production
 
                 return production_session_directory(read_production(owner).doc)
             tree = RowResolver(record).unit_worktree(row)
             if isinstance(tree, PresentWorktree):
                 return tree.path
-            if row.kind == "worker" and isinstance(tree, RemovedWorktree):
+            if base_kind(row.kind) == "worker" and isinstance(tree, RemovedWorktree):
                 return Path.cwd()
     report_anomaly(f"{reference}: staff worktree is unavailable")
     return Path.cwd()
@@ -582,7 +588,7 @@ class RowResolver:
         self._local_facts: dict[tuple[str, str], tuple[str, str]] = {}
 
     def _holder(self, row: staff.StaffRow) -> staff.StaffRow:
-        if row.kind != "worker":
+        if base_kind(row.kind) != "worker":
             return row
         parent = self.record.by_id(row.parent.id) if isinstance(row.parent, staff.ReportsTo) else None
         if parent is None:
@@ -606,13 +612,13 @@ class RowResolver:
                 requests.update((("git", str(tree.path)), ("file", str(tree.path / ".unit.toml"))))
             elif not production_documents_only and isinstance(tree, RemovedWorktree) and tree.machine == machine:
                 requests.add(("file", str(configuration.parked_path(owner.id, home=Path("~")))))
-            if owner.kind == "unit" and isinstance(owner.parent, staff.ReportsTo):
+            if base_kind(owner.kind) == "unit" and isinstance(owner.parent, staff.ReportsTo):
                 owner = self.record.by_id(owner.parent.id) or owner
             if isinstance(owner.doc, (staff.LiveDoc, staff.WrappedDoc)) and owner.doc.machine == machine:
                 requests.add(("file", str(owner.doc.path)))
                 if not production_documents_only:
                     requests.update((("git", str(owner.doc.path.parent)), ("merge-branch", str(owner.doc.path))))
-                    if owner.kind == "showrunner":
+                    if base_kind(owner.kind) == "showrunner":
                         requests.add(("production-session-directory", str(owner.doc.path)))
         return sorted(requests)
 
@@ -670,7 +676,7 @@ class RowResolver:
 
     def unit_config(self, row: staff.StaffRow) -> UnitConfig | ConfigMissing | NoUnitConfig | LocationUnfilled | RetiredFactsUnavailable:
         holder = self._holder(row)
-        if holder.kind != "unit":
+        if base_kind(holder.kind) != "unit":
             return NoUnitConfig()
         tree = holder.worktree
         if isinstance(tree, WorktreeUnfilled):
@@ -719,9 +725,9 @@ class RowResolver:
 
     def production_doc(self, row: staff.StaffRow) -> ProductionDoc | DocumentUnavailable | LocationUnfilled:
         owner = self._holder(row)
-        if owner.kind == "unit":
+        if base_kind(owner.kind) == "unit":
             parent = self.record.parent_of(owner)
-            if parent is None or parent.kind != "showrunner":
+            if parent is None or base_kind(parent.kind) != "showrunner":
                 return DocumentUnavailable(f"{owner.name}: no showrunner staff parent")
             owner = parent
         doc = owner.doc
@@ -852,10 +858,10 @@ def unit_match(selector: UnitMember | ObservedUnit, record: staff.StaffSnapshot,
         reference = reference.unit
     if isinstance(reference, StoredReference):
         row = record.by_member_reference(reference.id)
-        matches = [row] if row is not None and row.kind == "unit" else []
+        matches = [row] if row is not None and row.kind in ("unit", "test_unit") else []
     elif isinstance(reference, LiveSession):
         row = record.by_current_session(reference.id)
-        matches = [row] if row is not None and row.kind == "unit" else []
+        matches = [row] if row is not None and row.kind in ("unit", "test_unit") else []
     elif isinstance(reference, UnitExclusion):
         units = record.find(kind="unit")
         matches = [row for row in units if str(row.id) == reference.value]
@@ -867,7 +873,14 @@ def unit_match(selector: UnitMember | ObservedUnit, record: staff.StaffSnapshot,
     else:
         from scripts.production import unit_names
 
-        matches = [row for row in record.find(kind="unit") if row.name == unit_names.name(selector.unit)]
+        name = unit_names.name(selector.unit)
+        named = [row for row in record.rows if row.name == name]
+        if isinstance(parent, RequiredParent):
+            kind = "test_unit" if parent.row.kind == "test_showrunner" else "unit"
+            matches = [row for row in named if row.kind == kind]
+        else:
+            matches = ([row for row in named if row.kind == "unit"]
+                       or [row for row in named if row.kind == "test_unit"])
     if isinstance(selector, UnitMember):
         matches = [row for row in matches if isinstance(parent, RequiredParent) and row.parent == staff.ReportsTo(parent.row.id)]
     if len(matches) > 1:
@@ -903,7 +916,8 @@ class MemberSources:
             if isinstance(parent, NoSuchMember):
                 return NoSuchMember(selector)
             return unit_match(selector, record, parent=RequiredParent(parent.row))
-        row = next((row for row in record.find(kind="showrunner") if row.name == selector.name), None)
+        row = next((row for kind in ("showrunner", "test_showrunner") for row in record.rows
+                    if row.kind == kind and row.name == selector.name), None)
         return MemberFound(row) if row is not None else NoSuchMember(selector)
 
 
@@ -1220,11 +1234,16 @@ def production_members(record: staff.StaffSnapshot) -> dict[str, tuple[staff.Sta
 
 def group_labeled_sessions(marked: SessionLabelObservations | Iterable[LabeledSession], *,
                        record: staff.StaffSnapshot | None = None,
-                       sources: MemberSources | None = None) -> LabeledProductions:
+                       sources: MemberSources | None = None,
+                       test_showrunner: staff.StaffRow | None = None) -> LabeledProductions:
     """Join native runtime identities to their recorded parents."""
     record = record if record is not None else staff.snapshot()
     sources = sources if sources is not None else member_sources()
-    return _group_labeled_sessions(marked, record, production_members(record), sources.launches)
+    membership = production_members(record)
+    if test_showrunner is not None:
+        membership[test_showrunner.name] = tuple(row for row in staff.active(record, "test_unit")
+                                                if row.reports_to(test_showrunner.id))
+    return _group_labeled_sessions(marked, record, membership, sources.launches)
 
 
 def retained_session_labels(marked: SessionLabelObservations | Iterable[LabeledSession], row: staff.StaffRow, production_name: str, *,
@@ -1291,13 +1310,15 @@ def _group_labeled_sessions(marked: SessionLabelObservations | Iterable[LabeledS
         assigned = False
         for candidate in sorted(candidates):
             row = record.by_id(candidate)
-            if row is None or row.kind != "unit":
+            if row is None or base_kind(row.kind) != "unit":
                 continue
             production_name = parents.get(row.id)
             if production_name is None:
+                if row.kind == "test_unit":
+                    continue
                 parent = record.parent_of(row)
                 if (isinstance(row.worktree, staff.RemovedWorktree)
-                        or (parent is not None and parent.kind == "showrunner"
+                        or (parent is not None and base_kind(parent.kind) == "showrunner"
                             and isinstance(parent.doc, staff.WrappedDoc))):
                     continue
                 report_anomaly(f"{row.name}: no showrunner staff parent", pid=process_pid(unit))

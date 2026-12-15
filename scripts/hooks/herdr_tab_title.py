@@ -15,6 +15,7 @@ import sys
 from collections.abc import Mapping
 from typing import TypedDict, cast
 
+from scripts.production.development_roles import base_kind
 from scripts.herdr import herdr, worker_panes  # noqa: E402
 from scripts.herdr import herdr_types  # noqa: E402
 from scripts.message import sessions  # noqa: E402
@@ -79,12 +80,12 @@ def sync(payload: StopPayload, environment: Mapping[str, str]) -> bool:
         return False
     row = record.by_current_session(session_id)
     if row is not None:
-        if row.kind == "unit" and name and name != row.name:
+        if base_kind(row.kind) == "unit" and name and name != row.name:
             print(f"herdr title: {name!r} differs from unit {row.name!r}; use /agents rename.", file=sys.stderr)
         client = herdr.Herdr(shared)
         title = (worker_panes.agent_name(record.rows_by_id[cast(staff.ReportsTo, row.parent).id], row.name)
-                 if row.kind == "worker" else row.name)
-        return client.retitle(pane, title, tab=row.kind != "worker")
+                 if base_kind(row.kind) == "worker" else row.name)
+        return client.retitle(pane, title, tab=base_kind(row.kind) != "worker")
     if not records and registry.unreadable:
         print(f"herdr title: session registry unreadable for {session_id}.", file=sys.stderr)
         return False

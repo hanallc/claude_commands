@@ -4,6 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from scripts.production import staff, staff_sources
+from scripts.production.development_roles import base_kind
 from scripts.production import unit_lookup
 
 
@@ -22,6 +23,6 @@ def showrunner_id(reference: str, *, record: staff.StaffSnapshot | None = None) 
         if isinstance(found, staff_sources.NoSuchMember):
             raise staff.StaffRefused(f"{reference}: showrunner ownership evidence is unavailable")
         row = found.row
-    if row.kind != "showrunner":
+    if base_kind(row.kind) != "showrunner":
         raise staff.StaffRefused(f"{reference}: expected a showrunner staff row")
     return row.id

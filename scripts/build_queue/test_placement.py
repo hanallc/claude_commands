@@ -5660,6 +5660,42 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
             command_kind="check", candidates=(placement.PlacementCandidate(destination),)))
         return settings, request, destination
 
+    def test_placement_reads_the_repository_identities_once_for_each_checkout(self) -> None:
+        # natedev 10:20 HKT Dec 15: each placement request and each pass started Git processes for every waiting step,
+        # so the loop answered no query for 0.5 s at a time (builds fault).
+        with PlacementFixture() as fixture:
+            _ = write_config_fixture(fixture.root / "build_targets.conf",
+                "targets=fixture\nkind.fixture=ssh\nplatform.fixture=macos\nsettings.fixture=target.conf\n"
+                + "enabled.fixture=on\nlanes.fixture.hana=1\n" + UNREACHABLE_WAIT_FIXTURE)
+            _ = write_config_fixture(fixture.root / "target.conf", "host=fixture\nexecution_transport=ssh\n"
+                                     + "probe_timeout_s=10\nkinds=check\n", template="mac_test")
+            repository = fixture.root / "hana"
+            _ = subprocess.run(["git", "init", "-q", str(repository)], check=True)
+            request = placement_request(fixture)
+            request = replace(request, constraints=replace(request.constraints, repository=str(repository),
+                                                           command_kind="check"))
+            current = cast(Callable[[wire.PlacementRequest], dict[str, placement.AllowedHost | placement.FixedExclusion]],
+                           getattr(fixture.server, "_current_fixed_eligibility"))
+            configured = cast(Callable[[wire.PlacementRequest, str, service.RepositoryIdentities],
+                                       tuple[placement.PlacementCandidate, ...] | str],
+                              getattr(service, "_configured_candidates"))
+            with (mock.patch.object(eligibility, "repository_identity", wraps=eligibility.repository_identity) as identity,
+                  mock.patch.object(claim_state, "mac_repository_identity",
+                                    wraps=claim_state.mac_repository_identity) as mac_identity):
+                # Each pass reads the live eligibility of each waiting step.
+                passes: list[dict[str, placement.AllowedHost | placement.FixedExclusion]] = []
+                for _ in range(2):
+                    _ = fixture.run_pass()
+                    passes.append(current(request))
+                self.assertEqual((identity.call_count, mac_identity.call_count), (1, 1))
+                # Each placement ask builds the step's candidates with the service's map.
+                asked = [configured(request, "", fixture.server.repository_identities) for _ in range(2)]
+            self.assertEqual((identity.call_count, mac_identity.call_count), (1, 1))
+            self.assertEqual(asked[0], asked[1])
+            self.assertIsInstance(asked[0], tuple)
+            self.assertEqual(passes[0], passes[1])
+            self.assertIn("fixture", passes[0])
+
     def commit_settings(self, settings: Path) -> None:
         git = ("git", "-C", str(settings.parent))
         _ = subprocess.run((*git, "init", "-q"), check=True)

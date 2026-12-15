@@ -413,7 +413,9 @@ BATCH_WAITS: dict[Kind, BatchWait] = {"producer": BatchWait.GROUP, "showrunner":
 
 
 def batch_wait(kind: Kind) -> BatchWait | NoBatchWait:
-    return BATCH_WAITS.get(kind, NoBatchWait.DIRECT)
+    from scripts.production.development_roles import base_kind
+
+    return BATCH_WAITS.get(base_kind(kind), NoBatchWait.DIRECT)
 
 
 @dataclass(frozen=True)
