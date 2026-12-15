@@ -24,7 +24,7 @@ from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT_FLAG
 from scripts.lib import cancellation, file_lock
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.main_push_lock import merge_lock
-from scripts.production import land_runs, staff, the_list, waits_on
+from scripts.production import land_runs, record_store, staff, the_list, waits_on
 from scripts.production.investigation import ListDestination as ListDestination
 from scripts.production.production_doc import Refusal as CheckpointRefusal
 
@@ -370,11 +370,16 @@ def _load_list_item(destination: ListDestination) -> the_list.ListItem | None:
 
 def _find_list_item(reference: str) -> the_list.ScannedListRow | None:
     if (destination := _item_destination(reference)) is not None:
-        item = _load_list_item(destination)
-        return the_list.ScannedListRow(destination.keeper, item) if item is not None else None
+        identity = f"L{destination.number}"
+        if not record_store.saved_path_exists(the_list.folder(destination.keeper) / f"{identity}.md"):
+            return None
+        try:
+            return the_list.ScannedListRow(destination.keeper, the_list.load(destination.keeper, identity))
+        except RecursionError as error:
+            raise the_list.IncompleteListScan(f"{reference}: {error}") from error
     if (number := _ITEM_NUMBER.fullmatch(reference)) is None:
         return None
-    matches = the_list.display_list_records(include_closed=True, only_items=frozenset({f"L{number[1]}"}))
+    matches = the_list.scan_list_records(only_items=frozenset({f"L{number[1]}"}))
     return matches[0] if len(matches) == 1 else None
 
 
@@ -1097,14 +1102,10 @@ def _read_red_fixes() -> dict[str, str]:
         return {}
 
 
-def _save_red_fix(commit: str, item: str) -> None:
-    """Remember the List item of a claimed red fix until the bump gate of its commit is green.
-
-    Entries of items that are no longer open merge blocking items go, so the file stays small.
-    """
-    fixes = {saved: number for saved, number in _read_red_fixes().items()
-             if _open_blocking(_find_list_item(number))}
-    write_text_atomic(_red_fix_path(), json.dumps({**fixes, commit: item}, indent=1) + "\n")
+def _open_red_fixes() -> dict[str, str]:
+    """Read prior red fixes and keep those that still block merges."""
+    return {commit: reference for commit, reference in _read_red_fixes().items()
+            if _open_blocking(_find_list_item(reference))}
 
 
 def release_red_fix_holds(commit: str) -> str:
@@ -1161,14 +1162,16 @@ def take_bump(*, retry_filing: RetryFiling | None = None) -> str:
                               for member in group.members if member.outcome in (
                                   merge_bisect.Outcome.PENDING, merge_bisect.Outcome.HELD_WITH_ANCESTOR)}
         # nate, Dec 11: natemerge takes a fix for a red main first, with no bump add and no stop order.
-        ordered = sorted(enumerate(items), key=lambda pair: not _red_fix(pair[1]))
-        for index, row in ordered:
-            if ((row.get("bump", False) or _red_fix(row)) and _ready(row) and (entry := _claim_request(row)) is not None
+        ordered = sorted(((_red_fix(row), index, row) for index, row in enumerate(items)), key=lambda entry: not entry[0])
+        for red_fix, index, row in ordered:
+            if ((row.get("bump", False) or red_fix) and _ready(row) and (entry := _claim_request(row)) is not None
                     and (*_target(row)[:2], entry.row) not in active_checkpoints and not held(row)):
+                fixes = _open_red_fixes() if red_fix else {}
                 claim = BumpClaim(row=row, merged=False, index=index, claim_id=secrets.token_hex(32))
                 _save_bump(claim)
-                if _red_fix(row):
-                    _save_red_fix(entry.row.commit, row.get("item", ""))
+                if red_fix:
+                    fixes[entry.row.commit] = row.get("item", "")
+                    write_text_atomic(_red_fix_path(), json.dumps(fixes, indent=1) + "\n")
                 _remove_request(items, row, f"bump {_bump_id(claim)}")
                 return shlex.join(_bump_words(claim))
     return ""

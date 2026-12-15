@@ -2287,6 +2287,34 @@ sys.exit(1)
             self.assertEqual(detached_runs.unit_gate_activity(unit_id),
                              detached_runs.GateActivity(finished_at=stamped_end.timestamp()))
 
+    def test_unit_gate_activity_counts_detached_verify(self) -> None:
+        command = ["bash", str(Path.home() / ".claude/scripts/direct/verify.sh"), "lint", "hana"]
+        path = self.record(command)
+        self.update_record(path, command_pid=DEAD_PID, command_group=DEAD_PID)
+        with (patch.object(detached_runs, "director_run_folder", return_value=self.session),
+              patch.object(worker_panes, "parent_run_index", return_value={}),
+              patch.object(detached_runs, "_group_is_live", return_value=True)):
+            self.assertEqual(detached_runs.unit_gate_activity(self.unit.id), detached_runs.GateActivity(live=True))
+
+    def test_unit_gate_activity_handles_end_time_stat_errors(self) -> None:
+        path = self.record(["scripts/lib/py", "scripts/production/gate.py", "--affected"])
+        self.update_record(path, status="finished", log=str(path / "output.log"))
+        finished = datetime.fromisoformat(OLD_END).timestamp()
+        os.utime(path, (finished, finished))
+        real_stat = Path.stat
+
+        def stat(target: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+            if target == path:
+                raise PermissionError("cannot read the run record time")
+            return real_stat(target, follow_symlinks=follow_symlinks)
+
+        with (patch.object(detached_runs, "director_run_folder", return_value=self.session),
+              patch.object(worker_panes, "parent_run_index", return_value={})):
+            self.assertEqual(detached_runs.unit_gate_activity(self.unit.id),
+                             detached_runs.GateActivity(finished_at=finished))
+            with patch.object(Path, "stat", stat):
+                self.assertEqual(detached_runs.unit_gate_activity(self.unit.id), detached_runs.GateActivity())
+
     def test_failed_ps_does_not_reap_a_run(self) -> None:
         absent = subprocess.CompletedProcess(["ps"], 1, "", "")
         exists = Path.exists
@@ -2978,6 +3006,23 @@ sys.exit(1)
         events = scope / "cgroup.events"
         _ = events.write_text("populated 1\n")
         return path, cgroups, events
+
+    @unittest.skipUnless(process_stop.supported(), "run slices need Linux")
+    def test_unit_gate_activity_reads_live_and_ended_command_slices(self) -> None:
+        path, cgroups, events = self.record_populated_slice()
+        self.update_record(path, command=["scripts/lib/py", "scripts/production/gate.py", "--affected"], pid=DEAD_PID)
+        finished = datetime.fromisoformat(OLD_END).timestamp()
+        log = path.with_suffix(".log")
+        _ = log.write_text("Gate output\n")
+        os.utime(log, (finished, finished))
+        with (patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(self.root / "runtime")}),
+              patch.object(detached_runs, "director_run_folder", return_value=self.session),
+              patch.object(worker_panes, "parent_run_index", return_value={}),
+              patch.object(process_stop, "CGROUP_ROOT", cgroups)):
+            self.assertEqual(detached_runs.unit_gate_activity(self.unit.id), detached_runs.GateActivity(live=True))
+            _ = events.write_text("populated 0\n")
+            self.assertEqual(detached_runs.unit_gate_activity(self.unit.id),
+                             detached_runs.GateActivity(finished_at=finished))
 
     def test_live_run_index_keeps_a_slice_after_its_supervisor_exits(self) -> None:
         path, cgroups, events = self.record_populated_slice()
@@ -11008,6 +11053,52 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
             self.assertEqual(detached_runs.main(["start", "--session-dir", str(self.run_dir), "--to", name,
                                                 "--", *command]), 0)
         spawn.assert_called_once()
+
+
+
+class SignaledWaiterFinishTests(unittest.TestCase):
+    """A finisher completes a signaled run whose command already ended."""
+
+    def test_a_stale_signal_note_with_a_gone_leader_finishes_the_saved_exit(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        config = root / "config"
+        config.mkdir()
+        for name in ("detached_runs", "shutdown"):
+            _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / f"config/{name}.conf",
+                                         config / f"{name}.conf")
+        self.enterContext(patch.dict(os.environ, {"XDG_STATE_HOME": str(root / "state"), "CONF_DIR": str(config)}))
+        queue = root / "state/detached-runs"
+        queue.mkdir(parents=True)
+        path = root / "run.json"
+        write_text_atomic(path, "{}")
+        write_text_atomic(path.with_suffix(".exit"), "143\n")
+        (queue / path.name).symlink_to(path)
+        # The waiter saved the signal note. The first finisher sent TERM and exited before the exit file.
+        (queue / f"{path.stem}.signaled").touch()
+        leader = subprocess.Popen(["true"])
+        self.assertEqual(leader.wait(timeout=TEST_HANG_GUARD_SECS), 0)
+        record: detached_runs.RunRecord = {
+            "run_id": path.stem, "status": "running", "session_dir": str(root), "worker": "", "staff_id": "",
+            "label": "fixture", "command": ["true"], "log": str(root / "run.log"), "started_at": 0.0,
+            "pid": DEAD_PID, "director_dir": str(root), "done_message_file": str(root / "done.txt"),
+            "command_group": leader.pid, "command_pid": leader.pid, "command_started": "fixture start"}
+        signal_command = detached_runs._signal_waiter_command  # pyright: ignore[reportPrivateUsage]
+        calls: list[Path] = []
+
+        def signal_once(path: Path, record: detached_runs.RunRecord, deadline: float | None, now: float) -> float:
+            calls.append(path)
+            if len(calls) > 1:
+                raise AssertionError("the finisher signaled the ended command again")
+            return signal_command(path, record, deadline, now)
+
+        lock = os.open(queue / ".finish.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, lock)
+        with (patch.object(detached_runs, "_read_record_if_present", return_value=record),
+              patch.object(detached_runs, "_signal_waiter_command", signal_once),
+              patch.object(detached_runs, "_finish_queued", return_value=0) as finish):
+            self.assertEqual(detached_runs.main(["finish-pending", str(lock)]), 0)
+        self.assertEqual(calls, [path])
+        finish.assert_called_once_with(path, lock)
 
 
 if __name__ == "__main__":

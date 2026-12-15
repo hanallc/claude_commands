@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple, Protocol, TypedDict, cast, final
 
 from scripts.lib import autocompact, conf, conf_reads, machines, registry_rows
-from scripts.production.development_roles import base_kind, is_test_kind, is_test_role, staff_kind
+from scripts.production.development_roles import base_kind, is_test_kind, staff_kind
 from scripts.lib.registry_rows import COMPACT_ROLES as COMPACT_ROLES, CompactRole as CompactRole
 from scripts.lib.registry_rows import parse_registry as parse_registry
 from scripts.lib.registry_rows import registry_path as registry_path
@@ -651,7 +651,7 @@ def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
                 if staff.StaffId(name) in worker_ids:
                     stale[location] = row.value
             elif ((address.role, name) in retired_names
-                  or (members is None and address.role == "unit" and is_test_role(name))):
+                  or (members is None and address.encoded() in record.retired_test_model_keys)):
                 namesakes = (owner for owner in enrolled
                              if base_kind(owner.kind) == address.role and name in owner.current_and_former_names)
                 if len(address.components) == 2:
@@ -678,6 +678,7 @@ def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
             if pilot_reserved(address, value, authority):
                 return True
         except (OSError, subprocess.SubprocessError):
+            print(f"Kept {address.encoded()} because the pilot intent check failed.", file=sys.stderr)
             return True
         checked_absent.add((address, value))
         return False
@@ -686,8 +687,6 @@ def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
         return (address, value) not in checked_absent
 
     selected = candidates(before, authority, check_reservation)
-    if not selected:
-        return
 
     def remove(text: str, rows: Mapping[tuple[str, str], str]) -> str:
         changes = [registry_rows.RowChange(section, key, "") for section, key in rows]
@@ -701,10 +700,35 @@ def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
             raise ValueError("a retired test model row changed before cleanup")
         return remove(latest, {location: selected[location] for location in targets})
 
-    saved = save_registry(path, before, remove(before, selected), "remove retired test model rows",
-                          edit_latest=edit_latest, publish_conditionally=True)
-    if saved.publication in (RegistryPublication.DEFERRED, RegistryPublication.UNCONFIRMED):
-        raise OSError(saved.detail)
+    latest = before
+    if selected:
+        saved = save_registry(path, before, remove(before, selected), "remove retired test model rows",
+                              edit_latest=edit_latest, publish_conditionally=True)
+        if saved.publication in (RegistryPublication.DEFERRED, RegistryPublication.UNCONFIRMED):
+            raise OSError(saved.detail)
+        latest = saved.text
+    if local_authority and authority.retired_test_model_keys:
+        old_roles = registry_rows.role_values(before)
+        roles = registry_rows.role_values(latest) if selected else old_roles
+        approved = registry_rows.approved_role_form(before)
+        removed = {address.encoded() for section, key in selected
+                   if (address := registry_rows.role_row_key(
+                       registry_rows.RegistryRow(section, key, "", ""), approved=approved)) is not None}
+        cleared: set[str] = set()
+        for key in sorted(authority.retired_test_model_keys):
+            if ("roles", key) in roles:
+                continue
+            if key not in removed:
+                if ("roles", key) in old_roles:
+                    continue
+                try:
+                    address = registry_rows.parse_role_key(key)
+                except ValueError:
+                    continue
+                if address.role == "unit" and address.components and check_reservation(address, ""):
+                    continue
+            cleared.add(key)
+        staff.clear_retired_test_model_keys(frozenset(cleared))
 
 
 class ProfileChangePending(ValueError):
@@ -869,9 +893,10 @@ def prospective_unit_owner(name: str, parent_id: str, launch_intent: str,
     if not launch_intent:
         raise ValueError("a prospective unit requires a launch intent")
     parent = record.by_id(staff.StaffId(parent_id))
-    if parent is None or parent not in staff.active(record, staff.admission_kind("showrunner", name)):
+    if parent is None or base_kind(parent.kind) != "showrunner" or parent not in staff.active(record, parent.kind):
         raise ValueError(f"no showrunner owns {parent_id!r}")
-    namesakes = [row for row in staff.active(record, staff.admission_kind("unit", name)) if row.name == name]
+    kind = staff.admission_kind("unit", name, parent_kind=parent.kind)
+    namesakes = [row for row in staff.active(record, kind) if row.name == name]
     if any(record.parent_of(row) == parent for row in namesakes):
         raise ValueError(f"unit address {parent.name}/{name} is already claimed")
     keys = _profile_keys("unit", name, parent.name, "", "", not namesakes)
@@ -1237,7 +1262,7 @@ def _require_owned_profile_available(keys: Sequence[str], owner: ProfileOwner) -
     if isinstance(owner, EnrolledProfileOwner):
         _require_available_profile(keys, owner.staff_id, test_member=is_test_kind(owner.kind))
     elif isinstance(owner, ProspectiveUnitOwner):
-        _require_available_profile(keys, test_member=is_test_role(owner.name))
+        _require_available_profile(keys, test_member=is_test_kind(owner.parent_kind))
     elif isinstance(owner, AdHocProfileOwner):
         _require_available_profile(keys)
 
@@ -1317,7 +1342,7 @@ def publish_pilot_profile(registry: Path, owner: ProspectiveUnitOwner, triple: R
                           expected: PilotWritePreconditions,
                           current_owner: Callable[[], ProspectiveUnitOwner]) -> SavedRegistry:
     """Apply a pilot intent with the preconditions saved before its first write."""
-    if not (is_test_role(owner.name) and is_test_kind(owner.parent_kind)):
+    if not is_test_kind(owner.parent_kind):
         raise ValueError("pilot publication requires a prospective test unit and test parent")
     pilot = PilotProfilePublication(owner.key, triple, owner.launch_intent)
     path, target = _pilot_repository(registry)
@@ -1347,7 +1372,7 @@ def prepare_pilot_profile_edit(owner: ProspectiveUnitOwner, snapshot: RegistryEd
 def _pilot_profile_edit(edit: ConditionalProfileEdit) -> tuple[ProspectiveUnitOwner, PilotProfilePublication]:
     owner = edit.owner
     if (not isinstance(owner, ProspectiveUnitOwner)
-            or not (is_test_role(owner.name) and is_test_kind(owner.parent_kind))):
+            or not is_test_kind(owner.parent_kind)):
         raise ValueError("pilot publication requires a prospective test unit and test parent")
     pilot = PilotProfilePublication(owner.key, edit.result.triple, owner.launch_intent)
     values = registry_rows.role_values(edit.rows.snapshot.text)
@@ -3071,8 +3096,8 @@ def pilot_profile_commit(registry: Path, pilot: PilotProfilePublication) -> Pend
     from scripts.lib import main_push_lock
 
     _, target = _pilot_repository(registry)
-    if main_push_lock.merge_running(target.repository):
-        raise OSError("pilot profile publication is pending during the running merge")
+    if (production := main_push_lock.running_merge(target.repository)) is not None:
+        raise OSError(f"A merge of {production} runs now. Run the same command again when it ends.")
     repo = target.repository
     head = _git(repo, "rev-parse", "HEAD")
     commit = _pilot_commit(repo, head, pilot)

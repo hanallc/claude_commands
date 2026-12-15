@@ -980,6 +980,26 @@ runpy.run_path(str(script), run_name='__main__')
         self.assertIn("from 2026-10-06 12:00 PDT", notices[0]["text"])
         self.assertEqual(self.checkpoint_records()[0].reported, first_due + interval)
 
+    def test_checkpoint_notice_survives_an_unreadable_gate_record(self) -> None:
+        record = self.open_checkpoint(START)
+        folder = self.root / "gate-runs"
+        runs = folder / detached_runs.DETACHED_RUNS_DIR
+        runs.mkdir(parents=True)
+        damaged = runs / f"damaged@{record.unit_id}.json"
+        _ = damaged.write_text("[]\n")
+        due = START + self.checkpoint_stall_seconds()
+        interval = CHECKPOINT_TICK_SECONDS
+        diagnostic = f"stall-watch: checkpoint: {damaged}: worker state unreadable: expected a JSON object"
+        with mock.patch.object(detached_runs, "director_run_folder", return_value=folder):
+            self.check_checkpoint_tick(due)
+            first = self.tick(due + interval)
+            self.assertEqual((first.returncode, first.stderr.splitlines()), (0, [diagnostic]))
+            self.assertEqual(self.checkpoint_notices(), [])
+            second = self.tick(due + 2 * interval)
+            self.assertEqual((second.returncode, second.stderr.splitlines()), (0, [diagnostic]))
+        self.assertEqual(len(self.checkpoint_notices()), 1)
+        self.assertEqual(self.checkpoint_records()[0].reported, due + 2 * interval)
+
     def test_checkpoint_notice_waits_until_overlapping_gates_end(self) -> None:
         record = self.open_checkpoint(START)
         stall = self.checkpoint_stall_seconds()

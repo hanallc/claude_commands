@@ -1614,7 +1614,7 @@ def checkpoint_deliveries(now: float, stall_minutes: float, *, deadline: float) 
     cursor = STATE_DIR / "checkpoint.cursor"
     work: list[checkpoint_store.Checkpoint] = []
     deliveries: list[checkpoint_store.Checkpoint] = []
-    gates: dict[str, detached_runs.GateActivity | None] = {}
+    gates: dict[str, detached_runs.GateActivity] = {}
     previous = checkpoint_rotation(cursor)
     first = next((index for index, record in enumerate(records) if checkpoint_cursor(record) > previous), 0)
     for record in records[first:] + records[:first]:
@@ -1627,12 +1627,12 @@ def checkpoint_deliveries(now: float, stall_minutes: float, *, deadline: float) 
             if now - record.time <= stall_minutes * 60:
                 continue
             if record.unit_id not in gates:
-                gates[record.unit_id] = None
-                gates[record.unit_id] = detached_runs.unit_gate_activity(staff.StaffId(record.unit_id))
-            gate = gates[record.unit_id]
-            if gate is None:
-                continue
-            checked = checkpoint_gate_observation(record, gate, now)
+                try:
+                    gates[record.unit_id] = detached_runs.unit_gate_activity(staff.StaffId(record.unit_id))
+                except Exception as error:
+                    checkpoint_diagnostic(str(error))
+                    gates[record.unit_id] = detached_runs.GateActivity()
+            checked = checkpoint_gate_observation(record, gates[record.unit_id], now)
             if checked != record and not checkpoint_store.update(STATE_DIR, record, checked):
                 continue
             record = checked

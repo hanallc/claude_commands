@@ -2345,7 +2345,7 @@ def unit_gate_activity(identity: staff.StaffId) -> GateActivity:
             scope = _scope_command_tail(command[_command_program_index(command):])
             argv = command if scope is None or _uses_unsupported_systemd_run(command) else scope
             copied = copies_run_command(argv)
-            if command_program(copied.arguments if isinstance(copied, CopiesRunCommand) else argv) != "gate.py":
+            if command_program(copied.arguments if isinstance(copied, CopiesRunCommand) else argv) not in ("gate.py", "verify.sh"):
                 continue
             end = run_finish_time(raw)
             if raw["status"] == "running" and isinstance(end, RunFinishTimeUnknown):
@@ -2359,8 +2359,8 @@ def unit_gate_activity(identity: staff.StaffId) -> GateActivity:
             if isinstance(end, RunFinishTimeUnknown):
                 try:
                     finished.append(Path(raw["log"]).stat().st_mtime)
-                except FileNotFoundError:
-                    with contextlib.suppress(FileNotFoundError):
+                except OSError:
+                    with contextlib.suppress(OSError):
                         finished.append(path.stat().st_mtime)
             else:
                 finished.append(end.exclusive_bound if isinstance(end, RunFinishedBefore) else end)
@@ -5604,7 +5604,11 @@ def _signal_waiter_command(path: Path, record: RunRecord, deadline: float | None
     if group is None:
         return now
     if deadline is None:
-        _signal_stopped_command(group, signal.SIGTERM)
+        try:
+            _signal_stopped_command(group, signal.SIGTERM)
+        except ProcessLookupError:
+            # A new finisher can find the note after the command ended. Finish the saved exit (List 2896).
+            return 0
         grace, _ = _scope_stop_graces()
         return now + grace
     if deadline > now:

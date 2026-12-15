@@ -41,7 +41,7 @@ from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.lib.transcripts import uncompressed_path
 from scripts.whoami import note_file, quota_state
 from scripts.production import development_roles, hold_registry, session_staff, staff, worker_admission
-from scripts.production.development_roles import base_kind, is_test_kind, is_test_role
+from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.production.production_doc import EnrolledPaths, ProductionPathsError, resolve_production_paths
 from scripts.production.staff import serving_merge_unit
 from scripts.agents import detached_run_process, member_launch, pane_record, shutdown_record, worker_lifecycle
@@ -1821,7 +1821,7 @@ def bind_worker_launch(record: staff.StaffSnapshot, owner: staff.StaffRow, name:
             settings = role_launch_settings(role, "assigned", configuration)
         if model_override is not None:
             settings = model_override(settings)
-        configured = _configured_worker_profile(row, settings, name=name.value)
+        configured = _configured_worker_profile(row, settings, test_role=is_test_kind(owner.kind))
         if configured.account.tool != settings.kind:
             raise ValueError("the worker launch family changed")
         if isinstance(policy, UseRolePolicy):
@@ -1842,8 +1842,8 @@ def bind_worker_launch(record: staff.StaffSnapshot, owner: staff.StaffRow, name:
 
 def _configured_worker_profile(row: staff.StaffRow | None,
                                settings: models_registry.LaunchSettings, *,
-                               local_only: bool = False, name: str = "") -> member_launch.ConfiguredLaunch:
-    if row is None and is_test_role(name):
+                               local_only: bool = False, test_role: bool = False) -> member_launch.ConfiguredLaunch:
+    if row is None and test_role:
         group = "workers" if settings.kind == "codex" else "showrunners"
         pin = moves.test_member_account(group)
         return member_launch.ConfiguredLaunch(pin, member_launch.ModelId(settings.model),
@@ -2695,7 +2695,8 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
             return StartRefused(StartRefusal.BUSY_ROLE_CHANGE, "the worker changed before startup")
     elif refreshed is not None:
         return StartRefused(StartRefusal.BUSY_ROLE_CHANGE, "the worker changed before startup")
-    kind = refreshed.kind if refreshed is not None else staff.admission_kind("worker", allowed.name)
+    kind = (refreshed.kind if refreshed is not None
+            else staff.admission_kind("worker", allowed.name, parent_kind=owner.kind))
     if kind not in ("worker", "test_worker"):
         return AdmissionRefused("the admitted row is not a worker")
     if isinstance(binding, WorkerLaunchBinding):
@@ -2827,7 +2828,7 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
         if isinstance(binding, WorkerLaunchBinding):
             configured = binding.configured
         elif row is None and kind == "test_worker":
-            configured = _configured_worker_profile(row, policy.settings, name=name.value)
+            configured = _configured_worker_profile(row, policy.settings, test_role=True)
         elif row is not None and row.role == staff.KnownWorkerRole(role):
             configured = member_launch.configured_launch(row.id, worker_family=policy.settings.kind, configuration=configuration)
         else:

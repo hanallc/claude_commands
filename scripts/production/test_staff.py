@@ -9,6 +9,7 @@ import json
 import multiprocessing
 import os
 import shlex
+import socket
 import stat
 import subprocess
 import sys
@@ -3363,7 +3364,7 @@ class StaffTests(StaffCommandTestCase):
             with self.subTest(proved=proved):
                 prefix = f"i1716-{uuid4().hex[:8]}-1"
                 source = fixture_member("test_producer", name=f"{prefix}-producer")
-                name = f"{prefix}-clone"
+                name = f"fixture-clone-{prefix.removeprefix('i1716-')}"
                 identity = staff.native_id(fixture_runtime_id(name))
                 home = staff.SessionHome(self.root / name / ".codex4")
                 folder = staff.PresentWorktree("mac", self.root / name / "launch")
@@ -4524,6 +4525,100 @@ class StaffTests(StaffCommandTestCase):
         with staff.operation():
             row = fixture_member("showrunner", name="after-failure")
         self.assertEqual(staff.by_id(row.id), row)
+
+    def test_operation_releases_the_lock_while_a_duplicate_is_open(self) -> None:
+        path = self.staff_file.parent / "operation.lock"
+        with ExitStack() as descriptors:
+            with staff.operation():
+                descriptor = int(os.environ["STAFF_OPERATION_FD"])
+                _ = descriptors.enter_context(os.fdopen(os.dup(descriptor), "rb"))
+            with path.open("rb") as probe:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(probe, fcntl.LOCK_UN)
+
+    def test_exported_staff_locks_survive_owner_exit_until_the_child_finishes(self) -> None:
+        root = self.staff_file.parent
+        paths = (root / "operation.lock", root / "rows" / "borrowed.lock")
+        program = """import socket, sys
+from scripts.production import staff
+with socket.socket(fileno=int(sys.argv[1])) as ready:
+    with staff.operation(), staff.slot_operation("borrowed", "borrowed"):
+        ready.sendall(b"1")
+        ready.recv(1)
+"""
+        with ExitStack() as cleanup:
+            parent, child = socket.socketpair()
+            _ = cleanup.enter_context(parent)
+            _ = cleanup.enter_context(child)
+            parent.settimeout(TEST_HANG_GUARD_SECS)
+            with staff.operation(), staff.slot_operation("borrowed", "borrowed"):
+                exported = staff.operation_fds()
+                self.assertEqual(len(exported), len(paths))
+                process = cleanup.enter_context(subprocess.Popen(
+                    [sys.executable, "-c", program, str(child.fileno())], cwd=CHECKOUT,
+                    pass_fds=(*exported, child.fileno())))
+                _ = cleanup.callback(process.kill)
+                child.close()
+                self.assertEqual(parent.recv(1), b"1")
+            for path in paths:
+                with path.open("rb") as probe, self.assertRaises(BlockingIOError):
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            parent.sendall(b"1")
+            self.assertEqual(process.wait(timeout=TEST_HANG_GUARD_SECS), 0)
+            for path in paths:
+                with path.open("rb") as probe:
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_operation_acquires_its_own_lock_after_the_holder_releases(self) -> None:
+        path = self.staff_file.parent / "operation.lock"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        flock = fcntl.flock
+        with path.open("a") as owner, path.open("a") as unlocked:
+            flock(owner, fcntl.LOCK_EX)
+
+            def release_after_contention(lock: int | IO[bytes], flags: int) -> None:
+                try:
+                    flock(lock, flags)
+                except BlockingIOError:
+                    flock(owner, fcntl.LOCK_UN)
+                    raise
+
+            with (mock.patch.dict(os.environ, {"STAFF_OPERATION_FD": str(unlocked.fileno())}),
+                  mock.patch.object(fcntl, "flock", side_effect=release_after_contention),
+                  staff.operation()):
+                with path.open("rb") as probe, self.assertRaises(BlockingIOError):
+                    flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with path.open("rb") as probe:
+                flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_staff_locks_release_after_an_interruption_during_acquisition(self) -> None:
+        flock = fcntl.flock
+        root = self.staff_file.parent
+        cases: tuple[tuple[Path, Callable[[], object]], ...] = (
+            (root / "operation.lock", lambda: hold(staff.operation())),
+            (root / "rows" / "interrupted.lock", lambda: hold(staff.slot_operation("interrupted", "interrupted"))),
+            (self.staff_file.with_name(self.staff_file.name + ".lock"),
+             lambda: fixture_member("showrunner", name="interrupted")),
+        )
+
+        def hold(scope: AbstractContextManager[None]) -> None:
+            with scope:
+                self.fail("entered the interrupted lock scope")
+
+        for path, acquire in cases:
+            with self.subTest(path=path), ExitStack() as descriptors:
+                def interrupt_after_acquisition(lock: int | IO[bytes], flags: int) -> None:
+                    flock(lock, flags)
+                    if flags & fcntl.LOCK_EX:
+                        descriptor = lock if isinstance(lock, int) else lock.fileno()
+                        _ = descriptors.enter_context(os.fdopen(os.dup(descriptor), "rb"))
+                        raise KeyboardInterrupt
+
+                with (mock.patch.object(fcntl, "flock", side_effect=interrupt_after_acquisition),
+                      self.assertRaises(KeyboardInterrupt)):
+                    _ = acquire()
+                with path.open("rb") as probe:
+                    flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def test_operation_lock_errors_have_the_staff_unreadable_type(self) -> None:
         with mock.patch.object(fcntl, "flock", side_effect=OSError("lock failed")):

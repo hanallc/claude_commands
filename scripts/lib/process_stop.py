@@ -344,6 +344,10 @@ class GateController:
     def description(self) -> str:
         return f"Gate controller {self.record.stem}"
 
+    @property
+    def log_path(self) -> Path:
+        return self.record.with_suffix(".log")
+
     def _forget_index(self) -> None:
         if self.slice_name:
             index = _gate_controllers(self.slice_name) / self.record.name
@@ -487,8 +491,9 @@ class GateController:
                 return
         except (OSError, subprocess.SubprocessError) as error:
             raise GateControllerStopFailed(f"{self.unit}: {error}") from error
+        log_path = f" Read {self.log_path}." if self.unit.startswith("cloud-gate-") else ""
         raise GateControllerCleanupUnconfirmed(
-            "No cleanup receipt: the cleanup did not finish. Its cause is in the cleanup log: " + f"{self.unit}.")
+            "No cleanup receipt: the cleanup did not finish. Its cause is in the cleanup log: " + f"{self.unit}.{log_path}")
 
 
 def start_gate_controller() -> bool:

@@ -284,6 +284,14 @@ def held_flock_pids(keys: Collection[str], locks: str | None = None, *, reads: i
     return held
 
 
+def flock_holders(key: str, locks: str = PROC_LOCKS) -> tuple[tuple[int, str], ...]:
+    """Each process that holds a flock on the device key, with READ or WRITE; waiters ("->" lines) are left out."""
+    with open(locks, encoding="ascii", errors="replace") as handle:
+        lines = handle.read().splitlines()
+    return tuple((int(fields[4]), fields[3]) for fields in map(str.split, lines)
+                 if len(fields) > 5 and fields[1] == "FLOCK" and fields[4].isdigit() and fields[5] == key)
+
+
 def lock_holder(lock: str, locks: str = PROC_LOCKS, *, reads: int = PROC_LOCKS_READS) -> int | None:
     """Read the flock holder pid; repeat when the kernel omits a holder line."""
     try:

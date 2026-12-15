@@ -31,6 +31,7 @@ from functools import cached_property
 from importlib import import_module
 from itertools import chain
 from pathlib import Path
+from threading import Lock
 from typing import TYPE_CHECKING, ClassVar, IO, Literal, NamedTuple, NewType, Protocol, Required, Self, TypedDict, TypeVar, cast, override
 from uuid import UUID, uuid4
 
@@ -1372,6 +1373,7 @@ class StaffRecord(StaffDesignFields, total=False):
     pending_retire: list[StaffId]
     inputs: list[str]
     retirement_cleanup: dict[StaffId, object]
+    retired_test_model_keys: list[str]
     priority_request_proofs: dict[str, PriorityRequestOutcome]
     completeness: StaffCompleteness
     publication_receipts: dict[str, list[str]]
@@ -1390,6 +1392,7 @@ class StaffSnapshot:
     running_sessions: frozenset[str] | None = field(default=None, compare=False)
     retirement_cleanup: Mapping[StaffId, RetirementCleanupReceipt] = field(
         default_factory=lambda: dict[StaffId, RetirementCleanupReceipt](), kw_only=True)
+    retired_test_model_keys: frozenset[str] = field(default=frozenset(), kw_only=True)
 
     retired_producers: tuple[StaffRow, ...] = field(default=(), kw_only=True)
     priority_request_proofs: Mapping[PriorityRequestKey, PriorityRequestOutcome] = field(
@@ -1431,6 +1434,8 @@ class StaffSnapshot:
                                      **_design_worker_fields(self.design_workers, self.sealed_design_starts)}
         if self.retirement_cleanup:
             fields["retirement_cleanup"] = _retirement_receipts_json(self.retirement_cleanup)
+        if self.retired_test_model_keys:
+            fields["retired_test_model_keys"] = sorted(self.retired_test_model_keys)
         if self.publication_receipts:
             fields["publication_receipts"] = _publication_receipts_json(self.publication_receipts)
         return json.dumps(fields, sort_keys=True)
@@ -1824,21 +1829,72 @@ def child_environment(environment: Mapping[str, str]) -> dict[str, str]:
             if not key.startswith("STAFF_ROW_FD_") and key != "STAFF_ID"}
 
 
+_staff_lock_exports: dict[int, bool] = {}
+_staff_lock_exports_guard = Lock()
+_darwin_staff_locks = os.uname().sysname == "Darwin"
+
+
 def operation_fds() -> tuple[int, ...]:
-    """Descriptors a nested tool must preserve with subprocess pass_fds."""
-    result: list[int] = []
-    if _joined_operation(_file().parent / "operation.lock"):
-        result.append(int(os.environ["STAFF_OPERATION_FD"]))
-    for variable in os.environ:
-        if variable.startswith("STAFF_ROW_FD_"):
-            path, variable = _row_lock(variable.removeprefix("STAFF_ROW_FD_"))
-            if _joined_operation(path, variable):
-                result.append(int(os.environ[variable]))
-    return tuple(result)
+    """Export the operation and row locks for subprocess pass_fds."""
+    with _staff_lock_exports_guard:
+        paths = [(_operation_lock_path(_file()), "STAFF_OPERATION_FD")]
+        paths.extend(_row_lock(variable.removeprefix("STAFF_ROW_FD_"))
+                     for variable in os.environ.copy() if variable.startswith("STAFF_ROW_FD_"))
+        result: list[int] = []
+        for path, variable in paths:
+            if (descriptor := _joined_descriptor(path, variable)) is None:
+                continue
+            if descriptor in _staff_lock_exports:
+                _staff_lock_exports[descriptor] = True
+            result.append(descriptor)
+        return tuple(result)
 
 
 def _row_lock(key: str) -> tuple[Path, str]:
     return _file().parent / "rows" / f"{key}.lock", "STAFF_ROW_FD_" + key
+
+
+@contextmanager
+def _publish_staff_lock(lock: IO[bytes] | IO[str], variable: str) -> Generator[None]:
+    descriptor = lock.fileno()
+    previous = os.environ.get(variable)
+    with _staff_lock_exports_guard:
+        _staff_lock_exports[descriptor] = False
+    try:
+        os.environ[variable] = str(descriptor)
+        yield
+    finally:
+        if previous is None:
+            _ = os.environ.pop(variable, None)
+        else:
+            os.environ[variable] = previous
+
+
+def _release_staff_lock(lock: IO[bytes] | IO[str], *, joinable: bool) -> None:
+    if joinable:
+        with _staff_lock_exports_guard:
+            if _staff_lock_exports.pop(lock.fileno(), False):
+                return
+    try:
+        if joinable and _darwin_staff_locks:
+            # Clear the join flag before another descriptor can acquire the lock.
+            flags = fcntl.fcntl(lock, fcntl.F_GETFL)
+            _ = fcntl.fcntl(lock, fcntl.F_SETFL, flags & ~os.O_APPEND)
+    finally:
+        fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+@contextmanager
+def _release_staff_lock_on_exit(lock: IO[bytes] | IO[str], *, joinable: bool = False) -> Generator[None]:
+    """Install the unlock before a fresh descriptor can acquire the lock."""
+    try:
+        yield
+    except BaseException:
+        with suppress(OSError):
+            _release_staff_lock(lock, joinable=joinable)
+        raise
+    else:
+        _release_staff_lock(lock, joinable=joinable)
 
 
 def _current_slot_file(path: Path, descriptor: int) -> bool:
@@ -1854,7 +1910,7 @@ def _prune_slot_file(key: str) -> None:
         lock = path.open("rb")
     except FileNotFoundError:
         return
-    with lock:
+    with lock, _release_staff_lock_on_exit(lock):
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -1917,7 +1973,7 @@ def prove_slot_holder(key: str) -> lock_holder.ProvedLockHolder | None:
     from scripts.lib import lock_holder
 
     path, _ = _row_lock(key)
-    with path.open("rb") as lock:
+    with path.open("rb") as lock, _release_staff_lock_on_exit(lock):
         try:
             fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -1984,7 +2040,8 @@ def wait_for_upkeep_row(row: StaffRow, deadline: float) -> None:
     """Wait for upkeep to release this row before reading liveness."""
     path, _variable = _row_lock(row.id)
     try:
-        with path.open("rb", buffering=0) as lock, upkeep_lock_wait(max(0, deadline - time.monotonic())):
+        with (path.open("rb", buffering=0) as lock, _release_staff_lock_on_exit(lock),
+              upkeep_lock_wait(max(0, deadline - time.monotonic()))):
             try:
                 _acquire_slot(lock, row.name)
             except UpkeepRowBusy:
@@ -2050,7 +2107,7 @@ def _slot_operation(key: str, name: str, *, join: bool = True,
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     while True:
-        with path.open("a+b", buffering=0) as lock:
+        with path.open("a+b", buffering=0) as lock, _release_staff_lock_on_exit(lock, joinable=True):
             if isinstance(reviewer_wait, ReviewerRowWait):
                 _wait_for_reviewer_row(lock, path, name, reviewer_wait.deadline, slot_key=key)
             else:
@@ -2058,17 +2115,12 @@ def _slot_operation(key: str, name: str, *, join: bool = True,
             # Retirement can unlink the file while an opener waits for the lock.
             if not _current_slot_file(path, lock.fileno()):
                 continue
-            previous = os.environ.get(variable)
             _write_slot_holder(lock)
             try:
-                os.environ[variable] = str(lock.fileno())
-                yield
+                with _publish_staff_lock(lock, variable):
+                    yield
             finally:
                 _clear_slot_holder(lock)
-                if previous is None:
-                    _ = os.environ.pop(variable, None)
-                else:
-                    os.environ[variable] = previous
             return
 
 
@@ -2184,7 +2236,7 @@ def row_activity(key: str) -> RowAvailable | RowBusy | RowMoving:
         stream = path.open("rb")
     except FileNotFoundError:
         return RowAvailable()
-    with stream:
+    with stream, _release_staff_lock_on_exit(stream):
         try:
             fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -2219,23 +2271,37 @@ def mark_row_move(key: str, target: str) -> Generator[None]:
             write(holder)
 
 
-def _joined_operation(path: Path, variable: str = "STAFF_OPERATION_FD") -> bool:
+def _descriptor_holds_staff_lock(descriptor: int) -> bool:
+    if _darwin_staff_locks:
+        import struct
+
+        # F_GETLK reports the current lock. Check the descriptor flags last.
+        layout = struct.Struct("=qqihh")
+        query = layout.pack(0, 0, 0, fcntl.F_RDLCK, os.SEEK_SET)
+        reply = fcntl.fcntl(descriptor, fcntl.F_GETLK, query)
+        if layout.unpack(reply) != (0, 0, -1, fcntl.F_WRLCK, os.SEEK_SET):
+            return False
+        flags = fcntl.fcntl(descriptor, fcntl.F_GETFL)
+        join_flags = os.O_APPEND | 0x4000  # Darwin FWASLOCKED
+        return flags & join_flags == join_flags
+    info = Path(f"/proc/self/fdinfo/{descriptor}").read_text(encoding="ascii")
+    return any(line.startswith("lock:") and line.split()[2:5] == ["FLOCK", "ADVISORY", "WRITE"]
+               for line in info.splitlines())
+
+
+def _joined_descriptor(path: Path, variable: str) -> int | None:
+    """Read the inherited lock proof without acquiring a lock."""
     try:
         descriptor = int(os.environ[variable])
-        opened, target = os.fstat(descriptor), path.stat()
-        if (opened.st_dev, opened.st_ino) != (target.st_dev, target.st_ino):
-            return False
-        # A distinct open must be blocked, and the inherited open description
-        # must already hold the lock. An unlocked fd is not proof.
-        with path.open("a", encoding="utf-8") as probe:
-            try:
-                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                return True
-        return False
-    except (KeyError, ValueError, OSError):
-        return False
+        if _current_slot_file(path, descriptor) and _descriptor_holds_staff_lock(descriptor):
+            return descriptor
+    except (KeyError, ValueError, OverflowError, OSError):
+        pass
+    return None
+
+
+def _joined_operation(path: Path, variable: str = "STAFF_OPERATION_FD") -> bool:
+    return _joined_descriptor(path, variable) is not None
 
 
 def _operation_lock_holder(path: Path) -> str:
@@ -2283,20 +2349,14 @@ def operation() -> AbstractContextManager[None]:
             try:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 lock = resources.enter_context(path.open("a", encoding="utf-8"))
+                _ = resources.enter_context(_release_staff_lock_on_exit(lock, joinable=True))
                 _wait_for_operation_lock(lock.fileno(), path)
             except worker_lifecycle.OperationDeadlineExpired:
                 raise
             except OSError as error:
                 raise StaffUnreadable(f"staff operation: {error}") from error
-            previous = os.environ.get("STAFF_OPERATION_FD")
-            os.environ["STAFF_OPERATION_FD"] = str(lock.fileno())
-            try:
+            with _publish_staff_lock(lock, "STAFF_OPERATION_FD"):
                 yield
-            finally:
-                if previous is None:
-                    _ = os.environ.pop("STAFF_OPERATION_FD", None)
-                else:
-                    os.environ["STAFF_OPERATION_FD"] = previous
 
     return locked()
 
@@ -2628,6 +2688,9 @@ def _snapshot_value(fields: dict[str, object]) -> StaffSnapshot:
         if isinstance(decoded, RetiredUnitCopyCleanup) and StaffId(identity) not in decoded.members:
             raise StaffUnreadable("invalid retired unit copy cleanup owner")
         cleanup[StaffId(identity)] = decoded
+    model_keys = fields.get("retired_test_model_keys", [])
+    if not isinstance(model_keys, list) or any(not isinstance(key, str) for key in cast(list[object], model_keys)):
+        raise StaffUnreadable("invalid retired test model keys")
     proofs = fields.get("priority_request_proofs", {})
     if not isinstance(proofs, dict):
         raise StaffUnreadable("invalid priority request proofs")
@@ -2646,6 +2709,7 @@ def _snapshot_value(fields: dict[str, object]) -> StaffSnapshot:
                          all("current_session" in item for item in cast(list[dict[str, object]], fields.get("rows", []))),
                          priority_request_proofs=priority_request_proofs,
                          retirement_cleanup=cleanup,
+                         retired_test_model_keys=frozenset(cast(list[str], model_keys)),
                          design_workers=_design_workers(fields, rows), sealed_design_starts=starts,
                          completeness=completeness,
                          publication_receipts=_decode_publication_receipts(fields.get("publication_receipts", {})))
@@ -2952,7 +3016,7 @@ def wait_for_writes() -> None:
 
     path = _file()
     path.parent.mkdir(parents=True, exist_ok=True)
-    with _record_lock_path(path).open("a", encoding="utf-8") as lock:
+    with _record_lock_path(path).open("a", encoding="utf-8") as lock, _release_staff_lock_on_exit(lock):
         worker_lifecycle.acquire_flock(lock, mode=fcntl.LOCK_SH)
 
 
@@ -3050,6 +3114,26 @@ def _location_paths(row: StaffRow) -> tuple[Path, ...]:
                  if isinstance(location, (LiveDoc, WrappedDoc, PresentWorktree, RemovedWorktree, SessionLaunchFolder)))
 
 
+def _retired_test_model_keys(previous: StaffSnapshot, rows: Sequence[StaffRow]) -> frozenset[str]:
+    """Keep the model keys of removed test members."""
+    from scripts.lib import registry_rows
+
+    enrolled = {row.id for row in rows}
+    test_keys: set[str] = set()
+    live_keys: set[str] = set()
+    for row in previous.all_rows:
+        role = base_kind(row.kind)
+        if row.id in enrolled or role not in ("producer", "unit"):
+            continue
+        keys = test_keys if is_test_kind(row.kind) else live_keys
+        keys.update(registry_rows.RoleKey(role, (name,), "model").encoded()
+                    for name in row.current_and_former_names)
+        if role == "unit" and (parent := previous.parent_of(row)) is not None:
+            keys.update(registry_rows.RoleKey(role, (parent_name, name), "model").encoded()
+                        for parent_name in parent.current_and_former_names for name in row.current_and_former_names)
+    return (previous.retired_test_model_keys | test_keys) - live_keys
+
+
 def _store(rows: list[StaffRow], pending: set[StaffId], previous: StaffSnapshot, *,
            before_replace: Callable[[], None] | None = None) -> None:
     from scripts.lib import atomic_file
@@ -3068,6 +3152,8 @@ def _store(rows: list[StaffRow], pending: set[StaffId], previous: StaffSnapshot,
         document["pending_retire"] = sorted(pending)
     if previous.retirement_cleanup:
         document["retirement_cleanup"] = _retirement_receipts_json(previous.retirement_cleanup)
+    if model_keys := _retired_test_model_keys(previous, rows):
+        document["retired_test_model_keys"] = sorted(model_keys)
     if previous.priority_request_proofs:
         document["priority_request_proofs"] = {key.value: outcome
                                                for key, outcome in previous.priority_request_proofs.items()}
@@ -3199,6 +3285,9 @@ def _require_unreserved_identities(rows: list[StaffRow], cleanup: Mapping[StaffI
                 raise StaffRefused(f"{identity}: copy cleanup is pending. Run agents retire {reserved[identity]} again.")
 
 
+_NO_KEYS: frozenset[str] = frozenset()
+
+
 def _staff_transaction(
         edit: Callable[[list[StaffRow], set[StaffId], dict[StaffId, RetirementCleanupReceipt],
                         dict[PriorityRequestKey, PriorityRequestOutcome]], _Result],
@@ -3208,14 +3297,15 @@ def _staff_transaction(
         publication_outcome: PublicationOutcome = PublicationOutcome.COMMITTED,
         before_replace: Callable[[], None] | None = None, report_unchanged: bool = True,
         profile_operation: str = "", check_profile_fence: Callable[[], bool] | None = None,
-        publication_ready: Callable[[_Result], bool] | None = None) -> _Result:
+        publication_ready: Callable[[_Result], bool] | None = None,
+        cleared_test_model_keys: frozenset[str] = _NO_KEYS) -> _Result:
     from scripts.lib import atomic_file
     from scripts.agents import worker_lifecycle
 
     path = _file()
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        with _record_lock_path(path).open("a", encoding="utf-8") as lock:
+        with _record_lock_path(path).open("a", encoding="utf-8") as lock, _release_staff_lock_on_exit(lock):
             worker_lifecycle.acquire_flock(lock)
             for temporary in path.parent.glob(f".{path.name}.*"):
                 temporary.unlink()
@@ -3252,6 +3342,8 @@ def _staff_transaction(
             _require_unclaimed_worktrees(proposed, original, cleanup)
             _require_unreserved_identities(proposed, cleanup)
             updated = _seal_design_start(original, seal_design_start)
+            if updated.retired_test_model_keys & cleared_test_model_keys:
+                updated = replace(updated, retired_test_model_keys=updated.retired_test_model_keys - cleared_test_model_keys)
             if path.resolve() == _default_file().resolve():
                 previous = {row.id: row for row in original.all_rows}
                 for row in proposed:
@@ -3282,6 +3374,13 @@ def _staff_transaction(
         if isinstance(error, StaffUnreadable):
             raise
         raise StaffUnreadable(f"cannot write staff record: {error}") from error
+
+
+def clear_retired_test_model_keys(keys: frozenset[str]) -> None:
+    """Clear evidence for model rows that cleanup removed."""
+    if keys:
+        _staff_transaction(lambda _rows, _pending, _cleanup, _proofs: None, report_unchanged=False,
+                           cleared_test_model_keys=keys)
 
 
 def _record_transaction(
@@ -3660,9 +3759,10 @@ _clone_start: ContextVar[NativeOwnerStart | UnprovedNativeStart | Literal["probe
     "_clone_start", default="probe")
 
 
-def admission_kind(kind: Kind, name: str) -> Kind:
-    """Choose the kind for a new name."""
-    return staff_kind(base_kind(kind), test=is_test_kind(kind) or is_test_role(name))
+def admission_kind(kind: Kind, name: str, *, parent_kind: Kind | None = None) -> Kind:
+    """Choose the kind for a new member."""
+    test = is_test_kind(parent_kind) if parent_kind is not None else is_test_kind(kind) or is_test_role(name)
+    return staff_kind(base_kind(kind), test=test)
 
 
 def _admission_member(rows: Sequence[StaffRow], kind: Kind, name: str, parent: ReportsTo | StaffRoot) -> StaffRow | None:
@@ -3681,8 +3781,13 @@ def _ensure_row(rows: list[StaffRow], kind: Kind, name: str, parent: ReportsTo |
                 expected_owner: StaffRow | None = None,
                 owner_start: NativeOwnerStart | UnprovedNativeStart | Literal["probe"] = UNPROVED_NATIVE_START,
                 recover_committed: bool = False) -> StaffRow:
+    if isinstance(parent, ReportsTo) and (owner := _row_by_id(rows, parent.id)) is not None:
+        kind = admission_kind(kind, name, parent_kind=owner.kind)
     existing = _admission_member(rows, kind, name, parent)
-    kind = existing.kind if existing is not None else admission_kind(kind, name)
+    if existing is not None:
+        kind = existing.kind
+    elif isinstance(parent, StaffRoot) and base_kind(kind) == "producer":
+        kind = admission_kind(kind, name)
     if not is_test_kind(kind):
         expected_owner = None
     if kind != "test_producer":
@@ -3963,10 +4068,9 @@ def admit_producer_clone(name: str, identity: str, clone_of: ProducerClone, fold
                          home: SessionHome) -> StaffRow:
     """Admit a producer clone in one staff write."""
     start = _clone_start.get()
-    if not is_test_role(name):
-        start = UNPROVED_NATIVE_START
-    elif start == "probe":
+    if start == "probe":
         start = _producer_start(identity)
+    session_id = native_id(identity)
 
     def edit(rows: list[StaffRow]) -> StaffRow:
         source = _row_by_id(rows, clone_of.source)
@@ -3974,14 +4078,15 @@ def admit_producer_clone(name: str, identity: str, clone_of: ProducerClone, fold
             raise StaffRefused(f"{clone_of.source}: producer clone source is unavailable")
         if any(row.name.casefold() == name.casefold() for row in rows):
             raise StaffRefused(f"{name}: another staff row has this name")
-        row = _ensure_row(rows, "producer", name, STAFF_ROOT, worktree=folder, runtime_id=identity)
-        clone = replace(row, home=home, clone_of=clone_of)
-        if isinstance(start, NativeOwnerStart):
+        if any(session_id in (row.id, row.current_session) for row in rows):
+            raise StaffRefused(f"{session_id}: runtime identity already belongs to another member")
+        clone = StaffRow(session_id, source.kind, name, STAFF_ROOT, worktree=folder,
+                         current_session=session_id, home=home, clone_of=clone_of)
+        if clone.kind == "test_producer" and isinstance(start, NativeOwnerStart):
             clone = _with_owner_receipt(clone, start.family, start.host, start.started_at)
-        rows[rows.index(row)] = clone
+        rows.append(clone)
         return clone
 
-    session_id = native_id(identity)
     command = _clone_command(name, session_id, folder, home, clone_of)
 
     def remote_write(arguments: list[str]) -> StaffRow:

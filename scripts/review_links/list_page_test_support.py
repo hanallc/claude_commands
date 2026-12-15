@@ -67,11 +67,10 @@ LAYOUT_PROOF_FONT = '<style>html:root,body .page-owner{font-family:"Noto Sans",s
 DELIVERED_SEEN_FETCH_STUB = f"""
 function withDeliveredSeenResponse(fetchAction){{
  return (path,options)=>{{
-  if(options?.method==='POST'){{
-   const target=new URL(path,location.href);
-   if(target.pathname==={json.dumps(studio_page.PAGE_PATH)}
-    && target.search==={json.dumps("?" + list_page.DELIVERED_SEEN_QUERY)}) return Promise.resolve(Response.json({{}}));
-  }}
+  const target=new URL(path,location.href);
+  if(target.pathname==={json.dumps(studio_page.PAGE_PATH)}){{
+   if(options?.method==='POST' && target.search==={json.dumps("?" + list_page.DELIVERED_SEEN_QUERY)})
+    return Promise.resolve(Response.json({{}}));  }}
   return fetchAction(path,options);
  }};
 }}
@@ -478,13 +477,13 @@ class ListPageFixture(unittest.TestCase):
 
         class Handler(serve.ReviewLinksHandler):
             @override
-            def studio_response(self, page: studio_cache.StudioPage, delivery: bool, *, conditional: bool) -> None:
+            def studio_response(self, page: studio_cache.StudioPage, delivery: bool, *, conditional: bool, seen: str) -> None:
                 previous = page.previous.etag if isinstance(page.previous, studio_cache.PreviousStudioRender) else ""
                 refresh_trace.append(
                     f"{self.path} requested {self.headers.get('If-None-Match')} "
                     + f"delta {self.headers.get(studio_page.DELTA_HEADER)}. Current {page.etag}. Previous {previous}."
                 )
-                super().studio_response(page, delivery, conditional=conditional)
+                super().studio_response(page, delivery, conditional=conditional, seen=seen)
 
             @override
             def send_encoded_response(self, status: int, content: bytes, content_type: str,
@@ -2636,7 +2635,23 @@ window.fixtureRefreshList=async()=>{
  }
  return true;
 })()""".replace("CONDITION", condition))
-        self.assertIs(result, True, condition)
+        if result is not True:
+            self.fail(f"{condition}\n{self.studio_wait_state(condition)}")
+
+    def studio_wait_state(self, condition: str) -> object:
+        """Describe the rows the condition names, the selected chips and the last Studio requests."""
+        numbers = sorted(set(re.findall(r'data-number="(\d+)"', condition)))
+        return self.studio_evaluate("""(()=>{
+ const rows=Object.fromEntries(NUMBERS.map(number=>{
+  const row=document.querySelector('[data-list-item][data-number="'+number+'"]');
+  return [number,row ? {hidden:row.hidden,...row.dataset} : null];
+ }));
+ const chips=[...document.querySelectorAll('[data-filter-row] [aria-pressed="true"]')].map(button=>button.id);
+ const requests=performance.getEntriesByType('resource').filter(entry=>entry.name.includes('/console/'))
+  .slice(-8).map(entry=>({path:new URL(entry.name).pathname+new URL(entry.name).search,
+   status:entry.responseStatus,start:Math.round(entry.startTime),ms:Math.round(entry.duration)}));
+ return JSON.stringify({now:Math.round(performance.now()),hash:location.hash,chips,rows,requests});
+})()""".replace("NUMBERS", json.dumps(numbers)))
 
     def answer_studio_question(self, item: the_list.ListItem) -> None:
         question, = the_list.load(MORTY.id, item.id).questions

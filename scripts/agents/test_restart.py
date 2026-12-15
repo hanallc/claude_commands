@@ -2614,6 +2614,7 @@ def configure_collection():
                                unit_type=staff.UnitDetails('direct')) for key, name in data['targets'].items())
     record = staff.StaffSnapshot(rows)
     pending = Event()
+    second_stop_saved = Event()
     release = Event()
     launched = []
     save = shutdown_record.remove_started
@@ -2632,6 +2633,8 @@ def configure_collection():
                 hold_task()
             if row.id == rows[2].id:
                 raise RuntimeError('A new stop began after the signal')
+        if step == 'record save' and row.id == rows[1].id:
+            second_stop_saved.set()
         return True
 
     def start_row(row, *args, **kwargs):
@@ -2671,6 +2674,9 @@ def configure_collection():
             if futures and not release.is_set():
                 try:
                     pending.wait()
+                    if step == 'record save':
+                        # The first resume can reach its save before the second stop saves its row.
+                        second_stop_saved.wait()
                     selected = futures[1 if step == 'stop' else 0]
                     if not selected.running():
                         raise RuntimeError('The selected task did not remain in progress')
@@ -6284,8 +6290,17 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         for row in self.rows:
             assert isinstance(row.home, staff.SessionHome)
             (row.home.path / "projects" / worktree_links.project_folder(self.root) / f"{row.current_session}.jsonl").unlink()
+        last = self.rows[-1]
+
+        def stop_with_inherited_lock(identity: str, **_options: object) -> stop_resume.Stopped:
+            if identity == last.current_session:
+                # Keep the descriptor open as if another row's subprocess inherited it.
+                descriptor = os.dup(int(os.environ[f"STAFF_ROW_FD_{last.id}"]))
+                _ = inherited_locks.callback(os.close, descriptor)
+            return self.stop(identity)
+
         for dry_run in (True, False):
-            with self.subTest(dry_run=dry_run):
+            with self.subTest(dry_run=dry_run), ExitStack() as inherited_locks:
                 records = self.records_for(self.running | {"orphan"})
                 records = [record for record in records if record["sessionId"] != self.rows[0].current_session]
                 orphan = next(record for record in records if record["sessionId"] == "orphan")
@@ -6297,6 +6312,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                         identities[str(self.rows[0].current_session)] = (123,)
                     return herdr.CodexConversations(identities, ())
                 with (patch.object(session_records, "read_registry", return_value=self.registry_for(records)),
+                      patch.object(stop_resume, "stop", side_effect=stop_with_inherited_lock),
                       patch.object(herdr, "codex_conversations", side_effect=codex_conversations),
                       patch.object(herdr, "running_codex_threads",
                                    return_value={str(self.rows[0].current_session), "orphan", "codex-orphan"}) as codex,

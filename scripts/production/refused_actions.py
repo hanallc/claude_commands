@@ -28,7 +28,7 @@ from scripts.production import record_store, staff, update_registration
 
 _RECORD_MARKERS = (b'"tool_use"', b'"tool_result"')
 _MISSING_TRANSCRIPT_GRACE = 86400
-_COMMAND = "~/.claude/scripts/lib/py -m scripts.production.refused_actions"
+_COMMAND = "env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions"
 _DECODE_STALL_SECONDS = 120
 _LABEL_FIELDS = ("command", "code", "file_path", "notebook_path", "url", "pattern", "query", "prompt")
 _RUN_FOR_NATE = re.compile(

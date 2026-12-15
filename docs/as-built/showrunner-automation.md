@@ -97,7 +97,8 @@ When the request omits a mode, `launch_request` reads it from the unit worktree'
 
 - **Steps**, each skipped when already done: the brief stub beside the production doc at `<its directory>/<branch>.md` (`## Source`, a zone stamp and the user's words); the unit staff row and its `.unit.toml`; commit `production(<showrunner name>): add unit <unit> (<plan|brief|standby|permanent>)` on the merge branch for a brief stub or a brief-to-plan switch, which is not pushed here and goes out with the next merge push (user, 2026-10-08); `git worktree add` from the local merge branch, with no push of the unit branch (the unit's first checkpoint push sets its upstream), plus `branch.<branch>.cargoBerthTarget` when the repo has `.claude/config/berth.toml`; the herdr session (Launch below); the wait for `/remote-control is active` (default 90 s, last 15 pane lines on timeout); one LOG line `added <unit> (<mode>), worktree <path>`. It prints `<unit> started: herdr session attach <name>`. Shutdown restart resumes the staff session directly.
 - **`--code-mode`** starts the unit in Code Mode. The launch sets `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1`, passes `-n <name>` with no `--remote-control`, and skips the wait for `/remote-control is active`. The staff row records `code_mode`, so `agents restart` and `restart.py` leave the unit alone. Without the option, the launch does not change.
- New units use the configured units account through `accounts.account_for_group_launch("unit", ...)`.
+ A new unit takes its test status from the parent showrunner.
+ The launcher uses the configured units account for a live unit and the saved test route for a test unit.
  Resumes use the pane launch's account when available and the configured units account otherwise.
  `--source-fallback` must name the pane launch's account.
  A resume uses the model and effort from the latest real assistant turn across the Claude homes.
@@ -641,6 +642,7 @@ The caller's working directory stays unchanged.
 
 ### Production open, promote and wrap: `production_lifecycle.py`
 
+A new child showrunner takes its test status from the parent showrunner before account selection.
 `add_showrunner.finish_publication` completes an unknown staff home through `set_home(..., only_unknown=True)`.
 The staff transaction preserves a home that another writer records first.
 The admitted receipt keeps staff references and removes its `session_id`, `doc`, and `config_dir` copies.
@@ -1607,12 +1609,14 @@ It shows no Mac report time from the checkpoint watcher.
 The child process starts after pane alerts and RCA reminders.
 It has a separate deadline that leaves time before the notifier watchdog.
 It limits the time for each repository check and resumes after the last attempt on the next tick.
-The watcher defers the notice while the unit director or one of the unit's workers runs a gate.
+The watcher defers the notice while the unit director or a unit worker has a live detached `gate.py` or `verify.sh` run.
 The watcher uses the saved finish time for each gate that ends.
 If a dead gate has no saved finish time, the watcher uses the modification time of its log.
-If the log is missing, the watcher uses the modification time of the run record.
+If the watcher cannot read the log time, it uses the modification time of the run record.
+If the watcher cannot read either time, it skips that run's end time.
 When the watcher detects the end of gate activity, it uses the later of the detection time and the latest gate end.
 The stall timer starts at the later of the checkpoint time and the gate end time.
+If the gate scan fails, the watcher prints a diagnostic and applies the stall timer with no live gate.
 A checkpoint must exceed `stall_minutes` at two consecutive ticks before it needs a fetch.
 The watcher follows the local move journal to resolve the repository path.
 The watcher checks the merge line before it fetches.

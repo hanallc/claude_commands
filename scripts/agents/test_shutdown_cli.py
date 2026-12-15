@@ -61,7 +61,7 @@ from scripts.message import roster, session_records, sessions, session_send
 from scripts.message.sessions import SessionRecord
 from scripts.production import (
     unit_lookup, unit_move, staff, staff_test_support, unit_config, worker,
-    change_review, production_admission, production_doc, production_lifecycle, rename_unit_test_support, the_list,
+    add_unit, change_review, production_admission, production_doc, production_lifecycle, rename_unit_test_support, the_list,
     update_registration,
 )
 from scripts.production.change_review_test_support import pictured_changes
@@ -1028,6 +1028,60 @@ class RetiredTestStateTests(StaffTestCase):
                          name="i1716-absent-producer")
         self.check_cleanup(member, ["prune-test-state"], keep_profile=True)
 
+    def test_prune_removes_an_absent_test_producer_override_and_keeps_a_live_namesake(self) -> None:
+        removed = fixture_member("test_producer", name="removed-producer")
+        shared = fixture_member("test_producer", name="shared-producer")
+        with mock.patch.object(staff, "require_stopped"):
+            self.assertEqual(staff.retire(removed.id), removed)
+            self.assertEqual(staff.retire(shared.id), shared)
+        live = fixture_member("producer", name=shared.name)
+        profile = "claude:opus:high"
+        kept = {f"producer.{live.name}": profile}
+        registry = write_registry(self.root / "models.conf", {
+            "roles": {**kept, f"producer.{removed.name}": profile},
+        }, replace_sections=("assignments",))
+        groups = self.root / "groups.json"
+        _ = groups.write_text("{}")
+        with (mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"}),
+              mock.patch.object(role_map, "groups_file", return_value=groups),
+              mock.patch.object(role_map, "is_role_map_host", return_value=True),
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(shutdown.main(["prune-test-state"]), 0, errors.getvalue())
+            self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"], kept)
+            remaining = staff.authority_snapshot().retired_test_model_keys
+            self.assertNotIn(f"producer.{removed.name}.model", remaining)
+            self.assertIn(f"producer.{live.name}.model", remaining)
+
+            # A live launch can save a profile before it has a staff row.
+            restored = {**kept, f"producer.{removed.name}": "claude:sonnet:high"}
+            _ = write_registry(registry, {"roles": restored}, replace_sections=("assignments",))
+            self.assertEqual(shutdown.main(["prune-test-state"]), 0, errors.getvalue())
+            self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"], restored)
+
+    def test_prune_clears_absent_keys_and_retries_after_a_staff_write_failure(self) -> None:
+        removed = fixture_member("test_producer", name="removed-profile")
+        missing = fixture_member("test_producer", name="missing-profile")
+        with mock.patch.object(staff, "require_stopped"):
+            _ = staff.retire(removed.id)
+            _ = staff.retire(missing.id)
+        removed_key = f"producer.{removed.name}.model"
+        missing_key = f"producer.{missing.name}.model"
+        registry = write_registry(self.root / "models.conf", {"roles": {removed_key: "claude:opus:high"}})
+        environment = {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"}
+        with mock.patch.dict(os.environ, environment):
+            with (mock.patch.object(staff, "clear_retired_test_model_keys", side_effect=OSError("staff write failed")),
+                  self.assertRaisesRegex(OSError, "staff write failed")):
+                models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+            self.assertEqual(staff.authority_snapshot().retired_test_model_keys, {removed_key, missing_key})
+            self.assertNotIn(removed_key, models_registry.parse_registry(registry.read_text()).get("roles", {}))
+
+            models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+            self.assertFalse(staff.authority_snapshot().retired_test_model_keys)
+            live_profiles = {removed_key: "claude:opus:high", missing_key: "claude:sonnet:high"}
+            _ = write_registry(registry, {"roles": live_profiles})
+            models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+        self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"], live_profiles)
+
     def test_prune_uses_test_showrunner_retirement_receipts_and_keeps_live_namesakes(self) -> None:
         registry = self.root / "models.conf"
         profile = "claude:opus:high"
@@ -1062,6 +1116,34 @@ class RetiredTestStateTests(StaffTestCase):
         self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"],
                          dict.fromkeys(preserved, profile))
         self.assertEqual(staff.authority_snapshot().by_id(live.id), live)
+
+    def test_prune_uses_the_retired_unit_kind_for_current_and_former_names(self) -> None:
+        parent = fixture_member("test_showrunner", name="prune-test-parent")
+        test = fixture_member("test_unit", name="fixture-original-pilot", parent=parent.id)
+        live_parent = fixture_member("showrunner", name="prune-live-parent")
+        live = fixture_member("unit", name="fixture-live-director", parent=live_parent.id)
+        registry = write_registry(self.root / "models.conf")
+        with mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"}):
+            renamed_test = staff.rename(test.id, "fixture-renamed-pilot")
+            renamed_live = staff.rename(live.id, "i1716-retired-live")
+        self.assertEqual(renamed_live.kind, "unit")
+        with mock.patch.object(staff, "_require_stopped"):
+            staff.retire_unit(renamed_test)
+            staff.retire_unit(renamed_live)
+
+        profile = "claude:opus:high"
+        kept = {f"unit.{renamed_live.name}": profile, "unit.i1716-unknown-pilot": profile}
+        removed = {f"unit.{name}": profile for name in renamed_test.current_and_former_names}
+        removed[f"unit.{parent.name}/{test.name}"] = profile
+        _ = write_registry(registry, {"roles": {**kept, **removed}}, replace_sections=("assignments",))
+        groups = self.root / "groups.json"
+        _ = groups.write_text("{}")
+        with (mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"}),
+              mock.patch.object(role_map, "groups_file", return_value=groups),
+              mock.patch.object(role_map, "is_role_map_host", return_value=True),
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(shutdown.main(["prune-test-state"]), 0, errors.getvalue())
+        self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"], kept)
 
     def test_prune_removes_only_worker_rows_with_test_pin_evidence(self) -> None:
         _ = fixture_member("producer", name="live-producer")

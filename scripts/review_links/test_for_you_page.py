@@ -842,7 +842,12 @@ form.querySelector('[data-refusal-answer="Keep it"]').click();
                 removed = r"""
 const done=arguments[0], cards=document.querySelector('[data-for-you-cards]');
 const observer=new MutationObserver(check);
-const timer=setTimeout(()=>{observer.disconnect();done(false);},10000);
+const timer=setTimeout(()=>{observer.disconnect();done(JSON.stringify({
+ count:cards.dataset.count, actions:[...cards.querySelectorAll('[data-action]')].map(card=>card.dataset.action),
+ requests:performance.getEntriesByType('resource').filter(entry=>entry.name.includes('/console/')).slice(-8)
+  .map(entry=>({path:new URL(entry.name).pathname,status:entry.responseStatus,
+   start:Math.round(entry.startTime),ms:Math.round(entry.duration)})),
+ now:Math.round(performance.now())}));},10000);
 function check(){
  if(cards.querySelector('[data-action^="question/"]') || cards.dataset.count!=='0') return;
  clearTimeout(timer);observer.disconnect();done(true);
@@ -851,7 +856,9 @@ observer.observe(cards,{childList:true,attributes:true});
 document.dispatchEvent(new Event('visibilitychange'));
 check();
 """
-                self.assertIs(run(removed), True)
+                result = run(removed)
+                if result is not True:
+                    self.fail(f"For You card stays: {result}")
         closed = update_registration.read_question_record(question.path, question.owner)
         self.assertEqual(closed.status, "closed")
         self.assertIn("Keep it", closed.item.get("review_log", ""))

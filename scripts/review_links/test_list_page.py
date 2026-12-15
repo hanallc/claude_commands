@@ -48,6 +48,7 @@ from scripts.review_links import list_question_delivery, question_answers
 from scripts.review_links import (console, go_ledger, image_store, list_draft, list_page, org_chart, page_frame,
                                   picture_links, serve, settings_page, staff_names, studio_page)
 from scripts.review_links import answer_sources, change_browser, change_page, images, new_item_dialog, page_question, page_version, question_record
+from scripts.review_links import studio_cache
 from scripts.review_links import review_actions, review_events, review_items, review_link, review_page, review_submissions
 from scripts.review_links.browser_test_support import Chrome, assert_status_states, firefox_probe_results
 from scripts.review_links.server_test_support import started_review_server
@@ -9596,8 +9597,7 @@ document.body.append(result);
                     list_page.mark_delivered_seen(root, frozenset({unseen_key}))
             finally:
                 _ = seen_path.write_text(original)
-            refreshed = self.render_card_fixture(root)
-            self.assertNotIn(b'<template data-studio-delivery-news=', refreshed)
+            self.assertFalse(console.item_news(root, list_page.DELIVERED_NEWS_SCOPE, frozenset({unseen_key})))
 
         with self.subTest(finding="F006", action="refuse a save when a shown delivery cannot be read"):
             root = self.root / "reviews"
@@ -9638,8 +9638,55 @@ document.body.append(result);
 
         redelivered = the_list.update(MORTY.id, returning.id, {"state": the_list.ItemState.DELIVERED}, source="morty")
         self.assertEqual(list_page.ListRecord(MORTY.id, redelivered).delivery_key, returning_key)
-        mark = html.escape(json.dumps([returning_key]), quote=True)
-        self.assertIn(f'<template data-studio-delivery-news="{mark}">'.encode(), self.render_card_fixture(root))
+        self.assertEqual(list_page.delivered_seen(root), frozenset({kept_key, added_key}))
+
+    def test_delivered_seen_first_read_saves_the_current_deliveries(self) -> None:
+        root = self.root / "reviews"
+        earlier = self.add("Delivery before the first read", the_list.ItemState.DELIVERED)
+        earlier_key = list_page.ListRecord(MORTY.id, earlier).delivery_key
+        seen = change_page.console_folder(root) / console.SEEN_NAME
+        scope = list_page.DELIVERED_NEWS_SCOPE
+        self.assertEqual(list_page.delivered_seen(root), frozenset({earlier_key}))
+        self.assertEqual(json.loads(seen.read_text()), {scope: [earlier_key]})
+        later = self.add("Delivery after the first read", the_list.ItemState.DELIVERED)
+        later_key = list_page.ListRecord(MORTY.id, later).delivery_key
+        self.assertEqual(list_page.delivered_seen(root), frozenset({earlier_key}))
+        self.assertEqual(console.item_news(root, scope, frozenset({earlier_key, later_key})), frozenset({later_key}))
+        with self.subTest(case="an invalid record shows each delivery as new"):
+            _ = seen.write_text("{")
+            self.assertEqual(list_page.delivered_seen(root), frozenset())
+            self.assertEqual(seen.read_text(), "{")
+
+    def test_delivered_seen_defers_the_baseline_until_all_deliveries_are_readable(self) -> None:
+        root = self.root / "reviews"
+        first = self.add("Readable delivery", the_list.ItemState.DELIVERED)
+        damaged = self.add("Unreadable delivery", the_list.ItemState.DELIVERED)
+        path = the_list.folder(MORTY.id) / f"{damaged.id}.md"
+        original = path.read_bytes()
+        _ = path.write_bytes(b"missing frontmatter")
+        scope = list_page.DELIVERED_NEWS_SCOPE
+        seen = change_page.console_folder(root) / console.SEEN_NAME
+        previous = json.dumps({"other": ["kept"]})
+        _ = seen.write_text(previous)
+
+        try:
+            with self.assertRaisesRegex(OSError, damaged.id):
+                _ = list_page.delivered_seen(root)
+        finally:
+            self.assertEqual(seen.read_text(), previous)
+
+        _ = path.write_bytes(original)
+        keys = frozenset(list_page.ListRecord(MORTY.id, item).delivery_key for item in (first, damaged))
+        self.assertEqual(list_page.delivered_seen(root), keys)
+        self.assertEqual(json.loads(seen.read_text()), {"other": ["kept"], scope: sorted(keys)})
+
+    def test_studio_render_reads_no_seen_record(self) -> None:
+        root = self.root / "reviews"
+        delivery = self.add("Delivery beside the cached page", the_list.ItemState.DELIVERED)
+        list_page.mark_delivered_seen(root, frozenset({list_page.ListRecord(MORTY.id, delivery).delivery_key}))
+        with studio_cache.recorded_reads() as stamps:
+            _ = self.render_card_fixture(root)
+        self.assertEqual([path for path in stamps if path.name == console.SEEN_NAME], [])
 
     def test_nav_marks_new_update_times_and_keeps_read_operations_out_of_the_page(self) -> None:
         pages = tuple(page for page in console.read_pages() if page.identity == "studio")
@@ -9776,6 +9823,42 @@ document.body.append(result);
                 with self.subTest(action=action):
                     check(self.add(action))
 
+    def save_no_seen_deliveries(self) -> None:
+        """Save a Delivered seen record with no keys, so the deliveries that exist at the first read show as new."""
+        seen = change_page.console_folder(self.root / "reviews") / console.SEEN_NAME
+        _ = seen.write_text(json.dumps({list_page.DELIVERED_NEWS_SCOPE: []}))
+
+    def test_browser_delivered_mark_starts_after_the_first_read(self) -> None:
+        if not shutil.which("google-chrome"):
+            self.skipTest("Chrome is required for the Delivered pill checks")
+        first = self.add("Delivered before the first Studio read", the_list.ItemState.DELIVERED)
+        later = self.add("Delivered after the first Studio read")
+        first_key = list_page.ListRecord(MORTY.id, first).delivery_key
+        button = "document.getElementById('filter-show-delivered')"
+        mark = f"{button}.querySelector('.new-mark')"
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_wait(f"{button}.dataset.filterCount==='1'")
+            with patch.object(the_list, "now", return_value=NOW + timedelta(minutes=2)):
+                later = the_list.update(MORTY.id, later.id, {"state": the_list.ItemState.DELIVERED}, source="morty")
+            _ = self.studio_evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+            self.studio_wait(f"!!{mark} && {button}.dataset.filterCount==='2'")
+            posted = self.studio_evaluate("""(()=>{
+ const fetchPage=window.fetch.bind(window);
+ let keys;
+ window.fetch=(path,options)=>{
+  if(options?.method==='POST' && String(path).includes('delivered-seen=1')) keys=JSON.parse(options.body).keys;
+  return fetchPage(path,options);
+ };
+ document.getElementById('filter-show-delivered').click();
+ return keys;
+})()""")
+            later_key = list_page.ListRecord(MORTY.id, later).delivery_key
+            self.assertEqual(posted, [later_key])
+            self.studio_wait(f"!{mark}")
+        seen = change_page.console_folder(self.root / "reviews") / console.SEEN_NAME
+        self.assertEqual(json.loads(seen.read_text()), {list_page.DELIVERED_NEWS_SCOPE: sorted([first_key, later_key])})
+
     def test_browser_delivered_mark_follows_the_active_filters(self) -> None:
         if not shutil.which("google-chrome"):
             self.skipTest("Chrome is required for the Delivered pill checks")
@@ -9798,6 +9881,7 @@ document.body.append(result);
             self.assertEqual(the_list.main(["answer", question.id, "--question", "Q1", "--text", "It fits."]), 0)
         delivered = frozenset(f"{MORTY.id}/{item.id}/{NOW.isoformat()}" for item in (question, ask, delivery))
         dwight_key = f"{MORTY.id}/{delivery.id}/{NOW.isoformat()}"
+        self.save_no_seen_deliveries()
         button = "document.getElementById('filter-show-delivered')"
         mark = f"{button}.querySelector('.new-mark')"
         with self.studio_review_server() as origin:
@@ -9823,6 +9907,7 @@ document.body.append(result);
         harbor = self.add("Harbor delivery", the_list.ItemState.DELIVERED)
         orchard = self.add("Orchard delivery", the_list.ItemState.DELIVERED)
         harbor_key, orchard_key = (f"{MORTY.id}/{item.id}/{NOW.isoformat()}" for item in (harbor, orchard))
+        self.save_no_seen_deliveries()
         button = "document.getElementById('filter-show-delivered')"
         mark = f"{button}.querySelector('.new-mark')"
         with self.studio_review_server() as origin:

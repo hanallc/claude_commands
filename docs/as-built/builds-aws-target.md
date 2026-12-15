@@ -395,7 +395,11 @@ The submission, cleanup submission, and stop use one lock in the attempt folder.
 Successful cleanup saves the invocation ID in its receipt.
 An invocation that started needs a matching receipt even after systemd collects its unit.
 An ended invocation without a receipt preserves the record.
-The stop reports the missing receipt and gives the journal unit name.
+The stop reports the missing receipt and gives the unit name.
+For gate runs, the stop also gives the controller log path.
+The controller and its cleanup command append output to this log.
+Cleanup closes a booking as absent when its launch record has no send arguments and identifies no instance.
+When the launch record is missing, cleanup can use the booked client token to look up the instance.
 The cleanup log reports when termination is unconfirmed.
 If AWS confirms termination but the booking is open, the cleanup log reports the cause of the pending close.
 The stop saves the invocation ID in the `.ended` record when it confirms the end without a receipt.
