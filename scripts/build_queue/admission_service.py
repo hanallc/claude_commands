@@ -4093,7 +4093,8 @@ class AdmissionServer:
                 if isinstance(slot, records.ContinuationSlot) and folders.get(slot.owner) in occupied:
                     self._return_slot(key)
         return replace(remaining, slots=tuple(self.slots.values()), cargo_folders=folders,
-                       occupied_cargo_folders=occupied, verify_run_owners=self._verify_run_owners(),
+                       occupied_cargo_folders=occupied, cargo_folder_holders=self._cargo_folder_holders(),
+                       verify_run_owners=self._verify_run_owners(),
                        planned_hold_order=self._planned_hold_order(ordered))
 
     def _planned_hold_order(self, ordered: list[tuple[Path, records.RankedWaiter]]) -> records.PlannedHoldOrder:
@@ -5951,7 +5952,8 @@ class AdmissionServer:
                     and records.waiter_owner(order.waiter) not in waiting_owners):
                 decision = replace(row.decision, order_hold=records.NoOrderHold())
                 folder = inputs.cargo_folders.get(row.owner)
-                cause = placement.CargoFolderWait() if folder in occupied_folders else records.ReadyForAdmission()
+                cause = (placement.CargoFolderWait(inputs.cargo_folder_holders.get(str(folder.path), ()))
+                         if folder is not None and folder in occupied_folders else records.ReadyForAdmission())
                 reason = (replace(reason, cause=cause, decision=decision)
                           if isinstance(reason, records.HeadAdmissionStatus) else cause)
                 row = replace(row, decision=decision, reason=reason, holder=records.NoHolder())
@@ -9295,6 +9297,15 @@ done
                 reading, wait, diagnostics, disk_exclusions, retry_notices)
         return wire.PlacementWait(request.episode, request.since, position, reading,
             provider_diagnostics=diagnostics, mac_disk_exclusions=disk_exclusions, retry_notices=retry_notices)
+
+    def _cargo_folder_holders(self) -> dict[str, tuple[str, ...]]:
+        """Name the session and step of each local step that holds a Cargo folder (List 2862)."""
+        holders: dict[str, tuple[str, ...]] = {}
+        for record in self.reservations.values():
+            if isinstance(record.place, wire.LocalPlace) and isinstance(record.cargo_folder, placement.CargoFolder):
+                path = str(record.cargo_folder.path)
+                holders[path] = (*holders.get(path, ()), gate.reservation_holder_name(reservation_row(record)))
+        return holders
 
     def _occupied_local_cargo_folders(self) -> frozenset[placement.CargoFolder]:
         """Keep each local folder occupied until its reservation ends."""
