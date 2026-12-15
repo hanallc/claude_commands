@@ -133,7 +133,12 @@ A failed send uses the same key on the next sample.
 A stop at an agent pane limit (List 890) goes to the pane owner, not to bob and builds. The `oom_memcg` path is a scope in the `agents_slice` of `codex_daemon.conf`.
 `pane_owner` reads the processes still in that scope. The first one with `CODEX_THREAD_ID` or `CLAUDE_CODE_SESSION_ID` gives the address `codex:<thread>` or `session:<id>`.
 When no process in the scope has a session, the message goes to the `unrouted-alerts` duty holder through `duty_alert.recipient`.
-The message gives the stop time, the limit, the process name, its PID and the scope. It says that the pane used more memory than the limit, and that the other processes continue.
+The message gives the stop time, the limit, the process name, its PID, and the scope.
+It reads `memory.max` and `memory.swap.max` from the stopped scope.
+It shows values below 1 GiB in MiB and other values in GiB.
+The value `max` gives `no limit` for memory and `no swap limit` for swap.
+If either file is unavailable, the message gives `not known` for the limit.
+The message says that the pane used more memory than the limit and that the other processes continue.
 The key ends in `:pane`. The Memory stop switch on the Alerts page also turns this message off.
 
 On a stop, the watch names each queue step that ran at the stop time: admitted before the stop and not ended at it.
