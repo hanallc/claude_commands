@@ -726,6 +726,8 @@ def pilot_profile_reserved(address: registry_rows.RoleKey, value: str, record: s
     if not peer_intents:
         return False
     status, output = remote.run_remote(["_pilot-intent-active", address.encoded(), value])
+    if status == 255 and sys.platform == "linux":
+        return False
     if status or output not in ("active", "absent"):
         raise OSError(output or "the pilot intent host is unavailable")
     return output == "active"

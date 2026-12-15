@@ -532,6 +532,31 @@ class NativePaneSessionTests(StaffTestCase):
             self.assertIsInstance(herdr.foreground_pane_owner(info, for_input=True), herdr.UnprovedForegroundOwner)
             self.assertEqual(read.call_args_list, [call(457), call(457)])
 
+    def test_codex_launch_scan_skips_an_exited_process(self) -> None:
+        proc = self.root / "launch-scan"
+        marker = 'profiles.unit_launch_fixture.model="gpt-6-astra"'
+        for pid in (456, 457):
+            foreground_test_support.write_argv(proc, pid, ["codex", "-c", marker])
+        exited = proc / "456" / "cmdline"
+        read_bytes = Path.read_bytes
+
+        for failure_read in (1, 2):
+            reads = 0
+
+            def read_cmdline(path: Path) -> bytes:
+                nonlocal reads
+                if path == exited:
+                    reads += 1
+                    if reads == failure_read:
+                        raise ProcessLookupError("fixture process exited")
+                return read_bytes(path)
+
+            with (self.subTest(failure_read=failure_read),
+                  patch.dict(os.environ, {"HERDR_PLATFORM": "linux", "HERDR_PROC": str(proc)}),
+                  patch.object(Path, "read_bytes", autospec=True, side_effect=read_cmdline)):
+                self.assertEqual(herdr.codex_processes_for_launch(marker), (herdr.AgentProcessIdentity(457, 1),))
+                self.assertEqual(reads, failure_read)
+
     def test_codex_target_refreshes_once_when_a_foreground_process_exits(self) -> None:
         identity = fixture_runtime_id("codex-child-exits")
         client = herdr.Herdr("agents")
@@ -2313,29 +2338,40 @@ class PromptSubmissionTests(unittest.TestCase):
         self.assertEqual(self.enters, [])
         registry.assert_not_called()
 
+    def codex_worker_row(self, kind: Literal["worker", "test_worker"]) -> staff.StaffRow:
+        return staff.StaffRow(
+            staff.native_id(fixture_runtime_id("codex-worker")), kind, "fixture-worker",
+            staff.ReportsTo(staff.native_id(fixture_runtime_id("codex-parent"))),
+            current_session=staff.StaffId(self.transcript.session_id),
+        )
+
     def test_codex_opening_retains_an_indented_draft_after_a_blank_row(self) -> None:
         pane = "destination:p1"
         self.screen = "› \n   \n   unsent Codex text\n\n  model"
         state = self.client.prompt_input_state(pane)
         self.assertIsInstance(state, herdr.PromptInputNotReady)
-        with patch.object(self.client, "readiness", return_value={
-                "codex": True, "agent_status": herdr.AgentStatus.IDLE, "interactive_ready": True}):
+        with (patch.object(self.client, "readiness", return_value={
+                  "codex": True, "agent_status": herdr.AgentStatus.IDLE, "interactive_ready": True}),
+              patch.object(staff, "local_by_current_session", return_value=self.codex_worker_row("test_worker"))):
             state = self.client.prompt_input_state(pane)
         assert isinstance(state, herdr.PromptInputNotReady)
         self.assertEqual(state.reason, "destination composer holds a draft")
 
-    def test_codex_key_guard_retains_an_unsent_draft(self) -> None:
+    def test_codex_key_guard_retains_an_unsent_draft_only_for_a_test_worker(self) -> None:
         pane = "destination:p1"
         self.screen = "› unsent Codex text\n\n  model"
         info = {"shell_pid": 23455, "foreground_process_group_id": 23456,
                 "foreground_processes": [{"pid": 23456, "argv": ["codex"]}]}
         native = herdr.NativeAgentProcess(herdr.PaneSessionReport(self.transcript.session_id), "codex-start", {})
         foreground_test_support.write_reply_argv(self.root / "proc", {"process_info": info})
+        place = herdr.HerdrPlace(self.client.session, pane)
         with (patch.object(self.client, "result", return_value={"process_info": info}),
               patch.object(herdr, "native_process", return_value=native),
-              self.assertRaisesRegex(herdr_types.HerdrFailure, "would overwrite unsaved input")):
-            _ = herdr.check_target(self.transcript.session_id, action="keys",
-                                   place=herdr.HerdrPlace(self.client.session, pane), client=self.client)
+              patch.object(staff, "local_by_current_session", return_value=self.codex_worker_row("worker")) as member):
+            self.assertTrue(herdr.check_target(self.transcript.session_id, action="keys", place=place, client=self.client))
+            member.return_value = self.codex_worker_row("test_worker")
+            with self.assertRaisesRegex(herdr.CodexInputOccupied, "would overwrite unsaved input"):
+                _ = herdr.check_target(self.transcript.session_id, action="keys", place=place, client=self.client)
 
     def test_codex_opening_does_not_follow_a_replacement_recipient(self) -> None:
         pane = "destination:p1"

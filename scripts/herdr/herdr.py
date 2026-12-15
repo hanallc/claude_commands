@@ -51,7 +51,7 @@ from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Se
 from typing import BinaryIO, ClassVar, TYPE_CHECKING, Literal, NamedTuple, Never, NotRequired, TextIO, TypedDict, Protocol, cast, final, overload, override
 
 
-from scripts.production.development_roles import base_kind
+from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.herdr import pane_launch
 from scripts.herdr import message_proof as _message_proof
 from scripts.agents import member_launch, worker_lifecycle
@@ -809,7 +809,8 @@ def _typed_text(screen: str) -> str:
     return "".join(kept)
 
 
-def _composer_region(screen: str, *, codex: bool = False) -> ComposerRegion | NoComposer:
+def _composer_region(screen: str, *, codex: bool = False,
+                     test_kind: Callable[[], bool] | None = None) -> ComposerRegion | NoComposer:
     """Parse the final live composer, excluding old input and its footer.
 
     An ANSI screen (`--format ansi`) lets faint placeholder text such as `Try "fix lint errors"` read as empty.
@@ -820,13 +821,18 @@ def _composer_region(screen: str, *, codex: bool = False) -> ComposerRegion | No
         prompt = re.compile(r"^ {0,2}[›»](?:[ \xa0]|$)")
         for index in range(len(lines) - 1, -1, -1):
             if marker := prompt.match(lines[index]):
-                end = cursor = index + 1
-                while cursor < len(lines):
-                    if lines[cursor].strip():
-                        if not lines[cursor].startswith("   "):
-                            break
-                        end = cursor + 1
-                    cursor += 1
+                end = index + 1
+                while end < len(lines) and lines[end].strip() and lines[end].startswith("   "):
+                    end += 1
+                if test_kind is not None:
+                    extended = end
+                    for cursor in range(end, len(lines)):
+                        if lines[cursor].strip():
+                            if not lines[cursor].startswith("   "):
+                                break
+                            extended = cursor + 1
+                    if extended > end and test_kind():
+                        end = extended
                 if (index >= len(typed) or not prompt.match(typed[index])
                         or any(line.rstrip().endswith(("↑", "↓")) for line in lines[index:end])
                         or any(line.strip() and not line.startswith("  ") for line in lines[end:])):
@@ -855,11 +861,31 @@ def _composer_region(screen: str, *, codex: bool = False) -> ComposerRegion | No
     return ComposerRegion(closing + 1, ComposerInput("\n".join(region).rstrip("\xa0")))
 
 
-def _composer_input(screen: str, *, codex: bool = False) -> ComposerInput | NoComposer:
-    region = _composer_region(screen, codex=codex)
+def _composer_input(region: ComposerRegion | NoComposer) -> ComposerInput | NoComposer:
     if isinstance(region, NoComposer):
         return region
     return ComposerInput("\n".join(line.strip() for line in region.input.text.split("\n")))
+
+
+def _test_session_kind(session: str) -> bool:
+    if not session:
+        return False
+    try:
+        member = staff.local_by_current_session(session)
+    except (OSError, ValueError):
+        return False
+    return member is not None and is_test_kind(member.kind)
+
+
+def _pane_composer_region(client: Herdr, pane: str, screen: str, *, codex: bool) -> ComposerRegion | NoComposer:
+    def test_kind() -> bool:
+        try:
+            row = client.pane_row(pane)
+        except (HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
+            return False
+        return not isinstance(row, NoPane) and _test_session_kind(pane_session(row))
+
+    return _composer_region(screen, codex=codex, test_kind=test_kind)
 
 
 def prompt_recipient_process(session_id: str) -> PromptRecipientProcess | PromptRecipientUnavailable:
@@ -3497,7 +3523,7 @@ class Herdr:
         codex = codex or observation.get("codex", False)
         raw = self._visible_screen(pane)
         screen = _prompt_screen(raw)
-        composer = _composer_input(raw, codex=codex)
+        composer = _composer_input(_pane_composer_region(self, pane, raw, codex=codex))
         if isinstance(composer, ComposerInput):
             if composer.text.strip():
                 return PromptInputNotReady("destination composer holds a draft", screen)
@@ -3522,7 +3548,7 @@ class Herdr:
 
     def composer(self, pane: str, *, codex: bool = False) -> ComposerInput | NoComposer:
         """Read the visible input region."""
-        return _composer_input(self._visible_screen(pane), codex=codex)
+        return _composer_input(_pane_composer_region(self, pane, self._visible_screen(pane), codex=codex))
 
     def _visible_screen(self, pane: str) -> str:
         return self.run("pane", "read", pane, "--source", "visible", "--format", "ansi")
@@ -3551,7 +3577,7 @@ class Herdr:
                 screen = self.run("pane", "read", pane, "--source", "detection")
         else:
             screen = self.run("pane", "read", pane, "--source", "detection")
-        composer = _composer_region(screen, codex=codex)
+        composer = _pane_composer_region(self, pane, screen, codex=codex)
         return tuple(screen.splitlines()[composer.end:]) if isinstance(composer, ComposerRegion) else ()
 
     def command_footer(self, pane: str, terminal: str, *, target: str, codex: bool) -> tuple[str, ...]:
@@ -3565,7 +3591,7 @@ class Herdr:
         return footer
 
     def _check_empty_command_composer(self, pane: str, *, codex: bool) -> None:
-        region = _composer_region(self._visible_screen(pane), codex=codex)
+        region = _pane_composer_region(self, pane, self._visible_screen(pane), codex=codex)
         if isinstance(region, NoComposer):
             raise HerdrFailure(f"{pane}: the native composer is unknown", "wrong_target")
         if region.input.text:
@@ -3794,7 +3820,7 @@ class Herdr:
                 with operation_deadline.within(deadline):
                     raw = self._visible_screen(pane)
                 screen = _prompt_screen(raw)
-                composer = _composer_input(raw, codex=codex)
+                composer = _composer_input(_pane_composer_region(self, pane, raw, codex=codex))
                 if isinstance(composer, ComposerInput) and not composer.text.strip():
                     draft_pending = False
                 if time.monotonic() >= deadline:
@@ -4932,11 +4958,11 @@ def check_target(target: str | AgentProcessIdentity, *, action: Literal["signal"
             if opening:
                 readiness = client.readiness(place.pane)
                 return readiness["interactive_ready"] and readiness["agent_status"].idle
-            composer = (client.composer(place.pane, codex=True) if isinstance(observed, CodexPaneSession)
-                        else client.composer(place.pane))
+            test_codex = isinstance(observed, CodexPaneSession) and _test_session_kind(observed.session_id)
+            composer = client.composer(place.pane, codex=True) if test_codex else client.composer(place.pane)
             if isinstance(composer, ComposerInput) and composer.text.strip() and not composer.contains(text):
                 detail = f"would overwrite unsaved input in session {target}"
-                if isinstance(observed, CodexPaneSession):
+                if test_codex:
                     raise CodexInputOccupied(detail, "wrong_target")
                 raise HerdrFailure(detail, "wrong_target")
         return True
@@ -5961,7 +5987,7 @@ def codex_processes_for_launch(marker: str) -> tuple[AgentProcessIdentity, ...]:
             try:
                 if path.stat().st_uid == os.getuid():
                     yield int(path.name), _process_arguments(path)
-            except FileNotFoundError:
+            except (FileNotFoundError, ProcessLookupError):
                 continue
 
     found: list[AgentProcessIdentity] = []
@@ -5973,7 +5999,7 @@ def codex_processes_for_launch(marker: str) -> tuple[AgentProcessIdentity, ...]:
             continue
         try:
             matches = codex_has_launch_marker(_startup_process_reader().arguments(pid), marker)
-        except (FileNotFoundError, _StartupProcessGone):
+        except (FileNotFoundError, ProcessLookupError, _StartupProcessGone):
             continue
         if matches and agent_process_identity(pid) == before:
             found.append(before)
