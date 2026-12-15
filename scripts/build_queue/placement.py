@@ -399,7 +399,7 @@ CARGO_FOLDER_WAIT_REASON = "waits for the build in the same Cargo folder"
 @dataclass(frozen=True)
 class CargoFolderWait:
     """Another step holds the Cargo build folder; holders names each such step as session and step."""
-    holders: tuple[str, ...] = ()
+    holders: tuple[str, ...] = field(default=(), compare=False)
 
 
 @dataclass(frozen=True)

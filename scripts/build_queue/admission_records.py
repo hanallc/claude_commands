@@ -1254,7 +1254,8 @@ class GpuSlotWait:
     """
     used: int
     slots: int
-    holders: tuple[str, ...] = ()
+    # The names explain the wait; they are no part of its identity.
+    holders: tuple[str, ...] = field(default=(), compare=False)
 
 
 class RunLimitFree(_FieldlessTag):
@@ -1271,7 +1272,7 @@ class RunLimitWait:
     limit: int
     repository: str
     machine: str
-    holders: tuple[str, ...] = ()
+    holders: tuple[str, ...] = field(default=(), compare=False)
 
 
 @dataclass(frozen=True)

@@ -6601,7 +6601,8 @@ const refresh = createPageRefresh(tick);
                     _ = write_config_fixture(fixture.root / "build_targets.conf", "lanes.natedev.fixture=1\n")
                     _ = only_admitted(fixture.server.handle_request(fixture.request(step="test-affected", need=gib)))
                     fixture.allow_next_start()
-                    expected = f"behind builds: test-affected, which waits for 1 of 1 fixture runs on {fixture.server.host}"
+                    expected = (f"behind builds: test-affected, which waits for 1 of 1 fixture runs on {fixture.server.host}"
+                                " (fixture test-affected)")
                 else:
                     _ = fixture.occupy_host()
                     fixture.free(0)
