@@ -115,20 +115,35 @@ Use the wrapper class when an AWS error has no valid code. Keep the known operat
 For example, show `missing permission (AccessDenied, ec2:DescribeImages)` or `other (ValueError)`.
 Build this detail from those fields only. Keep raw exception text out of the notice, saved alert text, and page detail.
 
-### Require proof of live state before sending
+### Cause of the private notices
 
-`aws_reads.deliver` compares the resolved path with the live folder under the account home (`scripts/alerts/aws_reads.py:100–113`).
-A private bind mount can present the same path. Require proof of the directory that the host sees.
-Use the test refusal pattern in `scripts/lib/limit_stops.py:70–85`. Refuse a marked test even if it uses the live path.
-Also apply the existing test scope check in `scripts/lib/python_startup/runtime_test_proof.py:296`.
+`aws_reads.deliver` checks only the path name (`scripts/alerts/aws_reads.py:100–120`).
+A run that mounts a private folder at the live path passes that check.
+`send_notice` always uses the live duty and starts the real sender when delivery is enabled (`scripts/alerts/aws_reads.py:31–40`).
+The sender of the 10:09 notice is unknown.
+The hourly publish (`scripts/buildlog/cli.py:251–269`) and a manual publish in a sandboxed shell are possible sources.
+`launch_reader` starts the reader through `systemd-run` with state overrides (`scripts/lib/main_publish.py:137–155`).
 
-On Linux, read the account's user manager `MainPID` from the host system manager over its fixed system bus.
-Open the default AWS state folder through that process's root view. Compare its device and inode with the publisher's opened directory.
-Open the notice file and its locks relative to the verified directory descriptor.
-Refuse if the host view is unavailable or the two directories differ.
-Apply the check before adding evidence to the live outbox and before sending from it.
-A private publish can render its page and keep local diagnostics. Log the delivery refusal locally.
-This is a new refusal. Get nate's approval before implementing or enabling it.
+### Pass the sender explicitly
+
+Follow the List 431 rule that tests never reach a live route.
+Pass the sender through `publish_configured`, `publish`, and `aws_reads.deliver`.
+Use a private collector by default. The collector records notices locally without resolving the live duty or starting the real sender.
+Select the sender from the argument even when the folder appears to be live.
+Pass the live sender only from these production entry points.
+
+1. The hourly AWS page publish in `scripts/buildlog/cli.py`.
+2. The production calls to `publish_configured` in `scripts/review_links/serve.py`.
+3. The `scripts/aws_target/aws_page.py publish` CLI when invoked with `--notice-route=live`.
+
+Use the live CLI route in the production post-push hook. A manual CLI publish uses the default route.
+Pass `--notice-route=private` from `launch_reader` to the AWS page subprocess, including through `systemd-run`.
+
+### Option for bob and nate
+
+Before live delivery, compare the directory device and inode with the host view.
+Refuse live delivery if the host view is unavailable or the directory differs.
+This option needs nate's approval and is outside this fix.
 
 ## New names for bob to review with nate
 
@@ -136,6 +151,7 @@ This is a new refusal. Get nate's approval before implementing or enabling it.
 2. Add `launch_confirmed` to success rows, `streaks` to the launch watch state, and `consecutive_failures` to the cost read notice state.
 3. Add `aws-service-restart-alert.json`, `aws-service-restart-alert.lock`, and `aws-service-restart-alert.send.lock` in the AWS state folder.
 4. Add `cost-read-notice.send.lock` and a `deliver-cost-read-notice` entry point in `aws_target.py`.
+5. Add the `notice_sender` argument and the `--notice-route` CLI option with values `private` and `live`.
 
 ## Tests
 
@@ -148,10 +164,10 @@ This is a new refusal. Get nate's approval before implementing or enabling it.
    Check that a good tick clears the row and that a later increase sends again.
 4. Test concurrent delivery and retry after an unconfirmed send. Change the fixture duty holder and check the next recipient.
 5. Check alert 69 with a safe AWS code, a local exception class, and raw error text containing sensitive data.
-   Use a `bwrap` fixture that mounts a private folder at the apparent live path. Stub the independent host view and sender.
-   Test that a marked run cannot deliver. Remove the marker and verify that the directory mismatch still prevents delivery.
-   Check a fixture match with the sender stub.
-   Verify that a refused delivery cannot add evidence to the live outbox.
+   Publish a fixture with failed reads at the apparent live path. Check that the private collector records the notice.
+   Verify that the publish starts no real sender and resolves no live duty.
+   Stub the live sender and check that each production entry point passes it to the publisher.
+   Verify that `launch_reader` passes the private route to the subprocess.
 
 ## Size
 
@@ -159,7 +175,10 @@ This is a new refusal. Get nate's approval before implementing or enabling it.
 | --- | ---: |
 | `scripts/aws_target/cloud_gate.py` and `launch_watch.py` for alert 70 | 95 |
 | `scripts/aws_target/ledger.py` and `aws_target.py` for alerts 73 and 77 | 140 |
-| `scripts/alerts/aws_reads.py`, `scripts/aws_target/aws_target.py`, and `aws_page.py` for alert 69 | 75 |
+| `scripts/aws_target/aws_target.py` and `aws_page.py` for alert 69 error details | 35 |
+| `scripts/alerts/aws_reads.py` and `scripts/aws_target/aws_page.py` for explicit alert 69 routing | 45 |
+| `scripts/buildlog/cli.py`, `scripts/review_links/serve.py`, `scripts/lib/main_publish.py`, and `.claude/config/post_push.sh` for route selection | 20 |
 | `scripts/alerts/registry.py` for the two revised rows and restart row | 15 |
-| `scripts/aws_target/test_launch_watch.py`, `test_ledger.py`, `test_aws_target.py`, `test_aws_page.py`, and `scripts/alerts/test_aws_reads.py` | 240 |
+| Alert cases in `scripts/aws_target/test_launch_watch.py`, `test_ledger.py`, `test_aws_target.py`, `test_aws_page.py`, and `scripts/alerts/test_aws_reads.py` | 225 |
+| Route checks for the hourly publish, console, CLI, and subprocess launcher | 45 |
 | `docs/as-built/builds-aws-target.md` for the new behavior | 25 |
