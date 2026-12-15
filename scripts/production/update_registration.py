@@ -61,6 +61,7 @@ from scripts.lib import conf, names
 from scripts.lib.process_failure import failure_detail
 from scripts.lib.step_report import report
 from scripts.agents.remote import local_machine
+from scripts.production.development_roles import base_kind
 
 if TYPE_CHECKING:
     from scripts.console_text import check as console_text
@@ -557,13 +558,13 @@ QuestionScope = Production | ProducerQuestions
 def question_owner(reference: str, record: staff.StaffSnapshot) -> staff.StaffRow | None:
     """Resolve a fixed staff reference or a producer's current name."""
     return record.by_member_reference(reference) or next(
-        (row for row in record.rows if row.kind == "producer" and row.name == reference), None)
+        (row for row in record.rows if base_kind(row.kind) == "producer" and row.name == reference), None)
 
 
 def question_scope(reference: str | staff.StaffRow, record: staff.StaffSnapshot) -> QuestionScope:
     """Read the question owner without requiring a producer to have a production."""
     owner = reference if isinstance(reference, staff.StaffRow) else question_owner(reference, record)
-    return ProducerQuestions(owner) if owner is not None and owner.kind == "producer" else read_production(reference, record)
+    return ProducerQuestions(owner) if owner is not None and base_kind(owner.kind) == "producer" else read_production(reference, record)
 
 
 def question_source(scope: QuestionScope) -> Path | staff.StaffRow:
@@ -606,7 +607,7 @@ class QuestionStaff:
             return parent
         row = self.record.by_member_reference(unit)
         if row is not None:
-            if row.kind != "unit" or row.parent != staff.ReportsTo(parent.id):
+            if base_kind(row.kind) != "unit" or row.parent != staff.ReportsTo(parent.id):
                 raise RegistrationFailure("ask", f"{unit} is not a unit of {production.name}")
             return row
         selector = session_staff.UnitMember(production.name, unit)
@@ -616,24 +617,24 @@ class QuestionStaff:
         return found.row
 
     def display(self, row: staff.StaffRow) -> tuple[str, str]:
-        parent = row if row.kind in ("showrunner", "producer") else self.record.parent_of(row)
+        parent = row if base_kind(row.kind) in ("showrunner", "producer") else self.record.parent_of(row)
         return parent.name if parent else "", row.name
 
     def documents(self) -> dict[str, staff.StaffRow]:
         """Return local showrunner rows by name."""
         return {row.name: row for row in self.record.rows
-                if row.kind == "showrunner" and isinstance(row.doc, (staff.LiveDoc, staff.WrappedDoc))
+                if base_kind(row.kind) == "showrunner" and isinstance(row.doc, (staff.LiveDoc, staff.WrappedDoc))
                 and row.doc.machine == local_machine()}
 
     def production_of(self, session_id: str) -> str | None:
         """Return the current question owner's staff name."""
         row = self.record.by_current_session(session_id) if session_id else None
-        return row.name if row is not None and row.kind in ("showrunner", "producer") else None
+        return row.name if row is not None and base_kind(row.kind) in ("showrunner", "producer") else None
 
     def names(self, name: str, below: bool = False) -> list[str]:
         """Select descendants through fixed parent ids, including owners without timers."""
         owner = question_owner(name, self.record)
-        if owner is not None and owner.kind == "producer":
+        if owner is not None and base_kind(owner.kind) == "producer":
             return [owner.name]
         return showrunner_tree.user_facing(name, below, record=self.record)
 
@@ -681,7 +682,7 @@ def answer_relay(production: QuestionScope, name: str, asker: QuestionAsker,
         row = identities.record.by_member_reference(reference) if reference else None
         if row is None and reference:
             row = next((member for member in identities.record.rows
-                        if member.kind == "showrunner" and member.name == reference), None)
+                        if base_kind(member.kind) == "showrunner" and member.name == reference), None)
         return AnswerRelay(line, row.id if row is not None else NoAnswerRelay(), unit)
 
     owner = "this production" if name == production.name else f"{name}, below this production"
@@ -693,11 +694,11 @@ def answer_relay(production: QuestionScope, name: str, asker: QuestionAsker,
         row = identities.record.by_member_reference(asker.member_id)
         if row is None:
             return target(f"relay: none; staff member {asker.member_id} is unavailable")
-        if row.kind == "producer":
+        if base_kind(row.kind) == "producer":
             return target(f"relay: to {row.name} (staff {row.id})", row.id)
         current_owner = production.owner
         current_name, label = identities.display(row)
-        if row.kind == "showrunner":
+        if base_kind(row.kind) == "showrunner":
             if row.id == current_owner.id:
                 return target("relay: none; this showrunner asked it")
             loaded = names.runtime_names()
@@ -940,12 +941,12 @@ def status_line(lines: list[str]) -> re.Match[str] | None:
 
 
 def register(production: Production) -> None:
-    from scripts.production.development_roles import is_test_role
+    from scripts.production.development_roles import is_test_kind
     from scripts.production.production_admission import require_admission
     from scripts.usage import agents_log
 
     owner = production.owner
-    test_role = is_test_role(owner.name)
+    test_role = is_test_kind(owner.kind)
     claude_id = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
     codex_id = os.environ.get("CODEX_THREAD_ID", "") if test_role else ""
     codex = bool(codex_id and (codex_id == owner.current_session or not claude_id))
@@ -1136,7 +1137,7 @@ def outstanding_file(reference: str, *, identities: QuestionStaff | None = None)
     root = state_root()
     identities = identities if identities is not None else QuestionStaff.read()
     member = question_owner(reference, identities.record)
-    identity = member.id if member is not None and member.kind == "producer" else showrunner_id(reference, record=identities.record)
+    identity = member.id if member is not None and base_kind(member.kind) == "producer" else showrunner_id(reference, record=identities.record)
     return root / "outstanding" / f"{identity}.json"
 
 
@@ -1167,12 +1168,12 @@ def question_folder(document: Path | staff.StaffRow, identities: QuestionStaff |
                     lines: list[str] | None = None) -> QuestionFolder | QuestionOwnerUnavailable:
     """Select the production's question folder from its document and staff context."""
     if isinstance(document, staff.StaffRow):
-        if document.kind != "producer":
+        if base_kind(document.kind) != "producer":
             raise RegistrationFailure("questions", f"{document.id}: expected a producer")
         return QuestionFolder(record_store.default_question_folder(document.id), document.id)
     members = identities.record if isinstance(identities, QuestionStaff) else identities
     owner = members.by_doc(local_machine(), document)
-    if owner is None or owner.kind != "showrunner":
+    if owner is None or base_kind(owner.kind) != "showrunner":
         return QuestionOwnerUnavailable(document)
     assert isinstance(owner.doc, (staff.LiveDoc, staff.WrappedDoc))
     folder = issues_folder(owner.doc.path, lines=lines)
@@ -1225,7 +1226,7 @@ def question_records_for_document(doc: Path | staff.StaffRow, identities: Questi
         assert isinstance(doc, Path)
         row = identities.record.by_doc(local_machine(), doc)
         folder = (QuestionFolder(record_store.default_question_folder(row.id), row.id)
-                  if row is not None and row.kind == "showrunner" else QuestionOwnerUnavailable(doc))
+                  if row is not None and base_kind(row.kind) == "showrunner" else QuestionOwnerUnavailable(doc))
     if isinstance(folder, QuestionOwnerUnavailable):
         try:
             source = issues_folder(folder.document, lines=lines) if include_unrouted else None
@@ -1346,7 +1347,7 @@ def unowned_question_records(identities: QuestionStaff, *, statuses: tuple[str, 
     """Read state questions outside the stores of showrunners."""
     records: list[QuestionRecord] = []
     for owner, row in record_store.store_owners(record_store.RecordKind.QUESTION, identities.record).items():
-        if row is None or row.kind != "showrunner":
+        if row is None or base_kind(row.kind) != "showrunner":
             records.extend(question_records_for_owner(owner, statuses=statuses, owner_ids=owner_ids))
     return records
 
@@ -1574,14 +1575,14 @@ def write_question_record(record: QuestionRecord, *, assign_id: bool = False,
 
 def refusal_review_owner(asker: staff.StaffRow, members: staff.StaffSnapshot) -> staff.StaffRow:
     row = asker
-    while row.kind != "showrunner" and (parent := members.parent_of(row)) is not None:
+    while base_kind(row.kind) != "showrunner" and (parent := members.parent_of(row)) is not None:
         row = parent
-    if row.kind == "showrunner" and row.id not in members.pending_retire:
+    if base_kind(row.kind) == "showrunner" and row.id not in members.pending_retire:
         return row
     settings = conf.read_or_repository("console", missing_keys_from_repository=True)
     identity = staff.StaffId(settings.values("owner.default").get("owner.default", ""))
     owner = members.by_id(identity)
-    if owner is None or owner.kind != "showrunner" or owner.id in members.pending_retire:
+    if owner is None or base_kind(owner.kind) != "showrunner" or owner.id in members.pending_retire:
         raise ValueError("The configured default Review owner is unavailable.")
     return owner
 
@@ -2510,7 +2511,7 @@ def read_open_fields(path: Path | None, *, production: QuestionScope | None = No
         identities = identities if identities is not None else QuestionStaff.read(sources=sources)
         if document is None:
             row = identities.record.by_id(staff.StaffId(cast(Path, path).stem))
-            document = (row if row is not None and row.kind == "producer"
+            document = (row if row is not None and base_kind(row.kind) == "producer"
                         else row.doc.path if row is not None and isinstance(row.doc, (staff.LiveDoc, staff.WrappedDoc)) else None)
             if document is None:
                 return entries
@@ -4007,7 +4008,7 @@ def main() -> int:
             if action in ("ask", "answer", "withdraw"):
                 unit = cast(str, args.unit) if action == "ask" else ""
                 caller = identities.record.by_current_session(staff.caller_identity())
-                if not unit and caller is not None and caller.kind == "producer":
+                if not unit and caller is not None and base_kind(caller.kind) == "producer":
                     name = str(caller.id)
                 elif unit:
                     name = unit_lookup.unit_parent(unit, session_staff.StoredReference(unit), record=identities.record).name

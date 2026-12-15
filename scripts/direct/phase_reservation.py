@@ -79,7 +79,7 @@ from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, create_text_ato
 from scripts.lib import berth_board, build_folders, copy_record, unit_runs
 from scripts.lib.berth_bound import BOUND_PHASE_ENVIRONMENT as BOUND_PHASE_ENVIRONMENT
 from scripts.production import staff
-from scripts.production.development_roles import is_test_role
+from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.agents import worker_lifecycle
 from scripts.worktree import worktree_records
 
@@ -318,7 +318,7 @@ def record_own_acquisition(answer: CheckAnswer, root: Path, phases: list[OpenPha
 def _style_director(session_id: str) -> staff.StaffRow | None:
     """Find the current director of a style unit."""
     row = staff.local_by_current_session(session_id) if session_id else None
-    return row if row is not None and row.kind == "unit" and row.unit_type == staff.UnitDetails("style") else None
+    return row if row is not None and base_kind(row.kind) == "unit" and row.unit_type == staff.UnitDetails("style") else None
 
 
 def log_style_claim_error(root: Path, detail: str) -> None:
@@ -532,7 +532,7 @@ def _binding_path(run: Path, native: staff.StaffId, generation: int) -> Path:
 
 
 def _phase_owner_binding(row: staff.StaffRow, run: Path) -> PhaseOwnerBinding | None:
-    if not is_test_role(row.name) or not isinstance(row.ownership, staff.RecordedOwnership):
+    if not is_test_kind(row.kind) or not isinstance(row.ownership, staff.RecordedOwnership):
         return None
     if not (run / PHASE_BINDINGS).is_dir():
         return None
@@ -684,7 +684,7 @@ def _phase_handoff(row: staff.StaffRow, run: Path, home: Path, base_key: str,
 
 def capture_phase_handoff(row: staff.StaffRow) -> PhaseHandoff | None:
     """Save the original Berth keys and verify the open and held phase records."""
-    if not is_test_role(row.name) or row.kind not in ("unit", "showrunner") or not isinstance(row.run, staff.OpenRun):
+    if not is_test_kind(row.kind) or base_kind(row.kind) not in ("unit", "showrunner") or not isinstance(row.run, staff.OpenRun):
         return None
     run = row.run.path
     if not run.is_dir():
@@ -692,7 +692,7 @@ def capture_phase_handoff(row: staff.StaffRow) -> PhaseHandoff | None:
     if binding := _phase_owner_binding(row, run):
         work = binding["work"]
         return _phase_handoff(row, run, Path(work["home"]), work["base_key"], work["phases"])
-    if row.kind != "unit":
+    if base_kind(row.kind) != "unit":
         return None
     if not isinstance(row.worktree, staff.PresentWorktree):
         if not _handoff_phases(run, _open_phase_instances(run)):
@@ -711,7 +711,7 @@ def verify_phase_handoff(source: staff.StaffRow, handoff: PhaseHandoff) -> None:
 
 def bind_phase_handoff(fenced: staff.StaffRow, destination: staff.StaffId, operation: str, handoff: PhaseHandoff) -> None:
     """Bind all verified phases to the next native generation before staff publication."""
-    if not (is_test_role(fenced.name) and isinstance(fenced.ownership, staff.RecordedOwnership)
+    if not (is_test_kind(fenced.kind) and isinstance(fenced.ownership, staff.RecordedOwnership)
             and fenced.ownership.fenced):
         raise StateRefused(f"{fenced.name}: the Berth source is not fenced")
     verify_phase_handoff(fenced, handoff)
@@ -860,9 +860,9 @@ def phase_berth_session(run: Path, session_id: str, phase: str = "") -> str:
     if os.environ.get(BOUND_PHASE_ENVIRONMENT) == "1":
         snapshot = staff.local_snapshot()
         owner = snapshot.by_current_session(session_id)
-        if owner is not None and owner.kind == "worker" and is_test_role(owner.name):
+        if owner is not None and owner.kind == "test_worker":
             owner = snapshot.parent_of(owner)
-        if (owner is not None and is_test_role(owner.name) and isinstance(owner.ownership, staff.RecordedOwnership)
+        if (owner is not None and is_test_kind(owner.kind) and isinstance(owner.ownership, staff.RecordedOwnership)
                 and not owner.ownership.fenced and isinstance(owner.run, staff.OpenRun) and owner.run.path == run
                 and (binding := _phase_owner_binding(owner, run)) is not None):
             return _checked_work_name(run, phase, binding["work"]) if phase else binding["work"]["base_key"]
@@ -956,7 +956,7 @@ def _run_unit(run: Path, record: staff.StaffSnapshot) -> staff.StaffRow:
         raise StateRefused(f"{run}: run owner is unavailable")
     row = record.by_member_reference(owner) if owner else next(
         (member for member in record.rows if isinstance(member.run, staff.OpenRun) and member.run.path == run), None)
-    if row is None or (row.kind != "unit" and retained_phase_home(row) is None):
+    if row is None or (base_kind(row.kind) != "unit" and retained_phase_home(row) is None):
         raise StateRefused(f"run owner {owner!r}: unit staff row is unavailable")
     return row
 
@@ -1736,7 +1736,7 @@ def _phase_record_worktree(directory: Path, run: Path, record: Path, saved: Path
             _report_skip(reported, run,
                          f"skipped holder run {str(run)!r} with no staff owner {reference} from record {str(record)!r}")
             return None
-        if recorded is None or recorded.kind not in ("unit", "showrunner"):
+        if recorded is None or base_kind(recorded.kind) not in ("unit", "showrunner"):
             raise StateRefused(f"{run}: staff has no run owner {reference}")
         if owner is not None and owner.id != recorded.id:
             raise StateRefused(f"{run}: the run record and staff disagree about the owner")
@@ -2007,6 +2007,14 @@ def _repair_command(args: argparse.Namespace) -> int:
 
 def _reservation_claim_run(root: Path, reservation: str) -> str:
     """Read the named reservation's run from its claim in the berth journal."""
+    if run := _reservation_claim_runs(root, {reservation}).get(reservation):
+        return run
+    raise StateRefused("reservation board is unreadable for the named coordination run")
+
+
+def _reservation_claim_runs(root: Path, reservations: set[str]) -> dict[str, str]:
+    """Read the coordination runs for the named claims in one journal pass."""
+    runs: dict[str, str] = {}
     result = _git_common_directory(root)
     if result.returncode == 0 and result.stdout.strip():
         journal = Path(result.stdout.strip()) / LEDGER_DIRECTORY / JOURNAL_FILE
@@ -2014,14 +2022,16 @@ def _reservation_claim_run(root: Path, reservation: str) -> str:
             with journal.open(encoding="utf-8") as events:
                 for line in events:
                     event = _object(cast(object, json.loads(line)))
-                    if event.get("op") == "claim" and event.get("reservation_id") == reservation:
-                        run = _string(_object(event.get("actor")).get("run"))
-                        if run:
-                            return run
-                        break
+                    if event.get("op") != "claim":
+                        continue
+                    reservation = _string(event.get("reservation_id"))
+                    if reservation in reservations:
+                        runs[reservation] = _string(_object(event.get("actor")).get("run"))
+                        if len(runs) == len(reservations):
+                            break
         except (OSError, ValueError):
             pass
-    raise StateRefused("reservation board is unreadable for the named coordination run")
+    return runs
 
 
 def _repair_target_scopes(root: Path, target: str) -> tuple[ReservedScope, ...]:
@@ -2549,11 +2559,9 @@ def _uses_explicit_claim(phase: OpenPhase, key: str, owner: staff.StaffRow | Non
     return key in _allocated_work_names(_unit_work_names(unit))
 
 
-def _claim_target(root: Path, run: Path, owner: staff.StaffRow | None) -> list[str]:
+def _claim_target(root: Path, unit: staff.StaffRow, record: staff.StaffSnapshot) -> list[str]:
     from scripts.production import production_doc, session_staff
 
-    record = staff.snapshot()
-    unit = owner if owner is not None else _run_unit(run, record)
     if isinstance(unit.parent, staff.StaffRoot):
         return []
     production = record.parent_of(unit)
@@ -2584,57 +2592,111 @@ def _claim_work(phase: OpenPhase, scopes: list[str], session_id: str, *,
     baseline = read_baseline_file(phase.directory / BASELINE_FILE)
     if not baseline:
         return _check_berth(root, _file_arguments(scopes), key)
-    command = ["cargo-berth", "claim", *_claim_target(root, run, owner), "--head", baseline, *_file_arguments(scopes), "--json"]
-    answer, holders = _run_claim(root, key, baseline, command)
-    if not holders:
+    record = staff.snapshot()
+    unit = owner if owner is not None else _run_unit(run, record)
+    target = _claim_target(root, unit, record)
+    command = ["cargo-berth", "claim", *target, "--head", baseline, *_file_arguments(scopes), "--json"]
+    answer, data = _run_claim(root, key, baseline, command)
+    if answer.status != "answered" or not data:
         return answer
+    blockers = data.get("blockers")
+    if not isinstance(blockers, list) or not blockers:
+        return CheckAnswer("malformed", "cargo-berth claim did not name any overlapping holders", None)
+    try:
+        holders = tuple(dict.fromkeys(berth_claim_id(value, "cargo-berth claim") for value in cast(list[object], blockers)))
+    except StateRefused as error:
+        return CheckAnswer("malformed", str(error), None)
     order = [argument for holder in holders for argument in ("--after", holder)]
-    retry = [*command[:-1], *order, "--overlap-why", "Integrate this work after the overlapping holders.", "--json"]
-    answer, _ = _run_claim(root, key, baseline, retry)
+    why = f"{unit.name} phase {phase.phase} integrates after {', '.join(holders)}."
+    retry = [*command[:-1], *order, "--overlap-why", why, "--json"]
+    answer, refused = _run_claim(root, key, baseline, retry)
     if answer.acquisition is not None:
         return answer
-    command_line = f"cd {shlex.quote(str(root))} && {SESSION_ENVIRONMENT}={shlex.quote(key)} {shlex.join(retry)}"
-    message = answer.message.rstrip().rstrip(".")
+    recovery = _claim_retry_recovery(root, key, retry, answer.status, refused, _string(data.get("reservation_id")))
+    message = "" if recovery and answer.status == "contradicts_live_ordering" else answer.message.rstrip().rstrip(".")
     detail = f" {message}." if message else ""
-    recovery = f"Overlapping holders are {', '.join(holders)}. Run `{command_line}`."
-    return CheckAnswer("claim_refused", f"cargo-berth returned {answer.status}.{detail} {recovery}", None)
+    return CheckAnswer("claim_refused", f"cargo-berth returned {answer.status}.{detail} "
+                       + f"Overlapping holders are {', '.join(holders)}.{recovery}", None)
 
 
-def _run_claim(root: Path, key: str, baseline: str, command: list[str]) -> tuple[CheckAnswer, tuple[str, ...]]:
-    """Read the claim result and the holders named by an answer without a reservation."""
+def _claim_retry_recovery(root: Path, key: str, retry: list[str], status: str, data: dict[str, object], held: str) -> str:
+    """Give the recovery that matches the engine's refusal."""
+    prefix = f"cd {shlex.quote(str(root))} && {SESSION_ENVIRONMENT}={shlex.quote(key)} "
+    if status == "contradicts_live_ordering":
+        contradicted = data.get("contradicted")
+        if isinstance(contradicted, list):
+            edges: list[str] = []
+            for entry in cast(list[object], contradicted):
+                row = _object(entry)
+                edge, holder, reservation = (_string(row.get(field)) for field in ("edge_id", "holder", "reservation_id"))
+                if edge and holder and reservation:
+                    edges.append(f"Edge {edge} joins holder {holder} and reservation {reservation}.")
+            if edges:
+                command = shlex.join([*retry[:-1], "--replace", "--json"])
+                return (f" Tell your showrunner. Run this only on its word: `{prefix}{command}`."
+                        + " Use this command only if the earlier order must change."
+                        + f" {' '.join(edges)}")
+    if status == "ordering_cycle":
+        repair = "cargo-berth init --repair-ordering-cycle --json"
+        return (f" Tell your showrunner. Run this only on its word: `{prefix}{repair}`."
+                + " Use this command only if the ledger already contains this cycle."
+                + " If the ledger is acyclic, agree on a different order with the holders.")
+    if status == "reservation_limit_reached":
+        return _claim_limit_recovery(root, key, held, prefix)
+    return ""
+
+
+def _claim_limit_recovery(root: Path, key: str, held: str, prefix: str) -> str:
+    """Find the nonterminal reservations for the acting run in this checkout."""
+    board = berth_board.read_board(root)
+    live = {} if isinstance(board, berth_board.BoardUnavailable) else {
+        row.reservation_id: row.lifecycle for row in board.reservations()
+        if row.holder_worktree_root == root and row.lifecycle in (ACTIVE, "outstanding")}
+    candidates = set(live)
+    if held:
+        candidates.add(held)
+    runs = _reservation_claim_runs(root, candidates) if candidates else {}
+    mapped = session_reservation(root, key) if not held else None
+    run = runs.get(held) or (mapped[1] if mapped is not None else "")
+    own = sorted(reservation for reservation in live if (run and runs.get(reservation) == run) or reservation == held)
+    if held and isinstance(board, berth_board.BoardUnavailable):
+        own = [held]
+    if not own:
+        return " Berth identified no reservation for this work. Ask the unit director to finish a reservation."
+    release = next((reservation for reservation in own if live.get(reservation) == ACTIVE), own[0])
+    command = shlex.join(["cargo-berth", "release", release, "--json"])
+    return (f" This work holds {', '.join(own)}. When the checkpoint is ready, run `{prefix}{command}`."
+            + " Integrate the checkpoint to free a reservation slot.")
+
+
+def _run_claim(root: Path, key: str, baseline: str, command: list[str]) -> tuple[CheckAnswer, dict[str, object]]:
+    """Read the claim result and its structured claim data."""
     try:
         result = subprocess.run(command, cwd=root, env={**os.environ, SESSION_ENVIRONMENT: key},
                                 capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL,
                                 timeout=CHECK_TIMEOUT_SECONDS)
     except FileNotFoundError:
-        return CheckAnswer("not_installed", "the cargo-berth binary is not on PATH", None), ()
+        return CheckAnswer("not_installed", "the cargo-berth binary is not on PATH", None), {}
     except subprocess.TimeoutExpired:
-        return CheckAnswer("timed_out", f"cargo-berth claim did not answer within {CHECK_TIMEOUT_SECONDS} seconds", None), ()
+        return CheckAnswer("timed_out", f"cargo-berth claim did not answer within {CHECK_TIMEOUT_SECONDS} seconds", None), {}
     try:
         envelope = _object(cast(object, json.loads(result.stdout)))
     except ValueError:
-        return CheckAnswer("malformed", result.stderr.strip() or "cargo-berth claim printed no JSON envelope", None), ()
+        return CheckAnswer("malformed", result.stderr.strip() or "cargo-berth claim printed no JSON envelope", None), {}
     status, message = _string(envelope.get("status")), _string(envelope.get("message"))
     payload = _object(envelope.get("payload"))
-    data = _object(payload.get("data"))
-    if status == "answered" and not result.returncode and payload.get("kind") == "claim":
-        blockers = data.get("blockers")
-        if not isinstance(blockers, list) or not blockers:
-            return CheckAnswer("malformed", "cargo-berth claim did not name any overlapping holders", None), ()
-        try:
-            holders = tuple(dict.fromkeys(berth_claim_id(value, "cargo-berth claim") for value in cast(list[object], blockers)))
-        except StateRefused as error:
-            return CheckAnswer("malformed", str(error), None), ()
-        return CheckAnswer(status, message, None), holders
+    data = _object(payload.get("data")) if payload.get("kind") == "claim" else {}
     if status != "claimed" or result.returncode:
-        return CheckAnswer(status or "malformed", message, None), ()
+        if status == "answered" and (result.returncode or not data):
+            return CheckAnswer("malformed", message or "cargo-berth claim did not report its answer", None), {}
+        return CheckAnswer(status or "malformed", message, None), data
     reservation, coordination_run = _string(data.get("reservation_id")), _string(data.get("coordination_run_id"))
-    if payload.get("kind") != "claim" or not reservation or not coordination_run:
-        return CheckAnswer("malformed", "cargo-berth claim did not identify the reservation and run", None), ()
+    if not reservation or not coordination_run:
+        return CheckAnswer("malformed", "cargo-berth claim did not identify the reservation and run", None), {}
     mapping = _string(_object(data.get("session_mapping_publication")).get("status"))
     if mapping not in ("published", LEFT_UNMAPPED) and session_reservation(root, key) != (reservation, coordination_run):
-        return CheckAnswer("unmapped", f"cargo-berth did not publish the mapping for {reservation}", None), ()
-    return CheckAnswer(CLEAR, message, Acquisition(reservation, coordination_run, baseline), mapping), ()
+        return CheckAnswer("unmapped", f"cargo-berth did not publish the mapping for {reservation}", None), {}
+    return CheckAnswer(CLEAR, message, Acquisition(reservation, coordination_run, baseline), mapping), {}
 
 
 def check_adhoc_edit(run: Path, root: Path, scopes: list[str], session_id: str, *,

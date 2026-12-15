@@ -39,7 +39,7 @@ from scripts.lib import file_lock, machines, unit_runs
 from scripts.lib.atomic_file import sync_folder, write_bytes_atomic
 from scripts.mac_test import eligibility
 from scripts.production import staff, worker_admission
-from scripts.production.development_roles import is_test_role
+from scripts.production.development_roles import base_kind, is_test_kind
 
 
 if TYPE_CHECKING:
@@ -511,7 +511,7 @@ def _admitted_export_claim(operation: str, members: tuple[staff.StaffId, ...]) -
 
 def peer_member(record: staff.StaffSnapshot, member: staff.StaffId) -> staff.StaffRow:
     row = record.by_id(member)
-    if (row is None or not is_test_role(row.name) or row.kind == "session"
+    if (row is None or not is_test_kind(row.kind) or row.kind == "session"
             or isinstance(row.role, staff.KnownWorkerRole) and row.role.value in ("astra-designer", "astra-reviewer")):
         raise BackupRefused(f"{member}: no continuing test role")
     return row
@@ -616,7 +616,7 @@ def _recorded_work_orders(run: Path, state: dict[str, object], director: staff.S
     orders: dict[Path, None] = {}
     for passed in (*pass_record.pass_slots(state).values(), *pass_record.retained_passes(state).values()):
         worker = record.by_id(staff.StaffId(pass_record.string(passed.get("worker_id"))))
-        if worker is None or worker.kind != "worker" or not worker.reports_to(director) or not is_test_role(worker.name):
+        if worker is None or base_kind(worker.kind) != "worker" or not worker.reports_to(director) or not is_test_kind(worker.kind):
             continue
         phase = pass_record.object_dict(passed.get("phase")) or {}
         if order := pass_record.string(phase.get("work_order_file")):
@@ -645,10 +645,10 @@ def _read_export_recorder(run_path: Path) -> tuple[bytes, dict[str, object]]:
 def _export_run_owner(state: Mapping[str, object], record: staff.StaffSnapshot, members: tuple[staff.StaffRow, ...],
                       *, managed: bool, work_orders: tuple[Path, ...] | RecorderWorkOrders) -> staff.StaffRow:
     run_owner = unit_runs.recorded_run_owner(state, record)
-    if not isinstance(run_owner, staff.StaffRow) or run_owner.kind != "unit" or not is_test_role(run_owner.name):
+    if not isinstance(run_owner, staff.StaffRow) or base_kind(run_owner.kind) != "unit" or not is_test_kind(run_owner.kind):
         raise BackupRefused("the run has no selected test unit director")
     if all(row.id != run_owner.id for row in members):
-        matches = tuple(row for row in members if row.kind == "worker" and row.reports_to(run_owner.id))
+        matches = tuple(row for row in members if base_kind(row.kind) == "worker" and row.reports_to(run_owner.id))
         if not managed or not matches or (work_orders is not RecorderWorkOrders.DERIVE and len(matches) != len(members)):
             raise BackupRefused("the run has no selected test unit director")
     return run_owner
@@ -1213,11 +1213,11 @@ def _peer_state_folder() -> Path:
 def _switch_directors(record: staff.StaffSnapshot, rows: tuple[staff.StaffRow, ...]) -> tuple[staff.StaffRow, ...]:
     directors: dict[staff.StaffId, staff.StaffRow] = {}
     for row in rows:
-        if row.kind == "worker" and isinstance(row.parent, staff.ReportsTo):
+        if base_kind(row.kind) == "worker" and isinstance(row.parent, staff.ReportsTo):
             director = record.by_id(row.parent.id)
         else:
             director = row
-        if director is not None and director.kind == "unit":
+        if director is not None and base_kind(director.kind) == "unit":
             directors[director.id] = director
     return tuple(directors.values())
 
@@ -1228,7 +1228,7 @@ def _switch_export_members(record: staff.StaffSnapshot, members: tuple[staff.Sta
         row = record.by_id(identity)
         if row is None:
             other_members.append(identity)
-        elif not is_test_role(row.name):
+        elif not is_test_kind(row.kind):
             other_members.append(row.name)
     if len(other_members) == len(members):
         return ()
@@ -1241,7 +1241,7 @@ def _switch_export_members(record: staff.StaffSnapshot, members: tuple[staff.Sta
 
 def _switch_export_directors(record: staff.StaffSnapshot, selected: tuple[staff.StaffRow, ...]) -> tuple[staff.StaffRow, ...]:
     directors = _switch_directors(record, selected)
-    if any(not is_test_role(director.name) for director in directors):
+    if any(not is_test_kind(director.kind) for director in directors):
         raise BackupRefused("the switch has a worker with a live unit director")
     return directors
 
@@ -1256,7 +1256,7 @@ def _switch_export_run(directors: tuple[staff.StaffRow, ...]) -> staff.OpenRun |
 def _switch_crosses_hosts(record: staff.StaffSnapshot, members: tuple[staff.StaffRow, ...]) -> bool:
     for row in members:
         launch_host = staff.member_machine(row)
-        if not launch_host and row.kind == "worker" and (parent := record.parent_of(row)) is not None:
+        if not launch_host and base_kind(row.kind) == "worker" and (parent := record.parent_of(row)) is not None:
             launch_host = staff.worktree_machine(parent)
         if launch_host and isinstance(row.ownership, staff.RecordedOwnership):
             if not staff.same_worktree_host(launch_host, row.ownership.host):
@@ -1377,11 +1377,11 @@ def _switch_recovery_revision(operation: str, *, same_host: bool) -> VerifiedRec
 
 def _switch_recovery_run(recovery: VerifiedRecovery, members: tuple[staff.StaffRow, ...]) -> Path:
     run_ids = {saved.key.run_id for saved in recovery.assignments}
-    directors = tuple(row for row in members if row.kind == "unit")
+    directors = tuple(row for row in members if base_kind(row.kind) == "unit")
     if recovery.scope.get("switch_export") is True:
         run_ids.add(required_text(recovery.scope, "run_id"))
-        directors = tuple(row for row in _switch_directors(staff.authority_snapshot(), members) if is_test_role(row.name))
-    elif all(row.kind == "worker" for row in members):
+        directors = tuple(row for row in _switch_directors(staff.authority_snapshot(), members) if is_test_kind(row.kind))
+    elif all(base_kind(row.kind) == "worker" for row in members):
         parents = {row.parent for row in members}
         if len(parents) != 1:
             raise BackupRefused("the switch workers have no shared test unit director")
@@ -1391,7 +1391,7 @@ def _switch_recovery_run(recovery: VerifiedRecovery, members: tuple[staff.StaffR
         directors = (peer_member(staff.authority_snapshot(), parent.id),)
     runs: list[Path] = []
     for row in directors:
-        if row.kind == "unit" and isinstance(row.run, staff.OpenRun):
+        if base_kind(row.kind) == "unit" and isinstance(row.run, staff.OpenRun):
             run = row.run.path.resolve()
             fields = unit_runs.read_run_fields(run, strict=True)
             if fields.get("run_id") in run_ids and fields.get(unit_runs.OWNER_FIELD) == row.id:
@@ -1405,7 +1405,7 @@ def restore_for_switch(*, member: staff.StaffId, destination: staff.StaffId, nat
     """Import the verified peer revision before publishing the proved switch owner."""
     try:
         current = staff.authority_snapshot().by_id(member)
-        if current is None or not is_test_role(current.name):
+        if current is None or not is_test_kind(current.kind):
             return
         _ = staff.native_id(destination)
         proof = staff.NativeOwnerStart.decode(native_start)
@@ -1439,7 +1439,7 @@ def restore_for_switch(*, member: staff.StaffId, destination: staff.StaffId, nat
                 if not isinstance(result, tuple):
                     raise BackupRefused(result.reason)
             if row.ownership.fenced:
-                if recovery.scope.get("switch_export") is not True and not all(other.kind == "worker" for other in members.rows):
+                if recovery.scope.get("switch_export") is not True and not all(base_kind(other.kind) == "worker" for other in members.rows):
                     for other in members.rows:
                         if (other.id != row.id and isinstance(other.ownership, staff.RecordedOwnership)
                                 and other.ownership.fenced):

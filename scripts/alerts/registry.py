@@ -461,6 +461,9 @@ SECTIONS: tuple[Section, ...] = (
               "nate types", "scripts/message/escalate.py"),
         Alert(48, "Phone silence", "nate is idle", _fixed("Idle time"), "Phone", _fixed("Per change"), "nate active",
               "scripts/notify/auto_silence.py"),
+        Alert(72, "Change missing from its item", "A finished change does not show on its List item for checking", NONE,
+              DutyRoute("change_review", "change_record_alert_recipient"), _fixed("Once; again for a new missing change"),
+              "Each finished change shows on its item", "scripts/production/change_record_alert.py"),
     )),
 )
 

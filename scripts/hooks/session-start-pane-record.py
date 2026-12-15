@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import TypedDict, cast
 from collections.abc import Callable, Mapping
 
+from scripts.production.development_roles import base_kind
 from scripts.agents import pane_record  # noqa: E402
 from scripts.herdr import herdr, herdr_types, pane_launch
 from scripts.lib import claude_flags
@@ -119,7 +120,7 @@ def restore_private_claude_role() -> None:
         session = fields.get("session_id")
         if fields.get("source") == "compact" and isinstance(session, str) and session:
             row = staff.local_by_current_session(session)
-            if row is not None and row.kind == "unit" and isinstance(row.run, staff.OpenRun) and active_run(session) is None:
+            if row is not None and base_kind(row.kind) == "unit" and isinstance(row.run, staff.OpenRun) and active_run(session) is None:
                 # Restore the unit instructions for a session with no active run.
                 fields["source"] = ""
     restore = runpy.run_path(str(Path(__file__).with_name("session-start-direct-resume.py")))

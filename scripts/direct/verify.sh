@@ -250,20 +250,21 @@ fi
 set -euo pipefail
 
 verify_wait_owner_start() {
-    local pid=$1 row
+    local pid=$1 expected=${2:-} row start
     if [[ "$OSTYPE" == darwin* ]]; then
         row=$(LC_ALL=C TZ=UTC ps -p "$pid" -o lstart= -o stat=) || return $?
         local identity='^[[:space:]]*([A-Z][a-z]{2} [A-Z][a-z]{2} +[0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2} [0-9]{4})[[:space:]]+([A-Za-z][A-Za-z0-9+<>-]*)[[:space:]]*$'
         [[ "$row" =~ $identity && "${BASH_REMATCH[2]}" != Z* ]] || return 1
-        printf '%s\n' "${BASH_REMATCH[1]}"
+        start=${BASH_REMATCH[1]}
     else
         local -a fields
         IFS= read -r row < "${VERIFY_PROC_ROOT:-/proc}/$pid/stat" || return $?
         [[ "$row" == *') '* ]] || return 1
         IFS=' ' read -r -a fields <<< "${row##*) }"
         [[ "${fields[0]:-}" == [RSDTtKWPI] && "${fields[19]:-}" =~ ^[0-9]+$ ]] || return 1
-        printf '%s\n' "${fields[19]}"
+        start=${fields[19]}
     fi
+    if [[ -n "$expected" ]]; then [[ "$start" == "$expected" ]]; else printf '%s\n' "$start"; fi
 }
 
 if [[ -n "${WAIT_RESUME:-}" ]]; then
@@ -2799,8 +2800,10 @@ phase_wait_start() {
     local key=$1 reason=$2 id file holder="" holder_file previous="" flag
     [[ "${CLAUDE_PROBE_SESSION:-}" != 1 && -n "$PHASE_WAIT_SESSION" \
         && -f "$PHASE_WAIT_SESSION/progress_history_state.json" && -n "$HOLD_WAIT_DIR" ]] || return 0
-    file="$HOLD_WAIT_DIR/phase-wait.${BASHPID:-$$}.$key"
-    holder_file="$HOLD_WAIT_DIR/phase-holder.${BASHPID:-$$}.$key"
+    local pid=${BASHPID:-$$}
+    if [[ "$key" == token ]]; then pid=${TOKEN_WAIT_PHASE_PID:-$pid}; fi
+    file="$HOLD_WAIT_DIR/phase-wait.$pid.$key"
+    holder_file="$HOLD_WAIT_DIR/phase-holder.$pid.$key"
     if [[ "$key" == memory && -z "${3:-}" ]]; then
         local pending
         for pending in "$HOLD_WAIT_DIR"/phase-close.*.memory.*; do
@@ -2882,20 +2885,24 @@ phase_wait_start() {
     fi
 }
 phase_wait_finish() {
-    if [[ "$1" == token ]]; then PHASE_TOKEN_OBSERVATION="" PHASE_TOKEN_HOLDER=""; fi
-    local file="$HOLD_WAIT_DIR/phase-wait.${BASHPID:-$$}.$1" id
+    local pid=${BASHPID:-$$} id
+    if [[ "$1" == token ]]; then
+        PHASE_TOKEN_OBSERVATION="" PHASE_TOKEN_HOLDER=""
+        pid=${TOKEN_WAIT_PHASE_PID:-$pid}
+    fi
+    local file="$HOLD_WAIT_DIR/phase-wait.$pid.$1" holder_file="$HOLD_WAIT_DIR/phase-holder.$pid.$1"
     if [[ ! -s "$file" ]]; then
-        rm -f "$file" "$HOLD_WAIT_DIR/phase-holder.${BASHPID:-$$}.$1"
+        rm -f "$file" "$holder_file"
         return 0
     fi
     read -r id < "$file"
     if verify_helper "$PHASE_WAIT_RECORDER" finish-wait --session-dir "$PHASE_WAIT_SESSION" --wait-id "$id"; then
-        rm -f "$file" "$HOLD_WAIT_DIR/phase-holder.${BASHPID:-$$}.$1"
+        rm -f "$file" "$holder_file"
     else
         printf 'verify.sh: wait history NotRecorded: cannot close %s\n' "$id" >&2
         if [[ "$1" == memory ]]; then
             printf '%s\n' "$id" > "$HOLD_WAIT_DIR/phase-close.${BASHPID:-$$}.memory.$id"
-            rm -f "$file" "$HOLD_WAIT_DIR/phase-holder.${BASHPID:-$$}.memory"
+            rm -f "$file" "$holder_file"
         fi
     fi
 }
@@ -4500,9 +4507,15 @@ continue_verify_wait() {
         verify_helper --start
     fi
     VERIFY_RESUMED=1
-    trap 'verify_interrupted 2' INT
-    trap 'verify_interrupted 15' TERM
-    trap 'verify_interrupted 1' HUP
+    if [[ "$VERIFY_WAIT_KIND" == token-wait ]]; then
+        trap 'token_wait_interrupted INT' INT
+        trap 'token_wait_interrupted TERM' TERM
+        trap 'token_wait_interrupted HUP' HUP
+    else
+        trap 'verify_interrupted 2' INT
+        trap 'verify_interrupted 15' TERM
+        trap 'verify_interrupted 1' HUP
+    fi
     if [[ "$end" != stopped\ * && -n "${resume_signal:-}" ]]; then
         end="stopped $resume_signal"
     fi
@@ -5798,13 +5811,20 @@ token_wait_clock() {
 # A run ended during its token wait stops the waiting acquire, gives back a
 # token that acquire took in the last instant, then ends by its caller's trap,
 # or by the signal itself when the caller has none.
-# A hold check ended the wait before the token came; this call holds no token.
 token_wait_left() {
     phase_wait_finish token
+    if [[ "${1:-}" == taken ]]; then
+        token_acquired
+        TOKEN_FIRST_WAIT_DONE=1
+    fi
     [[ -z "$TOKEN_WAIT_ENTRY" ]] || rm -f -- "$TOKEN_WAIT_ENTRY" "$TOKEN_WAIT_ENTRY.superseded"
     TOKEN_WAIT_ENTRY=""
     trap - INT TERM HUP
     eval "$TOKEN_CALLER_TRAPS"
+}
+
+token_wait_return_token() {
+    bash "$BOARD_HELPER" release "$BOARD_DIR" "$BOARD_SLOT" cargo --pid "${TOKEN_OWNER_PID:-$$}" >/dev/null 2>&1 || true
 }
 
 token_wait_interrupted() {
@@ -5819,7 +5839,7 @@ token_wait_interrupted() {
             collect_child "$TOKEN_WAITER_PID" TERM
         fi
     fi
-    bash "${BOARD_HELPER}" release "${BOARD_DIR}" "${BOARD_SLOT}" cargo --pid "${TOKEN_OWNER_PID:-$$}" >/dev/null 2>&1 || true
+    token_wait_return_token
     [[ -z "$TOKEN_WAIT_ENTRY" ]] || rm -f -- "$TOKEN_WAIT_ENTRY" "$TOKEN_WAIT_ENTRY.superseded"
     TOKEN_WAIT_INTERRUPTED=1
     eval "$TOKEN_CALLER_TRAPS"
@@ -5956,10 +5976,10 @@ token_wait_orphaned() {
 }
 check_token_supersession() {
     local started=$1
-    [[ -n "$TOKEN_WAIT_ENTRY" && -f "$TOKEN_WAIT_ENTRY.superseded" ]] || return 0
+    [[ "${2:-}" == superseded ]] || token_wait_superseded || return 0
     token_wait_clock
     TOKEN_WAIT_S=$(( TOKEN_CLOCK_NOW - started ))
-    bash "${BOARD_HELPER}" release "${BOARD_DIR}" "${BOARD_SLOT}" cargo --pid "${TOKEN_OWNER_PID:-$$}" >/dev/null 2>&1 || true
+    token_wait_return_token
     rm -f -- "$TOKEN_WAIT_ENTRY" "$TOKEN_WAIT_ENTRY.superseded"
     trap - INT TERM HUP
     printf 'verify.sh: superseded by a newer %s call; this call ran nothing. Read the newer call'"'"'s result: nothing failed and nothing needs a repair.\n' "$CMD"
@@ -5991,66 +6011,145 @@ record_token_wait() {
     fi
 }
 
+token_wait_owner_alive() {
+    local owner=${TOKEN_OWNER_PID:-$$}
+    if [[ -n "${VERIFY_WAIT_OWNER_START:-}" ]]; then
+        verify_wait_owner_start "$owner" "$VERIFY_WAIT_OWNER_START" 2>/dev/null
+    else
+        kill -0 "$owner" 2>/dev/null
+    fi
+}
+
+token_wait_superseded() {
+    [[ -n "$TOKEN_WAIT_ENTRY" && -f "$TOKEN_WAIT_ENTRY.superseded" ]]
+}
+
+token_wait_check() {
+    status=0
+    if [[ "${BASHPID:-$$}" == "${TOKEN_OWNER_PID:-$$}" || -n "${TOKEN_WAIT_PHASE_PID:-}" ]] &&
+            [[ -n "${TREE_WATCH_DIR:-}" ]] && after_tree_change; then
+        token_end=tree
+    elif token_wait_superseded; then
+        token_end=superseded
+    elif ! token_wait_owner_alive; then
+        token_end=orphan
+    elif [[ -n "$TOKEN_WAIT_HOLD_CHECK" ]]; then
+        "$TOKEN_WAIT_HOLD_CHECK" || { status=$?; token_end=hold; }
+    fi
+    [[ -z "$token_end" ]] || return 1
+    count_token_waiters_ahead
+}
+
+token_wait_board() {
+    (
+        [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
+        exec bash "$BOARD_HELPER" acquire "$BOARD_DIR" "$BOARD_SLOT" cargo \
+            --pid "${TOKEN_OWNER_PID:-$$}" --hold "$TOKEN_HOLD_S" "$@"
+    ) >/dev/null 2>&1 &
+    TOKEN_WAITER_PID=$!
+    local result=0
+    wait "$TOKEN_WAITER_PID" || result=$?
+    TOKEN_WAITER_PID=""
+    return "$result"
+}
+
+token_wait_announce() {
+    phase_wait_start token "cargo token"
+    if (( noted < 0 )); then
+        token_wait_note first 0
+        noted=0
+    fi
+}
+
+# The worker and the caller use the same checks and retry delays.
+token_wait_loop() {
+    local pause waited
+    while token_wait_check; do
+        if (( noted >= 0 || TOKEN_WAITERS_AHEAD > 0 )) || [[ -d "$BOARD_DIR/locks/cargo.d" ]]; then
+            token_wait_announce
+        fi
+        pause=3
+        if (( TOKEN_WAITERS_AHEAD == 0 )); then
+            pause=1
+            status=0
+            token_wait_board --wait 3 || status=$?
+            if ! token_wait_owner_alive || (( status == 4 )); then
+                token_end=orphan
+            elif token_wait_superseded; then
+                token_end=superseded
+            elif (( status == 0 )); then
+                token_end=taken
+            fi
+            [[ -z "$token_end" ]] || return 0
+        fi
+        token_wait_clock
+        waited=$(( (TOKEN_CLOCK_NOW - started) / 60 ))
+        if (( noted < 0 )); then
+            token_wait_announce
+        elif (( waited >= noted + TOKEN_WAIT_NOTE_MIN )); then
+            token_wait_note still "$waited"
+            noted=$waited
+        fi
+        sleep "$pause" || { status=$?; token_end=left; return 0; }
+    done
+}
+
+start_token_wait() {
+    local state=$1 result=$2 variable monitor=0
+    local VERIFY_WAIT_GATE_READ="" VERIFY_WAIT_GATE_WRITE=""
+    local -a variables=()
+    if [[ -z "${VERIFY_WAIT_OWNER_START:-}" ]]; then
+        VERIFY_WAIT_OWNER_START=$(verify_wait_owner_start "$$") || return $?
+    fi
+    local TOKEN_WAIT_PHASE_PID=$$ TOKEN_WAIT_SECONDS=$SECONDS TOKEN_WAIT_MONO=${BASH_MONOSECONDS:-$EPOCHSECONDS}
+    for variable in BOARD_DIR BOARD_HELPER BOARD_SLOT TOKEN_OWNER_PID TOKEN_WAITERS_DIR TOKEN_WAITER_OWN_STAMP \
+                    TOKEN_WAIT_ENTRY TOKEN_WAIT_NOTE_MIN TOKEN_HOLD_S UNIT_TOKEN_CLOCK_FILE TOKEN_WAIT_HOLD_CHECK \
+                    TOKEN_WAIT_PHASE_PID TOKEN_WAIT_SECONDS TOKEN_WAIT_MONO VERIFY_WAIT_OWNER_START VERIFY_PROC_ROOT \
+                    TREE_WATCH_DIR VERIFY_ENTRY_SCRIPT PY PHASE_WAIT_SESSION PHASE_WAIT_RECORDER \
+                    PHASE_TOKEN_OBSERVATION PHASE_TOKEN_HOLDER HOLD_WAIT_DIR STEP_RECORD_SCRIPT DOC_REPO_TOP \
+                    BUILD_HOLD_DIR BUILDLOG_MEM_PY BUILD_TARGETS_SCRIPT BUILDLOG_CALL_ID BUILDLOG_CALLER \
+                    BUILDLOG_HOLD_CALL_ID BUILDLOG_HOLD_CALLER BUILDLOG_CHECK_FAILED_FILE \
+                    BUILDLOG_PLACEMENT_EPISODE PLACEMENT_SESSION; do
+        if [[ -v "$variable" ]]; then variables+=("$variable"); fi
+    done
+    {
+        declare -p "${variables[@]}"
+        declare -f token_wait_loop token_wait_check token_wait_board token_wait_owner_alive verify_wait_owner_start \
+            token_wait_superseded token_wait_note token_wait_clock token_wait_announce token_wait_orphaned \
+            count_token_waiters_ahead token_waiter_runs_verify after_tree_change phase_wait_start phase_wait_finish \
+            phase_wait_holder_flags build_hold_check_local build_hold_applies build_hold_nothing_held build_hold_call \
+            buildlog_target_admitted buildlog_memory_python build_hold_check_result build_check_stop build_check_record_failure
+    } > "$state" || return $?
+    open_verify_wait_gate "$state.start" || return $?
+    [[ $- != *m* ]] || monitor=1
+    set -m
+    (
+        [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
+        eval "exec $VERIFY_WAIT_GATE_WRITE>&-"
+        exec env -u SHELLOPTS "$BASH" "$VERIFY_START_DIR/verify_token_worker.sh" \
+            "$state" "$result" "$started" "$noted" "$VERIFY_WAIT_GATE_READ"
+    ) &
+    TOKEN_WAITER_PID=$!
+    TOKEN_WAITER_GROUP=1
+    if [[ "$monitor" == 0 ]]; then set +m; fi
+    eval "exec $VERIFY_WAIT_GATE_READ<&-"
+    local VERIFY_WAIT_TOKEN_STARTED=$started
+    exec_verify_wait token-wait "$TOKEN_WAITER_PID" "$result" || release_verify_wait_gate
+    wait "$TOKEN_WAITER_PID" || true
+}
+
 acquire_token() {
-    collect_token_wait_status() {
-        local saved_status
-        TOKEN_WAITER_PID=""
-        TOKEN_WAITER_GROUP=0
-        if [[ -r "$1" ]] && read -r saved_status < "$1" && [[ "$saved_status" =~ ^[0-9]+$ ]]; then
-            rm -f -- "$1" || true
-            return "$saved_status"
-        fi
-        return "$2"
-    }
-
-    wait_for_token_command() {
-        local kind=$1 file="$HOLD_WAIT_DIR/$1.${BASHPID:-$$}.status" token_status=0 monitor=0
-        local VERIFY_WAIT_TOKEN
-        VERIFY_WAIT_TOKEN=$(declare -p started noted pause) || return $?
-        shift
-        [[ $- != *m* ]] || monitor=1
-        set -m
-        (
-            [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
-            if [[ "$kind" == token-acquire ]]; then
-                "$@" >/dev/null 2>&1 || token_status=$?
-            else
-                "$@" || token_status=$?
-            fi
-            if printf '%d\n' "$token_status" > "$file.new"; then
-                mv -f -- "$file.new" "$file" || true
-            fi
-            exit "$token_status"
-        ) &
-        TOKEN_WAITER_PID=$!
-        TOKEN_WAITER_GROUP=1
-        if [[ "$monitor" == 0 ]]; then set +m; fi
-        if [[ ! -s "$file" ]]; then
-            exec_verify_wait "$kind" "$TOKEN_WAITER_PID" "$file" || true
-        fi
-        wait "$TOKEN_WAITER_PID" || token_status=$?
-        collect_token_wait_status "$file" "$token_status"
-    }
-
-    local started noted=-1 waited pause status=0 resume_kind=""
+    local started noted=-1 status=0 token_end="" result=""
     if [[ "${verify_resume_token:-0}" == 1 && "${VERIFY_WAIT_RESTORING:-0}" == 1 ]]; then
-        eval "$VERIFY_WAIT_TOKEN"
-        resume_kind=$VERIFY_WAIT_KIND
+        started=$VERIFY_WAIT_TOKEN_STARTED
+        result=$VERIFY_WAIT_STATUS_PATH
         VERIFY_WAIT_RESTORING=0
-        collect_token_wait_status "$VERIFY_WAIT_STATUS_PATH" 1 || status=$?
-        if [[ "$resume_kind" == token-pause && "$status" != 0 ]]; then
-            check_token_supersession "$started"
-            token_wait_left
-            return "$status"
-        fi
-        if [[ "$resume_kind" == token-pause ]]; then resume_kind=""; fi
     else
         buildlog_check_nested_step || return $?
         sync_token_state
         TOKEN_WAITED=0
-        [[ "${TOKEN_USED}" -eq 1 && "${TOKEN_HELD}" -eq 0 ]] || return 0
-        # A step's subshell has no traps of its own, though trap -p there prints
-        # the parent's: restoring those would run the parent's cleanup in the step.
+        [[ "$TOKEN_USED" == 1 && "$TOKEN_HELD" == 0 ]] || return 0
+        # Only the call can restore its traps. A step subshell has none to restore.
         TOKEN_CALLER_TRAPS=""
         if [[ "${BASHPID:-$$}" == "${TOKEN_OWNER_PID:-$$}" ]]; then
             TOKEN_CALLER_TRAPS="$(trap -p INT TERM HUP)"
@@ -6063,91 +6162,53 @@ acquire_token() {
         TOKEN_WAIT_ENTRY=""
         if [[ -n "$TOKEN_WAITER_FILE" ]]; then
             TOKEN_WAIT_ENTRY=$TOKEN_WAITER_FILE
-            (( TOKEN_FIRST_WAIT_DONE == 0 )) || TOKEN_WAIT_ENTRY="${TOKEN_WAITER_FILE}.again"
+            (( TOKEN_FIRST_WAIT_DONE == 0 )) || TOKEN_WAIT_ENTRY="$TOKEN_WAITER_FILE.again"
             : > "$TOKEN_WAIT_ENTRY"
         fi
-    fi
-    while :; do
-        if [[ "$resume_kind" != token-acquire ]]; then
-            if [[ "${BASHPID:-$$}" == "${TOKEN_OWNER_PID:-$$}" && -n "${TREE_WATCH_DIR:-}" ]]; then cancel_tree_run; fi
-            check_token_supersession "$started"
-            kill -0 "${TOKEN_OWNER_PID:-$$}" 2>/dev/null || token_wait_orphaned
-            if [[ -n "$TOKEN_WAIT_HOLD_CHECK" ]]; then
-                local hold_status=0
-                "$TOKEN_WAIT_HOLD_CHECK" || hold_status=$?
-                if (( hold_status != 0 )); then
-                    token_wait_clock
-                    TOKEN_WAITED=$(( TOKEN_CLOCK_NOW - started ))
-                    token_wait_left
-                    return "$hold_status"
-                fi
-            fi
-            count_token_waiters_ahead
-            if (( noted >= 0 )); then phase_wait_start token "cargo token"; fi
-            # The line goes out before the first try when the token is not free.
-            if (( noted < 0 )) && { (( TOKEN_WAITERS_AHEAD > 0 )) || [[ -d "${BOARD_DIR}/locks/cargo.d" ]]; }; then
-                phase_wait_start token "cargo token"
-                token_wait_note first 0
-                noted=0
-            fi
-            status=1
-            pause=3
-            if (( TOKEN_WAITERS_AHEAD == 0 )); then
-                # Read the queue again after the board's wait and the pause.
-                pause=1
-                status=0
-                if [[ "${verify_resume_token:-0}" == 1 ]]; then
-                    wait_for_token_command token-acquire bash "${BOARD_HELPER}" acquire "${BOARD_DIR}" "${BOARD_SLOT}" cargo \
-                        --pid "${TOKEN_OWNER_PID:-$$}" --hold "$TOKEN_HOLD_S" --wait 3 || status=$?
-                else
-                    (
-                        [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
-                        exec bash "${BOARD_HELPER}" acquire "${BOARD_DIR}" "${BOARD_SLOT}" cargo \
-                            --pid "${TOKEN_OWNER_PID:-$$}" --hold "$TOKEN_HOLD_S" --wait 3
-                    ) >/dev/null 2>&1 &
-                    TOKEN_WAITER_PID=$!
-                    wait "$TOKEN_WAITER_PID" || status=$?
-                    TOKEN_WAITER_PID=""
-                fi
-                resume_kind=token-acquire
-            fi
-        fi
-        if [[ "$resume_kind" == token-acquire ]]; then
-            resume_kind=""
-            check_token_supersession "$started"
-            (( status != 0 )) || break
-            (( status != 4 )) || token_wait_orphaned
-        fi
-        token_wait_clock
-        waited=$(( (TOKEN_CLOCK_NOW - started) / 60 ))
-        if (( noted < 0 )); then
-            phase_wait_start token "cargo token"
-            token_wait_note first 0
-            noted=0
-        elif (( waited >= noted + TOKEN_WAIT_NOTE_MIN )); then
-            token_wait_note still "$waited"
-            noted=$waited
-        fi
-        status=0
         if [[ "${verify_resume_token:-0}" == 1 ]]; then
-            wait_for_token_command token-pause sleep "$pause" || status=$?
-        else
-            sleep "$pause" || status=$?
+            if token_wait_check; then
+                # The board's default tries once. Any retry belongs to the worker.
+                if (( TOKEN_WAITERS_AHEAD == 0 )) && [[ ! -d "$BOARD_DIR/locks/cargo.d" ]] && token_wait_board; then
+                    token_end=taken
+                else
+                    token_wait_announce
+                    result="$HOLD_WAIT_DIR/token-wait.$$.status"
+                    if ! start_token_wait "$HOLD_WAIT_DIR/token-wait.$$.sh" "$result"; then
+                        result=""
+                    fi
+                fi
+            fi
         fi
-        if (( status != 0 )); then
-            check_token_supersession "$started"
+        if [[ -z "$result" && -z "$token_end" ]]; then token_wait_loop; fi
+    fi
+
+    TOKEN_WAITER_PID="" TOKEN_WAITER_GROUP=0
+    if [[ -n "$result" ]]; then
+        if [[ ! -r "$result" ]] || ! read -r token_end status noted < "$result" ||
+                [[ ! "$token_end" =~ ^(taken|hold|left|tree|orphan|superseded)$ ]] ||
+                [[ ! "$status" =~ ^[0-9]{1,3}$ || ! "$noted" =~ ^-?[0-9]+$ ]]; then
+            token_wait_return_token
+            printf 'verify.sh: the cargo token waiter did not report a result.\n' >&2
+            token_end=left status=2
+        fi
+        rm -f -- "$result"
+    fi
+    check_token_supersession "$started" "$token_end"
+    case "$token_end" in
+        tree)
+            token_wait_return_token
+            cancel_tree_run
+            return "$TREE_CHANGED_STATUS" ;;
+        orphan) token_wait_orphaned ;;
+        taken) ;;
+        hold)
+            token_wait_clock
+            TOKEN_WAITED=$(( TOKEN_CLOCK_NOW - started ))
             token_wait_left
-            return "$status"
-        fi
-    done
-    phase_wait_finish token
-    TOKEN_WAITER_PID=""
-    token_acquired
-    TOKEN_FIRST_WAIT_DONE=1
-    [[ -z "$TOKEN_WAIT_ENTRY" ]] || rm -f -- "$TOKEN_WAIT_ENTRY" "$TOKEN_WAIT_ENTRY.superseded"
-    TOKEN_WAIT_ENTRY=""
-    trap - INT TERM HUP
-    eval "$TOKEN_CALLER_TRAPS"
+            return "$status" ;;
+        *) token_wait_left; return "$status" ;;
+    esac
+    token_wait_left taken
     token_wait_clock
     TOKEN_WAITED=$(( TOKEN_CLOCK_NOW - started ))
     (( noted < 0 )) || token_wait_note taken $(( TOKEN_WAITED / 60 ))

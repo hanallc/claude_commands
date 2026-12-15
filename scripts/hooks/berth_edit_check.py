@@ -11,6 +11,7 @@ from scripts.direct import phase_reservation
 from scripts.lib import session_folder, unit_runs
 from scripts.lib.berth_bound import BOUND_PHASE_ENVIRONMENT
 from scripts.production import staff
+from scripts.production.development_roles import base_kind
 
 
 @dataclass(frozen=True)
@@ -114,7 +115,7 @@ def _check_checkout(root: Path, scopes: list[str], session_dir: Path, session_id
             exact = claude or phase.phase.startswith(phase_reservation.EDIT_WORK_PREFIX)
             answer = phase_reservation.check_phase_edit(root, phase_scopes, session_id, phase, enrolled,
                                                        exact=exact, owner=owner)
-        elif owner is not None and owner.kind == "unit":
+        elif owner is not None and base_kind(owner.kind) == "unit":
             if bound:
                 _ = phase_reservation.phase_berth_session(session_dir, session_id)
             answer = phase_reservation.check_adhoc_edit(session_dir, root, phase_scopes, session_id, owner=owner)
@@ -155,7 +156,7 @@ def check_edit(fields: dict[str, object], cwd: str = "", paths: list[str] | None
             if bound and not claude:
                 return EditCheck("the staff record is unreadable")
     if claude and not bound:
-        if owner is None or owner.kind != "unit":
+        if owner is None or base_kind(owner.kind) != "unit":
             return EditCheck(native_claude=True)
         session_id = owner.current_session or session_id
     if paths is None:
@@ -165,7 +166,7 @@ def check_edit(fields: dict[str, object], cwd: str = "", paths: list[str] | None
         cwd, paths = edit
 
     session_dir = _seat_session_dir((director or session_id) if not claude else session_id)
-    if member is not None and member.kind == "unit" and (claude or session_dir is None):
+    if member is not None and base_kind(member.kind) == "unit" and (claude or session_dir is None):
         if isinstance(member.run, staff.OpenRun):
             session_dir = member.run.path
         elif (folder := session_folder.session_folder(member.current_session, cwd)) is not None:
