@@ -2359,8 +2359,8 @@ def unit_gate_activity(identity: staff.StaffId) -> GateActivity:
             if isinstance(end, RunFinishTimeUnknown):
                 try:
                     finished.append(Path(raw["log"]).stat().st_mtime)
-                except FileNotFoundError:
-                    with contextlib.suppress(FileNotFoundError):
+                except OSError:
+                    with contextlib.suppress(OSError):
                         finished.append(path.stat().st_mtime)
             else:
                 finished.append(end.exclusive_bound if isinstance(end, RunFinishedBefore) else end)

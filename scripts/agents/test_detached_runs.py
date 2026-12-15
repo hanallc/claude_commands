@@ -2287,6 +2287,25 @@ sys.exit(1)
             self.assertEqual(detached_runs.unit_gate_activity(unit_id),
                              detached_runs.GateActivity(finished_at=stamped_end.timestamp()))
 
+    def test_unit_gate_activity_handles_end_time_stat_errors(self) -> None:
+        path = self.record(["scripts/lib/py", "scripts/production/gate.py", "--affected"])
+        self.update_record(path, status="finished", log=str(path / "output.log"))
+        finished = datetime.fromisoformat(OLD_END).timestamp()
+        os.utime(path, (finished, finished))
+        real_stat = Path.stat
+
+        def stat(target: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+            if target == path:
+                raise PermissionError("cannot read the run record time")
+            return real_stat(target, follow_symlinks=follow_symlinks)
+
+        with (patch.object(detached_runs, "director_run_folder", return_value=self.session),
+              patch.object(worker_panes, "parent_run_index", return_value={})):
+            self.assertEqual(detached_runs.unit_gate_activity(self.unit.id),
+                             detached_runs.GateActivity(finished_at=finished))
+            with patch.object(Path, "stat", stat):
+                self.assertEqual(detached_runs.unit_gate_activity(self.unit.id), detached_runs.GateActivity())
+
     def test_failed_ps_does_not_reap_a_run(self) -> None:
         absent = subprocess.CompletedProcess(["ps"], 1, "", "")
         exists = Path.exists
@@ -2978,6 +2997,23 @@ sys.exit(1)
         events = scope / "cgroup.events"
         _ = events.write_text("populated 1\n")
         return path, cgroups, events
+
+    @unittest.skipUnless(process_stop.supported(), "run slices need Linux")
+    def test_unit_gate_activity_reads_live_and_ended_command_slices(self) -> None:
+        path, cgroups, events = self.record_populated_slice()
+        self.update_record(path, command=["scripts/lib/py", "scripts/production/gate.py", "--affected"], pid=DEAD_PID)
+        finished = datetime.fromisoformat(OLD_END).timestamp()
+        log = path.with_suffix(".log")
+        _ = log.write_text("Gate output\n")
+        os.utime(log, (finished, finished))
+        with (patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(self.root / "runtime")}),
+              patch.object(detached_runs, "director_run_folder", return_value=self.session),
+              patch.object(worker_panes, "parent_run_index", return_value={}),
+              patch.object(process_stop, "CGROUP_ROOT", cgroups)):
+            self.assertEqual(detached_runs.unit_gate_activity(self.unit.id), detached_runs.GateActivity(live=True))
+            _ = events.write_text("populated 0\n")
+            self.assertEqual(detached_runs.unit_gate_activity(self.unit.id),
+                             detached_runs.GateActivity(finished_at=finished))
 
     def test_live_run_index_keeps_a_slice_after_its_supervisor_exits(self) -> None:
         path, cgroups, events = self.record_populated_slice()
