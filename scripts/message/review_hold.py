@@ -16,7 +16,7 @@ import subprocess
 import sys
 from collections import Counter
 from collections.abc import Collection, Generator
-from contextlib import AbstractContextManager, ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
@@ -813,10 +813,37 @@ def start_kept_delivery(identity: StaffId) -> None:
     _start_release([sys.executable, str(send), "deliver-kept", identity])
 
 
+def _director_release_marks(identity: StaffId) -> Path:
+    return _pause_lock_path(identity).with_suffix(".releases")
+
+
+@contextmanager
+def director_release_lock(identity: StaffId, key: BatchRecipientKey, *, wake_on_unlock: bool) -> Generator[None]:
+    """Register a busy release and try again in case the holder already unlocked."""
+    mark = _director_release_marks(identity) / key.value
+    with ExitStack() as locks:
+        try:
+            _ = locks.enter_context(pause_lock(identity, timeout=0))
+        except DirectorReleaseLockBusy:
+            if not wake_on_unlock:
+                raise
+            mark.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            mark.touch()
+            _ = locks.enter_context(pause_lock(identity, timeout=0))
+        with suppress(OSError):
+            mark.unlink(missing_ok=True)
+        yield
+
+
 def _after_pause_lock_release(identity: StaffId) -> None:
-    """The holder reads the mark after the unlock. A keeper writes it before its own try, so no wake-up is lost."""
+    """Start work that waited for this lock."""
     if kept_marker(identity).exists():
         start_kept_delivery(identity)
+    for mark in _director_release_marks(identity).glob(f"{DIRECTOR_BATCH_PREFIX}*"):
+        with suppress(OSError, ValueError):
+            key = BatchRecipientKey(mark.name)
+            mark.unlink()
+            _start_release(_release_command(key))
 
 
 class NoDirectorPause:
@@ -1268,6 +1295,12 @@ def _schedule(key: BatchRecipientKey, state: RecipientBatchState, release: Produ
     return scheduled
 
 
+def _director_timer_before_release(state: RecipientBatchState, release: float, at: float, retry: float) -> bool:
+    timer = state.timer
+    return (state.wait is BatchWait.DIRECTOR and isinstance(timer, ScheduledProducerTimer)
+            and timer.release.epoch <= at and release <= retry)
+
+
 def _snapshot_contains_transfer(contents: str, transfer: SavedBatchPauseTransfer) -> bool:
     if _group_marker(transfer.receipt) in "\n" + contents:
         return True
@@ -1336,9 +1369,11 @@ def _schedule_pending(key: BatchRecipientKey, state: RecipientBatchState, at: fl
     if state.reservations:
         retry = at + batch_retry_seconds()
         release = _release_time(state) if state.wait is BatchWait.DIRECTOR else NoReservedMessageBatch.EMPTY
+        rearm = False
         if isinstance(release, ProducerReleaseTime):
+            rearm = at < release.epoch and _director_timer_before_release(state, release.epoch, at, retry)
             retry = min(retry, max(at, release.epoch))
-        return _schedule(key, state, ProducerReleaseTime(retry))
+        return _schedule(key, state, ProducerReleaseTime(retry), replace_active=rearm)
     if state.ready or _pause_transfer_needs_recovery(key, state):
         return _schedule(key, state, ProducerReleaseTime(at))
     release = _release_time(state)
@@ -1579,7 +1614,15 @@ def producer_message_is_saved(key: BatchRecipientKey, message: ReviewMessage) ->
 
 def producer_batch_release_time(key: BatchRecipientKey) -> ProducerReleaseTime | NoReservedMessageBatch:
     with _locked(key.state_path):
-        return _release_time(_read_state(key.state_path))
+        return _scheduled_release_time(_read_state(key.state_path))
+
+
+def _scheduled_release_time(state: RecipientBatchState) -> ProducerReleaseTime | NoReservedMessageBatch:
+    release = _release_time(state)
+    if (state.wait is BatchWait.DIRECTOR and isinstance(release, ProducerReleaseTime)
+            and isinstance(state.timer, ScheduledProducerTimer)):
+        return ProducerReleaseTime(max(time(), release.epoch, state.timer.release.epoch))
+    return release
 
 
 def keep_producer_message(key: BatchRecipientKey, message: ReviewMessage, *,
@@ -1610,17 +1653,23 @@ def keep_producer_message(key: BatchRecipientKey, message: ReviewMessage, *,
                           generation=generation, director_owner=director_owner)
         release = _release_time(updated)
         assert isinstance(release, ProducerReleaseTime)
+        at = time()
+        next_retry = (at if wait is BatchWait.DIRECTOR else message.sent) + batch_retry_seconds()
         if urgent or state.reservations:
-            retry = ProducerReleaseTime(message.sent + batch_retry_seconds())
+            retry = ProducerReleaseTime(next_retry)
             if wait is BatchWait.DIRECTOR and release.epoch < retry.epoch:
-                retry = release
+                retry = ProducerReleaseTime(max(at, release.epoch))
         elif updated.ready:
             retry = ProducerReleaseTime(message.sent)
         else:
             retry = release
-        scheduled = _schedule(key, state, retry, require_timer=wait is BatchWait.DIRECTOR)
-        _write_state(path, replace(updated, timer=scheduled.timer))
-        return release
+        rearm = _director_timer_before_release(updated, release.epoch, at, next_retry)
+        scheduled = _schedule(key, state, retry, replace_active=rearm, require_timer=wait is BatchWait.DIRECTOR)
+        updated = replace(updated, timer=scheduled.timer)
+        _write_state(path, updated)
+        reported = _scheduled_release_time(updated)
+        assert isinstance(reported, ProducerReleaseTime)
+        return reported
 
 
 def reserved_batch(key: BatchRecipientKey) -> ReservedMessageBatch | NoReservedMessageBatch:

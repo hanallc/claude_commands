@@ -3586,6 +3586,61 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(review_hold.reserved_batch(key), batch)
         self.assertEqual(self.relayed, [])
 
+    def test_kept_time_matches_the_timer_that_replaces_an_elapsed_retry(self) -> None:
+        at = self.director_batch()
+        self.assertEqual(self.send_director("Report with uncertain delivery.").outcome, "kept")
+        key = review_hold.BatchRecipientKey.director("recipient")
+        batch = review_hold.reserve_producer_batch(key, at.timestamp(), force=True)
+        assert isinstance(batch, review_hold.ReservedMessageBatch)
+        with send.key_states() as states:
+            states[batch.receipt] = {"last": {}, "once_delivery_interrupted": True}
+        timers = FakeProducerTimers(self.root)
+        original, = timers.active_callbacks()
+        retry_at = at + timedelta(seconds=review_hold.batch_retry_seconds())
+        with mock.patch.object(send, "now", return_value=retry_at):
+            self.assertEqual(send.main(original.callback), send.EXIT["pending"])
+        _ = write_config_fixture(self.root / "config/send.conf", "session_batch_minutes=0.1")
+
+        saved_at = retry_at + timedelta(seconds=1)
+        with (mock.patch.object(send, "now", return_value=saved_at),
+              mock.patch.dict(os.environ, {"USER_ZONE": "Asia/Bangkok"})):
+            result = self.send_director("Report due before the next retry.")
+        self.assertEqual(result, send.BatchHandoff("kept", "saved for the batch to Recipient; release by 14:01 +07"))
+        due_timer, = timers.active_callbacks()
+        self.assertNotEqual(due_timer.unit, original.unit)
+        self.assertIn("--on-active=6.000000s", due_timer.arguments)
+        with mock.patch.object(send, "now", return_value=saved_at + timedelta(seconds=6)):
+            self.assertEqual(send.main(due_timer.callback), send.EXIT["pending"])
+        delivered, = self.relayed
+        self.assertIn("Report due before the next retry.", delivered.text)
+        self.assertEqual(review_hold.reserved_batch(key), batch)
+
+    def test_director_timer_wakes_on_conversation_unlock(self) -> None:
+        at = self.director_batch()
+        key = review_hold.BatchRecipientKey.director("recipient")
+        identities = (self.staff_rows["recipient"].id, staff.StaffId(key.value))
+        for index, identity in enumerate(identities):
+            with self.subTest(identity=identity):
+                body = f"Report for unlock {index}."
+                queued_at = at + timedelta(hours=index)
+                with mock.patch.object(send, "now", return_value=queued_at):
+                    self.assertEqual(self.send_director(body).outcome, "kept")
+                timer, = FakeProducerTimers(self.root).active_callbacks()
+                due = queued_at + timedelta(minutes=15)
+                with (mock.patch.object(send, "now", return_value=due),
+                      mock.patch.object(review_hold, "_start_release") as wake):
+                    with review_hold.try_pause_lock(identity) as acquired:
+                        self.assertTrue(acquired)
+                        self.assertEqual(send.main(timer.callback), send.EXIT["failed"])
+                        wake.assert_not_called()
+                    wake.assert_called_once()
+                    command = cast(list[str], wake.call_args.args[0])
+                    self.assertEqual(command[2:], ["release-producer-batch", key.value])
+                    self.assertEqual(send.main(command[2:]), send.EXIT["sent"])
+                    self.assertEqual(send.main(timer.callback), send.EXIT["skipped"])
+                self.assertEqual(len(self.relayed), index + 1)
+                self.assertIn(body, self.relayed[-1].text)
+
     def test_director_timer_retries_after_lock_contention_at_the_setting(self) -> None:
         at = self.director_batch()
         _ = write_config_fixture(self.root / "config/send.conf", "director_batch_retry_seconds=43")
@@ -6773,6 +6828,8 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         _ = transcript.write_text("", encoding="utf-8")
 
         def transcript_locations(session: str) -> list[Path]:
+            with file_lock.exclusive(send.STATE / ".lock", wait=False) as acquired:
+                self.assertIs(acquired, file_lock.LockResult.ACQUIRED)
             return [transcript] if session == "recipient" else []
 
         def fail_hold_sync(folder: Path) -> None:

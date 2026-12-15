@@ -2651,14 +2651,20 @@ def relay_transcript_received(receipt: RelayTranscriptReceipt) -> bool:
     from scripts.production import worker_admission
 
     try:
+        operation_deadline.check()
         for source in sessions.transcript_locations(receipt["session"]):
-            for record in worker_admission.transcript_records(source):
-                if isinstance(record, worker_admission.TornTranscriptRecord):
-                    continue
-                entry = worker_admission.transcript_entry(record, set(), include_meta_user=True)
-                if entry.startswith("user:\n") and receipt["text"] in entry.splitlines():
-                    return True
-    except (OSError, ValueError):
+            operation_deadline.check()
+            timeout = operation_deadline.remaining()
+            with closing(worker_admission.transcript_records(
+                    source, decode_timeout=None if timeout == math.inf else timeout)) as records:
+                for record in records:
+                    operation_deadline.check()
+                    if isinstance(record, worker_admission.TornTranscriptRecord):
+                        continue
+                    entry = worker_admission.transcript_entry(record, set(), include_meta_user=True)
+                    if entry.startswith("user:\n") and receipt["text"] in entry.splitlines():
+                        return True
+    except (OSError, ValueError, subprocess.SubprocessError):
         pass
     return False
 
@@ -2847,7 +2853,8 @@ def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
                      review_delivery: bool = False,
                      director_batch: bool = False,
                      director_receipt_found: bool | None = None,
-                     director_timeout: float | None = None) -> ClaimGranted | RepeatAccepted | RepeatPending:
+                     director_timeout: float | None = None,
+                     scan_transcript: bool = True) -> ClaimGranted | RepeatAccepted | RepeatPending:
     """Advance only from the saved stage or a definite receipt."""
     state = states.get(key, {"last": {}})
     pending = pending_deliveries(state).get(recipient)
@@ -2885,7 +2892,7 @@ def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
         return RepeatPending(POSTMASTER_UNCONFIRMED)
     if reservation["stage"] == "relaying" or reservation["stage"] == "relay-unconfirmed":
         owner_released = _owner_released(reservation)
-        if (reservation["stage"] == "relay-unconfirmed" and "transcript_receipt" in reservation
+        if (scan_transcript and reservation["stage"] == "relay-unconfirmed" and "transcript_receipt" in reservation
                 and (owner_released or key.startswith(DIRECTOR_FALLBACK_PREFIX))
                 and relay_transcript_received(reservation["transcript_receipt"])):
             _ = resolve_postmaster_claim(states, key, recipient, reservation, "delivered")
@@ -2899,7 +2906,7 @@ def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
         batch = state.get("batch_submission")
         if reservation["stage"] == "relay-unconfirmed" and (
                 (batch is not None and batch["stage"] == "submitting") or "transcript_receipt" in reservation):
-            present = (not director_batch and "transcript_receipt" in reservation
+            present = (scan_transcript and not director_batch and "transcript_receipt" in reservation
                        and relay_transcript_received(reservation["transcript_receipt"]))
             if present:
                 _ = resolve_postmaster_claim(states, key, recipient, reservation, "delivered")
@@ -7349,6 +7356,9 @@ def once_relay_status(key: str, *, require_readable: bool = False, receipt_query
                 own_deadline = scan_deadline if at_limit else scan_started + seconds_left
                 with operation_deadline.within(own_deadline):
                     result = director_relay_transcript_received(receipt) if receipt is not None else None
+                    if (not at_limit and receipt is not None and (result is False or result is DirectorScanIncomplete.MISS)
+                            and relay_transcript_received(receipt)):
+                        result = True
                 if result is False:
                     retry_misses[address] = attempt
                 seconds_left = director_relay_seconds_left(attempt)
@@ -7540,7 +7550,8 @@ def check_once_relay_status(key: str, scanned: dict[str, tuple[PendingDelivery, 
                     and release_stopped_director_claims(key, state, pending, director[0], director[1], director_kind)):
                 return ClaimGranted()
             prior = postmaster_claim(states, key, address, director_batch=director_batch or director is not None,
-                                     director_receipt_found=receipt_found, director_timeout=director_timeout)
+                                     director_receipt_found=receipt_found, director_timeout=director_timeout,
+                                     scan_transcript=director is None)
             if isinstance(prior, (RepeatAccepted, BatchSubmissionUnconfirmed, DirectorRelayLimitReached)):
                 return prior
             if isinstance(prior, RepeatPending):
@@ -8846,6 +8857,18 @@ def undelivered_director_messages(batch: review_hold.ReservedMessageBatch, sessi
                                   ) -> tuple[review_hold.ReviewMessage, ...]:
     remaining: list[review_hold.ReviewMessage] = []
     keys = tuple(director_fallback_receipt(message) for message in batch.messages)
+    snapshot = read_key_states(require_readable=True)
+    received: dict[tuple[str, str], PendingDelivery] = {}
+    with operation_deadline.within(time.monotonic() + delivery_timeout()):
+        for key in keys:
+            state = snapshot.get(key, {"last": {}})
+            if state.get("once_accepted"):
+                continue
+            for recipient, attempt in pending_deliveries(state).items():
+                claim = attempt.get("postmaster")
+                if (claim is not None and claim["stage"] == "relay-unconfirmed" and "transcript_receipt" in claim
+                        and relay_transcript_received(claim["transcript_receipt"])):
+                    received[key, recipient] = attempt
     with key_states(require_readable=True, changed_keys=keys) as states:
         for key, message in zip(keys, batch.messages, strict=True):
             state = states.get(key, {"last": {}})
@@ -8856,8 +8879,9 @@ def undelivered_director_messages(batch: review_hold.ReservedMessageBatch, sessi
                 sync_folder(STATE / "queue")
                 state["once_accepted"] = True
                 continue
-            for recipient in pending:
-                proof = postmaster_claim(states, key, recipient, director_batch=True)
+            for recipient, attempt in pending.items():
+                proof = postmaster_claim(states, key, recipient, director_batch=True, scan_transcript=False,
+                                         director_receipt_found=True if received.get((key, recipient)) == attempt else None)
                 if isinstance(proof, RepeatAccepted):
                     break
                 if isinstance(proof, RepeatPending):
@@ -9031,13 +9055,14 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
             if row is not None:
                 if row.kind not in ("unit", "showrunner") or row.awaits_legacy_removal:
                     return Result("retry", "the director who owns the group is uncertain")
-                _ = locks.enter_context(review_hold.pause_lock(row.id, timeout=0))
+                _ = locks.enter_context(review_hold.director_release_lock(row.id, key, wake_on_unlock=not stopped))
                 membership = staff.authority_snapshot()
                 current = membership.by_id(row.id)
                 if current is None or current.kind != row.kind or current.awaits_legacy_removal:
                     return Result("retry", "the director changed during group release")
                 row = current
-            _ = locks.enter_context(review_hold.pause_lock(staff.StaffId(key.value), timeout=0))
+            _ = locks.enter_context(review_hold.director_release_lock(staff.StaffId(key.value), key,
+                                                                      wake_on_unlock=not stopped))
             at = now().timestamp()
             hold = review_hold.director_pause(row, directory=STATE) if row is not None else review_hold.NoDirectorPause()
             review_hold.record_resumed_producer_batches(key, at, STATE, schedule=schedule)
@@ -9602,7 +9627,7 @@ def kept_for_batch(name: str, release: review_hold.ProducerReleaseTime | review_
     reason = f"saved for the batch to {name}"
     if isinstance(release, review_hold.ProducerReleaseTime):
         with suppress(OSError, ValueError):
-            at = datetime.fromtimestamp(release.epoch, user_zone())
+            at = datetime.fromtimestamp(math.ceil(release.epoch / 60) * 60, user_zone())
             offset = at.strftime("%z")
             zone = offset[:3] if offset[3:] == "00" else f"{offset[:3]}:{offset[3:]}"
             return BatchHandoff("kept", f"{reason}; release by {at:%H:%M} {zone}")
