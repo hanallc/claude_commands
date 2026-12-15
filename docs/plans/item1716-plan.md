@@ -488,7 +488,7 @@ Phase 5 connects the endpoint and its recovery. This phase changes the live page
 
 **Spec:**
 
-1. Add a test route to `RoleMap` (`scripts/accounts/role_map.py:173`): one Claude label and one Codex label, saved in `groups.json` under `test`. brain asks nate for the two accounts. The test Claude account holds no real role.
+1. Add a test route to `RoleMap` (`scripts/accounts/role_map.py:173`): one Claude label and one Codex label, saved in `groups.json` under `test`. brain asks nate for the two accounts. Real roles may also use the test accounts.
 2. `profile_preview_account` (`scripts/accounts/accounts.py:2196`), the member pin and the member launch account give a test role only the test route.
 3. With no test account set for the family, the launch, pin and preview refuse with the reason.
 4. `routes.workers`, the group labels and the workers pool keep today's code.

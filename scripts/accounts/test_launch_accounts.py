@@ -19,6 +19,7 @@ from scripts.accounts.home_test_support import scratch_account_home
 from scripts.accounts import accounts, nix_env_fake as fixtures, role_map
 from scripts.agents import member_launch
 from scripts.lib import models_registry, session_folder
+from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.probe_session import PROBE_ENV
 from scripts.production import staff
 
@@ -228,7 +229,7 @@ class ExecLaunchShellTests(unittest.TestCase):
         return code, output.getvalue(), error.getvalue()
 
     def test_background_launch_uses_the_admitted_kind_without_reading_local_staff(self) -> None:
-        groups = role_map.groups_file()
+        groups = checked_groups_file(role_map.groups_file())
         groups.parent.mkdir(parents=True, exist_ok=True)
         configuration = models_registry.LaunchModelConfiguration(self.root / "models.conf", "", ())
         cases: tuple[tuple[member_launch.WorkerStaffKind, str, str, str], ...] = (
@@ -265,7 +266,7 @@ class ExecLaunchShellTests(unittest.TestCase):
 
     def test_background_worker_without_a_role_resolves_its_account(self) -> None:
         identity = staff.StaffId(str(self.launch_id))
-        groups = role_map.groups_file()
+        groups = checked_groups_file(role_map.groups_file())
         groups.parent.mkdir(parents=True, exist_ok=True)
         _ = groups.write_text('{"showrunners":"claude2","test":{"claude":"claude3"}}')
         test_home, live_home = str(self.home / ".claude3"), str(self.home / ".claude2")

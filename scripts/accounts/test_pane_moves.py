@@ -9,6 +9,7 @@ from unittest.mock import patch
 from scripts.accounts import accounts, moves, pane_moves, role_map, test_accounts, test_moves, unit_watchdog
 from scripts.agents import restart, stop_results, stop_resume
 from scripts.herdr import herdr, worker_panes
+from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.production import staff
 
@@ -32,7 +33,7 @@ class PaneMoveRecoveryTests(unittest.TestCase):
             return start(parent, name, role, account=account, lock=lock, policy=policy)
 
         with patch.object(role_map, "is_role_map_host", return_value=True):
-            path = role_map.groups_file()
+            path = checked_groups_file(role_map.groups_file())
             path.parent.mkdir(parents=True, exist_ok=True)
             _ = path.write_text('{"showrunners":"claude1","test":{"claude":"claude2"}}')
             with patch.object(worker_panes, "start_or_resume", side_effect=fail_destination):
@@ -64,7 +65,7 @@ class PaneMoveRecoveryTests(unittest.TestCase):
             raise SystemExit("Fixture member host stopped.")
 
         with patch.object(role_map, "is_role_map_host", return_value=True):
-            path = role_map.groups_file()
+            path = checked_groups_file(role_map.groups_file())
             _ = path.write_text('{"showrunners":"claude1","test":{"claude":"claude2"}}')
             with (patch.object(restart, "stop_row", side_effect=lose_host),
                   self.assertRaisesRegex(SystemExit, "Fixture member host stopped")):

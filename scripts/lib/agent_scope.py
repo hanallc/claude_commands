@@ -83,6 +83,34 @@ def _apply_scope(scope: Path, properties: list[str]) -> ScopeApplied | ScopeSkip
     return ScopeApplied()
 
 
+def _report_refusal(reason: str, scope: str = "") -> None:
+    label = f"agent_scope: {scope}: " if scope else "agent_scope: "
+    print(label + " ".join(reason.split()), file=sys.stderr)
+
+
+def apply_current() -> None:
+    """Update the caller's agent scope before starting an agent."""
+    if sys.platform != "linux":
+        return
+    try:
+        path = process_stop.cgroup_path(os.getpid())
+        if path.anchor != "/" or ".." in path.parts:
+            raise OSError(f"invalid control group {path!s}")
+        settings = conf.read("codex_daemon")
+        slice_name = agents_slice(settings)
+        scope = next((parent for parent in (path, *path.parents)
+                      if parent.suffix == ".scope" and parent.parent.name == slice_name), None)
+        if scope is None:
+            return
+        outcome = _apply_scope(process_stop.SYSTEM_CGROUP_ROOT / scope.relative_to("/"),
+                               agent_memory_properties(settings, runtime=True))
+    except (OSError, conf.Unusable, UnicodeError) as error:
+        _report_refusal(str(error))
+        return
+    if isinstance(outcome, ScopeRefused):
+        _report_refusal(outcome.reason, scope.name)
+
+
 def apply() -> int:
     """Apply the current memory limits to running agent scopes on Linux."""
     if sys.platform != "linux":
@@ -103,13 +131,13 @@ def apply() -> int:
             raise OSError(f"{slice_name}: invalid control group {control_group!r}")
         scopes = sorted((process_stop.SYSTEM_CGROUP_ROOT / path.relative_to("/")).iterdir())
     except (OSError, conf.Unusable, UnicodeError) as error:
-        print(f"agent_scope: {' '.join(str(error).split())}", file=sys.stderr)
+        _report_refusal(str(error))
         return 1
 
     status = 0
     for scope in scopes:
         if scope.suffix == ".scope" and isinstance(outcome := _apply_scope(scope, properties), ScopeRefused):
-            print(f"agent_scope: {scope.name}: {' '.join(outcome.reason.split())}", file=sys.stderr)
+            _report_refusal(outcome.reason, scope.name)
             status = 1
     return status
 
@@ -118,8 +146,11 @@ def main(argv: list[str]) -> int:
     """Start a command in an agent scope or update the running scopes."""
     if argv == ["apply"]:
         return apply()
+    if argv == ["apply-current"]:
+        apply_current()
+        return 0
     if len(argv) < 3 or argv[:2] != ["run", "--"]:
-        print("usage: agent_scope.py {apply | run -- <command> [args...]}", file=sys.stderr)
+        print("usage: agent_scope.py {apply | apply-current | run -- <command> [args...]}", file=sys.stderr)
         return 2
     prefix, reason = agent_scope_prefix()
     if not prefix:

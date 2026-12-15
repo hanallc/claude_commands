@@ -45,6 +45,7 @@ from scripts.production import staff
 from scripts.production import completion_receipt
 from scripts.production.fake_unit_host import process as write_process
 from scripts.lib import models_registry, operation_deadline, script_prompts
+from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.test_models_registry import write_registry
 from scripts.message import sessions
@@ -139,7 +140,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         workers.parent.mkdir(parents=True, exist_ok=True)
         _ = workers.write_text('{"workers":"codex2"}')
         with patch.dict(os.environ, self.env):
-            groups = role_map.groups_file()
+            groups = checked_groups_file(role_map.groups_file())
         groups.parent.mkdir(parents=True, exist_ok=True)
         registry = write_registry(self.root / "director-models.conf",
             {"roles": {"showrunner.model": "claude:opus:high",
@@ -182,12 +183,17 @@ class AddShowrunnerTests(AddShowrunnerFixture):
             self.assertEqual(admitted.home, staff.SessionHome(codex))
             observed_attempts.append(opening.may_type)
             if first_outcome is not None and len(observed_attempts) == 1:
+                if first_outcome.state != "not_sent":
+                    assert opening.before_type is not None
+                    opening.before_type()
                 return first_outcome
             return herdr.PromptSubmitted(at)
 
         with (patch.object(role_map, "is_role_map_host", return_value=True),
               patch.object(herdr, "start_server"), patch.object(herdr, "launch_agent", side_effect=launch) as start,
               patch.object(herdr.Herdr, "codex_launch", side_effect=foreground),
+              patch.object(herdr.Herdr, "command_terminal", return_value="fixture-terminal"),
+              patch.object(herdr.Herdr, "pane_agent_process", return_value=herdr.AgentProcessIdentity(pid, 123)),
               patch.object(herdr.Herdr, "native_session", return_value=native),
               patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("codex", (pid,))),
               patch.object(herdr, "process_placement", return_value=herdr.HerdrPlace("agents", pane)),
@@ -917,7 +923,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         directory = self.named_account()
         _ = self.env.pop("ADD_SHOWRUNNER_CLAUDE_JSON")
         home = Path(self.env["HOME"])
-        path = home / ".local/state/accounts/groups.json"
+        path = checked_groups_file(home / ".local/state/accounts/groups.json")
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text(json.dumps({"units": "claude1", "showrunners": "claude3"}))
         with patch.dict(os.environ, self.env, clear=True):
