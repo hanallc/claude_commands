@@ -30,6 +30,8 @@ ALERT = 35
 TEXT_ID = "accounts.login_sitting"
 SENDER = "accounts"
 REMINDER_STATE_FILE = ".local/state/accounts/login_sittings.json"
+# The stored end can move by milliseconds between reads (List 2874).
+SAME_LOGIN_END_TOLERANCE = timedelta(seconds=1)
 PushKind = Literal["sitting", "safety"]
 
 
@@ -225,7 +227,7 @@ def _decode_state(document: object, machine: str) -> ReminderState:
 
 def _same_login_end(first: LoginEnd, second: LoginEnd) -> bool:
     return (first.machine == second.machine and first.account == second.account
-            and abs(first.at - second.at) < timedelta(seconds=1))
+            and abs(first.at - second.at) < SAME_LOGIN_END_TOLERANCE)
 
 
 def _observe_dates(state: ReminderState, dates: tuple[LoginEnd, ...], now: datetime) -> None:
