@@ -395,7 +395,8 @@ def launch_request(args: argparse.Namespace, *,
         raise Refusal("--timeout must be nonnegative")
     requested_type = cast(staff.UnitType | None, getattr(args, "unit_type", None))
     pending = opening_record(production, name)
-    if pending.exists():
+    # An opening from a retired pilot cannot set the new unit type.
+    if pending.exists() and not (allow_namesakes and _retired_pilot_opening(production, name, record) == pending):
         fields = cast(dict[str, str], json.loads(pending.read_text(encoding="utf-8")))
         saved_type = saved_unit_type(fields)
         if requested_type is not None and requested_type != saved_type:
@@ -703,16 +704,19 @@ def _clear_unit_intent(production: Production, unit: str) -> None:
         _pilot_intent_locator(production.owner.id, unit).unlink(missing_ok=True)
 
 
-def _clear_retired_pilot_intent(production: Production, unit: str, record: staff.StaffSnapshot) -> None:
-    """Release a completed intent after the authority removes its member."""
+def _retired_pilot_opening(production: Production, unit: str, record: staff.StaffSnapshot) -> Path | None:
+    """Find the opening for an admitted pilot that the authority removed."""
     if record.completeness is not staff.StaffCompleteness.COMPLETE:
-        return
+        return None
     path = unit_intent_path(production, unit)
     if not isinstance(read_pilot_approval(path), ConfirmedPilotPublication):
-        return
-    fields = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
+        return None
+    try:
+        fields = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        return None
     if fields.get("pilot_admitted") is not True:
-        return
+        return None
     opening = path.parents[2] / "add-unit-openings" / path.name
     pending = read_opening(opening)
     native = pending.get("session_id") or pending.get("resume")
@@ -721,9 +725,15 @@ def _clear_retired_pilot_intent(production: Production, unit: str, record: staff
             or (owner is None and unit in row.current_and_former_names
                 and row.parent == staff.ReportsTo(production.owner.id)))
            for row in record.all_rows):
-        return
-    opening.unlink(missing_ok=True)
-    _clear_unit_intent(production, unit)
+        return None
+    return opening
+
+
+def _clear_retired_pilot_intent(production: Production, unit: str, record: staff.StaffSnapshot) -> None:
+    """Release the retired pilot's intent and opening under the slot lock."""
+    if (opening := _retired_pilot_opening(production, unit, record)) is not None:
+        opening.unlink(missing_ok=True)
+        _clear_unit_intent(production, unit)
 
 
 def _pilot_intent_parents(record: staff.StaffSnapshot, address: registry_rows.RoleKey) -> tuple[staff.StaffRow, ...]:
@@ -1800,6 +1810,10 @@ class NoPendingOpening(NamedTuple):
     """No live conversation still needs this saved opening."""
 
 
+class EnrolledCodexConversationRunning(Refusal):
+    """The enrolled unit must stop before recovery can continue."""
+
+
 def saved_unit_type(fields: Mapping[str, object]) -> staff.UnitType:
     """Read the saved operation type; older records used the direct command."""
     value = fields.get("unit_type", "direct")
@@ -1855,7 +1869,7 @@ def recover_codex_unit(request: UnitLaunch, intent: member_launch.UnitLaunchInte
     owner = unit_profile_owner(request, record, intent.intent_id)
     enrolled = record.by_id(staff.StaffId(owner.staff_id)) if isinstance(owner, models_registry.EnrolledProfileOwner) else None
     identity = fields.get("session_id", "")
-    legacy_enrolled_claim = False
+    missing_pane_owner = None
     if fields.get("herdr_session") and fields.get("pane"):
         place = herdr.HerdrPlace(fields["herdr_session"], fields["pane"])
         client = herdr.Herdr(place.session)
@@ -1899,9 +1913,12 @@ def recover_codex_unit(request: UnitLaunch, intent: member_launch.UnitLaunchInte
                         raise Refusal(f"pid {saved.pid}: the saved launch marker is unproved. "
                                       + f"Run ps -p {saved.pid} -o pid,lstart,args to inspect the process.")
                     raise Refusal(stop_first_turn(saved, "the Codex process still runs outside the claimed terminal"))
-        if saved is None and not marker and isinstance(row, herdr.NoPane) and not identity:
-            legacy_enrolled_claim = enrolled is not None
-            identity = enrolled.current_session if enrolled is not None else fields.get("resume", "")
+        if isinstance(row, herdr.NoPane) and not identity:
+            if enrolled is not None:
+                missing_pane_owner = enrolled
+                identity = enrolled.current_session
+            elif saved is None and not marker:
+                identity = fields.get("resume", "")
         if not identity:
             if not terminal and not isinstance(row, herdr.NoPane) and not isinstance(client.pane_activity(place.pane), herdr.PaneAtShell):
                 inspect = inspect_codex_pane(client, place.pane, "the claimed terminal is unknown")
@@ -1920,8 +1937,10 @@ def recover_codex_unit(request: UnitLaunch, intent: member_launch.UnitLaunchInte
     observed = herdr.read_conversation(identity, "codex")
     if isinstance(observed, herdr.UnknownConversation):
         raise Refusal(f"{identity}: {observed.reason}")
-    if legacy_enrolled_claim and isinstance(observed, herdr.LiveConversation):
-        raise Refusal(f"{identity}: the enrolled Codex conversation still runs")
+    if missing_pane_owner is not None and isinstance(observed, herdr.LiveConversation):
+        detail = f"{request.unit_id}: the enrolled Codex conversation still runs as {identity}."
+        command = shlex.join(["agents", "stop", missing_pane_owner.id])
+        raise EnrolledCodexConversationRunning(f"{detail} Run {command} to stop the enrolled unit.")
     if isinstance(observed, herdr.StoppedConversation):
         receipt = None
         if fields.get("prompt_attempted") == "yes":
@@ -2637,8 +2656,9 @@ def _main(argv: list[str]) -> int:
                if named_launch else staff.row_operation(request.unit_id)) as locked):
             identity_record = (locked if isinstance(locked, staff.StaffSnapshot) else
                                staff.authority_snapshot() if named_launch else staff.initial_snapshot())
-            request = (launch_request(args, record=identity_record, allow_namesakes=True) if named_launch else
-                       launch_request(args, record=identity_record))
+            if named_launch:
+                _clear_retired_pilot_intent(request.production, request.unit_id, identity_record)
+            request = launch_request(args, record=identity_record, allow_namesakes=named_launch)
             if isinstance(request.session, ResumedSession):
                 if (owner := identity_record.by_current_session(request.session.session_id)) is not None:
                     test_role = development_roles.is_test_kind(owner.kind)
@@ -2653,8 +2673,6 @@ def _main(argv: list[str]) -> int:
             # Readers import this module from copied trees without accounts.
             from scripts.accounts import accounts
 
-            if named_launch:
-                _clear_retired_pilot_intent(request.production, request.unit_id, identity_record)
             prior_intent = (member_launch.read_unit_launch_intent(launch_intent_path(request))
                             if named_launch else member_launch.NO_UNIT_LAUNCH_INTENT)
             pilot = read_pilot_approval(launch_intent_path(request)) if named_launch else NoPilotLaunch()
@@ -2754,6 +2772,8 @@ def _main(argv: list[str]) -> int:
                         raise Refusal(outcome.publication_error or outcome.reason)
                     if outcome.publication_error is not None:
                         raise Refusal(outcome.publication_error)
+                except EnrolledCodexConversationRunning:
+                    raise
                 except (Refusal, herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
                     retry = shlex.join([str(SCRIPTS / "lib/py"), str(Path(__file__).resolve()), *argv])
                     detail = " ".join(str(error).splitlines())

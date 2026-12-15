@@ -479,24 +479,30 @@ class AddUnitRerunTests(AddUnitTestCase):
         pilot = prepare_pilot_launch(self)
         with patch.dict(os.environ, self.env):
             production = read_production(pilot.parent.name)
-        self.assert_fresh_codex_unit(production, pilot.name, case="admitted-intent")
-        with patch.dict(os.environ, self.env):
-            recorded = staff.authority_snapshot()
-            member = recorded.by_current_session(fixture_runtime_id(pilot.name))
-            assert member is not None
-            path = add_unit.unit_intent_path(production, pilot.name)
-            self.assertIsInstance(add_unit.read_pilot_approval(path), add_unit.ConfirmedPilotPublication)
-            token = uuid4().hex
-            staff.remove_unit_for_retirement(member, pilot.parent, (), token)
-            staff.finish_unit_retirement(member.id, token)
-            with patch.object(remote, "run_remote", return_value=(0, "absent")):
-                models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
-            self.assertNotIn(f"unit.{pilot.name}.model", models_registry.parse_registry(pilot.registry.read_text())["roles"])
-        self.assert_fresh_codex_unit(production, pilot.name, case="reuse-retired-name", native_suffix="-reused")
-        with patch.dict(os.environ, self.env):
-            reused = staff.authority_snapshot().by_current_session(fixture_runtime_id(pilot.name + "-reused"))
-            assert reused is not None
-            self.assertEqual(reused.name, pilot.name)
+        cases: tuple[tuple[str, staff.UnitType | None], ...] = (("explicit", "direct"), ("default", None))
+        for mode, unit_type in cases:
+            with self.subTest(unit_type=mode):
+                name = f"{pilot.name}-{mode}"
+                self.assert_fresh_codex_unit(production, name, case="admitted-intent", unit_type="merge")
+                with patch.dict(os.environ, self.env):
+                    recorded = staff.authority_snapshot()
+                    member = recorded.by_current_session(fixture_runtime_id(name))
+                    assert member is not None
+                    path = add_unit.unit_intent_path(production, name)
+                    self.assertIsInstance(add_unit.read_pilot_approval(path), add_unit.ConfirmedPilotPublication)
+                    self.assertEqual(add_unit.read_opening(add_unit.opening_record(production, name))["unit_type"], "merge")
+                    token = uuid4().hex
+                    staff.remove_unit_for_retirement(member, pilot.parent, (), token)
+                    staff.finish_unit_retirement(member.id, token)
+                    with patch.object(remote, "run_remote", return_value=(0, "absent")):
+                        models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+                    self.assertNotIn(f"unit.{name}.model", models_registry.parse_registry(pilot.registry.read_text())["roles"])
+                self.assert_fresh_codex_unit(production, name, case="reuse-retired-name", native_suffix="-reused",
+                                             unit_type=unit_type)
+                with patch.dict(os.environ, self.env):
+                    reused = staff.authority_snapshot().by_current_session(fixture_runtime_id(name + "-reused"))
+                    assert reused is not None
+                    self.assertEqual((reused.name, reused.unit_type), (name, staff.UnitDetails("direct")))
 
     def test_codex_retry_keeps_a_legacy_claim_when_the_enrolled_conversation_runs(self) -> None:
         pilot = prepare_pilot_launch(self)
@@ -514,21 +520,33 @@ class AddUnitRerunTests(AddUnitTestCase):
             fields["enrollment_revision"] = owner.enrollment_revision
             _ = intent.write_text(json.dumps(fields))
         opening = add_unit.opening_record(production, pilot.name)
-        claim = json.dumps({"herdr_session": "agents", "pane": "w1:p2", "terminal": "old-terminal"})
-        _ = opening.write_text(claim)
-        with (patch.object(herdr.Herdr, "pane_row", return_value=herdr.NoPane("w1:p2")),
-              patch.object(herdr.Herdr, "panes", return_value=[]),
-              patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("codex", (199100,))) as read,
-              patch.object(add_unit, "launch_session", side_effect=Refusal("The fixture refused a second launch.")) as launch):
-            result = pilot_cli(self, pilot.name, "--standby", "--account", "codex2")
-        self.assertEqual(result.returncode, 2, result.stderr)
-        self.assertIn("the enrolled Codex conversation still runs", result.stderr)
-        self.assertEqual(opening.read_text(), claim)
-        read.assert_called_once_with(fixture_runtime_id(pilot.name), "codex")
-        launch.assert_not_called()
+        cases: tuple[dict[str, str], ...] = (
+            {}, {"first_turn_pid": "199101", "first_turn_start": "123"}, {"launch_marker": "old-launch"},
+        )
+        for evidence in cases:
+            with self.subTest(evidence=evidence):
+                claim = json.dumps({"herdr_session": "agents", "pane": "w1:p2", "terminal": "old-terminal", **evidence})
+                _ = opening.write_text(claim)
+                with (patch.object(herdr.Herdr, "pane_row", return_value=herdr.NoPane("w1:p2")),
+                      patch.object(herdr.Herdr, "panes", return_value=[]),
+                      patch.object(herdr, "agent_process_identity", return_value=None),
+                      patch.object(herdr, "codex_processes_for_launch", return_value=()),
+                      patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("codex", (199100,))) as read,
+                      patch.object(add_unit, "launch_session", side_effect=Refusal("The fixture refused a second launch.")) as launch):
+                    result = pilot_cli(self, pilot.name, "--standby", "--account", "codex2")
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("the enrolled Codex conversation still runs", result.stderr)
+                self.assertIn(f"Run agents stop {member.id} to stop the enrolled unit.", result.stderr)
+                self.assertNotIn("to retry", result.stderr)
+                self.assertEqual(opening.read_text(), claim)
+                read.assert_called_once_with(fixture_runtime_id(pilot.name), "codex")
+                launch.assert_not_called()
 
-    def assert_fresh_codex_unit(self, production: Production, name: str, *, case: str, native_suffix: str = "") -> None:
+    def assert_fresh_codex_unit(self, production: Production, name: str, *, case: str, native_suffix: str = "",
+                                unit_type: staff.UnitType | None = None) -> None:
         options = ("--plan", "docs/plans/given.md") if case == "plan" else ("--standby",)
+        if unit_type is not None:
+            options = (*options, "--unit-type", unit_type)
         pane, terminal, pid = "w1:p1", "pilot-terminal", 199100
         process = herdr.AgentProcessIdentity(pid, 123)
         identity = fixture_runtime_id(name + native_suffix)
@@ -706,8 +724,12 @@ class AddUnitRerunTests(AddUnitTestCase):
             assert owner is not None
             self.assertEqual((owner.name, owner.parent), (name, staff.ReportsTo(production.owner.id)))
             self.assertEqual(prompt.transcript, herdr.SessionTranscript(Path(environment["CODEX_HOME"]), identity))
-            self.assertIn("Read ~/.claude/commands/unit/direct.md in full.", prompt.text)
+            expected_type = unit_type or "direct"
+            self.assertEqual(owner.unit_type, staff.UnitDetails(expected_type))
+            self.assertIn(f"Read ~/.claude/commands/unit/{expected_type}.md in full.", prompt.text)
             self.assertEqual(add_unit.read_opening(opening)["session_id"], identity)
+            if case == "admitted-intent":
+                raise SystemExit(91)
             if case == "standby":
                 self.assertIn("Read ~/.claude/commands/unit/direct.md in full.", role_start())
                 return herdr.PromptNotSubmitted("destination never became ready for input", state="not_sent")
@@ -798,8 +820,6 @@ class AddUnitRerunTests(AddUnitTestCase):
               patch.object(pane_record, "process_arguments", return_value=arguments)):
             _ = patches.enter_context(launch)
             _ = patches.enter_context(lock)
-            if case == "admitted-intent":
-                _ = patches.enter_context(patch.object(add_unit, "record", side_effect=SystemExit(91)))
             if case == "resumed-replacement":
                 _ = patches.enter_context(patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("codex", (pid,))))
                 _ = patches.enter_context(patch.object(herdr, "process_placement", return_value=replacement_pane))
