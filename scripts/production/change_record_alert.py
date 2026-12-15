@@ -3,12 +3,12 @@
 The count runs at the end of each merge tool (merge_checkpoint, gate.py, fast_track) and in the nightly run.
 A change counts only when nate cannot check it: it has a visible change and no entry on its item.
 A record that waits for its reviewer, and a delivery that needs no entry, do not count.
-The holder of the change-record-alerts duty gets one alert for each new missing change. A clean count clears it.
-While the alert is active, the Studio page shows one line that names the holder.
+The holder of the change-record-alerts duty gets one alert for each new missing change: a change that clears and
+comes back sends no second alert. With no duty holder nothing is sent; stderr names the missing duty.
+While a change is missing, the Studio page shows one line that names the holder. A clean count clears it.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import subprocess
 import sys
@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from typing import TypedDict, cast
 
 from scripts.alerts import switch
-from scripts.lib import atomic_file, conf, unit_runs
+from scripts.lib import atomic_file, conf, file_lock, unit_runs
 from scripts.production import change_review, duty_alert, merge_records, staff, unrouted_alert
 
 # The Change record row on the Alerts page (scripts/alerts/registry.py).
@@ -28,12 +28,12 @@ STATE_FILE = "change_record_alert.json"
 
 
 class _State(TypedDict):
-    key: str
     lines: list[str]
     changes: int
     items: list[str]
     holder: str
-    sent: bool
+    # Each change (item and merge) that an alert named; it stays after a clean count.
+    alerted: list[str]
 
 
 @dataclass(frozen=True)
@@ -45,6 +45,9 @@ class _Missing:
 
     def line(self) -> str:
         return f"{self.item.removeprefix('L')} {self.merge[:10]} {self.words}"
+
+    def identity(self) -> str:
+        return f"{self.item} {self.merge[:10]}"
 
 
 def state_path() -> Path:
@@ -67,14 +70,14 @@ def _missing(repo: Path, result: merge_records.Count, published: Collection[tupl
 
 
 def check(repo: Path) -> None:
-    """Count the deliveries since the configured date; send the alert once for each new set of problems.
+    """Count the finished changes since the configured date; send the alert once for each new missing change.
 
     A fault is named on stderr and never stops the merge tool that called it.
     """
     try:
         _check(repo)
-    except (OSError, RuntimeError, subprocess.SubprocessError, conf.Unusable, merge_records.MergeRecordRefused,
-            change_review.ChangeReviewError) as error:
+    except (OSError, RuntimeError, ValueError, LookupError, subprocess.SubprocessError, conf.Unusable,
+            merge_records.MergeRecordRefused, change_review.ChangeReviewError) as error:
         print("change record alert: " + " ".join(str(error).splitlines()), file=sys.stderr)
 
 
@@ -87,30 +90,31 @@ def _check(repo: Path) -> None:
     result = merge_records.count(repo, since, published=published,
                                  wait=timedelta(minutes=settings.whole("entry_main_wait_minutes")))
     missing = _missing(repo, result, published)
-    if not missing:
-        state_path().unlink(missing_ok=True)
-        return
-    lines = [row.line() for row in missing]
-    key = hashlib.sha256("\n".join(lines).encode()).hexdigest()
-    saved = _read()
-    if saved is not None and saved["key"] == key and saved["sent"]:
-        return
     recipient = duty_alert.configured(settings, "change_record_alert_recipient")
-    member = staff.snapshot().by_id(recipient.staff_id)
-    # A new alert goes only for a new missing change; a smaller set of the same changes updates the Studio line.
-    known = saved is not None and saved["sent"] and set(lines) <= set(saved.get("lines", []))
+    # Two merge tools can end at once: one lock keeps one alert for one change.
+    with file_lock.exclusive(state_path().with_suffix(".lock")):
+        _update(missing, recipient)
+
+
+def _update(missing: list[_Missing], recipient: duty_alert.Recipient) -> None:
+    saved = _read()
+    alerted = set(saved.get("alerted", [])) if saved is not None else set[str]()
+    member = staff.snapshot().by_id(recipient.staff_id) if recipient.missing_duty is None else None
     changes = len({row.merge for row in missing})
-    items = sorted({row.item.removeprefix("L") for row in missing}, key=lambda item: (len(item), item))
-    state: _State = {"key": key, "lines": lines, "changes": changes, "items": items,
-                     "holder": member.name if member else str(recipient.staff_id), "sent": known}
+    state: _State = {"lines": [row.line() for row in missing], "changes": changes,
+                     "items": sorted({row.item.removeprefix("L") for row in missing}, key=lambda item: (len(item), item)),
+                     "holder": member.name if member else "", "alerted": sorted(alerted)}
     atomic_file.write_text_atomic(state_path(), json.dumps(state) + "\n")
-    if known:
+    new = [row for row in missing if row.identity() not in alerted]
+    if not new or not switch.allowed(CHANGE_RECORD_ALERT):
         return
-    if not switch.allowed(CHANGE_RECORD_ALERT):
+    if recipient.missing_duty is not None:
+        print(f"change record alert: no staff row holds {recipient.missing_duty}; nothing was sent", file=sys.stderr)
         return
-    message = "\n".join((f"{_changes_words(changes)} missing from their List items (List 2607):", *lines))
-    unrouted_alert.send_message(recipient.address, Path(__file__).stem, recipient.message(message))
-    atomic_file.write_text_atomic(state_path(), json.dumps({**state, "sent": True}) + "\n")
+    message = "\n".join((f"{_changes_words(changes)} missing from their List items (List 2607):", *state["lines"]))
+    unrouted_alert.send_message(recipient.address, Path(__file__).stem, message)
+    state["alerted"] = sorted(alerted | {row.identity() for row in missing})
+    atomic_file.write_text_atomic(state_path(), json.dumps(state) + "\n")
 
 
 def _changes_words(changes: int) -> str:
@@ -131,7 +135,8 @@ def studio_line() -> str:
         words = f"A finished change is missing from its List item{numbers}, so you cannot check it there."
     else:
         words = f"{changes} finished changes are missing from their List items{numbers}, so you cannot check them there."
-    return f"{words} {saved['holder']} is fixing this."
+    holder = saved.get("holder", "")
+    return f"{words} {holder} is fixing this." if holder else words
 
 
 def main(argv: list[str]) -> int:

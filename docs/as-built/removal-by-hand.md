@@ -50,7 +50,8 @@ Do all five checks for each path. If one check fails, keep the folder and tell t
    - A kept target folder also lists the parts that no later build reads (List 2798). The owner confirms each part.
      - Kind 1: `deps/` and `.fingerprint/` of a profile folder, when its newest entry is older than the newest `build/<package>/<hash>/` unit. The newest build then used the new Cargo layout. `examples/` stays, because Cargo still copies example binaries there.
      - Kind 2: a finished incremental session that is older than the newest finished session of its crate folder.
-   - A typed kind 1 or kind 2 part may go while its worktree exists. It stays while the folder is in use, a Cargo lock of its profile is held, or the list does not name it.
+     - Kind 3: an incremental crate folder or a `build/<package>/<hash>/` unit unused for `folders.unused_days`. The newest of each crate name and package stays.
+   - A typed kind 1, 2 or 3 part may go while its worktree exists. It stays while the folder is in use, a Cargo lock of its profile is held, or the list does not name it.
 
 ## The yes
 
