@@ -10,6 +10,7 @@ except FileNotFoundError:
     pass
 
 import math
+import os
 import re
 import subprocess
 import sys
@@ -43,10 +44,11 @@ def time_left(deadline: float) -> float:
 
 
 def _git(repository: Path, args: list[str], deadline: float, *, stdin: str = "",
-         allowed: tuple[int, ...] = (0,)) -> subprocess.CompletedProcess[str]:
+         allowed: tuple[int, ...] = (0,), local_only: bool = False) -> subprocess.CompletedProcess[str]:
     try:
         result = subprocess.run(["git", "-C", str(repository), *args], input=stdin, capture_output=True,
-                                text=True, check=False, timeout=None if deadline == math.inf else time_left(deadline))
+                                text=True, check=False, timeout=None if deadline == math.inf else time_left(deadline),
+                                env={**os.environ, "GIT_NO_LAZY_FETCH": "1"} if local_only else None)
     except (subprocess.TimeoutExpired, TimeoutError) as error:
         raise TimeoutError(f"{repository}: Git {args[0]} exceeded its deadline") from error
     if result.returncode not in allowed:
@@ -62,7 +64,7 @@ def known_tips(repository: Path, tips: tuple[str, ...], deadline: float, *, stri
     if not tips:
         return ()
     result = _git(repository, ["cat-file", "--batch-check=%(objectname) %(objecttype)"], deadline,
-                  stdin="\n".join(tips) + "\n")
+                  stdin="\n".join(tips) + "\n", local_only=strict)
     if strict and result.stderr:
         raise ValueError(result.stderr.strip())
     known: list[str] = []
@@ -76,8 +78,9 @@ def known_tips(repository: Path, tips: tuple[str, ...], deadline: float, *, stri
     return tuple(known)
 
 
-def contains(repository: Path, commit: str, tip: str, deadline: float) -> bool:
-    return _git(repository, ["merge-base", "--is-ancestor", commit, tip], deadline, allowed=(0, 1)).returncode == 0
+def contains(repository: Path, commit: str, tip: str, deadline: float, *, local_only: bool = False) -> bool:
+    return _git(repository, ["merge-base", "--is-ancestor", commit, tip], deadline,
+                allowed=(0, 1), local_only=local_only).returncode == 0
 
 
 def require_checkpoint_commit(repository: Path, commit: str, deadline: float) -> None:
@@ -315,140 +318,127 @@ def checkpoint_showrunner(unit: staff.StaffRow | None, members: staff.StaffSnaps
 
 def local_main(repository: Path, deadline: float) -> str | None:
     result = _git(repository, ["rev-parse", "--verify", "--quiet", f"{MAIN_REF}^{{commit}}"],
-                  deadline, allowed=(0, 1))
+                  deadline, allowed=(0, 1), local_only=True)
     main = result.stdout.strip()
     return main if result.returncode == 0 and checkpoint_store.COMMIT.fullmatch(main) else None
 
 
-def fetch_seed_main(repository: Path, git_seconds: float, fetch_seconds: float, *,
-                    saved_checkout: Path | None = None) -> tuple[Path, str]:
-    candidate = saved_checkout or (repository.parent if repository.name == ".git" else repository)
-    try:
-        opened = git_files.at(candidate)
-    except git_files.GitFilesError as error:
-        raise ValueError(f"no verified checkout at {candidate}") from error
-    if repository not in (opened.common_dir, opened.toplevel):
-        raise ValueError(f"no verified checkout at {candidate}")
-    checkout = opened.toplevel
-    _ = _git(checkout, ["fetch", "--atomic", "--prune", "--no-tags", "--no-auto-maintenance",
-                        "--no-recurse-submodules", "--no-write-fetch-head", "--refmap=",
-                        "origin", "+refs/heads/*:refs/remotes/origin/*"], time.monotonic() + fetch_seconds)
-    main = local_main(checkout, time.monotonic() + git_seconds)
-    if main is None:
-        raise ValueError("origin/main is unavailable")
-    return checkout, main
-
-
-def seed_local_refs(checkout: Path, members: staff.StaffSnapshot, deadline: float) -> set[str]:
-    active = staff.active(members, "unit")
-    if not active:
-        return set()
+def seed_branches(repository: Path, members: staff.StaffSnapshot, deadline: float) -> set[str]:
     machine = local_machine()
-    active_paths = {row.worktree.path.resolve() for row in active
+    active_paths = {row.id: row.worktree.path.resolve() for row in staff.active(members, "unit")
                     if isinstance(row.worktree, staff.PresentWorktree)
                     and staff.same_worktree_host(row.worktree.machine, machine)}
-    active_ids = {row.id for row in active}
-    common = repository_identity(checkout, deadline).common_dir
-    registered = _git(checkout, ["worktree", "list", "--porcelain", "-z"], deadline)
-    refs: set[str] = set()
-    for field in registered.stdout.split("\0"):
-        if not field.startswith("worktree "):
-            continue
-        path = Path(field.removeprefix("worktree ")).resolve()
+    if not active_paths:
+        return set()
+    common = _git(repository, ["rev-parse", "--path-format=absolute", "--git-common-dir"], deadline)
+    common_dir = Path(common.stdout.rstrip("\n")).resolve()
+    registered = _git(repository, ["worktree", "list", "--porcelain", "-z"], deadline)
+    paths = {Path(field.removeprefix("worktree ")).resolve() for field in registered.stdout.split("\0")
+             if field.startswith("worktree ")}
+    unit_paths = set(active_paths.values())
+    branches: set[str] = set()
+    for path in paths | unit_paths:
         saved = None
-        if path not in active_paths:
+        if path not in unit_paths:
             saved = worktree_records.checkout_record(path)
             if saved is None or saved.stage is not worktree_records.MakeStage.DONE:
                 continue
             owner = members.resolve_member_reference(saved.owner)
-            if not isinstance(owner, staff.StaffRow) or owner.id not in active_ids:
+            if not isinstance(owner, staff.StaffRow) or owner.id not in active_paths:
                 continue
         try:
             opened = git_files.at(path)
-            if opened.common_dir != common:
+            if opened.common_dir != common_dir:
                 continue
             if saved is not None:
                 source = worktree_records.resolve_saved_path(Path(saved.repo)).resolve()
-                if source != common and git_files.at(source).common_dir != common:
+                if source != common_dir and git_files.at(source).common_dir != common_dir:
                     continue
             head = git_files.head(opened)
         except (git_files.NotACheckout, git_files.MissingReferencedGitDirectory):
             continue
-        if isinstance(head, git_files.OnBranch) and (saved is None or saved.branch == head.name):
-            refs.add(f"refs/heads/{head.name}")
-    return refs
+        if isinstance(head, git_files.OnBranch):
+            branches.add(head.name)
+    return branches
 
 
-def seed_commits(checkout: Path, main: str, commits: set[str], members: staff.StaffSnapshot,
-                 git_seconds: float) -> set[str]:
-    origin_refs = "refs/remotes/origin/"
-    heads = "refs/heads/"
-    local_refs = seed_local_refs(checkout, members, time.monotonic() + git_seconds)
-    live: set[str] = set()
-    for commit in known_tips(checkout, tuple(sorted(commits)), time.monotonic() + git_seconds, strict=True):
+def seed_commits(repository: Path, commits: set[str], members: staff.StaffSnapshot,
+                 git_seconds: float) -> dict[str, str]:
+    deadline = time.monotonic() + git_seconds
+    main = local_main(repository, deadline)
+    if main is None:
+        raise ValueError("origin/main is unavailable")
+    branches = seed_branches(repository, members, deadline)
+    if not branches:
+        return {}
+    refs = {f"{prefix}{branch}": branch for branch in branches for prefix in ("refs/heads/", "refs/remotes/origin/")}
+    branch_refs = sorted(refs)
+    live: dict[str, str] = {}
+    for commit in known_tips(repository, tuple(sorted(commits)), time.monotonic() + git_seconds, strict=True):
         deadline = time.monotonic() + git_seconds
-        result = _git(checkout, ["for-each-ref", "--contains", commit, "--format=%(refname) %(symref)",
-                                 heads, origin_refs], deadline)
+        result = _git(repository, ["for-each-ref", "--contains", commit, "--format=%(refname) %(symref)",
+                                   *branch_refs], deadline, local_only=True)
         if result.stderr:
             raise ValueError(result.stderr.strip())
-        refs = {line.removesuffix(" ") for line in result.stdout.splitlines() if line.endswith(" ")}
-        held = not refs.isdisjoint(local_refs) or any(ref.startswith(origin_refs) and ref != MAIN_REF for ref in refs)
-        if held and not contains(checkout, commit, main, deadline):
-            live.add(commit)
+        held = {refs[ref] for line in result.stdout.splitlines()
+                if line.endswith(" ") and (ref := line.removesuffix(" ")) in refs}
+        if held and not contains(repository, commit, main, deadline, local_only=True):
+            live[commit] = min(held)
     return live
 
 
-def seed(state_dir: Path) -> int:
-    """Create missing files for checkpoints that a live branch holds outside main."""
+def seed(state_dir: Path, *, dry_run: bool = False) -> int:
+    """Recover missing checkpoints on current branches of active units."""
     git_seconds = git_check_seconds()
-    fetch_seconds = conf.read_or_repository("send").number("delivery_timeout")
-    checkouts: dict[Path, Path] = {}
-    discovery = checkpoint_store.history_checkpoints(seed_git_seconds=git_seconds, seed_checkouts=checkouts)
-    refreshed: dict[Path, tuple[Path, str]] = {}
-    problems: list[str] = []
-    for repository in dict.fromkeys(record.repository for record in discovery.records):
-        try:
-            refreshed[repository] = fetch_seed_main(repository, git_seconds, fetch_seconds,
-                                                    saved_checkout=checkouts.get(repository))
-        except (*checkpoint_store.CHECKPOINT_ERRORS, RuntimeError) as error:
-            problems.append(f"{repository}: {error}")
-    records, history_problems, skipped = (checkpoint_store.history_checkpoints(seed_git_seconds=git_seconds)
-                                          if refreshed else discovery)
-    problems.extend(history_problems)
+    records, problems, skipped = checkpoint_store.history_checkpoints(seed_git_seconds=git_seconds)
     repositories: dict[Path, list[checkpoint_store.Checkpoint]] = defaultdict(list)
     for record in records:
-        if record.repository in refreshed:
-            repositories[record.repository].append(record)
+        repositories[record.repository].append(record)
     members = staff.StaffSnapshot(())
     if repositories:
         try:
             members = staff.snapshot()
         except (*checkpoint_store.CHECKPOINT_ERRORS, staff.StaffRefused, RuntimeError) as error:
             problems.append(str(error))
-    ready: list[checkpoint_store.Checkpoint] = []
+    ready: list[tuple[checkpoint_store.Checkpoint, str]] = []
     for repository, candidates in repositories.items():
-        checkout, main = refreshed[repository]
         try:
-            eligible = seed_commits(checkout, main, {record.commit for record in candidates}, members, git_seconds)
+            eligible = seed_commits(repository, {record.commit for record in candidates}, members, git_seconds)
         except (*checkpoint_store.CHECKPOINT_ERRORS, RuntimeError) as error:
             problems.append(f"{repository}: {error}")
             continue
-        ready.extend(record for record in candidates if record.commit in eligible)
-    created, write_problems = checkpoint_store.save_seed(state_dir, ready)
-    for problem in dict.fromkeys([*problems, *write_problems]):
-        print(f"checkpoint seed: {problem}", file=sys.stderr)
+        ready.extend((record, eligible[record.commit]) for record in candidates if record.commit in eligible)
     if skipped:
         print(f"Skipped {skipped} checkpoints of finished runs.")
-    print(f"Created {created} checkpoint files.")
-    return int(bool(problems or write_problems))
+    if dry_run:
+        missing: list[tuple[str, str, str, str]] = []
+        for record, branch in ready:
+            path = checkpoint_store.checkpoint_path(state_dir, record.unit_id, record.phase, record.commit)
+            try:
+                _ = path.lstat()
+            except FileNotFoundError:
+                missing.append((record.unit_id, record.phase, record.commit, branch))
+            except OSError as error:
+                problems.append(str(error))
+        print(f"Would create {len(missing)} checkpoint files.")
+        for row in sorted(missing):
+            print("\t".join(row))
+    else:
+        created, write_problems = checkpoint_store.save_seed(state_dir, [record for record, _ in ready])
+        problems.extend(write_problems)
+        print(f"Created {created} checkpoint files.")
+    for problem in dict.fromkeys(problems):
+        print(f"checkpoint seed: {problem}", file=sys.stderr)
+    return int(bool(problems))
 
 
 def main() -> int:
-    if sys.argv[1:] != ["seed"]:
-        print("Usage: stranded_checkpoints.py seed", file=sys.stderr)
+    arguments = sys.argv[1:]
+    if arguments not in (["seed"], ["seed", "--dry-run"]):
+        print("Usage: stranded_checkpoints.py seed [--dry-run]", file=sys.stderr)
         return 2
     try:
-        return seed(stall_watch_state_dir())
+        return seed(stall_watch_state_dir(), dry_run=arguments == ["seed", "--dry-run"])
     except checkpoint_store.CHECKPOINT_ERRORS as error:
         print(f"checkpoint seed: {error}", file=sys.stderr)
         return 1

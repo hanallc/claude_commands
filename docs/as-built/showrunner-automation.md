@@ -1660,15 +1660,12 @@ Run the seed command on natedev to recover files from its local histories.
 ```
 
 The command reads local run histories to find repositories.
-It fetches and prunes the origin branches once per repository from its verified checkout.
-It skips a repository with one diagnostic if no saved checkout resolves.
-It skips a repository if it cannot resolve the fetched `origin/main` commit.
-It uses the Send delivery timeout for fetches and the Send check timeout for other Git commands.
-It reads the run histories again after the fetches.
-It creates a missing file only if the commit is outside main and a live branch holds it.
-A live branch is a current origin branch or a branch in a verified checkout of an active unit on natedev.
-The seed checks the unit worktree and its registered phase worktrees.
-The command skips commits without a live branch.
+It uses local Git refs for each check and leaves all refs intact.
+It skips a repository if it cannot resolve the local `origin/main` commit.
+It uses the Send check timeout for Git commands.
+It creates a missing file if the commit is outside `origin/main` and a current branch holds it.
+The seed checks the verified unit worktree and registered phase worktrees of active units on natedev.
+It uses the checked-out branch and the local origin tracking ref with the same branch name.
 It reads the histories again outside the checkpoint lock after it creates files.
 It removes files it created for events that the history no longer permits.
 It locks each file operation separately.
@@ -1677,6 +1674,9 @@ It prints one count for checkpoints with missing or removed worktrees.
 It prints the number of files it creates.
 Read errors make the command exit with status 1.
 The watcher closes the files when their commits reach main.
+
+Add `--dry-run` to list the missing files without creating them.
+Each row gives the unit ID, phase, full commit hash, and branch name in tab-separated fields.
 
 The stall watch reads each live showrunner pane from the shared pane scan, including panes for wrapped productions.
 It checks the screen for a permission prompt and uses the same notice delay and phone alert grace as for a unit.

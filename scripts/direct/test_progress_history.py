@@ -3031,9 +3031,9 @@ print('two homes isolated; recorder lock retained; caller restored')
     def test_seed_restores_a_checkpoint_after_a_void_cannot_read_its_older_ledger(self) -> None:
         run = self.covered_wait_phase("checkpoint-unreadable-history", unit_owned=True)
         directory = self.root / "stall-watch"
-        _ = self.fixture_commit("Main")
-        for args in (("branch", "main"), ("remote", "add", "origin", ".")):
-            _ = subprocess.run(["git", "-C", str(self.working_dir), *args], check=True, capture_output=True)
+        main = self.fixture_commit("Main")
+        _ = subprocess.run(["git", "-C", str(self.working_dir), "update-ref", "refs/remotes/origin/main", main],
+                           check=True, capture_output=True)
         commit = self.fixture_commit("Repeated checkpoint")
         latest = self.run_command("checkpoint", "--session-dir", str(run), "--phase", "6",
                                   "--commit", commit, at=1040)
@@ -3078,7 +3078,7 @@ print('two homes isolated; recorder lock retained; caller restored')
         checkout = self.root / "phase-checkout"
         _ = subprocess.run(["git", "init", "-qb", "main", str(checkout)], check=True, capture_output=True)
         baseline = commit_repository(checkout, "Phase baseline", allow_empty=True)
-        for args in (("switch", "-qc", "phase"), ("remote", "add", "origin", ".")):
+        for args in (("switch", "-qc", "phase"), ("update-ref", "refs/remotes/origin/main", baseline)):
             _ = subprocess.run(["git", "-C", str(checkout), *args], check=True, capture_output=True)
         commit = commit_repository(checkout, "Phase checkpoint", allow_empty=True)
         phase = phase_reservation.phase_directory(run, "6")
@@ -3104,7 +3104,11 @@ print('two homes isolated; recorder lock retained; caller restored')
         restored = saved._replace(seen_tick=16)
         self.assertEqual(checkpoint_store.read_all(directory), ([restored], []))
         self.assertTrue(checkpoint_store.update(directory, restored, None))
+        member = staff.snapshot().by_id(staff.StaffId(saved.unit_id))
+        assert member is not None
+        active = replace(member, worktree=staff.PresentWorktree(remote.local_machine(), checkout))
         with (patch.dict(os.environ, {"UNIT_HISTORY_DIR": str(self.history_dir)}),
+              staff.supplied_snapshot(staff.StaffSnapshot((active,))),
               patch.object(unit_runs, "run_roots", return_value=(run.parent,)), redirect_stdout(io.StringIO())):
             self.assertEqual(stranded_checkpoints.seed(directory), 0)
         self.assertEqual(checkpoint_store.read_all(directory), ([saved], []))

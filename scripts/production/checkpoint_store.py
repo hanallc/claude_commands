@@ -187,7 +187,8 @@ def read_all(state_dir: Path) -> tuple[list[Checkpoint], list[str]]:
 def is_commit(checkout: Path, commit: str, *, strict: bool = False, timeout: float | None = None) -> bool:
     try:
         result = subprocess.run(["git", "-C", str(checkout), "rev-parse", "--verify", "--quiet", "--end-of-options",
-                                 f"{commit}^{{commit}}"], capture_output=True, text=True, check=False, timeout=timeout)
+                                 f"{commit}^{{commit}}"], capture_output=True, text=True, check=False, timeout=timeout,
+                                env={**os.environ, "GIT_NO_LAZY_FETCH": "1"} if strict else None)
     except subprocess.TimeoutExpired as error:
         raise TimeoutError(f"{checkout}: Git rev-parse exceeded its deadline") from error
     if strict and (result.returncode not in (0, 1) or result.stderr):
@@ -224,15 +225,12 @@ class MissingCheckpointWorktree(ValueError):
 
 def event_repository(event: dict[str, object], start: dict[str, object], *,
                      session_dir: Path | None = None, phase_working_dir: str = "",
-                     seed_git_seconds: float | None = None,
-                     seed_checkouts: dict[Path, Path] | None = None) -> Path:
+                     seed_git_seconds: float | None = None) -> Path:
     from scripts.direct import pass_record
     from scripts.lib import git_files, unit_runs
     from scripts.worktree.worktree_records import resolve_saved_path
 
     for_seed = seed_git_seconds is not None
-    folders = (pass_record.string(event.get("working_dir")), phase_working_dir,
-               pass_record.string(start.get("working_dir")))
     saved = pass_record.string(event.get("checkpoint_repository"))
     if saved and Path(saved).is_absolute():
         repository = resolve_saved_path(Path(saved))
@@ -241,22 +239,13 @@ def event_repository(event: dict[str, object], start: dict[str, object], *,
                 repository = repository.resolve(strict=True)
             except FileNotFoundError as error:
                 raise MissingCheckpointWorktree(repository) from error
-        if seed_checkouts is not None and repository not in seed_checkouts:
-            for folder in map(Path, folders):
-                if not folder.is_absolute():
-                    continue
-                try:
-                    checkout = git_files.locate(resolve_saved_path(folder))
-                except git_files.GitFilesError:
-                    continue
-                if repository in (checkout.common_dir, checkout.toplevel):
-                    seed_checkouts[repository] = checkout.toplevel
-                    break
         return repository
     commit = _text(event, "checkpoint_commit")
     phase = _text(event, "phase_id")
     if not COMMIT.fullmatch(commit):
         raise ValueError("invalid checkpoint commit")
+    folders = (pass_record.string(event.get("working_dir")), phase_working_dir,
+               pass_record.string(start.get("working_dir")))
     checked: set[Path] = set()
     found: list[Path] = []
 
@@ -267,13 +256,11 @@ def event_repository(event: dict[str, object], start: dict[str, object], *,
         if for_seed:
             try:
                 _ = checkout.stat()
-                opened = git_files.locate(checkout)
+                repository = git_files.locate(checkout).common_dir
             except (FileNotFoundError, git_files.NotACheckout, git_files.MissingReferencedGitDirectory):
                 return None
-            found.append(opened.common_dir)
-            if seed_checkouts is not None:
-                _ = seed_checkouts.setdefault(opened.common_dir, opened.toplevel)
-            return opened.common_dir if is_commit(checkout, commit, strict=True, timeout=seed_git_seconds) else None
+            found.append(repository)
+            return repository if is_commit(checkout, commit, strict=True, timeout=seed_git_seconds) else None
         return git_files.locate(checkout).common_dir if is_commit(checkout, commit) else None
 
     for folder in folders:
@@ -309,7 +296,6 @@ class HistoryCheckpoints(NamedTuple):
 
 def history_checkpoints(selection: tuple[str, str, str] | None = None, *,
                         seed_git_seconds: float | None = None,
-                        seed_checkouts: dict[Path, Path] | None = None,
                         verified: dict[tuple[str, str], Checkpoint] | None = None) -> HistoryCheckpoints:
     from scripts.direct import pass_record, plan_history
     from scripts.lib import unit_runs
@@ -355,7 +341,7 @@ def history_checkpoints(selection: tuple[str, str, str] | None = None, *,
                 if verified is None:
                     phase_folder = phase_folders.get(pass_record.string(event.get("phase_instance_id")), "")
                     repository = event_repository(event, start, phase_working_dir=phase_folder,
-                                                  seed_git_seconds=seed_git_seconds, seed_checkouts=seed_checkouts)
+                                                  seed_git_seconds=seed_git_seconds)
                     record = from_event(unit, event, repository)
                 else:
                     candidate = verified.get((unit, pass_record.string(event.get("event_id"))))

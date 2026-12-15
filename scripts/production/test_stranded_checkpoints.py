@@ -8,8 +8,10 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from collections.abc import Mapping
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from pathlib import Path
 from typing import cast
 from unittest.mock import patch
@@ -43,12 +45,14 @@ class StrandedCheckpointTests(StaffTestCase):
             event["checkpoint_repository"] = str(repo)
         return event
 
-    def seed(self, state: Path) -> tuple[int, str, str]:
+    def seed(self, state: Path, *options: str) -> tuple[int, str, str]:
         output, errors = io.StringIO(), io.StringIO()
         with (patch.dict(os.environ, {"UNIT_HISTORY_DIR": str(self.root / "history"),
-                                      "WORKTREES_STATE_DIR": str(self.root / "worktree-state")}),
+                                      "WORKTREES_STATE_DIR": str(self.root / "worktree-state"),
+                                      "STALL_WATCH_STATE_DIR": str(state)}),
+              patch.object(sys, "argv", ["stranded_checkpoints.py", "seed", *options]),
               redirect_stdout(output), redirect_stderr(errors)):
-            status = stranded_checkpoints.seed(state)
+            status = stranded_checkpoints.main()
         return status, output.getvalue(), errors.getvalue()
 
     def unit(self, path: Path) -> staff.StaffRow:
@@ -70,11 +74,12 @@ class StrandedCheckpointTests(StaffTestCase):
         state = self.root / "stall-watch"
         checkout = self.root / "recorded-repository"
         self.git(self.root, "init", "-qb", "main", str(checkout))
-        _ = commit_repository(checkout, "Main", allow_empty=True)
+        main = commit_repository(checkout, "Main", allow_empty=True)
+        self.git(checkout, "update-ref", "refs/remotes/origin/main", main)
         self.git(checkout, "switch", "-qc", "work")
-        self.git(checkout, "remote", "add", "origin", ".")
         repo = checkout / ".git"
-        unit = "local-unit"
+        member = self.unit(checkout)
+        unit = member.id
         commit, second, voided, dropped = (commit_repository(checkout, title, allow_empty=True)
                                            for title in ("First", "Second", "Voided", "Dropped"))
         checkpoint = checkpoint_store.Checkpoint(unit, "6", commit, 100, repo, "first", reported=250)
@@ -88,7 +93,7 @@ class StrandedCheckpointTests(StaffTestCase):
                          {"event_type": "checkpoint_voided", "voided_event_id": "voided"},
                          self.event("8", dropped, 130, "dropped", repo))
         _ = self.history("two", unit, {"event_type": "phase_dropped", "phase_id": "8", "timestamp_epoch": 140})
-        with staff.supplied_snapshot(staff.StaffSnapshot(())):
+        with staff.supplied_snapshot(staff.StaffSnapshot((member,))):
             self.assertEqual(self.seed(state), (0, "Created 1 checkpoint files.\n", ""))
             self.assertEqual(self.seed(state), (0, "Created 0 checkpoint files.\n", ""))
         records, problems = checkpoint_store.read_all(state)
@@ -96,13 +101,16 @@ class StrandedCheckpointTests(StaffTestCase):
         self.assertCountEqual(records, [checkpoint, checkpoint_store.Checkpoint(unit, "6", second, 110, repo, "second")])
         self.assertEqual((kept.read_bytes(), kept.stat().st_mtime_ns), (old_content, old_mtime))
 
-    def test_seed_requires_a_live_branch_outside_main(self) -> None:
+    def test_seed_uses_only_the_current_branch_and_its_origin_ref(self) -> None:
         origin = self.root / "origin"
         checkout, main = self.checkout_with_origin()
-        self.git(checkout, "switch", "-qc", "published")
+        self.git(checkout, "switch", "-qc", "work-r1")
+        old_round = commit_repository(checkout, "Old round", allow_empty=True)
+        self.git(checkout, "push", "origin", "work-r1")
+        self.git(checkout, "switch", "--detach", main)
         published = commit_repository(checkout, "Published ancestor", allow_empty=True)
         _ = commit_repository(checkout, "Published tip", allow_empty=True)
-        self.git(checkout, "push", "origin", "published")
+        self.git(checkout, "push", "origin", "HEAD:refs/heads/work-r2")
         self.git(checkout, "branch", "-D", "main")
         self.git(checkout, "switch", "-qc", "obsolete", main)
         obsolete = commit_repository(checkout, "Obsolete", allow_empty=True)
@@ -110,7 +118,7 @@ class StrandedCheckpointTests(StaffTestCase):
         self.git(origin, "branch", "-D", "obsolete")
         self.git(checkout, "switch", "--detach", main)
         dangling = commit_repository(checkout, "Dangling", allow_empty=True)
-        self.git(checkout, "switch", "-qc", "active", main)
+        self.git(checkout, "switch", "-qc", "work-r2", main)
         active = commit_repository(checkout, "Active", allow_empty=True)
         identity = staff.StaffId("active-unit")
         member = staff.StaffRow(identity, "unit", "active-unit", staff.StaffRoot(), current_session=identity,
@@ -122,8 +130,8 @@ class StrandedCheckpointTests(StaffTestCase):
         stale = staff.StaffRow(removed_id, "unit", "removed-unit", staff.StaffRoot(), current_session=removed_id,
                                worktree=staff.PresentWorktree(local_machine(), removed))
         repo = checkout / ".git"
-        commits = {"main": main, "published": published, "obsolete": obsolete, "dangling": dangling,
-                   "active": active, "published-again": published, "pruned": "1" * 40}
+        commits = {"main": main, "published": published, "old-round": old_round, "obsolete": obsolete,
+                   "dangling": dangling, "active": active, "published-again": published, "pruned": "1" * 40}
         _ = self.history("run", member.id, *(self.event(str(index), commit, 100, name, repo)
                                             for index, (name, commit) in enumerate(commits.items())))
         state = self.root / "stall-watch"
@@ -131,9 +139,9 @@ class StrandedCheckpointTests(StaffTestCase):
               patch.object(subprocess, "run", wraps=subprocess.run) as git):
             self.assertEqual(self.seed(state), (0, "Created 3 checkpoint files.\n", ""))
         commands = [cast(list[str], call.args[0])[3:] for call in git.call_args_list]
-        self.assertEqual(sum(cmd[0] == "fetch" for cmd in commands), 1)
+        self.assertNotIn("fetch", [cmd[0] for cmd in commands])
         self.assertEqual([cmd[2] for cmd in commands if cmd[0] == "for-each-ref"],
-                         sorted((main, published, obsolete, dangling, active)))
+                         sorted((main, published, old_round, obsolete, dangling, active)))
         records, problems = checkpoint_store.read_all(state)
         self.assertEqual(problems, [])
         self.assertCountEqual([record.event_id for record in records], ["published", "published-again", "active"])
@@ -142,18 +150,22 @@ class StrandedCheckpointTests(StaffTestCase):
         checkout, main = self.checkout_with_origin()
         phase = self.root / "phase"
         self.git(checkout, "worktree", "add", "-b", "phase", str(phase))
-        commit = commit_repository(phase, "Local phase checkpoint", allow_empty=True)
         member = self.unit(checkout)
         repo = checkout / ".git"
-        _ = self.history("active", member.id, self.event("1", commit, 100, "phase", repo))
-        with (patch.dict(os.environ, {"WORKTREES_STATE_DIR": str(self.root / "worktree-state")}),
-              staff.supplied_snapshot(staff.StaffSnapshot((member,)))):
+        with patch.dict(os.environ, {"WORKTREES_STATE_DIR": str(self.root / "worktree-state")}):
             worktrees.write_record(worktree_records.WorktreeRecord(
                 1, str(phase), "phase", str(checkout), main, "main", member.name, ""))
+            self.git(phase, "switch", "-qc", "phase-r2")
+            commit = commit_repository(phase, "Local phase checkpoint", allow_empty=True)
+            _ = self.history("active", member.id, self.event("1", commit, 100, "phase", repo))
             state = self.root / "stall-watch"
-            self.assertEqual(self.seed(state), (0, "Created 1 checkpoint files.\n", ""))
-            self.assertEqual(checkpoint_store.read_all(state)[0],
-                             [checkpoint_store.Checkpoint(member.id, "1", commit, 100, repo, "phase")])
+            with staff.supplied_snapshot(staff.StaffSnapshot((member,))):
+                self.assertEqual(self.seed(state), (0, "Created 1 checkpoint files.\n", ""))
+                self.assertEqual(checkpoint_store.read_all(state)[0],
+                                 [checkpoint_store.Checkpoint(member.id, "1", commit, 100, repo, "phase")])
+            moved = replace(member, worktree=staff.PresentWorktree("other-machine", phase))
+            with staff.supplied_snapshot(staff.StaffSnapshot((moved,))):
+                self.assertEqual(self.seed(self.root / "moved-state"), (0, "Created 0 checkpoint files.\n", ""))
 
     def test_seed_refuses_a_worktree_path_reused_by_another_repository(self) -> None:
         checkout, _ = self.checkout_with_origin()
@@ -177,40 +189,60 @@ class StrandedCheckpointTests(StaffTestCase):
         repo = checkout / ".git"
         _ = self.history("active", "unit", self.event("1", first, 100, "first", repo),
                          self.event("2", second, 110, "second", repo))
-        self.assertEqual(self.seed(self.root / "stall-watch"),
-                         (1, "Created 0 checkpoint files.\n", f"checkpoint seed: {repo}: origin/main is unavailable\n"))
+        with staff.supplied_snapshot(staff.StaffSnapshot(())):
+            self.assertEqual(self.seed(self.root / "stall-watch"),
+                             (1, "Created 0 checkpoint files.\n", f"checkpoint seed: {repo}: origin/main is unavailable\n"))
 
-    def test_seed_fetches_relative_origin_from_the_saved_checkout(self) -> None:
+    def test_seed_leaves_all_git_refs_unchanged(self) -> None:
         checkout = self.root / "checkout"
-        metadata = self.root / "metadata"
-        metadata.mkdir()
-        repository = metadata / "storage"
+        repository = self.root / "metadata"
         origin = self.root / "origin"
-        wrong_origin = metadata / "origin"
-        for remote in (origin, wrong_origin):
-            self.git(self.root, "init", "--bare", "-qb", "main", str(remote))
+        self.git(self.root, "init", "--bare", "-qb", "main", str(origin))
         self.git(self.root, "init", "-qb", "main", "--separate-git-dir", str(repository), str(checkout))
-        _ = commit_repository(checkout, "Main", allow_empty=True)
+        main = commit_repository(checkout, "Main", allow_empty=True)
         self.git(checkout, "remote", "add", "origin", "../origin")
         self.git(checkout, "push", "origin", "main")
-        self.git(checkout, "push", str(wrong_origin), "main", "main:wrong")
+        self.git(checkout, "update-ref", "refs/remotes/origin/pr/17", main)
         self.git(checkout, "switch", "-qc", "work")
         commit = commit_repository(checkout, "Checkpoint", allow_empty=True)
-        self.git(checkout, "push", "origin", "work")
-        self.git(checkout, "update-ref", "-d", "refs/remotes/origin/work")
-        first = {**self.event("1", commit, 100, "first", repository), "working_dir": str(checkout)}
-        second = {**first, "phase_id": "2", "event_id": "second"}
-        _ = self.history("active", "unit", first, second)
-        with staff.supplied_snapshot(staff.StaffSnapshot(())):
-            self.assertEqual(self.seed(self.root / "stall-watch"), (0, "Created 2 checkpoint files.\n", ""))
+        self.git(checkout, "switch", "--detach", main)
+        other = commit_repository(checkout, "New origin main", allow_empty=True)
+        self.git(checkout, "push", str(origin), f"{other}:refs/heads/main")
+        self.git(checkout, "switch", "work")
+        refs = ["git", "-C", str(checkout), "for-each-ref", "--format=%(refname) %(objectname) %(symref)"]
+        before = subprocess.check_output(refs, timeout=TEST_HANG_GUARD_SECS)
+        member = self.unit(checkout)
+        event = {**self.event("1", commit, 100, "first", repository), "working_dir": str(checkout)}
+        _ = self.history("active", member.id, event)
+        with staff.supplied_snapshot(staff.StaffSnapshot((member,))):
+            self.assertEqual(self.seed(self.root / "stall-watch"), (0, "Created 1 checkpoint files.\n", ""))
+        self.assertEqual(subprocess.check_output(refs, timeout=TEST_HANG_GUARD_SECS), before)
 
-        shutil.rmtree(checkout)
-        with patch.object(subprocess, "run", side_effect=AssertionError("Git ran without a checkout")):
-            self.assertEqual(self.seed(self.root / "empty-state"),
-                             (1, "Created 0 checkpoint files.\n",
-                              f"checkpoint seed: {repository}: no verified checkout at {repository}\n"))
+    def test_seed_dry_run_lists_only_missing_files_without_writing(self) -> None:
+        checkout, _ = self.checkout_with_origin()
+        self.git(checkout, "switch", "-qc", "work")
+        commit = commit_repository(checkout, "Checkpoint", allow_empty=True)
+        member = self.unit(checkout)
+        repository = checkout / ".git"
+        state = self.root / "stall-watch"
+        first = self.event("1", commit, 100, "first", repository)
+        second = self.event("2", commit, 110, "second", repository)
+        _ = self.history("active", member.id, first, second)
+        first_line = f"{member.id}\t1\t{commit}\twork\n"
+        second_line = f"{member.id}\t2\t{commit}\twork\n"
+        with staff.supplied_snapshot(staff.StaffSnapshot((member,))):
+            self.assertEqual(self.seed(state, "--dry-run"),
+                             (0, "Would create 2 checkpoint files.\n" + first_line + second_line, ""))
+            self.assertFalse(state.exists())
+            self.assertTrue(checkpoint_store.save(state, checkpoint_store.from_event(member.id, first, repository)))
+            path = checkpoint_store.checkpoint_path(state, member.id, "1", commit)
+            before = path.read_bytes(), path.stat().st_mtime_ns
+            self.assertEqual(self.seed(state, "--dry-run"), (0, "Would create 1 checkpoint files.\n" + second_line, ""))
+            self.assertEqual(list(path.parent.iterdir()), [path])
+            self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
+        self.assertEqual(self.seed(state, "--invalid"), (2, "", "Usage: stranded_checkpoints.py seed [--dry-run]\n"))
 
-    def test_seed_observes_voids_and_drops_after_fetch_and_before_save(self) -> None:
+    def test_seed_reconciles_voids_and_drops_after_branch_selection(self) -> None:
         checkout, _ = self.checkout_with_origin()
         self.git(checkout, "switch", "-qc", "work")
         commit = commit_repository(checkout, "Checkpoint", allow_empty=True)
@@ -220,24 +252,17 @@ class StrandedCheckpointTests(StaffTestCase):
         second = self.event("2", commit, 100, "second", repo)
         void = {"event_type": "checkpoint_voided", "voided_event_id": "first"}
         drop = {"event_type": "phase_dropped", "phase_id": "2", "timestamp_epoch": 120}
-        fetch = stranded_checkpoints.fetch_seed_main
+        member = self.unit(checkout)
         save = checkpoint_store.save_seed
 
-        def void_during_fetch(repository: Path, git_seconds: float, fetch_seconds: float, *,
-                              saved_checkout: Path | None) -> tuple[Path, str]:
-            result = fetch(repository, git_seconds, fetch_seconds, saved_checkout=saved_checkout)
-            _ = self.history("active", "unit", first, second, void)
-            return result
-
         def drop_before_save(state: Path, records: list[checkpoint_store.Checkpoint]) -> tuple[int, list[str]]:
-            self.assertEqual([record.event_id for record in records], ["second"])
-            _ = self.history("active", "unit", first, second, void, drop)
+            self.assertCountEqual([record.event_id for record in records], ["first", "second"])
+            _ = self.history("active", member.id, first, second, void, drop)
             return save(state, records)
 
-        _ = self.history("active", "unit", first, second)
+        _ = self.history("active", member.id, first, second)
         state = self.root / "stall-watch"
-        with (staff.supplied_snapshot(staff.StaffSnapshot(())),
-              patch.object(stranded_checkpoints, "fetch_seed_main", side_effect=void_during_fetch),
+        with (staff.supplied_snapshot(staff.StaffSnapshot((member,))),
               patch.object(checkpoint_store, "save_seed", side_effect=drop_before_save)):
             self.assertEqual(self.seed(state), (0, "Created 0 checkpoint files.\n", ""))
         self.assertEqual(checkpoint_store.read_all(state), ([], []))
@@ -281,10 +306,11 @@ class StrandedCheckpointTests(StaffTestCase):
         checkout, main = self.checkout_with_origin()
         repo = checkout / ".git"
         _ = self.history("active", "unit", self.event("1", main, 100, "first", repo))
-        with patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("git", 1)) as run:
+        with (staff.supplied_snapshot(staff.StaffSnapshot(())),
+              patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("git", 1)) as run):
             status, output, errors = self.seed(self.root / "stall-watch")
         self.assertEqual((status, output), (1, "Created 0 checkpoint files.\n"))
-        self.assertIn(f"{repo}: {checkout}: Git fetch exceeded its deadline", errors)
+        self.assertIn(f"{repo}: {repo}: Git rev-parse exceeded its deadline", errors)
         self.assertGreater(cast(float, run.call_args.kwargs["timeout"]), 0)
 
     def test_seed_counts_missing_worktrees_and_reports_unreadable_history(self) -> None:
@@ -302,15 +328,13 @@ class StrandedCheckpointTests(StaffTestCase):
             self.assertEqual(self.seed(state), (1, summary, f"checkpoint seed: {broken}: incomplete history\n"))
 
     def test_seed_reports_git_read_errors(self) -> None:
-        checkout = self.root / "checkout"
-        self.git(self.root, "init", "-qb", "main", str(checkout))
-        commit = commit_repository(checkout, "Checkpoint", allow_empty=True)
-        self.git(checkout, "remote", "add", "origin", "../missing-origin")
-        _ = self.history("run", "unit", self.event("1", commit, 100, "checkpoint", checkout / ".git"))
+        repository = self.root / "broken-repository"
+        repository.mkdir()
+        _ = self.history("run", "unit", self.event("1", "1" * 40, 100, "checkpoint", repository))
         state = self.root / "stall-watch"
         with staff.supplied_snapshot(staff.StaffSnapshot(())):
             status, output, errors = self.seed(state)
         self.assertEqual((status, output), (1, "Created 0 checkpoint files.\n"))
-        self.assertIn(f"checkpoint seed: {checkout / '.git'}:", errors)
-        self.assertIn("missing-origin", errors)
+        self.assertIn(f"checkpoint seed: {repository}:", errors)
+        self.assertIn("not a git repository", errors)
         self.assertEqual(checkpoint_store.read_all(state), ([], []))
