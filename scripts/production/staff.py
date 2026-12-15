@@ -3103,17 +3103,32 @@ def _test_unit_worktrees_json(worktrees: Mapping[StaffId, PresentWorktree]) -> d
 
 
 def _retired_test_unit_worktrees(previous: StaffSnapshot, rows: Sequence[StaffRow]) -> dict[StaffId, PresentWorktree]:
+    from scripts.lib import conf
+
     if not previous.retired_test_unit_worktrees and not any(row.kind == "test_unit" for row in previous.rows):
         return {}
     enrolled = {row.id for row in rows}
     new = {row.id: PresentWorktree(row.worktree.machine, row.worktree.path)
            for row in previous.rows if row.kind == "test_unit" and row.id not in enrolled
            and not isinstance(row.worktree, WorktreeUnfilled)}
-    held = {(worktree_host(location.machine), location.path)
-            for row in rows for location in (row.worktree, row.launch_folder)
-            if isinstance(location, (PresentWorktree, RemovedWorktree, SessionLaunchFolder))}
-    return {identity: location for identity, location in {**previous.retired_test_unit_worktrees, **new}.items()
-            if identity not in enrolled and (worktree_host(location.machine), location.path) not in held}
+    retired = {identity: location for identity, location in {**previous.retired_test_unit_worktrees, **new}.items()
+               if identity not in enrolled}
+    if not retired:
+        return retired
+    held: dict[Path, set[str]] = {}
+    for row in rows:
+        for location in (row.worktree, row.launch_folder):
+            if isinstance(location, (PresentWorktree, RemovedWorktree, SessionLaunchFolder)):
+                held.setdefault(location.path, set()).add(location.machine)
+    for identity, location in list(retired.items()):
+        try:
+            reused = any(same_worktree_host(location.machine, host) for host in held.get(location.path, ()))
+        except conf.Unusable:
+            # Discard the evidence if a host lookup cannot rule out reuse.
+            reused = True
+        if reused:
+            del retired[identity]
+    return retired
 
 
 def _store(rows: list[StaffRow], pending: set[StaffId], previous: StaffSnapshot, *,

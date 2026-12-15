@@ -57,6 +57,7 @@ from scripts.lib.helper_tree_test_support import copy_helpers
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import write_registry
 from scripts.lib.unit_runs_test_support import bind_private_run_roots
+from scripts.lint.memory_test_support import write_private_build_roots
 from scripts.message import roster, session_records, sessions, session_send
 from scripts.message.sessions import SessionRecord
 from scripts.production import (
@@ -996,6 +997,14 @@ class NamedModelCommandTests(StaffTestCase):
 
 
 class RetiredTestStateTests(StaffTestCase):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        config = self.root / "prune-config"
+        _ = shutdown_fixture_configuration(config)
+        write_private_build_roots(config / "build_folders.conf", self.root / "build")
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(config)}))
+
     def test_prune_removes_folders_of_absent_test_units(self) -> None:
         with (mock.patch.dict(os.environ, {"HOME": str(self.root)}),
               mock.patch.object(shutdown, "cleanup_retired_test_state"),
@@ -1335,6 +1344,7 @@ class ShutdownRepositoryFixture(unittest.TestCase):
 
 class RetireUnitTests(ShutdownRepositoryFixture):
     def use_managed_retirement_folders(self, *, test: bool) -> Path:
+        write_private_build_roots(self.root / "build_folders.conf", self.root / "build")
         checkout = build_folders.worktree_path("claude", "alpha", "worktree")
         build = build_folders.unit_folder("claude", "alpha")
         checkout.parent.mkdir(parents=True)

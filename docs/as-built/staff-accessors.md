@@ -90,15 +90,15 @@ Stored references keep the staff id and resolve current staff facts when used.
 `is_test_kind` in `scripts/production/development_roles.py` checks the stored staff kind.
 Live rows use the legacy route.
 
+A new child takes its test status from its parent's stored kind.
+The `i1716-` prefix selects the test kind for a new producer without a parent.
+
 | File | Function | Gate |
 |---|---|---|
 | `scripts/production/update_registration.py` | `register` | Accept Codex identity for a test showrunner. Store its kind in the timer. Require `CLAUDE_CODE_SESSION_ID` for a live showrunner. |
 | `scripts/hooks/staff_start.py` | `record_hook_start` | Collect start evidence for a test producer, including on Stop. |
 | `scripts/production/staff.py` | `StaffRow.from_json`, `_resolve_owner` | Read and resolve recorded ownership for test kinds. Keep the ownership fields as unknown data on live rows. |
 | `scripts/production/staff.py` | `publish_owner` | Publish owner proof for a stored test kind. |
-
-A new child takes its test status from its parent's stored kind.
-The `i1716-` prefix selects the test kind for a new producer without a parent.
 | `scripts/production/staff.py` | `ensure`, `_ensure_row`, `admit_producer_clone`, `transfer_producer` | Use owner observations and probe for start evidence for test producers. |
 | `scripts/production/staff.py` | `ensure`, `update_current_session` | Include `--recover-committed` in the peer command only when the caller supplies an expected owner and requests recovery. |
 | `scripts/production/staff.py` | `_check_handoff_owner`, `_changed_native_session`, `_found_backends` | Use recorded proof to check handoffs, change generations, and select worker backends. Refuse a handoff with incomplete test owner proof. |
