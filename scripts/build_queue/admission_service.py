@@ -11055,7 +11055,7 @@ done
                                   wait=wire.PlacementResourceWait(status_wire.PRODUCER_RESOURCE, ask.line()))
 
     def _send_machine_ask(self, ask: wire.MachineAsk, run: wire.RunIdentity | wire.NoRun) -> None:
-        """One urgent message to the producer, outside the request; send.py keeps the once key across restarts."""
+        """One urgent message to the producer, outside the request, keyed by the episode; the persisted ask is not sent again."""
         run_words = f"run {run.pid}" if isinstance(run, wire.RunIdentity) else "a step outside a run"
         message = (f"Build queue: {ask.line()}\n"
                    + f"Command: {shlex.join(ask.command)} ({run_words}).\n"
