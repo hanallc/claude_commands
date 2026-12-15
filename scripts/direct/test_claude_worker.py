@@ -503,7 +503,7 @@ class NativeClaudeWorkerTests(StaffTestCase):
         self.assertFalse(self.fixture.backend_log.exists())
 
     def test_background_worker_uses_the_configured_role_and_account(self) -> None:
-        command = worker_command("fresh-impl", self.fixture.run_dir, self.fixture.work, self.fixture.prompt,
+        command = worker_command("i1716-live-worker", self.fixture.run_dir, self.fixture.work, self.fixture.prompt,
                                  self.root / "summary", self.root / "log", model="fable", role="impl")
         registry = Path(self.fixture.environment["CONF_DIR"]) / "models.conf"
         _ = write_registry(registry, {"direct.claude": {"impl": "opus:xhigh"}}, update=True)
@@ -523,7 +523,7 @@ class NativeClaudeWorkerTests(StaffTestCase):
         from scripts.production.staff_test_support import use_test_tree
 
         _ = use_test_tree(self.fixture.unit)
-        command = worker_command("i1716-fixture-worker", self.fixture.run_dir, self.fixture.work,
+        command = worker_command("fixture-worker", self.fixture.run_dir, self.fixture.work,
                                  self.fixture.prompt, self.root / "summary", self.root / "log", role="impl")
         environment = self.fixture.environment
         missing = subprocess.run(command, cwd=self.fixture.work, env=environment, capture_output=True,
@@ -546,6 +546,9 @@ class NativeClaudeWorkerTests(StaffTestCase):
         self.assertEqual(started["account"], str(test_account))
         self.assertEqual(started["STAFF_ID"], "")
         self.assertTrue(self.fixture.sent.exists())
+        row = staff.by_current_session(self.fixture.identity)
+        assert row is not None
+        self.assertEqual((row.kind, row.parent), ("test_worker", staff.ReportsTo(self.fixture.unit.id)))
 
     def test_existing_claude_worker_uses_its_staff_kind_for_the_account(self) -> None:
         home = Path.home()

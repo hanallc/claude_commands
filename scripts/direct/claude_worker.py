@@ -217,13 +217,12 @@ def prepare_launch(turn: ClaudeTurn, *, member: staff.StaffRow | None = None) ->
     """Read the launch configuration before assign writes its records."""
     with _environment(turn) as environment:
         try:
-            name = turn.name
             if member is None:
-                allowed = worker_admission.admit(turn.name, turn.run, reference=turn.staff_id)
-                name = allowed.name
+                allowed, kind = _admit_worker(turn)
                 if isinstance(allowed.slot, worker_admission.ExistingWorkerSlot):
                     member = allowed.slot.row
-            kind = _worker_kind(member.kind if member is not None else staff.admission_kind("worker", name))
+            else:
+                kind = _worker_kind(member.kind)
             owner: staff.StaffRow | staff.StaffId | member_launch.LaunchWithoutStaff = member_launch.LAUNCH_WITHOUT_STAFF
             if member is not None:
                 owner = member if kind == "test_worker" else member.id
@@ -233,6 +232,21 @@ def prepare_launch(turn: ClaudeTurn, *, member: staff.StaffRow | None = None) ->
             return NotDelivered(1)
         except _LaunchFailed as error:
             return NotDelivered(error.code)
+
+
+def _admit_worker(turn: ClaudeTurn) -> tuple[worker_admission.WorkerStartAllowed, member_launch.WorkerStaffKind]:
+    try:
+        record = staff.snapshot()
+    except (OSError, ValueError) as error:
+        raise worker_admission.AdmissionRefused(f"staff: {turn.name}: not opened: {error}".replace("\n", " ")) from error
+    with staff.supplied_snapshot(record):
+        allowed = worker_admission.admit(turn.name, turn.run, reference=turn.staff_id)
+    if isinstance(allowed.slot, worker_admission.ExistingWorkerSlot):
+        kind = allowed.slot.row.kind
+    else:
+        parent = record.by_id(allowed.parent)
+        kind = staff.admission_kind("worker", allowed.name, parent_kind=parent.kind if parent is not None else "unit")
+    return allowed, _worker_kind(kind)
 
 
 def _worker_kind(kind: staff.Kind) -> member_launch.WorkerStaffKind:
@@ -395,12 +409,10 @@ def open_worker(turn: ClaudeTurn, *,
         prepared = turn
         try:
             binary = _validate(turn, environment)
-            allowed = worker_admission.admit(turn.name, turn.run, reference=turn.staff_id)
+            allowed, kind = _admit_worker(turn)
             member = (session_folder.Member(str(allowed.slot.row.id), turn.name)
                       if isinstance(allowed.slot, worker_admission.ExistingWorkerSlot)
                       else NewWorkerFolderOwner.PENDING_ADMISSION)
-            kind = _worker_kind(allowed.slot.row.kind if isinstance(allowed.slot, worker_admission.ExistingWorkerSlot)
-                                else staff.admission_kind("worker", allowed.name))
             request = worker_admission.assignment_id(turn.prompt)
             register_seconds = conf.read("direct").whole("claude_worker_register_wait_secs")
 

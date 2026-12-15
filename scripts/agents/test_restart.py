@@ -2614,6 +2614,7 @@ def configure_collection():
                                unit_type=staff.UnitDetails('direct')) for key, name in data['targets'].items())
     record = staff.StaffSnapshot(rows)
     pending = Event()
+    second_stop_saved = Event()
     release = Event()
     launched = []
     save = shutdown_record.remove_started
@@ -2632,6 +2633,8 @@ def configure_collection():
                 hold_task()
             if row.id == rows[2].id:
                 raise RuntimeError('A new stop began after the signal')
+        if step == 'record save' and row.id == rows[1].id:
+            second_stop_saved.set()
         return True
 
     def start_row(row, *args, **kwargs):
@@ -2671,6 +2674,9 @@ def configure_collection():
             if futures and not release.is_set():
                 try:
                     pending.wait()
+                    if step == 'record save':
+                        # The first resume can reach its save before the second stop saves its row.
+                        second_stop_saved.wait()
                     selected = futures[1 if step == 'stop' else 0]
                     if not selected.running():
                         raise RuntimeError('The selected task did not remain in progress')

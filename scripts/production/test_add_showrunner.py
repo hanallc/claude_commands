@@ -26,6 +26,7 @@ from uuid import UUID, uuid4
 
 
 from scripts.accounts import accounts, role_map, worker_names
+from scripts.accounts.test_role_map import set_fixture_test_route
 from scripts.agents import member_launch, pane_record, worker_lifecycle
 from scripts.production import add_showrunner
 from scripts.production.production_doc import ProductionDocument, read_new_production, read_production
@@ -123,6 +124,9 @@ class NativeClaudeShowrunnerTests(StaffTestCase):
 
 class AddShowrunnerTests(AddShowrunnerFixture):
     def test_a_named_codex_child_uses_its_native_home_and_profile(self) -> None:
+        from scripts.production.staff_test_support import use_test_tree
+
+        _ = use_test_tree(staff.showrunner_owner("top"))
         cases: tuple[tuple[str, herdr.PromptNotSubmitted | None, list[bool]], ...] = (
             ("ready", None, [True]),
             ("untyped", herdr.PromptNotSubmitted("fixture pane never became ready", state="not_sent"), [True, True]),
@@ -135,7 +139,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
 
     def check_named_codex_child(self, case: str, first_outcome: herdr.PromptNotSubmitted | None,
                                 attempts: list[bool]) -> None:
-        name = f"i1716-00e4a339-5-child-{case}"
+        name = f"test-child-{case}"
         native = fixture_runtime_id(name)
         doc = self.doc(name)
         home = Path(self.env["HOME"])
@@ -933,6 +937,65 @@ class AddShowrunnerTests(AddShowrunnerFixture):
             self.assertNotIn("--session-id", arguments)
             self.assertIsNotNone(opening.before_prompt)
         self.assertEqual(self.parent_of("kid"), "")
+
+    def test_new_claude_test_showrunner_starts_on_the_test_account(self) -> None:
+        from scripts.production.staff_test_support import use_test_tree
+
+        _ = use_test_tree(staff.showrunner_owner("top"))
+        test_home = self.named_account()
+        _ = self.configure_groups()
+        set_fixture_test_route(Path(self.env["HOME"]), claude="claude3")
+        name = "launch-showrunner"
+        session = fixture_runtime_id(name)
+        self.starts(session, registers=name)
+        result = self.run_command(name)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("CLAUDE_CONFIG_DIR=" + str(test_home), self.opened())
+        owner = staff.initial_snapshot().by_current_session(session)
+        assert owner is not None
+        self.assertEqual(owner.kind, "test_showrunner")
+        self.assertEqual(owner.parent, staff.ReportsTo(staff.showrunner_owner("top").id))
+
+    def test_test_producer_starts_plain_name_root_showrunner_on_test_route(self) -> None:
+        producer = fixture_member("test_producer", name="i1716-root-producer")
+        self.env["CODEX_THREAD_ID"] = producer.current_session
+        test_home = self.named_account()
+        _ = self.configure_groups()
+        set_fixture_test_route(Path(self.env["HOME"]), claude="claude3")
+        name = "root-pilot"
+        session = fixture_runtime_id(name)
+        self.starts(session, registers=name)
+
+        result = self.run_command(name)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("CLAUDE_CONFIG_DIR=" + str(test_home), self.opened())
+        owner = staff.initial_snapshot().by_current_session(session)
+        assert owner is not None
+        self.assertEqual((owner.kind, owner.parent), ("test_showrunner", staff.StaffRoot()))
+        self.assertEqual(self.sent_to(), [])
+
+    def test_live_producer_cannot_start_a_root_showrunner(self) -> None:
+        producer = fixture_member("producer", name="live-root-producer")
+        self.env["CODEX_THREAD_ID"] = producer.current_session
+        name = "i1716-live-root"
+        document = self.doc(name)
+        self.trust(self.root)
+        trust = self.root / "claude.json"
+        staff_before = self.staff.staff_file.read_bytes()
+        trust_before = trust.read_bytes()
+        receipts = Path(self.env["SHOWRUNNER_STATE_DIR"])
+        receipts_before = sorted(receipts.rglob("add_showrunner.json"))
+
+        result = self.run_command(name)
+
+        self.refused(result, f"this session runs no production, so it has nothing to attach {name} to")
+        self.assertIn("Run this command from a showrunner or test producer session.", result.stderr)
+        self.assertIn(f"`/showrunner:produce {document}`", result.stderr)
+        self.assertEqual(self.staff.staff_file.read_bytes(), staff_before)
+        self.assertEqual(trust.read_bytes(), trust_before)
+        self.assertEqual(sorted(receipts.rglob("add_showrunner.json")), receipts_before)
+        self.assertEqual(self.sent_to(), [])
 
     def test_new_showrunner_reads_stored_showrunners_account_despite_better_unit_reading(self) -> None:
         directory = self.named_account()

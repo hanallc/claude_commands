@@ -1197,9 +1197,10 @@ def main(argv: list[str] | None = None) -> int:
         return recover_director_groups(staff.StaffId(arguments[1]))
     if arguments == ["_scan-director-groups"]:
         return scan_director_group_recovery()
-    if len(arguments) == 3 and arguments[0] == "_pilot-intent-active":
+    if len(arguments) in (2, 3) and arguments[0] == "_pilot-intent-active":
         try:
-            _, key, value = arguments
+            _, key, *profile = arguments
+            value = profile[0] if profile else ""
             record = staff.initial_snapshot()
             if record.completeness is not staff.StaffCompleteness.COMPLETE:
                 raise ValueError("the staff record is incomplete")
