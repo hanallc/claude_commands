@@ -1455,6 +1455,9 @@ An unstaffed session requires an explicit native id and an explicit unit name.
     `SentCommit` retains the checkpoint's `timestamp_epoch`, or `CheckpointTimeUnrecorded` when the event has no time.
     A checkpoint outside the line uses `Checkpoint <9 hash characters> at <time>; not in <production>'s merge line`.
     Without a production name, the text ends with `not in the merge line`.
+    Each local checkpoint file with a report time supplies one row for its unit and phase.
+    The row shows the checkpoint hash, checkpoint time, and report time.
+    The board reads the files without changing them.
     A finished phase counts as merged through checkpoint ancestry, a successful result for its unit and phase, or a matching merge subject.
     A finished phase also counts as merged when main has a non-merge commit with the same author time and subject as its checkpoint.
     The board reads main's non-merge commits once per render and caches each unresolved checkpoint's identity check.
@@ -1579,6 +1582,78 @@ A unit uses its Unit value or its current session name.
 `named_unit` (`scratch-test`, `eta-request`) refuses a retired unit as `unknown unit <name>`.
 
 ### Status and stall watch
+
+A checkpoint command writes the run history event first.
+On natedev it then saves one local JSON file per unit ID, phase, and commit in the stall-watch state directory.
+The command reads the unit ID and checkout path from local run data.
+It writes one diagnostic on stderr if the file write fails.
+A failed file write leaves the history event in place and the checkpoint command succeeds.
+When an older event lacks a repository path, the recorder resolves it from the saved worktree.
+On natedev, `void-checkpoint` restores the latest valid event for the same unit, phase, and commit.
+It excludes events at or before the latest phase drop.
+It removes the file when no valid event remains.
+If the earlier history is unreadable, it removes the voided file and prints a diagnostic.
+Run the seed command after the history becomes readable to restore proven checkpoints.
+`drop-phase` removes local checkpoint files for the phase that are no newer than the drop.
+
+Showrunner registration can install stall-watch on natedev and the Mac.
+Only natedev runs the checkpoint check, using its local files and merge line.
+The checkpoint watcher is off on the Mac.
+Mac checkpoint commands write the history event and skip the local checkpoint file.
+Mac checkpoints get no stranded notice.
+The natedev board can show Mac checkpoint history through its usual sources.
+It shows no Mac report time from the checkpoint watcher.
+The child process starts after pane alerts and RCA reminders.
+It has a separate deadline that leaves time before the notifier watchdog.
+It limits the time for each repository check and resumes after the last attempt on the next tick.
+A checkpoint must exceed `stall_minutes` at two consecutive ticks before it needs a fetch.
+The watcher follows the local move journal to resolve the repository path.
+The watcher checks the merge line before it fetches.
+It skips the checkpoint check if it cannot read the merge line.
+It fetches `origin/main` once per repository for eligible checkpoints outside the merge line.
+It removes a file when its commit is on `origin/main`.
+A reported file can close when the local tracking ref shows its commit on `origin/main`.
+A reported file does not cause a fetch.
+Main ancestry proves closure without a queue ancestry check.
+
+The watcher reads the merge line and active bump claims before it fetches main.
+An active land without a verified destination prints a diagnostic and defers checkpoint notices and closures for that tick.
+The watcher checks exact hashes before it opens destination documents.
+The destination identifies the repository for each merge row.
+The watcher can check ancestry in the destination checkout when the checkpoint repository lacks a tip.
+Each malformed row keeps its error and readable hashes.
+The watcher tries each destination checkout lookup once per tick.
+When a row has no verified repository scope, the tick sends no notices and closes no files.
+An unreadable batch for a known repository defers its notices.
+A failed file, Git, or queue read defers checks that need that evidence.
+An unreadable checkpoint file does not stop checks for other files.
+
+A checkpoint outside main and the merge line can get one notice.
+The watcher groups checkpoints by their unit's current showrunner.
+For a retired unit or a unit without a showrunner, it sends the notice to each showrunner that matches the repository.
+If the watcher finds no match, it prints a diagnostic.
+The board lists local checkpoints without a unit showrunner and shows their report status.
+It sends one group per showrunner per tick.
+The watcher rotates the first showrunner and bounds each attempt with the configured Send timeout.
+The existing `director_batch_bytes` limit sets the message size.
+When the full list exceeds the limit, the message names the first checkpoint and counts the rest.
+The watcher saves the report time after Send confirms delivery or durable handoff for each recipient.
+After a timeout or an unconfirmed result, the next tick checks main and the merge line before retrying.
+The Send key uses the sorted checkpoint file names.
+For a shared checkpoint, the key also uses the recipient's staff ID.
+A retry of the same group uses the same key and can recover durable acceptance.
+
+Run the seed command on natedev to recover files from its local histories.
+
+```sh
+~/.claude/scripts/lib/py ~/.claude/scripts/production/stranded_checkpoints.py seed
+```
+
+The command reads local run histories and creates missing checkpoint files.
+It excludes voided checkpoints and checkpoints at or before a phase drop.
+It preserves existing files and their report times.
+The seed prints the number of files it creates.
+The watcher closes the files when their commits reach main.
 
 The stall watch reads each live showrunner pane from the shared pane scan, including panes for wrapped productions.
 It checks the screen for a permission prompt and uses the same notice delay and phone alert grace as for a unit.
