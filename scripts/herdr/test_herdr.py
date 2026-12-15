@@ -46,7 +46,7 @@ from scripts.herdr.fake_herdr import CommandResponse
 from scripts.lib.agent_scope import agent_memory_properties, agents_slice
 from scripts.lib.agent_scope_test_support import fake_current_scope, run_scope_preamble, split_scope_preamble
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib import installed_tools, models_registry, operation_deadline, session_folder, transcripts
+from scripts.lib import agent_scope, installed_tools, models_registry, nix_env, operation_deadline, session_folder, transcripts
 from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.shell_test_support import fixture_zsh_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -3823,6 +3823,78 @@ class LaunchDestinationTests(StaffTestCase):
         })))
         _ = self.enterContext(patch.object(herdr, "_PLATFORM", "linux"))
         _ = self.enterContext(patch.object(herdr, "_startup_processes", return_value=herdr.PaneAtShell()))
+
+    def test_restart_runs_both_agents_in_a_fresh_scope_in_the_saved_terminal(self) -> None:
+        client = herdr.Herdr("fixture")
+        identity = fixture_runtime_id("scoped-restart")
+        reason = "Memory is high. A reason can contain 'quotes' and $text."
+        place = herdr.ScopedRestartPane.for_agent("w1:p2", "saved", identity, reason)
+        prepared = herdr.PreparedAgentEnvironment(self.root, {})
+        start_time = 1.0
+        for kind, selector in (("claude", "--resume"), ("codex", "resume")):
+            agent = {"agent": kind, "agent_status": "idle", "terminal_id": place.terminal, "pane_id": place.pane}
+            row: herdr.PaneIdentity = {"pane_id": place.pane, "terminal_id": place.terminal,
+                                       "workspace_id": "w1", "label": "fixture", "session_id": identity}
+            pane_commands: list[str] = []
+
+            def run(*arguments: str) -> str:
+                if arguments[:3] == ("pane", "run", place.pane):
+                    pane_commands.append(arguments[3])
+                    if len(pane_commands) == 1:
+                        run_scope_preamble(arguments[3])
+                return ""
+
+            with (self.subTest(kind=kind),
+                  fake_current_scope(self.root / kind, "saved.scope") as updates,
+                  patch.object(time, "monotonic", side_effect=lambda: start_time),
+                  patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
+                  patch.object(herdr, "trust_claude_launch"),
+                  patch.object(nix_env, "caller_claude_program", return_value="/fixture/claude"),
+                  patch.object(client, "result", return_value={"agent": agent}),
+                  patch.object(client, "pane_row", return_value=row),
+                  patch.object(client, "run", side_effect=run),
+                  patch.object(herdr, "check_target", return_value=True),
+                  patch.object(client, "run_in_pane", wraps=client.run_in_pane) as shell,
+                  patch.object(client, "start_command") as ordinary,
+                  patch.object(client, "open_tab") as open_tab,
+                  patch.object(client, "composer", return_value=herdr.ComposerInput("")),
+                  patch.object(client, "check_command_target") as target,
+                  patch.object(client, "codex_launch", return_value={"name": "idle"}),
+                  patch.object(pane_launch, "write")):
+                started = herdr.launch_prepared_agent(client.session, place, prepared, kind, [selector, identity],
+                    herdr.NoOpeningPrompt(), 1000, agent="idle", client=client)
+                self.assertIsInstance(started.outcome, herdr.PromptSubmissionNotRequired)
+                self.assertEqual(started.pane, place.pane)
+                ordinary.assert_not_called()
+                open_tab.assert_not_called()
+                target.assert_called_once_with(place.pane, place.terminal, target=identity, codex=kind == "codex")
+                self.assertEqual(shell.call_count, 2)
+                properties = agent_memory_properties(runtime=True)
+                self.assertEqual(updates.read_text().splitlines(),
+                                 [" ".join(["--user", "set-property", "--runtime", "saved.scope", *properties])])
+                invocation = shell.call_args
+                self.assertEqual(invocation.args[0], place.pane)
+                self.assertEqual(invocation.kwargs["terminal"], place.terminal)
+                command = cast(list[str], invocation.args[1])
+                self.assertEqual(command[4], f"Restarting this session. {reason}")
+                helper = Path(agent_scope.__file__).resolve()
+                self.assertEqual(command[5:9], [str(helper.with_name("py")), str(helper), "run", "--"])
+                arguments = command[9:]
+                self.assertEqual(arguments[-2:], [selector, identity])
+                if kind == "codex":
+                    self.assertIn("--no-daemon", arguments)
+                self.assertEqual(len(pane_commands), 2)
+                self.assertIn(shlex.join(command), pane_commands[1])
+                with (patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)),
+                      patch.object(os, "execvp") as exec_scope):
+                    _ = agent_scope.main(command[7:])
+                scoped = cast(list[str], exec_scope.call_args.args[1])
+                separator = scoped.index("--")
+                scope = scoped[:separator]
+                self.assertIn("--scope", scope)
+                for setting in (*properties, "OOMPolicy=continue"):
+                    self.assertIn(f"--property={setting}", scope)
+                self.assertEqual(scoped[separator + 1:], arguments)
 
     def test_agent_launches_update_only_the_destination_scope(self) -> None:
         reused = herdr.ExistingPane("target", "terminal")

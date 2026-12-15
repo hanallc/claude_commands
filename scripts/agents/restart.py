@@ -23,7 +23,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from contextvars import ContextVar, copy_context
 from threading import Event, Lock
 from dataclasses import dataclass, field, replace
-from enum import Enum
+from enum import Enum, IntEnum
 from functools import partial
 from datetime import datetime, timezone
 from pathlib import Path
@@ -42,11 +42,11 @@ from scripts.lib.atomic_file import create_text_atomic
 from scripts.lib.script_envelope import script_prompt
 from scripts.lib.transcripts import codex_transcript_homes, open_transcript, transcript_paths
 from scripts.agents import code_mode, member_account, member_launch, shutdown_failures, shutdown_record, pane_record
-from scripts.agents.stop_results import StopResult, Stopped, NotRunning, StopFailed, shutdown_state_root
+from scripts.agents.stop_results import StopResult, Stopped, NotRunning, StopFailed, IdleRestartBusy, shutdown_state_root
 from scripts.herdr import pane_launch
 from scripts.direct import phase_reservation
 from scripts.whoami import agent_accounts
-from scripts.whoami.account import UnknownAccountName, named_account_environment
+from scripts.whoami.account import UnknownAccountName, UnreadableAccount, named_account_environment
 
 if TYPE_CHECKING:
     from scripts.herdr.worker_panes import AllWorkers, SelectedWorkerRows as WorkerRowSelection
@@ -627,6 +627,31 @@ class RestartDisposition(Enum):
 class RestartSuccessReport(Enum):
     START_ROW = "start_row prints the success line"
     CALLER = "the caller prints the success line"
+
+
+class RegularRestart(Enum):
+    CURRENT = "start after the regular stop pass"
+
+
+@dataclass(frozen=True)
+class IdleAgentRestart:
+    source: herdr.IdleRestartSource
+    destination: herdr.ScopedRestartPane
+    foreground: herdr.ForegroundLaunch
+    operation: shutdown_record.RestartActivity
+
+    def stop(self, member: staff.StaffId) -> None:
+        operation_deadline.check()
+        previous = str(member) in shutdown_record.read()
+        shutdown_record.update(started=[], pending=[member])
+        result = stop_resume.stop(self.source.identity, self.source.kind, idle_restart=self.source)
+        if isinstance(result, IdleRestartBusy):
+            if not previous:
+                shutdown_record.remove_started([member])
+            raise herdr.IdleRestartBecameBusy(result.reason)
+        if not isinstance(result, Stopped):
+            raise OSError(result.reason if isinstance(result, StopFailed) else "The source exited before the stop")
+        self.operation.claim_rows([member])
 
 
 class PendingTakeoverMode(Enum):
@@ -1421,8 +1446,8 @@ class MemberLifecycle(Protocol):
     def detach(self, arguments: list[str], task: str, *, program: Path, log: Path | None = None,
                log_fd: int | None = None) -> Path: ...
     def notify_ready(self, ready_fd: int | None, *, systemd: bool) -> None: ...
-    def stop(self, session: str, *, deadline: float,
-             codex: herdr.CodexConversations | None = None) -> StopResult: ...
+    def stop(self, session: str, kind: str = "", *, deadline: float = math.inf,
+             codex: herdr.CodexConversations | None = None, idle_restart: herdr.IdleRestartSource = ...) -> StopResult: ...
     def stop_unit_workers(self, unit: staff.StaffId, record: staff.StaffSnapshot, *,
                           codex: herdr.CodexConversations | None = None,
                           keep_running: frozenset[staff.StaffId] = ...,
@@ -1859,7 +1884,8 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
               success_report: RestartSuccessReport = RestartSuccessReport.START_ROW,
               configuration: models_registry.LaunchModelConfiguration | None = None,
               source_switch: code_mode.CodeModeSwitch | code_mode.ResumeConversation = code_mode.ResumeConversation.CURRENT,
-              takeover_mode: PendingTakeoverMode = PendingTakeoverMode.STANDARD) -> str:
+              takeover_mode: PendingTakeoverMode = PendingTakeoverMode.STANDARD,
+              idle_restart: IdleAgentRestart | RegularRestart = RegularRestart.CURRENT) -> str:
     paused_restart = isinstance(opening, PausedRestartNotice)
     restore_workers = (partial(_restore_workers, reports=resume_checks.worker_restores)
                        if isinstance(resume_checks, DirectorResumeChecks) else _restore_workers)
@@ -1899,10 +1925,13 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
         return result
 
     with operation_deadline.within(deadline):
-        live = (herdr.read_conversation(str(row.current_session)) if observed is None else
+        live = (idle_restart if isinstance(idle_restart, IdleAgentRestart) else
+                herdr.read_conversation(str(row.current_session)) if observed is None else
                 herdr.read_conversation(str(row.current_session), codex=observed.codex))
         pending = stop_resume.pending_director_opening(row)
         if isinstance(pending, code_mode.PendingDirectorOpening):
+            if isinstance(idle_restart, IdleAgentRestart):
+                raise OSError("The session has a pending takeover")
             pending_live = live if pending.session == row.current_session else herdr.read_conversation(pending.session, "claude")
             if isinstance(live, herdr.UnknownConversation) or isinstance(pending_live, herdr.UnknownConversation):
                 unknown = pending_live if isinstance(pending_live, herdr.UnknownConversation) else live
@@ -1932,10 +1961,13 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
             return ""
         if isinstance(live, herdr.UnknownConversation):
             herdr.conversation_note(live)
-        if base_kind(row.kind) == "worker":
+        if base_kind(row.kind) == "worker" and not isinstance(idle_restart, IdleAgentRestart):
             return restore_workers(row, record, observed=observed, target_account=target_account)
-        machine, folder = shutdown_record.launch_folder(row, record, resolver=resolver)
         from scripts.agents import remote
+        if isinstance(idle_restart, IdleAgentRestart):
+            machine, folder = remote.local_machine(), Path(idle_restart.foreground.cwd)
+        else:
+            machine, folder = shutdown_record.launch_folder(row, record, resolver=resolver)
         if machine != remote.local_machine():
             raise ValueError(f"{row.name}: session is on {machine}")
         from scripts.agents.launch_names import LaunchNames
@@ -1943,9 +1975,14 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
         names = LaunchNames(record)
         publication = pane_record.publication_for_session(str(row.current_session), record=record)
         original = publication.entry if publication is not None else None
+        if isinstance(idle_restart, IdleAgentRestart):
+            foreground = idle_restart.foreground
+            original = pane_record.launch(idle_restart.source.pane, row.current_session, foreground.cwd,
+                foreground.process.environment, foreground.arguments, kind=idle_restart.source.kind)
         projected = names.resume(original) if original is not None else None
         switch = source_switch
-        if isinstance(pending, code_mode.DirectorOpeningDelivery) and isinstance(switch, code_mode.ResumeConversation):
+        if (isinstance(pending, code_mode.DirectorOpeningDelivery) and isinstance(switch, code_mode.ResumeConversation)
+                and not isinstance(idle_restart, IdleAgentRestart)):
             home = pane_launch.config_home(projected, record=record) if projected is not None else row.home
             reading = code_mode.switch_for(row, home)
             if isinstance(reading, code_mode.TranscriptUnavailable):
@@ -1974,12 +2011,15 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                 if role != "session":
                     arguments = [*arguments, *models_registry.compact_window_arguments(
                         role, member=row, record=record, session_id=row.current_session, configuration=configuration)]
-        if kind == "claude" and isinstance(switch, code_mode.ResumeConversation) and isinstance(pending, code_mode.DirectorOpeningDelivery):
+        if (kind == "claude" and isinstance(switch, code_mode.ResumeConversation)
+                and isinstance(pending, code_mode.DirectorOpeningDelivery) and not isinstance(idle_restart, IdleAgentRestart)):
             _place_conversation(row, Path(folder))
         mode = (row.code_mode if isinstance(switch, code_mode.CodeModeSwitch) or isinstance(pending, code_mode.PendingDirectorOpening)
                 else staff.CodeMode() if environment.get(code_mode.CODE_MODE_ENV) == "1" else staff.NoCodeMode())
         if row.kind == "session":
             configured = member_launch.LaunchWithoutStaff()
+        elif isinstance(idle_restart, IdleAgentRestart) and base_kind(row.kind) == "worker":
+            configured = member_launch.configured_launch(row.id, worker_family=idle_restart.source.kind)
         elif test_role and configuration is not None:
             configured = member_launch.configured_launch(row.id, configuration=configuration)
         else:
@@ -2005,6 +2045,24 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                 environment.update(configuration_environment)
         if projected is not None:
             environment = {**names.environment(projected), **environment}
+        launch_name = row.name
+        if isinstance(idle_restart, IdleAgentRestart) and base_kind(row.kind) == "worker":
+            from scripts.astra.design_roles import PRIVATE_DESIGN_ROOT_ENV
+            from scripts.herdr import worker_panes
+
+            parent = record.parent_of(row)
+            if parent is None:
+                raise OSError("The worker has no director")
+            launch_name = worker_panes.agent_name(parent, row.name)
+            source_environment = idle_restart.foreground.process.environment
+            for key in ("HOME", "UNIT_TEAM_ROLE", "UNIT_RUN_DIR", "DESIGN_ROLES_STATE", PRIVATE_DESIGN_ROOT_ENV,
+                        worker_panes.DESIGN_ID_ENV, worker_panes.DESIGN_ROLE_ENV, worker_panes.DESIGN_GENERATION_ENV):
+                if key in source_environment:
+                    environment[key] = source_environment[key]
+            if kind == "claude":
+                arguments = ["--resume", row.current_session,
+                             *code_mode.fresh_arguments(idle_restart.foreground.arguments[1:]),
+                             *code_mode.launch_form(mode, row.name, remote_control=bool(projected and projected["remote_control"]))]
         remove = herdr.NO_ENVIRONMENT_REMOVALS
         if isinstance(implicit, pane_launch.ImplicitClaudeHome):
             environment = implicit.environment(environment)
@@ -2018,13 +2076,20 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
         reuse_deadline = time.monotonic() + operation_deadline.remaining(start_seconds)
         workspace = herdr.row_workspace(row, record, row.name)
         caller_pane = os.environ.get("HERDR_PANE_ID", "") if isinstance(switch, code_mode.CodeModeSwitch) else ""
-        if base_kind(row.kind) == "producer":
+        if isinstance(idle_restart, IdleAgentRestart):
+            destination = idle_restart.destination
+        elif base_kind(row.kind) == "producer":
             destination = client.producer_row_tab(str(row.id), row.name, workspace, record=record)
         elif caller_pane and original is not None and original["pane_id"] == caller_pane:
             destination = herdr.NewTab(workspace, row.name)
         else:
             destination = client.saved_row_tab(str(row.id), row.name, workspace)
         selected_home = selected.dir if isinstance(selected, accounts.NamedAccount) else selected.home
+        if isinstance(idle_restart, IdleAgentRestart):
+            source_home = process_account_home(idle_restart.foreground.process.environment,
+                                               "CLAUDE_CONFIG_DIR" if kind == "claude" else "CODEX_HOME", kind)
+            if selected_home.resolve() != source_home.resolve():
+                raise ValueError("The configured account differs from the running account")
         if isinstance(switch, code_mode.CodeModeSwitch):
             if kind != "claude":
                 raise ValueError(f"{row.name}: the Code Mode takeover requires Claude")
@@ -2066,53 +2131,55 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
         source_pane: pane_launch.ResumeSourcePane | pane_launch.ResumeSourceAbsent = pane_launch.ResumeSourceAbsent.CURRENT
         exiting_source: RetainedRestartPane | pane_launch.ResumeSourceAbsent = pane_launch.ResumeSourceAbsent.CURRENT
         source_client = client
-        try:
-            if publication is not None and publication.path != pane_record.record_path(client.session):
-                source_client = herdr.Herdr(publication.path.stem)
-            entries = ({original["pane_id"]: original} if original is not None else {})
-            locations = [dict(pane) for pane in source_client.panes()]
-            evidence = pane_launch.NativePaneEvidence(locations, source_client.scan_row_panes(record, locations))
-            panes = pane_launch.reference_panes(pane_launch.StaffLaunchReference(row.id), record, source_client,
-                                                entries, evidence=evidence)
-            if not panes and publication is not None and original is not None:
-                retained = next((pane for pane in locations if pane["pane_id"] == original["pane_id"]
-                                 and any(unknown.pane == pane["pane_id"] for unknown in evidence.scan.unknown)), None)
-                if retained is not None:
-                    exiting_source = RetainedRestartPane(row, publication, source_client, str(retained.get("terminal_id", "")))
-                    state = exiting_source.state()
-                    while state is RetainedPaneState.EXITING:
-                        remaining = reuse_deadline - time.monotonic()
-                        if remaining <= 0:
-                            break
-                        time.sleep(operation_deadline.remaining(min(0.1, remaining)))
+        if not isinstance(idle_restart, IdleAgentRestart):
+            try:
+                if publication is not None and publication.path != pane_record.record_path(client.session):
+                    source_client = herdr.Herdr(publication.path.stem)
+                entries = ({original["pane_id"]: original} if original is not None else {})
+                locations = [dict(pane) for pane in source_client.panes()]
+                evidence = pane_launch.NativePaneEvidence(locations, source_client.scan_row_panes(record, locations))
+                panes = pane_launch.reference_panes(pane_launch.StaffLaunchReference(row.id), record, source_client,
+                                                    entries, evidence=evidence)
+                if not panes and publication is not None and original is not None:
+                    retained = next((pane for pane in locations if pane["pane_id"] == original["pane_id"]
+                                     and any(unknown.pane == pane["pane_id"] for unknown in evidence.scan.unknown)), None)
+                    if retained is not None:
+                        exiting_source = RetainedRestartPane(row, publication, source_client, str(retained.get("terminal_id", "")))
                         state = exiting_source.state()
+                        while state is RetainedPaneState.EXITING:
+                            remaining = reuse_deadline - time.monotonic()
+                            if remaining <= 0:
+                                break
+                            time.sleep(operation_deadline.remaining(min(0.1, remaining)))
+                            state = exiting_source.state()
+                        source_pane = pane_launch.ResumeSourcePane(original["pane_id"])
+                        if state is RetainedPaneState.SHELL:
+                            panes = [retained]
+                            if base_kind(row.kind) == "producer" and source_client.session == client.session:
+                                target = client.producer_row_tab(str(row.id), row.name, workspace, record=record)
+                        elif state is RetainedPaneState.FOREIGN:
+                            source_pane = pane_launch.ResumeSourceAbsent.OTHER_OWNER
+                if len(panes) > 1:
+                    _anomaly(row, "duplicate panes retained")
+                elif panes:
+                    pane = panes[0]
+                    source_pane = pane_launch.ResumeSourcePane(str(pane["pane_id"]))
+                    if (base_kind(row.kind) != "producer" and source_client.session == client.session
+                            and str(pane["pane_id"]) != caller_pane
+                            and pane.get("terminal_id")
+                            and (pane in evidence.scan.found.get(row.id, ())
+                                 or isinstance(client.pane_activity(str(pane["pane_id"])), herdr.PaneAtShell))):
+                        target = herdr.ExistingPane(str(pane["pane_id"]), str(pane["terminal_id"]))
+                elif original is not None and not any(pane["pane_id"] == original["pane_id"] for pane in locations):
                     source_pane = pane_launch.ResumeSourcePane(original["pane_id"])
-                    if state is RetainedPaneState.SHELL:
-                        panes = [retained]
-                        if base_kind(row.kind) == "producer" and source_client.session == client.session:
-                            target = client.producer_row_tab(str(row.id), row.name, workspace, record=record)
-                    elif state is RetainedPaneState.FOREIGN:
-                        source_pane = pane_launch.ResumeSourceAbsent.OTHER_OWNER
-            if len(panes) > 1:
-                _anomaly(row, "duplicate panes retained")
-            elif panes:
-                pane = panes[0]
-                source_pane = pane_launch.ResumeSourcePane(str(pane["pane_id"]))
-                if (base_kind(row.kind) != "producer" and source_client.session == client.session
-                        and str(pane["pane_id"]) != caller_pane
-                        and pane.get("terminal_id")
-                        and (pane in evidence.scan.found.get(row.id, ())
-                             or isinstance(client.pane_activity(str(pane["pane_id"])), herdr.PaneAtShell))):
-                    target = herdr.ExistingPane(str(pane["pane_id"]), str(pane["terminal_id"]))
-            elif original is not None and not any(pane["pane_id"] == original["pane_id"] for pane in locations):
-                source_pane = pane_launch.ResumeSourcePane(original["pane_id"])
-            elif original is not None and any(pane["pane_id"] == original["pane_id"]
-                    for owner_id, matches in evidence.scan.found.items() if owner_id != row.id for pane in matches):
-                source_pane = pane_launch.ResumeSourceAbsent.OTHER_OWNER
-        except (OSError, ValueError, herdr_types.HerdrFailure) as error:
-            _anomaly(row, error)
+                elif original is not None and any(pane["pane_id"] == original["pane_id"]
+                        for owner_id, matches in evidence.scan.found.items() if owner_id != row.id for pane in matches):
+                    source_pane = pane_launch.ResumeSourceAbsent.OTHER_OWNER
+            except (OSError, ValueError, herdr_types.HerdrFailure) as error:
+                _anomaly(row, error)
         # Read liveness again immediately before the launch.
-        current = (herdr.read_conversation(str(row.current_session), kind) if observed is None else
+        current = (live if isinstance(idle_restart, IdleAgentRestart) else
+                   herdr.read_conversation(str(row.current_session), kind) if observed is None else
                    herdr.read_conversation(str(row.current_session), kind, codex=observed.codex))
         if isinstance(current, herdr.LiveConversation):
             if current.pids:
@@ -2145,7 +2212,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
             if kind == "claude":
                 opening = opening.prepare_for_launch(since)
             if (not paused_restart and base_kind(row.kind) in ("unit", "showrunner")
-                    and isinstance(resume_checks, DirectorResumeChecks)):
+                    and (isinstance(resume_checks, DirectorResumeChecks) or isinstance(idle_restart, IdleAgentRestart))):
                 reader = (cast(herdr.TranscriptCursor, opening.cursor) if kind == "claude" else
                           CodexResumeTranscript(transcript, since))
                 if isinstance(reader, CodexResumeTranscript):
@@ -2162,6 +2229,15 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                         return before_prompt(actual)
 
                     opening = replace(opening, before_prompt=native_transcript)
+        if isinstance(idle_restart, IdleAgentRestart):
+            if (kind != idle_restart.source.kind or member_launch.session_reference(kind, arguments) != row.current_session
+                    or isinstance(configured, member_launch.ConfiguredLaunch) and configured.account.tool != kind):
+                raise ValueError("The launch does not resume the source conversation")
+            stop_resume.check_group_resume_owner()
+            idle_restart.stop(row.id)
+            current = herdr.read_conversation(str(row.current_session), kind)
+            if not isinstance(current, herdr.StoppedConversation):
+                raise OSError(current.reason if isinstance(current, herdr.UnknownConversation) else "The source still runs")
         with (pane_launch.producer_launch_request(expectation) if expectation is not None else nullcontext()):
             launch_seconds = (max(start_seconds, settings.number("opening_prompt_seconds"))
                               if kind == "claude" and isinstance(opening, herdr.OpeningPrompt) else start_seconds)
@@ -2173,6 +2249,8 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
             lookup: AgentLookupArguments = {"agent": row.name}
             if isinstance(switch, code_mode.CodeModeSwitch):
                 lookup = {"agent": row.current_session, "agent_name": row.name}
+            elif isinstance(idle_restart, IdleAgentRestart):
+                lookup = {"agent": row.id, "agent_name": launch_name}
             elif kind == "codex" and isinstance(resume_checks, DirectorResumeChecks):
                 lookup["retain_start"] = True
             try:
@@ -2199,7 +2277,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                         adoption_deadline = adoption_started + operation_deadline.remaining(launch_seconds)
                         outcome = client.adopt_restart(result.pane, result.outcome, str(row.current_session), kind,
                             opening if kind == "claude" else NO_RESTART_MESSAGE, launched_at, adoption_deadline,
-                            name=row.name)
+                            name=launch_name)
                         result = replace(result, outcome=outcome)
                     except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
                         raise RestartReadinessUnconfirmed(f"Last readiness condition: {_error_reason(error)}") from error
@@ -2254,16 +2332,18 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
         if kind == "codex" and isinstance(opening, herdr.OpeningPrompt):
             reason = ""
             try:
-                if retained_terminal:
-                    client.check_command_target(result.pane, retained_terminal, target=row.current_session, codex=True)
+                terminal = idle_restart.destination.terminal if isinstance(idle_restart, IdleAgentRestart) else retained_terminal
+                if terminal:
+                    client.check_command_target(result.pane, terminal, target=row.current_session, codex=True)
                 client.prompt(result.pane, opening.text, target=str(row.current_session))
             except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
                 reason = f"Could not send the continuation message: {_error_reason(error)}"
-            if retained_terminal:
+            if retained_terminal or isinstance(idle_restart, IdleAgentRestart):
+                receipt_deadline = adoption_deadline if retained_terminal else time.monotonic() + operation_deadline.remaining(start_seconds)
                 receipt = (check.reader if isinstance(check, DirectorResumeCheck) and isinstance(check.reader, CodexResumeTranscript)
                            else CodexResumeTranscript(herdr.SessionTranscript(selected_home, row.current_session), launched_at))
                 while receipt.progress(opening.text) not in (ResumeCheckState.NO_WORK, ResumeCheckState.RESUMED):
-                    remaining = adoption_deadline - time.monotonic()
+                    remaining = receipt_deadline - time.monotonic()
                     if remaining <= 0:
                         raise RestartReadinessUnconfirmed(reason or "The continuation message has no transcript receipt")
                     time.sleep(min(settings.number("resume_check_interval_seconds"), remaining))
@@ -2282,7 +2362,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
             except (staff.StaffUnreadable, staff.StaffNotFound) as error:
                 _anomaly(row, error)
         path = pane_record.record_path(client.session)
-        if (publication is not None and original is not None and projected is not None
+        if (not isinstance(idle_restart, IdleAgentRestart) and publication is not None and original is not None and projected is not None
                 and (publication.path != path or result.pane != original["pane_id"])):
             try:
                 if isinstance(exiting_source, RetainedRestartPane):
@@ -2727,6 +2807,99 @@ def _detach_stop(command: BulkCommand, selected: list[staff.StaffRow], record: s
     for row in selected:
         report.issues[row.id] = FollowUp(report.targets[row.id], reason, step, operator=True)
     return 2
+
+
+class RestartOneExit(IntEnum):
+    RESTARTED = 0
+    FAILED = 1
+    BUSY = 2
+
+
+def _restart_one(reference: str, why: str) -> str:
+    from scripts.agents import remote
+    from scripts.herdr import worker_panes
+
+    member = staff.native_id(reference)
+    shutdown_settings = conf.read("shutdown")
+    record_wait = shutdown_settings.number("restart_record_lock_seconds")
+    deadline = time.monotonic() + (
+        shutdown_settings.number("start_seconds") + shutdown_settings.whole("stop_grace_seconds")
+        + shutdown_settings.whole("kill_grace_seconds") + record_wait
+    )
+    with (operation_deadline.within(deadline), herdr.reboot_lock(), ExitStack() as locks,
+          shutdown_record.active_operation(record_lock_seconds=record_wait) as operation):
+        record = staff.initial_snapshot()
+        row = record.rows_by_id.get(member)
+        if row is None:
+            raise ValueError("The staff id has no active row")
+        if isinstance(row.job_binding, staff.DocumentJobBinding):
+            raise ValueError("The staff id belongs to a document job")
+        if isinstance(row.exited, staff.Exited):
+            raise ValueError("The session has an exit hold")
+        if base_kind(row.kind) == "worker":
+            parent = record.parent_of(row)
+            if parent is None:
+                raise ValueError("The worker has no director")
+            held = locks.enter_context(worker_panes.worker_lock(parent.id, staff.WorkerName.parse(row.name)))
+            if isinstance(held, worker_panes.Kept):
+                raise herdr.IdleRestartBecameBusy(held.blocker)
+            if not held.owns(row):
+                raise OSError("The worker binding changed")
+        locks.enter_context(staff.slot_operation(member, row.name))
+        record = staff.initial_snapshot()
+        if record.rows_by_id.get(member) != row:
+            raise OSError("The staff row changed before restart")
+        identity = str(row.current_session)
+        live = herdr.read_conversation(identity)
+        if isinstance(live, herdr.UnknownConversation):
+            raise OSError(live.reason)
+        if not isinstance(live, herdr.LiveConversation) or len(live.pids) != 1:
+            raise OSError("The session has no unique live process")
+        pid = live.pids[0]
+        place = herdr.herdr_place_of(pid)
+        if not isinstance(place, herdr.HerdrPlace):
+            raise OSError("The process has no proved Herdr pane")
+        client = herdr.Herdr(place.session)
+        terminal = client.command_terminal(place.pane)
+        foreground = client.foreground_launch(place.pane, live.kind)
+        if foreground.pid != pid or foreground.process.current_identity != identity:
+            raise OSError("The pane runs another process or conversation")
+        source = herdr.IdleRestartSource(client, place.pane, terminal, identity, live.kind, pid,
+                                         foreground.process.started)
+        source.check_idle()
+        destination = herdr.ScopedRestartPane.for_agent(place.pane, terminal, identity, why)
+        opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt | PausedRestartNotice = NO_RESTART_MESSAGE
+        if base_kind(row.kind) in ("unit", "showrunner"):
+            opening = (PausedRestartNotice(why, row.paused) if isinstance(row.paused, staff.Paused) else
+                       herdr.OpeningPrompt(resume_message.resume_message(why, workers=resume_message.worker_mode())))
+        launch_row = replace(row, launch_folder=staff.SessionLaunchFolder(remote.local_machine(), Path(foreground.cwd)))
+        launch_record = replace(record, rows=tuple(launch_row if item.id == row.id else item for item in record.rows))
+        pane = start_row(launch_row, launch_record, client, worker_scope=WorkerRestartScope.SELECTED_ROWS, opening=opening,
+                         success_report=RestartSuccessReport.CALLER,
+                         idle_restart=IdleAgentRestart(source, destination, foreground, operation))
+        if pane != place.pane:
+            raise OSError("Restart did not confirm the source pane")
+        shutdown_record.remove_started([member])
+        return f"{row.name} resumed in {pane}. {why}"
+
+
+def restart_one(reference: str, why: str) -> RestartOneExit:
+    """Print one result for the local resource caller."""
+    code = RestartOneExit.RESTARTED
+    why = " ".join("".join(char if char.isprintable() else " " for char in why).split())
+    try:
+        if not why:
+            raise ValueError("Supply a reason with --why")
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            detail = _restart_one(reference, why)
+    except (herdr.IdleRestartBecameBusy, staff.StaffSlotBusy, herdr.RebootLockBusy) as error:
+        code, detail = RestartOneExit.BUSY, _error_reason(error)
+    except (OSError, ValueError, staff.StaffRefused, staff.StaffNotFound, UnknownAccountName, UnreadableAccount,
+            herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+        code, detail = RestartOneExit.FAILED, _error_reason(error)
+    status = "refused (busy)" if code is RestartOneExit.BUSY else code.name.lower()
+    print(f"{status}: {' '.join(detail.split())}")
+    return code
 
 
 def stop_all(*, dry_run: bool = False, only: tuple[str, ...] = (),
