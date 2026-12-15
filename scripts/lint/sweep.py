@@ -74,7 +74,7 @@ from scripts.lib import file_lock, process_group
 from scripts.lib.atomic_file import write_bytes_atomic
 from scripts.lib.file_lock import PROC_LOCKS as PROC_LOCKS
 from scripts.lib import build_folders, conf, finished_output, git_files, removal_approval, removal_guard, removal_proof
-from scripts.lib import target_leftovers
+from scripts.lib import folder_publication, target_leftovers
 from scripts.production import duty_alert, staff
 from scripts.worktree import finished_worktrees, worktree_records, worktrees
 from scripts.lib.display_text import display_field
@@ -2037,14 +2037,22 @@ class OutputParts:
     lock_seconds: float = 0.0
     notes: dict[str, int] = field(default_factory=dict)
     kept: dict[str, int] = field(default_factory=dict)
+    # The user that owns an output of another user; the sweep can not remove its parts, so it does not judge them.
+    owner: str = ""
+    tried: int = 0
+    stopped: str = ""
 
     def keep(self, reason: str) -> None:
         self.kept[reason] = self.kept.get(reason, 0) + 1
 
     def record(self, row: removal_guard.ListedEntry, result: removal_guard.Removed | removal_guard.Kept) -> None:
         """Count the result of one listed row."""
+        self.tried += 1
         if isinstance(result, removal_guard.Kept):
-            self.keep(removal_guard.single_line(result.reason))
+            if result.stop:
+                self.stopped = removal_guard.single_line(result.reason)
+            else:
+                self.keep(removal_guard.single_line(result.reason))
             return
         self.removed += 1
         self.removed_bytes += row.size
@@ -2054,13 +2062,77 @@ class OutputParts:
             self.notes[detail] = self.notes.get(detail, 0) + 1
 
     def line(self) -> str:
+        if self.owner:
+            return f"sweep parts of {self.output}: not judged, owned by {self.owner}"
         text = f"sweep parts of {self.output}: {len(self.listed)} listed ({gib(self.listed_bytes)})"
         if self.removal_ran:
             text += f", {self.removed} removed ({gib(self.removed_bytes)})"
         if self.lock_seconds:
             text += f", longest Cargo lock hold {self.lock_seconds:.2f} s"
         text += "".join(f"; removed {count}: {detail}" for detail, count in sorted(self.notes.items()))
-        return text + "".join(f"; kept {count}: {reason}" for reason, count in sorted(self.kept.items()))
+        text += "".join(f"; kept {count}: {reason}" for reason, count in sorted(self.kept.items()))
+        if self.removal_ran and (self.stopped or self.tried < len(self.listed)):
+            text += f"; stopped at row {self.tried} of {len(self.listed)}: {self.stopped or 'a stop signal'}"
+        return text
+
+
+@dataclass
+class SweepStop:
+    """A stop signal asks the unused-folder sweep to end after the part in work (List 2901)."""
+
+    requested: bool = False
+
+
+SWEEP_STOP: ContextVar[SweepStop] = ContextVar("SWEEP_STOP", default=SweepStop())
+
+
+def stop_requested() -> bool:
+    return SWEEP_STOP.get().requested
+
+
+@contextmanager
+def stop_on_signal() -> Generator[SweepStop]:
+    """Turn SIGTERM into a stop request while the sweep runs; restore the earlier handler after it."""
+    stop = SweepStop()
+
+    def request(_signum: int, _frame: FrameType | None) -> None:
+        stop.requested = True
+
+    token = SWEEP_STOP.set(stop)
+    earlier = signal.signal(signal.SIGTERM, request)
+    try:
+        yield stop
+    finally:
+        _ = signal.signal(signal.SIGTERM, earlier)
+        SWEEP_STOP.reset(token)
+
+
+def ends_output(error: BaseException) -> bool:
+    """A held publication name or a refused write holds for each part of the output (List 2901)."""
+    return isinstance(error, (PermissionError, folder_publication.PublicationNameHeld))
+
+
+@dataclass
+class StepTimes:
+    """The seconds of each step of one unused-folder sweep, for its end line."""
+
+    started: float = field(default_factory=time.monotonic)
+    seconds: dict[str, float] = field(default_factory=dict)
+
+    @contextmanager
+    def step(self, name: str) -> Generator[None]:
+        began = time.monotonic()
+        try:
+            yield
+        finally:
+            self.seconds[name] = self.seconds.get(name, 0.0) + time.monotonic() - began
+
+    def mark(self, name: str) -> None:
+        """Give a step the time from the start of the sweep to now."""
+        self.seconds[name] = time.monotonic() - self.started
+
+    def line(self) -> str:
+        return "sweep steps: " + ", ".join(f"{name} {seconds:.1f} s" for name, seconds in self.seconds.items())
 
 
 def sweep_leftover_parts(outputs: Sequence[Path], plan: removal_guard.RemovalList | removal_guard.ListMode,
@@ -2078,12 +2150,18 @@ def sweep_leftover_parts(outputs: Sequence[Path], plan: removal_guard.RemovalLis
         return 0, 0
     listed = 0
     status = 0
+    started = 0
     for output in outputs:
+        if stop_requested():
+            break
+        started += 1
         parts, result = sweep_output_parts(output, plan, cutoff, guard, removing=removing)
-        if parts.listed or parts.kept:
+        if parts.listed or parts.kept or parts.owner:
             print(parts.line())
         listed += len(parts.listed)
         status |= result
+    if stop_requested():
+        print(f"stopped by a signal after {started} outputs")
     return listed, status
 
 
@@ -2096,6 +2174,16 @@ def sweep_output_parts(output: Path, plan: removal_guard.RemovalList | removal_g
     no removal without its list record. A build that holds a Cargo lock keeps the parts of its output with no notice.
     """
     parts = OutputParts(output)
+    try:
+        owner = os.stat(output, follow_symlinks=False).st_uid
+    except OSError:
+        return parts, 0
+    if owner != os.geteuid():
+        try:
+            parts.owner = pwd.getpwuid(owner).pw_name
+        except KeyError:
+            parts.owner = f"uid {owner}"
+        return parts, 0
     found = target_leftovers.leftovers(output, cutoff)
     if isinstance(found, str):
         return parts, 0
@@ -2116,7 +2204,8 @@ def sweep_output_parts(output: Path, plan: removal_guard.RemovalList | removal_g
     listing = plan.publish()
     parts.removal_ran = True
     return parts, removal_guard.remove_listed_rows(listing, hashlib.sha256(listing.read_bytes()).hexdigest(),
-                                                   frozenset(parts.listed), guard, parts.record)
+                                                   frozenset(parts.listed), guard, parts.record,
+                                                   stop_requested=stop_requested)
 
 
 PART_REASONS = frozenset(kind.value for kind in target_leftovers.Kind)
@@ -2205,6 +2294,7 @@ def remove_checked_part(row: removal_guard.ListedEntry, checked: removal_guard.C
     """Remove one checked part while the caller holds its locks, and record the removal in the build log."""
     on_failure = SWEEP_NOTICES.get().record_failure
     account = finished_output.remove_checked_entry(checked, locks)
+    stop = account.fault is not None and ends_output(account.fault)
     extent: Literal["whole", "partial"] = "partial" if account.failures else "whole"
     if account.removed and not finished_output.record_sweep_removal(
             str(row.path), "leftover part", account.bytes, extent, time.time()):
@@ -2213,6 +2303,11 @@ def remove_checked_part(row: removal_guard.ListedEntry, checked: removal_guard.C
         detail = "cannot save the partial removal in the build log"
         on_failure(row.path, finished_output.SweepFailure(finished_output.SweepFailureKind.INCOMPLETE_REMOVAL, detail))
         return removal_guard.Kept(detail)
+    if stop and account.fault is not None:
+        # The cause holds for each part of the output: one notice and one line for the output (List 2901).
+        detail = removal_guard.single_line(account.fault)
+        on_failure(row.path, finished_output.SweepFailure(finished_output.SweepFailureKind.INCOMPLETE_REMOVAL, detail))
+        return removal_guard.Kept(detail, stop=True)
     if account.failures or not account.removed:
         on_failure(row.path, finished_output.SweepFailure(finished_output.SweepFailureKind.INCOMPLETE_REMOVAL))
         return removal_guard.Kept("removal did not complete")
@@ -2228,7 +2323,12 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
     on_failure = SWEEP_NOTICES.get().record_failure
     try:
         if row.path != row.anchor:
-            return remove_listed_part(row, guard)
+            try:
+                return remove_listed_part(row, guard)
+            except OSError as error:
+                if ends_output(error):
+                    return removal_guard.Kept(removal_guard.single_line(error), stop=True)
+                raise
         # The guard checks the path template before the removal opens any folder.
         _ = guard.checked_location(row.path)
         with build_folders.authorized_removal_parent(row.path, root=guard.root) as parent:
@@ -6303,8 +6403,12 @@ def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.Confi
                 return 0
         notices = SweepNotices()
         token = SWEEP_NOTICES.set(NoSweepNotices() if dry_run else notices)
+        # Each line reaches the journal when it is printed, so the journal time of a line is its real time.
+        if isinstance(sys.stdout, io.TextIOWrapper):
+            sys.stdout.reconfigure(line_buffering=True)
         try:
-            status = assess_unused_folders(dry_run, now, scope, notices)
+            with stop_on_signal():
+                status = assess_unused_folders(dry_run, now, scope, notices)
             if not dry_run:
                 notices.publish()
             return status
@@ -6314,6 +6418,7 @@ def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.Confi
 
 def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.SweepScope,
                           notices: SweepNotices) -> int:
+    steps = StepTimes()
     root = build_folders.build_root()
     settings = conf.read_or_repository("build_folders")
     cutoff = unused_cutoff(now)
@@ -6338,57 +6443,78 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
         fixed = tuple(path for path in fixed if path.parent == root / scope.word)
     outputs = tuple(dict.fromkeys((*finished.kept_outputs, *fixed)))
     removing = isinstance(plan, removal_guard.RemovalList) and settings.text("removal.mode") == "remove"
+    steps.mark("judge")
     status = 0
     # Each kind removes only with its own approval record (List 2828); a kind without one stays in report mode.
     # The published list is the record of each removal, and it exists before the first removal.
-    # Whole outputs go first; then each kept output is judged, listed and cleared before the next one (List 2901).
+    # Whole outputs go first, then finished worktrees, sessions and copies. The parts go last, because their
+    # backlog has no fixed end: each kept output is judged, listed and cleared before the next one (List 2901).
     scans = PROFILE_USES.set({})
     walks = target_leftovers.WALKS.set({})
     try:
-        if isinstance(plan, removal_guard.RemovalList):
-            listing = plan.publish()
-            print(f"removal list: {listing}")
-            if isinstance(scope, finished_output.AllSweepFolders):
-                write_bytes_atomic(listing.with_name(FULL_SWEEP_REPORT), f"{listing.name}\n".encode("ascii"),
-                                   mode=0o600)
-            if removing and finished.worktree_outputs:
-                status = removal_guard.remove_list(listing, hashlib.sha256(listing.read_bytes()).hexdigest())
-        parts, removed = sweep_leftover_parts(outputs, plan, cutoff, removing=removing)
+        if not isinstance(plan, removal_guard.RemovalList):
+            _ = sweep_leftover_parts(outputs, plan, cutoff, removing=False)
+            return 0
+        listing = plan.publish()
+        print(f"removal list: {listing}")
+        if isinstance(scope, finished_output.AllSweepFolders):
+            write_bytes_atomic(listing.with_name(FULL_SWEEP_REPORT), f"{listing.name}\n".encode("ascii"),
+                               mode=0o600)
+        if removing:
+            with steps.step("outputs"):
+                if finished.worktree_outputs:
+                    status = removal_guard.remove_list(listing, hashlib.sha256(listing.read_bytes()).hexdigest(),
+                                                       stop_requested=stop_requested)
+            status |= remove_finished_kinds(finished, worktree_rows, session_rows, cutoff, notices, steps,
+                                            remove_copies=remove_copies)
+        with steps.step("parts"):
+            _, removed = sweep_leftover_parts(outputs, plan, cutoff, removing=removing)
         status |= removed
     finally:
         target_leftovers.WALKS.reset(walks)
         PROFILE_USES.reset(scans)
-    if not isinstance(plan, removal_guard.RemovalList):
-        return 0
     # The list keeps the rows of every judged output, also the ones that no removal followed.
     _ = plan.publish()
-    if not (finished.worktree_outputs or parts or finished.numbered_copies or worktree_rows
-            or session_rows.folders or session_rows.targets):
-        return status
-    if not removing:
+    if not removing or not remove_copies:
         for copy in finished.numbered_copies:
             finished_output.assess_finished_numbered_copy(copy, notices.record_failure)
-        return 0
+    print(steps.line())
+    return status if removing else 0
+
+
+def remove_finished_kinds(finished: finished_output.FinishedBuildFolders, worktree_rows: Sequence[FinishedWorktree],
+                          session_rows: session_sweep.SessionRows, cutoff: float, notices: SweepNotices,
+                          steps: StepTimes, *, remove_copies: bool) -> int:
+    """Remove finished worktrees, ended sessions and idle copies, each kind with its own approval."""
+    from scripts.lint import session_sweep
+
+    status = 0
     # A removed worktree makes its build output finished; the next sweep removes that output.
-    if worktree_rows and (fault := removal_approval.approval_fault(removal_approval.RemovalKind.FINISHED_WORKTREE)):
-        print(f"finished worktree sweep: report only. {fault}.")
-    else:
-        for row in worktree_rows:
-            status |= remove_finished_worktree(row)
-    if session_rows.folders or session_rows.targets:
-        if not session_sweep.SESSION_RULE.proved():
-            print("session sweep: report only. The session proof record is missing or invalid.")
-        elif fault := removal_approval.approval_fault(removal_approval.RemovalKind.SESSION):
-            print(f"session sweep: report only. {fault}.")
+    with steps.step("worktrees"):
+        if worktree_rows and (fault := removal_approval.approval_fault(
+                removal_approval.RemovalKind.FINISHED_WORKTREE)):
+            print(f"finished worktree sweep: report only. {fault}.")
         else:
-            status |= remove_session_rows(session_rows, cutoff)
+            for row in worktree_rows:
+                if stop_requested():
+                    return status
+                status |= remove_finished_worktree(row)
+    with steps.step("sessions"):
+        if (session_rows.folders or session_rows.targets) and not stop_requested():
+            if not session_sweep.SESSION_RULE.proved():
+                print("session sweep: report only. The session proof record is missing or invalid.")
+            elif fault := removal_approval.approval_fault(removal_approval.RemovalKind.SESSION):
+                print(f"session sweep: report only. {fault}.")
+            else:
+                status |= remove_session_rows(session_rows, cutoff)
     if not remove_copies:
-        for copy in finished.numbered_copies:
-            finished_output.assess_finished_numbered_copy(copy, notices.record_failure)
         return status
-    for copy in finished.numbered_copies:
-        status |= finished_output.remove_finished_numbered_copy(
-            copy, cutoff=cutoff, on_failure=notices.record_failure, on_kept=notices.kept_checkouts.__setitem__)
+    with steps.step("copies"):
+        for copy in finished.numbered_copies:
+            if stop_requested():
+                return status
+            status |= finished_output.remove_finished_numbered_copy(
+                copy, cutoff=cutoff, on_failure=notices.record_failure, on_kept=notices.kept_checkouts.__setitem__)
     return status
 
 
