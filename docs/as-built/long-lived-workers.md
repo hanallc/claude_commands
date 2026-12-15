@@ -790,6 +790,9 @@ The cleanup process delivers old results and prunes finished runs.
 The run log records cleanup errors (List 433).
 `send.py` uses the saved staff ID to deliver the result to the current session or queue it during a move.
 `detached_wait.sh` waits for the command. The waiter starts no Python process.
+`start` runs the waiter and the command's admission shell with `LC_ALL=C`, so neither loads a locale.
+The admission shell and the finish launcher give the caller's `LC_ALL` back before their exec, or unset it when the caller had none.
+The waiter waits with `wait -n`. In bash 5.3, `wait` with a PID allocates a table of about 512 KiB.
 The command waits for `start` to save its PID, group, and start identity before it can run.
 For Verify, `start` also accepts the script pin before the command can run.
 If the scope fails before admission, the waiter starts the unscoped command once.
