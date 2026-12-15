@@ -455,6 +455,11 @@ class RelayTranscriptReceipt(TypedDict):
     text: str
 
 
+class RelayTranscriptCursor(TypedDict):
+    file: str
+    offset: int
+
+
 class NoRelayTranscriptReceipt(Enum):
     UNAVAILABLE = "this relay has no transcript receipt"
 
@@ -464,6 +469,7 @@ class RelayAcceptanceUnconfirmed(PostmasterOwner):
 
     stage: Literal["relay-unconfirmed"]
     transcript_receipt: NotRequired[RelayTranscriptReceipt]
+    transcript_offsets: NotRequired[dict[str, RelayTranscriptCursor]]
 
 
 class ResolvedPostmaster(PostmasterOwner):
@@ -2666,6 +2672,43 @@ def relay_transcript_received(receipt: RelayTranscriptReceipt) -> bool:
                         return True
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
+    return False
+
+
+def scan_fallback_transcripts(receipt: RelayTranscriptReceipt, offsets: dict[str, RelayTranscriptCursor]) -> bool:
+    """Resume at the last complete line checked in each transcript."""
+    from scripts.production import worker_admission
+
+    try:
+        operation_deadline.check()
+        sources = sessions.transcript_locations(receipt["session"])
+    except (OSError, ValueError):
+        return False
+    for source in sources:
+        try:
+            operation_deadline.check()
+            path = transcripts.transcript_source(source)
+            file = file_lock.device_key(path)
+            timeout = operation_deadline.remaining()
+            with transcripts.open_transcript(path, decode_timeout=None if timeout == math.inf else timeout) as stream:
+                cursor = offsets.get(str(source))
+                size = os.fstat(stream.fileno()).st_size
+                offset = cursor["offset"] if cursor is not None and cursor["file"] == file else 0
+                offset = offset if 0 <= offset <= size else 0
+
+                def checkpoint(position: int) -> None:
+                    offsets[str(source)] = RelayTranscriptCursor(file=file, offset=position)
+                    operation_deadline.check()
+
+                for record in worker_admission.transcript_stream_records(stream, offset=offset, checkpoint=checkpoint):
+                    if isinstance(record, dict):
+                        entry = worker_admission.transcript_entry(record, set(), include_meta_user=True)
+                        if entry.startswith("user:\n") and receipt["text"] in entry.splitlines():
+                            return True
+        except TimeoutError:
+            break
+        except (OSError, ValueError, subprocess.SubprocessError):
+            continue
     return False
 
 
@@ -8855,10 +8898,9 @@ def director_fallback_receipt(message: review_hold.ReviewMessage) -> str:
 def undelivered_director_messages(batch: review_hold.ReservedMessageBatch, session: str,
                                   owner: staff.StaffId | review_hold.NoDirectorBatchOwner
                                   ) -> tuple[review_hold.ReviewMessage, ...]:
-    remaining: list[review_hold.ReviewMessage] = []
     keys = tuple(director_fallback_receipt(message) for message in batch.messages)
     snapshot = read_key_states(require_readable=True)
-    receipts: dict[tuple[str, str], tuple[PendingDelivery, RelayTranscriptReceipt]] = {}
+    receipts: dict[tuple[str, str], tuple[PendingDelivery, RelayAcceptanceUnconfirmed]] = {}
     for key in keys:
         state = snapshot.get(key, {"last": {}})
         if state.get("once_accepted"):
@@ -8866,33 +8908,60 @@ def undelivered_director_messages(batch: review_hold.ReservedMessageBatch, sessi
         for recipient, attempt in pending_deliveries(state).items():
             claim = attempt.get("postmaster")
             if claim is not None and claim["stage"] == "relay-unconfirmed" and "transcript_receipt" in claim:
-                receipts[key, recipient] = (attempt, claim["transcript_receipt"])
-    received: dict[tuple[str, str], PendingDelivery] = {}
+                receipts[key, recipient] = (attempt, claim)
+    scans: dict[tuple[str, str], tuple[bool, dict[str, RelayTranscriptCursor]]] = {}
     if receipts:
         with operation_deadline.within(time.monotonic() + delivery_timeout()):
-            received = {target: attempt for target, (attempt, receipt) in receipts.items()
-                        if relay_transcript_received(receipt)}
+            for target, (_, claim) in receipts.items():
+                receipt = claim.get("transcript_receipt")
+                if receipt is None:
+                    continue
+                offsets = dict(claim.get("transcript_offsets", {}))
+                found = scan_fallback_transcripts(receipt, offsets)
+                scans[target] = (found, offsets)
     with key_states(require_readable=True, changed_keys=keys) as states:
-        for key, message in zip(keys, batch.messages, strict=True):
+        for (key, address), (found, offsets) in scans.items():
             state = states.get(key, {"last": {}})
-            if state.get("once_accepted"):
+            attempt = pending_deliveries(state).get(address)
+            if attempt is None or attempt != receipts[key, address][0]:
                 continue
-            pending = pending_deliveries(state)
-            if pending and director_batch_queues(session, owner, key):
-                sync_folder(STATE / "queue")
-                state["once_accepted"] = True
+            claim = attempt.get("postmaster")
+            if claim is None or claim["stage"] != "relay-unconfirmed":
                 continue
-            for recipient, attempt in pending.items():
-                proof = postmaster_claim(states, key, recipient, director_batch=True, scan_transcript=False,
-                                         director_receipt_found=True if received.get((key, recipient)) == attempt else None)
-                if isinstance(proof, RepeatAccepted):
-                    break
-                if isinstance(proof, RepeatPending):
-                    raise DirectorFallbackUnconfirmed(proof.reason)
-            else:
-                if state.get("once_delivery_interrupted"):
-                    raise DirectorFallbackUnconfirmed("the earlier fallback delivery was interrupted")
-                remaining.append(message)
+            if found:
+                _ = postmaster_claim(states, key, address, director_batch=True, director_receipt_found=True)
+            elif offsets:
+                claim["transcript_offsets"] = offsets
+        try:
+            return director_messages_without_fallback_receipts(batch, keys, session, owner, states)
+        except DirectorFallbackUnconfirmed as error:
+            blocked = error
+    raise blocked
+
+
+def director_messages_without_fallback_receipts(batch: review_hold.ReservedMessageBatch, keys: tuple[str, ...],
+                                                session: str, owner: staff.StaffId | review_hold.NoDirectorBatchOwner,
+                                                states: KeyStates) -> tuple[review_hold.ReviewMessage, ...]:
+    remaining: list[review_hold.ReviewMessage] = []
+    for key, message in zip(keys, batch.messages, strict=True):
+        state = states.get(key, {"last": {}})
+        if state.get("once_accepted"):
+            continue
+        pending = pending_deliveries(state)
+        if pending and director_batch_queues(session, owner, key):
+            sync_folder(STATE / "queue")
+            state["once_accepted"] = True
+            continue
+        for recipient in pending:
+            proof = postmaster_claim(states, key, recipient, director_batch=True, scan_transcript=False)
+            if isinstance(proof, RepeatAccepted):
+                break
+            if isinstance(proof, RepeatPending):
+                raise DirectorFallbackUnconfirmed(proof.reason)
+        else:
+            if state.get("once_delivery_interrupted"):
+                raise DirectorFallbackUnconfirmed("the earlier fallback delivery was interrupted")
+            remaining.append(message)
     return tuple(remaining)
 
 

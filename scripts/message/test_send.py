@@ -3582,12 +3582,16 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             self.assertEqual(self.send_director("Report for a later group.").outcome, "kept")
             self.assertEqual(send.main(callback.callback), send.EXIT["pending"])
 
-        self.assertEqual(timers.active_callbacks(), [callback])
+        later, = (timer for timer in timers.active_callbacks() if timer != callback)
+        later_at = at + timedelta(minutes=30)
+        self.assertIn(f"--on-calendar={later_at:%Y-%m-%d %H:%M:%S.%f} UTC", later.arguments)
+        self.assertIn(callback, timers.active_callbacks())
         self.assertEqual(review_hold.reserved_batch(key), batch)
         self.assertEqual(self.relayed, [])
 
-    def test_kept_time_matches_the_timer_that_replaces_an_elapsed_retry(self) -> None:
+    def test_kept_time_matches_the_timer_during_a_slow_retry(self) -> None:
         at = self.director_batch()
+        _ = write_config_fixture(self.root / "config/send.conf", "director_batch_retry_seconds=20")
         self.assertEqual(self.send_director("Report with uncertain delivery.").outcome, "kept")
         key = review_hold.BatchRecipientKey.director("recipient")
         batch = review_hold.reserve_producer_batch(key, at.timestamp(), force=True)
@@ -3597,22 +3601,27 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         timers = FakeProducerTimers(self.root)
         original, = timers.active_callbacks()
         retry_at = at + timedelta(seconds=review_hold.batch_retry_seconds())
-        with mock.patch.object(send, "now", return_value=retry_at):
-            self.assertEqual(send.main(original.callback), send.EXIT["pending"])
-        _ = write_config_fixture(self.root / "config/send.conf", "session_batch_minutes=0.1")
+        _ = write_config_fixture(self.root / "config/send.conf", "session_batch_minutes=1")
 
-        saved_at = retry_at + timedelta(seconds=1)
-        with (mock.patch.object(send, "now", return_value=saved_at),
-              mock.patch.dict(os.environ, {"USER_ZONE": "Asia/Bangkok"})):
-            result = self.send_director("Report due before the next retry.")
+        with mock.patch.dict(os.environ, {"USER_ZONE": "Asia/Bangkok"}):
+            result = self.send_director("Report due during the retry interval.")
         self.assertEqual(result, send.BatchHandoff("kept", "saved for the batch to Recipient; release by 14:01 +07"))
-        due_timer, = timers.active_callbacks()
-        self.assertNotEqual(due_timer.unit, original.unit)
-        self.assertIn("--on-active=6.000000s", due_timer.arguments)
-        with mock.patch.object(send, "now", return_value=saved_at + timedelta(seconds=6)):
+        due_timer, = (timer for timer in timers.active_callbacks() if timer != original)
+        due_at = at + timedelta(minutes=1)
+        self.assertIn(f"--on-calendar={due_at:%Y-%m-%d %H:%M:%S.%f} UTC", due_timer.arguments)
+
+        with mock.patch.object(send, "now", return_value=retry_at) as clock:
+            def busy_receipt(*_args: object, **_kwargs: object) -> None:
+                clock.return_value = retry_at + timedelta(seconds=30)
+                raise review_hold.DirectorReleaseLockBusy("the message lock is busy")
+
+            with mock.patch.object(send, "director_batch_receipt", side_effect=busy_receipt):
+                self.assertEqual(send.main(original.callback), send.EXIT["failed"])
+        self.assertIn(due_timer, timers.active_callbacks())
+        with mock.patch.object(send, "now", return_value=due_at):
             self.assertEqual(send.main(due_timer.callback), send.EXIT["pending"])
         delivered, = self.relayed
-        self.assertIn("Report due before the next retry.", delivered.text)
+        self.assertIn("Report due during the retry interval.", delivered.text)
         self.assertEqual(review_hold.reserved_batch(key), batch)
 
     def test_director_timer_wakes_on_conversation_unlock(self) -> None:
@@ -3640,6 +3649,31 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                     self.assertEqual(send.main(timer.callback), send.EXIT["skipped"])
                 self.assertEqual(len(self.relayed), index + 1)
                 self.assertIn(body, self.relayed[-1].text)
+
+    def test_director_unlock_retries_when_process_creation_fails(self) -> None:
+        at = self.director_batch()
+        key = review_hold.BatchRecipientKey.director("recipient")
+        identity = staff.StaffId(key.value)
+        self.assertEqual(self.send_director("Report for a failed unlock callback.").outcome, "kept")
+        timer, = FakeProducerTimers(self.root).active_callbacks()
+        with mock.patch.object(send, "now", return_value=at + timedelta(minutes=15)), ExitStack() as holder:
+            self.assertTrue(holder.enter_context(review_hold.try_pause_lock(identity)))
+            self.assertEqual(send.main(timer.callback), send.EXIT["failed"])
+            with (mock.patch.object(subprocess, "Popen", side_effect=OSError("fixture cannot start the callback")),
+                  redirect_stderr(io.StringIO()) as errors):
+                holder.close()
+            self.assertIn("fixture cannot start the callback", errors.getvalue())
+            with mock.patch.object(review_hold, "_start_release") as wake:
+                with review_hold.try_pause_lock(identity) as acquired:
+                    self.assertTrue(acquired)
+                wake.assert_called_once()
+                command = cast(list[str], wake.call_args.args[0])
+                self.assertEqual(send.main(command[2:]), send.EXIT["sent"])
+                with review_hold.try_pause_lock(identity) as acquired:
+                    self.assertTrue(acquired)
+                wake.assert_called_once()
+        delivered, = self.relayed
+        self.assertIn("Report for a failed unlock callback.", delivered.text)
 
     def test_director_timer_retries_after_lock_contention_at_the_setting(self) -> None:
         at = self.director_batch()
@@ -6816,6 +6850,8 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertFalse(review_hold.has_producer_batch(key))
 
     def test_director_group_recovers_a_fallback_after_its_receipt_write_fails(self) -> None:
+        from scripts.production import worker_admission
+
         _ = self.director_batch()
         first = "Keep this other report."
         fallback = "Deliver this report after the hold read fails."
@@ -6868,9 +6904,28 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             self.assertEqual([message.text for message in self.relayed], [fallback])
 
             text, = received
-            _ = transcript.write_text(json.dumps({"type": "user", "message": {"role": "user", "content": text}})
-                                      + "\n", encoding="utf-8")
-            result = send.release_director_batch("recipient", force=True)
+            lines = ("First earlier record.", "Second earlier record.", text)
+            _ = transcript.write_text("".join(
+                json.dumps({"type": "user", "message": {"role": "user", "content": line}}) + "\n"
+                for line in lines), encoding="utf-8")
+            checked: list[str] = []
+            parse = worker_admission.transcript_entry
+
+            def one_record(fields: dict[str, object], changed: set[str], *, include_meta_user: bool = False) -> str:
+                if checked:
+                    raise TimeoutError("fixture scan reached its time limit")
+                entry = parse(fields, changed, include_meta_user=include_meta_user)
+                checked.append(entry.removeprefix("user:\n"))
+                return entry
+
+            with mock.patch.object(worker_admission, "transcript_entry", side_effect=one_record):
+                for line in lines[:-1]:
+                    checked.clear()
+                    stalled = send.release_director_batch("recipient", force=True)
+                    self.assertEqual(stalled.outcome, "pending", stalled.detail)
+                    self.assertEqual(checked, [line])
+                checked.clear()
+                result = send.release_director_batch("recipient", force=True)
         self.assertEqual(result.outcome, "sent", result.detail)
         delivered, group = self.relayed
         self.assertEqual(delivered.text, fallback)

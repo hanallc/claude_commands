@@ -435,6 +435,7 @@ class RecipientBatchState:
     generation: DirectorBatchGeneration | NoDirectorBatchGeneration = NoDirectorBatchGeneration.UNPROVED
     director_owner: StaffId | NoDirectorBatchOwner = NoDirectorBatchOwner.UNSAVED
     merged_sources: tuple[str, ...] = ()
+    open_timer: ScheduledProducerTimer | NoScheduledProducerTimer = NoScheduledProducerTimer.UNSCHEDULED
 
     @property
     def committed(self) -> tuple[ReviewMessage, ...]:
@@ -574,10 +575,11 @@ def _decode_state(path: Path, value: dict[str, object]) -> RecipientBatchState:
                                              str(release.get("urgent_id", "")))
                          for release in _reservation_records(value))
     legacy = read_review_messages(value.get("reserved", []))
-    timer: ScheduledProducerTimer | NoScheduledProducerTimer = NoScheduledProducerTimer.UNSCHEDULED
-    timer_record = cast(dict[str, object], value.get("timer") or {})
-    if timer_record:
-        timer = ScheduledProducerTimer(str(timer_record["unit"]), ProducerReleaseTime(cast(float, timer_record["epoch"])))
+    def read_timer(name: str) -> ScheduledProducerTimer | NoScheduledProducerTimer:
+        timer = cast(dict[str, object], value.get(name) or {})
+        if not timer:
+            return NoScheduledProducerTimer.UNSCHEDULED
+        return ScheduledProducerTimer(str(timer["unit"]), ProducerReleaseTime(cast(float, timer["epoch"])))
     paused = tuple(SavedBatchPauseTransfer(str(item["receipt"]), str(item["resume_key"]),
                        read_review_messages(item["messages"]),
                        str(item.get("urgent_id", "")), item.get("marked") is True)
@@ -590,13 +592,13 @@ def _decode_state(path: Path, value: dict[str, object]) -> RecipientBatchState:
     generation = cast(dict[str, object], value.get("generation") or {})
     pid, started = generation.get("pid"), generation.get("started")
     return RecipientBatchState(typed_at, saved, reservations,
-                              value.get("ready") is True or value.get("release_pending") is True, timer, paused,
+                              value.get("ready") is True or value.get("release_pending") is True, read_timer("timer"), paused,
                               next((wait for wait in BatchWait if wait.value == value.get("wait")), BatchWait.GROUP),
                               DirectorBatchGeneration(pid, started)
                               if isinstance(pid, int) and isinstance(started, str)
                               else NoDirectorBatchGeneration.UNPROVED,
                               StaffId(owner) if isinstance(owner, str) and owner else NoDirectorBatchOwner.UNSAVED,
-                              tuple(cast(list[str], value.get("merged_sources", []))))
+                              tuple(cast(list[str], value.get("merged_sources", []))), read_timer("open_timer"))
 
 
 def read_review_messages(value: object) -> tuple[ReviewMessage, ...]:
@@ -629,6 +631,8 @@ def _write_state(path: Path, state: RecipientBatchState) -> None:
         "paused": [asdict(transfer) for transfer in state.paused],
         "wait": state.wait.value,
     }
+    if isinstance(state.open_timer, ScheduledProducerTimer):
+        record["open_timer"] = {"unit": state.open_timer.unit, "epoch": state.open_timer.release.epoch}
     if len(state.reservations) > 1:
         record["additional_reservations"] = [asdict(batch) for batch in state.reservations[1:]]
     if isinstance(state.generation, DirectorBatchGeneration):
@@ -842,7 +846,6 @@ def _after_pause_lock_release(identity: StaffId) -> None:
     for mark in _director_release_marks(identity).glob(f"{DIRECTOR_BATCH_PREFIX}*"):
         with suppress(OSError, ValueError):
             key = BatchRecipientKey(mark.name)
-            mark.unlink()
             _start_release(_release_command(key))
 
 
@@ -1260,29 +1263,37 @@ def _timer_invocation(invocation: list[str]) -> tuple[list[str], list[str]]:
     return invocation, [f"--setenv={setting}" for setting in environment]
 
 
-def _launch_timer(unit: str, release: ProducerReleaseTime, invocation: list[str], *, report_failure: bool = True) -> bool:
+def _launch_timer(unit: str, release: ProducerReleaseTime, invocation: list[str], *,
+                  report_failure: bool = True, calendar: bool = False) -> bool:
     command, environment = _timer_invocation(invocation)
-    delay = max(0.001, release.epoch - time())
+    delay = release.epoch - time()
+    if calendar and delay > 0:
+        due = datetime.fromtimestamp(release.epoch, timezone.utc)
+        start = f"--on-calendar={due:%Y-%m-%d %H:%M:%S.%f} UTC"
+    else:
+        start = f"--on-active={max(0.001, delay):.6f}s"
     return _run_timer(["systemd-run", "--user", "--collect", f"--unit={unit}",
-                       f"--on-active={delay:.6f}s", f"--on-unit-inactive={batch_retry_seconds()}s",
+                       start, f"--on-unit-inactive={batch_retry_seconds()}s",
                        "--timer-property=AccuracySec=1ms", *environment, *command], report_failure=report_failure)
 
 
 def _schedule(key: BatchRecipientKey, state: RecipientBatchState, release: ProducerReleaseTime, *,
-              replace_active: bool = False, require_timer: bool = False) -> RecipientBatchState:
-    timer = state.timer
+              replace_active: bool = False, require_timer: bool = False,
+              for_open_batch: bool = False) -> RecipientBatchState:
+    timer = state.open_timer if for_open_batch else state.timer
     if (not replace_active and isinstance(timer, ScheduledProducerTimer)
             and timer.unit.startswith(_timer_prefix(key))
-            and (timer.release == release or timer.release.epoch <= time()
-                 or (state.ready or state.reservations) and timer.release.epoch <= release.epoch)
+            and (timer.release == release or (not for_open_batch and (timer.release.epoch <= time()
+                 or (state.ready or state.reservations) and timer.release.epoch <= release.epoch)))
             and _timer_active(timer.unit)):
         return state
     unit = _timer_prefix(key) + uuid4().hex
-    if not _launch_timer(unit, release, [*_release_command(key), unit]):
+    if not _launch_timer(unit, release, [*_release_command(key), unit], calendar=for_open_batch):
         if require_timer:
             raise DirectorTimerUnavailable()
         return state
-    scheduled = replace(state, timer=ScheduledProducerTimer(unit, release))
+    new_timer = ScheduledProducerTimer(unit, release)
+    scheduled = replace(state, open_timer=new_timer) if for_open_batch else replace(state, timer=new_timer)
     try:
         _write_state(key.state_path, scheduled)
     except OSError as error:
@@ -1293,12 +1304,6 @@ def _schedule(key: BatchRecipientKey, state: RecipientBatchState, release: Produ
     if isinstance(timer, ScheduledProducerTimer):
         _ = _stop_timer(timer.unit)
     return scheduled
-
-
-def _director_timer_before_release(state: RecipientBatchState, release: float, at: float, retry: float) -> bool:
-    timer = state.timer
-    return (state.wait is BatchWait.DIRECTOR and isinstance(timer, ScheduledProducerTimer)
-            and timer.release.epoch <= at and release <= retry)
 
 
 def _snapshot_contains_transfer(contents: str, transfer: SavedBatchPauseTransfer) -> bool:
@@ -1350,11 +1355,15 @@ def _stop_completed_timer(key: BatchRecipientKey, state: RecipientBatchState, *,
                           unit: str | None = None) -> RecipientBatchState | None:
     if state.messages or state.reservations or _pause_transfer_needs_recovery(key, state):
         return None
-    timer = state.timer
-    if unit is None and isinstance(timer, ScheduledProducerTimer):
-        unit = timer.unit
-    if unit is not None and _stop_timer(unit) and isinstance(timer, ScheduledProducerTimer) and timer.unit == unit:
+    original = state
+    timer_units = {timer.unit for timer in (state.timer, state.open_timer) if isinstance(timer, ScheduledProducerTimer)}
+    if unit is not None and unit not in timer_units:
+        _ = _stop_timer(unit)
+    if isinstance(state.timer, ScheduledProducerTimer) and _stop_timer(state.timer.unit):
         state = replace(state, timer=NoScheduledProducerTimer.UNSCHEDULED)
+    if isinstance(state.open_timer, ScheduledProducerTimer) and _stop_timer(state.open_timer.unit):
+        state = replace(state, open_timer=NoScheduledProducerTimer.UNSCHEDULED)
+    if state != original:
         _write_state(key.state_path, state)
     return state
 
@@ -1369,15 +1378,15 @@ def _schedule_pending(key: BatchRecipientKey, state: RecipientBatchState, at: fl
     if state.reservations:
         retry = at + batch_retry_seconds()
         release = _release_time(state) if state.wait is BatchWait.DIRECTOR else NoReservedMessageBatch.EMPTY
-        rearm = False
-        if isinstance(release, ProducerReleaseTime):
-            rearm = at < release.epoch and _director_timer_before_release(state, release.epoch, at, retry)
-            retry = min(retry, max(at, release.epoch))
-        return _schedule(key, state, ProducerReleaseTime(retry), replace_active=rearm)
+        if isinstance(release, ProducerReleaseTime) and release.epoch > at:
+            state = _schedule(key, state, release, for_open_batch=True)
+        return _schedule(key, state, ProducerReleaseTime(retry))
     if state.ready or _pause_transfer_needs_recovery(key, state):
         return _schedule(key, state, ProducerReleaseTime(at))
     release = _release_time(state)
     if isinstance(release, ProducerReleaseTime):
+        if isinstance(state.open_timer, ScheduledProducerTimer):
+            return _schedule(key, state, release, for_open_batch=True)
         replace_elapsed = isinstance(state.timer, ScheduledProducerTimer) and state.timer.release.epoch < release.epoch
         return _schedule(key, state, release, replace_active=replace_elapsed)
     return state
@@ -1546,12 +1555,18 @@ def producer_timer_fired(key: BatchRecipientKey, unit: str) -> bool:
     with _locked(path):
         state = _read_state(path)
         timer = state.timer
-        if isinstance(timer, ScheduledProducerTimer) and timer.unit != unit and _timer_active(timer.unit):
+        open_timer = state.open_timer
+        is_open_timer = isinstance(open_timer, ScheduledProducerTimer) and open_timer.unit == unit
+        is_retry_timer = isinstance(timer, ScheduledProducerTimer) and timer.unit == unit
+        if not (is_open_timer or is_retry_timer) and any(
+                isinstance(saved, ScheduledProducerTimer) and _timer_active(saved.unit) for saved in (timer, open_timer)):
             _ = _stop_timer(unit)
             return False
         if _stop_completed_timer(key, state, unit=unit) is not None:
             return False
         at = time()
+        if is_open_timer:
+            return True
         director = key.value.startswith(DIRECTOR_BATCH_PREFIX)
         if ((not director or not state.reservations)
                 and not _pause_transfer_needs_recovery(key, state)):
@@ -1559,7 +1574,7 @@ def producer_timer_fired(key: BatchRecipientKey, unit: str) -> bool:
             if isinstance(release, ProducerReleaseTime) and release.epoch > at and not state.ready:
                 _ = _schedule(key, state, release, replace_active=True)
                 return not director
-        if not isinstance(timer, ScheduledProducerTimer) or timer.unit != unit:
+        if not is_retry_timer:
             _write_state(path, replace(state, timer=ScheduledProducerTimer(unit, ProducerReleaseTime(at))))
         return True
 
@@ -1619,9 +1634,10 @@ def producer_batch_release_time(key: BatchRecipientKey) -> ProducerReleaseTime |
 
 def _scheduled_release_time(state: RecipientBatchState) -> ProducerReleaseTime | NoReservedMessageBatch:
     release = _release_time(state)
+    timer = state.open_timer if isinstance(state.open_timer, ScheduledProducerTimer) else state.timer
     if (state.wait is BatchWait.DIRECTOR and isinstance(release, ProducerReleaseTime)
-            and isinstance(state.timer, ScheduledProducerTimer)):
-        return ProducerReleaseTime(max(time(), release.epoch, state.timer.release.epoch))
+            and isinstance(timer, ScheduledProducerTimer)):
+        return ProducerReleaseTime(max(release.epoch, timer.release.epoch))
     return release
 
 
@@ -1653,19 +1669,22 @@ def keep_producer_message(key: BatchRecipientKey, message: ReviewMessage, *,
                           generation=generation, director_owner=director_owner)
         release = _release_time(updated)
         assert isinstance(release, ProducerReleaseTime)
-        at = time()
-        next_retry = (at if wait is BatchWait.DIRECTOR else message.sent) + batch_retry_seconds()
-        if urgent or state.reservations:
-            retry = ProducerReleaseTime(next_retry)
-            if wait is BatchWait.DIRECTOR and release.epoch < retry.epoch:
-                retry = ProducerReleaseTime(max(at, release.epoch))
-        elif updated.ready:
-            retry = ProducerReleaseTime(message.sent)
+        if wait is BatchWait.DIRECTOR:
+            at = time()
+            for_open_batch = bool(state.reservations) or isinstance(state.open_timer, ScheduledProducerTimer)
+            release = ProducerReleaseTime(max(at, release.epoch))
+            elapsed = isinstance(state.timer, ScheduledProducerTimer) and state.timer.release.epoch <= at
+            scheduled = _schedule(key, state, release, require_timer=True, for_open_batch=for_open_batch,
+                                  replace_active=elapsed and not for_open_batch)
         else:
-            retry = release
-        rearm = _director_timer_before_release(updated, release.epoch, at, next_retry)
-        scheduled = _schedule(key, state, retry, replace_active=rearm, require_timer=wait is BatchWait.DIRECTOR)
-        updated = replace(updated, timer=scheduled.timer)
+            if urgent or state.reservations:
+                retry = ProducerReleaseTime(message.sent + batch_retry_seconds())
+            elif updated.ready:
+                retry = ProducerReleaseTime(message.sent)
+            else:
+                retry = release
+            scheduled = _schedule(key, state, retry)
+        updated = replace(updated, timer=scheduled.timer, open_timer=scheduled.open_timer)
         _write_state(path, updated)
         reported = _scheduled_release_time(updated)
         assert isinstance(reported, ProducerReleaseTime)
@@ -1805,7 +1824,11 @@ def reserve_producer_batch(key: BatchRecipientKey, at: float, *,
         if schedule:
             state = _schedule(key, state, ProducerReleaseTime(at + batch_retry_seconds()))
         batch = ReservedMessageBatch(uuid4().hex, state.messages, urgent_id)
-        _write_state(path, replace(state, messages=(), reservations=(*state.reservations, batch), ready=False))
+        open_timer = state.open_timer
+        _write_state(path, replace(state, messages=(), reservations=(*state.reservations, batch), ready=False,
+                                   open_timer=NoScheduledProducerTimer.UNSCHEDULED))
+        if isinstance(open_timer, ScheduledProducerTimer):
+            _ = _stop_timer(open_timer.unit)
         return batch
 
 
