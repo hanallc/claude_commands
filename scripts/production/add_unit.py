@@ -756,13 +756,15 @@ def _pilot_intent_parents(record: staff.StaffSnapshot, address: registry_rows.Ro
     name = address.components[-1]
     if not name or Path(name).name != name or name in (".", ".."):
         raise ValueError("invalid pilot unit name")
+    scope = address.components[0] if len(address.components) == 2 else ""
     return tuple(row for row in record.rows if row.kind == "test_showrunner"
                  and isinstance(row.doc, (staff.LiveDoc, staff.WrappedDoc))
-                 and (len(address.components) == 1 or address.components[0] in row.current_and_former_names))
+                 and (not scope or scope in row.current_and_former_names
+                      or scope == models_registry.TEST_UNIT_PROFILE_SCOPE + row.id))
 
 
 def pilot_intent_active_here(record: staff.StaffSnapshot, address: registry_rows.RoleKey, value: str) -> bool:
-    """Check the saved intent on this host."""
+    """Check the saved intent on this host. An empty value checks any profile at the address."""
     parents = _pilot_intent_parents(record, address)
     name = address.components[-1]
     for parent in parents:
@@ -785,8 +787,8 @@ def pilot_intent_active_here(record: staff.StaffSnapshot, address: registry_rows
             raise ValueError(str(error)) from error
         if (isinstance(intent, member_launch.UnitLaunchIntent)
                 and intent.intent_id
-                and (intent.parent_id, intent.name, intent.profile.key, intent.profile.triple.value())
-                == (parent.id, name, address.encoded(), value)):
+                and (intent.parent_id, intent.name, intent.profile.key) == (parent.id, name, address.encoded())
+                and (not value or intent.profile.triple.value() == value)):
             return True
     return False
 
@@ -808,7 +810,10 @@ def pilot_profile_reserved(address: registry_rows.RoleKey, value: str, record: s
         if not staff.same_worktree_host(doc.machine, peer):
             print(f"Kept {key} because the pilot intent check has no route to {doc.machine}.", file=sys.stderr)
             return True
-    status, output = remote.run_remote(["_pilot-intent-active", key, value])
+    arguments = ["_pilot-intent-active", key]
+    if value:
+        arguments.append(value)
+    status, output = remote.run_remote(arguments)
     if status == 255:
         print(f"Kept {key} because {peer} did not answer the pilot intent check.", file=sys.stderr)
     elif status or output not in ("active", "absent"):
@@ -2684,6 +2689,11 @@ def _retry_without_profile(argv: list[str]) -> str:
     return shlex.join(retry)
 
 
+def _retry_drop_intent(production: str) -> str:
+    return shlex.join([str(SCRIPTS / "lib/py"), str(Path(__file__).resolve()),
+                       "--production", production, "TEST_UNIT", "--drop-launch-intent"])
+
+
 def _main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser()
     _ = parser.add_argument("--production", required=True)
@@ -2723,8 +2733,16 @@ def _main(argv: list[str]) -> int:
         candidate = cast(str, args.profile)
         drop_intent = cast(bool, args.drop_launch_intent)
         if not test_role and (candidate or drop_intent):
-            option = "--drop-launch-intent" if drop_intent else "--profile"
-            raise Refusal(f"{option} requires a test unit name")
+            live_parent = not development_roles.is_test_kind(production.owner.kind)
+            reason = (f"The production {production.owner.name} is live." if live_parent
+                      else f"The staff record classifies {unit} as a live unit.")
+            if drop_intent:
+                target = "TEST_PRODUCTION" if live_parent else cast(str, args.production)
+                retry = _retry_drop_intent(target)
+                names = ("a test production and unit for TEST_PRODUCTION and TEST_UNIT"
+                         if live_parent else "a test unit name for TEST_UNIT")
+                raise Refusal(f"{reason} Substitute {names} and run {retry}.")
+            raise Refusal(f"{reason} Run {_retry_without_profile(argv)}.")
         if candidate and (cast(str | None, args.resume) is not None or cast(str | None, args.attach) is not None):
             raise Refusal("--profile requires a new unit")
         claim = sha256(unit.encode()).hexdigest() if test_role else ""
@@ -2736,8 +2754,7 @@ def _main(argv: list[str]) -> int:
             with staff.slot_operation(claim, unit):
                 locked_record = staff.authority_snapshot()
                 if not development_roles.is_test_kind(_unit_admission_kind(production, unit, locked_record, native)):
-                    retry = shlex.join([str(SCRIPTS / "lib/py"), str(Path(__file__).resolve()),
-                                        "--production", cast(str, args.production), "TEST_UNIT", "--drop-launch-intent"])
+                    retry = _retry_drop_intent(cast(str, args.production))
                     raise Refusal(f"The staff record classifies {unit} as a live unit. "
                                   f"Substitute a test unit name for TEST_UNIT and run {retry}.")
                 path = unit_intent_path(production, unit)

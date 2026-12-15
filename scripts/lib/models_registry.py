@@ -687,8 +687,6 @@ def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
         return (address, value) not in checked_absent
 
     selected = candidates(before, authority, check_reservation)
-    if not selected:
-        return
 
     def remove(text: str, rows: Mapping[tuple[str, str], str]) -> str:
         changes = [registry_rows.RowChange(section, key, "") for section, key in rows]
@@ -702,18 +700,35 @@ def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
             raise ValueError("a retired test model row changed before cleanup")
         return remove(latest, {location: selected[location] for location in targets})
 
-    saved = save_registry(path, before, remove(before, selected), "remove retired test model rows",
-                          edit_latest=edit_latest, publish_conditionally=True)
-    if saved.publication in (RegistryPublication.DEFERRED, RegistryPublication.UNCONFIRMED):
-        raise OSError(saved.detail)
+    latest = before
+    if selected:
+        saved = save_registry(path, before, remove(before, selected), "remove retired test model rows",
+                              edit_latest=edit_latest, publish_conditionally=True)
+        if saved.publication in (RegistryPublication.DEFERRED, RegistryPublication.UNCONFIRMED):
+            raise OSError(saved.detail)
+        latest = saved.text
     if local_authority and authority.retired_test_model_keys:
-        roles = registry_rows.role_values(saved.text)
+        old_roles = registry_rows.role_values(before)
+        roles = registry_rows.role_values(latest) if selected else old_roles
         approved = registry_rows.approved_role_form(before)
-        keys = frozenset(address.encoded() for section, key in selected
-                         if (address := registry_rows.role_row_key(
-                             registry_rows.RegistryRow(section, key, "", ""), approved=approved)) is not None
-                         and ("roles", address.encoded()) not in roles)
-        staff.clear_retired_test_model_keys(keys & authority.retired_test_model_keys)
+        removed = {address.encoded() for section, key in selected
+                   if (address := registry_rows.role_row_key(
+                       registry_rows.RegistryRow(section, key, "", ""), approved=approved)) is not None}
+        cleared: set[str] = set()
+        for key in sorted(authority.retired_test_model_keys):
+            if ("roles", key) in roles:
+                continue
+            if key not in removed:
+                if ("roles", key) in old_roles:
+                    continue
+                try:
+                    address = registry_rows.parse_role_key(key)
+                except ValueError:
+                    continue
+                if address.role == "unit" and address.components and check_reservation(address, ""):
+                    continue
+            cleared.add(key)
+        staff.clear_retired_test_model_keys(frozenset(cleared))
 
 
 class ProfileChangePending(ValueError):

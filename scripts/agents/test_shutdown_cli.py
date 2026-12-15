@@ -61,7 +61,7 @@ from scripts.message import roster, session_records, sessions, session_send
 from scripts.message.sessions import SessionRecord
 from scripts.production import (
     unit_lookup, unit_move, staff, staff_test_support, unit_config, worker,
-    change_review, production_admission, production_doc, production_lifecycle, rename_unit_test_support, the_list,
+    add_unit, change_review, production_admission, production_doc, production_lifecycle, rename_unit_test_support, the_list,
     update_registration,
 )
 from scripts.production.change_review_test_support import pictured_changes
@@ -1057,6 +1057,30 @@ class RetiredTestStateTests(StaffTestCase):
             _ = write_registry(registry, {"roles": restored}, replace_sections=("assignments",))
             self.assertEqual(shutdown.main(["prune-test-state"]), 0, errors.getvalue())
             self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"], restored)
+
+    def test_prune_clears_absent_keys_and_retries_after_a_staff_write_failure(self) -> None:
+        removed = fixture_member("test_producer", name="removed-profile")
+        missing = fixture_member("test_producer", name="missing-profile")
+        with mock.patch.object(staff, "require_stopped"):
+            _ = staff.retire(removed.id)
+            _ = staff.retire(missing.id)
+        removed_key = f"producer.{removed.name}.model"
+        missing_key = f"producer.{missing.name}.model"
+        registry = write_registry(self.root / "models.conf", {"roles": {removed_key: "claude:opus:high"}})
+        environment = {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"}
+        with mock.patch.dict(os.environ, environment):
+            with (mock.patch.object(staff, "clear_retired_test_model_keys", side_effect=OSError("staff write failed")),
+                  self.assertRaisesRegex(OSError, "staff write failed")):
+                models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+            self.assertEqual(staff.authority_snapshot().retired_test_model_keys, {removed_key, missing_key})
+            self.assertNotIn(removed_key, models_registry.parse_registry(registry.read_text()).get("roles", {}))
+
+            models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+            self.assertFalse(staff.authority_snapshot().retired_test_model_keys)
+            live_profiles = {removed_key: "claude:opus:high", missing_key: "claude:sonnet:high"}
+            _ = write_registry(registry, {"roles": live_profiles})
+            models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+        self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"], live_profiles)
 
     def test_prune_uses_test_showrunner_retirement_receipts_and_keeps_live_namesakes(self) -> None:
         registry = self.root / "models.conf"

@@ -1072,6 +1072,29 @@ class AddUnitRerunTests(AddUnitTestCase):
                     roles = models_registry.parse_registry(registry.read_text()).get("roles", {})
                     self.assertEqual(key in roles, reply != (0, "absent"))
 
+    def test_prune_clears_an_absent_unit_key_only_after_the_peer_checks_all_profiles(self) -> None:
+        key = "unit.retired-pilot.model"
+        registry = write_registry(self.root / "prune-models.conf", {"roles": {}})
+        identity = staff.native_id(fixture_runtime_id("remote-production"))
+        parent = staff.StaffRow(identity, "test_showrunner", "remote-production", staff.StaffRoot(),
+                                current_session=identity, doc=staff.LiveDoc("mac", self.doc))
+        record = staff.StaffSnapshot((parent,), retired_test_model_keys=frozenset((key,)))
+        environment = {**self.env, "MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"}
+        with (patch.dict(os.environ, environment), patch.object(staff, "authority_snapshot", return_value=record),
+              patch.object(staff, "is_owner", return_value=True), patch.object(staff, "clear_retired_test_model_keys") as clear,
+              patch.object(remote, "local_machine", return_value="natedev"),
+              patch.object(remote, "other_machine", return_value="mac"),
+              patch.object(remote, "run_remote") as peer):
+            for reply in ((0, "active"), (2, "unsupported"), (0, "absent")):
+                with self.subTest(reply=reply):
+                    peer.reset_mock()
+                    clear.reset_mock()
+                    peer.return_value = reply
+                    models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+                    peer.assert_called_once_with(["_pilot-intent-active", key])
+                    expected = frozenset((key,)) if reply == (0, "absent") else frozenset()
+                    clear.assert_called_once_with(expected)
+
     def test_prune_reports_an_unreachable_mac_and_removes_local_rows(self) -> None:
         remote_id = staff.native_id(fixture_runtime_id("remote-production"))
         peer_parent = staff.StaffRow(remote_id, "test_showrunner", "remote-production", staff.StaffRoot(),

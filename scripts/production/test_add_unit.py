@@ -321,6 +321,19 @@ class AddUnitLaunchTests(AddUnitTestCase):
         self.assertIn(f"--production {pilot.parent.name} TEST_UNIT --drop-launch-intent.", refused_drop.stderr)
         drop.assert_not_called()
 
+    def test_live_production_profile_and_drop_refusals_give_retry_commands(self) -> None:
+        name = "i1716-live-unit"
+        launch = self.cli(name, "--standby", "--profile=claude:opus:high")
+        drop = self.cli(name, "--drop-launch-intent")
+
+        for result in (launch, drop):
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn(f"The production {self.production_name} is live.", result.stderr)
+        self.assertIn(f"--production {self.production_name} {name} --standby.", launch.stderr)
+        self.assertNotIn("--profile", launch.stderr)
+        self.assertIn("--production TEST_PRODUCTION TEST_UNIT --drop-launch-intent.", drop.stderr)
+        self.assertEqual(self.herdr_calls(), [])
+
     def test_retry_without_profile_keeps_the_other_arguments(self) -> None:
         retry = add_unit._retry_without_profile([
             "--profile=claude:opus:high", "--prof", "codex:astra:xhigh", "--brief", "Use the saved plan", "--", "unit",
