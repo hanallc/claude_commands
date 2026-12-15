@@ -23,7 +23,9 @@ from collections.abc import Callable, Collection, Generator, Iterable, Iterator,
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
+from enum import Enum
 from functools import cached_property
+from importlib import import_module
 from itertools import chain
 from pathlib import Path
 from typing import cast
@@ -445,7 +447,8 @@ def _numbering_input(path: Path, source: Path) -> tuple[Issue, str, str]:
 def _review_numbering_body(path: Path, body: str) -> None:
     title = path.stem
     key = console_text.key_for_identity("proposal", str(path))
-    console_text.require(f"## {title}\n\n{body}", "proposal", identity=key, title=title, refusal=Refusal)
+    console_text.require(f"## {title}\n\n{body}", "proposal", identity=key, title=title, refusal=Refusal,
+                         keep_title=True)
 
 
 def _numbered_proposal(issue: Issue, text: str, identity: str, today: date, *,
@@ -509,6 +512,12 @@ def number(paths: list[Path], today: date) -> list[str]:
         return lines
 
 
+def _file_list_report(path: Path, members: staff.StaffSnapshot, owner: staff.StaffId) -> None:
+    file_report = cast(Callable[[Path, staff.StaffSnapshot, staff.StaffId], object],
+                       import_module("scripts.review_links.decision_items").file_proposal)
+    _ = file_report(path, members, owner)
+
+
 def publish_numbered_draft(path: Path, draft_file: Path, today: date) -> str:
     """Review a private draft and publish it with a proposal number."""
     path = path.parent.resolve() / path.name
@@ -517,17 +526,26 @@ def publish_numbered_draft(path: Path, draft_file: Path, today: date) -> str:
         raise Refusal("The draft must be an unnumbered proposal.")
     _review_numbering_body(path, body)
 
-    with _folder_lock(path.parent), issue_lock(path):
-        if path.exists() or path.is_symlink():
-            raise FileExistsError(f"The proposal already exists: {path}")
-        with proposal_numbers() as numbers:
+    with _folder_lock(path.parent):
+        with issue_lock(path), proposal_numbers() as numbers:
             issue, text, _ = _numbering_input(path, draft_file)
             if text != selected_text:
                 raise Refusal(f"{path}: the reviewed proposal draft changed.")
-            write = _numbered_proposal(issue, text, numbers.next_id(path.parent), today, new_record=True)
-            with numbers.write(write.path, write.identity, write.owner, new_record=True):
-                _require_moved(write.path, write.text)
-                record_store.create_record_text(write.path, write.text)
+            if path.exists() or path.is_symlink():
+                current, current_text, _ = _numbering_input(path, path)
+                identity = current.value(NUMBER_FIELD)
+                if path.is_symlink() or not NUMBER.fullmatch(identity):
+                    raise FileExistsError(f"The proposal already exists: {path}")
+                write = _numbered_proposal(issue, text, identity, today, new_record=True)
+                fields = ("date_modified", REVIEW_LOG_FIELD)
+                if remove_fields(current_text, fields, path)[0] != remove_fields(write.text, fields, path)[0]:
+                    raise FileExistsError(f"The proposal already exists: {path}")
+            else:
+                write = _numbered_proposal(issue, text, numbers.next_id(path.parent), today, new_record=True)
+                with numbers.write(write.path, write.identity, write.owner, new_record=True):
+                    _require_moved(write.path, write.text)
+                    record_store.create_record_text(write.path, write.text)
+        _file_list_report(path, staff.snapshot(), write.owner)
     console_text.clear_refusal(console_text.key_for_identity("proposal", str(path)))
     return f"number {path.name}: {write.identity}"
 
@@ -1187,11 +1205,25 @@ def decision_file(path: Path, *, rule: str, crate: str, rule_blob: str, owner: s
             or DecisionNotFiled(path))
 
 
+def ensure_decision_list_report(path: Path, folder: Path, *, owner: staff.StaffId | None) -> None:
+    """Confirm the List row for a decision found in the production's folders."""
+    members = staff.snapshot()
+    if owner is None:
+        owner = staff.StaffId(Issue(path, frontmatter(path)).value("production_id")) or _proposal_owner(folder, "", members)
+    _file_list_report(path, members, owner)
+
+
+class DecisionReportTiming(Enum):
+    ON_CREATION = "file the List report during creation"
+    AFTER_STYLE_UPDATE = "let the style command file the List report after the state update"
+
+
 def create(path: Path, project: str, short: str, proposed_by: str, tags: list[str],
            rule: str, crate: str, rule_blob: str, count: int, body: str, template: Path,
            today: date, proposed_ranking: str = "", rule_urls: tuple[str, ...] = (), *,
            initial_fields: Mapping[str, str], filed_at: Callable[[Path], None] = lambda _path: None,
-           result_file: Path | None = None, owner: staff.StaffId | None = None) -> bool:
+           result_file: Path | None = None, owner: staff.StaffId | None = None,
+           report_timing: DecisionReportTiming = DecisionReportTiming.ON_CREATION) -> bool:
     """Create a decision once, identified by its rule, crate and rule text."""
     keys = {"style_rule": rule, "style_crate": crate, "style_rule_blob": rule_blob}
     if not all(keys.values()) or count < 1:
@@ -1205,36 +1237,47 @@ def create(path: Path, project: str, short: str, proposed_by: str, tags: list[st
             inherited[key] = staff_reference(inherited[key], kind).id
     if result_file is not None and (result_file.exists() or result_file.is_symlink()):
         raise FileExistsError(f"The result file already exists: {result_file}")
-    with _folder_lock(path.parent), proposal_numbers() as numbers:
+    with _folder_lock(path.parent), ExitStack() as allocation:
+        numbers = allocation.enter_context(proposal_numbers())
         members = staff.snapshot()
-        if owner is None:
-            owner = _proposal_owner(path.parent, proposed_by, members, strict=True)
-        else:
+        decision_owner = _proposal_owner(path.parent, proposed_by, members, strict=True) if owner is None else owner
+        if owner is not None:
             production = members.by_id(owner)
             if production is None or production.kind not in ("showrunner", "producer"):
                 raise Refusal(f"{owner}: no production staff row")
-        folders = _proposal_folders(path.parent, owner, strict=True, members=members, require_existing_document=True)
+
+        @contextmanager
+        def publish_result(destination: Path) -> Generator[None]:
+            with _creation_result(result_file, destination):
+                yield
+                if report_timing is DecisionReportTiming.ON_CREATION:
+                    _file_list_report(destination, members, decision_owner)
+
+        folders = _proposal_folders(path.parent, decision_owner, strict=True, members=members, require_existing_document=True)
         records = tuple(record_store.stored_paths(folders, strict=True))
-        stores = DecisionStores(owner, members, strict=True)
+        stores = DecisionStores(decision_owner, members, strict=True)
         if (existing := _existing_decision(path, keys, records, folders, stores, strict=True)) is not None:
-            with _creation_result(result_file, existing):
+            allocation.close()
+            with publish_result(existing):
                 pass
             filed_at(existing)
             return False
         draft = _decision_text(path, template, project, short, proposed_by, tags, keys, count, body, today,
                                proposed_ranking, rule_urls, inherited)
         names = {record.name for record in records}
-        identity = numbers.next_id(*folders, covered_owner=owner)
+        identity = numbers.next_id(*folders, covered_owner=decision_owner)
         while True:
             destination = _free_proposal_path(path, identity, names)
-            text, _ = set_fields(draft, {NUMBER_FIELD: identity, "production_id": owner}, destination)
+            text, _ = set_fields(draft, {NUMBER_FIELD: identity, "production_id": decision_owner}, destination)
             try:
-                with (_creation_result(result_file, destination),
-                      numbers.write(destination, identity, owner, new_record=True)):
-                    record_store.create_record_text(destination, text)
+                with publish_result(destination):
+                    with numbers.write(destination, identity, decision_owner, new_record=True):
+                        record_store.create_record_text(destination, text)
+                    allocation.close()
             except record_store.OccupiedRecordPath:
                 if _same_decision(destination, keys, stores, strict=True):
-                    with _creation_result(result_file, destination):
+                    allocation.close()
+                    with publish_result(destination):
                         pass
                     filed_at(destination)
                     return False
@@ -1351,6 +1394,7 @@ def main(argv: list[str]) -> int:
     _ = creation.add_argument("--initial-fields", default="{}")
     _ = creation.add_argument("--body-file", type=Path, required=True)
     _ = creation.add_argument("--filed-path-file", type=Path, help="write the actual proposal path to this file")
+    _ = creation.add_argument("--report-after-style-update", action="store_true", help=argparse.SUPPRESS)
     _ = creation.add_argument("--template", type=Path, default=Path.home() / "rust/hanadocs/.claude/templates/issue.yaml")
     reopening = verbs.add_parser("reopen", help="reopen a built decision, keeping its answer")
     moving = verbs.add_parser("move-approved", help="move each open approved proposal at backlog to stage active")
@@ -1408,6 +1452,8 @@ def main(argv: list[str]) -> int:
     try:
         if verb == "create":
             locations: list[Path] = []
+            report_timing = (DecisionReportTiming.AFTER_STYLE_UPDATE if cast(bool, args.report_after_style_update)
+                             else DecisionReportTiming.ON_CREATION)
             created = create(path, cast(str, args.project), cast(str, args.short), cast(str, args.proposed_by),
                              cast(list[str], args.extra_tags), cast(str, args.rule), cast(str, args.crate),
                              cast(str, args.rule_blob), cast(int, args.count),
@@ -1415,7 +1461,8 @@ def main(argv: list[str]) -> int:
                              cast(str, args.proposed_ranking),
                              tuple(url for url in cast(str, args.rules).split(",") if url),
                              initial_fields=_initial_fields(cast(str, args.initial_fields)), filed_at=locations.append,
-                             result_file=cast(Path | None, args.filed_path_file), owner=cast(staff.StaffId | None, args.production))
+                             result_file=cast(Path | None, args.filed_path_file), owner=cast(staff.StaffId | None, args.production),
+                             report_timing=report_timing)
             actual, = locations
             print(f"create {actual.name}: {'created' if created else 'unchanged'}")
             return 0

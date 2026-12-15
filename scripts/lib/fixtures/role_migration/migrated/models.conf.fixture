@@ -1,41 +1,24 @@
 # Model settings for the agent launchers.
 
 [roles]
-# Set family, model, and effort as family:model:effort.
-# Use a model or alias from the selected family catalog.
-# Leave the effort empty to use the native effort.
-producer.model=claude:fable:medium
-showrunner.model=claude:opus:high
-unit.model=claude:opus:medium
-worker.implement.model=codex:sol:high
-worker.test.model=codex:sol:high
-worker.fix.model=codex:sol:high
-worker.review.model=codex:sol:high
+# text: family:model:effort for one or both families
+producer=claude:fable:medium
+showrunner=claude:opus:high
+unit=claude:opus:medium
+worker=codex:sol:high, claude:opus:high
+worker.review=codex:sol:high, claude:opus:xhigh
+designer=codex:astra:xhigh
+design_reviewer=codex:astra:xhigh
 
-# A call for a designer or a reviewer asks for a high end design or a high end review.
-designer.model=codex:astra:xhigh
-reviewer.model=codex:astra:xhigh
+[compact_windows]
+# text: auto or a token count
+producer=383000
 
-# Set compact windows to auto or a token count from 100k to 1M.
-# Claude uses settings.json when no compact window applies.
-producer.compact_window=383000
-showrunner.compact_window=283800
-unit.compact_window=283800
+# text: auto or a token count
+showrunner=283800
 
-[direct.codex]
-# Use these rows when a caller requests Codex for a pass with a Claude role profile.
-# impl implements changes. test checks changes. fix repairs findings. review finds issues.
-impl=sol:high
-test=sol:high
-fix=sol:high
-review=sol:high
-
-[direct.claude]
-# Model and effort for each Claude unit worker pass.
-impl=opus:high
-test=opus:high
-fix=opus:high
-review=opus:xhigh
+# text: auto or a token count
+unit=283800
 
 # Each catalog row maps a model to its allowed effort names, separated by commas.
 # Each [codex.families] alias value is a generated model ID.

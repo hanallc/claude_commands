@@ -207,7 +207,7 @@ def sessions_command() -> list[str]:
 
 def send_command() -> list[str]:
     override = os.environ.get("CONVERSATION_PAUSE_SEND")
-    return [override] if override else session_send.send_argv()
+    return [override] if override else session_send.send_argv(urgent=False)
 
 
 def first_error_line(message: str) -> str:

@@ -113,7 +113,7 @@ TEST_CONFIG_DEFAULTS = {
         "role_map_timeout_seconds=20\n"
         "login_peer_read_timeout_seconds=30\n"
         "codex_credit_accounts=none\n"
-        "no_worker_mode_fyi=morty dwight\n"
+        "no_worker_mode_fyi=no-worker-mode-notices\n"
         "no_worker_mode_on=Codex workers have no capacity. Send no assign. Do your current work yourself: write the code, run the tests and do the reviews directly. Keep to this rule until the workers-back notice arrives.\n"
         "no_worker_mode_off=Codex workers are up again. Use workers again. This notice ends no-worker mode.\n"
         "login_probe_directory=/tmp\n"
@@ -124,7 +124,7 @@ TEST_CONFIG_DEFAULTS = {
         "login_sitting_first=2026-11-17T10:00:00-05:00\n"
     ),
     "adhoc_review.conf": (
-        "simplify_report_recipient=morty\n"
+        "simplify_report_recipient=simplify-reports\n"
     ),
     "aws_page.conf": (
         "output_folder=~/.local/share/review-links/x2tl3v\n"
@@ -132,6 +132,7 @@ TEST_CONFIG_DEFAULTS = {
     "aws_target.conf": (
         "gpu_size_trial_preflight_timeout_s=30\n"
         "notification_timeout_s=30\n"
+        "notification_settings_read_attempts=3\n"
         "aws_timeout_s=30\n"
         "snapshot_notification_timeout_s=30\n"
         "deployment_timeout_s=30\n"
@@ -139,11 +140,12 @@ TEST_CONFIG_DEFAULTS = {
         "box_setup_timeout_s=60\n"
         "limit_action=drain\n"
         "accounting_zone=UTC\n"
-        "cost_explorer_change_recipient=bob\n"
+        "cost_explorer_change_recipient=aws-cost-changes\n"
+        "cost_explorer_request_retries=1\n"
         "cost_explorer_tag_key=BuildTarget\n"
         "cost_explorer_tag_value=aws-build\n"
         "instance_type=m7a.4xlarge\n"
-        "notification_recipient=builds\n"
+        "notification_recipient=aws-notices\n"
         "region=us-east-2\n"
         "credentials_profile=build-scaler\n"
         "deployment_profile=build-admin\n"
@@ -358,6 +360,10 @@ TEST_CONFIG_DEFAULTS = {
     "change_review.conf": (
         "review_links_directory=~/.local/share/review-links\n"
         "lists_directory=~/rust/hanadocs/change-review\n"
+        "# whole: 1..\n"
+        "git_step_timeout_seconds=300\n"
+        "change_record_count_since=\n"
+        "change_record_alert_recipient=change-record-alerts\n"
     ),
     "cloud_gate.conf": (
         "execution_transport=hana-gpu\n"
@@ -367,11 +373,15 @@ TEST_CONFIG_DEFAULTS = {
         "git_network_timeout_s=30\n"
         "api_timeout_s=30\n"
         "termination_timeout_s=30\n"
+        "fork_server_memory_max_mib=256\n"
+        "fork_server_restart_to=unit-anomalies\n"
         "expiry_timeout_s=30\n"
         "module_time_limit_s=60\n"
         "gpu_size_trial_result_poll_s=10\n"
         "result_poll_s=2\n"
         "result_margin_s=60\n"
+        "# range: 0..100\n"
+        "estimate_headroom_percent=25\n"
         "credential_file=~/.config/aws-build/credentials\n"
         "clone_url=https://github.com/natepiano/claude_commands.git\n"
         "regions=us-east-2 us-west-2 eu-north-1 eu-south-2 us-east-1 us-west-1 eu-south-1 eu-west-1 eu-west-2 eu-west-3 eu-central-1\n"
@@ -400,6 +410,9 @@ TEST_CONFIG_DEFAULTS = {
         "timeout_seconds=5.0\n"
         "queue_timeout_seconds=30\n"
         "agents_slice=app-agents.slice\n"
+        "# range: 0.5..\nagent_memory.high_gib=6\n"
+        "# range: 0.5..\nagent_memory.max_gib=10\n"
+        "# range: 0..\nagent_memory.swap_max_gib=2\n"
     ),
     "console.conf": (
         "page.accounts.label=Accounts\n"
@@ -622,6 +635,8 @@ TEST_CONFIG_DEFAULTS = {
         "natedev.hosts=natedev\n"
         "mac.platform=darwin\n"
         "mac.hosts=Nates-MacBook-Pro-2023\n"
+        "peer.connect_seconds=5\n"
+        "peer.not_reached_seconds=60\n"
     ),
     "merge_checkpoint.conf": "mac_pull_retry_seconds=2\n",
     "memory_feed.conf": (
@@ -729,7 +744,7 @@ TEST_CONFIG_DEFAULTS = {
         "rename_command_timeout_seconds=30\n"
         "units_census_seconds=10\n"
         "units_table_width_read_milliseconds=50\n"
-        "unit_anomalies_to=sdlc\n"
+        "unit_anomalies_to=unit-anomalies\n"
         "mac_run_host=natemccoy@mac\n"
         "mac_run_log=/tmp/mac_run_hana.log\n"
         "mac_run_launch=/tmp/mac_run_hana.command\n"
@@ -744,7 +759,7 @@ TEST_CONFIG_DEFAULTS = {
         "page_request_timeout_seconds=15\n"
         "tailscale_timeout_seconds=10\n"
         "review_attachments_root=review-attachments\n"
-        "unrouted_alert_recipient=natedev\n"
+        "unrouted_alert_recipient=unrouted-alerts\n"
         "changes_first_root=natedev\n"
         "later_week_day=Monday\n"
         "operator_login=local-node-owner\n"
@@ -767,7 +782,7 @@ TEST_CONFIG_DEFAULTS = {
         "check_timeout=20\n"
         "caller_margin_seconds=15\n"
         "remote_transport_seconds=30\n"
-        "failed_lookup_owners=aws-spending-guard=builds\n"
+        "failed_lookup_owners=aws-spending-guard=aws-spending-guard-alerts\n"
         "producer_batch_minutes=15\n"
     ),
     "send_repeat_guard.conf": (
@@ -778,17 +793,17 @@ TEST_CONFIG_DEFAULTS = {
         "default_effort=high\n"
     ),
     "settings.conf": (
-        "local_key_notice_to=natedev\n"
+        "local_key_notice_to=settings-key-notices\n"
     ),
     "session_retries.conf": _SESSION_RETRIES_FIXTURE,
     "showrunners.conf": (
-        "faults_to=96b016bf-87cf-4a19-af7a-77425852c2e2\n"
+        "faults_to=showrunner-faults\n"
         "token_expiry.lead_days=30 7\n"
         "token_expiry.hana_linux_runners.ends=2027-11-22\n"
         "token_expiry.hana_macos_runner_query.ends=2027-11-22\n"
         "mac_token.account=claude2\n"
         "mac_token.gpg_recipient=7E1AAF076B73678BCD8FB72C633FE655092420F1\n"
-        "always=96b016bf-87cf-4a19-af7a-77425852c2e2\n"
+        "always=quota-notices\n"
     ),
     "shutdown.conf": (
         "stop_grace_seconds=2\n"

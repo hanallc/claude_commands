@@ -71,13 +71,16 @@ class PastedImageTests(unittest.TestCase):
         self.assertEqual(pasted_image.with_assets(b"<p>fragment</p>"), b"<p>fragment</p>")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the paste behavior")
-    def test_a_paste_adds_the_image_line_and_a_preview_that_zooms_and_deletes(self) -> None:
+    def test_a_paste_shows_a_preview_and_keeps_the_image_line_out_of_the_words(self) -> None:
         path = "/srv/attachments/pasted/" + "a" * 20 + ".png"
         setup = ("<script>const realFetch=window.fetch.bind(window);const posts=[];"
                  + "window.fetch=(url,options)=>{if(url!=='" + pasted_image.PATH + "') return realFetch(url,options);"
                  + "posts.push(JSON.parse(options.body));"
                  + "return Promise.resolve(new Response(JSON.stringify({path:'" + path + "'}),{status:200}));};</script>")
-        probe = r"""<textarea id="words" data-paste-image>Look at this.</textarea><textarea id="title"></textarea>
+        probe = r"""<form id="form"><textarea id="words" name="words" data-paste-image>Look at this.</textarea></form>
+<textarea id="title"></textarea><textarea id="drawn" data-paste-image>Seen
+Image: __PATH__
+</textarea>
 <script>(async () => {
  const failures = [], check = (ok, text) => { if (!ok) failures.push(text); };
  const paste = (box, file) => {
@@ -92,7 +95,12 @@ class PastedImageTests(unittest.TestCase):
  let inputs = 0; words.addEventListener('input', () => inputs++);
  paste(words, png);
  for (let i = 0; i < 50 && !words.value.includes('Image:'); i++) await new Promise(r => setTimeout(r, 20));
- check(words.value === 'Look at this.\nImage: __PATH__\n', 'the box gets one image line: ' + JSON.stringify(words.value));
+ check(words.value === 'Look at this.\nImage: __PATH__\n', 'the box value gets one image line: ' + JSON.stringify(words.value));
+ check(words.textLength === 'Look at this.'.length, 'the box shows only the words (List 2553)');
+ check(new FormData(document.getElementById('form')).get('words') === words.value, 'a form send takes the image line');
+ const drawn = document.getElementById('drawn');
+ check(drawn.textLength === 'Seen'.length && drawn.value === 'Seen\nImage: __PATH__\n' &&
+       !drawn.nextElementSibling.hidden, 'a box drawn with an image line shows its words and a preview');
  check(posts.length === 1 && posts[0].media_type === 'image/png' && posts[0].base64_data === '__PNG__',
        'the image goes to the server once');
  check(inputs >= 1, 'the box sends an input event');
@@ -124,11 +132,11 @@ class PastedImageTests(unittest.TestCase):
  check(deleter?.getAttribute('aria-label') === 'Delete image', 'each preview has a delete control');
  const before = inputs;
  deleter?.click();
- check(words.value === 'Look at this.\n', 'delete removes the image line: ' + JSON.stringify(words.value));
+ check(words.value === 'Look at this.', 'delete removes the image line: ' + JSON.stringify(words.value));
  check(inputs > before && previews.hidden && !previews.children.length, 'delete hides the preview');
  words.value = 'Again\nImage: __PATH__\n';
  words.dispatchEvent(new Event('input', {bubbles: true}));
- check(!previews.hidden, 'a typed image line shows its preview');
+ check(!previews.hidden && words.textLength === 'Again'.length, 'a set image line shows its preview, not its path');
  words.value = '';
  await new Promise(r => setTimeout(r, 1200));
  check(previews.hidden && !previews.children.length, 'a cleared box hides its previews');

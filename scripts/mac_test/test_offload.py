@@ -3532,6 +3532,8 @@ select.select([], [], [], 2)
         self.write_executable(selectors / "pgrep", "raise SystemExit(1)\n")
         self.write_executable(selectors / "lsof", f"print('p41\\nn/home/fixture/{FIXTURE_MIRROR_ROOT}/old-mirror')\n")
         self.write_executable(selectors / "sleep", "raise SystemExit(0)\n")
+        # The fixture names the leftover command, so the test reads no live process.
+        self.write_executable(selectors / "ps", "print('fixture-leftover --run')\n")
         self.fixture["selector_shell"] = "sh"
         self.sync_fixture()
         result = self.command(repository=missing, subprocess_cli=True, assigned_adapter=True, settings=Path(settings), runner_options=(
@@ -3556,7 +3558,9 @@ select.select([], [], [], 2)
         self.assertEqual(adopted["remote_host"], retained["remote_host"])
         script = cleanup["args"][-1]
         self.assertNotIn("kill ", script)
-        self.assertEqual((self.stub_directory / "selector-answer").read_text().splitlines(), ["leftovers=1", "rc=0"])
+        # The leftover carries no run token, so it gets no signal, and the cleanup names it.
+        self.assertEqual((self.stub_directory / "selector-answer").read_text().splitlines(),
+                         ["leftover_unended pid=41 command=fixture-leftover --run", "leftovers=1", "rc=0"])
 
     def test_claim_stub_preserves_the_host_and_worktree_during_cleanup_handoff(self) -> None:
         kept = self.write_kept_claim(legacy=True)
@@ -3642,8 +3646,10 @@ select.select([], [], [], 2)
             claim.assert_called_once()
 
     def test_directory_outside_git_declines_as_unknown_repository(self) -> None:
-        result = self.command(repository=self.unknown_directory)
-        self.assert_declined(result, "repo")
+        # The queue reads the repository of the command kind and refuses a folder outside Git (List 2760).
+        reply = self.fixture_placement(self.unknown_directory, "nextest", eligibility.DEFAULT_MAC_SETTINGS, ())
+        assert isinstance(reply, wire.DispatchStatus), reply
+        self.assertEqual(reply.retry, placement.DoNotRetry("repo"))
         self.assertEqual(self.events(), [])
 
     def mac_probe_events(self) -> list[CommandEvent]:
@@ -4612,6 +4618,24 @@ select.select([], [], [], 2)
         self.assertLess(remote_words.index("MACOSX_DEPLOYMENT_TARGET=14.0"), lint_index)
         self.assertEqual(remote_words[lint_index + 1 :], ["nextest", *words])
 
+    def test_native_mac_nextest_keeps_the_item_from_the_verify_assignment(self) -> None:
+        options = self.assignment_options(self.repository, "nextest", eligibility.DEFAULT_MAC_SETTINGS, ())
+        assignment_file = Path(options[1])
+        reply = admission_client.read_assignment(assignment_file)
+        assert isinstance(reply, wire.Assignment)
+        item = admission_records.ItemRecord("L2467", "PHASE")
+        admission_client.write_assignment(assignment_file, replace(reply, item=item))
+
+        result = self.command("unit_case", runner_options=tuple(options))
+
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assert_wire("passed", "")
+        remote_words, _ = split_mac_run_command(self.remote_lint_event()["args"][-1])
+        lint_index = remote_words.index("~/.claude/scripts/lint/lint")
+        self.assertIn("BUILDLOG_ITEM=L2467", remote_words[:lint_index])
+        self.assertIn("BUILDLOG_ITEM_SOURCE=PHASE", remote_words[:lint_index])
+        self.assertEqual(remote_words[lint_index + 1 :], ["nextest", "unit_case"])
+
     def test_offload_refuses_the_mirror_descriptor_environment_variable(self) -> None:
         name = "COPIES_MIRROR_LEASE_FDS"
         self.environment[name] = ""
@@ -4771,7 +4795,8 @@ select.select([], [], [], 2)
         )
         self.assertIn("MACOSX_DEPLOYMENT_TARGET=14.0", remote_words)
         self.assertLess(remote_words.index("MACOSX_DEPLOYMENT_TARGET=14.0"), lint_index)
-        self.assertIn("PATH=$HOME/.claude/scripts/mac_test/cargo_gate/bin:$HOME/.cargo/bin:$PATH", remote_words)
+        self.assertIn("PATH=$HOME/.claude/scripts/mac_test/cargo_gate/bin:$HOME/.claude/scripts/mac_test/run_token_bin:"
+                      + "$HOME/.cargo/bin:$PATH", remote_words)
         self.assertIn("BUILDLOG_CALLER=verify-mac", remote_words)
         self.assertIn("BUILDLOG_CALL_ID=call-17", remote_words)
         self.assertIn("BUILDLOG_SYNC=1", remote_words)
@@ -4920,6 +4945,29 @@ class BackoffReadTests(unittest.TestCase):
                 with self.subTest(backoff=type(backoff).__name__):
                     self.assertEqual(eligibility.mac_step_eligibility(config, root, "hana", "nextest",
                                                                   backoff=backoff, mac_repository=mirror), expected)
+
+    def test_a_backoff_written_just_after_a_probe_starts_survives_its_good_answer(self) -> None:
+        """A record written after the probe start is newer than the start, so the good answer keeps it."""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "unreachable_until"
+            with mock.patch.object(eligibility, "backoff_path", return_value=path):
+                for attempt in range(500):
+                    started = offload.probe_start_ns()
+                    offload.write_backoff(time.time() + 60)
+                    offload.record_reachable("mac", probe_started_ns=started)
+                    self.assertTrue(path.exists(), f"attempt {attempt} lost the newer backoff")
+                    path.unlink()
+
+    def test_a_backoff_written_just_before_a_probe_starts_ends_at_its_good_answer(self) -> None:
+        """A file time can lead every clock reading by one tick; the good answer still ends the older backoff (List 2628)."""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "unreachable_until"
+            with mock.patch.object(eligibility, "backoff_path", return_value=path):
+                for attempt in range(500):
+                    offload.write_backoff(time.time() + 60)
+                    started = offload.probe_start_ns()
+                    offload.record_reachable("mac", probe_started_ns=started)
+                    self.assertFalse(path.exists(), f"attempt {attempt} kept the older backoff")
 
 if __name__ == "__main__":
     _ = unittest.main()

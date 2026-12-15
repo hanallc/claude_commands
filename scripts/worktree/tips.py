@@ -281,7 +281,8 @@ def copy_use(commit: str) -> str:
     return ""
 
 
-def live_use(repository: Path, owner: staff.StaffRow, commit: str) -> str:
+def live_use(repository: Path, commit: str, queue_unit: str | None) -> str:
+    """Name a use that needs the tip; a None queue unit skips the queue check."""
     if reason := copy_use(commit):
         return reason
     if land_runs.holds(land_runs.running_lands(), commit):
@@ -289,10 +290,10 @@ def live_use(repository: Path, owner: staff.StaffRow, commit: str) -> str:
     places = land_queue.places()
     if not isinstance(places, land_queue.NoLine) and (place := land_queue.place_of(places, commit)):
         return f"queued checkpoint {place.label} names the commit"
-    return batch_use(repository, commit) or queue_use(owner.name)
+    return batch_use(repository, commit) or (queue_use(queue_unit) if queue_unit is not None else "")
 
 
-def end_tip(repository: Path, owner: staff.StaffRow, origin: Origin, tip: Tip, now: datetime) -> Tip:
+def end_tip(repository: Path, origin: Origin, tip: Tip, now: datetime, *, queue_unit: str | None) -> Tip:
     """End a recorded tip if its branch and uses still allow it."""
     try:
         ref = branch_ref(repository, tip.branch)
@@ -303,7 +304,7 @@ def end_tip(repository: Path, owner: staff.StaffRow, origin: Origin, tip: Tip, n
             raise Refused("the origin tip changed")
         if reason := protection(repository, tip.branch, ref):
             raise Refused(reason)
-        if reason := live_use(repository, owner, tip.commit):
+        if reason := live_use(repository, tip.commit, queue_unit):
             step_report.report("branch", "kept", f"{tip.branch}: {WAITS_FOR_USE}: {' '.join(reason.splitlines())}")
             return replace(tip, state=TipState.WAITING)
         result = origin_deletion.delete(repository, "origin", ref, tip.commit, expected_push_url=origin.push_url)
@@ -316,6 +317,29 @@ def end_tip(repository: Path, owner: staff.StaffRow, origin: Origin, tip: Tip, n
             worktree_records.Refused, checkpoint_gate.Stop) as error:
         step_report.report("branch", "kept", f"{tip.branch}: {' '.join(str(error).splitlines())}")
         return tip
+
+
+def on_main(repository: Path, commit: str, main_tip: str) -> bool:
+    """Tell if origin main holds the commit; a missing object reads as not on main."""
+    return not git(repository, "merge-base", "--is-ancestor", commit, main_tip).returncode
+
+
+def end_landed(repository: Path, ledger: TipLedger, origin: Origin) -> None:
+    """End each recorded tip whose commit is on origin main.
+
+    Main holds the commit, so a queue run can still read it: the queue check stays out.
+    The deletions run outside the ledger lock, so a unit push does not wait for them.
+    """
+    main_tip = origin_deletion.exact_tip(partial(git, repository), "refs/heads/main", origin.push_url)
+    if not main_tip:
+        raise Refused("origin has no main branch")
+    with ledger.locked() as rows:
+        landed = [tip for tip in rows if tip.state is not TipState.DELETED and on_main(repository, tip.commit, main_tip)]
+    now = datetime.now(UTC)
+    ended = {tip: end_tip(repository, origin, tip, now, queue_unit=None) for tip in landed}
+    with ledger.locked() as rows:
+        # A row that changed since the first read keeps its newer state.
+        ledger.save([ended.get(row, row) for row in rows], now)
 
 
 class Arguments(argparse.Namespace):
@@ -350,7 +374,7 @@ def push(repository: Path, ledger: TipLedger, owner: staff.StaffRow, origin: Ori
                     or (older.item != item and older.kind is not TipKind.REPLACED
                         and older.state is not TipState.WAITING)):
                 continue
-            rows[index] = end_tip(repository, owner, origin, older, now)
+            rows[index] = end_tip(repository, origin, older, now, queue_unit=owner.name)
         ledger.save([*rows, tip], now)
     print(name)
 
@@ -390,12 +414,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     _ = pushing.add_argument("commit")
     naming = verbs.add_parser("name")
     _ = naming.add_argument("--replaced", nargs="+", required=True)
+    _ = verbs.add_parser("landed", help="delete the round branches whose commit is on origin main")
     args = parser.parse_args(argv, namespace=Arguments())
     try:
         repository = git_files.locate(Path.cwd()).toplevel
-        owner = caller_unit()
         origin = read_origin(repository)
         ledger = TipLedger.for_origin(origin)
+        if args.verb == "landed":
+            end_landed(repository, ledger, origin)
+            return 0
+        owner = caller_unit()
         if args.verb == "push":
             push(repository, ledger, owner, origin, args)
         else:

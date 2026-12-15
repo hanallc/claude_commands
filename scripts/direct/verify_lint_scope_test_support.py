@@ -23,6 +23,7 @@ from typing import ClassVar, TypedDict, cast, override
 import unittest
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.shell_test_support import shell_functions
+from scripts.direct.verify_machine_pin_test_support import machine_pin
 
 
 VERIFY = Path(__file__).with_name("verify.sh")
@@ -487,9 +488,10 @@ raise SystemExit(128 + signal if signal else result.returncode)
     ) -> subprocess.CompletedProcess[str]:
         self.events.unlink(missing_ok=True)
         self.taplo_events.unlink(missing_ok=True)
+        arguments, pin = machine_pin(arguments)
         return subprocess.run(
             ["bash", str(VERIFY), *arguments], cwd=cwd,
-            env={**self.environment, "TEST_TAPLO_STATUS": str(taplo_status)},
+            env={**self.environment, **pin, "TEST_TAPLO_STATUS": str(taplo_status)},
             capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS,
         )
 

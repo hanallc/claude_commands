@@ -967,7 +967,7 @@ def send_message(
         result = subprocess.run(
             session_send.send_argv("--to", target, "--from", "mac-test", "--summary", summary,
                                    "--key", key, "--repeat-minutes", f"{repeat_minutes:g}",
-                                   "--text", text, send_script=send_script),
+                                   "--text", text, send_script=send_script, urgent=False),
             capture_output=True,
             text=True,
             check=False,

@@ -22,6 +22,7 @@ from typing import Literal, cast, override
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
+from scripts.console_text.test_support import accepting_console_text
 from scripts.for_you.action import PRICE_READ_REQUESTER, ActionStore, ActionStoreError, WordDecision
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib import atomic_file
@@ -61,6 +62,7 @@ class ForYouTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
+        self.enterContext(accepting_console_text())
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
@@ -93,8 +95,10 @@ class ForYouTests(unittest.TestCase):
 
     def file_refusal(self, unit: staff.StaffRow, now: datetime) -> update_registration.QuestionRecord:
         draft = update_registration.RefusalQuestion(
-            f"{unit.id}/session/reset", "it cannot move the file", "mv old new", "The permission check refused the command.",
-            "The archive needs the file.", (("Move it", "The archive gets the file."), ("Keep it", "The file stays here.")))
+            f"{unit.id}/session/reset", "The unit tried to move it.", "mv old new", "The permission check refused the command.",
+            "The archive needs the file.", (update_registration.RefusalAnswer("Move it", "The archive gets the file."),
+                                            update_registration.RefusalAnswer("Keep it", "The file stays here.")),
+            "Move the file?")
         return update_registration.file_refusal_question(unit, now, draft)
 
     def refusal_members(self) -> tuple[staff.StaffSnapshot, staff.StaffRow]:
@@ -124,6 +128,8 @@ class ForYouTests(unittest.TestCase):
         self.assertIn('data-count="1" data-count-confirmed', markup)
         self.assertIn('This question is not ready to answer yet. It is tried again each minute.', markup)
         self.assertIn('<time datetime="2026-12-05T09:00:00-08:00">Dec 05, 2026, 09:00 PST</time>', markup)
+        self.assertIn('data-for-you-close>Close item</button>', markup)
+        self.assertNotIn('data-review-item-link=""', markup)
         self.assertIn('data-for-you-partial role="status" hidden', markup)
         self.assertIn('data-for-you-sources role="status" hidden', markup)
         with patch.object(staff, "snapshot", return_value=members):
@@ -195,7 +201,8 @@ class ForYouTests(unittest.TestCase):
               patch.object(answer_sources, "file_saved_question")):
             record = self.file_refusal(unit, now)
         job = refused_actions.RefusalScan(self.root / "projects", self.root / "watch", self.root / "send",
-                                          staff.OWNER_MACHINE, now.timestamp(), 0, 10)
+                                          staff.OWNER_MACHINE, now.timestamp(), 0, 10,
+                                          refused_actions.RefusalCommandLimits(2000, 40))
         no_members = staff.StaffSnapshot(())
         with (patch.object(answer_sources, "file_saved_question", side_effect=OSError("Studio cannot save.")),
               redirect_stderr(StringIO())):
@@ -213,7 +220,7 @@ class ForYouTests(unittest.TestCase):
             refused_actions.scan(job, members)
         self.assertEqual(refused_actions.filing_failures(record), 0)
         row, = for_you.read(self.config, members=members, include_running_revision=False).open_rows
-        self.assertIn("Open question", for_you_page.card(row))
+        self.assertIn("Ask question", for_you_page.card(row))
 
     def test_parked_refusal_returns_to_for_you_at_its_deadline(self) -> None:
         members, unit = self.refusal_members()
@@ -603,7 +610,7 @@ class ForYouTests(unittest.TestCase):
                          ["Apply the oldest open request.", "Apply new settings."])
         self.assertEqual(row.requested_by, "Alice")
         self.assertEqual(row.created_at, oldest)
-        self.assertEqual(review_items.for_you_item(row, staff.snapshot()).times.filed,
+        self.assertEqual(for_you.review_item(row, staff.snapshot()).times.filed,
                          datetime.fromisoformat(oldest))
 
     def test_rebuild_card_shows_why_and_a_legacy_request_without_a_reason(self) -> None:
@@ -617,7 +624,7 @@ class ForYouTests(unittest.TestCase):
         members = staff.snapshot()
         inputs = review_page.ReviewBodyInputs(change_page.ReviewBrowser("fixture"), members, 4,
                                               {}, ZoneInfo("America/Los_Angeles"), staff_names.StaffNames(members))
-        markup = review_page.details(review_items.for_you_item(row, members), inputs)
+        markup = review_page.details(for_you.review_item(row, members), inputs)
         self.assertIn("<h3>Why</h3>", markup)
         self.assertIn('<span class="rebuild-secondary">No reason given</span>', markup)
         self.assertIn("Let you see when the &lt;toolchain&gt; test fails.", markup)
@@ -854,7 +861,7 @@ class ForYouTests(unittest.TestCase):
         names = staff.snapshot()
         inputs = review_page.ReviewBodyInputs(change_page.ReviewBrowser("fixture"), names, 4,
                                               {}, ZoneInfo("America/Los_Angeles"), staff_names.StaffNames(names))
-        markup = review_page.details(review_items.for_you_item(row, names), inputs)
+        markup = review_page.details(for_you.review_item(row, names), inputs)
         self.assertIn("The running revision is unknown.", markup)
 
     def test_a_damaged_observation_keeps_the_other_machines_running_revision(self) -> None:

@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import unittest
+from typing import override
 
 from scripts.direct.verify_examples_test_support import SeededExampleWorkspaceFixture
 
 
 class ExampleCacheTests(SeededExampleWorkspaceFixture):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.environment.update({"BUILDLOG_ITEM": "L2467", "BUILDLOG_ITEM_SOURCE": "STANDING"})
+
     def test_recorded_pass_does_not_hide_new_test(self) -> None:
         _ = self.package()
         example = self.example(source="fn main() {}\n")

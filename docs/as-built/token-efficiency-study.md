@@ -18,9 +18,22 @@ The status line's `For you:` row shows how many efficiency proposals wait on the
 - `counts_line` orders production counts as questions, changes, efficiency, proposals. It omits zero counts. "efficiency" has no plural. Every kind is available through `/next`.
 - The status line `Review:` row shows only the session's adhoc count (List 1096, nate 2026-12-01). Example: `Review: 3 adhoc items`.
 - Rebuild items combine system comparisons with open needs. See [Rebuild needs](rebuild-needs.md#status-line) for the cache and evaluation rules.
-- `scripts/statusline/adhoc_items.py` reads one number from `~/.local/state/adhoc_review/<session id>`. Pink text shows the count in any Claude session during `/adhoc_review`. The number is bold. Zero removes the file and the part.
+- `scripts/statusline/adhoc_items.py` reads one number from `~/.local/state/adhoc_review/<staff-id>`. Pink text shows the count during `/adhoc_review`. The number is bold. A zero count stays on disk and hides the row.
 - `scripts/hooks/showrunner_footer.py` and `scripts/statusline/counts_row.py` pass `FooterCounts` through without change.
 - Tests: `scripts/production/test_footer_counts.py` covers the parser, missing and non-UTF-8 ledgers, sources and render order. `scripts/statusline/test_statusline.py` covers the adhoc row end to end in the status line.
+
+Review counts and holds use the staff ID from the current staff row.
+A session without a staff row uses its session ID.
+On the Mac, a count write can be lost in the seconds after a clear, before the staff record arrives.
+
+Run `scripts/lib/py scripts/adhoc_review/migrate_legacy.py --dry-run` on each machine to list the file moves.
+Run again without `--dry-run` before the current session IDs change.
+The command uses the local staff record.
+It keeps the newer count when both keys exist.
+The command moves a legacy hold to the batch path if the batch does not exist.
+If the batch exists, the command prints one skip line and leaves the legacy hold in place.
+Delivery archives keep their original paths.
+If either review file is unreadable or invalid, the command leaves both files in place.
 
 ### The study layout (`~/.local/state/nightly-review/token-study/`)
 

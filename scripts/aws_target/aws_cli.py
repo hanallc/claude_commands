@@ -3,9 +3,15 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 import json
+import os
 import re
 import subprocess
 from typing import Protocol, cast, final
+
+from scripts.aws_target import paid_calls
+
+
+COST_EXPLORER_READ = ('ce', 'get-cost-and-usage')
 
 
 class AwsExecutor(Protocol):
@@ -20,10 +26,49 @@ def command_arguments(arguments: Sequence[str]) -> list[str]:
     return list(arguments)
 
 
+def aws_service_operation(arguments: Sequence[str]) -> tuple[str, str] | None:
+    """Give the service and operation of an aws command; each global option before them has one value."""
+    if not arguments or arguments[0] != 'aws':
+        return None
+    index = 1
+    while index < len(arguments) and arguments[index].startswith('--'):
+        index += 2
+    return (arguments[index], arguments[index + 1]) if index + 1 < len(arguments) else None
+
+
+def _run_counted_cost_explorer(argv: list[str], attempts: paid_calls.CostExplorerAttempts, *,
+                               capture_output: bool, text: bool, timeout: float, check: bool,
+                               env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    pipe = subprocess.PIPE if capture_output else None
+    try:
+        child: subprocess.Popen[str] = subprocess.Popen(argv, stdout=pipe, stderr=pipe, text=text, env=env)
+    except BaseException:
+        attempts.count -= 1
+        raise
+    with child:
+        try:
+            stdout, stderr = child.communicate(timeout=timeout)
+        except BaseException:
+            child.kill()
+            raise
+        result = subprocess.CompletedProcess(argv, child.wait(), stdout, stderr)
+    if check:
+        result.check_returncode()
+    return result
+
+
 def execute_command(arguments: Sequence[str], *, capture_output: bool, text: bool,
                     timeout: float, check: bool, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(command_arguments(arguments), capture_output=capture_output, text=text, timeout=timeout,
-                          check=check, env=env)
+    command = aws_service_operation(arguments)
+    argv = command_arguments(arguments)
+    if command == COST_EXPLORER_READ:
+        env = dict(os.environ if env is None else env, AWS_MAX_ATTEMPTS='1')
+        if '--no-paginate' not in argv:
+            argv.append('--no-paginate')
+        if (attempts := paid_calls.cost_explorer_attempts.get()) is not None and attempts.count:
+            return _run_counted_cost_explorer(argv, attempts, capture_output=capture_output, text=text,
+                                              timeout=timeout, check=check, env=env)
+    return subprocess.run(argv, capture_output=capture_output, text=text, timeout=timeout, check=check, env=env)
 
 
 class AwsUnavailable(RuntimeError):
@@ -71,11 +116,37 @@ class AwsCli:
         return self if region == self.region else AwsCli(self.profile, region, self.timeout_s, self.execute)
 
     def _run(self, service: str, operation: str, arguments: Sequence[str], timeout_s: float) -> str:
+        attempts = paid_calls.cost_explorer_attempts.get() if (service, operation) == COST_EXPLORER_READ else None
+        if attempts is None:
+            return self._run_once(service, operation, arguments, timeout_s)
+        for _ in range(attempts.retries):
+            attempts.start()
+            started_attempt = attempts.count
+            try:
+                return self._run_once(service, operation, arguments, timeout_s)
+            except AwsUnavailable as error:
+                code = aws_error_code(error, allow_status=True, operation='GetCostAndUsage')
+                if not (code in ('LimitExceededException', 'RequestLimitExceeded', 'InternalError',
+                                 'InternalFailure', 'ServiceUnavailable', '429')
+                        or code.startswith(('Throttl', 'TooManyRequests', 'RequestTimeout'))
+                        or len(code) == 3 and code.startswith('5') and code.isdecimal()):
+                    raise
+            except subprocess.TimeoutExpired:
+                if attempts.count < started_attempt:
+                    raise
+        attempts.start()
+        return self._run_once(service, operation, arguments, timeout_s)
+
+    def _run_once(self, service: str, operation: str, arguments: Sequence[str], timeout_s: float) -> str:
         result = self.execute(['aws', '--profile', self.profile, '--region', self.region,
                                service, operation, *arguments, '--output', 'json'], capture_output=True, text=True,
                               timeout=timeout_s, check=False)
         if result.returncode:
-            raise AwsUnavailable(result.stderr.strip() or f'{operation}: failed')
+            diagnostic = result.stderr.strip()
+            if service in ('s3', 's3api') and (header := re.search(r'^aws: \[ERROR\]: ', diagnostic, re.MULTILINE)):
+                if header.start():
+                    diagnostic = '\n'.join((diagnostic[header.start():], diagnostic[:header.start()].rstrip()))
+            raise AwsUnavailable(diagnostic or f'{operation}: failed')
         return result.stdout
 
     def call(self, operation: str, *arguments: str, service: str = 'ec2',

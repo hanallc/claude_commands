@@ -136,12 +136,34 @@ class RefillFacts:
 
     def dependencies(self, table: str, key: str, edges: tuple[tuple[str, str, str], ...]) -> None:
         """Replace the stored edges of one consumer row. A Git object never changes, so no trigger reads its edge: the
-        consumer row keeps its objects in its own `objects` column, and this stores no `git_object` edge."""
+        consumer row keeps its objects in its own `objects` column, and this stores no `git_object` edge.
+        Unchanged edges stay as they are, so a recalculation with the same sources writes no page (List 203)."""
+        wanted = {(kind, source): identity for kind, source, identity in edges if kind != "git_object"}
+        stored = cast(list[tuple[str, str, str]], self.connection.execute(
+            "SELECT source_kind,source_key,source_identity FROM refill_dependencies WHERE consumer_table=? AND consumer_key=?",
+            (table, key)).fetchall())
+        if {(kind, source): identity for kind, source, identity in stored} == wanted:
+            return
         _ = self.connection.execute(
             "DELETE FROM refill_dependencies WHERE consumer_table=? AND consumer_key=?", (table, key))
         _ = self.connection.executemany("INSERT OR REPLACE INTO refill_dependencies VALUES (?,?,?,?,?)",
                                       ((table, key, kind, source, identity) for kind, source, identity in edges
                                        if kind != "git_object"))
+
+    def replace_row(self, table: str, values: Mapping[str, object]) -> None:
+        """Write one memo row by its consumer key. A stored row gets only its changed columns, so SQLite rewrites no
+        index whose columns kept their values (List 203). The update fires the table's UPDATE triggers."""
+        columns = tuple(values)
+        stored = cast(tuple[object, ...] | None, self.connection.execute(
+            f"SELECT {','.join(columns)} FROM {table} WHERE consumer_key=?", (values["consumer_key"],)).fetchone())
+        if stored is None:
+            _ = self.connection.execute(f"INSERT INTO {table} ({','.join(columns)}) VALUES ({','.join('?' * len(columns))})",
+                                        tuple(values.values()))
+            return
+        changed = {column: value for (column, value), old in zip(values.items(), stored, strict=True) if value != old}
+        if changed:
+            _ = self.connection.execute(f"UPDATE {table} SET {','.join(f'{column}=?' for column in changed)} WHERE consumer_key=?",
+                                        (*changed.values(), values["consumer_key"]))
 
     def input_fact(self, kind: str, identities: object, version: int) -> str | UnstoredFact:
         key = (self.object_store, kind, input_identity(identities), version)

@@ -181,9 +181,14 @@ except FixtureHang as error:
 
     @unittest.skipUnless(HAS_PROC, "the process tree reads /proc")
     def test_process_tree_names_each_child_of_the_test_process(self) -> None:
-        child = subprocess.Popen(["sleep", "60"])
+        # Popen can return before the kernel sets the child's new arguments, so wait for its ready line.
+        code = "import time; print('ready', flush=True); time.sleep(60)"
+        child = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
         self.addCleanup(child.wait)
         self.addCleanup(child.kill)
+        assert child.stdout is not None
+        self.addCleanup(child.stdout.close)
+        self.assertEqual(child.stdout.readline(), "ready\n")
         written = io.StringIO()
         parent = next(line.split()[1] for line in Path("/proc/self/status").read_text().splitlines()
                       if line.startswith("PPid:"))
@@ -201,7 +206,7 @@ except FixtureHang as error:
         self.assertIn("hung fixture: process tree", lines[0])
         self.assertEqual(lines[1].split()[:2], [str(os.getpid()), parent])
         self.assertIn(f"  {child.pid} {os.getpid()} ", written.getvalue())
-        self.assertTrue(any(line.endswith("sleep 60") for line in lines))
+        self.assertTrue(any(line.endswith(f"{sys.executable} -c {code}") for line in lines), lines)
 
     @unittest.skipUnless(HAS_PROC, "the process tree reads /proc")
     def test_process_tree_shows_an_ignored_signal_and_the_wait_channel(self) -> None:

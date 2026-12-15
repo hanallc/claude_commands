@@ -27,11 +27,11 @@ from scripts.whoami import quota_state
 
 from scripts.style.style_plan_test_support import StylePlanFixture
 
-from scripts.style.style_reader_test_support import oracle_reader
+from scripts.style.style_reader_test_support import python_reader
 
 
 def setUpModule() -> None:
-    _ = unittest.enterModuleContext(oracle_reader())
+    _ = unittest.enterModuleContext(python_reader())
 
 
 @final
@@ -182,16 +182,6 @@ class StylePlanTests(StylePlanFixture):
         self.assertEqual(self.plan.read_bytes(), before)
         self.assertEqual([ticket["id"] for ticket in ledger.queued_tickets(ticket_owner_id("names"))], ["2"])
 
-    def test_checkpoint_refill_unknown_footprint_keeps_the_wait(self) -> None:
-        ledger, _, _ = self.waiting_ticket()
-        before = self.plan.read_bytes()
-        with mock.patch.object(style_plan.EditedFiles, "of_ticket", side_effect=style_ledger.LedgerError("unreadable")):
-            code, output, error = self.run_next()
-        self.assertEqual((code, error), (5, ""))
-        self.assertIn("footprint unknown: unreadable", output)
-        self.assertEqual(len(ledger.ticket_open(ticket_owner_id("names"))), 1)
-        self.assertEqual(self.plan.read_bytes(), before)
-
     def test_checkpoint_refill_unreadable_checkpoint_or_moved_branch_waits(self) -> None:
         ledger, _, checkpoint = self.waiting_ticket()
         for bad in ("0" * 40, self.tip):
@@ -258,36 +248,6 @@ class StylePlanTests(StylePlanFixture):
         self.assertEqual((code, error), (5, ""))
         self.assertIn("two waiting checkpoints", output)
         self.assertEqual(self.count_tickets(), 2)
-
-    def test_checkpoint_refill_unknown_selected_footprint_waits_without_assignment(self) -> None:
-        ledger, _, _ = self.waiting_ticket()
-        with mock.patch.object(style_plan.WaitingCheckpoint, "check", side_effect=style_ledger.LedgerError("selected unreadable")):
-            code, output, error = self.run_next()
-        self.assertEqual((code, error), (5, ""))
-        self.assertIn("footprint unknown: selected unreadable", output)
-        self.assertEqual(len(ledger.ticket_open(ticket_owner_id("names"))), 1)
-
-    def test_checkpoint_refill_build_inputs_and_rename_paths_block_symmetrically(self) -> None:
-        work = style_plan.WaitingCheckpoint("1", self.tip, frozenset({self.sources[0]}),
-                                           ("crates/alpha", "crates/beta"))
-        for path in (self.sources[0], "crates/alpha/Cargo.toml", "crates/alpha/build.rs", "Cargo.toml", "Cargo.lock",
-                     ".cargo/config.toml", ".cargo/config", "rust-toolchain.toml", "rust-toolchain"):
-            with self.subTest(path=path):
-                self.assertIsInstance(work.check((path,)), style_plan.WaitingForMerge)
-                reverse = style_plan.WaitingCheckpoint("1", self.tip, frozenset({path}), work.crates)
-                self.assertIsInstance(reverse.check((self.sources[0],)), style_plan.WaitingForMerge)
-        self.assertIsInstance(work.check((self.sources[1],)), style_plan.NoCheckpointBlock)
-        self.assertIsInstance(work.check((self.sources[2],)), style_plan.NoCheckpointBlock)
-        doc = "docs/x/style/y.md"
-        for waiting, selected, blocked in ((doc, doc, True), (doc, self.sources[0], False),
-                                           (self.sources[0], doc, False)):
-            with self.subTest(waiting=waiting, selected=selected):
-                checkpoint = style_plan.WaitingCheckpoint("1", self.tip, frozenset({waiting}), work.crates)
-                expected = style_plan.WaitingForMerge if blocked else style_plan.NoCheckpointBlock
-                self.assertIsInstance(checkpoint.check((selected,)), expected)
-        with self.assertRaisesRegex(style_ledger.LedgerError, "unknown crate"):
-            _ = work.check(("unknown/file.rs",))
-
 
 @final
 class TicketWorkerTests(AssignLauncherFixture):

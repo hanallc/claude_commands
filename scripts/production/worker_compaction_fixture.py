@@ -53,7 +53,7 @@ def run_compaction_helper_fixture() -> int:
 
     class HelperPane(herdr.Herdr):
         @override
-        def composer(self, pane: str) -> herdr.NoComposer:
+        def composer(self, pane: str, *, codex: bool = False) -> herdr.NoComposer:
             assert pane == worker_pane
             return herdr.NoComposer()
 

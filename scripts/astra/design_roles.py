@@ -41,6 +41,7 @@ from scripts.direct import plan_history, recorder_state
 from scripts.lib import conf
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import staff
+from scripts.production.development_roles import base_kind
 
 ROOT = Path(__file__).resolve().parents[2]
 Role = Literal['designer', 'reviewer']
@@ -48,6 +49,10 @@ DESIGNER_SANDBOX = 'danger-full-access'
 PRIVATE_DESIGN_ROOT_ENV = 'HELD_DESIGN_FIXTURE_STATE_ROOT'
 PRIVATE_START_CLAIM = 'private-pane-start'
 DESIGN_GENERATION_ENV = 'DESIGN_BINDING_GENERATION'
+
+
+def census_state_root() -> Path:
+    return Path(os.environ.get("ASTRA_ROLES_STATE") or "~/.local/state/astra/roles").expanduser()
 
 
 class AstraCensusProjection(Protocol):
@@ -238,7 +243,7 @@ def _checkout_path(repository: str, checkout: Checkout, membership: staff.StaffS
         return repository
     membership = staff.snapshot() if membership is None else membership
     owner = membership.by_id(checkout.owner)
-    if owner is None or owner.kind != 'unit':
+    if owner is None or base_kind(owner.kind) != 'unit':
         raise RoleRefused('checkout owner is absent: ' + checkout.owner)
     worktree = owner.worktree
     if not isinstance(worktree, (staff.PresentWorktree, staff.RemovedWorktree)):
@@ -744,7 +749,7 @@ def _resolve_legacy_role(design_id: str, instance: RoleInstance, *, local_staff:
     if isinstance(lifecycle, HeldWorker):
         worker = record.by_id(lifecycle.staff_id)
         owner = record.parent_of(worker) if worker is not None else None
-        if (worker is None or worker.kind != 'worker' or owner is None
+        if (worker is None or base_kind(worker.kind) != 'worker' or owner is None
                 or isinstance(worker.design_claim, staff.DesignWorkerClaim) and worker.design_claim != claim
                 or record.design_workers.get(claim, worker.id) != worker.id):
             parent = RoleIdentityUnresolved('the recorded worker has no proved staff parent', saved_parent)
@@ -862,7 +867,7 @@ def worker_parent(design: HeldDesign, role: Role, record: staff.StaffSnapshot) -
         raise RoleRefused('role has no active worker')
     row = record.by_id(instance.lifecycle.staff_id)
     parent = record.parent_of(row) if row is not None else None
-    if row is None or row.kind != 'worker' or parent is None:
+    if row is None or base_kind(row.kind) != 'worker' or parent is None:
         raise RoleRefused('role worker parent is unavailable')
     return parent
 
@@ -1101,11 +1106,9 @@ def open_role(repository: str, document: str, role: Role, area: str, *,
     """Reserve identity before creation; retries never make a replacement thread."""
     _allow_new_roles()
     if _private_start(state_root()):
-        from scripts.astra import astra_roles
-
         _ = _private_start(Path.home())
         _ = _private_start(ownership_root())
-        _ = _private_start(astra_roles.state_root())
+        _ = _private_start(census_state_root())
         if staff_file := os.environ.get('STAFF_FILE'):
             _ = _private_start(Path(staff_file))
     host = host or local_host()
@@ -1151,7 +1154,7 @@ def open_role(repository: str, document: str, role: Role, area: str, *,
         parent = instance.parent
         if isinstance(parent, RoleParentUnrecorded):
             caller = staff.snapshot().by_current_session(staff.runtime_id())
-            if caller is None or caller.kind not in ('unit', 'showrunner'):
+            if caller is None or base_kind(caller.kind) not in ('unit', 'showrunner'):
                 _save(_set_lifecycle(design, role, RoleNotOpened(creation_claim, 'not_started')))
                 raise RoleRefused('staff: caller: not opened: caller is not a unit or showrunner')
             parent = caller.id
@@ -1196,7 +1199,7 @@ def _begin_creation(design: HeldDesign, role: Role, claim: str) -> HeldDesign:
             raise RoleRefused('RoleNeedsRecovery: thread creation claim changed')
         if isinstance(current.binding, DesignUnbound):
             parent = staff.snapshot().by_id(instance.parent) if isinstance(instance.parent, str) else None
-            if parent is None or parent.kind not in ('unit', 'showrunner'):
+            if parent is None or base_kind(parent.kind) not in ('unit', 'showrunner'):
                 raise RoleRefused('the design role has no recorded parent')
             _ensure_review_recorder(current, directory, parent)
         if _private_start(directory):

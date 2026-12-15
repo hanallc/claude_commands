@@ -20,6 +20,7 @@ from scripts.lib import build_folders
 from scripts.lib import atomic_file, conf, git_exclude
 from scripts.production.staff import StaffId
 from scripts.production import staff
+from scripts.production.development_roles import base_kind
 
 
 class ConfigRefused(ValueError):
@@ -91,7 +92,7 @@ def default_port(worktree: Path, selected: AppPort | NoAppPort) -> AppPort | NoA
         raise ConfigRefused(f"unit_port_first ({first}) must be at most unit_port_last ({last})")
     reserved = {settings.whole("mac_run_port"), settings.whole("smoke_port")}
     for row in staff.snapshot().rows:
-        if row.kind != "unit":
+        if base_kind(row.kind) != "unit":
             continue
         configurations = [read_parked(row.id, cleanup=False)]
         if isinstance(row.worktree, (staff.PresentWorktree, staff.RemovedWorktree)):

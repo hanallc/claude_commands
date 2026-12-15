@@ -12,7 +12,8 @@ from typing import TypedDict, cast, final, override
 from unittest.mock import patch
 
 from scripts.agents.test_support import linux_process_fixture, ShutdownSendLeaf, ShutdownTestCase, write_machine_config
-from scripts.agents import remote
+from scripts.agents import remote, status_entry
+from scripts.lib import peer_reach
 from scripts.accounts import role_map
 from scripts.production import staff
 
@@ -107,25 +108,22 @@ raise SystemExit(int(os.environ.get("SHUTDOWN_TEST_SSH_STATUS", "0")))
 
         self.assertEqual((status, output), (3, "remote output"))
         called = self.invocation()
-        self.assertEqual(
-            called["arguments"][:3],
-            ["-o", "BatchMode=yes", "mac"],
-        )
+        self.assertEqual(called["arguments"][:5], [*peer_reach.ssh_options(), "mac"])
         self.assertEqual(called["stdin"], "request body")
         self.assertNotIn("ServerAliveInterval=15", called["arguments"])
         self.assertNotIn("ServerAliveCountMax=4", called["arguments"])
-        command = called["arguments"][3]
+        command = called["arguments"][5]
         self.assertIn('"$HOME/.claude/scripts/lib/py"', command)
         self.assertIn('"$HOME/.claude/scripts/agents/shutdown.py"', command)
         self.assertIn("status claude2 --json", command)
         self.assertTrue(command.endswith('; printf "rc=%s\\n" $?'))
 
-        authority = staff.PeerStatusAuthority(staff.snapshot(), role_map.RoleMap({"units": "claude2"}, "codex1"))
+        authority = status_entry.PeerStatusAuthority(staff.snapshot(), role_map.RoleMap({"units": "claude2"}, "codex1"))
         result = remote.run_remote(["status", "claude2", "--json", "--here"], stdin=authority.encode())
         self.assertEqual(result, (status, output))
         called = self.invocation()
-        self.assertTrue(called["arguments"][3].startswith("AGENTS_STATUS_STAFF_STDIN=1 "))
-        self.assertEqual(staff.decode_peer_status_authority(called["stdin"]), authority)
+        self.assertTrue(called["arguments"][5].startswith("AGENTS_STATUS_STAFF_STDIN=1 "))
+        self.assertEqual(status_entry.decode_peer_status_authority(called["stdin"]), authority)
 
     def test_missing_remote_status_line_is_unreachable(self) -> None:
         _ = os.environ.pop("SHUTDOWN_TEST_REMOTE_STATUS", None)
@@ -146,14 +144,7 @@ raise SystemExit(int(os.environ.get("SHUTDOWN_TEST_SSH_STATUS", "0")))
 
         self.assertEqual(status, 0)
         called = self.invocation()
-        self.assertEqual(
-            called["arguments"][:3],
-            [
-                "-o",
-                "BatchMode=yes",
-                "mac",
-            ],
-        )
+        self.assertEqual(called["arguments"][:5], [*peer_reach.ssh_options(), "mac"])
 
     def test_while_link_alive_waits_for_remote_status_beyond_a_time_limit(
         self,

@@ -14,7 +14,7 @@ from typing import cast
 
 
 from scripts.production import add_unit, showrunners, staff, staff_move, staff_sources
-from scripts.production.development_roles import is_test_role
+from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.production.production_doc import Production, Refusal, read_production
 
 
@@ -31,9 +31,9 @@ def build(from_name: str, given: str, to_name: str) -> UnitTransfer:
     giving = read_production(from_name, record=record)
     receiving = read_production(to_name, record=record)
     selected = record.by_id(staff.StaffId(given))
-    if (selected is not None and selected.kind == "unit"
+    if (selected is not None and base_kind(selected.kind) == "unit"
             and (selected.reports_to(giving.owner.id) or selected.reports_to(receiving.owner.id))
-            and all(is_test_role(row.name) for row in (selected, giving.owner, receiving.owner))):
+            and all(is_test_kind(row.kind) for row in (selected, giving.owner, receiving.owner))):
         return UnitTransfer(selected, receiving.owner, receiving, selected.name)
     found = staff_sources.member(staff_sources.UnitMember(giving.name, given), record)
     if isinstance(found, staff_sources.NoSuchMember):
@@ -51,7 +51,7 @@ def _test_transfer_parents(from_name: str, to_name: str, record: staff.StaffSnap
         receiving = showrunners.owner_for(to_name, record)
     except ValueError:
         return None
-    if not (is_test_role(giving.name) and is_test_role(receiving.name)):
+    if not (is_test_kind(giving.kind) and is_test_kind(receiving.kind)):
         return None
     return giving, receiving
 
@@ -59,8 +59,8 @@ def _test_transfer_parents(from_name: str, to_name: str, record: staff.StaffSnap
 def apply(from_name: str, unit: str, to_name: str) -> UnitTransfer:
     record = staff.snapshot()
     selected = record.by_id(staff.StaffId(unit))
-    name = selected.name if selected is not None and selected.kind == "unit" else unit
-    parents = _test_transfer_parents(from_name, to_name, record) if is_test_role(name) else None
+    parents = (_test_transfer_parents(from_name, to_name, record)
+               if selected is None or is_test_kind(selected.kind) else None)
     recovered = None if parents is None else staff.recover_profile_transfer(parents[0].id, unit, parents[1].id)
     if recovered is None:
         with staff.supplied_snapshot(record):
@@ -69,10 +69,10 @@ def apply(from_name: str, unit: str, to_name: str) -> UnitTransfer:
         assert parents is not None
         receiving = parents[1]
         request = UnitTransfer(recovered.member, receiving, read_production(receiving), recovered.member.name)
-    if parents is None and is_test_role(request.member.name):
+    if parents is None and is_test_kind(request.member.kind):
         parents = _test_transfer_parents(from_name, to_name, record)
     selectors = None
-    if parents is not None and is_test_role(request.member.name):
+    if parents is not None and is_test_kind(request.member.kind):
         selectors = parents[0].id, request.member.id, request.parent.id
     with staff.row_operation(str(request.member.id)):
         saved = staff.recover_profile_transfer(*selectors) if selectors is not None else None
