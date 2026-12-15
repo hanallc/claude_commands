@@ -677,6 +677,7 @@ class GateCleanupAttempt:
     reservation: ledger.GateReservation
     launch: dict[str, object]
     launch_record_checked: bool
+    launch_record_read: bool = False
 
 
 @dataclass(frozen=True)
@@ -747,10 +748,13 @@ def cleanup_requests(paths: Sequence[Path], worker: GateWorker) -> bool:
             attempt = ledger.text(read(path), 'attempt')
             reservation = worker.book.read_gate_booking(attempt)
             if reservation is not None:
-                launch_path = path.parent / 'launch.json'
-                launch = (read(launch_path)
-                          if isinstance(reservation.cleanup, ledger.GateCleanupNotStarted) and launch_path.exists() else {})
-                attempts.append(GateCleanupAttempt(reservation, launch, True))
+                launch: dict[str, object] = {}
+                launch_record_read = False
+                if isinstance(reservation.cleanup, ledger.GateCleanupNotStarted):
+                    with suppress(FileNotFoundError):
+                        launch = read(path.parent / 'launch.json')
+                        launch_record_read = True
+                attempts.append(GateCleanupAttempt(reservation, launch, True, launch_record_read))
         except (OSError, ValueError, KeyError, TypeError) as error:
             print('gate cleanup: ' + str(error), file=sys.stderr)
             complete = False
@@ -779,13 +783,14 @@ def cleanup_attempts(attempts: Sequence[GateCleanupAttempt], worker: GateWorker)
             if instance:
                 boxes.append(GateTermination(reservation.attempt, ledger.GateCleanupTargets(region, (instance,)),
                                              reservation.owner))
-            elif 'arguments' in launch or reservation.client_token:
+            elif 'arguments' in launch or (reservation.client_token and not item.launch_record_read):
                 token = (ledger.text(ledger.mapping(launch['arguments']), 'ClientToken') if 'arguments' in launch
                          else reservation.client_token)
                 uncertain.append(UncertainGateLaunch(reservation, (region,), 'Name=client-token,Values=' + token))
-            elif item.launch_record_checked:
+            elif item.launch_record_read or item.launch_record_checked:
                 worker.book.resolve_gate(reservation.attempt, ledger.GateAbsent(int(worker.clock())),
-                                         expected_owner=reservation.owner, settings_path=worker.settings_path)
+                    expected_owner=reservation.owner, settings_path=worker.settings_path,
+                    unsent_client_token=reservation.client_token if item.launch_record_read else None)
             else:
                 regions = (reservation.region,) if reservation.region else tuple(settings().words('regions'))
                 uncertain.append(UncertainGateLaunch(reservation, regions, 'Name=tag:GateAttempt,Values=' + reservation.attempt))
@@ -1454,6 +1459,7 @@ class GateWorker:
                 continue
             launch: dict[str, object] = {}
             checked = False
+            launch_record_read = False
             if (isinstance(reservation.cleanup, ledger.GateCleanupNotStarted)
                     and isinstance(reservation.owner, ledger.GateWorkerOwner)):
                 folder = Path(reservation.owner.folder)
@@ -1461,12 +1467,13 @@ class GateWorker:
                 try:
                     with suppress(FileNotFoundError):
                         launch = read(launch_path)
+                        launch_record_read = True
                     checked = (folder / 'request.json').exists()
                 except (OSError, ValueError, RecursionError) as error:
                     detail = ' '.join(str(error).split())
                     print(f'Gate cleanup could not read {launch_path}: {detail}', file=sys.stderr)
                     continue
-            attempts.append(GateCleanupAttempt(reservation, launch, checked))
+            attempts.append(GateCleanupAttempt(reservation, launch, checked, launch_record_read))
         _ = cleanup_attempts(attempts, self)
 
     def record_spot_pause(self, attempt: str, owner: ledger.GateWorkerOwner | ledger.GateOwnerUnknown,
