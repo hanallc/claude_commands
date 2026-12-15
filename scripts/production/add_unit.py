@@ -312,9 +312,10 @@ def _unit_admission_kind(production: Production, name: str, record: staff.StaffS
     member = record.by_current_session(native) if native else None
     if member is not None and development_roles.base_kind(member.kind) == "unit":
         return member.kind
-    member = next((row for row in record.children(production.owner.id, "unit") if row.name == name), None)
-    if member is not None:
-        return member.kind
+    members = record.find(parent=production.owner.id)
+    for kind in ("unit", "test_unit"):
+        if any(row.name == name and row.kind == kind for row in members):
+            return kind
     kinds = ("unit", "test_unit") if development_roles.is_test_kind(production.owner.kind) else ("unit",)
     for kind in kinds:
         if any(row.name == name for row in record.find(kind=kind)):
@@ -721,7 +722,9 @@ def _clear_unit_intent(production: Production, unit: str) -> None:
 
 def _retired_pilot_opening(production: Production, unit: str, record: staff.StaffSnapshot) -> Path | None:
     """Find the opening for an admitted pilot that the authority removed."""
-    if record.completeness is not staff.StaffCompleteness.COMPLETE:
+    if (record.completeness is not staff.StaffCompleteness.COMPLETE
+            or not development_roles.is_test_kind(production.owner.kind)
+            or not development_roles.is_test_kind(_unit_admission_kind(production, unit, record))):
         return None
     path = unit_intent_path(production, unit)
     if not isinstance(read_pilot_approval(path), ConfirmedPilotPublication):
@@ -757,7 +760,7 @@ def _pilot_intent_parents(record: staff.StaffSnapshot, address: registry_rows.Ro
     name = address.components[-1]
     if not name or Path(name).name != name or name in (".", ".."):
         raise ValueError("invalid pilot unit name")
-    return tuple(row for row in record.rows if development_roles.base_kind(row.kind) == "showrunner"
+    return tuple(row for row in record.rows if row.kind == "test_showrunner"
                  and isinstance(row.doc, (staff.LiveDoc, staff.WrappedDoc))
                  and (len(address.components) == 1 or address.components[0] in row.current_and_former_names))
 
@@ -807,7 +810,12 @@ def pilot_profile_reserved(address: registry_rows.RoleKey, value: str, record: s
             continue
         if not staff.same_worktree_host(doc.machine, peer):
             return True
-    status, output = remote.run_remote(["_pilot-intent-active", address.encoded(), value])
+    key = address.encoded()
+    status, output = remote.run_remote(["_pilot-intent-active", key, value])
+    if status == 255:
+        print(f"Kept {key} because {peer} did not answer the pilot intent check.", file=sys.stderr)
+    elif status or output not in ("active", "absent"):
+        print(f"Kept {key} because {peer} did not confirm the pilot intent status.", file=sys.stderr)
     return status != 0 or output != "absent"
 
 
@@ -1842,36 +1850,14 @@ def require_stopped_codex_unit(unit: str, enrolled: staff.StaffRow) -> None:
     if isinstance(observed, herdr.StoppedConversation):
         return
     detail = f"{unit}: the enrolled Codex conversation still runs as {identity}."
-    if len(observed.pids) == 1:
-        command = shlex.join(["agents", "stop", enrolled.id])
-        raise EnrolledCodexConversationRunning(f"{detail} Run {command} to stop the enrolled unit. Then repeat Add Unit.")
-    if observed.pids:
+    if len(observed.pids) > 1:
         raise EnrolledCodexConversationRunning(f"{detail} More than one process hosts this conversation.")
-
-    from scripts.message import codex_daemon
-
-    homes: list[Path] = []
-    other_sessions: set[str] = set()
-    for read in codex_daemon.read_daemons(os.environ):
-        loaded = read.sessions
-        if not isinstance(loaded, list) or not any(session.thread_id == identity for session in loaded):
-            continue
-        if len(loaded) == 1:
-            homes.append(read.owner.home)
-        else:
-            other_sessions.update(session.thread_id for session in loaded if session.thread_id != identity)
-    if other_sessions:
-        others = ", ".join(sorted(other_sessions))
-        raise EnrolledCodexConversationRunning(f"{detail} Stopping the daemon would also stop sessions {others}.")
-    if not homes:
-        raise EnrolledCodexConversationRunning(f"{detail} The daemon home is unproved. Repeat Add Unit to check the owner.")
-    actions: list[str] = []
-    for home in homes:
-        stop = member_launch.codex_command(operation="stop-daemon", codex_home=home)
-        environment = [f"{key}={value}" for key, value in stop.environment.items()]
-        command = shlex.join(["env", *environment, *stop.argv])
-        actions.append(f"Run {command} to stop the account daemon and its loaded sessions.")
-    raise EnrolledCodexConversationRunning(f"{detail} {' '.join(actions)} Then repeat Add Unit.")
+    if enrolled.kind != "test_unit":
+        raise EnrolledCodexConversationRunning(detail)
+    command = shlex.join(["agents", "stop", enrolled.id])
+    if not observed.pids:
+        raise EnrolledCodexConversationRunning(f"{detail} Run {command} to request a stop for the enrolled unit.")
+    raise EnrolledCodexConversationRunning(f"{detail} Run {command} to stop the enrolled unit. Then repeat Add Unit.")
 
 
 def reopen_stopped_codex_claim(request: UnitLaunch, intent: member_launch.UnitLaunchIntent, pending: Path,
@@ -2675,7 +2661,8 @@ def ensure_staff_unit(production: Production, unit: str, *,
         raise Refusal(f"unit {unit}: no filled worktree for admission")
     staff.validate_unit_name_for_write(unit)
     runner = ensure_staff_showrunner(production)
-    return pane_launch.staff_admitted(staff.ensure("unit", name=unit_names.name(unit), parent=staff.ReportsTo(runner.id),
+    kind = _unit_admission_kind(production, unit, record, runtime_id)
+    return pane_launch.staff_admitted(staff.ensure(kind, name=unit_names.name(unit), parent=staff.ReportsTo(runner.id),
                                                   worktree=worktree, runtime_id=runtime_id, unit_type=unit_type,
                                                   unit_process=unit_process))
 
@@ -2729,6 +2716,9 @@ def _main(argv: list[str]) -> int:
             except unit_names.BadName as error:
                 raise Refusal(str(error)) from error
             with staff.slot_operation(claim, unit):
+                locked_record = staff.authority_snapshot()
+                if not development_roles.is_test_kind(_unit_admission_kind(production, unit, locked_record, native)):
+                    raise Refusal("--drop-launch-intent requires a test unit")
                 path = unit_intent_path(production, unit)
                 if isinstance(read_pilot_approval(path), ConfirmedPilotPublication):
                     raise Refusal(f"{unit}: cannot drop a launch intent with a confirmed pilot publication")
@@ -2754,12 +2744,15 @@ def _main(argv: list[str]) -> int:
                if named_launch else staff.row_operation(request.unit_id)) as locked):
             identity_record = (locked if isinstance(locked, staff.StaffSnapshot) else
                                staff.authority_snapshot() if named_launch else staff.initial_snapshot())
-            if named_launch:
-                _clear_retired_pilot_intent(request.production, request.unit_id, identity_record)
-            request = (launch_request(args, record=identity_record, allow_namesakes=True) if named_launch else
-                       launch_request(args, record=identity_record))
             test_role = development_roles.is_test_kind(
                 _unit_admission_kind(request.production, request.unit_id, identity_record, native))
+            if candidate and not test_role:
+                raise Refusal("--profile requires a test unit")
+            named_launch = named_launch and test_role
+            if named_launch:
+                _clear_retired_pilot_intent(request.production, request.unit_id, identity_record)
+            request = launch_request(args, record=identity_record, allow_namesakes=named_launch)
+            named_launch = request.allow_namesakes
             explicit_autocompact = cast(str, args.autocompact)
             if (explicit_autocompact and isinstance(request.session, ResumedSession)
                     and isinstance(request.session.handoff, ResumeStoppedSession)

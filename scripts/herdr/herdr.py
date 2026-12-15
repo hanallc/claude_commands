@@ -5051,7 +5051,7 @@ def check_target(target: str | AgentProcessIdentity, *, action: Literal["signal"
             if isinstance(recipient, PromptRecipientUnavailable):
                 return retain("recipient is unknown; input retained")
             if recipient.pid != observed.pid:
-                if isinstance(observed, CodexPaneSession):
+                if isinstance(observed, CodexPaneSession) and _test_session_kind(observed.session_id):
                     current = client.pane_agent_process(place.pane, actual_terminal)
                     if current.pid == observed.pid and isinstance(current.start_ticks, int):
                         raise HerdrFailure(f"recipient changed; would {verb} another process in session {target}",

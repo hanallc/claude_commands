@@ -2393,7 +2393,7 @@ class PromptSubmissionTests(unittest.TestCase):
         self.assertEqual(self.typed, [])
         self.assertEqual(self.enters, [])
 
-    def test_codex_opening_retries_an_unconfirmed_pid_change(self) -> None:
+    def test_codex_opening_refuses_a_confirmed_pid_change_only_for_a_test_role(self) -> None:
         pane = "destination:p1"
         self.screen = "› "
         self.submit_on_type = True
@@ -2401,24 +2401,42 @@ class PromptSubmissionTests(unittest.TestCase):
         recipient = herdr.ClaimedPromptRecipient("destination-terminal",
             herdr.PromptRecipientProcess(generation.pid, "saved-start"), generation)
         native = herdr.NativeAgentProcess(herdr.PaneSessionReport(self.transcript.session_id), "saved-start", {})
+        real = staff.StaffRow(staff.native_id(fixture_runtime_id("codex-showrunner")), "showrunner",
+                              "i1716-fixture-showrunner", staff.StaffRoot(),
+                              current_session=staff.StaffId(self.transcript.session_id))
+        test = replace(real, kind="test_showrunner", name="fixture-test-showrunner")
+        allow_recovery = False
         for pid in (23456, 23457):
             foreground_test_support.write_argv(self.root / "proc", pid, ["codex"])
 
         def pane_info(*_arguments: str) -> dict[str, object]:
-            pid = 23457 if self.elapsed == 0 else generation.pid
+            pid = generation.pid if allow_recovery and self.elapsed > 0 else 23457
             return {"process_info": {"shell_pid": 23455, "foreground_process_group_id": pid,
                                      "foreground_processes": [{"pid": pid, "argv": ["codex"]}]}}
 
         opening = herdr.OpeningPrompt("resume the saved work", self.transcript, codex=True, claimed_recipient=recipient)
         with (patch.object(self.client, "result", side_effect=pane_info),
-              patch.object(self.client, "pane_agent_process", return_value=generation) as process,
+              patch.object(self.client, "pane_agent_process", return_value=herdr.AgentProcessIdentity(23457, 124)) as process,
+              patch.object(staff, "local_by_current_session", return_value=real) as owner,
               patch.object(herdr, "native_process", return_value=native)):
-            process.return_value = herdr.AgentProcessIdentity(23457, 124)
+            retained = self.client.submit_opening_prompt(pane, opening, self.launched_at, 2000)
+            assert isinstance(retained, herdr.PromptNotSubmitted)
+            self.assertEqual(retained.reason, "prompt target is unknown; session retained")
+            self.assertGreaterEqual(self.elapsed, 2)
+            self.assertEqual(self.typed, [])
+            self.assertEqual(self.enters, [])
+            process.assert_not_called()
+
+            self.elapsed = 0
+            owner.return_value = test
             refused = self.client.submit_opening_prompt(pane, opening, self.launched_at, 2000)
             assert isinstance(refused, herdr.PromptNotSubmitted)
             self.assertIn("recipient changed", refused.reason)
+            self.assertEqual(self.elapsed, 0)
             self.assertEqual(self.typed, [])
+            self.assertEqual(self.enters, [])
             process.return_value = generation
+            allow_recovery = True
             outcome = self.client.submit_opening_prompt(pane, opening, self.launched_at, 2000)
         self.assertIsInstance(outcome, herdr.PromptSubmitted)
         self.assertEqual(len(self.typed), 1)

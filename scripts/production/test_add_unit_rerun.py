@@ -1,7 +1,7 @@
 """A stopped add-unit command finishes on the same row and session."""
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from contextlib import ExitStack, nullcontext, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from dataclasses import replace
@@ -13,7 +13,6 @@ from pathlib import Path
 import runpy
 import shlex
 import signal
-import subprocess
 import sys
 from subprocess import CompletedProcess
 from typing import cast, override
@@ -23,7 +22,7 @@ from unittest.mock import patch
 from scripts.production.add_unit_test_support import AddUnitTestCase, configure_test_zone, fixture_claude_pane_launch
 from scripts.production import add_showrunner, add_unit, showrunners
 from scripts.production import add_showrunner_test_support
-from scripts.accounts import accounts, role_map
+from scripts.accounts import accounts, moves, role_map
 from scripts.agents import member_launch, pane_record, remote, shutdown, stop_resume, worker_lifecycle
 from scripts.herdr import foreground_test_support, herdr, herdr_types, pane_launch, turn_end, worker_panes
 from scripts.direct import pass_record
@@ -564,13 +563,22 @@ class AddUnitRerunTests(AddUnitTestCase):
     def test_codex_retry_checks_the_live_staff_session_when_the_claim_names_an_old_session(self) -> None:
         self.assert_codex_stop_then_retry(replacement=True)
 
-    def test_codex_retry_names_the_daemon_stop_only_when_it_hosts_one_session(self) -> None:
-        self.assert_codex_stop_then_retry(daemon=True)
+    def test_codex_retry_names_only_the_staff_stop_for_a_daemon_session(self) -> None:
+        native = staff.native_id(fixture_runtime_id("daemon-only-unit"))
+        member = staff.StaffRow(native, "test_unit", "fixture-daemon-unit", staff.StaffRoot(), current_session=native)
+        daemon = codex_daemon.CodexDaemon(self.root, self.root / "control.sock")
+        loaded = codex_daemon.DaemonSession(native, str(self.checkout), "idle")
+        with (patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("codex", ())),
+              patch.object(codex_daemon, "read_daemons", return_value=[codex_daemon.DaemonRead(daemon, [loaded])]) as reads,
+              self.assertRaisesRegex(add_unit.EnrolledCodexConversationRunning, f"Run agents stop {member.id}") as refusal):
+            add_unit.require_stopped_codex_unit(member.name, member)
+        self.assertNotIn("app-server daemon stop", str(refusal.exception))
+        reads.assert_not_called()
 
     def test_codex_retry_resumes_the_retained_session_after_agents_stop(self) -> None:
         self.assert_codex_stop_then_retry()
 
-    def assert_codex_stop_then_retry(self, *, replacement: bool = False, daemon: bool = False) -> None:
+    def assert_codex_stop_then_retry(self, *, replacement: bool = False) -> None:
         pilot = prepare_pilot_launch(self)
         with patch.dict(os.environ, self.env):
             production = read_production(pilot.parent.name)
@@ -596,28 +604,14 @@ class AddUnitRerunTests(AddUnitTestCase):
             _ = rollout.write_text(json.dumps({"type": "event_msg", "timestamp": delivered_at.isoformat(),
                                                "payload": {"type": "user_message", "message": fields["prompt"]}}) + "\n")
         claim = pending.read_bytes()
-        # Put the fixture daemon in a different home to check the command's account selection.
-        daemon_home = self.root / "daemon home"
-        daemon_home.mkdir()
-        loaded = daemon_home / "loaded"
-        loaded.touch()
-        daemon_owner = codex_daemon.CodexDaemon(daemon_home, daemon_home / "control.sock")
-        other_session = fixture_runtime_id(pilot.name + "-other")
-        shared_daemon = False
         pid = 199111
-        live_pid = not daemon
+        live_pid = True
         native = herdr.NativeAgentProcess(herdr.EnvironmentThread(identity), "fixture-start", {})
-
-        def observe_daemons(_environment: Mapping[str, str]) -> list[codex_daemon.DaemonRead]:
-            active = [codex_daemon.DaemonSession(identity, str(self.unit_tree(pilot.name)), "idle")] if loaded.exists() else []
-            if shared_daemon:
-                active.append(codex_daemon.DaemonSession(other_session, str(self.checkout), "idle"))
-            return [codex_daemon.DaemonRead(daemon_owner, active)] if daemon else []
 
         def observe(asked: str, kind: str = "") -> herdr.LiveConversation | herdr.StoppedConversation:
             self.assertIn(kind, ("", "codex"))
-            if asked == identity and (live_pid or (daemon and loaded.exists())):
-                return herdr.LiveConversation("codex", (pid,) if live_pid else ())
+            if asked == identity and live_pid:
+                return herdr.LiveConversation("codex", (pid,))
             return herdr.StoppedConversation()
 
         def stop_process(target: int, signum: signal.Signals) -> None:
@@ -634,18 +628,7 @@ class AddUnitRerunTests(AddUnitTestCase):
               patch.object(herdr, "agent_process_identity", return_value=None),
               patch.object(herdr, "codex_processes_for_launch", return_value=()),
               patch.object(herdr, "read_conversation", side_effect=observe),
-              patch.object(codex_daemon, "read_daemons", side_effect=observe_daemons),
               patch.object(add_unit, "launch_session", side_effect=Refusal("The fixture refused a second launch.")) as launch):
-            if daemon:
-                shared_daemon = True
-                shared = pilot_cli(self, pilot.name, "--standby", "--account", "codex2")
-                self.assertEqual(shared.returncode, 2, shared.stderr)
-                self.assertIn(f"Stopping the daemon would also stop sessions {other_session}.", shared.stderr)
-                self.assertNotIn("codex app-server daemon stop", shared.stderr)
-                self.assertNotIn("repeat add unit", shared.stderr.lower())
-                self.assertNotIn("to retry", shared.stderr)
-                self.assertEqual(pending.read_bytes(), claim)
-                shared_daemon = False
             refused = pilot_cli(self, pilot.name, "--standby", "--account", "codex2")
             self.assertEqual(refused.returncode, 2, refused.stderr)
             self.assertIn(f"the enrolled Codex conversation still runs as {identity}.", refused.stderr)
@@ -653,24 +636,14 @@ class AddUnitRerunTests(AddUnitTestCase):
             launch.assert_not_called()
             stop_text = refused.stderr.split(" Run ", 1)[1].split(" to stop ", 1)[0]
             command = shlex.split(stop_text)
-            if daemon:
-                self.assertEqual(command, ["env", f"CODEX_HOME={daemon_home}", "codex", "app-server", "daemon", "stop"])
-                bin_path = self.root / "daemon-bin"
-                bin_path.mkdir()
-                codex = bin_path / "codex"
-                _ = codex.write_text('#!/bin/sh\n[ "$*" = "app-server daemon stop" ] && rm "$CODEX_HOME/loaded"\n')
-                codex.chmod(0o755)
-                stopped = subprocess.run(command, env={**self.env, "PATH": f"{bin_path}:{self.env['PATH']}"},
-                                         capture_output=True, text=True, check=False)
-            else:
-                self.assertEqual(command, ["agents", "stop", member.id])
-                with (patch.object(stop_resume, "_record_launches"), patch.object(stop_resume, "_retire_prompt"),
-                      patch.object(herdr, "native_process", return_value=native),
-                      patch.object(herdr, "check_native_target", return_value=True),
-                      patch.object(stop_resume, "_same_process", side_effect=process_exists),
-                      patch.object(stop_resume, "_signal_process", side_effect=stop_process)):
-                    stopped = invoke_cli(shutdown, lambda: shutdown.main(command[1:]), command[1:], self.env,
-                                         self.checkout, production_state=True)
+            self.assertEqual(command, ["agents", "stop", member.id])
+            with (patch.object(stop_resume, "_record_launches"), patch.object(stop_resume, "_retire_prompt"),
+                  patch.object(herdr, "native_process", return_value=native),
+                  patch.object(herdr, "check_native_target", return_value=True),
+                  patch.object(stop_resume, "_same_process", side_effect=process_exists),
+                  patch.object(stop_resume, "_signal_process", side_effect=stop_process)):
+                stopped = invoke_cli(shutdown, lambda: shutdown.main(command[1:]), command[1:], self.env,
+                                     self.checkout, production_state=True)
             self.assertEqual(stopped.returncode, 0, stopped.stderr)
             self.assertIsInstance(observe(identity, "codex"), herdr.StoppedConversation)
 
@@ -695,7 +668,7 @@ class AddUnitRerunTests(AddUnitTestCase):
               patch.object(herdr, "native_process", return_value=native),
               patch.object(herdr, "local_process_generation_matches", return_value=True),
               patch.object(add_unit, "submit_codex_director", return_value=herdr.PromptSubmitted(datetime.now(timezone.utc))) as submit):
-            if not daemon and not replacement:
+            if not replacement:
                 open_tab.side_effect = TimeoutError("The fixture could not open the pane.")
                 interrupted = pilot_cli(self, pilot.name, "--standby", "--account", "codex2")
                 self.assertEqual(interrupted.returncode, 2, interrupted.stderr)
@@ -1077,7 +1050,7 @@ class AddUnitRerunTests(AddUnitTestCase):
         key = "unit.i1716-orphan.model"
         registry = write_registry(self.root / "prune-models.conf", {"roles": {key: PILOT_PROFILE}})
         identity = staff.native_id(fixture_runtime_id("remote-production"))
-        parent = staff.StaffRow(identity, "showrunner", "remote-production", staff.StaffRoot(),
+        parent = staff.StaffRow(identity, "test_showrunner", "remote-production", staff.StaffRoot(),
                                 current_session=identity, doc=staff.LiveDoc("mac", self.doc))
         with (patch.dict(os.environ, {**self.env, "MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"}),
               patch.object(sys, "platform", "linux"),
@@ -1093,6 +1066,32 @@ class AddUnitRerunTests(AddUnitTestCase):
                     peer.assert_called_once_with(["_pilot-intent-active", key, PILOT_PROFILE])
                     roles = models_registry.parse_registry(registry.read_text()).get("roles", {})
                     self.assertEqual(key in roles, reply != (0, "absent"))
+
+    def test_prune_reports_an_unreachable_mac_and_removes_local_rows(self) -> None:
+        remote_id = staff.native_id(fixture_runtime_id("remote-production"))
+        peer_parent = staff.StaffRow(remote_id, "test_showrunner", "remote-production", staff.StaffRoot(),
+                                     current_session=remote_id, doc=staff.LiveDoc("mac", self.doc))
+        local_id = staff.native_id(fixture_runtime_id("local-production"))
+        local_parent = staff.StaffRow(local_id, "showrunner", "local-production", staff.StaffRoot(),
+                                      current_session=local_id, doc=staff.LiveDoc("natedev", self.root / "local-production.md"))
+        kept = ("unit.i1716-orphan.model", "unit.remote-production/i1716-orphan.model")
+        pruned = ("unit.local-production/i1716-orphan.model", f"unit.%00/{fixture_runtime_id('retired-test-unit')}.model")
+        registry = write_registry(self.root / "prune-models.conf", {"roles": dict.fromkeys((*kept, *pruned), PILOT_PROFILE)})
+        environment = {**self.env, "MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"}
+        arguments = ["prune-test-state"]
+        with (patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot((peer_parent, local_parent))),
+              patch.object(staff, "is_owner", return_value=True), patch.object(role_map, "is_role_map_host", return_value=True),
+              patch.object(remote, "local_machine", return_value="natedev"),
+              patch.object(remote, "other_machine", return_value="mac"),
+              patch.object(remote, "run_remote", return_value=(255, "")) as peer,
+              patch.object(moves, "test_pin_members", return_value=frozenset()), patch.object(moves, "remove_retired_test_pins")):
+            result = invoke_cli(shutdown, lambda: shutdown.main(arguments), arguments, environment, self.checkout,
+                                production_state=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertCountEqual(result.stderr.splitlines(),
+                              [f"Kept {key} because mac did not answer the pilot intent check." for key in kept])
+        self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"], dict.fromkeys(kept, PILOT_PROFILE))
+        self.assertCountEqual([call.args[0][1] for call in peer.call_args_list], kept)
 
     def test_prune_keeps_a_replaced_profile_without_a_checked_reservation(self) -> None:
         key = "unit.i1716-replaced.model"
