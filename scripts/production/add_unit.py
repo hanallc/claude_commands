@@ -1851,9 +1851,13 @@ def require_stopped_codex_unit(unit: str, enrolled: staff.StaffRow) -> None:
         raise EnrolledCodexConversationRunning(f"{detail} Stopping the daemon would also stop sessions {others}.")
     if not homes:
         raise EnrolledCodexConversationRunning(f"{detail} The daemon home is unproved. Repeat Add Unit to check the owner.")
-    actions = " ".join(f"Run {shlex.join(['env', f'CODEX_HOME={home}', 'codex', 'app-server', 'daemon', 'stop'])} "
-                       + "to stop the account daemon and its loaded sessions." for home in homes)
-    raise EnrolledCodexConversationRunning(f"{detail} {actions} Then repeat Add Unit.")
+    actions: list[str] = []
+    for home in homes:
+        stop = member_launch.codex_command(operation="stop-daemon", codex_home=home)
+        environment = [f"{key}={value}" for key, value in stop.environment.items()]
+        command = shlex.join(["env", *environment, *stop.argv])
+        actions.append(f"Run {command} to stop the account daemon and its loaded sessions.")
+    raise EnrolledCodexConversationRunning(f"{detail} {' '.join(actions)} Then repeat Add Unit.")
 
 
 def reopen_stopped_codex_claim(request: UnitLaunch, intent: member_launch.UnitLaunchIntent, pending: Path,

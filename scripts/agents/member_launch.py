@@ -193,7 +193,7 @@ class CodexCommand:
 
 
 def codex_command(arguments: Sequence[str] = (), *,
-                  operation: Literal["start", "resume", "fork", "interactive", "exec"] = "start",
+                  operation: Literal["start", "resume", "fork", "interactive", "exec", "stop-daemon"] = "start",
                   identity: str = "", program: str = "codex",
                   settings: models_registry.LaunchSettings | ConfiguredLaunch | LaunchWithoutStaff = LAUNCH_WITHOUT_STAFF,
                   sandbox: str = "", trust_folder: Path | str = "",
@@ -227,6 +227,8 @@ def codex_command(arguments: Sequence[str] = (), *,
         options[:0] = ["-C", str(folder), "-c", trust_config(folder)]
     if operation == "exec":
         options = ["exec", *options, "--ephemeral", "--sandbox", sandbox, "-C", working_dir, "-o", output, "-"]
+    elif operation == "stop-daemon":
+        options[:0] = ["app-server", "daemon", "stop"]
     else:
         if sandbox:
             options.insert(0, "--no-daemon")
