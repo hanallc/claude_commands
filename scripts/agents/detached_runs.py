@@ -2345,7 +2345,7 @@ def unit_gate_activity(identity: staff.StaffId) -> GateActivity:
             scope = _scope_command_tail(command[_command_program_index(command):])
             argv = command if scope is None or _uses_unsupported_systemd_run(command) else scope
             copied = copies_run_command(argv)
-            if command_program(copied.arguments if isinstance(copied, CopiesRunCommand) else argv) != "gate.py":
+            if command_program(copied.arguments if isinstance(copied, CopiesRunCommand) else argv) not in ("gate.py", "verify.sh"):
                 continue
             end = run_finish_time(raw)
             if raw["status"] == "running" and isinstance(end, RunFinishTimeUnknown):

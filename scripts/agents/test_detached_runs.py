@@ -2287,6 +2287,15 @@ sys.exit(1)
             self.assertEqual(detached_runs.unit_gate_activity(unit_id),
                              detached_runs.GateActivity(finished_at=stamped_end.timestamp()))
 
+    def test_unit_gate_activity_counts_detached_verify(self) -> None:
+        command = ["bash", str(Path.home() / ".claude/scripts/direct/verify.sh"), "lint", "hana"]
+        path = self.record(command)
+        self.update_record(path, command_pid=DEAD_PID, command_group=DEAD_PID)
+        with (patch.object(detached_runs, "director_run_folder", return_value=self.session),
+              patch.object(worker_panes, "parent_run_index", return_value={}),
+              patch.object(detached_runs, "_group_is_live", return_value=True)):
+            self.assertEqual(detached_runs.unit_gate_activity(self.unit.id), detached_runs.GateActivity(live=True))
+
     def test_unit_gate_activity_handles_end_time_stat_errors(self) -> None:
         path = self.record(["scripts/lib/py", "scripts/production/gate.py", "--affected"])
         self.update_record(path, status="finished", log=str(path / "output.log"))

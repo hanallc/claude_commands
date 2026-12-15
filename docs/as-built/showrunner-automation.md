@@ -1607,7 +1607,7 @@ It shows no Mac report time from the checkpoint watcher.
 The child process starts after pane alerts and RCA reminders.
 It has a separate deadline that leaves time before the notifier watchdog.
 It limits the time for each repository check and resumes after the last attempt on the next tick.
-The watcher defers the notice while the unit director or one of the unit's workers runs a gate.
+The watcher defers the notice while the unit director or a unit worker has a live detached `gate.py` or `verify.sh` run.
 The watcher uses the saved finish time for each gate that ends.
 If a dead gate has no saved finish time, the watcher uses the modification time of its log.
 If the watcher cannot read the log time, it uses the modification time of the run record.
