@@ -453,9 +453,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         fixture = set_up_fixture(self.addCleanup, SetModelTests())
         configuration = profile_switch_configuration()
         _ = (fixture.registry.parent / "accounts.conf").write_bytes(dict(configuration.files)["accounts.conf"])
-        _ = self.enterContext(mock.patch.object(role_map, "groups_file", return_value=fixture.root / "groups.json"))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"HOME": str(fixture.root)})))
         _ = self.enterContext(mock.patch.object(role_map, "is_role_map_host", return_value=True))
-        set_fixture_test_route(claude="claude2")
+        set_fixture_test_route(fixture.root, claude="claude2")
         name = "i1716-gomez-2-cli-account"
         row = replace(fixture.member(name), id=staff.native_id(fixture_runtime_id(name + "-staff")),
                       current_session=staff.native_id(fixture_runtime_id(name + "-source")),
@@ -611,7 +611,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
               mock.patch.object(models_registry, "apply_profile_edit", wraps=models_registry.apply_profile_edit) as published):
             at = datetime.now(timezone.utc).isoformat()
             role_map.write_role_map(role_map.RoleMapChange("workers", "codex2", "Fixture workers.", at))
-            set_fixture_test_route(claude="claude2")
+            set_fixture_test_route(root, claude="claude2")
             members = staff.authority_snapshot().rows
             before = source.read_bytes(), fixture.registry.read_bytes()
             preview = fixture.profile_preview(*request, "--dry-run", members=members)
