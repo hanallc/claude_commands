@@ -22,6 +22,7 @@ from typing import Literal, cast, override
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
+from scripts.console_text.test_support import accepting_console_text
 from scripts.for_you.action import PRICE_READ_REQUESTER, ActionStore, ActionStoreError, WordDecision
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib import atomic_file
@@ -61,6 +62,7 @@ class ForYouTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
+        self.enterContext(accepting_console_text())
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)

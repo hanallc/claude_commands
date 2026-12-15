@@ -432,6 +432,12 @@ def wait_reason_fields(schema: type) -> frozenset[str]:
                      if any(getattr(variant, "__name__", "") == "BehindHead" for variant in cast(tuple[object, ...], get_args(hint))))
 
 
+def legacy_holders(wait: dict[str, object]) -> str:
+    """Name the holders of a newer wait in its older shape, as the wait line does (List 2862)."""
+    holders = wait.get("holders")
+    return ": " + ", ".join(str(name) for name in cast(list[object], holders)) if isinstance(holders, list) and holders else ""
+
+
 def legacy_wait_shape(schema: type, record: dict[str, object]) -> dict[str, object]:
     """Write each newer wait as a wait behind the head, with the newer wait beside it.
 
@@ -445,14 +451,14 @@ def legacy_wait_shape(schema: type, record: dict[str, object]) -> dict[str, obje
             continue
         wait = cast(dict[str, object], item)
         if wait.get("kind") == "GpuSlotWait":
-            head, suffix = f"the GPU test slot ({wait['used']} of {wait['slots']} in use)", GPU_SLOT_SUFFIX
+            head, suffix = f"the GPU test slot ({wait['used']} of {wait['slots']} in use{legacy_holders(wait)})", GPU_SLOT_SUFFIX
         elif wait.get("kind") == "RunLimitWait":
-            head = f"{wait['used']} of {wait['limit']} {wait['repository']} runs on {wait['machine']}"
+            head = f"{wait['used']} of {wait['limit']} {wait['repository']} runs on {wait['machine']}{legacy_holders(wait)}"
             suffix = RUN_LIMIT_SUFFIX
         elif wait.get("kind") == "HomeHeld":
             head, suffix = f"the natedev hold by {wait['holder']} for {wait['purpose']}", HOME_HOLD_SUFFIX
         elif wait.get("kind") == "CargoFolderWait":
-            head, suffix = "the build in the same Cargo folder", CARGO_FOLDER_SUFFIX
+            head, suffix = f"the build in the same Cargo folder{legacy_holders(wait)}", CARGO_FOLDER_SUFFIX
         elif wait.get("kind") in ("BuildSpaceLow", "BuildSpaceUnreadable"):
             head, suffix = "the build space floor", BUILD_SPACE_SUFFIX
         elif wait.get("kind") == "MachineChoiceWait":
