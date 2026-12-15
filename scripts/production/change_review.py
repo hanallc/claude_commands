@@ -2081,7 +2081,14 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
         # Two commits of one merge can carry the same line for one item; the first one takes the row.
         # A line with no item cell takes its checkpoint's item later, so its checkpoint stands for the item.
         lines_taken: set[tuple[str, str, str, str]] = set()
-        for index, change in enumerate(changes):
+        for index in _fill_order(changes, existing, repo):
+            change = changes[index]
+            if isinstance(change, PublicationChange) and change.entry_fill:
+                # add-entries: the line fills the entry of its item that has no check steps, else it does nothing.
+                if (fill := _enrich_entry(path, lines, change.item, merged)) is not None and fill:
+                    filled.append(fill)
+                settled_indices.append(index)
+                continue
             if isinstance(change, PublicationChange):
                 work_item = change.item.work_item
                 line = (change.item.change, change.item.how(), change.item.image,
@@ -2103,17 +2110,20 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
                         or _brought_by_another_row(existing, change, repo, merged)):
                     settled_indices.append(index)
                     continue
+                # An entry with no check steps takes the unit's line, also when nate approved its picture (List 2607).
+                ready = not isinstance(change.item.readiness, AfterStep) or on_hold is None
+                if (ready and not change.item.from_record
+                        and (fill := _enrich_entry(path, lines, change.item, merged)) is not None):
+                    if fill:
+                        filled.append(fill)
+                    settled_indices.append(index)
+                    continue
                 if (approved := image_store.approved_at(change.item.image)) is not None:
                     print(f"covered: image {change.item.image} approved {approved.astimezone(user_zone()):%Y-%m-%d}")
                     settled_indices.append(index)
                     continue
                 if isinstance(change.item.readiness, AfterStep) and on_hold is not None:
                     on_hold(change)
-                    continue
-                if not change.item.from_record and (fill := _enrich_entry(path, lines, change.item, merged)) is not None:
-                    if fill:
-                        filled.append(fill)
-                    settled_indices.append(index)
                     continue
                 existing.append({"Change": change.item.change, "Merged": merged,
                                  **({ITEM: change.item.work_item.identity} if change.pair_source
@@ -2584,9 +2594,12 @@ def _entry_image(line_image: str, entry_image: str, row: str) -> str:
     try:
         return _row_image(line_image, row)
     except ChangeReviewError:
-        if not entry_image:
-            raise
-        return _row_image(entry_image, row)
+        if entry_image:
+            return _row_image(entry_image, row)
+        # An entry is text only, so a picture that nate approved and the store let go leaves the cell empty.
+        if image_store.approved_at(line_image) is not None:
+            return ""
+        raise
 
 
 def _held(columns: list[str], rows: list[str], changes: list[Visible], merged: str) -> str:
@@ -2950,6 +2963,8 @@ class PublicationChange:
     unit_name: str
     # List 2467 rule 1: the source commit of a pair text entry. Only a row with its own words covers it.
     pair_source: str = ""
+    # add-entries: the line only fills the entry of its item that has no check steps; it never adds a row.
+    entry_fill: bool = False
 
 
 def producer_at(directory: Path, record: staff.StaffSnapshot) -> staff.StaffId | UnknownProducer:
@@ -3412,6 +3427,27 @@ def record_commits(merge: str, commits: Sequence[Commit], covered: Collection[st
     return found
 
 
+def _fill_order(changes: Sequence[Visible | PublicationChange], rows: list[dict[str, str]], repo: Path) -> list[int]:
+    """The order of the changes: other changes first, then the fills that no row holds, then the other fills.
+
+    An entry takes the line that is not on a list yet before a line that another row already shows.
+    """
+    def rank(index: int) -> int:
+        change = changes[index]
+        if not isinstance(change, PublicationChange) or not change.entry_fill:
+            return 0
+        return 2 if _covered(rows, change, repo) else 1
+
+    return sorted(range(len(changes)), key=rank)
+
+
+def _entry_fills(merge: str, fills: Sequence[tuple[str, str, str]], commits: Sequence[Commit]) -> list[Commit]:
+    """The commits of a merge whose valid unit lines fill its entries; add-entries names them for a merge on main."""
+    wanted = {sha for filled, _, sha in fills if filled == merge}
+    return [commit for commit in review_commits([commit for commit in commits if commit.sha in wanted])
+            if not problem(commit.subject, commit.message, commit.files, timestamp=commit.timestamp)]
+
+
 def _single_commit(repo: Path, sha: str) -> Commit:
     """A fast track lands as one commit, not a merge; its record entry rides on that commit."""
     stamp, message = _git(repo, "show", "-s", "--format=%ct%x1f%B", sha, "--").split("\x1f", 1)
@@ -3443,6 +3479,21 @@ def entry_keys(paths: Iterable[Path] | None = None) -> set[tuple[str, str]]:
             # A row with an empty Item cell is not linked to an item, so it is no entry (Opus read point 1).
             # A withdrawn row, such as an entry taken back, links nothing, so a rerun adds the entry again.
             if found is not None and (item := _plain(row.get(ITEM, ""))) and not _withdrawn(row):
+                keys.add((item, found[0][:SHORT]))
+    return keys
+
+
+def unfilled_entries(paths: Iterable[Path] | None = None) -> set[tuple[str, str]]:
+    """Each (item, merge hash) whose To review entry still has the words of a record, with no check steps."""
+    if paths is None:
+        folder = lists_directory()
+        paths = sorted(folder.glob(PREFIX + "*.md")) if folder.is_dir() else []
+    keys: set[tuple[str, str]] = set()
+    for path in paths:
+        for row in review_snapshot(path).pending:
+            found = _HASH.search(row.get("Merged", ""))
+            if (found is not None and (item := _plain(row.get(ITEM, ""))) and not _withdrawn(row)
+                    and record_entry(row.get(CHECK, ""), hidden=False)):
                 keys.add((item, found[0][:SHORT]))
     return keys
 
@@ -6429,9 +6480,14 @@ class CompletedStep:
 
 @dataclass(frozen=True)
 class AddBeforePush:
-    """List 2607: add the change of each named merge to its item before main moves; a failure stops the push."""
+    """List 2607: add the change of each named merge to its item before main moves; a failure stops the push.
+
+    fills names (merge, item, commit) for a merge that main already has: the unit line of that commit fills the
+    entry of that item, because no later push brings it (add-entries).
+    """
 
     merges: tuple[str, ...]
+    fills: tuple[tuple[str, str, str], ...] = ()
 
 
 _READINESS_SCAN = ReadinessScan()
@@ -6974,6 +7030,13 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
                                        recorded_producers=producers, checkpoint_items=checkpoint_items)
 
         settled = write_changes(changes_of(valid_commits))
+        if isinstance(selection, AddBeforePush) and (fills := _entry_fills(merge, selection.fills, write_commits)):
+            # The entries are on their items now, so the unit's lines fill them in a second write.
+            filling = changes_of(fills)
+            items = {sha: item for filled, item, sha in selection.fills if filled == merge}
+            settled.extend(write_changes([replace(change, item=replace(change.item, work_item=WorkListItem(items[change.checkpoint])),
+                                                  entry_fill=True)
+                                          for change in filling if change.checkpoint in items]))
         if isinstance(selection, ReadinessScan):
             # List 2467 rule 1: every (commit, item) pair of the merge gets its entry in this run. Text entries
             # answer the pairs that no written row answers; a pair still missing after them fails the run.
