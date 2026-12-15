@@ -23,7 +23,7 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import ModuleType
 from typing import IO, Literal, Protocol, cast, final, override
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import ANY, MagicMock, Mock, patch
 from urllib.parse import urlencode
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -4615,6 +4615,27 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(the_list.open_asks(saved), (ask,))
         self.assertIsInstance(saved.unread_since, datetime)
         self.assertEqual(saved.log[-1].what, the_list.AskOpened(ask))
+
+    def test_ask_cli_reports_review_defects_before_saving(self) -> None:
+        for kind in ("go", "approval"):
+            with self.subTest(kind=kind):
+                item = self.add()
+                go = ("--team", RUNNER.id, "--stops", "The merge waits.") if kind == "go" else ()
+                args = ("ask", item.id, "--kind", kind, "--target", OWNER.id, "--what", "Merge the fix.",
+                        "--why", "The fix is ready.", *go)
+                verdict = review.QuestionAwaitingFacts("", ("Which fix is ready?",))
+                with patch.object(review, "review_question", return_value=verdict) as reader:
+                    code, _, error = self.command(*args)
+                self.assertEqual(code, 1)
+                self.assertIn("Which fix is ready?", error)
+                self.assertEqual(the_list.load(MORTY.id, item.id).asks, ())
+                words = "## Merge the fix.\n\nThe fix is ready."
+                if kind == "go":
+                    words += "\n\nChoices:\n- Wait: The merge waits."
+                reader.assert_called_once_with(ANY, words, console_kind="question")
+                with patch.object(review, "review_question") as repeated:
+                    self.assertEqual(self.command(*args), (0, f"{item.id} A1\n", ""))
+                repeated.assert_not_called()
 
     def test_go_request_cli_stores_team_stops_and_command(self) -> None:
         item = self.add()
