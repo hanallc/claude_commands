@@ -2772,6 +2772,52 @@ sys.exit(1)
         supervisor.assert_called_once()
         self.assertEqual(cast(object, json.loads(index.read_text())), [new_entry])
 
+    @unittest.skipUnless(process_stop.supported(), "pidfd stop needs Linux")
+    def test_reap_finishes_a_run_whose_waiter_died_before_its_finish_step(self) -> None:
+        # The agents restart killed the shell waiter after the cloud gate wrote its cleanup receipt.
+        invocation = "a" * 32
+        for populated in ("0", "1"):
+            with (self.subTest(populated=populated), tempfile.TemporaryDirectory(dir=self.root) as runtime,
+                  tempfile.TemporaryDirectory(dir=self.root) as gate_folder,
+                  patch.dict(os.environ, {"XDG_RUNTIME_DIR": runtime})):
+                shutil.rmtree(self.root / "cgroups", ignore_errors=True)
+                path, cgroups, events = self.record_populated_slice()
+                _ = events.write_text(f"populated {populated}\n")
+                record = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
+                del record["exit_code"]
+                record.update(pid=DEAD_PID, shell_waiter=True, completion_after_slice_cleanup=True)
+                _ = path.write_text(json.dumps(record), encoding="utf-8")
+                controller = Path(gate_folder) / ("c" * 32 + ".controller")
+                _ = controller.write_text(json.dumps({"unit": "cloud-gate-" + "b" * 32, "timeout": 10,
+                                                      "folder": gate_folder, "slice": events.parent.name}))
+                for suffix in (".started", ".clean"):
+                    _ = controller.with_suffix(suffix).write_text(invocation + "\n")
+                registry = Path(runtime) / "claude-gate-controllers" / events.parent.name
+                registry.mkdir(parents=True)
+                (registry / controller.name).symlink_to(controller)
+                gone = process_stop.UserUnitReading(process_stop.UserUnitState.GONE, "", "")
+                with (patch.object(process_stop, "CGROUP_ROOT", cgroups),
+                      patch.object(process_stop, "read_user_unit", return_value=gone) as unit_read,
+                      (path.parent / ".start.lock").open("a") as admission,
+                      contextlib.redirect_stderr(io.StringIO())):
+                    fcntl.flock(admission, fcntl.LOCK_EX)
+                    reaped = detached_runs._reap_orphans_locked(path.parent)  # pyright: ignore[reportPrivateUsage]
+                saved = worker_lifecycle.read_json_object(path)
+                if populated == "1":
+                    # A command that still runs keeps its run and its controller.
+                    self.assertEqual(reaped.run_ids, [])
+                    self.assertEqual(saved["status"], "running")
+                    self.assertTrue((registry / controller.name).is_symlink())
+                    unit_read.assert_not_called()
+                else:
+                    self.assertEqual(reaped.run_ids, [path.stem])
+                    self.assertEqual(reaped.pending_completions, [path])
+                    self.assertEqual(saved["status"], "finished")
+                    self.assertEqual(saved["ended"], "supervisor gone")
+                    self.assertNotIn("slice_leftovers", saved)
+                    self.assertEqual(list(registry.glob("*.controller")), [])
+                    self.assertFalse(controller.exists())
+
     def record_populated_slice(self) -> tuple[Path, Path, Path]:
         path = self.record(["fixture command"])
         cgroups = self.root / "cgroups"
