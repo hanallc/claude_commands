@@ -640,6 +640,7 @@ A row of another reason has no kind and stays: `kept <path>: the reason '<reason
 
 `config/folder_model.conf` names the known top entries of each area: `areas.home`, `areas.root` and `areas.build`, with a host suffix.
 `none` means that the area is not read. The other hosts and the Mac read no area yet.
+A host that reads no area has no outside sweep, and it reads no `cleanup.dead` path. A test configuration folder reads no area.
 The model folders are not in the file. `outside_sweep.model_names` adds the roots of `build_folders.conf`, the main checkouts, the repository folders, the protected build folders and the tool folders.
 A lease or lock file goes with its folder. Each path of `disks.conf` `cleanup.dead` is a row too. A dead pattern with `**` is not walked, and its line says so.
 On natedev the full sweep (`scripts/lint/outside_sweep.py`) checks each entry outside the model:

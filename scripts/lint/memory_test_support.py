@@ -331,6 +331,9 @@ def config_environment(root: Path, *, values: FixtureConfigValues = FixtureConfi
                 _ = shutil.copyfile(_template(name), destination)
             else:
                 _ = copy_config_file_fixture(_template(name), destination)
+            if name == "folder_model.conf":
+                # A fixture never reads the live disk: the copied table names the areas of this machine.
+                _ = destination.write_text("areas.home=none\nareas.root=none\nareas.build=none\n")
         if name == "build_folders.conf" and not _has_private_build_roots(Path(path), owner):
             default_root = folder / "build"
             resolved = default_root.resolve()
