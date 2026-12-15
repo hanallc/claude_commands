@@ -59,7 +59,7 @@ from scripts.agents.profile_switch_journal import (
 )
 from scripts.herdr import pane_launch
 from scripts.production import development_roles, staff
-from scripts.production.development_roles import base_kind, is_test_kind, is_test_role
+from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.production.staff import member_machine as member_machine
 from scripts.production.production_doc import EnrolledPaths, ProductionPathsError
 from scripts.lib.resume_message import (
@@ -370,7 +370,8 @@ def _producer_start_request(row: StaffRow) -> ProducerFirstStart:
 
 def _reserve_producer_pane(request: ProducerFirstStart, kind: Literal["claude", "codex"], home: Path,
                            client: herdr.Herdr, configuration: models_registry.LaunchModelConfiguration |
-                           models_registry.FreshLaunchConfiguration = models_registry.FRESH_LAUNCH_CONFIGURATION
+                           models_registry.FreshLaunchConfiguration = models_registry.FRESH_LAUNCH_CONFIGURATION, *,
+                           member_kind: staff.Kind | None = None
                            ) -> PendingProducerAdmission:
     workspace = conf.read_or_repository("staff").text("producer_workspace")
     environment = (account_reader.named_account_environment(home) if kind == "claude"
@@ -382,7 +383,7 @@ def _reserve_producer_pane(request: ProducerFirstStart, kind: Literal["claude", 
         prepared = herdr.codex_environment(prepared)
     environment = prepared.env
     if isinstance(configuration, models_registry.LaunchModelConfiguration) and models_registry.producer_profile_is_bound(
-            request.name, configuration):
+            request.name, configuration, kind=member_kind):
         environment = configuration.environment(environment)
     pane = client.open_tab(workspace, request.name, str(request.folder), environment)
     row = client.pane_row(pane)
@@ -565,7 +566,8 @@ def adopt_named_producer(request: ProducerFirstStart, identity: str, pane: str, 
         with build_folders.hold_checkout_publication(folder):
             entry["name"] = request.name
             machine = remote.local_machine()
-            bound = models_registry.producer_profile_is_bound(request.name, configuration)
+            member_kind = member.kind if isinstance(member, staff.StaffRow) else staff.admission_kind("producer", request.name)
+            bound = models_registry.producer_profile_is_bound(request.name, configuration, kind=member_kind)
             producer_start: staff.NativeOwnerStart | Literal["probe"] = "probe"
             if bound:
                 if not entry["pane_id"] or kind != settings.kind or home.path.resolve() != configured_home.resolve():
@@ -576,7 +578,7 @@ def adopt_named_producer(request: ProducerFirstStart, identity: str, pane: str, 
                 pane_record.write(client.session, entry)
             clone = (isinstance(member, staff.StaffRow) and is_test_kind(member.kind)
                      and isinstance(member.clone_of, staff.ProducerClone))
-            row = staff.ensure(staff.admission_kind("producer", request.name), name=request.name, runtime_id=native,
+            row = staff.ensure(member_kind, name=request.name, runtime_id=native,
                 worktree=staff.PresentWorktree(machine, folder),
                 doc=staff.DOC_UNFILLED if clone else staff.LiveDoc(machine, request.folder),
                 producer_start=producer_start, expected_owner=source_owner, recover_committed=recover_committed)
@@ -760,7 +762,8 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
     began = monotonic()
     admission = ExitStack()
     try:
-        test_role = is_test_kind(member.kind) if isinstance(member, staff.StaffRow) else is_test_role(request.name)
+        member_kind = member.kind if isinstance(member, staff.StaffRow) else staff.admission_kind("producer", request.name)
+        test_role = is_test_kind(member_kind)
         clone = (test_role and isinstance(member, staff.StaffRow)
                  and isinstance(member.clone_of, staff.ProducerClone))
         if not clone and not (request.folder / "README.md").is_file():
@@ -772,11 +775,11 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
                          else models_registry.launch_snapshot())
         configured = (member_launch.configured_launch(member.id, configuration=configuration)
                       if isinstance(member, staff.StaffRow)
-                      else member_launch.producer_launch(request.name, configuration=configuration))
+                      else member_launch.producer_launch(request.name, kind=member_kind, configuration=configuration))
         if registry_rows.approved_role_form(configuration.text):
             tier = configured.service_tier
         else:
-            legacy = (models_registry.producer_launch_settings(name=request.name, configuration=configuration)
+            legacy = (models_registry.producer_launch_settings(name=request.name, kind=member_kind, configuration=configuration)
                       if test_role else models_registry.producer_launch_settings(configuration=configuration))
             tier = legacy.service_tier
         settings = models_registry.LaunchSettings(configured.account.tool, configured.model, configured.effort, tier)
@@ -851,7 +854,7 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
             _check_producer_admission_account(pending, to)
             _write_producer_reservation(request, pending)
         else:
-            pending = replace(_reserve_producer_pane(request, kind, configured_home, client, configuration),
+            pending = replace(_reserve_producer_pane(request, kind, configured_home, client, configuration, member_kind=member_kind),
                               source_owner=source_owner)
             _save_producer_reservation(request, pending, client)
         pane_row = client.pane_row(pending.pane)
@@ -862,7 +865,7 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
             retained = pane_record.read_strict(client.session).get(lost.pane)
             if retained is not None and not isinstance(herdr.read_conversation(pane_record.resume_launch(retained)["session_id"], kind), herdr.StoppedConversation):
                 raise ValueError("retained producer conversation is not proved stopped; retain its admission record")
-            pending = _reserve_producer_pane(request, kind, lost.home, client, configuration)
+            pending = _reserve_producer_pane(request, kind, lost.home, client, configuration, member_kind=member_kind)
             pending = replace(pending, opening=lost.opening, source_owner=lost.source_owner)
             if retained is not None:
                 replacement = retained.copy()
@@ -941,7 +944,7 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
                 or Path(entry["cwd"]).resolve() != request.folder.resolve()):
             raise ValueError("producer process differs from its reserved folder or account")
         identity = staff.native_id(entry["session_id"])
-        if models_registry.producer_profile_is_bound(request.name, configuration):
+        if models_registry.producer_profile_is_bound(request.name, configuration, kind=member_kind):
             _verify_producer_admission_profile(client, entry, settings, pending.home, configuration)
         if isinstance(pending.opening, ConfirmedProducerOpening) and identity != pending.opening.identity:
             raise ValueError("the opening prompt was confirmed for another conversation")
@@ -960,7 +963,7 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
                 folder = member.worktree
             if not isinstance(member.doc, staff.DocUnfilled):
                 document = member.doc
-        row = staff.ensure(staff.admission_kind("producer", request.name), name=request.name, runtime_id=identity, worktree=folder, doc=document,
+        row = staff.ensure(member_kind, name=request.name, runtime_id=identity, worktree=folder, doc=document,
                            expected_owner=pending.source_owner, recover_committed=recovering_admission)
         expectation = pane_record.producer_launch_request(row, identity, request.folder, pending.home, settings, configuration)
         with (pane_launch.producer_launch_request(expectation),
@@ -3435,7 +3438,7 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
         if row is not None and base_kind(row.kind) == "producer":
             configuration = models_registry.launch_snapshot()
             if is_test_kind(row.kind):
-                kind = models_registry.producer_launch_settings(name=row.name, configuration=configuration).kind
+                kind = models_registry.producer_launch_settings(name=row.name, staff_id=row.id, kind=row.kind, configuration=configuration).kind
             else:
                 kind = models_registry.producer_launch_settings(configuration=configuration).kind
             current_kind = _producer_current_kind(row, entry)
@@ -3546,8 +3549,8 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
         expectation = None
         if row is not None and base_kind(row.kind) == "producer":
             if (is_test_kind(row.kind) and configuration is not None
-                    and models_registry.producer_profile_is_bound(row.name, configuration)):
-                profile = models_registry.producer_launch_settings(name=row.name, configuration=configuration)
+                    and models_registry.producer_profile_is_bound(row.name, configuration, kind=row.kind)):
+                profile = models_registry.producer_launch_settings(name=row.name, staff_id=row.id, kind=row.kind, configuration=configuration)
                 expectation = pane_record.producer_launch_request(
                     row, row.current_session, Path(entry["cwd"]), target_dir, profile, configuration)
             else:
@@ -5198,8 +5201,8 @@ def _read_move_source(member: ResolvedMoveMember, identity: str, record: StaffSn
                 if owner is not None and base_kind(owner.kind) == "producer":
                     if is_test_kind(owner.kind):
                         configuration = models_registry.launch_snapshot()
-                        kind = models_registry.producer_launch_settings(name=owner.name, configuration=configuration).kind
-                        if models_registry.producer_profile_is_bound(owner.name, configuration):
+                        kind = models_registry.producer_launch_settings(name=owner.name, staff_id=owner.id, kind=owner.kind, configuration=configuration).kind
+                        if models_registry.producer_profile_is_bound(owner.name, configuration, kind=owner.kind):
                             observed = _producer_current_kind(owner, publication.entry if publication is not None else None)
                             if isinstance(observed, str):
                                 kind = observed
@@ -6470,10 +6473,10 @@ def _reconcile_move(identity: str, name: str, destination: str, request: moves.L
                      ) -> MoveStillPending | ClaudeUp | SessionNotFound | StopFailed:
     try:
         authority = None
-        if (isinstance(request, moves.LatestMoveRequest) and moves.is_development_move_name(name)
+        if (isinstance(request, moves.LatestMoveRequest)
                 and (request.explicit_group_scope or destination.startswith("group:")) and not role_map.is_role_map_host()):
-            member = staff.local_snapshot().by_current_session(identity)
-            if member is not None and development_roles.is_test_kind(member.kind):
+            member = next((row for row in _local_development_move_rows() if row.current_session == identity), None)
+            if member is not None:
                 try:
                     checked = moves.read_authority_group_claim(member.id, request.request_id)
                 except role_map.RemoteCommandRefused:
@@ -6552,9 +6555,8 @@ def _pending_move_command(command: str, request_id: str, native_session: str = "
         if isinstance(state, moves.MoveWaitingForRow) and command != "result" and isinstance(current, moves.LatestMoveRequest):
             # The retry is a user command, so it waits for the busy row in move_sessions.
             try:
-                test_request = bool(current.generation) and moves.is_development_move_name(member.name)
-                development_member = (next((row.id for row in _local_development_move_rows() if row.current_session == identity), None)
-                                      if test_request else None)
+                development_member = next((row.id for row in _local_development_move_rows()
+                                           if row.current_session == identity), None)
                 state = _pending_destination(identity, destination, current, development_member=development_member)
             except (OSError, ValueError) as error:
                 state = StopFailed(identity, str(error))
@@ -6610,13 +6612,11 @@ def _pending_move_command(command: str, request_id: str, native_session: str = "
             if isinstance(exact, moves.PendingMoveRequest) and exact.request.request_id == request_id:
                 reconcile(exact.member, exact.request.target, exact)
                 return code
-            if (not isinstance(exact, moves.PendingMoveRequest)
-                    or moves.is_development_move_name(exact.member.name)):
-                owner = next((row for row in _retained_move_rows(request_id) if row.current_session == native_session), None)
-                if owner is not None:
-                    retained(owner)
-                if found:
-                    return code
+            owner = next((row for row in _retained_move_rows(request_id) if row.current_session == native_session), None)
+            if owner is not None:
+                retained(owner)
+            if found:
+                return code
             print(f"{native_session}: no matching pending move request", file=sys.stderr)
             return 1
         for item in sorted(moves.pending_move_requests(), key=lambda item: item.member.name):

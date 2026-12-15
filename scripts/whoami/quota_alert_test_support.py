@@ -79,6 +79,8 @@ def manual_role_name(role: str) -> str:
 
 @contextmanager
 def manual_quota_role(name: str) -> Generator[None]:
+    if not isinstance(staff.local_snapshot().resolve_member_reference(name), staff.StaffRow):
+        _ = fixture_member("test_showrunner", name=name)
     with mock.patch.dict(os.environ, {"QUOTA_TEST_ROLE": name}):
         assert quota_alert.quota_test_role() == name
         yield

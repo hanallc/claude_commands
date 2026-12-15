@@ -36,7 +36,7 @@ from scripts.lib import codex_models_cache, conf, main_publish, models_registry,
 from scripts.lib.transcripts import open_transcript
 from scripts.message import codex_daemon
 from scripts.production import session_staff, staff, unit_lookup, worker_admission
-from scripts.production.development_roles import base_kind, is_test_kind, is_test_role
+from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.production.session_pane import HerdrFailure
 
 if TYPE_CHECKING:
@@ -945,12 +945,12 @@ def _prepare_profile_move(selection: ProfileMoveScope, desired: ProfileMoveTarge
     group_scope = not member and not ad_hoc_role and (
         pilot_role or (test_worker_group and role.kind == "worker" and bool(request_id)))
     record = member_record if member_record is not None else (
-        staff.initial_snapshot() if (member and not ad_hoc_role) or group_scope else staff.StaffSnapshot(()))
+        staff.initial_snapshot() if member or group_scope else staff.StaffSnapshot(()))
     if not ad_hoc_role:
         _require_continuing_profile_member(record, member, role)
     owner = models_registry.resolve_profile_owner(profile_role, member, record)
     if (isinstance(owner, models_registry.EnrolledProfileOwner) and not is_test_kind(owner.kind)
-            or isinstance(owner, models_registry.AdHocProfileOwner) and not is_test_role(owner.name)):
+            or isinstance(owner, models_registry.AdHocProfileOwner) and not is_test_member_name(owner.name, record)):
         raise ValueError(f"{owner.name}: --member requires a test role")
     enrolled = record.by_id(staff.StaffId(owner.staff_id)) if isinstance(owner, models_registry.EnrolledProfileOwner) else None
     actual = models_registry.resolve_owned_profile(owner, configuration)
@@ -1982,11 +1982,17 @@ def run(role_name: str, model: str, effort: str, *, member: str = "", account: s
         preview_id: str = "", dry_run: bool = False, remove_override: bool = False) -> int:
     scope = ProfileMoveScope(role_name, member)
     requested = ProfileMoveTarget(model, effort, account, remove_override)
-    test_member = is_test_member_name(member)
+    submitting = bool(member and preview_id and request_id and not dry_run)
+    if submitting and account and moves.profile_submission_for_request(request_id) is not None:
+        result = apply_move(preview_id, request_id, scope=scope, target=requested)
+        print(json.dumps(result.report, sort_keys=True))
+        return result.exit_code
+    member_record = staff.initial_snapshot() if member else None
+    test_member = is_test_member_name(member, member_record)
     if test_member and not model and account and dry_run:
         print(json.dumps(preview_move(scope, requested, request_id), sort_keys=True))
         return 0
-    if test_member and preview_id and request_id and not dry_run:
+    if test_member and submitting:
         result = apply_move(preview_id, request_id, scope=scope, target=requested)
         print(json.dumps(result.report, sort_keys=True))
         return result.exit_code
@@ -1997,9 +2003,7 @@ def run(role_name: str, model: str, effort: str, *, member: str = "", account: s
         configuration = models_registry.edit_base({**os.environ, models_registry.OPERATION_ENVIRONMENT[1]: ""})
         settings = models_registry.requested_model(model, target.effort, configuration)
         return _apply_default(role_name, role, model, settings, configuration, staff.initial_snapshot())
-    member_record = None
-    if test_member and not request_id and not dry_run and not _profile_role(role_name)[1]:
-        member_record = staff.initial_snapshot()
+    if test_member and member_record is not None and not request_id and not dry_run and not _profile_role(role_name)[1]:
         role, _ = _profile_role(role_name)
         _require_continuing_profile_member(member_record, member, role)
         owner = models_registry.resolve_profile_owner(next(iter(role.worker_roles), role.kind), member, member_record)
@@ -2034,6 +2038,10 @@ def report_error(error: Exception) -> int:
     return 2
 
 
-def is_test_member_name(member: str) -> bool:
-    """Recognize an explicit test member for the extended account syntax."""
-    return is_test_role(member.rsplit("/", 1)[-1])
+def is_test_member_name(member: str, record: staff.StaffSnapshot | None = None) -> bool:
+    """Check the stored kind for the extended account syntax."""
+    if not member:
+        return False
+    record = staff.initial_snapshot() if record is None else record
+    row = record.by_path(member) if "/" in member else record.resolve_member_reference(member)
+    return isinstance(row, staff.StaffRow) and is_test_kind(row.kind)

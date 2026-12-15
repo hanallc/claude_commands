@@ -9,7 +9,7 @@ import os
 import tomllib
 import unittest
 from contextlib import redirect_stderr
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import cast, final, override
@@ -34,7 +34,7 @@ from scripts.whoami.account_test_support import write_codex_auth
 from scripts.production.add_unit_test_support import AddUnitTestCase, configure_test_zone
 from scripts.production import staff
 from scripts.production.cli_fixture import ImmutableGitSeed, invoke_cli
-from scripts.production.production_doc import read_production
+from scripts.production.production_doc import Production, read_production
 from scripts.production.staff_test_support import fixture_runtime_id, unit_membership
 
 
@@ -131,6 +131,35 @@ class AddUnitAccountsTests(AddUnitTestCase):
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"HERDR_PROC": "/proc"})))
         super().setUp()
         write_main_checkout_fixture(Path(self.env["CONF_DIR"]), "origin", self.checkout)
+
+    def test_existing_unit_profile_and_account_follow_its_stored_kind(self) -> None:
+        production = read_production(self.production_name)
+        test_parent = replace(production.owner, id=staff.StaffId(str(uuid4())), current_session=staff.StaffId(str(uuid4())),
+                              kind="test_showrunner", name="fixture-test-parent")
+        test_production = replace(production, owner=test_parent, name=test_parent.name)
+        cases: tuple[tuple[Production, staff.Kind, str], ...] = (
+            (production, "unit", "i1716-prefixed-live"), (test_production, "test_unit", "fixture-test"))
+        for parent, kind, name in cases:
+            with self.subTest(kind=kind):
+                identity = staff.StaffId(str(uuid4()))
+                row = staff.StaffRow(identity, kind, name, staff.ReportsTo(parent.owner.id),
+                                     current_session=identity, unit_type=staff.UnitDetails("direct"))
+                record = staff.StaffSnapshot((production.owner, test_parent, row))
+                request = add_unit.RequestedUnitLaunch(production=parent, branch=name, worktree=self.checkout,
+                    requested_name=name, unit=name, plan=add_unit.PlanGiven(Path("docs/plans/given.md")),
+                    port=add_unit.OmittedCell(),
+                    session=add_unit.ResumedSession(identity, self.checkout), timeout=10)
+                registry = write_registry(self.root / "models.conf", {"roles": {f"unit.{name}.model": "claude:opus:medium"}})
+                with (staff.supplied_snapshot(record), patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
+                      patch.object(accounts, "account_for_group_launch", return_value=accounts.NamedAccount("claude1", self.root)) as select):
+                    snapshot = models_registry.preview_snapshot()
+                    selected = add_unit.unit_profile_owner(request, record, "fixture-intent")
+                    assert isinstance(selected, models_registry.EnrolledProfileOwner)
+                    self.assertEqual(selected.kind, kind)
+                    is_test = kind == "test_unit"
+                    self.assertEqual(add_unit.has_unit_launch_profile(parent, name, record, snapshot), is_test)
+                    _ = add_unit.account_for_launch(request)
+                    self.assertEqual(cast(dict[str, object], select.call_args.kwargs).get("test_role", False), is_test)
 
     def test_account_fixture_refuses_an_unexpected_pid_probe(self) -> None:
         self.assertEqual(os.environ["HERDR_PROC"], str(self.root / "proc"))

@@ -13,7 +13,7 @@ from typing import Literal, NewType, TypedDict, cast
 from scripts.accounts import moves, role_map
 from scripts.lib import atomic_file, claude_flags, models_registry, registry_rows
 from scripts.production import development_roles, staff
-from scripts.production.development_roles import base_kind, is_test_kind, is_test_role
+from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.whoami.note_file import NumberedAccountLabel, parse_account_label
 
 
@@ -385,11 +385,12 @@ def staff_launch_settings(row: staff.StaffRow, record: staff.StaffSnapshot,
     if kind == "producer":
         if not approved and not is_test_kind(row.kind):
             return models_registry.producer_launch_settings(configuration=configuration)
-        return models_registry.producer_launch_settings(name=row.name, staff_id=row.id, configuration=configuration)
+        return models_registry.producer_launch_settings(name=row.name, staff_id=row.id, kind=row.kind,
+                                                        configuration=configuration)
     if (approved and kind == "worker" and isinstance(row.role, staff.KnownWorkerRole)
             and not row.role.value.startswith("astra-")):
         return models_registry.resolve_profile(
-            "worker", row.name, "", row.id, row.role.value, configuration, requested_family=worker_family).settings
+            "worker", row.name, "", row.id, row.role.value, configuration, kind=row.kind, requested_family=worker_family).settings
     if approved and (kind == "showrunner" or kind == "unit" and isinstance(row.parent, staff.ReportsTo)):
         owner = models_registry.resolve_profile_owner(kind, row.id, record)
         return models_registry.resolve_owned_profile(owner, configuration).settings
@@ -440,13 +441,14 @@ def worker_launch(role: staff.WorkerRole, family: Family, *,
     try:
         if isinstance(configuration, models_registry.FreshLaunchConfiguration):
             configuration = models_registry.current_launch_snapshot()
-        test_role = kind == "test_worker"
+        member_kind = member.kind if isinstance(member, staff.StaffRow) else kind
+        test_role = member_kind == "test_worker"
         approved = registry_rows.approved_role_form(configuration.text)
         if approved and not isinstance(member, LaunchWithoutStaff) and not role.startswith("astra-"):
             identity = member.id if isinstance(member, staff.StaffRow) else member
             profile_name = member.name if isinstance(member, staff.StaffRow) else name if test_role else ""
             settings = models_registry.resolve_profile(
-                "worker", profile_name, "", identity, role, configuration, requested_family=family).settings
+                "worker", profile_name, "", identity, role, configuration, kind=member_kind, requested_family=family).settings
         else:
             settings = models_registry.worker_launch_settings(role, family, configuration=configuration)
         tier = settings.service_tier if approved else ""
@@ -471,15 +473,20 @@ def document_job_account(settings: models_registry.LaunchSettings) -> Configured
 
 
 def producer_launch(name: str, *,
+                    kind: staff.Kind | None = None,
                     configuration: models_registry.LaunchModelConfiguration | models_registry.FreshLaunchConfiguration =
                     models_registry.FRESH_LAUNCH_CONFIGURATION) -> ConfiguredLaunch:
     """Read the producer profile before the admission of the named producer."""
     try:
         if isinstance(configuration, models_registry.FreshLaunchConfiguration):
             configuration = models_registry.current_launch_snapshot()
-        settings = models_registry.producer_launch_settings(name=name, configuration=configuration)
+        if kind is None:
+            row = staff.initial_snapshot().resolve_member_reference(name)
+            kind = (row.kind if isinstance(row, staff.StaffRow) and base_kind(row.kind) == "producer"
+                    else staff.admission_kind("producer", name))
+        settings = models_registry.producer_launch_settings(name=name, kind=kind, configuration=configuration)
         tier = settings.service_tier if registry_rows.approved_role_form(configuration.text) else ""
-        if is_test_role(name):
+        if is_test_kind(kind):
             account = role_map.read_authoritative_role_map().test.account(settings.kind)
             return ConfiguredLaunch(account, ModelId(settings.model), Effort(settings.effort), service_tier=tier)
         return _launch_settings(settings, role_map.read_role_map(), "producers", service_tier=tier)

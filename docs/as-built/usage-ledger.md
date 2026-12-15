@@ -177,7 +177,9 @@ It identifies the source event in the history file, including a finding's title 
 
 ### Staff attribution and its effect on live data
 
-The collector also attributes each native turn to its staff role, family and job at event time. It reads a job-keyed usage receipt for test roles (`is_test_role`). For live data, these are the only differences from the role-log attribution above:
+The collector attributes each native turn to its staff role, family, and job at event time.
+It uses `is_test_kind` on the stored staff kind to select turns that use a usage receipt keyed by job.
+Live data uses the role-log attribution with the following differences.
 
 1. Four tables for staff attribution exist. They stay empty for live data.
 2. When a replaced transcript file gives a turn with a different model, `codex_turn_corrections` gets one side row.
