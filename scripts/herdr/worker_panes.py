@@ -35,12 +35,13 @@ from typing import TYPE_CHECKING, NamedTuple, Protocol, Literal, cast, final
 from scripts.accounts import moves, role_map, session_state
 from scripts.herdr import herdr, pane_launch
 from scripts.herdr import herdr_types
-from scripts.lib import conf, file_lock, models_registry, nix_env, registry_rows, unit_runs
+from scripts.lib import conf, file_lock, models_registry, nix_env, operation_deadline, registry_rows, unit_runs
+from scripts.lib.berth_bound import BOUND_PHASE_ENVIRONMENT
 from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.lib.transcripts import uncompressed_path
 from scripts.whoami import note_file, quota_state
 from scripts.production import development_roles, hold_registry, session_staff, staff, worker_admission
-from scripts.production.development_roles import is_test_role
+from scripts.production.development_roles import base_kind, is_test_kind, is_test_role
 from scripts.production.production_doc import EnrolledPaths, ProductionPathsError, resolve_production_paths
 from scripts.production.staff import serving_merge_unit
 from scripts.agents import detached_run_process, member_launch, pane_record, shutdown_record, worker_lifecycle
@@ -72,7 +73,7 @@ class OrdinaryWorkerOwner(Enum):
 
 
 def enrolled_worker_owner(owner: staff.StaffRow) -> EnrolledPaths | OrdinaryWorkerOwner:
-    if owner.kind == "showrunner" and isinstance(owner.doc, (staff.LiveDoc, staff.WrappedDoc)):
+    if base_kind(owner.kind) == "showrunner" and isinstance(owner.doc, (staff.LiveDoc, staff.WrappedDoc)):
         paths = resolve_production_paths(owner.doc.path)
         if isinstance(paths, EnrolledPaths):
             return paths
@@ -81,7 +82,7 @@ def enrolled_worker_owner(owner: staff.StaffRow) -> EnrolledPaths | OrdinaryWork
 
 def worker_directory(record: staff.StaffSnapshot, reference: StaffId) -> Path:
     row = record.by_id(reference)
-    owner = record.parent_of(row) if row is not None and row.kind == "worker" else row
+    owner = record.parent_of(row) if row is not None and base_kind(row.kind) == "worker" else row
     if owner is not None:
         paths = enrolled_worker_owner(owner)
         if isinstance(paths, EnrolledPaths):
@@ -174,7 +175,7 @@ CLAIMED_WORKING_DIR_ENV = "UNIT_CLAIMED_WORKING_DIR"
 def dispatch_run_fields(parent: StaffId, run: Path, *,
                         record: staff.StaffSnapshot) -> dict[str, object] | AdmissionRefused:
     owner = record.by_id(parent)
-    if owner is None or owner.kind not in ("unit", "showrunner"):
+    if owner is None or base_kind(owner.kind) not in ("unit", "showrunner"):
         return AdmissionRefused("only a unit or showrunner can admit a worker")
     try:
         fields = unit_runs.read_run_fields(run)
@@ -423,7 +424,7 @@ class WorkerLockHold:
         """Acquire the fixed-id lock before creation serialization ends."""
         if self.owns(row):
             return
-        if (not self.active or self.bound or row.kind != "worker"
+        if (not self.active or self.bound or base_kind(row.kind) != "worker"
                 or not row.reports_to(self.parent) or row.name != self.name.value):
             raise ValueError("worker lock does not own this worker")
         self._operations.enter_context(worker_id_lock(row.id, blocking=self._blocking, deadline=deadline))
@@ -434,7 +435,7 @@ class WorkerLockHold:
         return bool(self._held)
 
     def owns(self, row: staff.StaffRow) -> bool:
-        return self.active and row.id in self._held and row.kind == "worker" and row.reports_to(self.parent)
+        return self.active and row.id in self._held and base_kind(row.kind) == "worker" and row.reports_to(self.parent)
 
 
     def defer_until_unlock(self, key: Hashable, action: Callable[[], None]) -> None:
@@ -655,7 +656,7 @@ def agent_name(owner: staff.StaffRow, name: str) -> str:
 def rename_workers(owner: staff.StaffRow, client: herdr.Herdr) -> None:
     """Rename worker panes before the owner name changes."""
     record = staff.snapshot()
-    if not record.find(kind="worker", parent=owner.id):
+    if not record.children(owner.id, "worker"):
         return
     for observed in _evidence(owner.id, record, client).states:
         if isinstance(observed, (OpenWorker, StoppedWorker)):
@@ -701,7 +702,7 @@ def _read_panes(record: staff.StaffSnapshot, client: herdr.Herdr) -> PaneRead | 
 def _parent_evidence(parent: StaffId, record: staff.StaffSnapshot,
                      read: PaneRead | PaneReadUnavailable, client: herdr.Herdr, *,
                      selection: SelectedWorkers | SelectedWorkerRows | AllWorkers = AllWorkers.CURRENT) -> PaneEvidence:
-    workers = record.find(kind="worker", parent=parent)
+    workers = record.children(parent, "worker")
     selected = [row for row in workers if isinstance(selection, AllWorkers)
                 or isinstance(selection, SelectedWorkers) and row.name in selection.names
                 or isinstance(selection, SelectedWorkerRows) and row.id in selection.ids]
@@ -824,7 +825,7 @@ def run_execution_blocker(run: Path, record: staff.StaffSnapshot, owner: StaffId
             continue
     for identity in sorted(identities):
         row = record.by_id(identity)
-        if row is None or row.kind != "worker":
+        if row is None or base_kind(row.kind) != "worker":
             continue
         parent = record.parent_of(row)
         if parent is None:
@@ -891,10 +892,50 @@ def parent_run_roots() -> tuple[Path, ...]:
     return unit_runs.ASTRA_RUN_ROOT, design_root
 
 
-def parent_run_index(record: staff.StaffSnapshot) -> dict[str, list[str]]:
+def parent_run_index(record: staff.StaffSnapshot, *,
+                     read: Callable[[Path], dict[str, object]] | None = None,
+                     includes: Callable[[Path], bool] | None = None) -> dict[str, list[str]]:
     """Read the launcher's run roots once for all parent sessions."""
-    return unit_runs.held_by_session(os.environ.get("ROSTER_RUN_ROOT"), record=record,
-                                     additional_roots=parent_run_roots())
+    root_override = os.environ.get("ROSTER_RUN_ROOT")
+    roots = parent_run_roots()
+    if read is None and includes is None:
+        return unit_runs.held_by_session(root_override, record=record, additional_roots=roots)
+    read = run_state if read is None else read
+    seen: set[str] = set()
+    folders: list[Path] = []
+    for root in (root_override, *roots):
+        for directory in unit_runs.run_roots(root):
+            try:
+                with os.scandir(directory) as entries:
+                    names = sorted((entry.name, entry.is_symlink()) for entry in entries if entry.is_dir())
+            except OSError:
+                continue
+            real = os.path.realpath(directory)
+            for name, linked in names:
+                folder = os.path.join(real, name)
+                if linked:
+                    folder = os.path.realpath(folder)
+                if folder not in seen:
+                    seen.add(folder)
+                    folders.append(directory / name)
+    found: dict[str, list[str]] = {}
+    for folder in folders:
+        if (includes is not None and not includes(folder)) or not (folder / unit_runs.STATE_FILE).is_file():
+            continue
+        try:
+            fields = read(folder)
+            owner = unit_runs.recorded_run_owner(fields, record)
+        except (OSError, ValueError):
+            session = unit_runs.director(folder, record=record)
+        else:
+            if isinstance(owner, staff.StaffRow):
+                session = owner.current_session
+            elif isinstance(owner, unit_runs.RunOwnerRetired):
+                session = ""
+            else:
+                session = unit_runs.director(folder, record=record)
+        found.setdefault(session, []).append(str(folder))
+    return found
 
 
 def run_state(run: Path) -> dict[str, object]:
@@ -910,32 +951,80 @@ class ParentRuns:
 def worker_run_directories(record: staff.StaffSnapshot, *, scanned: dict[str, list[str]] | None = None,
                            read: Callable[[Path], dict[str, object]] | None = None) -> unit_runs.LauncherRunDirectories:
     """Resolve each worker through the launcher and retain its candidate directories."""
-    workers = record.find(kind="worker")
+    return _worker_run_directories(record, scanned=scanned, read=read)
+
+
+def worker_detached_directories(record: staff.StaffSnapshot) -> unit_runs.LauncherRunDirectories:
+    """Find where detached work can run without selecting a worker's primary pass."""
+    def has_detached_directory(run: Path) -> bool:
+        try:
+            _ = (run / worker_lifecycle.DETACHED_RUNS_DIR).lstat()
+        except FileNotFoundError:
+            return False
+        except OSError:
+            # Let the detached reader report errors in this directory.
+            pass
+        return True
+
+    return _worker_run_directories(record, detached_only=has_detached_directory)
+
+
+def _worker_run_directories(record: staff.StaffSnapshot, *, scanned: dict[str, list[str]] | None = None,
+                            read: Callable[[Path], dict[str, object]] | None = None,
+                            detached_only: Callable[[Path], bool] | None = None) -> unit_runs.LauncherRunDirectories:
+    workers = [*record.find(kind="worker"), *record.find(kind="test_worker")]
     if not workers:
         return unit_runs.LauncherRunDirectories({}, {})
 
-    scanned = parent_run_index(record) if scanned is None else scanned
+    if read is None:
+        read = cache(run_state)
+        if scanned is None:
+            scanned = parent_run_index(record, read=read, includes=detached_only)
+    elif scanned is None:
+        scanned = parent_run_index(record)
     linked = progress_history.recorded_dispatch_runs(row.id for row in workers)
-    read = cache(run_state) if read is None else read
+    held_for_session = unit_runs.held_lookup(scanned, record=record)
+
+    @cache
+    def newest_by_worker(run: Path) -> dict[StaffId, dict[str, object]]:
+        return _index_worker_passes(_run_state(run, read), record)
+
+    @cache
+    def selected_runs(runs: ParentRuns, linked_run: Path | None) -> dict[StaffId, Path]:
+        candidates = dict.fromkeys((*runs.pass_candidates,
+                                    *(() if linked_run is None else (linked_run,)), runs.default_run))
+        latest: dict[StaffId, tuple[float, Path]] = {}
+        for run in candidates:
+            for worker, passed in newest_by_worker(run).items():
+                started = _pass_started_at(passed)
+                if worker not in latest or started > latest[worker][0]:
+                    latest[worker] = (started, run)
+        return {worker: run for worker, (_, run) in latest.items()}
+
     parents: dict[StaffId, tuple[ParentRuns, tuple[Path, ...]]] = {}
     found: dict[StaffId, tuple[Path, ...]] = {}
     for row in workers:
         parent = record.parent_of(row) or row
         if parent.id not in parents:
-            held = unit_runs.held(str(parent.current_session), record=record, scanned=scanned)
+            held = held_for_session(str(parent.current_session))
             fallback = worker_fallback_run(parent, record=record)
             runs = _parent_runs(parent, held, read=read)
             parents[parent.id] = (runs, (*runs.pass_candidates, fallback))
         runs, shared = parents[parent.id]
         dispatched = linked[row.id].directory if row.id in linked else None
+        candidates = (*shared, *((dispatched,) if dispatched is not None else ()))
+        if detached_only is not None:
+            found[row.id] = tuple(dict.fromkeys(candidates))
+            continue
         try:
-            selected = (_worker_run_in(row, runs, dispatched, record=record, read=read) if parent is not row
+            selected = (selected_runs(runs, dispatched).get(row.id, runs.default_run)
+                        if parent is not row
                         else worker_run(row, record=record, scanned=scanned))
         except recorder_state.OldRecorderState as error:
             print(error, file=sys.stderr)
             # Detached records prove their worker by staff id.
             selected = runs.default_run
-        found[row.id] = tuple(dict.fromkeys((selected, *shared, *((dispatched,) if dispatched is not None else ()))))
+        found[row.id] = tuple(dict.fromkeys((selected, *candidates)))
     return unit_runs.LauncherRunDirectories(found, scanned)
 
 
@@ -1008,7 +1097,7 @@ class PassRuns:
 def worker_pass_runs(row: staff.StaffRow, primary: Path, record: staff.StaffSnapshot, *,
                      scanned: dict[str, list[str]] | None = None) -> tuple[Path, ...]:
     """Include the primary run and every other run that has a pass for the worker."""
-    selected = replace(record, rows=tuple(member for member in record.rows if member.kind != "worker" or member.id == row.id))
+    selected = replace(record, rows=tuple(member for member in record.rows if base_kind(member.kind) != "worker" or member.id == row.id))
     return PassRuns(selected, scanned=scanned).with_primary(row, primary)
 
 
@@ -1021,7 +1110,7 @@ def worker_run(member: staff.StaffRow, *,
     if current is None:
         return unit_runs.staff_run_folder(member.id)
     member = current
-    parent = record.parent_of(member) if member.kind == "worker" else member
+    parent = record.parent_of(member) if base_kind(member.kind) == "worker" else member
     if parent is None:
         return unit_runs.staff_run_folder(member.id)
     if scanned is None:
@@ -1029,12 +1118,12 @@ def worker_run(member: staff.StaffRow, *,
     read = cache(run_state)
     held = unit_runs.held(str(parent.current_session), record=record, scanned=scanned)
     runs = _parent_runs(parent, held, read=read)
-    if member.kind != "worker":
+    if base_kind(member.kind) != "worker":
         return runs.default_run
 
     dispatched = progress_history.recorded_dispatch_run(member.id)
     linked = dispatched.directory if isinstance(dispatched, progress_history.RecordedDispatchRun) else None
-    return _worker_run_in(member, runs, linked, record=record, read=read)
+    return _worker_run_in(runs, linked, lambda run: _pass_in(member, _run_state(run, read), record))
 
 
 def _parent_runs(parent: staff.StaffRow, held: list[str], *, read: Callable[[Path], dict[str, object]]) -> ParentRuns:
@@ -1053,11 +1142,11 @@ def _parent_runs(parent: staff.StaffRow, held: list[str], *, read: Callable[[Pat
     return ParentRuns(tuple(runs), first)
 
 
-def _worker_run_in(member: staff.StaffRow, runs: ParentRuns, linked: Path | None, *,
-                   record: staff.StaffSnapshot, read: Callable[[Path], dict[str, object]]) -> Path:
+def _worker_run_in(runs: ParentRuns, linked: Path | None,
+                   newest_pass: Callable[[Path], dict[str, object]]) -> Path:
     """Select the parent run or linked run that holds the worker's newest pass."""
     candidates = dict.fromkeys((*runs.pass_candidates, *(() if linked is None else (linked,)), runs.default_run))
-    passes = [(run, passed) for run in candidates if (passed := _pass_in(member, _run_state(run, read), record))]
+    passes = [(run, passed) for run in candidates if (passed := newest_pass(run))]
     return max(passes, key=lambda item: _pass_started_at(item[1]))[0] if passes else runs.default_run
 
 
@@ -1079,6 +1168,26 @@ def _pass_started_at(item: dict[str, object]) -> float:
     return value if isinstance(value, (int, float)) else float("-inf")
 
 
+def _index_worker_passes(fields: dict[str, object], record: staff.StaffSnapshot) -> dict[StaffId, dict[str, object]]:
+    """Index the newest pass for each worker of the recorded owner."""
+    owner = unit_runs.run_owner(fields, record)
+    newest: dict[StaffId, dict[str, object]] = {}
+    if not isinstance(owner, staff.StaffRow):
+        return newest
+    parent = staff.ReportsTo(owner.id)
+    for item in reversed(_passes(fields)):
+        worker_id = item.get("worker_id")
+        if not isinstance(worker_id, str):
+            continue
+        worker = record.by_id(staff.StaffId(worker_id))
+        if worker is None or base_kind(worker.kind) != "worker" or worker.parent != parent:
+            continue
+        previous = newest.get(worker.id)
+        if previous is None or _pass_started_at(item) > _pass_started_at(previous):
+            newest[worker.id] = item
+    return newest
+
+
 def worker_pass(row: staff.StaffRow, run: Path, *,
                 record: staff.StaffSnapshot | None = None) -> dict[str, object]:
     """Select the fixed participant after checking its current staff parent."""
@@ -1095,7 +1204,7 @@ def _worker_passes_in(row: staff.StaffRow, fields: dict[str, object],
                       record: staff.StaffSnapshot) -> list[dict[str, object]]:
     current = record.by_id(row.id)
     owner = unit_runs.run_owner(fields, record)
-    if (current is None or current.kind != "worker" or not isinstance(owner, staff.StaffRow)
+    if (current is None or base_kind(current.kind) != "worker" or not isinstance(owner, staff.StaffRow)
             or current.parent != staff.ReportsTo(owner.id)):
         return []
     return [item for item in reversed(_passes(fields)) if item.get("worker_id") == current.id]
@@ -1161,6 +1270,53 @@ def transcript_turn_boundary(fields: dict[str, object]) -> bool:
         return (isinstance(payload, dict)
                 and cast(dict[str, object], payload).get("type") in ("task_complete", "turn_aborted"))
     return False
+
+
+@dataclass(frozen=True)
+class TranscriptTurnEvent:
+    """A Codex turn start (error None) or turn end (error "" when the turn ended without one)."""
+
+    at: float
+    error: str | None
+
+
+def transcript_turn_events(source: Path, identity: str, since: float) -> tuple[TranscriptTurnEvent, ...] | None:
+    """Read the turn starts and ends after a time in one pass; give None when the transcript is unreadable."""
+    if not source.is_absolute() or not identity:
+        return None
+    events: list[TranscriptTurnEvent] = []
+    try:
+        if file_lock.device_key(source) != identity:
+            return None
+        records = worker_admission.transcript_records(
+            source, boundary=worker_admission.TranscriptRecordBoundary.COMPLETE_LINES_WITH_TAIL)
+        for fields in records:
+            if isinstance(fields, worker_admission.TornTranscriptRecord):
+                return None
+            at = rollouts.parse_timestamp(fields.get("timestamp"))
+            payload = fields.get("payload")
+            if at is None or at.timestamp() <= since or fields.get("type") != "event_msg" or not isinstance(payload, dict):
+                continue
+            message = cast(dict[str, object], payload)
+            if message.get("type") == "task_started":
+                events.append(TranscriptTurnEvent(at.timestamp(), None))
+            elif transcript_turn_boundary(fields):
+                failure = message.get("error")
+                events.append(TranscriptTurnEvent(at.timestamp(), (
+                    str(cast(dict[str, object], failure).get("message", "")).strip() or "no error text"
+                    if isinstance(failure, dict) else "")))
+        return tuple(events) if file_lock.device_key(source) == identity else None
+    except (OSError, ValueError, OverflowError, subprocess.SubprocessError):
+        return None
+
+
+def turn_error_after(events: tuple[TranscriptTurnEvent, ...], since: float) -> str:
+    """Give the error that ended the last turn after a time; "" when that turn ended without one or still runs."""
+    error = ""
+    for event in events:
+        if event.at > since:
+            error = event.error or ""
+    return error
 
 
 def transcript_shows_turn_end_without_result(source: Path, identity: str, run_id: str, attempted_at: float) -> bool:
@@ -1492,7 +1648,7 @@ class RestoredPassClose:
 
 def _restored_pass_can_close(worker: OpenWorker | StoppedWorker | ClosedWorker, directory: Path,
                              switch: RestoredPassClose, record: staff.StaffSnapshot) -> bool:
-    if (directory != switch.run or not is_test_role(worker.row.name)
+    if (directory != switch.run or not is_test_kind(worker.row.kind)
             or (isinstance(worker, OpenWorker) and not worker.status.idle)):
         return False
     passed = worker_pass(worker.row, directory, record=record)
@@ -1665,7 +1821,7 @@ def bind_worker_launch(record: staff.StaffSnapshot, owner: staff.StaffRow, name:
             settings = role_launch_settings(role, "assigned", configuration)
         if model_override is not None:
             settings = model_override(settings)
-        configured = _configured_worker_profile(row, settings)
+        configured = _configured_worker_profile(row, settings, name=name.value)
         if configured.account.tool != settings.kind:
             raise ValueError("the worker launch family changed")
         if isinstance(policy, UseRolePolicy):
@@ -1686,10 +1842,15 @@ def bind_worker_launch(record: staff.StaffSnapshot, owner: staff.StaffRow, name:
 
 def _configured_worker_profile(row: staff.StaffRow | None,
                                settings: models_registry.LaunchSettings, *,
-                               local_only: bool = False) -> member_launch.ConfiguredLaunch:
+                               local_only: bool = False, name: str = "") -> member_launch.ConfiguredLaunch:
+    if row is None and is_test_role(name):
+        group = "workers" if settings.kind == "codex" else "showrunners"
+        pin = moves.test_member_account(group)
+        return member_launch.ConfiguredLaunch(pin, member_launch.ModelId(settings.model),
+                                              member_launch.Effort(settings.effort))
     if row is not None:
         group = "workers" if settings.kind == "codex" else "showrunners"
-        test_pin = development_roles.is_test_role(row.name)
+        test_pin = development_roles.is_test_kind(row.kind)
         if local_only:
             if not role_map.is_role_map_host():
                 raise ValueError(f"{row.id}: worker account pins are unavailable locally")
@@ -1704,16 +1865,19 @@ def _configured_worker_profile(row: staff.StaffRow | None,
 def _worker_profile_for_preview(row: staff.StaffRow | None,
                                settings: models_registry.LaunchSettings) -> member_launch.ConfiguredLaunch:
     """Resolve a worker profile from local account data."""
+    if row is not None and is_test_kind(row.kind):
+        row = None
     with role_map.stored_role_map():
         return _configured_worker_profile(row, settings, local_only=True)
 
 
 def _claude_member_pin_for_preview(row: staff.StaffRow) -> str:
     """Read the Claude member pin from local data."""
+    if is_test_kind(row.kind):
+        return ""
     if not role_map.is_role_map_host():
         raise ValueError(f"{row.id}: member account pins are unavailable locally")
-    pin = moves.member_pin(
-        row.id, moves.member_group(row), test_pin=development_roles.is_test_role(row.name))
+    pin = moves.member_pin(row.id, moves.member_group(row), test_pin=False)
     return pin.label if isinstance(pin, note_file.NumberedAccountLabel) else ""
 
 
@@ -2300,12 +2464,6 @@ def _destination(parent: staff.StaffRow, name: str, evidence: PaneEvidence,
     return herdr.SplitPane(ordered[-1], "down", ratio, label)
 
 
-def _worker_berth_key(owner: staff.StaffRow, name: str, run: Path, phase: str) -> str:
-    if is_test_role(name):
-        return phase_reservation.phase_session_for_owner(owner, run, phase)
-    return phase_reservation.phase_session_id(owner.current_session, phase)
-
-
 def _worker_phase(state: dict[str, object], owner: staff.StaffRow, row: staff.StaffRow | None, run: Path,
                   record: staff.StaffSnapshot) -> str:
     """Read the worker's phase from the pass, the only open phase, or the saved launch."""
@@ -2322,24 +2480,23 @@ def _worker_phase(state: dict[str, object], owner: staff.StaffRow, row: staff.St
         if launch is not None:
             saved = launch.entry["environment"].get(phase_reservation.SESSION_ENVIRONMENT)
             return next((phase for phase in phases
-                         if _worker_berth_key(owner, row.name, run, phase) == saved), "")
+                         if saved and phase_reservation.phase_session_for_owner(owner, run, phase) == saved), "")
     return ""
 
 
 def profile_worker_berth_environment(row: staff.StaffRow, record: staff.StaffSnapshot, run: Path) -> dict[str, str]:
-    """Keep the assigned phase's Berth key when a test worker changes family."""
-    if not is_test_role(row.name):
-        return {}
+    """Keep the assigned work name when a worker changes family."""
     owner = record.parent_of(row)
-    if owner is None or not is_test_role(owner.name):
+    if owner is None or (owner.kind not in ("unit", "test_unit", "test_showrunner")):
         return {}
     phase = _worker_phase(unit_runs.read_run_fields(run), owner, row, run, record)
-    if not phase or phase in ("ad hoc", "adhoc", pass_recorder.AS_BUILT_PHASE):
+    key = phase_reservation.phase_session_for_owner(owner, run, phase) if phase else ""
+    if not key:
         return {}
-    environment = {"UNIT_RUN_DIR": str(run),
-                   phase_reservation.SESSION_ENVIRONMENT: phase_reservation.phase_session_for_owner(owner, run, phase)}
-    if phase_reservation.retained_phase_environment(owner).get("UNIT_RUN_DIR") == str(run):
-        environment[phase_reservation.BOUND_PHASE_ENVIRONMENT] = "1"
+    environment = {"UNIT_RUN_DIR": str(run), phase_reservation.SESSION_ENVIRONMENT: key}
+    if (is_test_kind(row.kind)
+            and phase_reservation.retained_phase_environment(owner).get("UNIT_RUN_DIR") == str(run)):
+        environment[BOUND_PHASE_ENVIRONMENT] = "1"
     return environment
 
 
@@ -2362,7 +2519,7 @@ def start_or_resume(parent: StaffId, name: WorkerName, role: WorkerRole | Worker
         return StartRefused(StartRefusal.UNKNOWN_ROLE, str(role))
     record = staff.snapshot()
     owner = record.by_id(parent)
-    if owner is None or owner.kind not in ("unit", "showrunner"):
+    if owner is None or base_kind(owner.kind) not in ("unit", "showrunner"):
         return AdmissionRefused("only a unit or showrunner can admit a worker")
     try:
         paths = enrolled_worker_owner(owner)
@@ -2379,7 +2536,7 @@ def start_or_resume(parent: StaffId, name: WorkerName, role: WorkerRole | Worker
                 return StartRefused(StartRefusal.BUSY_ROLE_CHANGE, held.blocker)
             record = staff.snapshot()
             existing = worker_admission.find_worker(record, parent, name.value)
-            if (existing is not None and is_test_role(existing.name)
+            if (existing is not None and is_test_kind(existing.kind)
                     and isinstance(existing.job_binding, staff.DocumentJobBinding)):
                 return AdmissionRefused("A document job cannot resume as an ordinary worker.\n" +
                                         "An ordinary launch does not apply the saved document access rules.")
@@ -2450,8 +2607,7 @@ def start_or_resume(parent: StaffId, name: WorkerName, role: WorkerRole | Worker
                         return locked_fields
                     fields = locked_fields
                 phase = _worker_phase(fields, owner, existing, run, record) if phase is None else phase
-                berth_session = (_worker_berth_key(owner, name.value, run, phase)
-                                 if phase and phase not in ("ad hoc", "adhoc", pass_recorder.AS_BUILT_PHASE) else "")
+                berth_session = phase_reservation.phase_session_for_owner(owner, run, phase) if phase else ""
                 result = _start_locked(owner, name, role, policy, account, allowed, held, codex, paths,
                                        keep_model=keep_model, selection=target, dispatch_run=dispatch_run,
                                        recorder_lock=recorder_lock, berth_session=berth_session, binding=binding)
@@ -2463,23 +2619,29 @@ def start_or_resume(parent: StaffId, name: WorkerName, role: WorkerRole | Worker
 
 
 def first_turn_session(client: herdr.Herdr, pane: str, terminal: str) -> str:
-    """Read the session report, then wait for the first Codex turn to end."""
+    """Send the first prompt and wait for the first Codex turn to end."""
     settings = conf.read("direct")
-    text = settings.text("worker_first_turn_text")
-    seconds = settings.number("worker_first_turn_seconds")
-    deadline = time.monotonic() + seconds
-    client.prompt_terminal(pane, terminal, text)
+    deadline = time.monotonic() + settings.number("worker_first_turn_seconds")
+    with operation_deadline.within(deadline):
+        client.prompt_terminal(pane, terminal, settings.text("worker_first_turn_text"))
+        return wait_first_turn(client, pane, deadline)
+
+
+def wait_first_turn(client: herdr.Herdr, pane: str, deadline: float, *, session: str = "") -> str:
+    """Read the session report and wait for the first Codex turn to end."""
     failure = "first turn timed out"
     while time.monotonic() < deadline:
         try:
-            session = client.native_session(pane, "codex", herdr.PROGRAM_TIMEOUT_SECONDS)
+            with operation_deadline.within(deadline):
+                session = session or client.native_session(pane, "codex", operation_deadline.remaining(herdr.PROGRAM_TIMEOUT_SECONDS))
         except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
             failure = str(error)
             _ = Event().wait(max(0, min(herdr.PANE_POLL_SECONDS, deadline - time.monotonic())))
             continue
         remaining_ms = int(max(0, deadline - time.monotonic()) * 1000)
-        if isinstance(client.wait_turn_end(pane, remaining_ms), herdr.WaitTimedOut):
-            raise herdr_types.HerdrFailure("first turn timed out")
+        with operation_deadline.within(deadline):
+            if remaining_ms <= 0 or isinstance(client.wait_turn_end(pane, remaining_ms), herdr.WaitTimedOut):
+                raise herdr_types.HerdrFailure("first turn timed out")
         return session
     raise herdr_types.HerdrFailure(failure)
 
@@ -2513,6 +2675,8 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
                   dispatch_run: DispatchRun | HolderRun,
                   recorder_lock: ExitStack, berth_session: str,
                   binding: WorkerLaunchBinding | BaseWorkerLaunch = BaseWorkerLaunch.CURRENT) -> WorkerStart:
+    from scripts.accounts import accounts
+
     started = time.monotonic()
     try:
         settings = conf.read("direct")
@@ -2531,6 +2695,9 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
             return StartRefused(StartRefusal.BUSY_ROLE_CHANGE, "the worker changed before startup")
     elif refreshed is not None:
         return StartRefused(StartRefusal.BUSY_ROLE_CHANGE, "the worker changed before startup")
+    kind = refreshed.kind if refreshed is not None else staff.admission_kind("worker", allowed.name)
+    if kind not in ("worker", "test_worker"):
+        return AdmissionRefused("the admitted row is not a worker")
     if isinstance(binding, WorkerLaunchBinding):
         if paused := binding.hold():
             return AdmissionRefused(paused.refusal())
@@ -2594,12 +2761,28 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
             if not isinstance(activity, herdr.PaneAtShell):
                 if isinstance(claim, staff.DesignWorkerClaim):
                     return _uncertain(owner, "the interrupted design worker lacks published policy proof")
-                if explicit:
+                test_worker = kind == "test_worker"
+                if explicit or test_worker:
                     try:
+                        family = policy.settings.kind
+                        target = (moves.test_member_account("workers" if family == "codex" else "showrunners")
+                                  if test_worker else None)
                         running = client.native_pane_process(identity, policy.settings.kind,
                             herdr.PROGRAM_TIMEOUT_SECONDS, pane_row=pane)
-                        if not _uses_dispatch_run(running, allowed.run):
+                        if target is not None:
+                            variable = "CODEX_HOME" if family == "codex" else "CLAUDE_CONFIG_DIR"
+                            home = Path(running.environment.get(variable) or Path.home() / f".{family}")
+                            label = accounts.codex_home_label(home) if family == "codex" else accounts.claude_config_label(home)
+                            if family == "claude" and home.resolve() != accounts.claude_account_dir(target.label).resolve():
+                                return StartRefused(StartRefusal.ACCOUNT_UNAVAILABLE,
+                                    f"{home}: the Claude test account {target.label} uses another home")
+                            if family == "codex" and note_file.canonical_label(label) != target.label:
+                                return StartRefused(StartRefusal.ACCOUNT_UNAVAILABLE,
+                                    f"{label}: the {family} test account is {target.label}")
+                        if explicit and not _uses_dispatch_run(running, allowed.run):
                             return StartRefused(StartRefusal.PANE_NOT_AT_SHELL, "interrupted worker uses another run")
+                    except role_map.RoleAccountUnavailable as error:
+                        return StartRefused(StartRefusal.ACCOUNT_UNAVAILABLE, str(error))
                     except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
                         return _uncertain(owner, f"running launch environment is unproved: {error}")
                 if isinstance(paths, EnrolledPaths):
@@ -2637,19 +2820,19 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
                     return state
                 else:
                     return _uncertain(row, "retained launch proof is incomplete")
-    from scripts.accounts import accounts
-
     try:
         configuration = (models_registry.current_launch_snapshot()
                          if isinstance(account, DestinationWorkerAccount) and not keep_model
                          else models_registry.FRESH_LAUNCH_CONFIGURATION)
         if isinstance(binding, WorkerLaunchBinding):
             configured = binding.configured
+        elif row is None and kind == "test_worker":
+            configured = _configured_worker_profile(row, policy.settings, name=name.value)
         elif row is not None and row.role == staff.KnownWorkerRole(role):
             configured = member_launch.configured_launch(row.id, worker_family=policy.settings.kind, configuration=configuration)
         else:
             configured = member_launch.worker_launch(role, policy.settings.kind,
-                member=row if row is not None else member_launch.LAUNCH_WITHOUT_STAFF, configuration=configuration)
+                member=row if row is not None else member_launch.LAUNCH_WITHOUT_STAFF, kind=kind, configuration=configuration)
         if configured.account.tool != policy.settings.kind:
             return StartRefused(StartRefusal.INVALID_ROLE_CONFIGURATION, "the worker launch family changed")
         if isinstance(account, DestinationWorkerAccount):
@@ -2697,7 +2880,7 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
             same_account = True
             same_berth = True
             same_design = not role_environment
-            check_run = owner.kind == "unit" and not passed
+            check_run = base_kind(owner.kind) == "unit" and not passed
             if isinstance(matches, RetainedWorkerToolPolicy):
                 try:
                     pane_row = next(pane for pane in evidence.panes if pane.get("pane_id") == current.pane)
@@ -2760,12 +2943,12 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
     environment.update(role_environment)
     if berth_session:
         environment[phase_reservation.SESSION_ENVIRONMENT] = berth_session
-        if (is_test_role(name.value)
+        if ((is_test_kind(row.kind) if row is not None else is_test_role(name.value))
                 and phase_reservation.retained_phase_environment(owner).get("UNIT_RUN_DIR") == str(allowed.run)):
-            environment[phase_reservation.BOUND_PHASE_ENVIRONMENT] = "1"
+            environment[BOUND_PHASE_ENVIRONMENT] = "1"
     else:
         unset_environment |= {phase_reservation.SESSION_ENVIRONMENT}
-    if explicit or owner.kind == "unit" or isinstance(paths, EnrolledPaths):
+    if explicit or base_kind(owner.kind) == "unit" or isinstance(paths, EnrolledPaths):
         environment["UNIT_RUN_DIR"] = str(allowed.run)
     if temporary := os.environ.get("TMPDIR"):
         environment["TMPDIR"] = temporary
@@ -3097,7 +3280,7 @@ def close_canceled_worker(run: Path, identity: StaffId, instance: str) -> None:
     try:
         record = staff.snapshot()
         row = record.by_id(identity)
-        if row is None or row.kind != "worker":
+        if row is None or base_kind(row.kind) != "worker":
             return
         parent = record.parent_of(row)
         if parent is None:
@@ -3219,7 +3402,7 @@ def main(arguments: list[str] | None = None) -> int:
     try:
         record = staff.snapshot()
         owner = record.by_current_session(staff.runtime_id())
-        if owner is None or owner.kind not in ("unit", "showrunner"):
+        if owner is None or base_kind(owner.kind) not in ("unit", "showrunner"):
             return _result(AdmissionRefused("caller is not a unit or showrunner"))
         if args.command == "list":
             states = observe(owner.id, record)

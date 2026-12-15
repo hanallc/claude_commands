@@ -185,6 +185,16 @@ class ReturnEntry:
     receipt: str = ""
     inputs: IntentInputs | None = None
     input_refusal: bool = False
+    # The land line asked for this return (land_queue.py return-member). It takes the input refusal route.
+    requested: bool = False
+
+
+@dataclass(frozen=True)
+class DailyLimitUse:
+    """One approved run of the group outside the AWS daily limit (List 2683)."""
+    words: str
+    approved_by: str
+    time: str
 
 
 @dataclass(frozen=True)
@@ -315,6 +325,7 @@ class GroupRecord:
     contains: dict[str, frozenset[str]] | None = None
     conflicts: tuple[bisect.MergeConflict, ...] = ()
     scope: frozenset[str] = frozenset()
+    daily_limit_uses: tuple[DailyLimitUse, ...] = ()
     returns: tuple[ReturnEntry, ...] = ()
     active: tuple[Row, ...] = ()
     upstream_commit: str = ""
@@ -439,10 +450,21 @@ class GroupRecord:
 
     def begin_input_return(self, refusal: InputRefusal, log: Path, **changes: Unpack[_Update]) -> GroupRecord:
         """Save the refused input before reporting its return."""
-        member = next(member for member in self.members if member.row == refusal.row)
-        entry = ReturnEntry(member.row, member.item, (), str(log),
-                            datetime.now(timezone.utc).isoformat(timespec="seconds"), refusal.detail,
-                            inputs=self.intent_inputs(), input_refusal=True)
+        return self._begin_return(refusal.row, str(log), refusal.detail, requested=False, **changes)
+
+    def begin_validation_return(self, row: Row, log: str, detail: str) -> GroupRecord:
+        """Save the return of a row whose own files failed the push validation (group 52, Dec 13)."""
+        return self._begin_return(row, log, detail, requested=False)
+
+    def begin_requested_return(self, row: Row, log: str) -> GroupRecord:
+        """Save the return that the land line asked for before reporting it (group 8, Dec 12)."""
+        return self._begin_return(row, log, "The land line asked the group to return this row.", requested=True)
+
+    def _begin_return(self, row: Row, log: str, detail: str, *, requested: bool,
+                      **changes: Unpack[_Update]) -> GroupRecord:
+        member = next(member for member in self.members if member.row == row)
+        entry = ReturnEntry(member.row, member.item, (), log, datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                            detail, inputs=self.intent_inputs(), input_refusal=True, requested=requested)
         changes.update(returns=(*self.returns, entry), hold=None)
         return self.begin(Step.RETURNING, row=member.row, **changes)
 
@@ -801,6 +823,11 @@ class GroupRecord:
             members.append(member)
         return replace(self, members=tuple(members))
 
+    def record_daily_limit_use(self, words: str, approved_by: str) -> GroupRecord:
+        """Save the words and the approver of a run outside the daily limit before the run starts."""
+        use = DailyLimitUse(words, approved_by, datetime.now(timezone.utc).isoformat(timespec="seconds"))
+        return self._save(lambda current: replace(current, daily_limit_uses=(*current.daily_limit_uses, use)))
+
     def save_member_items(self, items: Mapping[Row, Member]) -> GroupRecord:
         """Save the resolved List items of pending members before any merge uses them."""
         return self._save(lambda current: replace(current, members=tuple(
@@ -1139,6 +1166,13 @@ class _ReturnJSON(TypedDict):
     receipt: str
     inputs: NotRequired[_IntentInputsJSON | None]
     input_refusal: NotRequired[bool]
+    requested: NotRequired[bool]
+
+
+class _DailyLimitUseJSON(TypedDict):
+    words: str
+    approved_by: str
+    time: str
 
 
 class _IntentInputsJSON(TypedDict):
@@ -1176,6 +1210,7 @@ class _GroupJSON(TypedDict):
     contains: dict[str, list[str]] | None
     conflicts: list[_ConflictJSON]
     scope: list[str]
+    daily_limit_uses: NotRequired[list[_DailyLimitUseJSON]]
     returns: list[_ReturnJSON]
     active: list[tuple[str, str, str]]
 
@@ -1259,7 +1294,8 @@ def _return_entry(data: _ReturnJSON) -> ReturnEntry:
     inputs = data.get("inputs")
     saved = IntentInputs(inputs["main"], tuple(Row(*row) for row in inputs["rows"])) if inputs is not None else None
     return ReturnEntry(Row(*data["row"]), data["item"], tuple(data["failures"]), data["log"], data["time"],
-                       data["detail"], data["receipt"], saved, data.get("input_refusal", False))
+                       data["detail"], data["receipt"], saved, data.get("input_refusal", False),
+                       data.get("requested", False))
 
 
 def _read(path: Path) -> GroupRecord:
@@ -1307,6 +1343,7 @@ def _read(path: Path) -> GroupRecord:
                                              conflict.get("alone", False))
                         for conflict in data["conflicts"]),
         scope=frozenset(data["scope"]),
+        daily_limit_uses=tuple(DailyLimitUse(**use) for use in data.get("daily_limit_uses", [])),
         returns=tuple(_return_entry(entry) for entry in data["returns"]),
         active=tuple(Row(*row) for row in data["active"]),
         upstream_commit=data.get("upstream_commit", ""),

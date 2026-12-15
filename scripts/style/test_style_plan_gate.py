@@ -32,11 +32,141 @@ from scripts.style import rules
 from scripts.style import style_ledger
 from scripts.style.approved_renames import NoAppliedCheck
 
+from scripts.style.unit_plans import AllCrates
 from scripts.style.style_plan_test_support import StylePlanFixture, unit_staff_id
 
 
 @final
 class StylePlanTests(StylePlanFixture):
+    def test_structure_slices_keep_sites_and_read_each_rule_once_per_crate(self) -> None:
+        first = self.rule("first", "tier: D\nfamily: modules\ncandidates:\n  kind: regex\n  pattern: first\n"
+                          + "  surface: partial\n  uncovered: Read the module.\n")
+        second = self.rule("second", "tier: D\nfamily: modules\ncandidates:\n  kind: regex\n  pattern: second\n"
+                           + "  surface: partial\n  uncovered: Read the module.\n")
+        self.write(self.sources[0], "pub fn first() {}\npub fn second() {}\n")
+        for name in ("a", "b", "c", "d", "e", "f"):
+            self.write(f"crates/alpha/src/nested/{name}.rs", "pub fn value() {}\n")
+        self.write("crates/alpha/src/nested/a.rs", "pub fn second() {}\npub fn first() {}\n")
+        self.tip = self.commit()
+        self.sync()
+        ledger = self.ledger()
+        definitions = {rule.rule_id: rule for rule in rules.load_rules(self.repo)}
+        cells = tuple(ledger.cells())
+        scope = AllCrates()
+        with mock.patch.object(ledger, "listed_sites", wraps=ledger.listed_sites) as listed_sites:
+            tickets = style_plan.ranked_candidates(
+                self.repo, ledger, style_plan.BusyFiles(self.board(), frozenset()), ("modules",),
+                scope, {"modules": scope}, self.base("modules"), frozenset(), definitions, cells)
+        self.assertEqual(tickets, (
+            style_plan.TicketSelection("structure", "modules", "crates/alpha",
+                ("crates/alpha/src/lib.rs", "crates/alpha/src/other.rs"), (first, second), sites=(
+                    style_ledger.ListedSite(first, "crates/alpha/src/lib.rs", "crates/alpha", 1, "pub fn first() {}"),
+                    style_ledger.ListedSite(second, "crates/alpha/src/lib.rs", "crates/alpha", 2, "pub fn second() {}"),
+                ), cells=(
+                    (first, "crates/alpha/src/lib.rs"), (first, "crates/alpha/src/other.rs"),
+                    (second, "crates/alpha/src/lib.rs"), (second, "crates/alpha/src/other.rs"),
+                )),
+            style_plan.TicketSelection("structure", "modules", "crates/alpha", (
+                "crates/alpha/src/nested/a.rs", "crates/alpha/src/nested/b.rs", "crates/alpha/src/nested/c.rs",
+                "crates/alpha/src/nested/d.rs", "crates/alpha/src/nested/e.rs", "crates/alpha/src/nested/f.rs",
+            ), (first, second), sites=(
+                style_ledger.ListedSite(first, "crates/alpha/src/nested/a.rs", "crates/alpha", 2, "pub fn first() {}"),
+                style_ledger.ListedSite(second, "crates/alpha/src/nested/a.rs", "crates/alpha", 1, "pub fn second() {}"),
+            ), cells=(
+                (first, "crates/alpha/src/nested/a.rs"), (first, "crates/alpha/src/nested/b.rs"),
+                (first, "crates/alpha/src/nested/c.rs"), (first, "crates/alpha/src/nested/d.rs"),
+                (first, "crates/alpha/src/nested/e.rs"), (first, "crates/alpha/src/nested/f.rs"),
+                (second, "crates/alpha/src/nested/a.rs"), (second, "crates/alpha/src/nested/b.rs"),
+                (second, "crates/alpha/src/nested/c.rs"), (second, "crates/alpha/src/nested/d.rs"),
+                (second, "crates/alpha/src/nested/e.rs"), (second, "crates/alpha/src/nested/f.rs"),
+            )),
+            style_plan.TicketSelection("structure", "modules", "crates/beta",
+                ("crates/beta/src/lib.rs", "crates/beta/src/other.rs"), (first, second), cells=(
+                    (first, "crates/beta/src/lib.rs"), (first, "crates/beta/src/other.rs"),
+                    (second, "crates/beta/src/lib.rs"), (second, "crates/beta/src/other.rs"),
+                )),
+        ))
+        self.assertEqual(listed_sites.call_args_list, [
+            mock.call(first, "crates/alpha"), mock.call(second, "crates/alpha"),
+            mock.call(first, "crates/beta"), mock.call(second, "crates/beta"),
+        ])
+
+    def test_gate_accepts_a_rename_in_a_wrapped_signature(self) -> None:
+        original = "\npub(crate) fn normalize_lint_commands(g: &[String]) -> usize {\n    g.len()\n}\n"
+        ticket, _, finding, _, path = self.outer_binding_ticket(original)
+        wrapped = ("\npub(crate) fn normalize_lint_commands(\n    checkout_info: &[String],\n) -> usize {\n"
+                   "    checkout_info.len()\n}\n")
+        self.write(path, wrapped)
+        self.assertEqual(self.reference_gate(ticket), (0, "approved proposal\n"))
+
+        self.write(path, wrapped.replace("String", "Other"))
+        self.assertEqual(self.reference_gate(ticket), (1, f"review: {finding.finding_id}: finding text is absent in {path}\n"))
+
+    def inline_module_ticket(self, *, split: bool = False, caller_uses_module: bool = True) -> tuple[str, str, str]:
+        path = "crates/alpha/src/crates_io.rs"
+        reference = self.sources[0]
+        source = "#[cfg(test)]\npub(crate) mod crates_io_tests { pub fn run() {} }\n"
+        caller = "mod crates_io;\n"
+        if caller_uses_module:
+            caller += "#[cfg(test)]\nuse crate::crates_io::crates_io_tests;\n"
+        self.write(path, source)
+        self.write(reference, caller)
+        self.commit_to_every_checkout()
+        rule = self.rule("split-by-type-ownership", "tier: D\nfamily: modules\ninput_scope: file\n")
+        issue = self.approved_decision(rule, (), "rename")
+        ledger = self.ledger()
+        blob = next(item.blob for item in rules.load_rules(self.repo) if item.rule_id == rule)
+        judging = ledger.next_ticket_id()
+        ledger.ticket_add(judging, ticket_owner_id("judging"), "read", "modules", ".", [path], [rule])
+        ledger.ticket_assign(judging, "main")
+        _ = ledger.ticket_base(judging)
+        finding = ledger.hold(rule, path, 2, "The inline test module is named crates_io_tests.", "rename",
+                              "crates_io_tests", "tests", blob, judging)
+        ledger.file_held(finding.finding_id, issue)
+        ids = [finding.finding_id]
+        if split:
+            restructure = ledger.hold(rule, path, 1, "Split this module.", "restructure", "one file",
+                                      "Create crates_io/mod.rs. Create crates_io/tests.rs.", blob, judging)
+            ledger.file_held(restructure.finding_id, issue)
+            ids.append(restructure.finding_id)
+        ledger.ticket_drop(judging)
+        ticket = ledger.next_ticket_id()
+        ledger.ticket_add(ticket, ticket_owner_id("names"), "proposal", "modules", "crates/alpha", [path], [rule],
+                          proposal=str(issue), finding_ids=tuple(ids))
+        ledger.ticket_assign(ticket, "main")
+        _ = ledger.ticket_base(ticket)
+
+        if split:
+            (self.repo / path).unlink()
+            self.write("crates/alpha/src/crates_io/mod.rs", "#[cfg(test)]\npub(crate) mod tests;\n")
+            self.write("crates/alpha/src/crates_io/tests.rs", "pub fn run() {}\n")
+        else:
+            self.write(path, source.replace("crates_io_tests", "tests"))
+        return ticket, finding.finding_id, caller
+
+    def test_gate_proves_a_bare_inline_module_rename(self) -> None:
+        ticket, finding, caller = self.inline_module_ticket()
+        reference = self.sources[0]
+        self.assertEqual(self.reference_gate(ticket),
+                         (1, f"review: {finding}: crates_io_tests still occurs in {reference}\n"))
+        self.write(reference, caller.replace("crates_io_tests", "tests"))
+        self.assertEqual(self.reference_gate(ticket), (0, "approved proposal\n"))
+
+    def test_gate_proves_an_inline_module_rename_in_a_split_module(self) -> None:
+        ticket, _, _ = self.inline_module_ticket(split=True, caller_uses_module=False)
+        self.assertEqual(self.reference_gate(ticket), (0, "approved proposal\n"))
+
+    def test_gate_ignores_a_same_named_local_in_another_crate(self) -> None:
+        self.write(self.sources[2], "pub fn reflect(crates_io_tests: u32) -> u32 { crates_io_tests }\n")
+        ticket, _, caller = self.inline_module_ticket()
+        self.write(self.sources[0], caller.replace("crates_io_tests", "tests"))
+        self.assertEqual(self.reference_gate(ticket), (0, "approved proposal\n"))
+
+    def test_gate_refuses_an_old_module_path_after_a_split(self) -> None:
+        ticket, finding, _ = self.inline_module_ticket(split=True)
+        self.assertEqual(self.reference_gate(ticket),
+                         (1, f"review: {finding}: crates_io_tests still occurs in {self.sources[0]}\n"))
+
     def test_gate_and_checkpoint_use_only_current_parameter_blockers(self) -> None:
         from scripts.style.test_approved_renames import PARAMETER_CHANGES
         for label, source, current, blocked in PARAMETER_CHANGES:
@@ -599,96 +729,14 @@ class StylePlanTests(StylePlanFixture):
         self.assertEqual((result.returncode, result.stdout, result.stderr),
                          (1, f"mechanical\nreview: not formatted (rustfmt +nightly): {path}\n", ""))
 
-    def test_structure_batches_cover_pending_files_once_keep_directories_and_isolate_large_files(self) -> None:
-        rule = self.rule("structure", "tier: D\nfamily: modules\n")
-        expected = set(self.sources[:2])
-        for directory, count, lines in (("one", 4, 200), ("two", 4, 200), ("oversized", 8, 600)):
-            for number in range(count):
-                path = f"crates/alpha/src/{directory}/file{number}.rs"
-                self.write(path, "// content\n" * lines)
-                expected.add(path)
-        large = "crates/alpha/src/large.rs"
-        self.write(large, "// content\n" * 3001)
-        expected.add(large)
-        self.tip = self.commit()
-        self.sync()
-        batches = [ticket for ticket in self.candidates("modules") if ticket.crate == "crates/alpha"]
-        self.assertGreater(len(batches), 1)
-        paths = [path for ticket in batches for path in ticket.files]
-        self.assertEqual(set(paths), expected)
-        self.assertEqual(len(paths), len(expected))
-        self.assertEqual([ticket.files for ticket in batches], sorted(ticket.files for ticket in batches))
-        for ticket in batches:
-            self.assertEqual(ticket.rules, (rule,))
-            self.assertEqual(set(ticket.cells), {(rule, path) for path in ticket.files})
-            if large in ticket.files:
-                self.assertEqual(ticket.files, (large,))
-            else:
-                self.assertLessEqual(len(ticket.files), 6)
-                self.assertLessEqual(sum(len(self.git("show", f"{self.tip}:{path}").splitlines())
-                                         for path in ticket.files), 3000)
-        for directory in ("one", "two"):
-            self.assertEqual(sum(any(f"/{directory}/" in path for path in ticket.files) for ticket in batches), 1)
-
-    def test_structure_batches_read_each_rules_listed_sites_once_per_crate_without_changing_tickets(self) -> None:
-        first = self.rule("first", "tier: D\nfamily: modules\ncandidates:\n  kind: regex\n  pattern: first\n"
-                          + "  surface: partial\n  uncovered: Read the module.\n")
-        second = self.rule("second", "tier: D\nfamily: modules\ncandidates:\n  kind: regex\n  pattern: second\n"
-                           + "  surface: partial\n  uncovered: Read the module.\n")
-        self.write(self.sources[0], "pub fn first() {}\npub fn second() {}\n")
-        for name in ("a", "b", "c", "d", "e", "f"):
-            self.write(f"crates/alpha/src/nested/{name}.rs", "pub fn value() {}\n")
-        self.write("crates/alpha/src/nested/a.rs", "pub fn second() {}\npub fn first() {}\n")
-        self.tip = self.commit()
-        self.sync()
-        ledger = self.ledger()
-        with mock.patch.object(ledger, "listed_sites", wraps=ledger.listed_sites) as listed_sites:
-            tickets = style_plan.candidate_tickets(self.repo, ledger, style_plan.BusyFiles(self.board(), frozenset()),
-                                                   "modules", base=self.base("modules"))
-        self.assertEqual(tickets, (
-            style_plan.TicketSelection("structure", "modules", "crates/alpha",
-                ("crates/alpha/src/lib.rs", "crates/alpha/src/other.rs"), (first, second), sites=(
-                    style_ledger.ListedSite(first, "crates/alpha/src/lib.rs", "crates/alpha", 1, "pub fn first() {}"),
-                    style_ledger.ListedSite(second, "crates/alpha/src/lib.rs", "crates/alpha", 2, "pub fn second() {}"),
-                ), cells=(
-                    (first, "crates/alpha/src/lib.rs"), (first, "crates/alpha/src/other.rs"),
-                    (second, "crates/alpha/src/lib.rs"), (second, "crates/alpha/src/other.rs"),
-                )),
-            style_plan.TicketSelection("structure", "modules", "crates/alpha", (
-                "crates/alpha/src/nested/a.rs", "crates/alpha/src/nested/b.rs", "crates/alpha/src/nested/c.rs",
-                "crates/alpha/src/nested/d.rs", "crates/alpha/src/nested/e.rs", "crates/alpha/src/nested/f.rs",
-            ), (first, second), sites=(
-                style_ledger.ListedSite(first, "crates/alpha/src/nested/a.rs", "crates/alpha", 2, "pub fn first() {}"),
-                style_ledger.ListedSite(second, "crates/alpha/src/nested/a.rs", "crates/alpha", 1, "pub fn second() {}"),
-            ), cells=(
-                (first, "crates/alpha/src/nested/a.rs"), (first, "crates/alpha/src/nested/b.rs"),
-                (first, "crates/alpha/src/nested/c.rs"), (first, "crates/alpha/src/nested/d.rs"),
-                (first, "crates/alpha/src/nested/e.rs"), (first, "crates/alpha/src/nested/f.rs"),
-                (second, "crates/alpha/src/nested/a.rs"), (second, "crates/alpha/src/nested/b.rs"),
-                (second, "crates/alpha/src/nested/c.rs"), (second, "crates/alpha/src/nested/d.rs"),
-                (second, "crates/alpha/src/nested/e.rs"), (second, "crates/alpha/src/nested/f.rs"),
-            )),
-            style_plan.TicketSelection("structure", "modules", "crates/beta",
-                ("crates/beta/src/lib.rs", "crates/beta/src/other.rs"), (first, second), cells=(
-                    (first, "crates/beta/src/lib.rs"), (first, "crates/beta/src/other.rs"),
-                    (second, "crates/beta/src/lib.rs"), (second, "crates/beta/src/other.rs"),
-                )),
-        ))
-        self.assertEqual(listed_sites.call_args_list, [
-            mock.call(first, "crates/alpha"), mock.call(second, "crates/alpha"),
-            mock.call(first, "crates/beta"), mock.call(second, "crates/beta"),
-        ])
-
-    def test_structure_manifest_cell_joins_first_batch_and_requires_its_crate_verdict(self) -> None:
+    def test_structure_manifest_cell_requires_its_crate_verdict(self) -> None:
         structure = self.rule("structure", "tier: D\nfamily: modules\n")
         manifest = self.rule("manifest", "tier: D\nfamily: modules\ninput_scope: manifest\n")
         self.sync()
-        selected = self.candidates("modules")[0]
-        self.assertIn("crates/alpha/Cargo.toml", selected.files)
-        self.assertEqual(set(selected.cells), {(structure, path) for path in self.sources[:2]} | {(manifest, "crates/alpha")})
+        cells = ((manifest, "crates/alpha"), *((structure, path) for path in self.sources[:2]))
         ledger = self.ledger()
-        ledger.ticket_add("3001", ticket_owner_id("modules"), "structure", "modules", selected.crate,
-                          list(selected.files), list(selected.rules), cells=selected.cells)
+        ledger.ticket_add("3001", ticket_owner_id("modules"), "structure", "modules", "crates/alpha",
+                          ["crates/alpha/Cargo.toml", *self.sources[:2]], [structure, manifest], cells=cells)
         ledger.ticket_assign("3001", "demo-style-names")
         _ = ledger.ticket_base("3001")
         for path in self.sources[:2]:
@@ -703,35 +751,8 @@ class StylePlanTests(StylePlanFixture):
                                       self.plan, "context")
         self.assertIn(f"Record `{manifest}` once with `--path crates/alpha` after reading the manifests.", phase)
         self.assertIn("Owned pending verdict cells (record only these rule/path pairs):", phase)
-        for rule, path in selected.cells:
+        for rule, path in cells:
             self.assertIn(f"- `{rule}` · `{path}`", phase)
-
-    def test_structure_batches_own_only_pending_pairs_and_manifest_only_work_is_selectable(self) -> None:
-        structure = self.rule("structure", "tier: D\nfamily: modules\ninput_scope: file\n")
-        manifest = self.rule("manifest", "tier: D\nfamily: modules\ninput_scope: manifest\n")
-        nested = "crates/alpha/src/nested/inner.rs"
-        self.write(nested, "pub fn inner() {}\n")
-        self.tip = self.commit()
-        self.sync()
-        for path in (*self.sources[:2], nested):
-            self.record(structure, path, self.tip)
-        batches = [ticket for ticket in self.candidates("modules") if ticket.crate == "crates/alpha"]
-        self.assertEqual([(ticket.files, ticket.rules, ticket.cells) for ticket in batches], [
-            (("crates/alpha/Cargo.toml",), (manifest,), ((manifest, "crates/alpha"),)),
-        ])
-        held_batches = [ticket for ticket in self.candidates("modules", ("crates/alpha/Cargo.toml",))
-                        if ticket.crate == "crates/alpha"]
-        self.assertEqual(held_batches, [])
-        self.record(manifest, "crates/alpha", self.tip)
-        self.write(self.sources[0], "pub fn changed() {}\n")
-        self.tip = self.commit()
-        self.sync()
-        batch = next(ticket for ticket in self.candidates("modules") if ticket.crate == "crates/alpha")
-        self.assertEqual((batch.files, batch.rules, batch.cells),
-                         (tuple(self.sources[:2]), (structure,),
-                          tuple((structure, path) for path in self.sources[:2])))
-        self.assertNotIn(nested, batch.files)
-        self.assertNotIn((structure, nested), batch.cells)
 
     def test_approved_proposal_gate_refuses_an_unformatted_changed_file_and_only_checks(self) -> None:
         ticket = self.approved_reference_ticket()

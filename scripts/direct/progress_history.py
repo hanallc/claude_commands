@@ -33,6 +33,7 @@ from importlib import import_module
 from pathlib import Path
 from typing import Literal, NoReturn, Protocol, TextIO, TypedDict, cast
 
+from scripts.production.development_roles import base_kind
 from scripts.agents import worker_lifecycle  # noqa: E402
 from scripts.direct import pass_record as pass_recorder
 from scripts.direct import phase_table, plan_history, recorder_state  # noqa: E402
@@ -333,7 +334,7 @@ def _protected_recorder(
     ending_prepared_run = isinstance(prepared_owner, staff.StaffRow)
     if ending_prepared_run and (not isinstance(owner, staff.StaffRow) or owner.id != prepared_owner.id):
         raise ValueError(f"{session_dir}: prepared run owner changed")
-    if (not isinstance(owner, staff.StaffRow) or owner.kind != "showrunner"
+    if (not isinstance(owner, staff.StaffRow) or base_kind(owner.kind) != "showrunner"
             or not isinstance(owner.doc, (staff.LiveDoc, staff.WrappedDoc))):
         return OrdinaryRecorderRun.UNPROTECTED
     worker = cast(RunArtifactFactory, cast(object, import_module("scripts.production.worker")))
@@ -557,17 +558,18 @@ def _iso_epoch(value: str, context: str) -> float:
     return parsed.timestamp()
 
 
-def _count_plan_phases(plan_path: Path) -> dict[str, object]:
-    """Count a plan's phases by heading, classifying every form.
+def _print_unknown_phase_statuses(statuses: list[plan_history.UnknownPhaseStatus]) -> None:
+    for phase_id, word in statuses:
+        print(f"plan: phase {phase_id} has an unknown status word {word!r}; read as not finished", file=sys.stderr)
 
-    Returns done/todo/total plus any heading this could not classify. An
-    unclassifiable heading is reported, never counted by default: a miscount here
-    silently corrupts every project percentage the run reports.
-    """
+
+def _count_plan_phases(plan_path: Path) -> dict[str, object]:
+    """Count the phases in a plan and report unknown status words."""
     try:
-        phases, duplicates = plan_history.plan_phase_details(plan_path)
+        phases, duplicates, unknown_statuses = plan_history.plan_phase_details(plan_path)
     except OSError:
         return {"available": False, "reason": f"unable to read {plan_path}"}
+    _print_unknown_phase_statuses(unknown_statuses)
     done = sum(phase["done"] for phase in phases)
     todo = len(phases) - done
     total = done + todo
@@ -841,7 +843,7 @@ def active_dispatch(worker_id: staff.StaffId, run: Path, *,
     try:
         record = staff.snapshot() if isinstance(record, StaffAtCall) else record
         row = record.by_id(worker_id)
-        if row is None or row.kind != "worker":
+        if row is None or base_kind(row.kind) != "worker":
             return ActiveDispatchUnavailable(f"worker {worker_id}: staff row is unavailable")
         state = read(run)
         owner = unit_runs.run_owner(state, record)
@@ -1013,7 +1015,7 @@ def _latest_dispatch(worker_id: staff.StaffId, reads: DispatchReads
 
     membership = reads.record
     worker = membership.by_id(worker_id)
-    if worker is None or worker.kind != "worker":
+    if worker is None or base_kind(worker.kind) != "worker":
         return NoDispatchRecorded()
     parent = membership.parent_of(worker)
     if parent is None:
@@ -1225,7 +1227,7 @@ def _claim_run_pointer(owner: staff.StaffRow, session_dir: Path) -> None:
 
 def _assign_unit_plan(member: staff.StaffRow | unit_runs.RunOwnerUnrecorded | None, working_dir: Path, plan_doc: str) -> None:
     """Name the plan in a unit's `.unit.toml`; other owners have no unit config."""
-    if isinstance(member, staff.StaffRow) and member.kind == "unit":
+    if isinstance(member, staff.StaffRow) and base_kind(member.kind) == "unit":
         unit_config.set_plan(working_dir, plan_history.resolve_plan_path(working_dir, plan_doc).relative_to(working_dir))
 
 
@@ -1350,7 +1352,7 @@ def _work_order_metrics(work_order_file: str) -> dict[str, object]:
 
 def _start_phase(args: argparse.Namespace) -> None:
     from scripts.direct import phase_reservation
-    from scripts.production.development_roles import is_test_role
+    from scripts.production.development_roles import is_test_kind
 
     session_dir = pass_recorder.argument_session_dir(args)
     record = staff.initial_snapshot()
@@ -1367,6 +1369,7 @@ def _start_phase(args: argparse.Namespace) -> None:
         raise SystemExit("Finish the as-built pass first.")
     now = pass_recorder.now_epoch()
     phase_id = pass_recorder.arg_string(args, "phase_id", "ad hoc")
+    plan_doc = pass_recorder.optional_arg(args, "plan_doc")
     phase_dir = phase_reservation.phase_directory(session_dir, phase_id)
     # An unchanged retry keeps the open phase, regardless of the caller's worktree.
     open_phase = pass_recorder.open_phase_named(state, phase_id)
@@ -1376,6 +1379,7 @@ def _start_phase(args: argparse.Namespace) -> None:
                       or _optional_epoch(args, "started_at", "--started-at", now)
                       == pass_recorder.number(open_phase.get("started_at")))
         if same_title and same_start:
+            _ = _phase_missing_from_plan(state, phase_id, plan_doc, retry=True)
             _finish_phase_start(session_dir, state, open_phase)
             return
         worktree = phase_reservation.phase_worktree(phase_dir)
@@ -1386,7 +1390,7 @@ def _start_phase(args: argparse.Namespace) -> None:
         return
     # The phase count reads the plan's headings, so a phase the plan lacks makes
     # every later report disagree with its own phase number.
-    missing_from = _phase_missing_from_plan(state, phase_id, pass_recorder.optional_arg(args, "plan_doc"))
+    missing_from = _phase_missing_from_plan(state, phase_id, plan_doc)
     if missing_from is not None:
         raise SystemExit(
             f"Phase {phase_id} has no heading in {missing_from}. Add "
@@ -1430,7 +1434,7 @@ def _start_phase(args: argparse.Namespace) -> None:
     work_order = pass_recorder.arg_string(args, "work_order_file")
     if work_order and isinstance(reference := state.get(unit_runs.OWNER_FIELD), str) and reference:
         owner = record.by_id(staff.StaffId(reference))
-        if owner is not None and is_test_role(owner.name) and owner.kind in ("unit", "showrunner"):
+        if owner is not None and is_test_kind(owner.kind) and base_kind(owner.kind) in ("unit", "showrunner"):
             phase["work_order_file"] = str(Path(work_order).expanduser().resolve())
     state[OPEN_PHASES_KEY] = [*phases, phase]
     event = pass_recorder.record_event(state, "phase_started", started_at, phase_record=phase)
@@ -1764,7 +1768,7 @@ def _start_pass(args: argparse.Namespace,
         owner = unit_runs.run_owner(state, membership)
         if isinstance(owner, staff.StaffRow):
             worker = worker_admission.find_worker(membership, owner.id, name)
-    if worker is not None and worker.kind == "worker" and isinstance(worker.parent, staff.ReportsTo):
+    if worker is not None and base_kind(worker.kind) == "worker" and isinstance(worker.parent, staff.ReportsTo):
         args.worker_id = worker.id
         args.worker_name = worker.name
         if not state.get(unit_runs.OWNER_FIELD):
@@ -2505,12 +2509,12 @@ def _restored_record(saved: SavedAssignment, paths: Mapping[Path, Path]) -> dict
 
 
 def _recovery_worker(state: dict[str, object], identity: staff.StaffId, record: staff.StaffSnapshot) -> staff.StaffRow | None:
-    from scripts.production.development_roles import is_test_role
+    from scripts.production.development_roles import is_test_kind
 
     row = record.by_id(identity)
     owner = record.parent_of(row) if row is not None else None
-    return row if (row is not None and row.kind == "worker" and is_test_role(row.name) and owner is not None
-                   and is_test_role(owner.name) and state.get(unit_runs.OWNER_FIELD) == owner.id) else None
+    return row if (row is not None and base_kind(row.kind) == "worker" and is_test_kind(row.kind) and owner is not None
+                   and is_test_kind(owner.kind) and state.get(unit_runs.OWNER_FIELD) == owner.id) else None
 
 
 def _merge_delivery_states(*states: pass_recorder.AssignmentDeliveryState) -> pass_recorder.AssignmentDeliveryState:
@@ -2831,7 +2835,7 @@ def begin_assignment_input(run: Path, row: staff.StaffRow, instance: str, comple
                            ) -> staff.DeliveryReservation | pass_recorder.AssignmentDeliveryState:
     """Reserve and record the start after Herdr verifies the target."""
     from scripts.direct.pass_record import AssignmentDeliveryState
-    from scripts.production.development_roles import is_test_role
+    from scripts.production.development_roles import is_test_kind
 
     with _recorder_lock(run) as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
@@ -2844,7 +2848,7 @@ def begin_assignment_input(run: Path, row: staff.StaffRow, instance: str, comple
                 staff.resolve_owner(membership, row.parent.id), staff.OwnerFenced):
             return AssignmentDeliveryState.UNKNOWN
         owner = staff.resolve_owner(membership, row.id)
-        if (isinstance(owner, staff.LegacyOwner) and is_test_role(owner.row.name)
+        if (isinstance(owner, staff.LegacyOwner) and is_test_kind(owner.row.kind)
                 and owner.row.current_session == row.current_session):
             published = staff.publish_owner(owner.row, row.current_session, native_start.family,
                                             native_start.host, started_at=native_start.started_at)
@@ -3176,7 +3180,7 @@ def mark_pass_refused(session_dir: Path, worker_name: str) -> None:
         record = staff.initial_snapshot()
         state = _read_state(session_dir, record=record)
         owner = unit_runs.run_owner(state, record)
-        workers = record.find(kind="worker", parent=owner.id) if isinstance(owner, staff.StaffRow) else ()
+        workers = record.children(owner.id, "worker") if isinstance(owner, staff.StaffRow) else ()
         worker = next((row for row in workers if row.name == worker_name), None)
         for passed in pass_recorder.open_passes(state).values():
             if worker is not None and passed.get("worker_id") == worker.id and passed.get("status") != "refused":
@@ -5814,27 +5818,34 @@ def _with_unlisted_phase(counts: dict[str, object], state: dict[str, object], co
 def _plan_lists_phase(plan: Path, phase_id: str) -> bool:
     """Return whether a numbered heading names `phase_id`."""
     try:
-        phases, _ = plan_history.plan_phase_details(plan)
+        phases = plan_history.plan_phases(plan)
     except OSError:
         return False
     return any(phase_id == phase["id"] for phase in phases)
 
 
-def _phase_missing_from_plan(state: dict[str, object], phase_id: str, plan_doc: str) -> Path | None:
-    """Return the selected plan when it lacks the requested numbered phase."""
+def _phase_missing_from_plan(state: dict[str, object], phase_id: str, plan_doc: str, *, retry: bool = False) -> Path | None:
+    """Report status warnings and check for the heading on a new start."""
     numbered_phase = re.fullmatch(plan_history.PHASE_ID, phase_id) is not None
     if not plan_doc and not numbered_phase:
         return None
-    plan = Path(plan_doc).expanduser().resolve() if plan_doc else _run_plan_path(state)
-    if plan is None:
-        return None
+    plan: Path | None = None
     try:
-        phases, _ = plan_history.plan_phase_details(plan)
-    except OSError as error:
-        if plan_doc:
+        plan = Path(plan_doc).expanduser().resolve() if plan_doc else _run_plan_path(state)
+        if plan is None:
+            return None
+        phases, _, unknown_statuses = plan_history.plan_phase_details(plan)
+    except (OSError, UnicodeDecodeError) as error:
+        if retry:
+            label = str(plan or plan_doc or pass_recorder.string(state.get("plan_doc")))
+            print(f"plan: cannot read {label!r}: {error}", file=sys.stderr)
+        elif plan is None or isinstance(error, UnicodeDecodeError):
+            raise
+        elif plan_doc:
             raise SystemExit(f"--plan-doc: cannot read plan file {plan}: {error.strerror}") from error
         return None
-    if numbered_phase and (plan_doc or phases) and not any(phase_id == phase["id"] for phase in phases):
+    _print_unknown_phase_statuses(unknown_statuses)
+    if not retry and numbered_phase and (plan_doc or phases) and not any(phase_id == phase["id"] for phase in phases):
         return plan
     return None
 
@@ -6762,7 +6773,7 @@ def resolve_production_unit(state: Mapping[str, object], *, resolver: session_st
         record = resolver.record
         owner = unit_runs.run_owner(state, record)
         row = owner if isinstance(owner, staff.StaffRow) else None
-        if row is None or row.kind != "unit":
+        if row is None or base_kind(row.kind) != "unit":
             plan = pass_recorder.string(state.get("project_plan_doc")) or pass_recorder.string(state.get("plan_doc"))
             working_dir = pass_recorder.string(state.get("working_dir"))
             if plan and working_dir:
@@ -6905,9 +6916,9 @@ def _wait_phase(state: dict[str, object], args: argparse.Namespace) -> (
             caller = membership.by_current_session(owner)
         except (OSError, ValueError) as error:
             return WaitPhaseNotRecorded(f"verification staff unavailable: {error}")
-        if caller is not None and caller.kind == "worker":
+        if caller is not None and base_kind(caller.kind) == "worker":
             return resolve_worker_pass(state, owner, membership=membership)
-        if caller is None or caller.kind not in ("unit", "showrunner"):
+        if caller is None or base_kind(caller.kind) not in ("unit", "showrunner"):
             return WaitPhaseNotRecorded("verification caller has no recorded director or worker role")
         phase_id = verify_phase
     if hasattr(args, "worker_thread_id"):
@@ -7388,7 +7399,7 @@ def _supplier_address(identity: str, *, resolver: session_staff.RowResolver | No
             return NoNamedSupplier("worker alias has no run and worker identity")
         membership = resolver.record if resolver is not None else staff.local_snapshot()
         worker = membership.by_id(staff.StaffId(reference))
-        if worker is None or worker.kind != "worker" or not isinstance(worker.parent, staff.ReportsTo):
+        if worker is None or base_kind(worker.kind) != "worker" or not isinstance(worker.parent, staff.ReportsTo):
             return NoNamedSupplier("worker alias has no current staff worker")
         for root in unit_runs.run_roots(os.environ.get("UNIT_RUN_ROOT")):
             try:
@@ -8231,7 +8242,7 @@ def end_run(session_dir: Path, request: RunEndRequested | RetryRunEnd,
         return RunEndSettled.CLOSED
 
     prepared_owner = (pointer if missing_state and isinstance(pointer, staff.StaffRow)
-                      and pointer.kind in ("unit", "showrunner") else _NO_PREPARED_OWNER)
+                      and base_kind(pointer.kind) in ("unit", "showrunner") else _NO_PREPARED_OWNER)
     passes = InterruptedWorkerPasses(session_dir)
     with _recorder_lock(session_dir, prepared_owner=prepared_owner) as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)

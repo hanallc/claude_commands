@@ -10,12 +10,13 @@ from time import monotonic
 from typing import Literal
 from urllib.parse import quote
 
+from scripts.accounts import accounts
 from scripts.agents import member_launch, pane_record, producer_creation, producer_lifecycle, remote, stop_resume
 from scripts.herdr import herdr, herdr_types, pane_launch
 from scripts.lib import build_folders, claude_flags, models_registry, session_footer
 from scripts.message import sessions
 from scripts.production import staff
-from scripts.production.development_roles import is_test_role
+from scripts.production.development_roles import base_kind, is_test_role
 from scripts.whoami.account import NAMED_ACCOUNT_VARIABLES
 
 
@@ -116,7 +117,7 @@ def _source(reference: str, record: staff.StaffSnapshot) -> tuple[CloneSource, h
         raise ValueError(f"{reference}: the source pane changed sessions")
     member = record.by_current_session(identity)
     label = next((tab.label for tab in tabs if tab.pane_id == place.pane and tab.label), reference)
-    producer_clone = staff.ProducerClone(member.id) if member is not None and member.kind == "producer" else staff.NotAClone()
+    producer_clone = staff.ProducerClone(member.id) if member is not None and base_kind(member.kind) == "producer" else staff.NotAClone()
     return CloneSource(member.name if member is not None else label, place.pane, live.kind, launch, producer_clone), client
 
 
@@ -128,7 +129,7 @@ def _live_settings(source: CloneSource, client: herdr.Herdr, home: Path) -> mode
         model = f"claude-{current.model}" if current.model else ""
         effort = current.effort
     else:
-        pairs = session_footer.current_codex_models(footer, session_footer.codex_models(home))
+        pairs = accounts.codex_pane_models(client, source.pane, terminal, source.identity, home, footer)
         if len(pairs) > 1:
             raise ValueError(f"{source.name}: the live pane reports conflicting model and effort")
         shown = next(iter(pairs), session_footer.ScreenModel())

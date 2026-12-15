@@ -16,10 +16,16 @@ from unittest import mock
 
 from scripts.build_queue import admission_service, head_stall
 from scripts.build_queue.loan_starts import last_kill
-from scripts.buildlog import ci, cli, machine_facts, machine_watch, memory, sample, store
+from scripts.buildlog import ci, cli, machine_facts, machine_watch, memory, memory_stop, sample, store
+from scripts.lib.agent_scope import agents_slice
+from scripts.production import duty_alert, staff
 from scripts.buildlog.test_index import use_test_log
 from scripts.lint.memory_test_support import config_environment
 from scripts.message.session_send_test_support import forbid_real_sender
+from scripts.production.staff_test_support import duty_holder_fixture
+
+HOLDER = duty_holder_fixture(staff.Duty.MACHINE_OUTAGE_ALERTS)
+ADDRESS = f"staff:{HOLDER.id}"
 
 
 def setUpModule() -> None:
@@ -47,6 +53,9 @@ class MemoryStopTests(unittest.TestCase):
         self.attempts: list[tuple[str, str]] = []
         self.accepted: set[str] = set()
         self.refuse: set[str] = set()
+        self.archived: set[str] = set()
+        self.user_entries: set[str] = set()
+        self.journal_reads: list[list[str]] = []
 
     @override
     def setUp(self) -> None:
@@ -54,6 +63,7 @@ class MemoryStopTests(unittest.TestCase):
         self.cursor = self.root / "memory-stop.cursor"
         self.enterContext(mock.patch.dict(os.environ, {**config_environment(self.root / "config"), "USER_ZONE": "UTC",
                                                        "BUILDLOG_BUILDS_CGROUP": f"/sys/fs/cgroup{QUEUE_CGROUP}"}))
+        _ = self.enterContext(mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((HOLDER,))))
         _ = self.enterContext(mock.patch.object(store, "root", return_value=self.root))
         _ = self.enterContext(mock.patch.object(store, "host_name", return_value="natedev"))
         _ = self.enterContext(mock.patch.object(sample, "sample", side_effect=self.take_sample))
@@ -63,17 +73,24 @@ class MemoryStopTests(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(ci, "check_runner_losses"))
         _ = self.enterContext(mock.patch.object(subprocess, "run", side_effect=self.run_command))
         _ = self.enterContext(mock.patch.object(admission_service, "run_admission_sender", side_effect=self.run_sender))
+        _ = self.enterContext(mock.patch.object(memory_stop, "MACHINE_ID", self.root / "machine-id"))
+        _ = self.enterContext(mock.patch.object(memory_stop, "JOURNAL_ROOTS", (self.root / "journal",)))
         self.add_journal("old", START - 1, "An earlier journal entry.")
 
     def run_command(self, command: list[str], *, input: str = "", **_options: object) -> subprocess.CompletedProcess[str]:
         if command[0] == "journalctl":
             until = next(word.removeprefix("--until=@") for word in command if word.startswith("--until=@"))
+            self.journal_reads.append(command)
             rows = [row for row in self.journal if int(row["__REALTIME_TIMESTAMP"]) <= float(until) * 1_000_000]
+            if any(word.startswith("--file=") for word in command):
+                rows = [row for row in rows if row["__CURSOR"] not in self.archived]
+            if any(word.startswith("--file=") for word in command) or "--system" in command:
+                rows = [row for row in rows if row["__CURSOR"] not in self.user_entries]
             if "--lines=1" in command:
                 rows = rows[-1:]
             else:
                 cursor = next(word.removeprefix("--cursor=") for word in command if word.startswith("--cursor="))
-                index = next(index for index, row in enumerate(rows) if row["__CURSOR"] == cursor)
+                index = next((index for index, row in enumerate(rows) if row["__CURSOR"] == cursor), 0)
                 rows = rows[index:]
             return subprocess.CompletedProcess(command, 0, "".join(json.dumps(row) + "\n" for row in rows), "")
         self.assertEqual(Path(command[1]).name, "send.py")
@@ -99,6 +116,13 @@ class MemoryStopTests(unittest.TestCase):
             row["_SYSTEMD_UNIT"] = "earlyoom.service"
         self.journal.append(row)
 
+    def open_journal(self) -> Path:
+        _ = (self.root / "machine-id").write_text("fixture-machine\n", encoding="utf-8")
+        path = self.root / "journal/fixture-machine/system.journal"
+        path.parent.mkdir(parents=True)
+        path.touch()
+        return path
+
     def check_sample(self) -> None:
         self.assertEqual(cli.main(["sample"]), 0)
 
@@ -111,7 +135,7 @@ class MemoryStopTests(unittest.TestCase):
         self.at = START + 60
 
     def assert_notice(self, detail: str, *, cursor: str = "stop") -> None:
-        self.assertEqual(sorted(recipient for recipient, _, _ in self.sent), ["bob", "builds"])
+        self.assertEqual(sorted(recipient for recipient, _, _ in self.sent), [ADDRESS])
         for _, key, message in self.sent:
             self.assertIn(f"natedev:{BOOT}:{cursor}", key)
             self.assertIn(detail, message)
@@ -173,6 +197,48 @@ class MemoryStopTests(unittest.TestCase):
                          kernel=True)
         self.check_sample()
         self.assert_notice("builds.slice MemoryMax killed rustc (pid 123)")
+
+    def pane_kill(self) -> Path:
+        scope = f"/user.slice/user-1000.slice/user@1000.service/app.slice/{agents_slice()}/run-p77.scope"
+        self.add_journal("stop", START + 10,
+                         f"oom-kill:constraint=CONSTRAINT_MEMCG,oom_memcg={scope},task_memcg={scope},task=rustc,pid=123",
+                         kernel=True)
+        return Path(f"/sys/fs/cgroup{scope}")
+
+    def test_a_pane_limit_kill_tells_the_pane_owner(self) -> None:
+        self.start()
+        scope = self.pane_kill()
+        owner = self.enterContext(mock.patch.object(memory_stop, "pane_owner", return_value="session:fixture-session"))
+        self.check_sample()
+        owner.assert_called_once_with(scope)
+        self.assertEqual([recipient for recipient, _, _ in self.sent], ["session:fixture-session"])
+        message = self.sent[0][2]
+        self.assertIn("The agent pane limit", message)
+        self.assertIn("stopped rustc (pid 123) in run-p77.scope", message)
+        self.assertIn("Reason: the processes in this pane used more memory than the limit.", message)
+
+    def test_a_pane_limit_kill_with_no_session_goes_to_the_unrouted_duty(self) -> None:
+        self.start()
+        _ = self.pane_kill()
+        _ = self.enterContext(mock.patch.object(memory_stop, "pane_owner", return_value=""))
+        duty = self.enterContext(mock.patch.object(duty_alert, "recipient",
+                                                   return_value=duty_alert.Recipient(staff.StaffId("fixture-holder"))))
+        self.check_sample()
+        duty.assert_called_once_with(staff.Duty.UNROUTED_ALERTS)
+        self.assertEqual([recipient for recipient, _, _ in self.sent], [duty_alert.Recipient(staff.StaffId("fixture-holder")).address])
+        self.assertIn("No agent session is left in the pane.", self.sent[0][2])
+
+    def test_the_pane_owner_is_the_session_of_a_process_left_in_the_scope(self) -> None:
+        scope, proc = self.root / "scope", self.root / "proc"
+        scope.mkdir()
+        _ = (scope / "cgroup.procs").write_text("5\n6\n7\n")
+        for pid, environment in (("6", b"HOME=/h\0"), ("7", b"CLAUDE_CODE_SESSION_ID=abc\0HOME=/h\0")):
+            (proc / pid).mkdir(parents=True)
+            _ = (proc / pid / "environ").write_bytes(environment)
+        self.assertEqual(memory_stop.pane_owner(scope, proc), "session:abc")
+        _ = (proc / "6" / "environ").write_bytes(b"CODEX_THREAD_ID=t1\0")
+        self.assertEqual(memory_stop.pane_owner(scope, proc), "codex:t1")
+        self.assertEqual(memory_stop.pane_owner(self.root / "gone", proc), "")
 
     def test_a_queue_status_137_without_a_journal_kill_sends_nothing(self) -> None:
         self.start()
@@ -247,6 +313,57 @@ class MemoryStopTests(unittest.TestCase):
         for _, _, message in self.sent:
             self.assertNotIn("fixture-check", message)
         self.assertEqual(self.cursor.read_text().strip(), "stop")
+
+    def test_the_minute_read_opens_only_the_system_journal(self) -> None:
+        path = self.open_journal()
+        self.start()
+        self.add_journal("stop", START + 10, GLOBAL, kernel=True)
+        self.check_sample()
+        self.assertEqual(len(self.journal_reads), 1)
+        self.assertIn(f"--file={path}", self.journal_reads[0])
+        self.assert_notice("Kernel global OOM killed cargo")
+        self.assertEqual(self.cursor.read_text().strip(), "stop")
+
+    def test_an_unreadable_system_journal_is_not_named(self) -> None:
+        # Group 9 s15, Dec 12: the gate box user cannot read the system journal, and journalctl --file fails on it.
+        path = self.open_journal()
+        path.chmod(0)
+        self.start()
+        self.add_journal("stop", START + 10, GLOBAL, kernel=True)
+        self.check_sample()
+        self.assertEqual([any(word.startswith("--file=") for word in read) for read in self.journal_reads], [False])
+        self.assertEqual(self.cursor.read_text().strip(), "stop")
+
+    def test_a_cursor_in_an_archived_file_reads_all_files_once(self) -> None:
+        _ = self.open_journal()
+        self.start()
+        self.add_journal("stop", START + 10, GLOBAL, kernel=True)
+        self.add_journal("later", START + 20, "A later journal entry.")
+        self.archived = {"old", "stop"}
+        self.check_sample()
+        self.assertEqual([any(word.startswith("--file=") for word in read) for read in self.journal_reads], [True, False])
+        self.assert_notice("Kernel global OOM killed cargo")
+        self.assertEqual(self.cursor.read_text().strip(), "later")
+        self.journal_reads = []
+        self.at += 60
+        self.check_sample()
+        self.assertEqual([any(word.startswith("--file=") for word in read) for read in self.journal_reads], [True])
+
+    def test_a_user_journal_entry_never_becomes_the_cursor(self) -> None:
+        # List 2734, Dec 13: the read of all files saved a user journal cursor, so each pass read all files.
+        _ = self.open_journal()
+        self.start()
+        self.add_journal("stop", START + 10, GLOBAL, kernel=True)
+        self.add_journal("user", START + 20, "A user service entry.")
+        self.archived = {"old"}
+        self.user_entries = {"user"}
+        self.check_sample()
+        self.assert_notice("Kernel global OOM killed cargo")
+        self.assertEqual(self.cursor.read_text().strip(), "stop")
+        self.journal_reads = []
+        self.at += 60
+        self.check_sample()
+        self.assertEqual([any(word.startswith("--file=") for word in read) for read in self.journal_reads], [True])
 
     def test_the_first_pass_skips_old_events(self) -> None:
         self.add_journal("old-stop", START - 1, EARLY, early=True)
@@ -397,30 +514,30 @@ class MemoryStopTests(unittest.TestCase):
     def test_a_failed_send_retries_the_same_key_on_the_next_pass(self) -> None:
         self.start()
         self.add_journal("stop", START + 10, GLOBAL, kernel=True)
-        self.refuse.add("builds")
+        self.refuse.add(ADDRESS)
         self.check_sample()
         self.assertEqual(self.cursor.read_text().strip(), "old")
-        self.assertEqual([recipient for recipient, _, _ in self.sent], ["bob"])
+        self.assertEqual(self.sent, [])
         attempts = set(self.attempts)
         self.refuse.clear()
         self.at += 60
         self.check_sample()
         self.assert_notice("Kernel global OOM killed cargo")
         self.assertEqual(set(self.attempts), attempts)
-        self.assertEqual(sum(recipient == "builds" for recipient, _ in self.attempts), 2)
+        self.assertEqual(sum(recipient == ADDRESS for recipient, _ in self.attempts), 2)
         self.assertEqual(self.cursor.read_text().strip(), "stop")
 
     def test_a_retry_names_the_steps_that_ran_at_the_stop(self) -> None:
         self.start()
         self.add_journal("stop", START + 10, GLOBAL, kernel=True)
         self.queue_admit(START + 9)
-        self.refuse.add("builds")
+        self.refuse.add(ADDRESS)
         self.check_sample()
-        self.assertEqual([recipient for recipient, _, _ in self.sent], ["bob"])
+        self.assertEqual(self.sent, [])
 
         self.queue_end(START + 30, outcome="failed", reservation="reservation-55", peak=4 * memory.GIB)
         self.refuse.clear()
         self.at += 60
         self.check_sample()
         self.assert_notice("- check in fixture-check (pid 55)")
-        self.assertIn("peak 4.0 GiB", self.sent[1][2])
+        self.assertIn("peak 4.0 GiB", self.sent[0][2])

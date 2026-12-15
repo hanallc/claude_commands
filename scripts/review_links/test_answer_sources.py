@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from collections.abc import Generator, Iterable
+from collections.abc import Collection, Generator, Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
@@ -22,6 +22,7 @@ from threading import Event, current_thread
 from typing import override
 from unittest.mock import patch
 from urllib.parse import urlencode
+from zoneinfo import ZoneInfo
 
 from scripts.console_text import check as console_text
 from scripts.console_text.test_support import accepting_console_text, settled_as_given
@@ -263,7 +264,7 @@ class AnswerSourceTests(unittest.TestCase):
     def test_migration_refreshes_changed_review_links_under_the_filing_lock(self) -> None:
         with (patch.object(console_text, "require"), patch.object(console_text, "settle", side_effect=settled_as_given),
               patch.object(the_list, "file_exchanges", side_effect=OSError("The List save stopped."))):
-            report = investigation.file(OWNER.id, "Choose a route", "Which route?", waiting_why="Check the route.")
+            report = investigation.write_record(OWNER.id, "Choose a route", "Which route?", waiting_why="Check the route.")
             report = investigation.answer(OWNER.id, report.id, "Use the north route.")
         key = review_items.investigation_record_key(report)
         first = the_list.add(KEEPER.id, "First destination", owner=OWNER.id, source="nate", changes={})
@@ -705,7 +706,7 @@ class AnswerSourceTests(unittest.TestCase):
             _ = list_page.submit(self.review, urlencode({"keeper": KEEPER.id, "id": item.id,
                 "request": request, "token": token, "action": action, "words": "", "until": ""}), status)
 
-        bug = investigation.file(OWNER.id, "Broken menu", "Which row hides it?", waiting_why="Check the menu.")
+        bug = investigation.write_record(OWNER.id, "Broken menu", "Which row hides it?", waiting_why="Check the menu.")
         report = the_list.ListReport(the_list.ReportKind.BUG, review_items.investigation_record_key(bug), bug.question)
         target = the_list.file_report(KEEPER.id, report, bug.title, owner=OWNER.id, producer=KEEPER.id,
                                       unit="", source="nate", state=the_list.ItemState.WORKING)
@@ -1367,12 +1368,14 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertNotIn(key, {entry["key"] for entry in repaired.entries})
         self.assertIn(row, repaired.source_stamps)
 
-        load = the_list.load
+        read_handoff = the_list.read_review_handoff
 
-        def unreadable(keeper: staff.StaffId, identity: str, *, sources: list[Path] | None = None) -> the_list.ListItem:
+        def unreadable(keeper: staff.StaffId, identity: str, zone: ZoneInfo, *,
+                       exchange_keys: Collection[str] = (), sources: list[Path] | None = None
+                       ) -> the_list.ReviewHandoffRow:
             if (keeper, identity) == (destination.keeper, row.stem):
                 raise PermissionError("The List row is unreadable.")
-            return load(keeper, identity, sources=sources)
+            return read_handoff(keeper, identity, zone, exchange_keys=exchange_keys, sources=sources)
 
         for fault in ("missing", "invalid", "unreadable", "broken link", "wrong source", "wrong kind"):
             with self.subTest(fault=fault):
@@ -1390,7 +1393,8 @@ class AnswerSourceTests(unittest.TestCase):
                         _ = row.write_text(record.replace(r'\"Question\"', r'\"Proposal\"'))
                     case "unreadable":
                         pass
-                read = patch.object(the_list, "load", side_effect=unreadable) if fault == "unreadable" else nullcontext()
+                read = (patch.object(the_list, "read_review_handoff", side_effect=unreadable)
+                        if fault == "unreadable" else nullcontext())
                 with read:
                     opened = review_items.read(self.review, members=MEMBERS, show="open")
                     self.assertEqual({card.key for card in opened}, {key, unrelated})
@@ -3494,7 +3498,7 @@ class AnswerSourceTests(unittest.TestCase):
 
     def test_new_investigation_answer_files_when_the_source_saves(self) -> None:
         with patch.object(console_text, "require"), patch.object(console_text, "settle", side_effect=settled_as_given):
-            record = investigation.file(OWNER.id, "Choose a route", "Which route?",
+            record = investigation.write_record(OWNER.id, "Choose a route", "Which route?",
                                         waiting_why="The owner must check the route.")
             self.assertEqual(the_list.records(KEEPER.id), [])
             _ = investigation.answer(OWNER.id, record.id, "Use the north route.")
@@ -3534,7 +3538,7 @@ class AnswerSourceTests(unittest.TestCase):
     def test_investigation_first_filing_after_two_replies_keeps_the_pairs(self) -> None:
         with (patch.object(console_text, "require"), patch.object(console_text, "settle", side_effect=settled_as_given),
               patch.object(the_list, "file_exchanges", side_effect=OSError("The List save failed."))):
-            report = investigation.file(OWNER.id, "Choose a route", "Which route?", waiting_why="Check the route.")
+            report = investigation.write_record(OWNER.id, "Choose a route", "Which route?", waiting_why="Check the route.")
             _ = investigation.answer(OWNER.id, report.id, "Use the north route.")
             _ = investigation.review_action(OWNER.id, report.id, "question", "How long?")
             _ = investigation.answer(OWNER.id, report.id, "Ten minutes.")
@@ -3548,7 +3552,7 @@ class AnswerSourceTests(unittest.TestCase):
     def test_replacement_investigation_question_owns_the_first_reply(self) -> None:
         kind = new_item_dialog.SubmissionKind.INVESTIGATION
         submission = origin(f"r1-{'0' * 32}-{kind}-{OWNER.id}")
-        report = investigation.file(OWNER.id, "Choose a route", "Which route?", waiting_why="Check the route.",
+        report = investigation.write_record(OWNER.id, "Choose a route", "Which route?", waiting_why="Check the route.",
                                     submission=submission)
         proof = reply_tokens.mint()
         _ = investigation.review_action(OWNER.id, report.id, "question", "How long?", new_reply_proof=proof)
@@ -3569,7 +3573,7 @@ class AnswerSourceTests(unittest.TestCase):
     def test_investigation_stays_visible_until_the_pending_reply_has_a_receipt(self) -> None:
         with (patch.object(console_text, "require"), patch.object(console_text, "settle", side_effect=settled_as_given),
               patch.object(the_list, "file_exchanges", side_effect=OSError("The List save failed."))):
-            report = investigation.file(OWNER.id, "Choose a route", "Which route?", waiting_why="Check the route.")
+            report = investigation.write_record(OWNER.id, "Choose a route", "Which route?", waiting_why="Check the route.")
             _ = investigation.answer(OWNER.id, report.id, "Use the north route.")
         key = review_items.investigation_record_key(report)
         _ = investigation.review_action(OWNER.id, report.id, "question", "How long?")
@@ -3605,7 +3609,7 @@ class AnswerSourceTests(unittest.TestCase):
     def test_suspect_investigation_filing_leaves_the_later_reply_in_review(self) -> None:
         with (patch.object(console_text, "require"), patch.object(console_text, "settle", side_effect=settled_as_given),
               patch.object(the_list, "file_exchanges", side_effect=OSError("The List save failed."))):
-            report = investigation.file(OWNER.id, "Choose a route", "Which route?", waiting_why="Check the route.")
+            report = investigation.write_record(OWNER.id, "Choose a route", "Which route?", waiting_why="Check the route.")
             _ = investigation.answer(OWNER.id, report.id, "Use the north route.")
             _ = investigation.review_action(OWNER.id, report.id, "question", "How long?")
             report = investigation.answer(OWNER.id, report.id, "Ten minutes.")

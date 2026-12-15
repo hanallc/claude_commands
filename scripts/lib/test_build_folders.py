@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import ast
 from concurrent.futures import ThreadPoolExecutor
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Collection, Generator, Sequence
 from datetime import datetime, timezone
 import os
 import errno
@@ -11,6 +11,7 @@ import fcntl
 import io
 import json
 import select
+import shlex
 import signal
 import shutil
 from pathlib import Path
@@ -217,7 +218,7 @@ class ChildPublicationTests(unittest.TestCase):
         path = root / "checkout"
         path.mkdir()
         command = ("true",)
-        environment = {"HOME": str(root), copy_record.ROOT_ENV: str(root)}
+        environment = {"HOME": str(root), "CONF_DIR": str(root), copy_record.ROOT_ENV: str(root)}
         with mock.patch.dict(os.environ, environment), folders.independent_publications():
             with folders.hold_path_changes((path,)) as hold:
                 with mock.patch.object(subprocess, "Popen") as start:
@@ -3698,6 +3699,48 @@ os.execv(os.environ['EDITABLE_REAL_GIT'], [os.environ['EDITABLE_REAL_GIT'], *arg
         with self.assertRaises(StopIteration):
             _ = folders.build_folder_lock_fd(local)
 
+    def assert_cli_keeps_numbered_copy(self, *, dirty: bool) -> None:
+        from scripts.lib import build_copies
+
+        source, tip, bare = self.editable_source()
+        _ = subprocess.run(["git", "-C", str(source), "remote", "add", "origin", str(bare)],
+                           check=True, capture_output=True)
+        with build_copies.take_copy(source, tip, showrunner="tools", unit="proof",
+                                    work="test", purpose="test CLI removal") as copy:
+            path = copy.path
+        self.assertEqual(folders.build_folder_state(path), "free")
+        self.assertIsInstance(folders.numbered_copy_record(path), folders.NumberedCopySource)
+
+        nested = path / "work" / "draft"
+        targets = [path]
+        if dirty:
+            nested.mkdir(parents=True)
+            _ = (nested / "draft.txt").write_text("Uncommitted work.\n")
+            targets.append(nested)
+
+        def git_status() -> str:
+            return subprocess.check_output(["git", "-C", str(path), "status", "--porcelain"], text=True)
+
+        before = git_status()
+        self.assertEqual(bool(before), dirty, before)
+        removal = f"Use copies.py remove --copy {shlex.quote(str(path))} for a numbered build copy."
+        for target in targets:
+            with self.subTest(target=target):
+                result = self.command("remove", str(target))
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(result.stderr, f"build folders: {target}: {removal}\n")
+                self.assertTrue(target.is_dir())
+                self.assertEqual(git_status(), before)
+        if dirty:
+            self.assertEqual((nested / "draft.txt").read_text(), "Uncommitted work.\n")
+
+    def test_cli_remove_keeps_a_numbered_copy_with_uncommitted_work(self) -> None:
+        self.assert_cli_keeps_numbered_copy(dirty=True)
+
+    def test_cli_remove_keeps_a_clean_numbered_copy(self) -> None:
+        self.assert_cli_keeps_numbered_copy(dirty=False)
+
     def test_cli_call_releases_the_locks_it_took_and_keeps_the_callers(self) -> None:
         kept = folders.create_build_folder(folders.UniqueBuildFolder("kept-cli-"))
         self.addCleanup(_release_folder, kept)
@@ -6681,6 +6724,24 @@ os._exit(0)
             self.assertEqual(path, self.root / "verify-2")
         self.assertTrue((self.root / "verify").is_dir())
 
+    def test_a_name_made_between_the_check_and_the_lock_is_passed_over(self) -> None:
+        # Group 8 s50, Dec 12: another run made copies-source-3 after this run checked the name.
+        root = folders.build_root().resolve()
+        root.mkdir(parents=True, exist_ok=True)
+        made = root / "copies"
+        check_roots = folder_publication.check_publication_roots
+
+        def another_run_makes_the_folder(state: Path, names: Collection[folder_publication.VerifiedPublicationName], *,
+                                         bind: bool) -> None:
+            if not made.exists():
+                made.mkdir()
+            check_roots(state, names, bind=bind)
+
+        with (mock.patch.object(folder_publication, "check_publication_roots", another_run_makes_the_folder),
+              folders.tool_folder("copies", root) as path):
+            self.assertEqual(path, root / "copies-2")
+        self.assertTrue(made.is_dir())
+
     def test_a_folder_without_a_lease_record_is_kept_and_passed_over(self) -> None:
         held = self.root / "report"
         held.mkdir()
@@ -6702,14 +6763,16 @@ os._exit(0)
         self.assertEqual(list(parent.iterdir()), [])
 
     def test_cli_tool_prints_the_folder_under_the_named_parent(self) -> None:
-        parent = self.root / "session parent"
-        parent.mkdir()
+        parent = folders.build_root() / "session parent"
+        parent.mkdir(parents=True)
         made = self.command("tool", "--tool", "verify", "--parent", str(parent), "--owner-pid", str(os.getpid()))
         self.assertEqual(made.returncode, 0, made.stderr)
         self.assertEqual(made.stdout, f"{parent / 'verify'}\n")
         self.assertTrue((parent / "verify").is_dir())
+        _ = (parent / "verify" / "output").write_text("Verify output.\n")
         removed = self.command("remove", str(parent / "verify"))
         self.assertEqual(removed.returncode, 0, removed.stderr)
+        self.assertEqual(removed.stderr, "")
         self.assertEqual(list(parent.iterdir()), [])
 
 
@@ -6738,6 +6801,35 @@ class MacMirrorHoldTests(unittest.TestCase):
                             pass
                 with folders.mac_mirror_hold(mirror, folders.MacMirrorHold.EXCLUSIVE) as held:
                     self.assertIsInstance(held, int)
+
+    def test_the_removal_probe_holds_existing_locks_without_creating_files(self) -> None:
+        from scripts.mac_test import floor_claims
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        mirror = root / "repository"
+        target = mirror / "nested" / "checkout"
+        target.mkdir(parents=True)
+        parent = self.enterContext(folders.authorized_removal_parent(target, root=root))
+        mode = folders.MacMirrorHold.CHECK_REMOVAL
+        lease = floor_claims.mirror_lock_path(mirror)
+
+        with folders.mac_mirror_hold(target, mode, root=root, removal_parent=parent) as checked:
+            self.assertIs(checked, folders.MacFloorRemovalProbe.CLEAR)
+            self.assertEqual(list(root.iterdir()), [mirror])
+
+        for kind in folders.MacFloorLeaseFile:
+            lock = lease.with_name(lease.name + kind.value)
+            with self.subTest(kind=kind), lock.open("w+") as holder:
+                fcntl.flock(holder, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                with (self.assertRaises(BlockingIOError),
+                      folders.mac_mirror_hold(target, mode, root=root, removal_parent=parent)):
+                    self.fail("the removal probe accepted a held lock")
+                fcntl.flock(holder, fcntl.LOCK_UN)
+                with folders.mac_mirror_hold(target, mode, root=root, removal_parent=parent):
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(holder, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            lock.unlink()
+        self.assertEqual(list(root.iterdir()), [mirror])
 
     def test_upgrade_without_the_shared_hold_of_the_caller_is_refused(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

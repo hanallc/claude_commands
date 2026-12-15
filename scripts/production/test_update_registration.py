@@ -392,7 +392,11 @@ class RegistrationTests(RegistrationFixture):
         self.assertEqual(staff.resolve_owner(staff.snapshot(), owner.id), staff.LegacyOwner(owner))
 
     def test_test_role_registration_uses_the_codex_thread_without_a_claude_session(self) -> None:
-        owner = staff.rename(self.owner_id, f"i1716-{uuid4().hex[:8]}-1-showrunner")
+        from scripts.production.staff_test_support import use_test_tree
+
+        row = staff.by_id(self.owner_id)
+        assert row is not None
+        owner = staff.rename(use_test_tree(row).id, f"i1716-{uuid4().hex[:8]}-1-showrunner")
         environment = {**self.env, "CLAUDE_CODE_SESSION_ID": "", "CODEX_THREAD_ID": owner.current_session}
         result = self.run_command("register", env=environment)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -439,6 +443,12 @@ class RegistrationTests(RegistrationFixture):
 
 
 @final
+class RefusalQuestionTitleTests(unittest.TestCase):
+    def test_refusal_title_allows_periods_before_the_question_mark(self) -> None:
+        title = "Can the U.S. build run?"
+        self.assertEqual(registration.check_refusal_question(title), title)
+
+
 class QuestionIdentityTests(RegistrationFixture):
     asker_id: staff.StaffId = staff.StaffId("")
     issues: Path = Path()

@@ -39,7 +39,6 @@ import math
 import sys
 import time
 from contextlib import contextmanager, nullcontext, suppress
-from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from threading import Lock, RLock
 from functools import cache, cached_property
@@ -52,14 +51,15 @@ from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Se
 from typing import BinaryIO, ClassVar, TYPE_CHECKING, Literal, NamedTuple, Never, NotRequired, TextIO, TypedDict, Protocol, cast, final, overload, override
 
 
+from scripts.production.development_roles import base_kind
 from scripts.herdr import pane_launch
 from scripts.herdr import message_proof as _message_proof
 from scripts.agents import member_launch, worker_lifecycle
 from scripts.lib import claude_flags, conf, installed_tools, models_registry, operation_deadline, script_prompts, session_folder
 from scripts.lib.agent_program import is_agent_process, is_claude_process as is_claude_process, is_codex_process as is_codex_process
-from scripts.lib.agent_scope import agents_slice, agent_scope_prefix
+from scripts.lib.agent_scope import agent_scope_command, agent_scope_prefix, agents_slice
 from scripts.lib import legacy_identity
-from scripts.lib import process_start
+from scripts.lib import process_start, process_stat
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.script_envelope import script_prompt
 from scripts.lib.transcripts import claude_transcript_candidates
@@ -379,6 +379,7 @@ class PromptInputReady:
 
     screen: str | PromptScreenNotRead = PromptScreenNotRead()
     idle: bool = False
+    codex: bool = False
 
 
 @dataclass(frozen=True)
@@ -461,6 +462,7 @@ class OpeningPrompt:
     may_type: bool = True
     other_transcripts: tuple[TranscriptCursor, ...] = ()
     resend_once: bool = False
+    codex: bool = False
 
     def prepare_for_launch(self, since: datetime) -> OpeningPrompt:
         """Keep a supplied cursor or position a new cursor before the agent starts."""
@@ -671,7 +673,8 @@ def submitted_prompt(transcript: SessionTranscript, text: str, launched_at: date
 
 
 def _opening_receipt(text: str, readers: Iterable[TranscriptCursor], *, session: str = "",
-                     recipient: PromptRecipientProcess | PromptRecipientUnavailable | None = None
+                     recipient: PromptRecipientProcess | PromptRecipientUnavailable | None = None,
+                     observe_recipient: Callable[[str], PromptRecipientProcess | PromptRecipientUnavailable] | None = None,
                      ) -> tuple[str, PromptSubmitted] | TranscriptReadable | TranscriptUnreadable:
     found = unreadable = False
     known_readers = (reader for reader in readers if reader.transcript.session_id)
@@ -680,10 +683,11 @@ def _opening_receipt(text: str, readers: Iterable[TranscriptCursor], *, session:
         found = True
         proof = reader.submitted_prompt(text)
         if text.strip() and isinstance(proof, PromptSubmitted):
+            observe = observe_recipient or prompt_recipient_process
             if recipient is None:
-                recipient = prompt_recipient_process(native)
+                recipient = observe(native)
             elif native != session or (isinstance(recipient, PromptRecipientProcess)
-                                        and prompt_recipient_process(session) != recipient):
+                                        and observe(session) != recipient):
                 recipient = PromptRecipientUnavailable("prompt recipient changed during submission")
             return native, replace(proof, process=recipient)
         unreadable |= isinstance(reader.readability, TranscriptUnreadable)
@@ -754,6 +758,9 @@ class _OpeningComposer(Enum):
     EMPTY = "empty"
     DRAFT = "matching draft"
 
+
+# The pane lines a report shows when an agent does not take input.
+VISIBLE_SCREEN_LINES = 40
 
 _SGR = re.compile(r"\x1b\[([0-9;:]*)m")
 _ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
@@ -835,8 +842,8 @@ def _composer_region(screen: str, *, codex: bool = False) -> ComposerRegion | No
     return ComposerRegion(closing + 1, ComposerInput("\n".join(region).rstrip("\xa0")))
 
 
-def _composer_input(screen: str) -> ComposerInput | NoComposer:
-    region = _composer_region(screen)
+def _composer_input(screen: str, *, codex: bool = False) -> ComposerInput | NoComposer:
+    region = _composer_region(screen, codex=codex)
     if isinstance(region, NoComposer):
         return region
     return ComposerInput("\n".join(line.strip() for line in region.input.text.split("\n")))
@@ -1272,6 +1279,7 @@ class AgentWaitResult(TypedDict):
 class WorkerReadiness(TypedDict):
     agent_status: AgentStatus
     interactive_ready: bool
+    codex: NotRequired[Literal[True]]
 
 
 class AgentGetResult(TypedDict):
@@ -1338,6 +1346,7 @@ class HerdrLaunchRefused(HerdrCommandNotStarted):
 
 
 PROGRAM_TIMEOUT_SECONDS = 10.0
+MOVE_SOCKET_TIMEOUT_SECONDS = 0.5
 
 
 def run_program(argv: list[str], timeout: float = PROGRAM_TIMEOUT_SECONDS, *,
@@ -1481,7 +1490,7 @@ def _tab_members(record: staff.StaffSnapshot, scan: RowPaneScan) -> dict[str, st
         member = record.rows_by_id[row_id]
         for pane in matches:
             tab = json_text(pane.get("tab_id"), "herdr pane tab id")
-            if tab not in owners or owners[tab].kind == "worker":
+            if tab not in owners or base_kind(owners[tab].kind) == "worker":
                 owners[tab] = member
     return owners
 
@@ -1578,7 +1587,7 @@ def _bind_row_tab(saved: SavedLayout, workspace: str, row_id: str,
         keys = [entry["staff_id"] for entry in entries]
         units = {row.id for row in staff.active(membership, "unit")}
         owner = membership.parent_of(member) if member is not None else None
-        if owner is not None and owner.kind == "unit":
+        if owner is not None and base_kind(owner.kind) == "unit":
             owner = membership.parent_of(owner)
         first = owner.id if owner is not None else ""
         index = tab_order(first, keys, space["tabs"], units, record=membership).index(len(keys) - 1)
@@ -1800,11 +1809,37 @@ class PaneObservations:
     @property
     def process_places(self) -> HerdrProcessPlacements:
         if self.bulk_placement is None:
-            self.bulk_placement = herdr_places()
+            pids = _placement_pids.get()
+            self.bulk_placement = herdr_places() if pids is None else herdr_places(pids, include_unplaced=True)
         return self.bulk_placement
 
 
 _pane_observations: ContextVar[PaneObservations | None] = ContextVar("pane_observations", default=None)
+_placement_pids: ContextVar[frozenset[int] | None] = ContextVar("placement_pids", default=None)
+
+
+class MovePaneReads(PaneObservations):
+    """Pane replies shared within one move preparation pass."""
+
+
+@contextmanager
+def observed_move_panes(reads: MovePaneReads) -> Generator[None]:
+    token = _pane_observations.set(reads)
+    try:
+        with observed_process_candidates(frozenset()):
+            yield
+    finally:
+        _pane_observations.reset(token)
+
+
+@contextmanager
+def observed_process_candidates(pids: frozenset[int]) -> Generator[None]:
+    """Limit the shared placement scan to the processes this reader needs."""
+    token = _placement_pids.set(pids)
+    try:
+        yield
+    finally:
+        _placement_pids.reset(token)
 
 
 _reported_target_retentions: ContextVar[set[tuple[HerdrPlace | NotInHerdr, str | AgentProcessIdentity, str]]] = (
@@ -1948,9 +1983,31 @@ class Herdr:
         shared = observed is not None and arguments[:2] in (
             ("pane", "list"), ("tab", "list"), ("workspace", "list"),
             ("agent", "list"), ("pane", "process-info"))
-        if (observed is not None and arguments[:2] == ("pane", "process-info")
+        if isinstance(observed, MovePaneReads):
+            if key not in observed.replies and not os.environ.get("HERDR_BIN"):
+                self._read_move_pane_reply(observed, arguments, deadline)
+        elif (observed is not None and arguments[:2] == ("pane", "process-info")
                 and worker_lifecycle.effective_deadline(deadline) == math.inf):
-            self._process_info_batch(observed)
+            if _placement_pids.get() is None:
+                self._process_info_batch(observed)
+            elif (key not in observed.replies and arguments[2:3] == ("--pane",)
+                  and len(arguments) == 4 and not os.environ.get("HERDR_BIN")):
+                try:
+                    observed.replies[key] = self.socket_request("pane.process_info", pane_id=arguments[3])
+                except (OSError, HerdrFailure, ValueError):
+                    pass
+        if (observed is not None and not isinstance(observed, MovePaneReads)
+                and key not in observed.replies and deadline == math.inf
+                and len(arguments) == 2 and arguments in (("pane", "list"), ("agent", "list"))
+                and not os.environ.get("HERDR_BIN")):
+            kind = arguments[0]
+            try:
+                reply = self.socket_request(f"{kind}.list")
+                _ = json_items(reply.get(f"{kind}s"), f"herdr {kind} list")
+            except (OSError, HerdrFailure, ValueError):
+                pass
+            else:
+                observed.replies[key] = reply
         if shared and observed is not None and key in observed.replies:
             reply = observed.replies[key]
         else:
@@ -1965,6 +2022,22 @@ class Herdr:
                                                                         arguments[3], deadline)}
         return reply
 
+    def _read_move_pane_reply(self, observed: MovePaneReads, arguments: tuple[str, ...], deadline: float) -> None:
+        try:
+            socket_deadline = time.monotonic() + MOVE_SOCKET_TIMEOUT_SECONDS
+            with operation_deadline.within(min(deadline, socket_deadline)):
+                if arguments == ("pane", "list"):
+                    reply = self.socket_request("pane.list")
+                    _ = json_items(reply.get("panes"), "herdr pane list")
+                elif len(arguments) == 4 and arguments[:3] == ("pane", "process-info", "--pane"):
+                    reply = self.socket_request("pane.process_info", pane_id=arguments[3])
+                    _ = json_object(reply.get("process_info"), "move pane process info")
+                else:
+                    return
+        except (OSError, ValueError, HerdrFailure, subprocess.SubprocessError):
+            return
+        observed.replies[self.session, arguments] = reply
+
     def _pane_process_info(self, info: dict[str, object], pane: str, deadline: float) -> _PaneProcessInfo:
         def read_again() -> dict[str, object]:
             arguments = ("pane", "process-info", "--pane", pane)
@@ -1977,6 +2050,10 @@ class Herdr:
 
         return _PaneProcessInfo(info, read_again)
 
+    def read_shell_process_batch(self, observed: PaneObservations) -> None:
+        """Read process info when placement needs retained pane shells."""
+        self._process_info_batch(observed)
+
     def _process_info_batch(self, observed: PaneObservations) -> None:
         """Read all pane processes in one report batch without CLI subprocesses."""
         if self.session in observed.process_batches:
@@ -1987,15 +2064,15 @@ class Herdr:
         if isinstance(run, PaneEvidenceRun):
             with run.lock:
                 panes = [pane for pane in panes if self._pane_evidence_key(pane) not in run.sessions]
-        def read(pane: str) -> tuple[str, dict[str, object]]:
+        ids = [json_text(pane.get("pane_id"), "pane id") for pane in panes]
+        missing = [pane for pane in ids if (self.session, ("pane", "process-info", "--pane", pane)) not in observed.replies]
+        for pane in missing:
             try:
-                return pane, self.socket_request("pane.process_info", pane_id=pane)
+                reply = self.socket_request("pane.process_info", pane_id=pane)
             except (OSError, HerdrFailure):
-                return pane, {}
-        with ThreadPoolExecutor(max_workers=16) as pool:
-            for pane, reply in pool.map(read, [json_text(pane.get("pane_id"), "pane id") for pane in panes]):
-                if reply:
-                    observed.replies[self.session, ("pane", "process-info", "--pane", pane)] = reply
+                continue
+            if reply:
+                observed.replies[self.session, ("pane", "process-info", "--pane", pane)] = reply
 
     def socket_request(self, method: str, **params: object) -> dict[str, object]:
         """Send one request to this session's socket."""
@@ -2431,7 +2508,7 @@ class Herdr:
         """Accept a producer's recorded shell in its actual tab and configured workspace."""
         record = _tab_staff() if isinstance(record, ReadStaffAtUse) else record
         owner = record.by_id(staff.StaffId(row_id))
-        if owner is None or owner.kind != "producer":
+        if owner is None or base_kind(owner.kind) != "producer":
             return False
         panes = self.listed("pane")
         own = next((pane for pane in panes if pane.get("pane_id") == pane_id), None)
@@ -2626,11 +2703,11 @@ class Herdr:
 
     @pane_evidence_run()
     def scan_row_panes(self, record: staff.StaffSnapshot,
-                       panes: list[dict[str, object]]) -> RowPaneScan:
+                       panes: list[dict[str, object]], *,
+                       launches: Mapping[str, pane_launch.PaneLaunch] | None = None) -> RowPaneScan:
         """Match native sessions and report each incomplete observation once."""
         found: dict[staff.StaffId, list[dict[str, object]]] = {}
         unknown: list[UnknownPane] = []
-        launches: dict[str, pane_launch.PaneLaunch] | None = None
         run = cast(PaneEvidenceRun, _pane_evidence_run.get())
         observations = [(pane, self._row_pane_sessions(pane, run)) for pane in panes]
         closed = self._closed_pane_ids({str(pane.get("pane_id", "")) for pane, sessions in observations
@@ -2686,15 +2763,15 @@ class Herdr:
         if row is None:
             raise HerdrFailure(f"no staff row {row_id!r}")
         title = row.name
-        if row.kind == "worker":
+        if base_kind(row.kind) == "worker":
             agent_name = cast(Callable[[staff.StaffRow, str], str], import_module("scripts.herdr.worker_panes").agent_name)
             title = agent_name(record.rows_by_id[cast(staff.ReportsTo, row.parent).id], row.name)
         with _LayoutLock(self.session):
             scan = self.scan_row_panes(record, self.listed("pane"))
             matches = scan.found.get(row.id, [])
-            changed = any([self._retitle(pane, title, tab=row.kind != "worker") for pane in matches])
+            changed = any([self._retitle(pane, title, tab=base_kind(row.kind) != "worker") for pane in matches])
             if changed:
-                if row.kind != "worker":
+                if base_kind(row.kind) != "worker":
                     for workspace in dict.fromkeys(json_text(pane.get("workspace_id"), "workspace id") for pane in matches):
                         _ = self.order_tabs(workspace, saved_layout(self.session), record=record)
                 self.save_layout(record=record, scan=scan)
@@ -3376,11 +3453,9 @@ class Herdr:
             raise HerdrFailure(f"{pane}: {owner.reason}")
         if isinstance(owner, NoForegroundAgent):
             raise HerdrFailure(f"{pane}: expected one foreground agent process")
-        reader = _startup_process_reader(PROGRAM_TIMEOUT_SECONDS)
-        try:
-            process = reader.identity(owner.pid)
-        except _StartupProcessGone as error:
-            raise HerdrFailure(f"{pane}: {error}") from error
+        process = agent_process_identity(owner.pid)
+        if process is None:
+            raise HerdrFailure(f"{pane}: process {owner.pid}: exited")
         row = self.pane_row(pane)
         if isinstance(row, NoPane) or row.get("terminal_id") != terminal:
             raise HerdrFailure(f"{pane}: terminal changed before process selection", "wrong_target")
@@ -3393,26 +3468,27 @@ class Herdr:
         if not isinstance(ready, bool):
             print(f"herdr {self.session}:{pane}: readiness is unknown", file=sys.stderr)
             ready = False
-        return {"agent_status": status, "interactive_ready": ready}
+        observation: WorkerReadiness = {"agent_status": status, "interactive_ready": ready}
+        if agent.get("agent") == "codex":
+            observation["codex"] = True
+        return observation
 
     def prompt_input_state(self, pane: str) -> PromptInputReady | PromptInputNotReady:
-        ready, idle = False, False
         try:
             observation = self.readiness(pane)
-            status = observation["agent_status"]
-            idle = status.idle
-            ready = observation["interactive_ready"] and (status == AgentStatus.WORKING or idle)
         except (OSError, subprocess.SubprocessError, HerdrFailure):
-            pass
-        if not ready:
             return PromptInputNotReady("destination session is still loading")
-        raw = self.run("pane", "read", pane, "--source", "visible", "--format", "ansi")
+        status = observation["agent_status"]
+        if not observation["interactive_ready"] or not (status == AgentStatus.WORKING or status.idle):
+            return PromptInputNotReady("destination session is still loading")
+        codex = observation.get("codex", False)
+        raw = self._visible_screen(pane)
         screen = _prompt_screen(raw)
-        composer = _composer_input(raw)
+        composer = _composer_input(raw, codex=codex)
         if isinstance(composer, ComposerInput):
             if composer.text.strip():
                 return PromptInputNotReady("destination composer holds a draft", screen)
-            return PromptInputReady(screen, idle)
+            return PromptInputReady(screen, status.idle, codex)
         return PromptInputNotReady("destination has no empty composer", screen)
 
     def wait_for_prompt_input(self, pane: str, timeout_ms: int) -> PromptInputReady | PromptInputTimedOut:
@@ -3430,9 +3506,9 @@ class Herdr:
                 time.sleep(min(PANE_POLL_SECONDS, remaining))
         return PromptInputTimedOut(screen)
 
-    def composer(self, pane: str) -> ComposerInput | NoComposer:
+    def composer(self, pane: str, *, codex: bool = False) -> ComposerInput | NoComposer:
         """Read the visible input region."""
-        return _composer_input(self._visible_screen(pane))
+        return _composer_input(self._visible_screen(pane), codex=codex)
 
     def _visible_screen(self, pane: str) -> str:
         return self.run("pane", "read", pane, "--source", "visible", "--format", "ansi")
@@ -3453,7 +3529,14 @@ class Herdr:
 
     def footer(self, pane: str, *, codex: bool) -> tuple[str, ...]:
         """Read the footer from the active terminal screen."""
-        screen = self.run("pane", "read", pane, "--source", "detection")
+        if _pane_observations.get() is not None and not os.environ.get("HERDR_BIN"):
+            try:
+                reply = self.socket_request("pane.read", pane_id=pane, source="detection")
+                screen = json_text(json_object(reply.get("read"), "pane read").get("text"), "pane read text")
+            except (OSError, HerdrFailure, ValueError):
+                screen = self.run("pane", "read", pane, "--source", "detection")
+        else:
+            screen = self.run("pane", "read", pane, "--source", "detection")
         composer = _composer_region(screen, codex=codex)
         return tuple(screen.splitlines()[composer.end:]) if isinstance(composer, ComposerRegion) else ()
 
@@ -3516,6 +3599,22 @@ class Herdr:
                 return None
             time.sleep(min(PANE_POLL_SECONDS, remaining))
 
+    def _codex_prompt_recipient(self, pane: str, target: str) -> PromptRecipientProcess | PromptRecipientUnavailable:
+        """Prove the recipient from the native Codex process in the pane."""
+        try:
+            row = self.pane_row(pane)
+            if isinstance(row, NoPane):
+                return PromptRecipientUnavailable("the pane is absent")
+            forget_pane_evidence(self.session, pane)
+            info = json_object(self.result("pane", "process-info", "--pane", pane).get("process_info"),
+                               "prompt recipient process info")
+            observed = _pane_session(info, row, for_opening=True)
+            if isinstance(observed, CodexPaneSession) and observed.session_id == target:
+                return PromptRecipientProcess(observed.pid, observed.started)
+        except (HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
+            return PromptRecipientUnavailable(str(error))
+        return PromptRecipientUnavailable("the Codex recipient is unproved")
+
     @_target_check_retries()
     def submit_opening_prompt(self, pane: str, opening: OpeningPrompt, launched_at: datetime,
                               timeout_ms: int) -> PromptSubmitOutcome:
@@ -3529,9 +3628,14 @@ class Herdr:
         terminal = ""
         place = HerdrPlace(self.session, pane)
         session = cursor.transcript.session_id if cursor is not None else ""
+        codex = opening.codex
+
+        def observe_recipient(target: str) -> PromptRecipientProcess | PromptRecipientUnavailable:
+            return self._codex_prompt_recipient(pane, target) if codex else prompt_recipient_process(target)
 
         def receipt() -> PromptSubmitted | TranscriptReadable | TranscriptUnreadable:
-            result = _opening_receipt(text, readers.values(), session=session, recipient=recipient)
+            result = _opening_receipt(text, readers.values(), session=session, recipient=recipient,
+                                      observe_recipient=observe_recipient)
             return result[1] if isinstance(result, tuple) else result
 
         elapsed = "opening prompt deadline elapsed"
@@ -3548,7 +3652,7 @@ class Herdr:
                 reason += "; sent once, not confirmed"
             if typed:
                 reason += "; prompt transport attempts: 1"
-            visible = "\n".join(screen.splitlines()[-40:]) if isinstance(screen, str) else screen
+            visible = "\n".join(screen.splitlines()[-VISIBLE_SCREEN_LINES:]) if isinstance(screen, str) else screen
             outcome = PromptNotSubmitted(reason, visible, opening.unconfirmed_state(typed))
             return outcome if opening.may_type else _resume_prompt_failure(outcome, pane)
 
@@ -3562,7 +3666,7 @@ class Herdr:
                     return result
                 if isinstance(result, TranscriptUnreadable) and not opening.resend_once:
                     return False
-                composer = self.composer(pane)
+                composer = self.composer(pane, codex=True) if codex else self.composer(pane)
                 if opening.resend_once and (isinstance(composer, NoComposer) or composer.text.strip()):
                     raise HerdrFailure("check that the destination pane is idle and its input is empty", "wrong_target")
                 if isinstance(composer, NoComposer):
@@ -3579,7 +3683,7 @@ class Herdr:
                 if not isinstance(row, NoPane):
                     terminal = terminal or row.get("terminal_id", "")
                 if isinstance(recipient, PromptRecipientUnavailable):
-                    recipient = prompt_recipient_process(session)
+                    recipient = observe_recipient(session)
                 if not check_target(session, action=action, place=place, terminal=terminal,
                                     recipient=recipient, pane_info=row, client=self):
                     return False
@@ -3622,6 +3726,7 @@ class Herdr:
                 screen = ready.screen
                 if isinstance(ready, PromptInputTimedOut):
                     return failure("destination never became ready for input", check_readability=True)
+                codex = codex or ready.codex
                 if opening.resend_once and not ready.idle:
                     return failure("check that the destination pane is idle and its input is empty")
             if cursor is None:
@@ -3630,7 +3735,7 @@ class Herdr:
                 row = self.pane_row(pane)
                 if not isinstance(row, NoPane):
                     terminal = row.get("terminal_id", "")
-                recipient = prompt_recipient_process(session)
+                recipient = observe_recipient(session)
             pause = PANE_POLL_SECONDS
             while opening.may_type and not typed:
                 if time.monotonic() >= deadline:
@@ -3655,12 +3760,12 @@ class Herdr:
                 result = self._wait_for_submit(receipt, min(deadline, time.monotonic() + 5))
                 if result is not None:
                     return result
-                if cursor.command_rejections(text):
+                if not codex and cursor.command_rejections(text):
                     return failure(f"Claude answered Unknown command: {_slash_command(text)}")
                 with operation_deadline.within(deadline):
-                    raw = self.run("pane", "read", pane, "--source", "visible", "--format", "ansi")
+                    raw = self._visible_screen(pane)
                 screen = _prompt_screen(raw)
-                composer = _composer_input(raw)
+                composer = _composer_input(raw, codex=codex)
                 if isinstance(composer, ComposerInput) and not composer.text.strip():
                     draft_pending = False
                 if time.monotonic() >= deadline:
@@ -4173,10 +4278,11 @@ def foreground_pane_owner(info: dict[str, object], *, for_input: bool = False
     return _foreground_pane_owner(info, for_input=for_input, message_owner=_message_proof.StrictOwnerProof.REQUIRED)
 
 
-def _foreground_pane_owner(info: dict[str, object], *, for_input: bool, message_owner: _message_proof.MessageOwnerProof
+def _foreground_pane_owner(info: dict[str, object], *, for_input: bool, message_owner: _message_proof.MessageOwnerProof,
+                           observed: list[_ForegroundObservation] | None = None,
                            ) -> ForegroundPaneAgent | NoForegroundAgent | UnprovedForegroundOwner:
     try:
-        return _prove_foreground_owner(info, for_input=for_input, message_owner=message_owner)
+        return _prove_foreground_owner(info, for_input=for_input, message_owner=message_owner, observed=observed)
     except _CodexForegroundProcessGone as error:
         if isinstance(info, _PaneProcessInfo):
             try:
@@ -4192,7 +4298,8 @@ def _foreground_pane_owner(info: dict[str, object], *, for_input: bool, message_
         return UnprovedForegroundOwner("codex", str(error))
 
 
-def _prove_foreground_owner(info: dict[str, object], *, for_input: bool, message_owner: _message_proof.MessageOwnerProof
+def _prove_foreground_owner(info: dict[str, object], *, for_input: bool, message_owner: _message_proof.MessageOwnerProof,
+                            observed: list[_ForegroundObservation] | None = None,
                             ) -> ForegroundPaneAgent | NoForegroundAgent | UnprovedForegroundOwner:
     foreground = _foreground_processes(info)
     claude: list[tuple[dict[str, object], list[str]]] = []
@@ -4201,6 +4308,8 @@ def _prove_foreground_owner(info: dict[str, object], *, for_input: bool, message
     codex_without_argv: list[_MissingForegroundArguments] = []
     for process in foreground:
         arguments = _foreground_arguments(process)
+        if observed is not None:
+            observed.append((process, arguments))
         if isinstance(arguments, _MissingForegroundArguments):
             program = _foreground_program(process)
             if program == "claude":
@@ -4307,7 +4416,9 @@ def _prove_foreground_owner(info: dict[str, object], *, for_input: bool, message
 def pane_foreground(place: HerdrPlace, info: dict[str, object]) -> ForegroundPaneAgent | ObservedEmpty | UnknownPaneOwner:
     """Read the foreground evidence before comparing it with a requested owner."""
     try:
-        owner = _foreground_pane_owner(info, for_input=False, message_owner=_message_proof.message_owner.get())
+        observed: list[_ForegroundObservation] = []
+        owner = _foreground_pane_owner(info, for_input=False, message_owner=_message_proof.message_owner.get(),
+                                       observed=observed)
         if isinstance(owner, ClaudeForegroundWithoutArgv):
             return ClaudePaneWithoutArgv(place, owner.reason, owner.pid)
         if isinstance(owner, UnprovedForegroundOwner):
@@ -4315,10 +4426,9 @@ def pane_foreground(place: HerdrPlace, info: dict[str, object]) -> ForegroundPan
         if not isinstance(owner, NoForegroundAgent):
             return owner
         shell, group = _pane_process_ids(info, "empty pane")
-        foreground = _foreground_processes(info)
         shell_programs = {"sh", "bash", "zsh", "dash", "fish", "ksh", "ash", "csh", "tcsh", "nu", "xonsh", "elvish"}
-        processes = tuple(NonAgentForegroundProcess(_foreground_pid(process), _foreground_program(process))
-                          for process in foreground)
+        processes = tuple(NonAgentForegroundProcess(_foreground_pid(process), _foreground_program(process, arguments))
+                          for process, arguments in observed)
         holders = tuple(process for process in processes
                         if process.pid != shell or process.command.lstrip("-") not in shell_programs)
         if group == shell and len(processes) == 1 and not holders:
@@ -4392,12 +4502,13 @@ def foreground_pane_conversation(
     return pane_launch.ProvedPaneConversation(native.current_identity, owner.kind, owner.pid)
 
 
-def _foreground_program(process: dict[str, object]) -> str:
+def _foreground_program(process: dict[str, object], arguments: _ForegroundArguments | None = None) -> str:
     name = process.get("name")
     if isinstance(name, str) and name:
         return Path(name).name or "unknown"
-    arguments = _reported_foreground_arguments(process)
-    return Path(arguments[0]).name if arguments else "unknown"
+    if arguments is None:
+        arguments = _foreground_arguments(process)
+    return Path(arguments[0]).name if isinstance(arguments, list) else "unknown"
 
 
 @dataclass(frozen=True)
@@ -4410,6 +4521,7 @@ class ClaudePaneSession:
 class CodexPaneSession:
     session_id: str
     pid: int
+    started: str
     terminal_input: CodexTerminalInput | CodexTerminalInputUnavailable
 
 
@@ -4615,7 +4727,7 @@ def _pane_session(info: dict[str, object], pane: Mapping[str, object], *,
     if isinstance(owner, ProvedCodexForeground):
         try:
             session = read_foreground_pane_owner(owner, pane)
-            return CodexPaneSession(session.current_identity, owner.pid, owner.terminal_input)
+            return CodexPaneSession(session.current_identity, owner.pid, session.started, owner.terminal_input)
         except (HerdrFailure, ValueError) as error:
             if isinstance(error.__cause__, NativeRegistryChanging):
                 raise
@@ -4773,7 +4885,9 @@ def check_target(target: str | AgentProcessIdentity, *, action: Literal["signal"
                 return retain("recorded recipient does not match the foreground agent; input retained")
         if keys:
             if isinstance(recipient, PromptRecipientProcess):
-                current_recipient = prompt_recipient_process(target)
+                current_recipient = (PromptRecipientProcess(observed.pid, observed.started)
+                                     if opening and isinstance(observed, CodexPaneSession)
+                                     else prompt_recipient_process(target))
                 if isinstance(current_recipient, PromptRecipientUnavailable):
                     return retain("recipient is unknown; input retained")
                 if current_recipient != recipient:
@@ -5059,6 +5173,23 @@ def _pane_shell() -> str:
     return "/bin/sh"
 
 
+def refresh_pane_shell() -> str:
+    """Rewrite an existing pane shell wrapper when the agent scope settings changed (List 890).
+
+    New panes then take the new settings without a server restart. Open panes keep their scope.
+    Return the failure reason, or an empty string.
+    """
+    path = _pane_shell_path()
+    try:
+        current = path.read_text(encoding="utf-8")
+        expected = _PANE_SHELL_SCRIPT.replace("@SCOPE_PREFIX@", shlex.join(agent_scope_command()))
+    except FileNotFoundError:
+        return ""
+    except (OSError, conf.Unusable) as error:
+        return str(error)
+    return "" if current == expected else _pane_scopes_unavailable()
+
+
 def _pane_scopes_unavailable() -> str:
     """Probe a scope and write the wrapper. Return the failure reason, or an empty string."""
     prefix, unavailable = agent_scope_prefix()
@@ -5249,10 +5380,10 @@ def shared_session(*, dependencies: Callable[[Path], None] | None = None) -> str
 
 def row_workspace(row: staff.StaffRow | staff.StaffRoot, record: staff.StaffSnapshot, name: str) -> str:
     """Select the configured producer workspace or the owner's workspace."""
-    if isinstance(row, staff.StaffRow) and row.kind == "producer":
+    if isinstance(row, staff.StaffRow) and base_kind(row.kind) == "producer":
         return conf.read_or_repository("staff").text("producer_workspace")
     while isinstance(row, staff.StaffRow):
-        if row.kind == "showrunner":
+        if base_kind(row.kind) == "showrunner":
             return row.name
         row = record.parent_of(row) or staff.STAFF_ROOT
     return name or shared_session()
@@ -5273,15 +5404,20 @@ def open_tab(name: str, space: str, title: str, cwd: str, environment: dict[str,
 
 
 def save_shared_layout(running: set[str]) -> None:
-    """Save the shared session's workspace and tab order, when that session is among the `running` ones.
-
-    A tab the user renamed in herdr reaches the saved layout here; launchers save after each change.
-    """
+    """Save the layout and refresh the Accounts observation during Herdr upkeep."""
     name = shared_session()
     if name in running:
         client = Herdr(name)
         with _LayoutLock(name):
             client.save_layout()
+    _record_accounts_page_observation()
+
+
+def _record_accounts_page_observation() -> None:
+    """Publish account and session facts outside the layout lock."""
+    record = cast(Callable[[], None], import_module("scripts.accounts.accounts").record_accounts_page_observation)
+    with operation_deadline.within(time.monotonic() + PROGRAM_TIMEOUT_SECONDS):
+        record()
 
 
 def reload_agent_rules(name: str) -> bool:
@@ -5619,6 +5755,34 @@ def codex_pane_process(pid: int, place: HerdrPlace) -> NativeAgentProcess:
     return native_process(pid, "codex", "")
 
 
+type RuntimeIdentities = dict[tuple[int, str], str]
+_runtime_identities: ContextVar[RuntimeIdentities | None] = ContextVar("runtime_identities", default=None)
+
+
+@contextmanager
+def observe_runtime_identities(identities: RuntimeIdentities) -> Generator[None]:
+    """Share Claude registry proofs during move preparation."""
+    token = _runtime_identities.set(identities)
+    try:
+        yield
+    finally:
+        _runtime_identities.reset(token)
+
+
+def _runtime_id(pid: int, started: str) -> str:
+    identities = _runtime_identities.get()
+    if identities is None:
+        return staff.runtime_id(pid)
+    key = (pid, started)
+    if key in identities:
+        return identities[key]
+    identity = staff.runtime_id(pid)
+    if not identity or runtime_sessions.process_start(pid) != started:
+        return ""
+    identities[key] = identity
+    return identity
+
+
 def _observed_process_placement(pid: int) -> ProcessPlacement:
     observed = _pane_observations.get()
     if observed is None:
@@ -5651,7 +5815,7 @@ def native_process(pid: int, kind: str, reported: str | PaneNotRead = PANE_NOT_R
         identity = codex_launch_identity(pid, reported if isinstance(reported, str) else "")
     elif kind == "claude":
         try:
-            current = staff.runtime_id(pid)
+            current = _runtime_id(pid, started)
         except staff.StaffRefused as error:
             raise ValueError(f"pid {pid}: native registry identity is invalid") from error
         if not current:
@@ -6053,24 +6217,26 @@ class _MissingForegroundArguments:
     proc_detail: str = ""
 
     def reason(self, message: str = "agent argv is unavailable") -> str:
-        return f"{message}: herdr omitted it; {self.proc_detail}" if self.proc_detail else message
+        return f"{message}: {self.proc_detail}" if self.proc_detail else message
 
 
-def _foreground_arguments(process: dict[str, object]) -> list[str] | _MissingForegroundArguments:
-    """Read omitted Linux arguments only while the process start stays the same."""
-    arguments = _reported_foreground_arguments(process)
-    if arguments:
-        return arguments
+type _ForegroundArguments = list[str] | _MissingForegroundArguments
+type _ForegroundObservation = tuple[dict[str, object], _ForegroundArguments]
+
+
+def _foreground_arguments(process: dict[str, object]) -> _ForegroundArguments:
+    """Read Linux arguments only if the process start stays the same."""
     if _platform() != "linux":
-        return _MissingForegroundArguments(process)
+        return _reported_foreground_arguments(process) or _MissingForegroundArguments(process)
     try:
         pid = _foreground_pid(process)
     except HerdrFailure:
         return _MissingForegroundArguments(process)
     try:
-        start = int(_linux_process_stat(pid)[19])
-        raw = (proc_root() / str(pid) / "cmdline").read_bytes()
-        end = int(_linux_process_stat(pid)[19])
+        root = proc_root()
+        start = int(process_stat.process_fields(pid, root)[19])
+        raw = (root / str(pid) / "cmdline").read_bytes()
+        end = int(process_stat.process_fields(pid, root)[19])
     except OSError as error:
         name = errno.errorcode.get(error.errno or 0, "failed")
         return _MissingForegroundArguments(process, f"/proc read {name}")
@@ -6244,6 +6410,14 @@ class _DarwinStartupProcesses:
 
 def _startup_process_reader(timeout: float | _ProcessReadDeadline = PROGRAM_TIMEOUT_SECONDS) -> _LinuxStartupProcesses | _DarwinStartupProcesses:
     return _DarwinStartupProcesses(timeout) if _platform() == "darwin" else _LinuxStartupProcesses()
+
+
+def agent_process_identity(pid: int) -> AgentProcessIdentity | None:
+    """Read the saved process identity format on Linux and macOS."""
+    try:
+        return _startup_process_reader(operation_deadline.remaining(PROGRAM_TIMEOUT_SECONDS)).identity(pid)
+    except (FileNotFoundError, ProcessLookupError, _StartupProcessGone):
+        return None
 
 
 def _track_startup_identity(tracked: set[AgentProcessIdentity], identity: AgentProcessIdentity) -> None:
@@ -6590,9 +6764,14 @@ class _LivePanePlaces:
             return {}
         if not self.shells_read:
             self.shells_read = True
+            client = Herdr(self.session)
+            observed = _pane_observations.get()
+            if (observed is not None and _placement_pids.get() is not None
+                    and worker_lifecycle.effective_deadline(math.inf) == math.inf):
+                client.read_shell_process_batch(observed)
             for pane in self.panes:
                 try:
-                    info = json_object(Herdr(self.session).result("pane", "process-info", "--pane", pane)
+                    info = json_object(client.result("pane", "process-info", "--pane", pane)
                                        .get("process_info"), "herdr pane process info")
                 except HerdrFailure:
                     self.shells_complete = False
@@ -6734,12 +6913,27 @@ class HerdrProcessPlacements:
 
 
 @pane_snapshot()
-def herdr_places(pids: Set[int] | None = None) -> HerdrProcessPlacements:
+def herdr_places(pids: Set[int] | None = None, *, include_unplaced: bool = False) -> HerdrProcessPlacements:
     """Share one process scan and limit placement reads to the selected PIDs."""
     if pids is not None and not pids:
         return HerdrProcessPlacements({})
     failures: list[str] = []
     servers: dict[int, str] = {}
+    placements: dict[int, ProcessPlacement] = {}
+    environments: dict[int, dict[str, str]] = {}
+    if pids is not None and include_unplaced:
+        for pid in pids:
+            try:
+                environment = process_environment(pid)
+            except (OSError, HerdrFailure, ValueError, subprocess.SubprocessError):
+                continue
+            if not environment.get("HERDR_PANE_ID") or environment.get("TMUX_PANE"):
+                placements[pid] = _placement_in_session(pid, environment, "", linux_process_parent)
+            else:
+                environments[pid] = environment
+        pids = pids - placements.keys()
+        if not pids:
+            return HerdrProcessPlacements(placements)
     try:
         if _platform() == "darwin":
             processes = {process.pid: process for process in _darwin_processes()}
@@ -6753,13 +6947,14 @@ def herdr_places(pids: Set[int] | None = None) -> HerdrProcessPlacements:
             sessions = _process_sessions(candidates, servers, failures=failures, pids=pids)
             parent = linux_process_parent
     except (OSError, HerdrFailure, ValueError, subprocess.SubprocessError) as error:
-        return HerdrProcessPlacements({}, (str(error),))
-    placements: dict[int, ProcessPlacement] = {}
+        return HerdrProcessPlacements(placements, (str(error),))
     for pid, session in sessions.items():
         if pid in servers or (pids is not None and pid not in pids):
             continue
         try:
-            environment = process_environment(pid)
+            environment = environments.get(pid)
+            if environment is None:
+                environment = process_environment(pid)
         except (OSError, HerdrFailure, ValueError, subprocess.SubprocessError):
             placements[pid] = UnprovedHerdrPlacement(f"cannot read the placement of process {pid}")
             continue
@@ -6801,19 +6996,21 @@ def _live_server_processes(candidates: list[Path], *, failures: list[str] | None
     if not listeners:
         return {}
     holders: dict[str, set[int]] = {}
+    uid = os.getuid()
     for process in candidates:
         try:
-            if process.stat().st_uid != os.getuid():
+            if process.stat().st_uid != uid:
                 continue
-            for descriptor in process.joinpath("fd").iterdir():
-                try:
-                    link = os.readlink(descriptor)
-                except OSError:
-                    continue
-                if link.startswith("socket:[") and link.endswith("]"):
-                    inode = link[8:-1]
-                    if inode in listeners:
-                        holders.setdefault(inode, set()).add(int(process.name))
+            with os.scandir(process / "fd") as descriptors:
+                for descriptor in descriptors:
+                    try:
+                        link = os.readlink(descriptor.path)
+                    except OSError:
+                        continue
+                    if link.startswith("socket:[") and link.endswith("]"):
+                        inode = link[8:-1]
+                        if inode in listeners:
+                            holders.setdefault(inode, set()).add(int(process.name))
         except OSError:
             continue
     if failures is not None:

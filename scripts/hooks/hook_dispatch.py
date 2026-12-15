@@ -57,6 +57,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Literal, NoReturn, TextIO, TypedDict, cast
+from scripts.production.development_roles import base_kind
 
 DISPATCH_OVERHEAD_SECONDS = 30
 HOOK_SETUP_SECONDS = DISPATCH_OVERHEAD_SECONDS / 3
@@ -637,7 +638,7 @@ def codex_role_prompt(fields: dict[str, object]) -> None:
             or not isinstance(session, str) or not session or not isinstance(prompt, str)):
         return
     row = staff.local_by_current_session(session)
-    if row is None or row.kind not in ("unit", "showrunner"):
+    if row is None or base_kind(row.kind) not in ("unit", "showrunner"):
         return
     if isinstance(row.paused, staff.Paused):
         reply = pause.ContextOnly(pause.DIRECTOR_HOLD_CONTEXT)

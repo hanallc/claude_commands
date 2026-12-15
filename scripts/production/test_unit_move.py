@@ -1,6 +1,8 @@
 """Move a private unit worktree with native session evidence and row lifecycle calls."""
 from __future__ import annotations
 
+from scripts.berth import work_name
+from scripts.herdr import foreground_test_support
 from scripts.agents import member_launch, remote
 from scripts.herdr import pane_launch, herdr_types
 
@@ -80,8 +82,8 @@ class BoundDirectorLifecycleTests(unittest.TestCase):
         source = staff.change_director(child.id, staff.UnitRole(name, case.parent.id, location, "direct"))
         profile = "codex:sol:high" if family == "codex" else "claude:opus:high"
         other_profile = "claude:sonnet:medium"
-        other = fixture_member("showrunner", name=f"{prefix}-other")
-        namesake = fixture_member("unit", name=name, parent=other.id)
+        other = fixture_member("test_showrunner", name=f"{prefix}-other")
+        namesake = fixture_member("test_unit", name=name, parent=other.id)
         model_path = case.root / "models.conf"
         text = conf_fixture.TEST_CONFIG_DEFAULTS["models.conf"]
         write_text_atomic(model_path, text + conf_fixture.APPROVED_MODEL_PROFILES
@@ -99,13 +101,13 @@ class BoundDirectorLifecycleTests(unittest.TestCase):
                 current = record.by_id(owner.id)
                 assert current is not None
                 self.assertEqual((current.kind, current.current_session, current.ownership, current.run),
-                                 (role, owner.current_session, owner.ownership, owner.run))
+                                 (f"test_{role}", owner.current_session, owner.ownership, owner.run))
                 assert isinstance(current.run, staff.OpenRun)
                 for phase in ("1", "2"):
                     directory = phase_reservation.phase_directory(current.run.path, phase)
                     self.assertEqual(phase_reservation.phase_worktree(directory).root, case.child_tree)
                     self.assertEqual(phase_reservation.phase_session_for_owner(current, current.run.path, phase),
-                                     phase_reservation.phase_session_id(source.current_session, phase))
+                                     work_name.legacy_work_name(source.current_session, phase))
                 configuration = models_registry.launch_snapshot()
                 for kind, identity, expected in ((role, current.id, (key, profile)),
                                                  ("unit", namesake.id, (f"unit.{other.name}/{name}.model", other_profile))):
@@ -227,7 +229,7 @@ class BoundDirectorLifecycleTests(unittest.TestCase):
             with mock.patch.object(demote_showrunner, "live_session", side_effect=[live, unit_lookup.ProvedAbsentUnit()]):
                 status, _, errors = case.run_command()
             self.assertEqual(status, 0, errors)
-            receiving = fixture_member("showrunner", name=f"{prefix}-receiving",
+            receiving = fixture_member("test_showrunner", name=f"{prefix}-receiving",
                                        doc=staff.LiveDoc(host, case.checkout / "receiving.md"))
             assert isinstance(receiving.doc, staff.LiveDoc)
             write_text_atomic(receiving.doc.path, case.document())
@@ -371,11 +373,14 @@ class BoundDirectorLifecycleTests(unittest.TestCase):
             state = directory / phase_reservation.STATE_FILE
             baseline = directory / phase_reservation.BASELINE_FILE
             identity = {"reservation_id": f"reservation-{phase}", "coordination_run_id": f"coordination-{phase}"}
-            identities[phase_reservation.phase_session_id(str(row.current_session), phase)] = identity
+            key = work_name.legacy_work_name(row.current_session, phase)
+            identities[key] = identity
+            name_file = directory / work_name.WORK_NAME_FILE
+            write_text_atomic(name_file, key)
             write_text_atomic(state, json.dumps({"kind": "active", "active_phase_reservation": {
                 **identity, "phase": phase, "phase_start_head": head}}))
             write_text_atomic(baseline, head + "\n")
-            saved_files.extend((state, baseline))
+            saved_files.extend((state, baseline, name_file))
         common = subprocess.run(["git", "-C", str(checkout), "rev-parse", "--path-format=absolute", "--git-common-dir"],
                                 capture_output=True, text=True, check=True, timeout=TEST_HANG_GUARD_SECS)
         session_map = Path(common.stdout.strip()) / phase_reservation.LEDGER_DIRECTORY / phase_reservation.SESSION_MAP_FILE
@@ -1309,6 +1314,7 @@ print(finished_output.staff_home_output_use(path, root))
         from scripts.agents import stop_resume
 
         client = herdr.Herdr("agents")
+        proc = Path(os.environ["HERDR_PROC"])
         panes: list[herdr.PaneIdentity] = [{"pane_id": "w1:p1", "session_id": self.owner.current_session,
                                           "terminal_id": "kept-terminal", "workspace_id": "w1", "label": self.owner.name}]
         with (mock.patch.object(accounts, "role_account", return_value=accounts.NamedAccount("claude1", self.home / ".claude")),
@@ -1329,6 +1335,7 @@ print(finished_output.staff_home_output_use(path, root))
               mock.patch.object(herdr, "open_tab") as second):
             for live in (native_sessions.SessionNotLive(), native_sessions.LiveSessionProcess(998099)):
                 self.publish_session_process("claude", live=isinstance(live, native_sessions.LiveSessionProcess), pid=998099)
+                foreground_test_support.write_argv(proc, 998099, ["claude"], parent=998040, only_missing=True)
                 with self.subTest(live=live), mock.patch.object(native_sessions, "session_liveness", return_value=live):
                     with (mock.patch.object(restart, "session_launch", return_value=("claude", {}, ["--resume", self.owner.current_session])),
                           mock.patch.object(herdr, "launch_prepared_agent", wraps=herdr.launch_prepared_agent) as launch,

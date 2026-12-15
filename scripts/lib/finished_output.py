@@ -46,6 +46,7 @@ from scripts.mac_test.mirror_root import MacMirrorRoot
 from scripts.worktree import worktree_records
 
 if TYPE_CHECKING:
+    from scripts.build_queue import admission_records
     from scripts.lint import tmp_sweep
 
 
@@ -67,6 +68,7 @@ DAY_SECONDS = 86_400
 class SweepFailureKind(Enum):
     GUARD_REFUSAL = "the removal guard refused the folder"
     INCOMPLETE_REMOVAL = "removal did not complete"
+    ROOT_KEPT = "the sweep kept the whole build root"
 
 
 @dataclass(frozen=True)
@@ -77,6 +79,10 @@ class SweepFailure:
 
 def ignore_sweep_failure(_path: Path, _failure: SweepFailure) -> None:
     """Discard failure data when the caller makes no sweep notices."""
+
+
+def ignore_sweep_path(_path: Path) -> None:
+    """Discard path data when the caller makes no sweep notices."""
 
 
 @dataclass(frozen=True)
@@ -626,6 +632,7 @@ def removed_entry_account(entry: PendingUnlink, confirmed: bool) -> ConfirmedDel
 
 class LeasedCargoGroup(Enum):
     MAC_OUTPUT = "the caller holds the output locks for this group"
+    OUTPUT_PART = "the caller holds the output lease and Cargo locks for this part"
 
 
 def remove_checked_entry(checked: removal_guard.CheckedEntry,
@@ -667,6 +674,7 @@ def remove_checked_entry(checked: removal_guard.CheckedEntry,
 def record_sweep_removal(target: str,
                          cause: Literal[
                              "budget take", "floor take", "abandoned session", "finished worktree", "copy release",
+                             "leftover part", "session clone target", "ended session folder",
                          ],
                          bytes_freed: int, extent: Literal["whole", "partial"], at: float) -> bool:
     """One build-log row per target take, including when stdout is discarded."""
@@ -687,11 +695,16 @@ def whole_folder_build_held(target: str) -> bool:
 @contextmanager
 def form_folder_locks(path: Path, *, reserve_name: bool = False,
                       parent: build_folders.AuthorizedRemovalParent | None = None,
+                      children: bool = True,
                       ) -> Generator[str | build_folders.FreeFolderRemovalLease]:
-    """Check leases, busy marks, and Cargo locks."""
+    """Check leases, busy marks, and Cargo locks.
+
+    Without children, hold only the folder's own lease: a per-repository folder never gives a removal lease to its
+    children, and a build of it holds that one lease.
+    """
     from scripts.lib import scratch
 
-    with build_folders.folder_removal_lease(path, children=True, wait=False,
+    with build_folders.folder_removal_lease(path, children=children, wait=False,
                                           parent=parent, transient_lock=reserve_name) as lease:
         if isinstance(lease, build_folders.RefusedRemovalLease):
             yield "the folder or a child holds a lease"
@@ -720,6 +733,60 @@ def form_folder_locks(path: Path, *, reserve_name: bool = False,
                     os.close(doc_lock)
 
 
+@dataclass(frozen=True)
+class WaitingStepsUnread:
+    """The published queue view did not answer, so a waiting step can use any folder."""
+
+    reason: str
+
+
+type WaitingSteps = tuple[admission_records.WaitingStep, ...] | WaitingStepsUnread
+
+
+@lru_cache(maxsize=1)
+def _published_waiting_steps(view: Path, _stamp: tuple[int, int]) -> WaitingSteps:
+    from scripts.build_queue import admission_protocol, queue_snapshot
+
+    try:
+        return tuple(queue_snapshot.read_view_snapshot(view.parent).reading.view.waiting)
+    except admission_protocol.AdmissionUnavailable as error:
+        return WaitingStepsUnread(f"the build queue view is unreadable: {removal_guard.single_line(error)}")
+
+
+def waiting_steps() -> WaitingSteps:
+    """Read the waiting build steps from the published queue view. No view means that nothing waits."""
+    from scripts.build_queue import queue_snapshot
+    from scripts.buildlog import store
+
+    view = store.root() / "admission" / queue_snapshot.VIEW_NAME
+    try:
+        info = view.stat()
+    except FileNotFoundError:
+        return ()
+    except OSError as error:
+        return WaitingStepsUnread(f"the build queue view is unreadable: {removal_guard.single_line(error)}")
+    # The service replaces the view file, so a new file has a new stamp.
+    return _published_waiting_steps(view, (info.st_ino, info.st_mtime_ns))
+
+
+def waiting_step_use(path: Path, steps: WaitingSteps) -> str:
+    """Name a waiting build step whose checkout builds in the folder, in a child or in a parent (item 2795)."""
+    if isinstance(steps, WaitingStepsUnread):
+        return steps.reason
+    folder = path.resolve()
+    for step in steps:
+        if not step.folder:
+            continue
+        try:
+            outputs = recorded_output_names(Path(step.folder))
+        except (OSError, ValueError, git_files.GitFilesError) as error:
+            return f"cannot read the output of waiting step pid {step.pid}: {removal_guard.single_line(error)}"
+        for output in outputs:
+            if output == folder or folder in output.parents or output in folder.parents:
+                return f"waiting step pid {step.pid} builds {step.folder} in {output}"
+    return ""
+
+
 def form_folder_use(path: Path, guard: removal_guard.RemovalGuard,
                     uses: Mapping[str, TargetUse] | None = None, *,
                     platform: str = sys.platform,
@@ -727,6 +794,7 @@ def form_folder_use(path: Path, guard: removal_guard.RemovalGuard,
                     check_hold: Callable[[str], bool] = whole_folder_build_held,
                     read_linux_uses: Callable[[Sequence[str]], Mapping[str, TargetUse]] = process_uses,
                     read_mac_use: Callable[[Path], TargetUse | BuildProcessScanUnavailable | NoBuildProcessUse] = mac_build_process_use,
+                    read_waiting: Callable[[], WaitingSteps] = waiting_steps,
                     ) -> str:
     """Give the reason that a whole build folder stays.
 
@@ -739,23 +807,35 @@ def form_folder_use(path: Path, guard: removal_guard.RemovalGuard,
     target = str(path)
     if platform == "darwin":
         settings = conf.read("mac_test")
-        claims = floor_claims.read_claims(settings.number("probe_timeout_s"))
+        # The Mac uses its own facts, so a sweep runs while natedev is offline.
+        claims = floor_claims.read_claims(settings.number("probe_timeout_s"), local_only=True)
         if path.relative_to(guard.root).parts[0] in claims.repositories or claims.holds(
                 target, floor_claims.mirror_local_path(MacMirrorRoot.read(settings).relative)):
             return "a Mac claim protects this folder"
-    elif check_hold(target):
-        return "a build hold protects this folder"
-    if not process_paths_checked and (use := tmp_sweep.live_entry_use(path)):
-        return use
-    if platform == "darwin":
         if process_paths_checked:
             return ""
+        if use := tmp_sweep.live_entry_use(path):
+            return use
         mac_use = read_mac_use(path)
         if isinstance(mac_use, BuildProcessScanUnavailable):
             return mac_use.reason
         if isinstance(mac_use, TargetUse):
             return f"pid {mac_use.pid} {mac_use.how}"
-    elif use := (read_linux_uses([target]) if uses is None else uses).get(target):
+        return ""
+    if check_hold(target):
+        return "a build hold protects this folder"
+    if use := waiting_step_use(path, read_waiting()):
+        return use
+    if not process_paths_checked:
+        root = path.resolve()
+        paths = tmp_sweep.removal_process_paths(str(root))
+        if failure := _build_process_scan_failure(paths, ignore_unreadable=_containing_form(root, guard.root) is not None):
+            return removal_guard.single_line(failure)
+        assert isinstance(paths, tmp_sweep.ProcessUsesKnown)
+        for name, pid, how in paths.paths:
+            if Path(name).is_relative_to(root) and (pid != os.getpid() or how == tmp_sweep.WORKS_IN):
+                return f"pid {pid} {how} {name}"
+    if use := (read_linux_uses([target]) if uses is None else uses).get(target):
         return f"pid {use.pid} {use.how}"
     return ""
 
@@ -920,6 +1000,60 @@ def remove_finished_output(path: Path, *, parent: build_folders.AuthorizedRemova
         return removal_guard.Kept(removal_guard.single_line(error))
 
 
+HAND_REMOVAL_REASON = "removal by hand"
+
+
+def _containing_form(path: Path, root: Path) -> tuple[Path, build_folders.FolderForm] | None:
+    for folder in (path, *path.parents):
+        if not folder.is_relative_to(root) or folder == root:
+            return None
+        form = build_folders.parse_resolved_form(folder, root)
+        if isinstance(form, (build_folders.WorktreeOutput, build_folders.BuildCopy,
+                             build_folders.MainOutput, build_folders.CiOutput)):
+            return folder, form
+    return None
+
+
+def hand_removal_use(path: Path) -> str:
+    """Give the reason that one path under the build root stays out of a removal by hand.
+
+    The checks are the sweep's checks. An empty reason lets the path go. The check removes nothing.
+    """
+    try:
+        guard = removal_guard.read()
+        root = guard.root.resolve()
+        found = _containing_form(path, root)
+        if found is None:
+            return "the path is in no build folder form"
+        folder, form = found
+        if isinstance(form, build_folders.WorktreeOutput) and not build_folders.worktree_removed(
+                form, copy_record.worktree_root()):
+            return "the worktree still exists, so its next phase builds here"
+        if folder != path:
+            return form_folder_use(path, guard)
+
+        def check_use(target: Path, guard: removal_guard.RemovalGuard) -> str:
+            return staff_home_output_use(target, guard.root) or form_folder_use(target, guard)
+
+        result = check_whole_folder(guard, path, removal_guard.ListMode.PRINT_ONLY, HAND_REMOVAL_REASON,
+                                    check_use=check_use)
+    except (OSError, removal_guard.Refused, ValueError, conf.Unusable) as error:
+        return removal_guard.single_line(error)
+    return result.reason if isinstance(result, removal_guard.Kept) else ""
+
+
+def output_folder_use(path: Path) -> str:
+    """Give the reason that the build folder around one path is in use. The worktree can still exist."""
+    try:
+        guard = removal_guard.read()
+        found = _containing_form(path, guard.root.resolve())
+        if found is None:
+            return "the path is in no build folder form"
+        return form_folder_use(found[0], guard)
+    except (OSError, removal_guard.Refused, ValueError, conf.Unusable) as error:
+        return removal_guard.single_line(error)
+
+
 @dataclass(frozen=True)
 class FinishedNumberedCopy:
     """A numbered copy selected for the guarded removal check."""
@@ -933,6 +1067,8 @@ class FinishedBuildFolders:
 
     worktree_outputs: tuple[Path, ...] = ()
     numbered_copies: tuple[FinishedNumberedCopy, ...] = ()
+    kept_outputs: tuple[Path, ...] = ()
+    """Outputs that stay whole. The sweep lists their target folder parts that no later build reads."""
 
 
 STAFF_HOME_OUTPUT = "an active staff home uses this output"
@@ -1116,29 +1252,55 @@ def staff_home_output_use(path: Path, root: Path) -> str:
         return removal_guard.single_line(error)
 
 
-def _build_process_scan_failure(uses: tmp_sweep.ProcessUsesKnown | tmp_sweep.ProcessUsesUnavailable) -> str:
-    """Keep unreadable processes unless Linux confirms they exited."""
+def user_process_uses(prefix: str) -> tmp_sweep.ProcessUsesKnown | str:
+    """Read this user's process paths under a prefix, or why the scan failed.
+
+    The rule is the /build rule: on Linux, a process that the scan cannot read does not count.
+    """
     from scripts.lint import tmp_sweep
 
+    uses = tmp_sweep.removal_process_paths(prefix)
+    if failure := _build_process_scan_failure(uses, ignore_unreadable=True):
+        return removal_guard.single_line(failure)
+    assert isinstance(uses, tmp_sweep.ProcessUsesKnown)
+    return uses
+
+
+def _build_process_scan_failure(uses: tmp_sweep.ProcessUsesKnown | tmp_sweep.ProcessUsesUnavailable, *,
+                                ignore_unreadable: bool) -> str:
+    """Apply the unreadable process rule for this removal."""
+    from scripts.lint import tmp_sweep
+
+    if ignore_unreadable and sys.platform == "linux" and isinstance(uses, tmp_sweep.ProcessUsesKnown):
+        return ""
     failure = tmp_sweep.removal_process_scan_failure(uses)
-    if not failure or sys.platform != "linux" or not isinstance(uses, tmp_sweep.ProcessUsesKnown):
+    if sys.platform != "linux" or not isinstance(uses, tmp_sweep.ProcessUsesKnown):
         return failure
+    unreadable = {
+        process.pid: f"{tmp_sweep.PROCESS_SCAN_INCOMPLETE}: pid {process.pid} ({process.comm}): the kernel denies access"
+        for process in uses.kernel_hidden
+    }
+    if failure:
+        for pid in (*uses.unreadable_cwd_pids, *uses.unreadable_process_pids):
+            _ = unreadable.setdefault(pid, failure)
+    if not unreadable:
+        return ""
+
     # A PID from proc must name the same process in the caller's namespace.
     try:
         status = (Path(tmp_sweep.PROC_DIR) / "self/status").read_text(encoding="ascii", errors="replace").splitlines()
     except OSError:
-        return failure
+        status = []
     if not any(line.split() == ["NSpid:", str(os.getpid())] for line in status if line.startswith("NSpid:")):
-        return failure
-    unreadable = set(uses.unreadable_cwd_pids) | set(uses.unreadable_process_pids)
-    for pid in unreadable:
+        return next(iter(unreadable.values()))
+    for pid, reason in unreadable.items():
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
             continue
         except OSError:
             pass
-        return failure
+        return reason
     return ""
 
 
@@ -1175,7 +1337,7 @@ def copy_removal_use(paths: tuple[Path, ...], root: Path, held: ExitStack, ignor
         prefix, ignored_self_fds=frozenset(descriptors),
         read_runner_uses=partial(_record_runner_use, owners, runner_uses, numbered_copies=True),
     )
-    if failure := _build_process_scan_failure(uses):
+    if failure := _build_process_scan_failure(uses, ignore_unreadable=True):
         return removal_guard.single_line(failure)
     assert isinstance(uses, tmp_sweep.ProcessUsesKnown)
     for name, pid, how in uses.paths:
@@ -1216,10 +1378,16 @@ def _record_runner_use(owners: TargetOwnerIndex, uses: dict[str, TargetUse], pro
 def unprotected_output_folders(paths: tuple[Path, ...], root: Path, *,
                                report_use: Collection[Path] = (),
                                report_checkouts: Mapping[Path, Path] | None = None,
-                               read_runner_uses: Callable[[str, int], None] | None = None) -> tuple[Path, ...]:
+                               ignore_unreadable: bool = False,
+                               read_runner_uses: Callable[[str, int], None] | None = None,
+                               on_failure: Callable[[Path, SweepFailure], None] = ignore_sweep_failure,
+                               on_listed: Callable[[Path], None] = ignore_sweep_path,
+                               ) -> tuple[Path, ...]:
     """Keep staff home outputs and folders that a process uses.
 
     A folder in report_use, or a checkout location in report_checkouts, gets a "kept" line that names the process.
+    A check that keeps the whole root goes to on_failure, so a second run in a row sends one notice.
+    A run whose checks list the root calls on_listed, which clears that count.
     """
     from scripts.lint import tmp_sweep
 
@@ -1236,19 +1404,23 @@ def unprotected_output_folders(paths: tuple[Path, ...], root: Path, *,
     if not paths:
         return ()
     root = root.resolve()
+
+    def keep_root(reason: str) -> tuple[Path, ...]:
+        print(f"kept, not listed: {root} ({reason})", file=sys.stderr)
+        on_failure(root, SweepFailure(SweepFailureKind.ROOT_KEPT, reason))
+        return ()
+
     try:
         protected = {folder for home in staff_home_outputs(root) for folder in (home, *home.parents)}
     except (OSError, RuntimeError, ValueError) as error:
-        print(f"kept, not listed: {root} ({removal_guard.single_line(error)})", file=sys.stderr)
-        return ()
+        return keep_root(removal_guard.single_line(error))
     candidates = {resolved: path for path in paths if (resolved := path.resolve()) not in protected}
     if not candidates:
         return ()
 
     uses = tmp_sweep.removal_process_paths(str(root) + os.sep, read_runner_uses=read_runner_uses)
-    if failure := _build_process_scan_failure(uses):
-        print(f"kept, not listed: {root} ({removal_guard.single_line(failure)})", file=sys.stderr)
-        return ()
+    if failure := _build_process_scan_failure(uses, ignore_unreadable=ignore_unreadable):
+        return keep_root(removal_guard.single_line(failure))
     assert isinstance(uses, tmp_sweep.ProcessUsesKnown)
     for name, pid, how in uses.paths:
         location = Path(name)
@@ -1261,15 +1433,11 @@ def unprotected_output_folders(paths: tuple[Path, ...], root: Path, *,
         for location in tuple(candidates):
             use = mac_process_table_use(processes, location)
             if isinstance(use, BuildProcessScanUnavailable):
-                print(f"kept, not listed: {root} ({use.reason})", file=sys.stderr)
-                return ()
+                return keep_root(use.reason)
             if isinstance(use, TargetUse):
                 report(candidates.pop(location), f"pid {use.pid} {use.how}")
+    on_listed(root)
     return tuple(candidates.values())
-
-
-def ignore_sweep_path(_path: Path) -> None:
-    """Discard path data when the caller makes no sweep notices."""
 
 
 def ignore_kept_checkout(_path: Path, _reason: checkout_safety.WorktreeKeepReason) -> None:
@@ -1298,6 +1466,53 @@ def saved_copy_removals(units: Sequence[Path]) -> Iterator[build_folders.Numbere
                 yield record
 
 
+def _worktree_work_keep(form: build_folders.FolderForm, workspace: Path) -> checkout_safety.WorktreeKeepReason | None:
+    """Keep the expired output of a worktree that Git cannot prove finished, such as one with commits outside main.
+
+    The shared process scan checks the output itself, so this check reads no processes.
+    """
+    if not isinstance(form, build_folders.WorktreeOutput):
+        return None
+    source = workspace / form.repo / form.unit / form.short_name
+    if not os.path.lexists(source / ".git"):
+        return None
+    return checkout_safety.checkout_keep_reason(source, read_directories=lambda: checkout_safety.ProcessDirectoriesRead(()))
+
+
+def _numbered_copy_directories() -> checkout_safety.ProcessDirectoriesRead | checkout_safety.ProcessDirectoriesUnreadable:
+    # On Linux the shared process scan already checks the working directories.
+    if sys.platform == "linux":
+        return checkout_safety.ProcessDirectoriesRead(())
+    return checkout_safety.process_directories()
+
+
+def fixed_build_folders(root: Path) -> tuple[Path, ...]:
+    """Give each per-repository build folder under root, as <repo>/<machine> for a machine with that form.
+
+    Such a folder stays whole: the next build of its repository uses it. Only its unused parts can go.
+    """
+    try:
+        machines = build_folders.FixedFolderRemovalRules.read_for_root(root).fixed_machines
+    except (OSError, build_folders.RemovalTreeChanged, build_folders.InvalidFolderForm) as error:
+        print(f"no per-repository build folders read: {removal_guard.single_line(error)}", file=sys.stderr)
+        return ()
+    found: list[Path] = []
+    for repo in sorted(_folder_children(root)):
+        if (repo.name in build_folders.BUILD_ROOT_EXCEPTIONS or repo.name in removal_guard.PROTECTED_TOP
+                or repo.name.startswith("old-")):
+            continue
+        found.extend(repo / machine for machine in sorted(machines) if removal_guard.is_real_directory(repo / machine))
+    return tuple(found)
+
+
+def _folder_children(folder: Path) -> list[Path]:
+    try:
+        with os.scandir(folder) as entries:
+            return [Path(entry.path) for entry in entries if entry.is_dir(follow_symlinks=False)]
+    except OSError:
+        return []
+
+
 def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal_guard.ListMode,
                            cutoff: float, *, scope: SweepScope = ALL_SWEEP_FOLDERS,
                            on_assess: Callable[[Path], None] = ignore_sweep_path,
@@ -1309,7 +1524,7 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
     A numbered copy that fails a check gets a "kept" line. With remove_copies, a copy that passes is listed for
     removal only; it gets no manual row.
     """
-    read_directories = cache(checkout_safety.process_directories)
+    read_directories = cache(_numbered_copy_directories)
 
     def keeps_checkout(path: Path, locations: tuple[Path, ...]) -> bool:
         try:
@@ -1324,11 +1539,14 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
 
     if isinstance(scope, AllSweepFolders):
         records = build_folders.numbered_copy_records()
-        forms = build_folders.form_folders(root, removal_guard.PROTECTED_TOP)
+        forms = tuple(build_folders.form_folders(root, removal_guard.PROTECTED_TOP))
     else:
         units = tuple(scoped_build_units(root, scope))
         records = saved_copy_removals(units)
-        forms = build_folders.repository_folder_forms(root / scope.word) if units else ()
+        forms = tuple(build_folders.repository_folder_forms(root / scope.word)) if units else ()
+    # A per-repository folder stays whole, so a folder in it is no worktree output. Only its parts can go.
+    fixed = frozenset(fixed_build_folders(root))
+    forms = tuple((path, form) for path, form in forms if path.parent not in fixed)
     saved: dict[Path, tuple[Path, ...]] = {}
     for record in records:
         if isinstance(record, build_folders.NumberedCopyRemovalPending):
@@ -1364,8 +1582,9 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
     copy_locations.update((path, path) for path in old if isinstance(expiry_candidates[path], build_folders.BuildCopy))
     unused = frozenset(unprotected_output_folders(
         (*old, *finished, *sorted(saved_locations)), root, report_use=frozenset(finished),
-        report_checkouts=copy_locations,
+        report_checkouts=copy_locations, ignore_unreadable=True,
         read_runner_uses=partial(_record_runner_use, owners, runner_uses) if finished else None,
+        on_failure=on_failure, on_listed=on_assess,
     ))
     copy_paths: set[Path] = set()
     for path, locations in saved.items():
@@ -1376,6 +1595,9 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
     finished = [path for path in finished if path in unused]
     for path in old:
         if path not in unused:
+            continue
+        if (reason := _worktree_work_keep(expiry_candidates[path], workspace)) is not None:
+            print(f"kept {str(path)!r}: {reason.value}")
             continue
         if isinstance(expiry_candidates[path], build_folders.BuildCopy):
             if keeps_checkout(path, (path,)):
@@ -1403,7 +1625,9 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
                 assess_whole_folder(
                     guard, path, plan, FINISHED_REASON, runner_uses, check_use=check_use, on_failure=on_failure,
                 )
-    return FinishedBuildFolders(tuple(finished), tuple(FinishedNumberedCopy(path) for path in sorted(copy_paths)))
+    whole = {*finished, *copy_paths, *saved, *saved_locations}
+    kept = tuple(path for path, _ in forms if path not in whole)
+    return FinishedBuildFolders(tuple(finished), tuple(FinishedNumberedCopy(path) for path in sorted(copy_paths)), kept)
 
 
 def list_copy(plan: removal_guard.RemovalList | removal_guard.ListMode, path: Path, root: Path, reason: str, *,
@@ -1450,7 +1674,7 @@ def check_numbered_checkout(path: Path, location: Path,
     So a staged checkout gets only the process check. A saved removal with no started delete gets every check:
     the hand command and the unit release save a removal with no Git check.
     """
-    read = read_directories or checkout_safety.process_directories
+    read = read_directories or _numbered_copy_directories
     if delete_started:
         reason = checkout_safety.checkout_use_reason(location, read_directories=read)
     else:

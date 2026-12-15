@@ -489,8 +489,8 @@ with open(os.environ['STALL_TEST_RCA_LOG'], 'a') as log:
     def test_a_new_owner_starts_an_idle_stretch_without_the_old_owner_marks(self) -> None:
         _ = copy_config_file_fixture(SCRIPT.parents[2] / "config/machines.conf", self.root / "machines.conf")
         prefix = f"i1716-{uuid4().hex[:8]}-1"
-        parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
-        row = fixture_member("unit", name=f"{prefix}-unit", parent=parent.id)
+        parent = fixture_member("test_showrunner", name=f"{prefix}-showrunner")
+        row = fixture_member("test_unit", name=f"{prefix}-unit", parent=parent.id)
         before = datetime.fromtimestamp(START, ZoneInfo("UTC"))
         row = staff.publish_owner(row, row.current_session, "claude", local_machine(), started_at=before)
         self.state.mkdir(exist_ok=True)
@@ -539,7 +539,7 @@ threshold_percent=1
 # range: 0..
 stall_minutes={stall_minutes}
 faults_to=showrunner-faults
-always=natedev
+always=quota-notices
 """))
         for session, units in runners.items():
             parent = showrunner_relationship(session)
@@ -1891,6 +1891,22 @@ runpy.run_path(str(script), run_name='__main__')
         self.assertEqual([item["to"] for item in self.prompt_followups()], ["user"])
         self.assertFalse(any(item["key"].endswith(":bump") for item in self.sent()))
 
+    def test_the_usage_limit_menu_is_no_permission_prompt(self) -> None:
+        """rca 261212-1: herdr reads the weekly limit menu as blocked; it got a prompt alert and an rca case."""
+        transcript = self.projects / "project" / "204f532d-a97a-59e7-a6a7-caf86af3f5ee.jsonl"
+        stamp = datetime.fromtimestamp(START - 60, ZoneInfo("UTC")).isoformat().replace("+00:00", "Z")
+        limit = "You've hit your weekly limit · resets Dec 15, 12am (America/New_York)"
+        _ = transcript.write_text(tool_call("Bash", DELETE_CALL, START - 600) + tool_result() + json.dumps({
+            "type": "assistant", "uuid": "limit-entry", "timestamp": stamp, "isApiErrorMessage": True,
+            "error": "rate_limit", "message": {"model": "<synthetic>", "content": [{"type": "text", "text": limit}]},
+            "apiErrorParams": {"rate_limit_info": {"rateLimitType": "seven_day"}}}) + "\n")
+        self.panes["unit-one"].update(agent_status="blocked", pane=(
+            f"{limit}\n\n What do you want to do?\n\n ❯ 1. Stop and wait for limit to reset\n   2. Upgrade your plan\n"))
+        result = self.tick(START)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("permission prompt", result.stdout)
+        self.assertEqual(self.prompt_followups(), [])
+
     def test_a_prompt_in_a_scrolled_view_is_blocked_by_its_waiting_call(self) -> None:
         """admin-console, Nov 25: its view was scrolled up, so the screen hid the dialog for 5 h."""
         transcript = self.projects / "project" / "204f532d-a97a-59e7-a6a7-caf86af3f5ee.jsonl"
@@ -1901,6 +1917,19 @@ runpy.run_path(str(script), run_name='__main__')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("inspected showrunner/unit-one: permission prompt", result.stdout)
         self.assertEqual([item["to"] for item in self.prompt_followups()], ["user"])
+
+    def test_a_call_from_before_the_live_process_started_is_not_a_prompt(self) -> None:
+        """rca 261211-1: a restart stopped queue at a Poll, and its resumed process sat idle at the composer."""
+        transcript = self.projects / "project" / "204f532d-a97a-59e7-a6a7-caf86af3f5ee.jsonl"
+        _ = transcript.write_text(tool_call("Poll", {}, START - 300))
+        record_path = self.sessions / f"{self.unit_one_pid}.json"
+        record = cast(dict[str, object], json.loads(record_path.read_text()))
+        _ = record_path.write_text(json.dumps({**record, "startedAt": (START - 60) * 1000}))
+        self.panes["unit-one"].update(agent_status="idle", pane=SCROLLED_VIEW)
+        result = self.tick(START)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("permission prompt", result.stdout)
+        self.assertEqual(self.prompt_followups(), [])
 
     def test_a_helper_call_in_an_idle_session_is_not_a_prompt(self) -> None:
         """A helper in the background runs its tools while the session is idle."""
@@ -2131,8 +2160,8 @@ runpy.run_path(str(script), run_name='__main__')
     def test_a_stopped_owner_without_a_pane_retires_its_saved_prompt_alert(self) -> None:
         _ = copy_config_file_fixture(SCRIPT.parents[2] / "config/machines.conf", self.root / "machines.conf")
         prefix = f"i1716-{uuid4().hex[:8]}-1"
-        parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
-        row = fixture_member("unit", name=f"{prefix}-unit", parent=parent.id)
+        parent = fixture_member("test_showrunner", name=f"{prefix}-showrunner")
+        row = fixture_member("test_unit", name=f"{prefix}-unit", parent=parent.id)
         started = datetime.fromtimestamp(START - 180, ZoneInfo("UTC"))
         row = staff.publish_owner(row, row.current_session, "claude", local_machine(), started_at=started)
         _ = staff.set_hold(row.id, staff.Exited(started.isoformat(), prefix, "fixture stop"))

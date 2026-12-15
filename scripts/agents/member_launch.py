@@ -13,7 +13,7 @@ from typing import Literal, NewType, TypedDict, cast
 from scripts.accounts import moves, role_map
 from scripts.lib import atomic_file, claude_flags, models_registry, registry_rows
 from scripts.production import development_roles, staff
-from scripts.production.development_roles import is_test_role
+from scripts.production.development_roles import base_kind, is_test_kind, is_test_role
 from scripts.whoami.note_file import NumberedAccountLabel, parse_account_label
 
 
@@ -21,6 +21,7 @@ ModelId = NewType("ModelId", str)
 Effort = NewType("Effort", str)
 Family = Literal["claude", "codex"]
 DirectorRole = Literal["unit", "showrunner"]
+DOCUMENT_JOB_ENV = "DOCUMENT_JOB"
 UNIT_LAUNCH_INTENT_ENV = "UNIT_LAUNCH_INTENT_FILE"
 
 
@@ -174,6 +175,9 @@ class LaunchWithoutStaff:
 
 
 LAUNCH_WITHOUT_STAFF = LaunchWithoutStaff()
+WorkerStaffKind = Literal["worker", "test_worker"]
+
+
 _EMPTY_ENVIRONMENT: Mapping[str, str] = {}
 
 
@@ -327,6 +331,8 @@ def launch_member(family: Family, arguments: Sequence[str], environment: Mapping
     member_id = staff.StaffId(environment.get("STAFF_ID", ""))
     row = record.by_current_session(session_reference(family, arguments)) or record.by_id(member_id)
     if row is None and not (environment.get("HERDR_AGENT_PANE") == "1" and environment.get("UNIT_TEAM_ROLE")):
+        if environment.get(DOCUMENT_JOB_ENV):
+            return LaunchWithoutStaff()
         if family == "claude" and not member_id:
             options = arguments[:arguments.index("--")] if "--" in arguments else arguments
             if "--print" in options or "-p" in options:
@@ -349,10 +355,11 @@ def configured_launch(staff_id: staff.StaffId, *, worker_family: Family | Litera
         if row is None:
             raise LaunchConfigurationRefused("no staff row")
         name = row.name
-        if is_test_role(row.name) and isinstance(intent, UnitLaunchIntent):
-            if (row.kind != "unit" or row.name != intent.name or row.parent != staff.ReportsTo(staff.StaffId(intent.parent_id))
+        if is_test_kind(row.kind) and isinstance(intent, UnitLaunchIntent):
+            if (base_kind(row.kind) != "unit" or row.name != intent.name or row.parent != staff.ReportsTo(staff.StaffId(intent.parent_id))
                     or not isinstance(row.worktree, staff.PresentWorktree) or row.worktree.path.resolve() != intent.checkout):
                 raise LaunchConfigurationRefused("the bound unit launch names another staff owner")
+            _ = role_map.read_authoritative_role_map().test.account(intent.account.tool, requested=intent.account.label)
             return intent.launch()
         if isinstance(configuration, models_registry.FreshLaunchConfiguration):
             configuration = models_registry.current_launch_snapshot()
@@ -360,10 +367,10 @@ def configured_launch(staff_id: staff.StaffId, *, worker_family: Family | Litera
         tier = settings.service_tier if registry_rows.approved_role_form(configuration.text) else ""
         group = moves.member_group(row)
         pin = moves.member_pin(staff_id, "workers" if settings.kind == "codex" else group,
-                               test_pin=development_roles.is_test_role(row.name))
+                               test_pin=development_roles.is_test_kind(row.kind))
         if isinstance(pin, NumberedAccountLabel):
             return ConfiguredLaunch(pin, ModelId(settings.model), Effort(settings.effort), service_tier=tier)
-        return _launch_settings(settings, role_map.read_role_map(), group, claude_worker=row.kind == "worker",
+        return _launch_settings(settings, role_map.read_role_map(), group, claude_worker=base_kind(row.kind) == "worker",
                                 service_tier=tier)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         raise LaunchConfigurationRefused(f"{name}: {' '.join(str(error).splitlines())}") from error
@@ -374,33 +381,34 @@ def staff_launch_settings(row: staff.StaffRow, record: staff.StaffSnapshot,
                           worker_family: Family | Literal["assigned"] = "assigned") -> models_registry.LaunchSettings:
     """Resolve the current settings for a continuing staff member."""
     approved = registry_rows.approved_role_form(configuration.text)
-    if row.kind == "producer":
-        if not approved and not is_test_role(row.name):
+    kind = base_kind(row.kind)
+    if kind == "producer":
+        if not approved and not is_test_kind(row.kind):
             return models_registry.producer_launch_settings(configuration=configuration)
         return models_registry.producer_launch_settings(name=row.name, staff_id=row.id, configuration=configuration)
-    if (approved and row.kind == "worker" and isinstance(row.role, staff.KnownWorkerRole)
+    if (approved and kind == "worker" and isinstance(row.role, staff.KnownWorkerRole)
             and not row.role.value.startswith("astra-")):
         return models_registry.resolve_profile(
             "worker", row.name, "", row.id, row.role.value, configuration, requested_family=worker_family).settings
-    if approved and (row.kind == "showrunner" or row.kind == "unit" and isinstance(row.parent, staff.ReportsTo)):
-        owner = models_registry.resolve_profile_owner(row.kind, row.id, record)
+    if approved and (kind == "showrunner" or kind == "unit" and isinstance(row.parent, staff.ReportsTo)):
+        owner = models_registry.resolve_profile_owner(kind, row.id, record)
         return models_registry.resolve_owned_profile(owner, configuration).settings
-    if row.kind in ("unit", "showrunner", "worker"):
-        if is_test_role(row.name) and any(
-                item.section == "roles" and models_registry.is_named_profile_key(item.key, row.kind)
+    if kind in ("unit", "showrunner", "worker"):
+        if is_test_kind(row.kind) and any(
+                item.section == "roles" and models_registry.is_named_profile_key(item.key, kind)
                 for item in configuration.rows):
-            if row.kind != "worker" or (isinstance(row.role, staff.KnownWorkerRole)
+            if kind != "worker" or (isinstance(row.role, staff.KnownWorkerRole)
                                         and not row.role.value.startswith("astra-")):
-                owner = models_registry.resolve_profile_owner(row.kind, row.id, record)
+                owner = models_registry.resolve_profile_owner(kind, row.id, record)
                 if isinstance(owner, models_registry.EnrolledProfileOwner) and models_registry.has_named_profile(
                         owner, configuration):
                     return models_registry.resolve_owned_profile(owner, configuration).settings
-        if row.kind in ("unit", "showrunner"):
-            if is_test_role(row.name) and isinstance(
-                    models_registry.role_setting(configuration, row.kind, "", "model"), models_registry.RoleSettingValue):
+        if kind in ("unit", "showrunner"):
+            if is_test_kind(row.kind) and isinstance(
+                    models_registry.role_setting(configuration, kind, "", "model"), models_registry.RoleSettingValue):
                 return models_registry.resolve_owned_profile(
-                    models_registry.RoleDefaultOwner(f"{row.kind}.model", ""), configuration).settings
-            return _director_settings(row.kind, configuration)
+                    models_registry.RoleDefaultOwner(f"{kind}.model", ""), configuration).settings
+            return director_launch_settings(kind, configuration)
         if isinstance(row.role, staff.KnownWorkerRole):
             return models_registry.worker_launch_settings(row.role.value, worker_family, configuration=configuration)
         raise LaunchConfigurationRefused("the worker role is missing")
@@ -411,7 +419,7 @@ def director_launch(role: DirectorRole) -> ConfiguredLaunch:
     """Read the role settings for a director before staff admission."""
     try:
         configuration = models_registry.current_launch_snapshot()
-        settings = _director_settings(role, configuration)
+        settings = director_launch_settings(role, configuration)
         tier = settings.service_tier if registry_rows.approved_role_form(configuration.text) else ""
         return _launch_settings(settings, role_map.read_role_map(),
                                 "units" if role == "unit" else "showrunners", service_tier=tier)
@@ -421,25 +429,31 @@ def director_launch(role: DirectorRole) -> ConfiguredLaunch:
 
 def worker_launch(role: staff.WorkerRole, family: Family, *,
                   member: staff.StaffRow | staff.StaffId | LaunchWithoutStaff = LAUNCH_WITHOUT_STAFF,
+                  name: str = "",
+                  kind: WorkerStaffKind = "worker",
                   configuration: models_registry.LaunchModelConfiguration | models_registry.FreshLaunchConfiguration =
                   models_registry.FRESH_LAUNCH_CONFIGURATION) -> ConfiguredLaunch:
     """Read the worker role settings before staff admission."""
     try:
         if isinstance(configuration, models_registry.FreshLaunchConfiguration):
             configuration = models_registry.current_launch_snapshot()
+        test_role = kind == "test_worker"
         approved = registry_rows.approved_role_form(configuration.text)
         if approved and not isinstance(member, LaunchWithoutStaff) and not role.startswith("astra-"):
             identity = member.id if isinstance(member, staff.StaffRow) else member
-            name = member.name if isinstance(member, staff.StaffRow) else ""
+            profile_name = member.name if isinstance(member, staff.StaffRow) else name if test_role else ""
             settings = models_registry.resolve_profile(
-                "worker", name, "", identity, role, configuration, requested_family=family).settings
+                "worker", profile_name, "", identity, role, configuration, requested_family=family).settings
         else:
             settings = models_registry.worker_launch_settings(role, family, configuration=configuration)
         tier = settings.service_tier if approved else ""
+        group = "workers" if settings.kind == "codex" else "showrunners"
+        if isinstance(member, LaunchWithoutStaff) and test_role:
+            account = moves.test_member_account(group)
+            return ConfiguredLaunch(account, ModelId(settings.model), Effort(settings.effort), service_tier=tier)
         if not isinstance(member, LaunchWithoutStaff):
             member_id = member.id if isinstance(member, staff.StaffRow) else member
-            test_role = isinstance(member, staff.StaffRow) and development_roles.is_test_role(member.name)
-            pin = moves.member_pin(member_id, "workers" if settings.kind == "codex" else "showrunners", test_pin=test_role)
+            pin = moves.member_pin(member_id, group, test_pin=test_role)
             if isinstance(pin, NumberedAccountLabel):
                 return ConfiguredLaunch(pin, ModelId(settings.model), Effort(settings.effort), service_tier=tier)
         return _launch_settings(settings, role_map.read_role_map(), "showrunners", claude_worker=True, service_tier=tier)
@@ -448,8 +462,9 @@ def worker_launch(role: staff.WorkerRole, family: Family, *,
 
 
 def document_job_account(settings: models_registry.LaunchSettings) -> ConfiguredLaunch:
-    """Select the worker account for the document job's saved profile."""
-    return _launch_settings(settings, role_map.read_role_map(), "showrunners", claude_worker=True)
+    """Select the test account for the document job."""
+    account = role_map.read_authoritative_role_map().test.account(settings.kind)
+    return ConfiguredLaunch(account, ModelId(settings.model), Effort(settings.effort))
 
 
 def producer_launch(name: str, *,
@@ -461,13 +476,17 @@ def producer_launch(name: str, *,
             configuration = models_registry.current_launch_snapshot()
         settings = models_registry.producer_launch_settings(name=name, configuration=configuration)
         tier = settings.service_tier if registry_rows.approved_role_form(configuration.text) else ""
+        if is_test_role(name):
+            account = role_map.read_authoritative_role_map().test.account(settings.kind)
+            return ConfiguredLaunch(account, ModelId(settings.model), Effort(settings.effort), service_tier=tier)
         return _launch_settings(settings, role_map.read_role_map(), "producers", service_tier=tier)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         raise LaunchConfigurationRefused(f"{name}: {' '.join(str(error).splitlines())}") from error
 
 
-def _director_settings(role: DirectorRole, configuration: models_registry.LaunchModelConfiguration
-                       ) -> models_registry.LaunchSettings:
+def director_launch_settings(role: DirectorRole, configuration: models_registry.LaunchModelConfiguration
+                            ) -> models_registry.LaunchSettings:
+    """Resolve the settings for a director launch."""
     family = "assigned" if registry_rows.approved_role_form(configuration.text) else "claude"
     return models_registry.launch_settings("production", "director" if role == "unit" else "showrunner",
                                            family, configuration=configuration)

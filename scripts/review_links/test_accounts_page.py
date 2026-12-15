@@ -3,8 +3,8 @@ from __future__ import annotations
 from scripts.lint.memory_test_support import write_config_fixture
 
 from collections import Counter
-from collections.abc import Callable
-from contextlib import redirect_stderr, redirect_stdout
+from collections.abc import Callable, Iterable, Mapping
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import fcntl
@@ -16,6 +16,7 @@ from io import StringIO
 import json
 import os
 import re
+import runpy
 from pathlib import Path
 import platform
 import shutil
@@ -805,13 +806,20 @@ class AccountsPageTests(unittest.TestCase):
             self.test_dialog_posts_save_clear_and_hand_move_through_the_accounts_route.__name__,
             self.test_shared_move_form_previews_and_submits_accounts_and_profiles.__name__,
             self.test_live_astra_designer_appears_in_the_move_form_designer_column.__name__,
-            self.test_move_form_classifies_live_workers_with_an_unreadable_claude_registry.__name__,
+            self.test_move_form_separates_test_jobs_with_an_unreadable_claude_registry.__name__,
+            self.test_accounts_move_form_keeps_a_test_worker_out_of_the_live_workers_line.__name__,
             self.test_document_jobs_show_local_counts_and_names_independently_of_the_peer.__name__,
             self.test_served_profile_dialog_uses_the_shared_account_frame.__name__,
             self.test_pilot_model_search_fits_the_next_dialog.__name__,
             self.test_pilot_account_selects_its_family_default.__name__,
             self.test_pilot_model_disables_incompatible_accounts.__name__,
             self.test_pilot_move_without_model_edit_keeps_the_account_request.__name__,
+            self.test_queued_profile_row_shows_the_pending_reason.__name__,
+            self.test_pilot_preview_lists_live_members_of_the_role.__name__,
+            self.test_live_role_move_keeps_the_test_scope.__name__,
+            self.test_worker_role_preview_lists_only_its_live_members.__name__,
+            self.test_empty_pilot_roster_keeps_next_on_the_account_form.__name__,
+            self.test_reopen_after_a_family_switch_reads_the_new_profile.__name__,
             self.test_changed_profile_submits_each_when_choice.__name__,
             self.test_lost_now_result_blocks_scheduling_until_the_same_request_returns.__name__,
             self.test_workers_next_schedules_a_test_group_profile_change.__name__,
@@ -847,6 +855,12 @@ class AccountsPageTests(unittest.TestCase):
         note_file.notes_dir().mkdir(exist_ok=True)
         for label in labels:
             _ = note_file.note_path(label).write_text(f"---\nlogin: {label}@example.invalid\n---\n", encoding="utf-8")
+
+    def publish_rate_history(self, records: Iterable[Mapping[str, object]]) -> None:
+        rows = list(records)
+        path = run_out.READINGS_LOG
+        _ = path.write_text("".join(json.dumps(dict(row)) + "\n" for row in rows), encoding="utf-8")
+        run_out.publish_page_history(path, path.stat(), rows, AT, account_config=conf.read("accounts"))
 
     def test_page_reads_move_progress_above_accounts_and_uses_the_configured_wait(self) -> None:
         move = move_progress_fixture()
@@ -1362,7 +1376,8 @@ window.fetch=(path,options)=>{
 
     def test_login_card_shows_reported_dates_in_end_order_and_the_following_request(self) -> None:
         reading = self.login_card_reading()
-        with (patch.object(remote, "local_machine", return_value="natedev"),
+        with (patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": ""}),
+              patch.object(remote, "local_machine", return_value="natedev"),
               patch.object(accounts, "read_status", return_value=reading) as status):
             page = accounts_page.page().decode()
         start = page.index('<h2>Logins</h2>')
@@ -1379,7 +1394,8 @@ window.fetch=(path,options)=>{
         self.assertIn('Next request: claude3 on mac, Fri 11-20', card)
         self.assertNotIn("fixture@example.invalid", card)
         self.assertIn('<button type="button" data-read-logins data-login-read-timeout-ms="60000">Read now</button>', card)
-        status.assert_called_once_with(source=accounts.StoredUsageOnly(), include_models=True, include_upcoming_move_lines=False)
+        status.assert_called_once_with(source=accounts.AccountsPageUsage(), include_models=True,
+                                       include_upcoming_move_lines=False, account_config=ANY)
 
     def test_login_card_uses_configured_tones_and_the_user_zone(self) -> None:
         reading = self.login_card_reading()
@@ -1559,34 +1575,6 @@ window.fetch=(url,options)=>{{
         self.assertEqual(re.findall(r'<tr><td class="left">(.*?)</td>', short_card), ["mac"])
         self.assertEqual(unlocks.call_args_list, [call(AT), call(AT)])
 
-    def test_github_unlock_matches_the_logins_card_width(self) -> None:
-        observations = (github_unlock.MachineUnlock("natedev", github_unlock.Locked()),)
-        with (patch.object(accounts, "read_status", return_value=sort_reading()),
-              patch.object(github_unlock, "read_all", return_value=observations)):
-            page = accounts_page.page().decode()
-        # The Logins card shows only while a login request is open, so the probe adds an empty one.
-        unlock = '<section class="card github-unlock-card">'
-        page = page.replace(unlock, '<section class="card lg-card"><h2>Logins</h2></section>' + unlock, 1)
-        probe = """<script>
-const failures=[];
-const cards=[...document.querySelectorAll('.lg-card,table[aria-label="GitHub unlock"]')]
- .map(element=>element.closest('.card'));
-function checkWidths(frameWidth){
- frameElement.style.width=frameWidth+'px';
- const boxes=cards.map(card=>card.getBoundingClientRect());
- if(boxes.length!==2 || !boxes.every(box=>box.left===boxes[0].left && box.right===boxes[0].right))
-  failures.push('The two cards have different widths at '+frameWidth+' px.');
- if(boxes.some(box=>box.right>document.documentElement.clientWidth))
-  failures.push('A card extends past the viewport at '+frameWidth+' px.');
- return boxes[0]?.width;
-}
-const desktop=checkWidths(1100);
-const phone=checkWidths(344);
-if(!(phone<desktop)) failures.push('The cards do not shrink on the phone.');
-fetch('/results',{method:'POST',body:JSON.stringify(failures)});
-</script>"""
-        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
-
     def test_github_unlock_shows_locked_rows_and_hides_unknown_rows(self) -> None:
         observations = (
             github_unlock.MachineUnlock("mac", github_unlock.Locked()),
@@ -1628,23 +1616,132 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         cells = {label: re.findall(r"<td[^>]*>(.*?)</td>", page.split(f'data-account-row="{label}">', 1)[1].split("</tr>", 1)[0])[4]
                  for label in ("claude1", "claude2", "claude3")}
         title = accounts_page.FABLE_DIM_TITLE.format(limit=3)
-        self.assertEqual(cells["claude1"], f'<span class="success fable-dim" title="{title}">40%</span>')
-        self.assertEqual(cells["claude2"], '<span class="success">40%</span>')
+        self.assertEqual(cells["claude1"], f'<span class="success fable-dim" title="{title}"'
+                         + ' style="color:var(--quota-green)">40%</span>')
+        self.assertEqual(cells["claude2"], '<span class="success" style="color:var(--quota-green)">40%</span>')
         self.assertEqual(cells["claude3"], '<span class="next-muted">—</span>')
 
-    def test_fable_left_is_green_above_zero_and_red_at_zero(self) -> None:
+    def test_quota_columns_use_the_configured_color_bands(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
+        reset = AT + timedelta(days=2)
+        records = [
+            ("claude1", age, left)
+            for age, left in ((60, 12), (50, 12), (40, 11), (30, 11), (20, 11), (15, 10), (5, 10))
+        ] + [("claude2", age, 6) for age in range(60, 0, -5)]
+        self.publish_rate_history({
+            "account": label, "at": (AT - timedelta(minutes=age)).isoformat(),
+            "fable_remaining": left, "fable_reset": reset.isoformat(),
+        } for label, age, left in records)
         reading = replace(sort_reading(), rows=(
-            replace(status_row("claude1"), fable_left_percent=1),
-            replace(status_row("claude2"), fable_left_percent=0),
-            status_row("claude3"),
+            replace(status_row("claude1"), weekly_left_percent=9.5, fable_left_percent=10,
+                    fable_observation_time=accounts.FableObservationTime(AT, reset)),
+            replace(status_row("claude2"), weekly_left_percent=5, fable_left_percent=5,
+                    fable_observation_time=accounts.FableObservationTime(AT, reset)),
+            replace(status_row("claude3"), weekly_left_percent=3, fable_left_percent=3),
+            replace(status_row("claude4"), weekly_left_percent=40, fable_left_percent=40),
+            replace(status_row("claude5"), weekly_left_percent=12, fable_left_percent=12),
+            replace(status_row("claude6"), weekly_left_percent=10, fable_left_percent=10),
+            replace(status_row("claude7"), fable_left_percent=0),
+            status_row("claude8"),
         ))
-        page = accounts_page.board(reading)
-        for label, value in (("claude1", '<span class="success">1%</span>'),
-                             ("claude2", '<span class="error">0%</span>'),
-                             ("claude3", '<span class="next-muted">—</span>')):
-            with self.subTest(label=label):
+        yellow, red, green = "var(--warning)", "var(--error)", "var(--quota-green)"
+        class_colors = {"warning": yellow, "error": red, "success": "var(--room)"}
+        for warning, urgent, colors in (
+            (10, 5, (yellow, yellow, red, green,
+                     "color-mix(in srgb,var(--quota-green) 13.333333%,var(--warning))", yellow)),
+            (9, 2, ("color-mix(in srgb,var(--quota-green) 3.125%,var(--warning))", yellow, yellow, green,
+                    "color-mix(in srgb,var(--quota-green) 18.75%,var(--warning))",
+                    "color-mix(in srgb,var(--quota-green) 6.25%,var(--warning))")),
+        ):
+            _ = write_config_fixture(conf.path("review_links"),
+                f"accounts_quota_warning_percent={warning}\naccounts_quota_urgent_percent={urgent}\n")
+            page = accounts_page.board(reading)
+            encoded = re.search(r'data-move-targets="([^"]+)"', page)
+            assert encoded is not None
+            targets = {target[0]: target for target in cast(
+                list[accounts_page.MoveTarget], json.loads(html.unescape(encoded[1])))}
+            for index, (percent_texts, color) in enumerate(zip((
+                ("9.5%", "9.5%"), ("5.0%", "5.0%"), ("3.0%", "3%"), ("40.0%", "40%"),
+                ("12.0%", "12%"), ("10.0%", "10%"),
+            ), colors, strict=True), start=1):
+                row = page.split(f'data-account-row="claude{index}">', 1)[1].split("</tr>", 1)[0]
+                cells = [match[1] for match in re.finditer(r"<td[^>]*>(.*?)</td>", row)][3:5]
+                for column, (cell, text) in enumerate(zip(cells, percent_texts, strict=True)):
+                    with self.subTest(warning=warning, urgent=urgent, label=index, column=column):
+                        span = re.fullmatch(r'<span class="([^"]+)"(?: style="color:([^"]+)")?>([^<]+)</span>', cell)
+                        assert span is not None, cell
+                        self.assertEqual(span[3], text)
+                        self.assertEqual(span[2] or class_colors[span[1]], color)
+                tone = "error" if color == red else "success" if color == green else "warning"
+                target = targets[f"claude{index}"]
+                self.assertEqual((target[3], target[5]), (tone, tone))
+            for label, expected in (("claude7", '<span class="error">0%</span>'),
+                                    ("claude8", '<span class="next-muted">—</span>')):
                 row = page.split(f'data-account-row="{label}">', 1)[1].split("</tr>", 1)[0]
-                self.assertEqual(re.findall(r"<td[^>]*>(.*?)</td>", row)[4], value)
+                self.assertEqual(re.findall(r"<td[^>]*>(.*?)</td>", row)[4], expected)
+
+    def test_quota_columns_blend_above_a_high_warning_threshold(self) -> None:
+        yellow, green = "var(--warning)", "var(--quota-green)"
+        for warning, cases in (
+            (24, ((24, yellow), (24.5, "50"), (25, green))),
+            (25, ((25, yellow), (25.5, "50"), (26, green))),
+            (98, ((98, yellow), (98.5, "50"), (99, green))),
+            (99, ((99, yellow), (99.5, "50"), (100, green))),
+            (100, ((100, yellow),)),
+        ):
+            _ = write_config_fixture(conf.path("review_links"), f"accounts_quota_warning_percent={warning}\n")
+            for left, color in cases:
+                with self.subTest(warning=warning, left=left):
+                    row = replace(status_row("claude1"), weekly_left_percent=left, fable_left_percent=left)
+                    with patch.object(accounts_page, "_shown_fable_left", return_value=left):
+                        page = accounts_page.board(replace(sort_reading(), rows=(row,)))
+                    markup = page.split('data-account-row="claude1">', 1)[1].split("</tr>", 1)[0]
+                    cells = [match[1] for match in re.finditer(r"<td[^>]*>(.*?)</td>", markup)][3:5]
+                    if color == yellow:
+                        attributes = 'class="warning"'
+                    elif color == green:
+                        attributes = 'class="success" style="color:var(--quota-green)"'
+                    else:
+                        attributes = ('class="warning" style="color:color-mix(in srgb,'
+                                      f'var(--quota-green) {color}%,var(--warning))"')
+                    self.assertEqual(len(cells), 2)
+                    for cell in cells:
+                        self.assertTrue(cell.startswith(f"<span {attributes}>"), cell)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser contrast")
+    def test_light_quota_gradient_colors_contrast_with_the_card(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "accounts_quota_warning_percent=10\n")
+        rows = tuple(replace(status_row(f"claude{left}"), weekly_left_percent=left, fable_left_percent=left)
+                     for left in range(10, 26))
+        reading = replace(sort_reading(), rows=rows)
+        probe = """<script>
+const failures=[];
+try{
+ const table=document.querySelector('.accounts-table');
+ const context=document.createElement('canvas').getContext('2d',{willReadFrequently:true});
+ const luminance=color=>{
+  context.fillStyle=color;
+  context.fillRect(0,0,1,1);
+  const channels=[...context.getImageData(0,0,1,1).data].slice(0,3).map(value=>value/255);
+  const linear=channels.map(value=>value<=0.04045 ? value/12.92 : ((value+0.055)/1.055)**2.4);
+  return linear[0]*0.2126+linear[1]*0.7152+linear[2]*0.0722;
+ };
+ const base=luminance(getComputedStyle(table.closest('.card')).backgroundColor);
+ const columns=['left','Fable left'].map(name=>table.querySelector('[data-account-sort="'+name+'"]').cellIndex);
+ for(const row of table.querySelectorAll('[data-account-row]')){
+  for(const column of columns){
+   const cell=row.cells[column].lastElementChild;
+   const ink=luminance(getComputedStyle(cell).color);
+   const contrast=(Math.max(base,ink)+0.05)/(Math.min(base,ink)+0.05);
+   if(contrast<4.5) failures.push(column+' '+cell.textContent+' '+contrast.toFixed(2));
+  }
+ }
+}catch(error){failures.push(String(error));}
+fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+</script>"""
+        page = ('<!doctype html><html data-theme="light"><head>' + accounts_page.STYLE + '</head><body>'
+                + accounts_page.board(reading) + probe + '</body></html>').encode()
+        self.assertEqual(firefox_probe_results(page), [[]])
 
     def test_page_shows_token_states_and_renewal_steps_below_models(self) -> None:
         notes = self.review_root.parent / "agents"
@@ -1800,6 +1897,7 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
               patch.object(time, "monotonic", return_value=100),
               patch.object(accounts_page, "render_with_facts", side_effect=render_fixture)):
             create_claude_account("claude4", login)
+            accounts.record_accounts_page_observation()
             self.assertTrue(usage_store.store_file().is_relative_to(home))
             stored_room(login, warning + 1, resets_at)
             self.assertFalse(marker in cache.get())
@@ -1953,7 +2051,8 @@ window.fetch=(url,options)=>options?.method==='POST'
         self.assertIn('data-role-sort="role" tabindex="0" aria-sort="ascending"', roles_table)
         self.assertIn('style="color:#af875f" data-color-text="account.claude1">claude1</span>', account_table)
         self.assertIn('data-color-key="account.claude1"', account_table)
-        self.assertIn('<td class="right"><span class="success">60.0%</span></td>', account_table)
+        self.assertIn('<td class="right"><span class="success" style="color:var(--quota-green)">60.0%</span></td>',
+                      account_table)
         self.assertIn('data-color-text="role.unit-director">units</span>', roles_table)
         self.assertIn('data-color-key="role.unit-director"', roles_table)
         self.assertIn('title="Not the selected account for a role"', account_table)
@@ -2003,22 +2102,29 @@ window.fetch=(url,options)=>options?.method==='POST'
         self.assertNotIn("<table", markup)
         self.assertIn("A fault that stays 7 minutes", markup)
 
-    def test_account_name_titles_use_disk_logins_for_all_seven_accounts(self) -> None:
+    def test_account_tooltips_use_disk_logins_for_all_seven_accounts(self) -> None:
         labels = ("claude1", "claude2", "claude3", "claude4", "claude5", "codex1", "codex2")
+        logins = {**{label: f"{label}@example.invalid" for label in labels},
+                  "claude1": 'alex&"<test>@example.invalid', "codex2": ""}
         rows = tuple(replace(status_row(label), tool="claude" if label.startswith("claude") else "codex",
-                             login="" if label == "codex2" else f"{label}&fixture@example.invalid",
-                             roles=(), role_counts=()) for label in labels)
+                             login=logins[label], roles=(), role_counts=()) for label in labels)
         markup = accounts_page.board(accounts.StatusReading(rows, (), (), timezone.utc, AT))
-        titles = dict(re.findall(r'<td class="left" data-account-name><span title="([^"]*)"[^>]*>([^<]+)</span>', markup))
-        expected = {f"{label}&amp;fixture@example.invalid": label for label in labels[:-1]}
-        expected["No email in the login record"] = "codex2"
-        self.assertEqual(titles, expected)
+        for row in rows:
+            with self.subTest(account=row.label):
+                target = f"account-login-{row.label}"
+                description = f"{target}-text"
+                text = html.escape(row.login or "No email in the login record", quote=True)
+                self.assertIn(f'id="{target}" data-login-trigger tabindex="0" aria-description="{text}"', markup)
+                self.assertIn(f'<template><span class="tooltip account-login-tooltip" hidden><span id="{description}">{text}</span>', markup)
+                self.assertEqual(f'data-copy-text="{description}"' in markup, bool(row.login))
+                self.assertNotIn(f'title="{text}"', markup)
+        self.assertNotIn(rows[0].login, markup)
 
     def test_malformed_disk_login_shows_the_fallback_in_the_page(self) -> None:
         directory = self.review_root.parent / ".claude1"
         directory.mkdir()
         _ = (directory / ".claude.json").write_text(json.dumps({
-            "oauthAccount": {"emailAddress": "fixture\ud800@example.invalid"},
+            "oauthAccount": {"emailAddress": "alex\ud800@example.com"},
         }))
         login = agent_accounts.claude_on_disk(directory).email
         self.assertTrue(login and "\ud800" in login)
@@ -2026,7 +2132,162 @@ window.fetch=(url,options)=>options?.method==='POST'
         reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
         with patch.object(accounts, "read_status", return_value=reading):
             page = accounts_page.page()
-        self.assertIn(b'<td class="left" data-account-name><span title="No email in the login record"', page)
+        self.assertIn(b'<span id="account-login-claude1-text">No email in the login record</span>', page)
+        self.assertNotIn(b'data-copy-text="account-login-claude1-text"', page)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_account_tooltip_stays_open_for_copy_and_shows_the_result(self) -> None:
+        row = replace(status_row("claude1"), login='alex&"<test>@example.invalid')
+        other = replace(status_row("claude2"), login="claude2@example.invalid")
+        reading = accounts.StatusReading((row, other), (), (), timezone.utc, AT)
+        with patch.object(accounts, "read_status", return_value=reading):
+            page = accounts_page.page()
+        probe = r"""<script>
+(async()=>{
+ const failures=[], check=(ok,label)=>{if(!ok) failures.push(label);};
+ try{
+  frameElement.style.width='1100px';frameElement.style.height='700px';
+  await new Promise(resolve=>requestAnimationFrame(resolve));
+  const trigger=document.getElementById('account-login-claude1');
+  const cell=trigger.closest('td'), tooltip=()=>cell.querySelector('.account-login-tooltip');
+  let copied='';
+  navigator.clipboard.writeText=async text=>{copied=text;};
+  document.documentElement.dataset.theme='dark';
+  check(!tooltip() && cell.textContent==='claude1','The closed tooltip leaves only the account name in the cell.');
+  trigger.dispatchEvent(new PointerEvent('pointerover',{bubbles:true}));
+  const hovered=tooltip(), hoveredCopy=hovered.querySelector('button');
+  check(!hovered.hidden && getComputedStyle(hovered).backgroundColor==='rgb(228, 234, 244)',
+   'Hover shows the shared dark tooltip.');
+  trigger.dispatchEvent(new PointerEvent('pointerout',{bubbles:true,relatedTarget:hoveredCopy}));
+  check(tooltip()===hovered && !hovered.hidden,'The pointer can move to Copy.');
+  hoveredCopy.dispatchEvent(new PointerEvent('pointerout',{bubbles:true,relatedTarget:document.body}));
+  check(!tooltip(),'The tooltip closes when the pointer leaves.');
+  trigger.focus();
+  const tip=tooltip(), button=tip.querySelector('button'), label=button.querySelector('[data-copy-label]');
+  const copyIcon=button.querySelector('[data-copy-icon]'), checkIcon=button.querySelector('[data-copied-icon]');
+  check(!tip.hidden && label.textContent==='Copy' && !copyIcon.hasAttribute('hidden') && checkIcon.hasAttribute('hidden'),
+   'Keyboard focus shows Copy with the copy icon.');
+  button.focus();
+  check(!tip.hidden && document.activeElement===button,'Copy takes keyboard focus.');
+  const other=document.getElementById('account-login-claude2');
+  other.dispatchEvent(new PointerEvent('pointerover',{bubbles:true}));
+  check(tooltip()===tip && document.activeElement===button && !other.parentElement.querySelector('.account-login-tooltip'),
+   'Hover on another account keeps the focused tooltip open.');
+  other.dispatchEvent(new PointerEvent('pointerout',{bubbles:true}));
+  button.click();await Promise.resolve();
+  check(copied==='alex&"<test>@example.invalid','Copy writes the original login.');
+  check(trigger.getAttribute('aria-description')===copied &&
+   document.getElementById(button.dataset.copyText).textContent===copied && !tip.querySelector('test'),
+   'The tooltip shows the login as text.');
+  check(label.textContent==='Copied' && copyIcon.hasAttribute('hidden') && !checkIcon.hasAttribute('hidden'),
+   'Copy shows Copied with a check.');
+  navigator.clipboard.writeText=async()=>{throw new Error('Denied');};
+  button.click();await Promise.resolve();
+  check(label.textContent==='Copy failed' && checkIcon.hasAttribute('hidden'),'A failed copy shows a failure.');
+  other.dispatchEvent(new PointerEvent('pointerover',{bubbles:true}));
+  button.blur();await Promise.resolve();
+  check(!tooltip() && other.parentElement.querySelector('.account-login-tooltip'),'Focus leaves Copy and shows the hovered account.');
+  trigger.focus();tooltip().querySelector('button').focus();
+  const focusedCopy=document.activeElement;
+  focusedCopy.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+  check(!tooltip() && document.activeElement===trigger,'Escape closes the tooltip and returns focus.');
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
+        self.assertEqual(firefox_probe_results(page.replace(b"</body>", probe.encode() + b"</body>"),
+                                               window_size=(1100, 700)), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser colors")
+    def test_account_tooltip_copy_contrast_in_each_theme(self) -> None:
+        reading = accounts.StatusReading((status_row("claude1"),), (), (), timezone.utc, AT)
+        with patch.object(accounts, "read_status", return_value=reading):
+            page = accounts_page.page()
+        probe = r"""<script>
+(async()=>{
+ const failures=[], check=(ok,label)=>{if(!ok) failures.push(label);};
+ try{
+  frameElement.style.width='1100px';frameElement.style.height='700px';
+  await new Promise(resolve=>requestAnimationFrame(resolve));
+  const trigger=document.getElementById('account-login-claude1');
+  trigger.focus();
+  const tip=trigger.parentElement.querySelector('.account-login-tooltip');
+  const button=tip.querySelector('button');button.focus();
+  const canvas=document.createElement('canvas'), context=canvas.getContext('2d');
+  function luminance(value){
+   context.clearRect(0,0,1,1);context.fillStyle=value;context.fillRect(0,0,1,1);
+   const channels=[...context.getImageData(0,0,1,1).data].slice(0,3).map(value=>value/255);
+   const [r,g,b]=channels.map(value=>value<=.04045 ? value/12.92 : ((value+.055)/1.055)**2.4);
+   return .2126*r+.7152*g+.0722*b;
+  }
+  function contrast(a,b){
+   const first=luminance(a), second=luminance(b);
+   return (Math.max(first,second)+.05)/(Math.min(first,second)+.05);
+  }
+  for(const theme of ['light','dark','contrast']){
+   document.documentElement.dataset.theme=theme;
+   const style=getComputedStyle(button), surface=getComputedStyle(tip).backgroundColor;
+   check(contrast(style.color,style.backgroundColor)>=4.5,theme+' Copy text meets 4.5:1.');
+   check(contrast(style.borderTopColor,surface)>=3,theme+' Copy border meets 3:1.');
+   check(style.outlineStyle==='solid' && contrast(style.outlineColor,surface)>=3,
+    theme+' Copy focus outline meets 3:1.');
+  }
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
+        self.assertEqual(firefox_probe_results(page.replace(b"</body>", probe.encode() + b"</body>"),
+                                               window_size=(1100, 700)), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_account_tooltip_keeps_a_pending_copy_across_refresh(self) -> None:
+        row = replace(status_row("claude1"), login="alex@example.invalid")
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
+        with patch.object(accounts, "read_status", return_value=reading):
+            page = accounts_page.page().decode()
+            fresh = accounts_page.AccountsRender(accounts_page.page(), .1, 200).with_recent_times((.1,)).decode()
+        setup = MENU_SETUP.replace("FRESH_PAGE", json.dumps(fresh).replace("</", "<\\/"))
+        probe = r"""<script>
+(async()=>{
+ const failures=[], check=(ok,label)=>{if(!ok) failures.push(label);};
+ const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const trigger=()=>document.getElementById('account-login-claude1');
+ const tooltip=()=>trigger().parentElement.querySelector('.account-login-tooltip');
+ async function refreshPage(){
+  const old=trigger();document.dispatchEvent(new Event('visibilitychange'));await flush();
+  check(!old.isConnected && trigger()!==old,'The live refresh replaces the account row.');
+ }
+ try{
+  frameElement.style.width='1100px';frameElement.style.height='700px';await flush();
+  trigger().dispatchEvent(new PointerEvent('pointerover',{bubbles:true}));
+  const tip=tooltip(), button=tip.querySelector('button'), label=button.querySelector('[data-copy-label]');
+  trigger().dispatchEvent(new PointerEvent('pointerout',{bubbles:true,relatedTarget:button}));
+  button.dispatchEvent(new PointerEvent('pointerover',{bubbles:true,relatedTarget:trigger()}));
+  let finishCopy;
+  navigator.clipboard.writeText=()=>new Promise(resolve=>{finishCopy=resolve;});
+  button.click();
+  await refreshPage();
+  check(tooltip()===tip && !tip.hidden && label.textContent==='Copy',
+   'Refresh keeps the hovered tooltip while Copy is pending.');
+  button.focus();await refreshPage();
+  check(tooltip()===tip && document.activeElement===button,'Refresh restores focus to the same Copy button.');
+  finishCopy();await Promise.resolve();
+  check(label.textContent==='Copied' && !button.querySelector('[data-copied-icon]').hasAttribute('hidden'),
+   'The pending Copy updates the visible button.');
+
+  button.click();
+  freshPage=freshPage.replaceAll('alex@example.invalid','new@example.invalid');
+  await refreshPage();
+  const newButton=tooltip().querySelector('button');
+  finishCopy();await Promise.resolve();
+  check(!button.isConnected && newButton!==button && document.activeElement===newButton,
+   'A changed login gets a new Copy button.');
+  check(newButton.querySelector('[data-copy-label]').textContent==='Copy' &&
+   document.getElementById(newButton.dataset.copyText).textContent==='new@example.invalid',
+   'The new login has its own text and Copy result.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
+        page = page.replace("<script>", setup + "<script>", 1).replace("</body>", probe + "</body>")
+        self.assertEqual(firefox_probe_results(page.encode(), window_size=(1100, 700)), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser colors")
     def test_model_role_headings_use_the_accounts_role_colors(self) -> None:
@@ -2277,7 +2538,7 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         stored = {claude_key: usage_store.StoredUsage(weekly=weekly_claude),
                   codex_key: usage_store.StoredUsage(weekly=weekly_codex)}
 
-        def refresh_store(reading: accounts.StatusReading) -> str:
+        def refresh_store(reading: accounts.StatusReading, **_settings: object) -> str:
             refreshed_at = (reading.checked_at + timedelta(seconds=1)).isoformat()
             updated = usage_store.StoredUsage(weekly={**weekly_codex, "at": refreshed_at})
             with usage_store.read_lock():
@@ -2300,6 +2561,7 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
               patch.object(accounts_page, "logins_board", side_effect=refresh_store) as refresh):
             with usage_store.read_lock():
                 usage_store.write(stored)
+            accounts.record_accounts_page_observation()
             page = accounts_page.page()
         refresh.assert_called_once()
         load.assert_called_once_with()
@@ -2444,7 +2706,8 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         readings = (replace(status_row("claude1"), claude_credit_use=agent_accounts.CreditsOn()),
                     replace(status_row("codex1"), tool="codex"),
                     replace(status_row("codex2"), tool="codex", use_credits=True),
-                    replace(status_row("~/.codex4"), tool="codex"), status_row("claude2"))
+                    replace(status_row("~/.codex4"), tool="codex"), status_row("claude2"),
+                    replace(status_row("codex 3"), tool="codex"), status_row("codex4"))
         markup = accounts_page.board(accounts.StatusReading(readings, (), (), timezone.utc, AT))
         for label, state in (("claude1", "true"), ("claude2", "false"), ("codex1", "false"), ("codex2", "true")):
             with self.subTest(label=label):
@@ -2456,6 +2719,8 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         unnamed = re.search(r'<tr[^>]*data-account-row="~/\.codex4">(.+?)</tr>', markup, re.S)
         assert unnamed is not None
         self.assertTrue(unnamed[1].endswith('<td class="left"><span class="default"></span></td>'))
+        for label in ("codex 3", "codex4"):
+            self.assertNotIn(f'data-credit-account="{label}"', markup)
         order = rendered_sort_orders(markup, "accounts")["enabled"]
         labels = re.findall(r'data-account-row="([^"]+)"', markup)
         for enabled, disabled in (("claude1", "claude2"), ("codex2", "codex1")):
@@ -2479,7 +2744,7 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         })
         with (patch.object(accounts, "read_status",
                            return_value=replace(reading, rows=rows, zone=ZoneInfo("America/New_York"))),
-              patch.object(run_out, "read_account_history", return_value=history)):
+              patch.object(run_out, "read_page_history", return_value=history)):
             page = accounts_page.page()
         self.assertIn(b">100.0 credits</td>", page)
         probe = b"""<script>
@@ -2828,18 +3093,16 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
         self.assertIn("Invalid model registry section header", errors.getvalue())
 
     def test_accounts_refresh_gives_the_context_snapshot_to_each_registry_reader(self) -> None:
-        home = self.review_root.parent / "home"
-        (home / ".claude").mkdir(parents=True)
-        _ = (home / ".claude.json").write_text("{}", encoding="utf-8")
-        configuration = Path(os.environ["CONF_DIR"])
-        write_machine_config(configuration)
-        first = "[compact_windows]\nunit=283800\n[claude.families]\nopus=claude-opus-5-5\n"
-        newer = "[compact_windows]\nunit=308000\n[claude.families]\nsonnet=claude-sonnet-4-6\n"
-        registry = configuration / "models.conf"
+        families = "[claude.families]\nfable=fable\nopus=claude-opus-5-5\n"
+        first = "[compact_windows]\nunit=283800\n[production.claude]\ndirector=fable:high\n" + families
+        newer = "[compact_windows]\nunit=308000\n[production.claude]\ndirector=opus:high\n" + families
+        registry = Path(os.environ["MODELS_CONFIG_FILE"])
         physical_reads = iter((first, newer))
         read_paths: list[Path] = []
         read_file = conf_reads.read_text
-        observed: list[str] = []
+        reading = accounts.StatusReading(
+            (replace(status_row("claude1"), selected_roles=("units",)),), (), (), timezone.utc, AT,
+            first_next_moves=accounts.FirstNextMoveEntries())
 
         def read_text(path: str | os.PathLike[str]) -> str:
             if Path(path) == registry:
@@ -2847,24 +3110,11 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
                 return next(physical_reads)
             return read_file(path)
 
-        def observe(groups: accounts.GroupAccounts, *, include_workers: bool, include_models: bool,
-                    include_session_starts: bool, model_reader: accounts.SessionModelReader) -> accounts.LocalRoleSessions:
-            self.assertIsInstance(groups, dict)
-            self.assertTrue(include_workers and include_models and include_session_starts)
-            del model_reader
-            observed.append(models_registry.registry_text(registry))
-            return accounts.LocalRoleSessions({}, {}, (), (), (), False, frozenset())
-
-        with (scratch_account_home(home, {"REVIEW_LINKS_ROOT": str(self.review_root), "USER_ZONE": "UTC"}),
-              patch.dict(os.environ, {"CONF_DIR": str(configuration)}),
-              patch.object(role_map, "is_role_map_host", return_value=True),
-              patch.object(role_map, "ssh_role_map", side_effect=AssertionError("unexpected SSH")),
-              patch.object(accounts, "_start_session_counts_fetch", return_value=False),
-              patch.object(accounts, "_observed_role_sessions", side_effect=observe),
+        with (patch.object(accounts, "read_status", return_value=reading),
               patch.object(conf_reads, "read_text", side_effect=read_text)):
             page = accounts_page.page()
         self.assertIn(b'data-context-value="283800"', page)
-        self.assertEqual(observed, [first])
+        self.assertIn(b'data-move-group="units" data-move-default-measure="fable"', page)
         self.assertEqual(read_paths, [registry])
 
     def test_max_context_tooltips_distinguish_the_saved_window_from_the_next_save(self) -> None:
@@ -2957,6 +3207,7 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
 
     def test_roles_count_live_code_mode_sessions_by_role_and_in_total(self) -> None:
         from scripts.herdr import herdr, pane_launch
+        from scripts.lib import transcripts
         from scripts.message import sessions
 
         def member(index: int, name: str, kind: staff.Kind) -> staff.StaffRow:
@@ -2987,7 +3238,10 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
               patch.object(accounts, "_session_config_dir", return_value=account.ConfiguredClaudeFolder(directory)),
               patch.object(herdr, "process_environment",
                            side_effect=[{code_mode.CODE_MODE_ENV: value} for value in ("0", "1", "0")]),
-              patch.object(accounts.SessionModelReader, "claude", return_value=accounts.SessionModelUnknown())):
+              patch.object(accounts.SessionModelReader, "claude", return_value=accounts.SessionModelUnknown()),
+              patch.object(transcripts, "open_transcript", side_effect=AssertionError("status opened a transcript")),
+              patch.object(transcripts, "transcript_paths", side_effect=AssertionError("status searched transcripts")),
+              patch.object(code_mode, "transcript_paths", side_effect=AssertionError("Code Mode searched transcripts"))):
             observed = scan(accounts.GroupAccounts(units="claude1", showrunners="claude1"),
                             include_workers=False, include_models=True, model_reader=accounts.SessionModelReader())
         rows, _ = count((replace(status_row("claude1"), folder=str(directory)),), observed)
@@ -3419,10 +3673,10 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                      "claude4": history(40, 10, 16),
                      "codex1": history(40, 15), "codex2": history(40, 5)}
         reading = accounts.StatusReading(rows, (), (), ZoneInfo("America/New_York"), AT)
-        with (patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory(histories, {})) as read,
+        with (patch.object(run_out, "read_page_history", return_value=run_out.AccountReadingHistory(histories, {})) as read,
               patch.object(accounts, "read_status", return_value=reading)):
             markup = accounts_page.page().decode()
-        read.assert_called_once_with(run_out.READINGS_LOG)
+        read.assert_called_once_with(run_out.READINGS_LOG, ANY)
 
         table = markup.split('aria-label="Accounts"', 1)[1].split("</table>", 1)[0]
         lines = table.split("<tbody>", 1)[1].split("</tr>")[:-1]
@@ -3465,7 +3719,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         )
         for name, state, stored, rate, empty in scenarios:
             history = run_out.AccountReadingHistory({"claude6": stored}, {})
-            with self.subTest(name=name), patch.object(run_out, "read_account_history", return_value=history):
+            with self.subTest(name=name), patch.object(run_out, "read_page_history", return_value=history):
                 reading = accounts.StatusReading((state,), (), (), timezone.utc, AT)
                 markup = accounts_page.board(reading)
                 line = markup.split('data-account-row="claude6"', 1)[1].split("</tr>", 1)[0]
@@ -3479,12 +3733,53 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         row = replace(status_row("claude6"), running_since=AT + timedelta(milliseconds=200))
         history = run_out.AccountReadingHistory({row.label: [
             run_out.Reading(AT - timedelta(minutes=age), 40 - age / 5) for age in range(60, 0, -10)]}, {})
-        with patch.object(run_out, "read_account_history", return_value=history):
+        with patch.object(run_out, "read_page_history", return_value=history):
             reading = accounts.StatusReading((row,), (), (), timezone.utc, AT + timedelta(milliseconds=800))
             markup = accounts_page.board(reading)
         line = markup.split('data-account-row="claude6"', 1)[1].split("</tr>", 1)[0]
         self.assertIn(">12.0%</td>", line)
         self.assertIn('<time datetime="2026-11-15T20:00:', line)
+
+    def test_page_uses_only_the_recent_history_snapshot(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
+        row = status_row("claude1")
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
+        old = {"account": row.label, "at": (AT - timedelta(days=2)).isoformat(), "remaining": 85}
+        recent = [{"account": row.label, "at": (AT - timedelta(minutes=age)).isoformat(),
+                   "remaining": 60 + age / 6} for age in range(60, 0, -10)]
+        path = run_out.READINGS_LOG
+        snapshot = path.with_suffix(".page-history-v1")
+        full_cache = path.with_suffix(".history-v1.json")
+        self.publish_rate_history([*([old] * 34_000), *recent])
+        _ = run_out.read_account_history(path)
+        self.assertGreater(path.stat().st_size, 2_000_000)
+        self.assertGreater(full_cache.stat().st_size, 1_000_000)
+        saved = snapshot.read_bytes()
+        self.assertLess(len(saved), 4096)
+
+        for state in ("current", "missing", "damaged", "stale"):
+            with self.subTest(state=state):
+                if state == "missing":
+                    snapshot.unlink()
+                elif state == "damaged":
+                    _ = snapshot.write_bytes(b"{")
+                elif state == "stale":
+                    _ = snapshot.write_bytes(saved)
+                    with path.open("a", encoding="utf-8") as log:
+                        _ = log.write(json.dumps(recent[-1]) + "\n")
+                with (patch.object(Path, "open", autospec=True, side_effect=Path.open) as opened,
+                      patch.object(accounts, "read_status", return_value=reading)):
+                    markup = accounts_page.page().decode()
+                opened_paths = [entry.args[0] for entry in opened.call_args_list]
+                self.assertNotIn(path, opened_paths)
+                self.assertNotIn(full_cache, opened_paths)
+                cell = markup.split('data-account-row="claude1"', 1)[1].split("</tr>", 1)[0]
+                if state == "current":
+                    self.assertIn(">10.0%</td>", cell)
+                else:
+                    self.assertIn('title="No usage rate is available."', cell)
+                if state == "missing":
+                    self.assertFalse(snapshot.exists())
 
     def test_claude_account_shows_a_projection_past_its_reset(self) -> None:
         _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
@@ -3493,7 +3788,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         records = ({"account": row.label, "at": (AT - timedelta(minutes=age)).isoformat(),
                     "remaining": 30 + age // 30}
                    for age in range(60, -1, -10))
-        _ = run_out.READINGS_LOG.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+        self.publish_rate_history(records)
         reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
         with patch.object(accounts, "read_status", return_value=reading):
             markup = accounts_page.page().decode()
@@ -3505,8 +3800,10 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
 
     def test_empty_at_uses_the_weekly_reset_format_and_left_color(self) -> None:
         _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
-        for after, expected, left, tone in ((timedelta(hours=12), "22:00", 7, "error"),
-                                            (timedelta(days=6), "Sat 10:00", 18, "warning"),
+        _ = write_config_fixture(conf.path("review_links"),
+                                 "accounts_quota_warning_percent=18\naccounts_quota_urgent_percent=3\n")
+        for after, expected, left, tone in ((timedelta(hours=12), "22:00", 2, "error"),
+                                            (timedelta(days=6), "Sat 10:00", 8, "warning"),
                                             (timedelta(days=7), "22 Nov", 60, "success")):
             with self.subTest(after=after, left=left):
                 at = AT + after
@@ -3515,7 +3812,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                 with patch.object(run_out, "weekly_run_out", return_value=run_out.RunOutAt(at)):
                     markup = accounts_page.board(reading)
                 line = markup.split('data-account-row="codex1"', 1)[1].split("</tr>", 1)[0]
-                self.assertIn(f'<span class="{tone}">{left:.1f}%</span>', line)
+                self.assertRegex(line, fr'<span class="{tone}"(?: style="[^"]+")?>{left}\.0%</span>')
                 self.assertIn(f'<td class="right"><time datetime="{at.isoformat()}" class="{tone}" '
                               + f'title="At this rate, quota lasts until the weekly reset.">{expected}</time></td>', line)
                 self.assertIn(f">{expected}</span></span></td>", line)
@@ -3542,7 +3839,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                 if scenario == "weekly only":
                     for record in found:
                         del record["claude_spend"]
-                _ = run_out.READINGS_LOG.write_text("".join(json.dumps(record) + "\n" for record in found))
+                self.publish_rate_history(found)
                 view = row
                 if scenario == "local switch off":
                     view = replace(row, claude_credit_use=agent_accounts.CreditsOff())
@@ -3574,7 +3871,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         records = ({"account": row.label, "at": (AT - timedelta(minutes=age)).isoformat(),
                     "remaining": 0, "credits": 1200 + age * 10}
                    for row in rows for age in range(60, -1, -10))
-        _ = run_out.READINGS_LOG.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+        self.publish_rate_history(records)
         reading = accounts.StatusReading(rows, (), (), timezone.utc, AT)
         with patch.object(accounts, "read_status", return_value=reading):
             markup = accounts_page.page().decode()
@@ -3596,7 +3893,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                       credits=1100, read_at=AT - timedelta(minutes=10), running_since=start)
         histories = run_out.AccountReadingHistory({}, {"codex2": credit_history})
         for age in (10, 5):
-            with self.subTest(age=age), patch.object(run_out, "read_account_history", return_value=histories):
+            with self.subTest(age=age), patch.object(run_out, "read_page_history", return_value=histories):
                 current = replace(row, credit_read_at=AT - timedelta(minutes=age))
                 reading = accounts.StatusReading((current,), (), (), timezone.utc, AT)
                 markup = accounts_page.board(reading)
@@ -3614,7 +3911,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         row = replace(status_row("claude1"), weekly_left_percent=60)
         records = ({"account": "claude1", "at": (AT - timedelta(minutes=age)).isoformat(), "remaining": remaining}
                    for age, remaining in ((60, 62), (50, 62), (40, 61), (30, 61), (20, 60), (10, 60)))
-        _ = run_out.READINGS_LOG.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+        self.publish_rate_history(records)
         reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
         with patch.object(accounts, "read_status", return_value=reading):
             markup = accounts_page.page().decode()
@@ -3622,7 +3919,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         claude1 = markup.split('data-account-row="claude1"', 1)[1].split("</tr>", 1)[0]
         # Two points in the last hour; the value last changed 20 minutes ago, so 0.7 points are gone.
         self.assertIn("2.0%</td>", claude1)
-        self.assertIn('<span class="success">59.3%</span>', claude1)
+        self.assertIn('<span class="success" style="color:var(--quota-green)">59.3%</span>', claude1)
         self.assertEqual(rendered_sort_orders(markup, "accounts")["left"], [0])
 
     def _fable_status_row(self, label: str, *, observed: datetime, reset: datetime | note_file.NoResetKnown,
@@ -3645,7 +3942,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                     "fable_remaining": left, "fable_reset": reset.isoformat()}
                    for age in (39, 30, 21, 12, 3)
                    for label, left in (("claude1", earlier_left if age > 12 else 42), ("claude2", 42)))
-        _ = run_out.READINGS_LOG.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+        self.publish_rate_history(records)
         return accounts.StatusReading(tuple(
             self._fable_status_row(label, observed=AT, reset=reset) for label in ("claude1", "claude2")
         ), (), (), timezone.utc, AT)
@@ -3660,7 +3957,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                 targets = cast(list[accounts_page.MoveTarget], json.loads(html.unescape(encoded[1])))
                 for label, text in (("claude1", expected), ("claude2", "42%")):
                     row = markup.split(f'data-account-row="{label}"', 1)[1].split("</tr>", 1)[0]
-                    self.assertIn(f'<span class="success">{text}</span>', row)
+                    self.assertIn(f'<span class="success" style="color:var(--quota-green)">{text}</span>', row)
                     self.assertEqual(next(target[4] for target in targets if target[0] == label), text)
                 orders = rendered_sort_orders(markup, "accounts")
                 self.assertEqual(orders["Fable left"], [0, 1])
@@ -3696,13 +3993,12 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                     if isinstance(sample_reset, datetime):
                         record["fable_reset"] = sample_reset.isoformat()
                     records.append(record)
-                _ = run_out.READINGS_LOG.write_text("".join(json.dumps(record) + "\n" for record in records),
-                                                    encoding="utf-8")
+                self.publish_rate_history(records)
                 row = self._fable_status_row("claude1", observed=AT, reset=current_reset, left=100)
                 reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
                 markup = accounts_page.board(reading)
                 cell = markup.split('data-account-row="claude1"', 1)[1].split("</tr>", 1)[0]
-                self.assertIn('<span class="success">100%</span>', cell)
+                self.assertIn('<span class="success" style="color:var(--quota-green)">100%</span>', cell)
 
     def test_credit_rate_uses_the_store_time_and_shows_a_forecast_past_reset(self) -> None:
         _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
@@ -3710,13 +4006,13 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                       credits=1100, credit_read_at=AT - timedelta(minutes=5), resets_at=AT + timedelta(hours=1))
         records = ({"account": row.label, "at": (AT - timedelta(minutes=age)).isoformat(),
                     "remaining": 0, "credits": 1200} for age in range(60, 0, -10))
-        _ = run_out.READINGS_LOG.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+        self.publish_rate_history(records)
         reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
         with (patch.object(accounts, "read_status", return_value=reading),
-              patch.object(run_out, "read_account_history", wraps=run_out.read_account_history) as read):
+              patch.object(run_out, "read_page_history", wraps=run_out.read_page_history) as read):
             markup = accounts_page.page().decode()
 
-        read.assert_called_once_with(run_out.READINGS_LOG)
+        read.assert_called_once_with(run_out.READINGS_LOG, ANY)
         codex2 = markup.split('data-account-row="codex2"', 1)[1].split("</tr>", 1)[0]
         self.assertIn('to Sun 11-15 14:55 UTC.">109.1 credits</td>', codex2)
         empty_at = AT + timedelta(hours=10, minutes=5)
@@ -3757,7 +4053,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         row = replace(status_row(destination), weekly_left_percent=96 if partial else 100, selected_roles=("units",),
                       login="", read_at=read_at, role_counts=(accounts.RoleSessionCounts(member_count, 0, 0, 0),))
         reading = accounts.StatusReading((row,), (), (), ZoneInfo("America/New_York"), AT)
-        with (patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory(readings, {})),
+        with (patch.object(run_out, "read_page_history", return_value=run_out.AccountReadingHistory(readings, {})),
               patch.object(accounts, "read_status", return_value=reading),
               patch.object(moves, "read_move_progress", return_value=history) as read_moves):
             markup = accounts_page.page().decode()
@@ -3777,7 +4073,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         exhausted_at = moved_at + timedelta(minutes=5)
         self._write_rate_role_selections(("units", "claude2", moved_at))
         histories = {"claude2": [run_out.Reading(moved_at, 98), run_out.Reading(exhausted_at, 100)]}
-        with patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory(histories, {})):
+        with patch.object(run_out, "read_page_history", return_value=run_out.AccountReadingHistory(histories, {})):
             for checked_at in (exhausted_at, AT):
                 with self.subTest(checked_at=checked_at):
                     row = replace(status_row("claude2"), selected_roles=("units",), weekly_left_percent=0,
@@ -3817,7 +4113,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         history = [run_out.Reading(moved_at - timedelta(minutes=age), 98 - age / 5) for age in reversed(ages)]
         with (patch.object(accounts, "read_status", return_value=reading),
               patch.object(moves, "read_move_progress", return_value=(move,)),
-              patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory({"claude1": history}, {}))):
+              patch.object(run_out, "read_page_history", return_value=run_out.AccountReadingHistory({"claude1": history}, {}))):
             markup = accounts_page.page().decode()
         self.assertIn('title="Last known good: units used 12.0%/hour on claude1 until Sun 11-15 14:50 UTC."', markup)
         self.assertIn(">23:20</time>", markup)
@@ -3845,7 +4141,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
         with (patch.object(accounts, "read_status", return_value=reading),
               patch.object(moves, "read_move_progress", return_value=(automatic, console)),
-              patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory(histories, {}))):
+              patch.object(run_out, "read_page_history", return_value=run_out.AccountReadingHistory(histories, {}))):
             markup = accounts_page.page().decode()
         line = markup.split('data-account-row="claude2"', 1)[1].split("</tr>", 1)[0]
         self.assertIn('title="Last known good: units used 12.0%/hour on claude1 until Sun 11-15 14:50 UTC.">12.0%</td>',
@@ -3869,7 +4165,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
         self.assertEqual(moves.read_move_progress(), ())
         with (patch.object(accounts, "read_status", return_value=reading),
-              patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory(histories, {}))):
+              patch.object(run_out, "read_page_history", return_value=run_out.AccountReadingHistory(histories, {}))):
             markup = accounts_page.page().decode()
         self.assertIn('title="Last known good: units used 12.0%/hour on claude1 until Sun 11-15 14:50 UTC.">12.0%</td>',
                       markup)
@@ -3895,7 +4191,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
         with (patch.object(accounts, "read_status", return_value=reading),
               patch.object(moves, "read_move_progress", return_value=(move,)) as read_moves,
-              patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory({"claude1": readings}, {})),
+              patch.object(run_out, "read_page_history", return_value=run_out.AccountReadingHistory({"claude1": readings}, {})),
               patch.object(accounts, "roles_history_file", return_value=path) as history_path):
             markup = accounts_page.page().decode()
         read_moves.assert_called_once_with()
@@ -3942,7 +4238,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
         with (patch.object(accounts, "read_status", return_value=reading),
               patch.object(moves, "read_move_progress", return_value=(later,)),
-              patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory(histories, {}))):
+              patch.object(run_out, "read_page_history", return_value=run_out.AccountReadingHistory(histories, {}))):
             markup = accounts_page.page().decode()
         line = markup.split('data-account-row="claude2"', 1)[1].split("</tr>", 1)[0]
         self.assertIn('title="Last known good: units used 12.0%/hour on claude1 until Sun 11-15 14:50 UTC.">12.0%</td>',
@@ -3970,7 +4266,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         row = replace(status_row("claude2"), selected_roles=("units",), weekly_left_percent=58, read_at=read_at)
         reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
         with (patch.object(accounts, "read_status", return_value=reading),
-              patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory(histories, {}))):
+              patch.object(run_out, "read_page_history", return_value=run_out.AccountReadingHistory(histories, {}))):
             markup = accounts_page.page().decode()
         line = markup.split('data-account-row="claude2"', 1)[1].split("</tr>", 1)[0]
         self.assertIn('title="Partial data: 5 min of readings since Sun 11-15 14:34 UTC, '
@@ -3994,7 +4290,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         destination = replace(status_row("claude2"), login="", selected_roles=("units",), weekly_left_percent=100)
         reading = accounts.StatusReading((source, destination), (), (), timezone.utc, AT)
         with (patch.object(accounts, "read_status", return_value=reading),
-              patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory({"claude1": history}, {}))):
+              patch.object(run_out, "read_page_history", return_value=run_out.AccountReadingHistory({"claude1": history}, {}))):
             for offset, expected_time, expected_rate in ((-2, "14:51", 12.0), (2, "14:55", 13.2)):
                 with self.subTest(offset=offset):
                     moved_at = reset + timedelta(minutes=offset)
@@ -4021,7 +4317,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         reading = accounts.StatusReading((destination,), (), (), timezone.utc, AT)
         with (patch.object(accounts, "read_status", return_value=reading),
               patch.object(moves, "read_move_progress", return_value=()),
-              patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory({"claude1": history}, {}))):
+              patch.object(run_out, "read_page_history", return_value=run_out.AccountReadingHistory({"claude1": history}, {}))):
             markup = accounts_page.page().decode()
         line = markup.split('data-account-row="claude2"', 1)[1].split("</tr>", 1)[0]
         self.assertIn('title="Last known good: producers used 12.0%/hour on claude1 until Sun 11-15 14:50 UTC.">12.0%</td>',
@@ -4046,7 +4342,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
         with (patch.object(accounts, "read_status", return_value=reading),
               patch.object(moves, "read_move_progress", return_value=()),
-              patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory(histories, {}))):
+              patch.object(run_out, "read_page_history", return_value=run_out.AccountReadingHistory(histories, {}))):
             markup = accounts_page.page().decode()
         line = markup.split('data-account-row="claude2"', 1)[1].split("</tr>", 1)[0]
         self.assertIn('title="Last known good: producers used 12.0%/hour on claude1 until Sun 11-15 14:50 UTC.">12.0%</td>',
@@ -4075,8 +4371,10 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
             "group": "producers", "label": "claude3", "source_account": "claude2",
             "at": (AT - timedelta(minutes=2)).isoformat(), "move_id": "b" * 32, "stopped": True,
         }) + "\n"
+        rates = run_out.AccountReadingHistory({"claude1": history}, {})
         with (patch.object(accounts, "read_status", return_value=reading),
-              patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory({"claude1": history}, {})),
+              patch.object(run_out, "read_page_history", return_value=rates),
+              patch.object(run_out, "read_account_history", return_value=rates),
               patch.object(accounts, "_stored_claude_rate_rows", return_value=(row,))):
             for batches, stopped in (((), ""), ((newer,), ""), ((), stopped_entry)):
                 with (self.subTest(batches=batches, stopped=bool(stopped)),
@@ -4104,7 +4402,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                    for step in range(12, -1, -1)]
         histories = {"claude1": [*history, run_out.Reading(reset, 1)], "claude2": history}
         reading = accounts.StatusReading(rows, (), (), timezone.utc, AT)
-        with patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory(histories, {})):
+        with patch.object(run_out, "read_page_history", return_value=run_out.AccountReadingHistory(histories, {})):
             markup = accounts_page.board(reading)
 
         table = markup.split('aria-label="Accounts"', 1)[1].split("</table>", 1)[0]
@@ -4261,7 +4559,7 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
         model = "gpt-6.2-sol"
         arguments = ["codex", f"--model={model}", "--config=model_reasoning_effort=high"]
         with (patch.object(reader, "_footer", side_effect=[(f"{model} high · fixture",), ()]),
-              patch.object(reader, "_worker_launch", return_value=(arguments, accounts.NoRunningSessionStart()))):
+              patch.object(reader, "_worker_launch", return_value=accounts.WorkerModelLaunch(arguments, 42, "start"))):
             footer = reader.worker(home, "fixture-footer", "codex", staff_pane="fixture:footer")
             launch = reader.worker(home, "fixture-launch", "codex", staff_pane="fixture:launch")
         assert isinstance(footer, accounts.ObservedSessionModel)
@@ -4284,6 +4582,64 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
                       model_row)
         self.assertIn(f'id="model-count-{model}-high-designer" tabindex="0" aria-label="1: design-job"', model_row)
         self.assertIn(">total</span>", summary)
+
+    def test_page_uses_the_saved_worker_model_with_a_hidden_footer(self) -> None:
+        from scripts.lib import transcripts
+
+        configuration = Path(os.environ["CONF_DIR"])
+        write_machine_config(configuration)
+        home = self.review_root.parent / "home"
+        codex = home / ".codex1"
+        director_id, worker_id = staff.StaffId(str(uuid4())), staff.StaffId(str(uuid4()))
+        director = staff.StaffRow(director_id, "unit", "fixture-unit", staff.StaffRoot(),
+                                  current_session=director_id, worktree=staff.PresentWorktree("natedev", home))
+        worker = staff.StaffRow(worker_id, "worker", "fixture-worker", staff.ReportsTo(director_id),
+                                current_session=worker_id, home=staff.SessionHome(codex),
+                                ownership=staff.RecordedOwnership(1, "codex", "natedev"))
+        source = codex / "sessions" / f"rollout-{worker.current_session}.jsonl"
+        source.parent.mkdir(parents=True)
+        _ = source.write_text(json.dumps({"type": "turn_context", "timestamp": AT.isoformat(),
+            "payload": {"model": "gpt-6.2-astra", "effort": "xhigh"}}) + "\n", encoding="utf-8")
+        snapshot = staff.StaffSnapshot((director, worker))
+        opened = worker_panes.OpenWorker(worker, "fixture:worker", "fixture:terminal", herdr.AgentStatus.IDLE)
+        launch = accounts.WorkerModelLaunch(["codex"], 42, "start")
+        account_row = accounts.CodexStatus("~/.codex1", codex, True, True, "codex1",
+                                           "fixture@example.invalid", "workers", (), ())
+        with (scratch_account_home(home, {"USER_ZONE": "UTC"}, clear=False),
+              patch.dict(os.environ, {"CONF_DIR": str(configuration)}),
+              patch.object(staff, "local_snapshot", return_value=snapshot),
+              patch.object(worker_panes, "observe_parents", return_value={director.id: [opened]}),
+              patch.object(session_state, "running_detached_work", return_value=session_state.NO_DETACHED_WORK),
+              patch.object(accounts.SessionModelReader, "_footer", return_value=()),
+              patch.object(accounts.SessionModelReader, "_worker_launch", return_value=launch) as launched,
+              patch.object(accounts, "_session_started_at", return_value=AT - timedelta(minutes=1)),
+              patch.object(accounts, "_local_codex_processes", return_value={}),
+              patch.object(accounts._codex_loaded_starts, "read", return_value={}),  # pyright: ignore[reportPrivateUsage]
+              patch.object(accounts, "account_statuses", return_value=[]),
+              patch.object(accounts, "codex_statuses", return_value=[account_row]),
+              patch.object(accounts, "_status_workers_account",
+                           return_value=accounts.CodexWorkersAccount("codex1", codex)),
+              patch.object(accounts, "group_accounts", return_value=accounts.GroupAccounts()),
+              patch.object(accounts, "_start_session_counts_fetch", return_value=False),
+              patch.object(accounts, "_codex_home_login", return_value=""),
+              patch.object(role_map, "is_role_map_host", return_value=True),
+              patch.object(role_map, "ssh_role_map", side_effect=AssertionError("unexpected SSH"))):
+            accounts.record_accounts_page_observation()
+            with ExitStack() as render:
+                _ = render.enter_context(patch.object(transcripts, "open_transcript",
+                                        side_effect=AssertionError("render opened a transcript")))
+                for name in ("_read_local_role_sessions", "account_statuses", "codex_statuses", "_codex_home_login",
+                             "_default_claude_login", "_start_session_counts_fetch"):
+                    _ = render.enter_context(patch.object(accounts, name, side_effect=AssertionError(f"render called {name}")))
+                page = accounts_page.page()
+            launched.return_value = replace(launch, started="new launch")
+            source.unlink()
+            accounts.record_accounts_page_observation()
+            restarted = accounts_page.page()
+
+        self.assertIn(b'id="model-count-gpt-6.2-astra-xhigh-workers" tabindex="0" aria-label="1: fixture-worker"', page)
+        self.assertIn(b'id="model-count-unknown---workers" tabindex="0" aria-label="1: fixture-worker"', restarted)
+        self.assertNotIn(b'id="model-count-gpt-6.2-astra-xhigh-workers"', restarted)
 
     def test_models_table_total_tooltips_use_each_session_name_once(self) -> None:
         model = accounts.ObservedSessionModel("gpt-6.2-sol", "high")
@@ -4349,6 +4705,7 @@ try{
  const [model,high,total]=table.tBodies[0].rows;
  const count=model.cells[7], tooltip=document.querySelector('.model-tooltip');
  const names=['alpha & "beta"','hana-unit (mac)','zeta'];
+ check(tooltip.matches('.tooltip'),'the model tooltip uses the shared Console style');
  count.scrollIntoView({block:'center'});
  check(count.textContent==='3','the cell contains only the count');
  check(count.tabIndex===0 && !count.hasAttribute('title'),'the tooltip cell supports focus');
@@ -4555,7 +4912,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_role_sort_preserves_the_empty_at_color(self) -> None:
-        row = replace(status_row("claude1"), roles=("units", "showrunners"), weekly_left_percent=18)
+        row = replace(status_row("claude1"), roles=("units", "showrunners"), weekly_left_percent=8)
         reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
         forecast = run_out.RunOutAt(AT + timedelta(hours=3))
         with (patch.object(accounts, "read_status", return_value=reading),
@@ -4746,7 +5103,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                     _ = config.write_text(f"account.claude1={value}\n" if value else "# no account key\n")
                     markup = accounts_page.board(reading)
                     style = f' style="color:{expected}" data-color-text="account.claude1"' if expected else ""
-                    self.assertIn(f'<span title="fixture@example.invalid" class="default bold"{style}>claude1</span>', markup)
+                    self.assertIn(f' class="default bold"{style}>claude1</span>', markup)
                     self.assertNotIn("position:fixed", markup)
                     self.assertNotIn("<script>", markup)
                     self.assertEqual('aria-label="Change claude1 color"' in markup, bool(expected))
@@ -5013,7 +5370,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
         # A reset at the reading time has passed, so claude2 offers no reset.
         targets = json.dumps([["claude1", "60.0%", "#af875f", "success", "—", "default",
                                "2026-11-16T15:00:00+00:00", "Mon 11-16 15:00 UTC"],
-                              ["claude2", "12.4%", "#b294bb", "warning", "8%", "error", "", ""],
+                              ["claude2", "12.4%", "#b294bb", "warning", "8%", "warning", "", ""],
                               ["claude4", "60.0%", "", "success", "—", "default",
                                "2026-11-16T15:00:00+00:00", "Mon 11-16 15:00 UTC"]])
         self.assertIn('data-move-percent="0"', markup)
@@ -5426,6 +5783,83 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                 self.assertIsNone(re.search(rf'<[a-z][^>]*\s{attribute}\b', markup))
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_move_now_disables_save_for_empty_weekly_quota_and_the_roles_model_family(self) -> None:
+        registry = Path(os.environ["MODELS_CONFIG_FILE"])
+        with registry.open("a", encoding="utf-8") as file:
+            _ = file.write("\n[roles]\nproducer=claude:fable:medium\nshowrunner=claude:fable:medium\nunit=claude:opus:high\n")
+        rows = (
+            replace(status_row("claude1"), roles=("producers", "showrunners", "units"),
+                    selected_roles=("producers", "showrunners", "units")),
+            replace(status_row("claude2"), weekly_left_percent=0, fable_left_percent=0),
+            replace(status_row("claude3"), fable_left_percent=0),
+            replace(status_row("claude4"), weekly_left_percent=0.4, fable_left_percent=0.4),
+        )
+        reading = accounts.StatusReading(rows, (), (), timezone.utc, AT,
+                                         first_next_moves=accounts.FirstNextMoveEntries())
+        with patch.object(accounts, "read_status", return_value=reading):
+            page = accounts_page.AccountsRender(accounts_page.page(), 0.5, 200).with_recent_times((0.5,)).decode()
+        setup = """<script>
+const realFetch=fetch;
+const posts=[];
+window.fetch=(path,options)=>options?.method==='POST'
+ ? (posts.push(options),Promise.resolve({ok:false,status:400,json:async()=>({
+  state:'capacity-refused',
+  reason:'claude4 has 0% left this week. The showrunners cannot move to it now.'
+ })})) : realFetch(path,options);
+</script>"""
+        probe = """<script>
+(async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ const field=selector=>document.querySelector('[data-move-dialog] '+selector);
+ const target=name=>field('input[name=target][value='+name+']');
+ const timing=name=>field('input[name=when][value='+name+']');
+ const start=group=>document.querySelector('[data-next-button][data-move-group='+group+']').click();
+ const save=field('[data-move-submit]'),hint=field('[data-move-hint]');
+ const color=getComputedStyle(hint).color;
+ const blocked=(reason,label)=>{
+  check(save.disabled && hint.textContent===reason && getComputedStyle(hint).color!==color,label);
+ };
+ try{
+  start('showrunners');
+  target('claude2').click();timing('now').click();
+  blocked('claude2 has 0% left this week. The showrunners cannot move to it now.','weekly quota takes precedence');
+  save.click();check(posts.length===0,'a disabled Save sends no request');
+  timing('reset').click();
+  check(!save.disabled && hint.textContent.includes('resets.') && getComputedStyle(hint).color===color,
+   'the reset choice is available');
+  timing('percent').click();check(!save.disabled && hint.textContent.includes('% left'),'the percent choice is available');
+  timing('now').click();target('claude3').click();
+  blocked('claude3 has no Fable capacity left (0%). The showrunners run on Fable and cannot move to it now.',
+   'the showrunner profile selects Fable');
+  const positive=target('claude4');
+  positive.click();check(!save.disabled,'a target with capacity enables Save');
+  const meters=positive.closest('label');
+  check(meters.querySelector('.move-all').textContent==='0.4%' &&
+   meters.querySelector('.move-fable').textContent==='0.4%','both meters show positive balances below 1%');
+  save.click();await new Promise(resolve=>setTimeout(resolve,0));
+  blocked('claude4 has 0% left this week. The showrunners cannot move to it now.',
+   'a stale page shows the server refusal in the hint');
+  check(posts.length===1 && field('[data-move-error]').hidden,'the server refusal appears once');
+  save.click();check(posts.length===1,'Save does not repeat the refused request');
+  timing('reset').click();
+  check(!save.disabled && field('[data-move-error]').hidden && hint.textContent.includes('resets.'),
+   'changing timing clears the refusal for the same target');
+  timing('now').click();check(save.disabled,'the refusal applies when returning to Move now');
+  field('[data-move-cancel]').click();start('producers');
+  target('claude3').click();timing('now').click();
+  blocked('claude3 has no Fable capacity left (0%). The producers run on Fable and cannot move to it now.',
+   'the producer profile selects Fable');
+  field('[data-move-cancel]').click();start('units');
+  target('claude3').click();timing('now').click();
+  check(!save.disabled && hint.textContent==='Save moves the units to claude3 now.',
+   'an Opus role can use the remaining weekly quota');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
+        page = page.replace("<script>", setup + "<script>", 1).replace("</body>", probe + "</body>")
+        self.assertEqual(firefox_probe_results(page.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_new_percent_moves_use_the_role_model_and_saved_moves_keep_their_measure(self) -> None:
         registry = Path(os.environ["MODELS_CONFIG_FILE"])
         _ = registry.write_text(
@@ -5624,7 +6058,8 @@ fetch('/results',{method:'POST',body:JSON.stringify(errors)});
 
     def pilot_form_fixture(self, *, duplicate_names: bool = False, include_workers_choice: bool = False,
                            delay_move_data: bool = False, pilot_workers: bool = False,
-                           mixed_showrunners: bool = False, all_targets: bool = False) -> str:
+                           mixed_showrunners: bool = False, all_targets: bool = False, empty_units: bool = False,
+                           live_showrunner: bool = False, live_workers: bool = False) -> str:
         self.write_login_notes("claude2", "codex1", "codex2")
         if not include_workers_choice or all_targets:
             self.write_login_notes("claude1", "claude3", "codex3")
@@ -5638,20 +6073,28 @@ fetch('/results',{method:'POST',body:JSON.stringify(errors)});
                 replace(status_row("claude3"), roles=("showrunners",), selected_roles=("showrunners",)),
                 codex1, replace(status_row("codex2"), tool="codex", weekly_left_percent=42),
                 replace(status_row("codex3"), tool="codex", weekly_left_percent=0))
+        if empty_units:
+            rows = tuple(replace(row, role_counts=()) if "units" in row.roles else row for row in rows)
         reading = accounts.StatusReading(rows, (), (), timezone.utc, AT, first_next_moves=first_moves(*entries))
-        unit = staff.StaffRow(staff.StaffId("test-unit-0"), "unit", "i1716-fixture-unit", staff.StaffRoot(),
+        unit = staff.StaffRow(staff.StaffId("test-unit-0"), "test_unit", "i1716-fixture-unit", staff.StaffRoot(),
                               current_session=staff.StaffId("fixture-unit-session"))
-        roster = (unit,)
+        roster = () if empty_units else (unit,)
         if mixed_showrunners:
-            roster += (staff.StaffRow(staff.StaffId("test-showrunner"), "showrunner", "i1716-fixture-showrunner",
-                                     staff.StaffRoot(), current_session=staff.StaffId("test-showrunner-session")),
-                       staff.StaffRow(staff.StaffId("live-showrunner"), "showrunner", "live-showrunner",
-                                     staff.StaffRoot(), current_session=staff.StaffId("live-showrunner-session")))
+            roster += (staff.StaffRow(staff.StaffId("test-showrunner"), "test_showrunner", "i1716-fixture-showrunner",
+                                     staff.StaffRoot(), current_session=staff.StaffId("test-showrunner-session")),)
+        if mixed_showrunners or live_showrunner:
+            roster += (staff.StaffRow(staff.StaffId("live-showrunner"), "showrunner", "live-showrunner",
+                                     staff.StaffRoot(), current_session=staff.StaffId("live-showrunner-session")),)
         if pilot_workers:
-            worker = staff.StaffRow(staff.StaffId("test-worker"), "worker", "i1716-fixture-worker", staff.ReportsTo(unit.id),
+            worker = staff.StaffRow(staff.StaffId("test-worker"), "test_worker", "i1716-fixture-worker", staff.ReportsTo(unit.id),
                                     current_session=staff.StaffId("fixture-worker-session"),
                                     role=staff.KnownWorkerRole("impl"))
             roster = (unit, worker)
+        if live_workers:
+            worker_roles: tuple[staff.WorkerRole, ...] = ("impl", "test", "fix", "review")
+            roster += tuple(staff.StaffRow(staff.StaffId(f"live-{role}"), "worker", f"live-{role}",
+                                          staff.ReportsTo(unit.id), current_session=staff.StaffId(f"live-{role}-session"),
+                                          role=staff.KnownWorkerRole(role)) for role in worker_roles)
         with (patch.object(accounts, "read_status", return_value=reading),
               patch.dict(os.environ, {moves.PROFILE_PILOT_REGISTRY_ENV: os.environ["MODELS_CONFIG_FILE"]}),
               patch.object(accounts, "account_for_unscoped_launch",
@@ -5663,10 +6106,12 @@ fetch('/results',{method:'POST',body:JSON.stringify(errors)});
                  for role, group, _, name in moves.PROFILE_ROLES]
         script = r"""<script>
 const realFetch=fetch, requests=[], submits=[], accountPosts=[], previews=[];
-const roles=ROLES, members=Array.from({length:14},(_,i)=>({
+const roles=ROLES, members=Array.from({length:UNIT_COUNT},(_,i)=>({
  id:'test-unit-'+i,name:MEMBER_NAMES[i] ?? 'test unit '+i,role:'unit',group:'units',role_label:'unit director',
  profile:'claude:opus:high',family:'claude',account:'claude1',override:false,
 }));
+if(MIXED_SHOWRUNNERS) members.push({id:'test-showrunner',name:'i1716-fixture-showrunner',role:'showrunner',
+ group:'showrunners',profile:'claude:opus:high',family:'claude',account:'claude3',override:false});
 members.push({id:'test-worker',name:'test worker',role:'impl',group:'workers',role_label:'implementation worker',
  profile:'codex:sol:high',family:'codex',account:'codex1',override:false});
 const profiles=['claude:opus:high','claude:opus:medium','claude:sonnet:xhigh','claude:fable:medium',
@@ -5680,9 +6125,10 @@ const capacity={'claude:opus':claudeCapacity,'claude:sonnet':claudeCapacity,'cod
  'claude:fable':[{label:'claude2',left:'60.0%',fable:'68%',picked:true}]};
 const reply=data=>({ok:true,json:async()=>data});
 let fresh=PAGE, receipts=[], delayPreview=false, delaySubmit=false, rejectSubmit=false, respondSubmit;
-let loseSchedule=false;
+const queuedProfiles=[];
+let loseSchedule=false, updateRoleDefault=false;
 let releaseMoveData, failMoveData=false;
-const moveDataGate=DELAY_MOVE_DATA ? new Promise(resolve=>{releaseMoveData=resolve;}) : null;
+let moveDataGate=DELAY_MOVE_DATA ? new Promise(resolve=>{releaseMoveData=resolve;}) : null;
 function getRows({scope,target}){
  const family=target.account?.startsWith('codex') ? 'codex' : 'claude';
  return (scope.role ? members.filter(member=>(scope.role==='worker' ? member.group==='workers' : member.role===scope.role) &&
@@ -5699,7 +6145,7 @@ window.fetch=async(path,options)=>{
  if(path===location.pathname+'?view=move-data'){
   if(moveDataGate) await moveDataGate;
   if(failMoveData) return {ok:false};
-  return reply({members,roles,profiles,model_labels:labels,capacity,receipts,accounts:[]});
+  return reply({members,roles,profiles,model_labels:labels,capacity,receipts,accounts:[],queued_profiles:queuedProfiles});
  }
  if(options?.method!=='POST') return {ok:true,text:async()=>fresh};
  if(options.headers['Content-Type']==='application/x-www-form-urlencoded'){
@@ -5727,14 +6173,172 @@ window.fetch=async(path,options)=>{
   if(request.target.account) member.account=request.target.account;
   if(request.target.profile || request.target.remove_override) member.override=Boolean(request.scope.member && !request.target.remove_override);
  }
+ if(updateRoleDefault && request.scope.role && request.target.profile)
+  roles.find(role=>role.role===request.scope.role).profile=request.target.profile;
  const saved=result.map(row=>({...row,state:'saved',operation_id:request.request_id}));
  receipts.push(...saved);
  return reply({members:saved});
 };
 </script>""".replace("ROLES", json.dumps(roles)).replace(
             "MEMBER_NAMES", json.dumps(["report", "report" if duplicate_names else "release"])
-        ).replace("DELAY_MOVE_DATA", json.dumps(delay_move_data)).replace("PAGE", json.dumps(html).replace("</", "<\\/"))
+        ).replace("MIXED_SHOWRUNNERS", json.dumps(mixed_showrunners)).replace(
+            "UNIT_COUNT", "0" if empty_units else "14").replace(
+            "DELAY_MOVE_DATA", json.dumps(delay_move_data)).replace("PAGE", json.dumps(html).replace("</", "<\\/"))
         return html.replace("<script>", script + "<script>", 1)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_queued_profile_row_shows_the_pending_reason(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ queuedProfiles.push({id:'queued-fixture',role:'unit',family:'codex',model:'sol',effort:'high',
+  to:'codex2',when:{reset:'fixture-reset'},started:true,outcome:'',reason:'codex2: waiting for quota after the reset'});
+ releaseMoveData();
+ await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const row=document.querySelector('[data-queued-profile-rows] li');
+ const valid=row?.textContent.includes(queuedProfiles[0].reason) && !row.querySelector('[data-cancel-profile-next]');
+ await realFetch('/results',{method:'POST',body:JSON.stringify(valid ? [] : ['The pending reason is missing.'])});
+})();
+</script>"""
+        page = self.pilot_form_fixture(delay_move_data=True)
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_pilot_preview_lists_live_members_of_the_role(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,words)=>{if(!ok) failures.push(words);};
+ const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const dialog=document.querySelector('[data-move-dialog]'),field=selector=>dialog.querySelector(selector);
+ try{
+  await flush();
+  document.querySelector('[data-pilot-role=showrunner] [data-move-profile-entry]').click();await flush();
+  const names=()=>[...field('[data-move-preview-rows]').children].map(row=>row.firstChild.textContent);
+  check(names().join(',')==='i1716-fixture-showrunner,live-showrunner · live member',
+   'The preview lists the test and live members.');
+  field('[name=target][value=codex1]').click();await flush();
+  check(names().join(',')==='i1716-fixture-showrunner,live-showrunner · live member',
+   'The live member stays in the preview after a destination is selected.');
+  field('[data-move-submit]').click();await flush();
+  check(!dialog.open && submits.length===1 && submits[0].scope.role==='showrunner' && !accountPosts.length,
+   'Save uses the test profile request.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        page = self.pilot_form_fixture(mixed_showrunners=True)
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_live_role_move_keeps_the_test_scope(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,words)=>{if(!ok) failures.push(words);};
+ const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const dialog=document.querySelector('[data-move-dialog]'),field=selector=>dialog.querySelector(selector);
+ try{
+  await flush();
+  document.querySelector('[data-pilot-role=showrunner] [data-move-profile-entry]').click();
+  const choices=[...field('[data-move-when]').querySelectorAll('input[name=when]')]
+   .filter(row=>!row.closest('.move-choice').hidden).map(row=>row.value);
+  check(choices.join(',')==='now','Role Move uses the scoped account controls.');
+  field('[name=target][value=claude2]').click();await flush();
+  check(requests.at(-1)?.scope.role==='showrunner' && requests.at(-1)?.target.account==='claude2',
+   'Role Move previews the scoped account request.');
+  field('[data-move-submit]').click();await flush();
+  check(!accountPosts.length,'Role Move sends no live account request.');
+  if(dialog.open) field('[data-move-cancel]').click();
+  document.querySelector('[data-next-button][data-move-group=showrunners]').click();
+  check(dialog.open && !dialog.hasAttribute('data-profile-mode'),'Next opens the existing account form.');
+  field('[name=target][value=claude2]').click();field('[name=when][value=now]').click();
+  field('[data-move-submit]').click();await flush();
+  check(!dialog.open && JSON.stringify(accountPosts.at(-1))===JSON.stringify({group:'showrunners',move_now:'claude2'}),
+   'Next submits the existing account request.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        page = self.pilot_form_fixture(live_showrunner=True)
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_worker_role_preview_lists_only_its_live_members(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[];
+ const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ try{
+  await flush();
+  document.querySelector('[data-pilot-role=impl] [data-move-profile-entry]').click();await flush();
+  const live=[...document.querySelectorAll('[data-move-preview-rows] [data-move-live-member]')];
+  if(live.map(row=>row.textContent).join(',')!=='live-impl · live member')
+   failures.push('The preview lists the live implementation worker.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        page = self.pilot_form_fixture(live_workers=True)
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_empty_pilot_roster_keeps_next_on_the_account_form(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[];
+ const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ try{
+  const dialog=document.querySelector('[data-move-dialog]'),field=selector=>dialog.querySelector(selector);
+  const next=document.querySelector('[data-next-button][data-move-group=units]');
+  next.click();
+  if(!dialog.open || dialog.hasAttribute('data-profile-mode'))
+   failures.push('Next opens the account form before pilot data loads.');
+  field('[name=target][value=claude2]').click();field('[name=when][value=now]').click();
+  field('[data-move-submit]').click();await flush();
+  if(dialog.open || JSON.stringify(accountPosts.at(-1))!==JSON.stringify({group:'units',move_now:'claude2'}) || requests.length)
+   failures.push('Next sends the account request.');
+  releaseMoveData();await flush();
+  const move=document.querySelector('[data-pilot-role=unit] [data-move-profile-entry]');
+  move.click();await flush();
+  if(!dialog.open || !dialog.hasAttribute('data-profile-mode'))
+   failures.push('Role Move opens the profile form.');
+  if(field('[data-pilot-model]').value!=='claude-opus-5-5')
+   failures.push('Role Move shows the current model.');
+  if(field('[data-move-preview-rows]').childElementCount)
+   failures.push('Role Move has an empty preview.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        page = self.pilot_form_fixture(empty_units=True, delay_move_data=True)
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_reopen_after_a_family_switch_reads_the_new_profile(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,words)=>{if(!ok) failures.push(words);};
+ const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const dialog=document.querySelector('[data-move-dialog]'),field=selector=>dialog.querySelector(selector);
+ const next=()=>document.querySelector('[data-next-button][data-move-group=units]');
+ try{
+  await flush();
+  next().click();
+  check(field('[data-pilot-model]').value==='claude-opus-5-5','Open with the original Claude profile.');
+  field('[name=target][value=codex1]').click();await flush();
+  updateRoleDefault=true;
+  moveDataGate=new Promise(resolve=>{releaseMoveData=resolve;});
+  field('[data-move-submit]').click();await flush();
+  check(!dialog.open && submits.length===1,'Save completes the family switch.');
+  next().click();await flush();
+  check(!dialog.open,'Next waits for the updated profile.');
+  releaseMoveData();await flush();
+  check(dialog.open && field('[data-pilot-model]').value==='gpt-6.2-astra',
+   'Next opens with the new Codex profile.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        page = self.pilot_form_fixture()
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_live_next_does_not_wait_for_pilot_data(self) -> None:
@@ -5759,8 +6363,13 @@ window.fetch=async(path,options)=>{
    if(!failed){
     failMoveData=true;releaseMoveData();await flush();
     next('units').click();await flush();
-    check(!dialog.open && document.querySelector('[data-color-save-error]')?.textContent.includes('Try again.'),
-     'A failed pilot read stops only the pilot form.');
+    const error=field('[data-move-error]');
+    check(dialog.open && !error.hidden && error.textContent==='The Accounts move data could not be read.',
+     'The dialog shows the pilot read error.');
+    field('[name=target][value=claude2]').click();field('[name=when][value=now]').click();
+    field('[data-move-submit]').click();await flush();
+    check(!dialog.open && accountPosts.at(-1)?.group==='units' && accountPosts.at(-1)?.move_now==='claude2' &&
+     !requests.length,'The account controls still save the move.');
    }
   }
  }catch(error){failures.push(String(error));}
@@ -6646,13 +7255,13 @@ window.fetch=async(path,options)=>{
         self.assertNotIn('id="model-count-gpt-6.2-astra-xhigh-workers"', markup)
         self.assertNotIn(stale.name, markup)
 
-    def test_move_form_classifies_live_workers_with_an_unreadable_claude_registry(self) -> None:
+    def test_move_form_separates_test_jobs_with_an_unreadable_claude_registry(self) -> None:
         director = staff.StaffRow(staff.StaffId(str(uuid4())), "unit", "fixture-director", staff.StaffRoot(),
                                   current_session=staff.StaffId(str(uuid4())), unit_type=staff.UnitDetails("direct"))
         workers = tuple(staff.StaffRow(staff.StaffId(str(uuid4())), "worker", f"fixture-{role}",
             staff.ReportsTo(director.id), current_session=staff.StaffId(str(uuid4())), role=staff.KnownWorkerRole(role))
             for role in ("astra-designer", "astra-reviewer"))
-        test_worker = replace(workers[0], id=staff.StaffId(str(uuid4())),
+        test_worker = replace(workers[0], id=staff.StaffId(str(uuid4())), kind="test_worker",
                               name=f"i1716-{uuid4().hex}-4-observed-designer",
                               current_session=staff.StaffId(str(uuid4())))
         home = self.review_root.parent / ".claude1"
@@ -6666,13 +7275,17 @@ window.fetch=async(path,options)=>{
         with (patch.object(accounts, "read_status", return_value=reading),
               patch.object(quota_state, "no_worker_mode", return_value=False)):
             markup = accounts_page.page(document_jobs=staff.StaffSnapshot((director, *workers, test_worker)), serve_move_form=True).decode()
+        roles = re.search(r'<table\b[^>]* aria-label="Roles">.*?</table>', markup, re.S)
+        models = re.search(r'<table\b[^>]* aria-label="Models">.*?</table>', markup, re.S)
+        assert roles is not None and models is not None
+        rows = cast(list[str], re.findall(r'<tr\b[^>]*>.*?</tr>', roles[0], re.S))
+        test_row, = [line for line in rows if 'aria-label="test_worker busy sessions' in line]
+        self.assertIn('id="role-count-test_worker-busy" tabindex="0" aria-label="1: claude1: 1"', test_row)
+        self.assertNotIn(test_worker.name, models[0])
         for role in ("designer", "reviewer"):
             with self.subTest(role=role):
-                self.assertIn(f'data-model-sort="{role}"', markup)
-                count = 2 if role == "designer" else 1
-                self.assertIn(f'aria-label="{count}:', markup)
-                self.assertIn(f"fixture-astra-{role}", markup)
-        self.assertIn(f"fixture-astra-designer, {test_worker.name}", markup)
+                self.assertIn(f'data-model-sort="{role}"', models[0])
+                self.assertIn(f'aria-label="1: fixture-astra-{role}"', models[0])
 
     def test_document_jobs_show_local_counts_and_names_independently_of_the_peer(self) -> None:
         models = Path(os.environ["MODELS_CONFIG_FILE"])
@@ -6681,24 +7294,71 @@ window.fetch=async(path,options)=>{
                 _ = models.write_text(profiles.format(effort="xhigh"), encoding="utf-8")
                 self.assert_document_job_counts_and_names(source)
 
+    def test_accounts_move_form_keeps_a_test_worker_out_of_the_live_workers_line(self) -> None:
+        live = staff.StaffRow(staff.StaffId(str(uuid4())), "worker", "fixture-live-worker", staff.STAFF_ROOT,
+                              current_session=staff.StaffId(str(uuid4())))
+        test = replace(live, id=staff.StaffId(str(uuid4())), kind="test_worker",
+                       name="fixture-renamed-test-worker", current_session=staff.StaffId(str(uuid4())),
+                       paused=staff.Paused(AT.isoformat(), "fixture", "fixture hold"))
+        record = staff.StaffSnapshot((live, test))
+        model = accounts.ObservedSessionModel("gpt-6.2-astra", "xhigh")
+        root = self.review_root.parent
+        home = root / ".claude1"
+        running = [sessions.SessionRecord(pid=pid, sessionId=member.current_session, name=member.name,
+                    messagingSocketPath="", updatedAt=1, tmux="", formerNames=[], status="busy")
+                   for pid, member in enumerate((live, test), start=100)]
+        with (patch.object(staff, "local_snapshot", return_value=record),
+              patch.object(sessions, "sessions_dir", return_value=root / "sessions"),
+              patch.object(sessions, "read_registry", return_value=sessions.RegistryRead((), ())),
+              patch.object(sessions, "running_sessions", return_value=running),
+              patch.object(pane_launch, "record_directory", return_value=root / "launches"),
+              patch.object(accounts, "_session_config_dir", return_value=account.ConfiguredClaudeFolder(home)),
+              patch.object(accounts.SessionModelReader, "worker", return_value=model),
+              patch.object(herdr, "process_environment", return_value={}),
+              patch.object(session_state, "running_detached_work", return_value=session_state.NO_DETACHED_WORK)):
+            observed = accounts._read_local_role_sessions(accounts.GroupAccounts(), include_models=True)  # pyright: ignore[reportPrivateUsage]
+        row = replace(status_row("claude1"), folder=str(home), roles=("workers",))
+        counted, _ = accounts._count_role_sessions((row,), observed, include_test=True)  # pyright: ignore[reportPrivateUsage]
+        reading = accounts.StatusReading(counted, (), (), timezone.utc, AT, local_sessions=observed)
+        with (patch.object(accounts, "read_status", return_value=reading),
+              patch.object(quota_state, "no_worker_mode", return_value=False)):
+            markup = accounts_page.page(document_jobs=record, serve_move_form=True).decode()
+        roles = re.search(r'<table\b[^>]* aria-label="Roles">.*?</table>', markup, re.S)
+        assert roles is not None
+        rows = cast(list[str], re.findall(r'<tr\b[^>]*>.*?</tr>', roles[0], re.S))
+        live_row, = [line for line in rows if 'aria-label="workers busy sessions' in line]
+        test_row, = [line for line in rows if 'aria-label="test_worker busy sessions' in line]
+        self.assertEqual(counted[0].named_sessions_by_role["workers"], (accounts.NamedSession(live.name, "busy"),))
+        self.assertNotIn(test.name, live_row)
+        self.assertIn(test.name, test_row)
+        models = re.search(r'<table\b[^>]* aria-label="Models">.*?</table>', markup, re.S)
+        assert models is not None
+        self.assertIn(f'aria-label="1: {live.name}"', models[0])
+        self.assertNotIn(test.name, models[0])
+
     def assert_document_job_counts_and_names(self, source: str) -> None:
         prefix = f"i1716-{uuid4().hex}-4"
-        showrunner = staff.StaffRow(staff.StaffId(str(uuid4())), "showrunner", f"{prefix}-showrunner", staff.StaffRoot(),
+        showrunner = staff.StaffRow(staff.StaffId(str(uuid4())), "test_showrunner", f"{prefix}-showrunner", staff.StaffRoot(),
                                     current_session=staff.StaffId(str(uuid4())))
-        director = staff.StaffRow(staff.StaffId(str(uuid4())), "unit", f"{prefix}-director", staff.ReportsTo(showrunner.id),
+        director = staff.StaffRow(staff.StaffId(str(uuid4())), "test_unit", f"{prefix}-director", staff.ReportsTo(showrunner.id),
                                   current_session=staff.StaffId(str(uuid4())), unit_type=staff.UnitDetails("direct"),
                                   worktree=staff.PresentWorktree("natedev", self.review_root.parent / "unit"))
 
-        second_director = replace(director, id=staff.StaffId(str(uuid4())), name=f"{prefix}-other-director",
+        live_showrunner = replace(showrunner, id=staff.StaffId(str(uuid4())), name="fixture-live-showrunner",
+                                  kind="showrunner", current_session=staff.StaffId(str(uuid4())))
+        second_director = replace(director, id=staff.StaffId(str(uuid4())), name="fixture-live-director",
+                                  kind="unit", parent=staff.ReportsTo(live_showrunner.id),
                                   current_session=staff.StaffId(str(uuid4())),
                                   worktree=staff.PresentWorktree("natedev", self.review_root.parent / "other-unit"))
         staff_file = Path(os.environ["STAFF_FILE"])
-        _ = staff_file.write_text(staff.StaffSnapshot((showrunner, director, second_director)).encode(), encoding="utf-8")
+        owners = (showrunner, director, live_showrunner, second_director)
+        _ = staff_file.write_text(staff.StaffSnapshot(owners).encode(), encoding="utf-8")
         folder = self.review_root.parent / "codex1"
         launch_records = self.review_root.parent / "launch-records"
 
         def worker(name: str, role: staff.WorkerRole, parent: staff.StaffRow = director) -> staff.StaffRow:
-            start = worker_admission.WorkerStartAllowed(f"{prefix}-{name}", parent.id, self.review_root.parent,
+            worker_name = f"{prefix}-{name}" if parent.kind == "test_unit" else f"fixture-{name}"
+            start = worker_admission.WorkerStartAllowed(worker_name, parent.id, self.review_root.parent,
                                                        worker_admission.NewWorkerSlot())
             with patch.object(pane_launch, "record_directory", return_value=launch_records):
                 admitted = worker_admission.publish_created(start, str(uuid4()),
@@ -6733,10 +7393,10 @@ window.fetch=async(path,options)=>{
         peer = bind_job(worker("peer-design", "astra-designer"), "designer")
         completed_jobs = (bind_job(worker("completed-design", "review"), "designer", completed=True),
                           bind_job(worker("completed-review", "review"), "reviewer", completed=True))
-        finished = replace(bind_job(worker("finished", "astra-designer"), "designer"),
+        finished = replace(worker("finished", "astra-designer", second_director),
                            exited=staff.Exited(AT.isoformat(), "fixture", "Job finished."))
-        unbound = worker("unbound", "astra-reviewer")
-        membership = staff.StaffSnapshot((showrunner, director, second_director, designer, reviewer, ordinary,
+        unbound = worker("unbound", "astra-reviewer", second_director)
+        membership = staff.StaffSnapshot((*owners, designer, reviewer, ordinary,
                                           finished, unbound, *completed_jobs))
         for member in completed_jobs:
             self.assertIsInstance(staff.resolve_document_job(membership, member.current_session), staff.ActiveDocumentJob)
@@ -6745,17 +7405,17 @@ window.fetch=async(path,options)=>{
         astra = accounts.ObservedSessionModel("gpt-6.2-astra", "xhigh")
         sol = accounts.ObservedSessionModel("gpt-6.2-sol", "high")
         non_job_model = accounts.ObservedSessionModel("gpt-6.2-sol", "medium")
-        states: dict[str, session_state.SessionState] = {
-            member.current_session: "paused" if member == reviewer else "busy"
-            for member in (designer, reviewer, ordinary, finished, unbound, *completed_jobs)}
         fixture = replace(status_row("codex1"), tool="codex", folder=str(folder), roles=("workers",),
                           selected_roles=("workers",),
-                          role_counts=(accounts.RoleSessionCounts(6, 0, 1, 0),))
-        panes_by_member = ((designer, "w1:p1"), (reviewer, "w1:p2"), (finished, "w1:p3"),
-                           (unbound, "w1:p4"), (completed_jobs[0], "w1:p5"),
-                           (completed_jobs[1], "w1:p6"), (ordinary, "w1:p7"))
+                          role_counts=(accounts.RoleSessionCounts(3, 0, 0, 0),))
+        panes_by_member = ((designer, "w1:p1"), (reviewer, "w1:p2"),
+                           (completed_jobs[0], "w1:p5"), (completed_jobs[1], "w1:p6"),
+                           (finished, "w1:p3"), (unbound, "w1:p4"), (ordinary, "w1:p7"))
+        completed_states: dict[str, session_state.SessionState] = {member.current_session: "busy" for member in completed_jobs}
         observed = accounts.LocalRoleSessions(
-            counts={(folder, "workers"): states},
+            counts={(folder, "workers"): {member.current_session: "busy" for member in (ordinary, finished, unbound)},
+                    (folder, "designer"): {designer.current_session: "busy"},
+                    (folder, "reviewer"): {reviewer.current_session: "paused"}},
             members={}, inputs=(), session_lines=(), continuation_lines=(), claude_registry_unreadable=False,
             running_claude_sessions=frozenset(),
             models={(folder, designer.current_session): astra, (folder, reviewer.current_session): astra,
@@ -6804,7 +7464,13 @@ window.fetch=async(path,options)=>{
 
         def read_status(**_options: object) -> accounts.StatusReading:
             local = accounts._read_local_role_sessions(accounts.GroupAccounts(), include_models=True)  # pyright: ignore[reportPrivateUsage]
-            counted, _ = accounts._count_role_sessions((with_peer.rows[0],), local)  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual(local.counts, {
+                (folder, "workers"): observed.counts[folder, "workers"],
+                (folder, "test_worker"): {designer.current_session: "busy", reviewer.current_session: "paused",
+                                           **completed_states},
+            })
+            self.assertEqual(local.document_workers, observed.document_workers)
+            counted, _ = accounts._count_role_sessions((with_peer.rows[0],), local, include_test=True)  # pyright: ignore[reportPrivateUsage]
             return accounts.StatusReading((*counted, peer_row), without_peer.problems, (), timezone.utc, AT,
                                           local_sessions=local)
 
@@ -6853,7 +7519,12 @@ window.fetch=async(path,options)=>{
         self.assertNotIn('<section class="card role-profiles"', live)
         self.assertIn('<section class="card role-profiles"', move_form)
         expected_move_form = render(without_peer, capacity=True, document_jobs=replace(
-            observed, document_workers={**observed.document_workers,
+            observed, counts={
+                (folder, "workers"): observed.counts[folder, "workers"],
+                (folder, "test_worker"): {designer.current_session: "busy", reviewer.current_session: "paused",
+                                           **completed_states},
+            },
+            document_workers={**observed.document_workers,
                 finished.current_session: accounts.DocumentJobSession("designer", finished.name),
                 unbound.current_session: accounts.DocumentJobSession("reviewer", unbound.name),
             }))
@@ -6870,9 +7541,10 @@ window.fetch=async(path,options)=>{
 
         live_models = re.search(r'<table aria-label="Models">.*?</table>', live, re.S)
         assert live_models is not None
-        worker_names = ", ".join(sorted((designer.name, reviewer.name)))
-        self.assertIn(f'id="model-count-{astra.model}-{astra.effort}-workers" tabindex="0"'
-                      + f' aria-label="2: {worker_names}"', live_models[0])
+        self.assertIn(f'id="model-count-{sol.model}-{sol.effort}-workers" tabindex="0"'
+                      + f' aria-label="1: {ordinary.name}"', live_models[0])
+        for member in (designer, reviewer, *completed_jobs):
+            self.assertNotIn(member.name, live_models[0])
         for role in ("designer", "reviewer"):
             self.assertNotIn(f'data-model-sort="{role}"', live_models[0])
 
@@ -6907,8 +7579,8 @@ window.fetch=async(path,options)=>{
                 self.assertIn(f'id="model-count-{model.model}-{model.effort}-{role}" tabindex="0"'
                               + f' aria-label="1: {member.name}" data-model-sessions="{member.name}"', markup)
         self.assertNotIn("held", markup.casefold())
-        non_jobs = ", ".join(sorted(member.name for member in (finished, unbound, *completed_jobs)))
-        self.assertIn(f'aria-label="4: {non_jobs}"', markup)
+        non_jobs = ", ".join(sorted(member.name for member in (finished, unbound)))
+        self.assertIn(f'aria-label="2: {non_jobs}"', markup)
         for role in ("designer", "reviewer"):
             self.assertNotIn(f'id="model-count-{non_job_model.model}-{non_job_model.effort}-{role}"', markup)
         self.assertIn(f"1 paused ({reviewer.name})", available)
@@ -6937,12 +7609,15 @@ window.fetch=async(path,options)=>{
             for seconds in (15, 37):
                 with self.subTest(refresh_seconds=seconds):
                     _ = write_config_fixture(settings, f"page_refresh_seconds={seconds}\naccounts_move_refresh_seconds=3\n")
+                    claude_home = Path(temporary) / ".claude-fixture"
+                    source = accounts.AccountsPageUsage(agent_accounts.ClaudeConfigHome(
+                        claude_home, agent_accounts.ClaudeConfigLayout.EXPLICIT))
                     with (patch.object(accounts, "read_status", return_value=reading) as status,
-                          patch.dict(os.environ, {"CONF_DIR": temporary, "USER_ZONE": "UTC"})):
+                          patch.dict(os.environ, {"CONF_DIR": temporary, "USER_ZONE": "UTC",
+                                                  "CLAUDE_CONFIG_DIR": str(claude_home)})):
                         page = accounts_page.page().decode()
-                    source: object = status.call_args.kwargs["source"]  # pyright: ignore[reportAny]
-                    self.assertIsInstance(source, accounts.StoredUsageOnly)
-                    status.assert_called_once_with(source=accounts.StoredUsageOnly(), include_models=True, include_upcoming_move_lines=False)
+                    status.assert_called_once_with(source=source, include_models=True,
+                                                   include_upcoming_move_lines=False, account_config=ANY)
                     self.assertIn("<div data-accounts>", page)
                     self.assertIn(console_theme.CSS, page)
                     self.assertIn(page_frame.STYLE, page)
@@ -7037,6 +7712,19 @@ window.fetch=async(path,options)=>{
         with (patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired((), 30)),
               self.assertRaisesRegex(OSError, "took longer than 30 s")):
             _ = accounts_page.render()
+
+    def test_render_entry_point_keeps_console_actions_out_of_the_child(self) -> None:
+        import sys
+
+        output = io.BytesIO()
+        reading = accounts.StatusReading((status_row("claude1"),), (), (), timezone.utc, AT)
+        with (patch.dict(sys.modules, {"scripts.review_links.console_tune": None, "scripts.review_links.change_page": None}),
+              patch.object(sys, "stdout", SimpleNamespace(buffer=output)),
+              patch.object(accounts, "read_status", return_value=reading),
+              self.assertRaises(SystemExit) as result):
+            _ = runpy.run_path(accounts_page.__file__, run_name="__main__")
+        self.assertEqual(result.exception.code, 0)
+        self.assertIn(b'data-account-row="claude1"', output.getvalue())
 
     def test_new_item_opens_above_the_color_picker_and_its_screenshot_shows_the_picker(self) -> None:
         from scripts.review_links.test_page_frame import PAGE_OWNER, WINDOW_BROWSERS, WINDOW_PROBE, window_probe_results

@@ -3,6 +3,7 @@
 message sender: nothing real starts and nothing real is sent."""
 from __future__ import annotations
 
+from scripts.herdr import foreground_test_support
 from scripts.production.staff_test_support import ClaudeBackendFixture, StaffTestCase, fixture_member, fixture_runtime_id
 
 import io
@@ -122,7 +123,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         native = fixture_runtime_id(name)
         doc = self.doc(name)
         home = Path(self.env["HOME"])
-        codex = home / ".codex2"
+        codex = home / ".codex9"
         codex.mkdir(exist_ok=True)
         write_codex_auth(codex, "showrunner@example.invalid")
         trust_file = home / ".codex" / "config.toml"
@@ -132,11 +133,14 @@ class AddShowrunnerTests(AddShowrunnerFixture):
             trust_file.parent.mkdir(exist_ok=True)
             _ = trust_file.write_text(local_trust, encoding="utf-8")
             (codex / "config.toml").symlink_to(trust_file)
-        _ = (Path(self.env["AGENT_NOTES_DIR"]) / "codex2.md").write_text(
+        _ = (Path(self.env["AGENT_NOTES_DIR"]) / "codex9.md").write_text(
             "---\nlogin: showrunner@example.invalid\nsessions: 1\n---\n")
         workers = worker_names.migrated_accounts_state(home).file
         workers.parent.mkdir(parents=True, exist_ok=True)
         _ = workers.write_text('{"workers":"codex2"}')
+        with patch.dict(os.environ, self.env):
+            groups = role_map.groups_file()
+        groups.parent.mkdir(parents=True, exist_ok=True)
         registry = write_registry(self.root / "director-models.conf",
             {"roles": {"showrunner.model": "claude:opus:high",
                        f"showrunner.{name}.model": "codex:gpt-test:medium"}})
@@ -193,6 +197,12 @@ class AddShowrunnerTests(AddShowrunnerFixture):
               patch.object(add_showrunner, "running", return_value=False),
               patch.object(add_showrunner, "showrunner_appeared", return_value=True),
               patch.object(showrunners, "main", return_value=0)):
+            _ = groups.write_text('{}')
+            refused = self.run_command(name)
+            self.assertEqual(refused.returncode, 2, refused.stderr)
+            self.assertIn("missing codex test account", refused.stderr)
+            start.assert_not_called()
+            _ = groups.write_text('{"test":{"codex":"codex9"}}')
             result = self.run_command(name)
             if first_outcome is not None:
                 self.assertEqual(result.returncode, add_showrunner.SESSION_NOT_READY, result.stderr)
@@ -316,6 +326,14 @@ class AddShowrunnerTests(AddShowrunnerFixture):
     def assert_dead_launch_recovers(self, *, transcript_exists: bool, home_write_fails: bool = False,
                                     recorded_owner: bool = False) -> None:
         name = f"i1716-{uuid4().hex[:8]}-1-showrunner" if recorded_owner else "kid"
+        if recorded_owner:
+            from scripts.production.staff_test_support import use_test_tree
+
+            _ = use_test_tree(staff.showrunner_owner("top"))
+            path = self.configure_groups()
+            groups = cast(dict[str, object], json.loads(path.read_text()))
+            groups["test"] = {"claude": "claude2"}
+            _ = path.write_text(json.dumps(groups))
         native = fixture_runtime_id(f"{name}-starting") if recorded_owner else "cfc4564d-fed3-5803-9a4c-e3119733bb53"
         document = self.doc(name)
         host = "natedev"
@@ -788,6 +806,8 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         screen = "────────\n❯ \n────────"
         shell = 998040
         write_process(self.env, shell, 1, ["zsh"], {})
+        assert isinstance(pid, int)
+        foreground_test_support.write_argv(Path(self.env["HERDR_PROC"]), pid, ["claude"], parent=shell)
 
         def advance(seconds: float) -> None:
             nonlocal elapsed

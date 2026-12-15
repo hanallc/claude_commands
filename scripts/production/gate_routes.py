@@ -53,6 +53,10 @@ class GateJobKind(Enum):
     TEST_MODULE = auto()
     TYPE_CHECK = auto()
     RUNNER_FAILURE = auto()
+    IMPORT_CHECK = auto()
+
+
+IMPORT_CHECK_JOB = ("imports", "python")
 
 
 @dataclass(frozen=True)
@@ -71,6 +75,7 @@ class TreeSelection:
     """Hold selected paths and the Git tree that the selection read."""
     paths: tuple[str, ...]
     tree: str
+    imports: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -127,6 +132,13 @@ class GateRun:
     def passed(self) -> bool:
         return ((bool(self.jobs) or self.tests_reused or self.selection_certified)
                 and not self.time_limit_report and all(job.returncode == 0 for job in self.jobs))
+
+
+def validate_import_job(run: GateRun, *, expected: bool) -> None:
+    """Require the import result when the request names imports."""
+    jobs = tuple((job.suite, job.module) for job in run.jobs if job.kind is GateJobKind.IMPORT_CHECK)
+    if jobs != ((IMPORT_CHECK_JOB,) if expected else ()):
+        raise ValueError("The result has a different Python import job list")
 
 
 @dataclass(frozen=True)

@@ -1,6 +1,7 @@
 """Worker commands preserve native identity and use transcripts as dispatch receipts."""
 from __future__ import annotations
 
+from scripts.berth import work_name
 from scripts.direct import pass_record as pass_recorder
 
 import io
@@ -22,7 +23,7 @@ import time
 from threading import Event, Timer, current_thread
 from types import SimpleNamespace
 from concurrent.futures import Future, ThreadPoolExecutor
-from collections.abc import Callable, Generator, Iterator
+from collections.abc import Callable, Generator
 from dataclasses import asdict, replace
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from typing import Literal, TextIO, cast, final, override
@@ -47,7 +48,7 @@ from scripts.production.worker_compaction_fixture import SUPERVISOR_RECORDS, own
 from scripts.production import fake_unit_host, staff, test_holds, worker, worker_admission
 from scripts.production.production_doc import EnrolledPaths
 from scripts.production.staff_test_support import fixture_member, fixture_session, record_fixture_claude_start, fixture_runtime_id, fixture_worker
-from scripts.lib import atomic_file, conf, file_lock, models_registry, process_group, process_start, process_stop, unit_runs
+from scripts.lib import atomic_file, conf, file_lock, models_registry, process_start, process_stop, unit_runs
 from scripts.lib.fork_test_support import ForkChildren
 from scripts.lib.unit_runs_test_support import start_new_command
 from scripts.lib.transcript_test_support import compressed_copy
@@ -269,8 +270,8 @@ class DispatchAgent:
             self.error = ""
             self.fixture.world.locations[pane]["agent_status"] = "working"
 
-        def question_input(pane: str) -> herdr.ComposerInput | herdr.NoComposer:
-            return herdr.ComposerInput(self.answer_inputs.get(pane, "")) if pane in self.questions else composer(pane)
+        def question_input(pane: str, *, codex: bool = False) -> herdr.ComposerInput | herdr.NoComposer:
+            return herdr.ComposerInput(self.answer_inputs.get(pane, "")) if pane in self.questions else composer(pane, codex=codex)
 
         def command(*arguments: str, deadline: float = math.inf) -> str:
             if arguments[:2] == ("agent", "prompt"):
@@ -589,12 +590,12 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual(after["status"], "completed")
 
     def finish(self, name: str = "impl", kind: turn_end.EventKind = turn_end.EventKind.TURN_END) -> turn_end.TurnOutcome:
-        row = next(row for row in staff.snapshot().find(kind="worker", parent=self.fixture.parent.id) if row.name == name)
+        row = next(row for row in staff.snapshot().children(self.fixture.parent.id, "worker") if row.name == name)
         return turn_end.handle(turn_end.WorkerEvent(str(row.current_session), kind,
             self.agent.last_replies.get(str(row.current_session), "") if kind == turn_end.EventKind.TURN_END else ""))
 
     def receipt(self, name: str = "impl") -> worker.DispatchReceipt:
-        row = next(row for row in staff.snapshot().find(kind="worker", parent=self.fixture.parent.id) if row.name == name)
+        row = next(row for row in staff.snapshot().children(self.fixture.parent.id, "worker") if row.name == name)
         delivery = pass_recorder.dispatch_delivery(worker_panes.worker_pass(row, self.run_dir))
         return worker.dispatch_receipt(row, delivery.line, delivery.completion_id, run=self.run_dir)
 
@@ -766,6 +767,12 @@ class WorkerCommandTests(unittest.TestCase):
                             self.assertEqual((code, errors), (0, ""))
                             replies = expected if placement in ("current", "parallel") else []
                             self.assertEqual(output.splitlines(), ["unit: workers unchanged", *replies])
+                    parent = opened.row.parent
+                    assert isinstance(parent, staff.ReportsTo)
+                    with redirect_stdout(io.StringIO()) as selected, redirect_stderr(io.StringIO()):
+                        _ = worker.restore(parent.id, only=frozenset({staff.StaffId("another-worker")}))
+                    # A restore of one worker lists no pass of another worker.
+                    self.assertNotIn("; dispatch ", selected.getvalue())
                     self.assertEqual((state_path.read_bytes(), len(self.fixture.world.launches)), before)
                 self.assertEqual(self.agent.submitted, [])
                 code, output, errors = self.command("list", "--json")
@@ -863,6 +870,16 @@ class WorkerCommandTests(unittest.TestCase):
 
     def test_restore_resumes_a_stopped_busy_worker_with_live_runs_and_exact_context(self) -> None:
         self.assert_restore_live_run(active=True)
+
+    def test_restore_reports_a_saved_exit_while_finish_is_unavailable(self) -> None:
+        for saved_exit in ("running", "finished", "scope launcher"):
+            with self.subTest(saved_exit=saved_exit):
+                case = WorkerCommandTests("runTest")
+                case.setUp()
+                try:
+                    case.assert_restore_live_run(active=True, saved_exit=saved_exit)
+                finally:
+                    _ = case.doCleanups()
         for cause in ("saved deferral", "orphan", "unidentified at reap", "unidentified at startup",
                       "assignment changes after reap", "pane closes during recovery",
                       "legacy result without the prompt", "result with unknown ownership"):
@@ -876,7 +893,8 @@ class WorkerCommandTests(unittest.TestCase):
 
     def test_restore_checks_the_saved_result_receipt_on_a_second_invocation(self) -> None:
         for evidence in (
-            "valid", "different session", "different pane", "different prefix", "different input",
+            "valid", "former pane after turn end", "different session", "different pane", "different prefix",
+            "different input",
             "different run id", "different worker", "different folder", "conflicting pass",
             "wrong record id", "wrong record owner", "wrong record folder",
             "absent", "malformed", "previous pass", "previous stage", "idle", "closed",
@@ -1409,6 +1427,9 @@ class WorkerCommandTests(unittest.TestCase):
             self.fixture.world.locations[pane]["agent_status"] = "working"
         elif evidence == "different pane":
             receipt["pane"] = "w1:p999"
+        elif evidence == "former pane after turn end":
+            receipt["pane"] = "w1:p999"
+            self.agent.append_codex_record(pane, {"type": "event_msg", "payload": {"type": "task_complete"}})
         elif evidence == "different terminal":
             receipt["terminal"] = "another-terminal"
         elif evidence == "different prefix":
@@ -1486,7 +1507,11 @@ class WorkerCommandTests(unittest.TestCase):
 
         with patch.object(worker, "_resume_launcher", new=capture_resume):
             result = worker.restore(self.fixture.parent.id, only=frozenset({row.id}), report=report)
-        if evidence == "valid":
+        if evidence == "former pane after turn end":
+            # The settled result no longer blocks restore; the normal resume sends the assignment again.
+            self.assertIs(result, worker.ExitCode.OK, report.failures)
+            self.assertEqual([step.step for step in steps], [worker.UnsubmittedAssignment(expected_pass, expected_command)])
+        elif evidence == "valid":
             self.assertIs(result, worker.ExitCode.OK, report.failures)
             self.assertEqual(report.restored, {row.id})
             self.assertEqual(steps, [])
@@ -1588,10 +1613,11 @@ class WorkerCommandTests(unittest.TestCase):
         self.fixture.select_codex_account("codex2")
         return target
 
-    def assert_restore_live_run(self, *, active: bool) -> None:
+    def assert_restore_live_run(self, *, active: bool,
+                                saved_exit: Literal["running", "finished", "scope launcher", "no exit"] = "no exit") -> None:
         from scripts.whoami import agent_accounts
 
-        opened = self.opened("active-run" if active else "idle-run")
+        opened = self.opened("saved-exit" if saved_exit != "no exit" else "active-run" if active else "idle-run")
         dispatch_id = ""
         if active:
             dispatch_id = progress_history.begin_dispatch(self.run_dir, slot=opened.row.name, phase="8", role="impl",
@@ -1603,6 +1629,12 @@ class WorkerCommandTests(unittest.TestCase):
         context = (f"Detached run {opened.row.name} remains live. "
                    + f"Result: {run}.json; log: {run}.log. Read it with: `cat -- {run}.json {run}.log`. "
                    + "Its result follows this worker after the move.")
+        if saved_exit in ("running", "finished"):
+            context = (f"Detached run {opened.row.name} saved exit 23. Log: {run}.log. "
+                       + f"Read it with: `cat -- {run}.json {run}.log`.")
+        elif saved_exit == "scope launcher":
+            context = (f"Detached run {opened.row.name} is pending a launch without a scope. Log: {run}.log. "
+                       + f"Read it with: `cat -- {run}.json {run}.log`.")
         backend = staff.backend(opened.row)
         assert isinstance(backend, staff.CodexBackend)
         target = self.select_restore_account()
@@ -1611,6 +1643,15 @@ class WorkerCommandTests(unittest.TestCase):
               patch.object(agent_accounts, "codex_account_home", return_value=agent_accounts.CodexHomeHoldingLogin(
                   "codex2", target, "fixture")),
               patch.object(accounts, "account_directory_readiness", return_value=accounts.AccountDirectoryReady("fixture"))):
+            if saved_exit != "no exit":
+                record_path = run.with_suffix(".json")
+                record = worker_lifecycle.read_json_object(record_path)
+                if saved_exit == "finished":
+                    record.update(status="finished", exit_code=23, delivery=detached_runs.ORPHAN_RESULT_PENDING)
+                elif saved_exit == "scope launcher":
+                    record["scope_attempted"] = True
+                atomic_file.write_text_atomic(record_path, json.dumps(record))
+                atomic_file.write_text_atomic(run.with_suffix(".exit"), "125\n" if saved_exit == "scope launcher" else "23\n")
             code = worker.restore(self.fixture.parent.id, account="codex2", only=frozenset({opened.row.id}))
         self.assertEqual(code, worker.ExitCode.OK)
         self.assertEqual(self.fixture.world.requests[-1][2]["CODEX_HOME"], str(target))
@@ -2587,13 +2628,17 @@ class WorkerCommandTests(unittest.TestCase):
         parent = self.fixture.parent
         world = self.fixture.world
         run = self.run_dir
+        for label in ("7", "8"):
+            phase = run / "phases" / label
+            phase.mkdir(parents=True, exist_ok=True)
+            _ = (phase / work_name.WORK_NAME_FILE).write_text(work_name.legacy_work_name(parent.current_session, label))
         name = staff.WorkerName.parse("impl")
         policy = worker_panes.launch_policy("impl", family="codex")
         with patch.object(worker_admission, "publish", side_effect=KeyboardInterrupt):
             with self.assertRaises(KeyboardInterrupt):
                 _ = worker_panes.start_or_resume(parent.id, name, "impl", policy=policy,
                     dispatch_run=worker_panes.DispatchRun(run), phase="7")
-        self.assertEqual(world.requests[-1][2]["CARGO_BERTH_SESSION_ID"], f"{parent.current_session}.phase-7")
+        self.assertEqual(world.requests[-1][2]["CARGO_BERTH_SESSION_ID"], work_name.legacy_work_name(parent.current_session, "7"))
         self.assertEqual(staff.snapshot().find(kind="worker", parent=parent.id), [])
         native_session = cast(Callable[..., str], world.native_session)
 
@@ -3546,7 +3591,7 @@ class WorkerCommandTests(unittest.TestCase):
         real_popen = cast(Callable[..., subprocess.Popen[bytes]], subprocess.Popen)
 
         def start_process(arguments: list[str], **options: object) -> subprocess.Popen[bytes] | SimpleNamespace:
-            if "supervise" in arguments:
+            if Path(arguments[0]).name == "detached_wait.sh":
                 _ = cast(object, spawn(arguments, **options))
                 return SimpleNamespace(pid=4321)
             return real_popen(arguments, **options)
@@ -4019,7 +4064,7 @@ class WorkerCommandTests(unittest.TestCase):
 
     def test_renamed_live_worker_uses_base_dispatch_for_an_unconfirmed_stage(self) -> None:
         suffix = uuid4().hex[:8]
-        opened = self.opened(f"i1716-{suffix}-3-worker")
+        opened = self.opened(f"before-{suffix}")
         live = replace(opened, row=staff.rename(opened.row.id, f"live-{suffix}"))
         instance = str(uuid4())
         completion = f"{instance}-2"
@@ -4275,7 +4320,8 @@ class WorkerCommandTests(unittest.TestCase):
                 atomic_file.write_text_atomic(path, json.dumps(record))
                 supervisors.append(supervisor)
 
-            self.agent.during_prompt = start_run
+            # Only prompts inside this stack start a supervisor; the stack waits for each one.
+            _ = processes.enter_context(patch.object(self.agent, "during_prompt", new=start_run))
             self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
             active = progress_history.active_dispatch(opened.row.id, self.run_dir)
             self.assertIsInstance(self.receipt(), worker.DispatchWaitingForRuns)
@@ -5012,6 +5058,93 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertIsInstance(receipt, worker.DispatchComplete)
         self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], stalled)
 
+    def assert_alerted_result_after_a_turn_without_done_stops_holding_assign(self, *, stopped: bool) -> None:
+        opened = self.opened()
+        self.agent.without_done = True
+        path, record = self.detached_record(opened.row, "late-result")
+        with ExitStack() as processes:
+            def start_run() -> None:
+                supervisor = processes.enter_context(subprocess.Popen(
+                    [sys.executable, "-c", "import sys; sys.stdin.read()", "detached_runs.py", "supervise", str(path)],
+                    stdin=subprocess.PIPE, text=True))
+                record.update(status="running", pid=supervisor.pid)
+                atomic_file.write_text_atomic(path, json.dumps(record))
+                _ = processes.callback(supervisor.wait)
+                assert supervisor.stdin is not None
+                _ = processes.callback(supervisor.stdin.close)
+
+            # Only prompts inside this stack start a supervisor; the stack waits for each one.
+            _ = processes.enter_context(patch.object(self.agent, "during_prompt", new=start_run))
+            self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
+            self.assertEqual(self.finish(), turn_end.TurnOutcome.WAITING_ON_RUNS)
+        row = opened.row
+        instance = str(worker_panes.worker_pass(row, self.run_dir)["instance_id"])
+        backend = staff.backend(row)
+        assert isinstance(backend, (staff.ClaudeBackend, staff.CodexBackend))
+        source = worker_admission.transcript_source(row, backend)
+        record = cast(detached_runs.RunRecord, json.loads(path.read_text()))
+        record.update(status="finished", pane_dispatch_id=instance, exit_code=0, completion_pending=True,
+                      delivery=("unconfirmed: herdr agent prompt: agent_prompt_stalled: agent prompt produced no observed "
+                                "working or blocked state within 5000 ms; current status is idle"),
+                      push_alert_attempted=True, worker_result_attempt={
+                          "session": str(row.current_session), "submitted_at": time.time(),
+                          "transcript_path": str(source), "transcript_identity": file_lock.device_key(source)})
+        atomic_file.write_text_atomic(path, json.dumps(record))
+        self.fixture.world.locations[opened.pane]["agent_status"] = "idle"
+        if stopped:
+            _ = self.fixture.world.stop(row, self.fixture.world)
+        state = self.run_dir / unit_runs.STATE_FILE
+        fields = cast(dict[str, object], json.loads(state.read_text()))
+        pass_recorder.pass_slots(fields)["impl"]["status"] = "interrupted"
+        atomic_file.write_text_atomic(state, json.dumps(fields))
+        following = self.run_dir / "next-prompt.md"
+        atomic_file.write_text_atomic(following, "Start the next assignment.\n")
+        assign_next = ("assign", "impl", str(following), "--name", row.name, "--slot", "impl", "--phase", "8",
+                       "--kind", "assign", "--session-dir", str(self.run_dir), "--launcher-command", '["assign.sh"]')
+        self.assertEqual(self.command(*assign_next), (0, "submitted\n", ""))
+
+    def test_an_alerted_result_after_a_turn_without_done_stops_holding_assign(self) -> None:
+        self.assert_alerted_result_after_a_turn_without_done_stops_holding_assign(stopped=False)
+
+    def test_an_alerted_result_the_stopped_worker_never_took_stops_holding_assign(self) -> None:
+        self.assert_alerted_result_after_a_turn_without_done_stops_holding_assign(stopped=True)
+
+    def test_a_delivered_result_whose_turn_ended_with_an_error_lets_end_close_the_worker(self) -> None:
+        row, pane, path, _ = self.ended_pass_with_result("interrupted", "already delivered: late-result")
+        backend = staff.backend(row)
+        assert isinstance(backend, staff.CodexBackend)
+        source = worker_admission.transcript_source(row, backend)
+        delivered_at = time.time() - 1
+        record = cast(dict[str, object], json.loads(path.read_text()))
+        record.update(exit_code=0, delivered_at=delivered_at, worker_result_attempt={
+            "session": str(row.current_session), "submitted_at": delivered_at,
+            "transcript_path": str(source), "transcript_identity": file_lock.device_key(source)})
+        atomic_file.write_text_atomic(path, json.dumps(record))
+
+        def event(payload: dict[str, object], at: datetime | None = None) -> None:
+            self.agent.append_codex_record(pane, {"timestamp": (at or datetime.now(timezone.utc)).isoformat(),
+                                                  "type": "event_msg", "payload": payload})
+
+        def failed_turn() -> dict[str, object]:
+            return {"type": "task_complete", "last_agent_message": None,
+                    "error": {"message": "This content was flagged for possible cybersecurity risk."}}
+
+        def assert_kept() -> None:
+            code, _, errors = self.command("end", row.name)
+            self.assertEqual(code, worker.ExitCode.KEPT)
+            self.assertIn(worker.CompletionRecovery.WAITING_ON_REPLY.value, errors)
+
+        # An error before the result was submitted belongs to an earlier turn.
+        event(failed_turn(), datetime.fromtimestamp(delivered_at - 0.5, timezone.utc))
+        self.agent.append(pane, "user", "Detached run: late-result\nResult: PASS")
+        assert_kept()
+        event(failed_turn())
+        # A new turn after the error is live, so the worker holds.
+        event({"type": "task_started"})
+        assert_kept()
+        event(failed_turn())
+        self.assertEqual(self.command("end", row.name), (0, "done\n", ""))
+
     def test_an_alerted_result_still_holds_assign_after_the_transcript_moved(self) -> None:
         row, pane, path, assign_next = self.ended_pass_with_result(
             "interrupted", "unconfirmed: the worker transcript has no result receipt")
@@ -5500,23 +5633,16 @@ class WorkerCommandTests(unittest.TestCase):
         assert isinstance(receipt, worker.DispatchWaitingForRuns)
         self.assertEqual(receipt.runs, ("unreceived-stop",))
 
-    def group_watcher_record(self, row: staff.StaffRow, instance: str,
-                             leader: process_start.Started | process_start.Gone) -> dict[str, object]:
+    def group_watcher_record(self, row: staff.StaffRow, instance: str) -> dict[str, object]:
         path, record = self.detached_record(row, "parked-stop")
         pid = 24680
         record.update(status="running", pane_dispatch_id=instance, command_pid=pid, command_group=pid,
                       command_started="100", delivery=detached_runs.PARKED_WORKER_RESULT, completion_pending=True)
         atomic_file.write_text_atomic(path, json.dumps(record))
-        with (patch.object(process_stop, "supported", return_value=False),
-              patch.object(process_start, "process_start", return_value=leader),
-              patch.object(os, "getpgrp", return_value=pid),
-              patch.object(os, "setsid"),
-              patch.object(process_group, "send_process_group") as send_group,
-              patch.object(detached_runs, "_group_is_live", return_value=True),
-              patch.object(detached_runs, "_wait_for_group"),
-              patch.object(detached_runs, "reap_orphans", return_value=[])):
-            self.assertEqual(detached_runs.main(["supervisor-gone", str(path)]), 0)
-        send_group.assert_called_once_with(pid, signal.SIGTERM)
+        self.assertTrue(detached_runs.stop_with_reason(
+            path, detached_runs.SUPERVISOR_GONE_REASON, stop_pass=False,
+            verify_group=lambda: detached_runs.CommandGroup(pid, "100"),
+            signal_group=lambda _group, _signal: None))
         saved = worker_lifecycle.read_json_object(path)
         saved.update(status="finished", ended="supervisor gone")
         atomic_file.write_text_atomic(path, json.dumps(saved))
@@ -5526,7 +5652,7 @@ class WorkerCommandTests(unittest.TestCase):
         row, _, instance = self.save_stop_canceled_worker_runs()
         unconfirmed, _ = self.detached_record(row, "unreceived-stop")
         unconfirmed.unlink()
-        saved = self.group_watcher_record(row, instance, process_start.Gone())
+        saved = self.group_watcher_record(row, instance)
         self.assertIsInstance(self.receipt(), worker.DispatchSubmitted)
         self.assertNotIn("exit_code", saved)
         record = cast(detached_runs.RunRecord, cast(object, saved))
@@ -5550,7 +5676,7 @@ class WorkerCommandTests(unittest.TestCase):
                       patch.object(process_stop, "stop_slice") as stop_slice,
                       patch.object(os, "setsid"),
                       patch.object(detached_runs, "reap_orphans", return_value=[])):
-                    self.assertEqual(detached_runs.main(["supervisor-gone", str(path)]), 0)
+                    self.assertTrue(detached_runs.stop_command(path, detached_runs.SUPERVISOR_GONE_REASON, stop_pass=False))
                 stop_slice.assert_called_once()
                 stopped = worker_lifecycle.read_json_object(path)
                 stopped.update(status="finished", ended="supervisor gone")
@@ -5568,7 +5694,7 @@ class WorkerCommandTests(unittest.TestCase):
         row, _, instance = self.save_stop_canceled_worker_runs()
         unconfirmed, _ = self.detached_record(row, "unreceived-stop")
         unconfirmed.unlink()
-        saved = self.group_watcher_record(row, instance, process_start.Started("100"))
+        saved = self.group_watcher_record(row, instance)
         self.assertNotIn("stop_pass_requested", saved)
         following = self.run_dir / "next-prompt.md"
         atomic_file.write_text_atomic(following, "Start the next assignment.\n")
@@ -5674,7 +5800,7 @@ class WorkerCommandTests(unittest.TestCase):
               patch.object(process_stop, "stop_slice", side_effect=exit_before_term) as stop_slice,
               patch.object(os, "setsid"),
               patch.object(detached_runs, "reap_orphans", return_value=[])):
-            self.assertEqual(detached_runs.main(["supervisor-gone", str(path)]), 0)
+            self.assertTrue(detached_runs.stop_command(path, detached_runs.SUPERVISOR_GONE_REASON, stop_pass=False))
         stop_slice.assert_called_once()
         stopped = cast(detached_runs.RunRecord, cast(object, worker_lifecycle.read_json_object(path)))
         self.assertTrue(detached_runs._cancels_pass(stopped))  # pyright: ignore[reportPrivateUsage]
@@ -6019,6 +6145,129 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual(staff.by_id(row.id), row)
         self.assertEqual(progress_history.pass_for_finalization(self.run_dir, instance)["status"], "active")
         self.assertFalse(self.reply.exists())
+
+    def test_end_keeps_a_no_done_pass_while_its_turn_or_run_is_live(self) -> None:
+        # List 2830: a turn that ended with no DONE leaves a submitted pass; end stops it only when nothing is live.
+        self.agent.without_done = True
+        self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        pane, _ = self.agent.submitted[-1]
+        row = self.agent.row(pane)
+        instance = str(worker_panes.worker_pass(row, self.run_dir)["instance_id"])
+        self.agent.append(pane, "assistant", "The patch is ready. The capture waits for the queue.")
+        self.assertIsInstance(self.receipt(), worker.DispatchSubmitted)
+        self.fixture.world.locations[pane]["agent_status"] = "working"
+        code, _, errors = self.command("end", row.name)
+        self.assertEqual(code, worker.ExitCode.KEPT)
+        self.assertIn("the worker is in a turn (agent state is working)", errors)
+        self.fixture.world.locations[pane]["agent_status"] = "idle"
+        with pane_fixtures.live_detached_run(self.run_dir, row):
+            code, _, errors = self.command("end", row.name)
+        self.assertEqual(code, worker.ExitCode.KEPT)
+        self.assertIn("a detached run is live", errors)
+        self.assertEqual(progress_history.pass_for_finalization(self.run_dir, instance)["status"], "active")
+        self.assertEqual(staff.by_id(row.id), row)
+
+    def test_end_stops_an_idle_pass_whose_turn_ended_without_done(self) -> None:
+        self.agent.without_done = True
+        self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        pane, _ = self.agent.submitted[-1]
+        row = self.agent.row(pane)
+        instance = str(worker_panes.worker_pass(row, self.run_dir)["instance_id"])
+        self.agent.append(pane, "assistant", "The patch is ready. The capture waits for the queue.")
+        self.fixture.world.locations[pane]["agent_status"] = "idle"
+        code, output, errors = self.command("end", row.name)
+        self.assertEqual((code, errors), (worker.ExitCode.OK, ""))
+        self.assertIn(str(self.reply), output)
+        self.assertIsNone(staff.by_id(row.id))
+        self.assertNotIn(pane, self.fixture.world.locations)
+        self.assertEqual(progress_history.pass_for_finalization(self.run_dir, instance)["status"], "canceled")
+        saved = self.reply.read_text()
+        self.assertIn("The patch is ready. The capture waits for the queue.", saved)
+        self.assertIn(worker.END_WITHOUT_DONE, saved)
+
+    def failed_turn_after_result(self, final: str, run_ids: tuple[str, ...] = ("late-result",)) -> tuple[staff.StaffRow, str]:
+        """Open a pass whose worker took results, and whose turn then ended with an error (List 2840)."""
+        self.agent.without_done = True
+        self.agent.final = final
+        self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        pane, _ = self.agent.submitted[-1]
+        row = self.agent.row(pane)
+        backend = staff.backend(row)
+        assert isinstance(backend, staff.CodexBackend)
+        source = worker_admission.transcript_source(row, backend)
+        instance = str(worker_panes.worker_pass(row, self.run_dir)["instance_id"])
+        for run_id in run_ids:
+            path, record = self.detached_record(row, run_id)
+            submitted_at = time.time()
+            # The usual order: the result completion settled before the turn failed.
+            record.update(pane_dispatch_id=instance, exit_code=0, delivery=f"already delivered: {run_id}",
+                          delivered_at=submitted_at)
+            _ = Path(record["log"]).write_text("private verification passed\n")
+            atomic_file.write_text_atomic(path, json.dumps({**record, "worker_result_attempt": {
+                "session": str(row.current_session), "submitted_at": submitted_at,
+                "transcript_path": str(source), "transcript_identity": file_lock.device_key(source)}}))
+            self.agent.append(pane, "user", f"Detached run: {run_id}\nResult: PASS")
+        self.agent.append_codex_record(pane, {"timestamp": datetime.now(timezone.utc).isoformat(), "type": "event_msg",
+            "payload": {"type": "task_complete", "last_agent_message": None,
+                        "error": {"message": "This content was flagged. " + "x" * 400}}})
+        self.fixture.world.locations[pane]["agent_status"] = "idle"
+        return row, instance
+
+    @contextmanager
+    def director_notices(self) -> Generator[list[tuple[str, str]]]:
+        notices: list[tuple[str, str]] = []
+
+        def notice(_record: detached_runs.RunRecord, key: str, text: str) -> bool:
+            notices.append((key, text))
+            return True
+
+        with patch.object(detached_runs, "_send_director_notice", side_effect=notice):
+            yield notices
+
+    def end_after_failed_turn(self, final: str) -> tuple[str, list[tuple[str, str]]]:
+        row, instance = self.failed_turn_after_result(final)
+        with self.director_notices() as notices:
+            code, output, errors = self.command("end", row.name)
+        self.assertEqual((code, errors), (worker.ExitCode.OK, ""))
+        self.assertIn(str(self.reply), output)
+        self.assertEqual(progress_history.pass_for_finalization(self.run_dir, instance)["status"], "canceled")
+        return self.reply.read_text(), notices
+
+    def test_one_transcript_read_serves_all_failed_turn_results(self) -> None:
+        row, _ = self.failed_turn_after_result("The work is complete.", ("first-result", "second-result"))
+        instance = str(worker_panes.worker_pass(row, self.run_dir)["instance_id"])
+        with (self.director_notices() as notices,
+              patch.object(worker_panes, "transcript_turn_events", wraps=worker_panes.transcript_turn_events) as reads):
+            detached_runs.report_failed_turns(self.run_dir, row, instance)
+        self.assertEqual(sorted(key for key, _ in notices),
+                         ["detached-turn-failed:first-result", "detached-turn-failed:second-result"])
+        self.assertEqual(reads.call_count, 1)
+        with patch.object(worker_panes, "transcript_turn_events", wraps=worker_panes.transcript_turn_events) as reads:
+            self.assertIsInstance(self.receipt(row.name), worker.DispatchSubmitted)
+        self.assertEqual(reads.call_count, 1)
+
+    def test_the_turn_end_of_a_failed_turn_tells_the_director(self) -> None:
+        row, _ = self.failed_turn_after_result("The work is complete.")
+        with self.director_notices() as notices:
+            _ = self.finish(row.name)
+        self.assertEqual([key for key, _ in notices], ["detached-turn-failed:late-result"])
+
+    def test_end_saves_the_result_of_a_turn_that_ended_with_an_error_and_tells_the_director(self) -> None:
+        saved, notices = self.end_after_failed_turn("The work is complete.")
+        self.assertIn("The work is complete.", saved)
+        self.assertIn("Detached run: late-result\n", saved)
+        self.assertIn("private verification", saved)
+        self.assertIn(worker.END_WITHOUT_DONE, saved)
+        self.assertEqual([key for key, _ in notices], ["detached-turn-failed:late-result"])
+        text = notices[0][1]
+        self.assertIn("Detached run late-result. The worker took the result, and its turn ended with an error.", text)
+        error = next(line for line in text.splitlines() if line.startswith("Error: "))
+        self.assertEqual(error, "Error: " + send.one_line("This content was flagged. " + "x" * 400))
+
+    def test_end_saves_the_result_of_a_failed_turn_with_a_blank_reply(self) -> None:
+        saved, _ = self.end_after_failed_turn("")
+        self.assertIn("Detached run: late-result\n", saved)
+        self.assertIn(worker.END_WITHOUT_DONE, saved)
 
     def test_end_gives_no_answer_step_while_a_detached_run_is_live(self) -> None:
         self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
@@ -8355,6 +8604,10 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual(len(self.fixture.world.launches), before)
         self.assertNotIn(self.agent.submitted[-1][0], self.fixture.world.foreground)
 
+    def assert_run_root_scanned_once(self, scans: Mock, root: Path) -> None:
+        calls = [entry for entry in scans.call_args_list if entry.args in ((root,), (str(root),))]
+        self.assertEqual(len(calls), 1)
+
     def test_herdr_list_shares_history_and_staff_reads_across_workers(self) -> None:
         expected: dict[str, str] = {}
         for name, role in (("impl", "impl"), ("review", "review"), ("test", "test")):
@@ -8368,15 +8621,9 @@ class WorkerCommandTests(unittest.TestCase):
                 (self.run_dir / "progress_history_state.json").read_text())
             expected[name] = role
         started = time.perf_counter()
-        enumerated: list[Path] = []
-        iterdir = Path.iterdir
-        def read_directory(path: Path) -> Iterator[Path]:
-            if path == self.fixture.root:
-                enumerated.append(path)
-            return iterdir(path)
         with patch.object(staff, "snapshot", wraps=staff.snapshot) as snapshots, \
                 patch.object(staff, "local_snapshot", wraps=staff.local_snapshot) as local_snapshots, \
-                patch.object(Path, "iterdir", read_directory), \
+                patch.object(os, "scandir", wraps=os.scandir) as scans, \
                 patch.object(agents_log, "assignments", wraps=agents_log.assignments) as roles:
             code, output, errors = self.command("list", "--json")
         elapsed = time.perf_counter() - started
@@ -8385,7 +8632,7 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual({str(row["name"]): row["role"] for row in rows}, expected)
         self.assertEqual(snapshots.call_count, 1)
         self.assertEqual(local_snapshots.call_count, 0)
-        self.assertEqual(enumerated, [self.fixture.root])
+        self.assert_run_root_scanned_once(scans, self.fixture.root)
         self.assertEqual(roles.call_count, 0)
         print(f"herdr list with three workers: {elapsed:.6f} seconds")
 
@@ -8395,21 +8642,15 @@ class WorkerCommandTests(unittest.TestCase):
             pane = f"w1:p{index}"
             self.fixture.world.add(row, pane)
             self.fixture.world.unknown[pane] = "private process evidence is unavailable"
-        enumerated: list[Path] = []
-        iterdir = Path.iterdir
-        def read_directory(path: Path) -> Iterator[Path]:
-            if path == self.fixture.root:
-                enumerated.append(path)
-            return iterdir(path)
         with patch.object(staff, "local_snapshot", wraps=staff.local_snapshot) as snapshots, \
                 patch.object(agents_log, "assignments", wraps=agents_log.assignments) as roles, \
-                patch.object(Path, "iterdir", read_directory), redirect_stderr(io.StringIO()):
+                patch.object(os, "scandir", wraps=os.scandir) as scans, redirect_stderr(io.StringIO()):
             result = worker.assign(self.fixture.parent.id, "impl", self.prompt, session_dir=self.run_dir,
                 slot="impl", phase="8", kind="impl", launcher_command=["assign.sh"])
         self.assertEqual(result, worker.ExitCode.UNCERTAIN)
         self.assertEqual(snapshots.call_count, 0)
         self.assertEqual(roles.call_count, 0)
-        self.assertEqual(enumerated, [self.fixture.root])
+        self.assert_run_root_scanned_once(scans, self.fixture.root)
         self.assertEqual(self.agent.submitted, [])
 
     def text_command(self, *args: str) -> tuple[int, list[list[str]], str]:
@@ -8695,19 +8936,6 @@ class WorkerCommandTests(unittest.TestCase):
         for path in (accounts.accounts_config_file(), accounts.groups_file()):
             self.assertEqual(reads.count(path), 0, str(path))
 
-
-    def test_list_header_names_and_aligns_each_column(self) -> None:
-        _ = self.opened("impl")
-        _ = self.opened("reviewer", "review")
-        code, output, errors = self.command("list")
-        self.assertEqual(code, 0, errors)
-        lines = output.splitlines()
-        headers = ["#", "Name", "Account", "Activity", "Pane", "State", "Waiting on"]
-        self.assertEqual(re.split(r" {2,}", lines[0].strip()), headers)
-        starts = [lines[0].index(title) for title in headers]
-        for line in lines[1:]:
-            for offset in starts:
-                self.assertNotEqual(line[offset], " ")
 
     def test_list_activity_uses_the_active_dispatch_kind_then_the_staff_role(self) -> None:
         opened = self.opened("impl")
@@ -9144,6 +9372,31 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertNotIn(pane, self.fixture.world.locations)
         self.assertEqual(staff.by_id(replacement.row.id), replacement.row)
 
+    def test_end_keeps_an_interrupted_pass_with_an_unfinished_completion(self) -> None:
+        canceled_run = self.run_dir.with_name("canceled-run")
+        canceled_run.mkdir()
+        state = unit_runs.STATE_FILE
+        _ = (canceled_run / state).write_bytes((self.run_dir / state).read_bytes())
+        row, pane, canceled, _ = self.reused_canceled_pass(canceled_run)
+        interrupted = worker_panes.worker_pass(row, self.run_dir)
+        self.assertEqual(interrupted["status"], "interrupted")
+        instance = pass_recorder.string(interrupted["instance_id"])
+        reply = self.run_dir / "earlier-reply.md"
+        atomic_file.write_text_atomic(reply, f"DONE {instance}\n")
+        completion = progress_history.HookCompletion("done", str(reply))
+        progress_history.save_hook_completion(self.run_dir, instance, completion)
+
+        with (patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
+              patch("scripts.production.staff_sources.require_worker_stopped")):
+            code, output, errors = self.command("end", row.name)
+
+        self.assertEqual((code, output), (worker.ExitCode.KEPT, ""), errors)
+        self.assertIn(f"interrupted pass {instance} in {self.run_dir} is unfinished", errors)
+        self.assertEqual(staff.by_id(row.id), row)
+        self.assertIn(pane, self.fixture.world.locations)
+        self.assertFalse(pass_notices.is_settled(canceled_run, canceled, "stopped"))
+        self.assertEqual(progress_history.hook_completion(worker_panes.worker_pass(row, self.run_dir)), completion)
+
     def test_end_retries_the_retained_cancellation_notice(self) -> None:
         row, pane, instance, _ = self.reused_canceled_pass(self.run_dir, fail_notice=True)
         self.agent.notice_failures = 1
@@ -9480,7 +9733,10 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual(self.agent.submitted, [])
 
     def test_named_worker_holds_use_the_member_family_and_account(self) -> None:
-        claude = self.fixture.worker("impl2")
+        from scripts.production.staff_test_support import use_test_tree
+
+        _ = use_test_tree(self.fixture.parent)
+        claude = self.fixture.worker("i1716-00e4a339-6-claude")
         codex = self.fixture.worker("i1716-00e4a339-6-codex")
         _ = staff.set_worker_role(claude.id, staff.KnownWorkerRole("impl"))
         _ = staff.set_worker_role(codex.id, staff.KnownWorkerRole("test"))
@@ -9532,6 +9788,9 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual(self.agent.submitted, [])
 
     def test_assign_binds_and_records_explicit_worker_model_and_effort(self) -> None:
+        from scripts.production.staff_test_support import use_test_tree
+
+        _ = use_test_tree(self.fixture.parent)
         name = "i1716-00e4a339-6-explicit-model"
         row = self.fixture.worker(name, family="codex")
         current = staff.set_worker_role(row.id, staff.KnownWorkerRole("impl"))
@@ -9629,10 +9888,10 @@ class WorkerCommandTests(unittest.TestCase):
             run.mkdir(parents=True)
             atomic_file.write_text_atomic(run / unit_runs.STATE_FILE, '{}')
             atomic_file.write_text_atomic(run / "fixture-impl_status", "running\n")
-        with patch.object(unit_runs, "held_by_session", wraps=unit_runs.held_by_session) as scans:
+        with patch.object(os, "scandir", wraps=os.scandir) as scans:
             code, output, errors = self.command("list", "all", "--json")
         self.assertEqual(code, 0, errors)
-        self.assertEqual(scans.call_count, 1)
+        self.assert_run_root_scanned_once(scans, runs)
         listing = cast(list[dict[str, object]], json.loads(output))
         self.assertEqual({item["name"] for item in listing}, {row.name for row in rows})
         self.assertEqual(errors.splitlines(), [

@@ -22,7 +22,7 @@ from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from zoneinfo import ZoneInfo
 from types import SimpleNamespace
-from typing import NamedTuple, cast, override
+from typing import BinaryIO, NamedTuple, TextIO, cast, override
 from unittest.mock import ANY, Mock, call, patch
 
 
@@ -193,19 +193,20 @@ class UnitPhasesTests(unittest.TestCase):
                        "SHOWRUNNER_STATE_DIR": str(self.root / "state"),
                        "USER_ZONE": "",
                        "CHANGE_REVIEW_DIR": str(self.root), "REVIEW_LINKS_ROOT": str(self.root / "links")}
-        read_text = Path.read_text
+        open_path = Path.open
 
-        def read(path: Path, encoding: str | None = None, errors: str | None = None) -> str:
+        def open_source(path: Path, mode: str = "r", buffering: int = -1, encoding: str | None = None,
+                        errors: str | None = None, newline: str | None = None) -> TextIO | BinaryIO:
             if path == ledger:
                 raise PermissionError(str(path))
-            return read_text(path, encoding=encoding, errors=errors)
+            return cast(TextIO | BinaryIO, open_path(path, mode, buffering, encoding, errors, newline))
 
         with (patch.dict(os.environ, environment),
               patch.object(session_staff, "member_sources", return_value=session_staff.MemberSources(()))):
             cache = counts_row.write_unit(member.id)
             self.assertEqual(cache.read_text().splitlines()[:2], ["Review: 1 efficiency", ""])
             self.assertIn(str(self.root / "table-conf/user_zone.conf"), cache.read_text().splitlines()[2:])
-            with patch.object(Path, "read_text", read), patch.object(time, "time", return_value=1000):
+            with patch.object(Path, "open", open_source), patch.object(time, "time", return_value=1000):
                 cache = counts_row.write_unit(member.id)
             line, due, *sources = cache.read_text().splitlines()
             self.assertEqual((line, due), ("", "1007"))

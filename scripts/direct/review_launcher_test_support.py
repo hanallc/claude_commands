@@ -180,7 +180,7 @@ class ReviewLauncherFixture(LauncherFixture):
             _ = shutil.copy2(DIRECT_DIR.parent / "production" / name,
                              self.root / "scripts/production" / name)
         for directory, names in (("usage", ("agents_log.py",)),
-                                 ("herdr", ("place.py", "pane_launch.py")),
+                                 ("herdr", ("place.py", "pane_launch.py", "pane_env.py")),
                                  ("agents", ("remote.py",))):
             destination = self.root / "scripts" / directory
             destination.mkdir(exist_ok=True)

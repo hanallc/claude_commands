@@ -602,6 +602,24 @@ class DiskTests(unittest.TestCase):
         self.assertEqual(previous.read_text(), "last good snapshot\n")
         measure.assert_not_called()
 
+    def test_cli_runs_the_floor_check_after_the_snapshot(self) -> None:
+        from scripts.lint import sweep
+
+        calls: list[str] = []
+
+        def write(snapshot: object) -> None:
+            del snapshot
+            calls.append("write")
+
+        with (
+            mock.patch.object(disk, "snapshot"),
+            mock.patch.object(disk, "write_snapshot", side_effect=write),
+            mock.patch.object(sweep, "check_floor", side_effect=lambda: calls.append("check")),
+            mock.patch.object(sweep, "start_low_disk_sweep", side_effect=lambda: calls.append("low disk") or False),
+        ):
+            self.assertEqual(cli.main(["disk"]), 0)
+        self.assertEqual(calls, ["write", "check", "low disk"])
+
     def test_snapshot_round_trip_in_suite_log(self) -> None:
         root = self.base()
         test_index.point_root_at(self, root / "log")

@@ -1,6 +1,7 @@
 """Restart staff rows without a session journal."""
 from __future__ import annotations
 
+from scripts.herdr import foreground_test_support
 from scripts.lib.fixture_test_support import FixtureConfiguration, set_up_fixture
 from scripts.lint.memory_test_support import write_config_fixture
 
@@ -163,6 +164,36 @@ class ProfileSwitchPaneTests(unittest.TestCase):
                                        codex_switch_terminal="saved")
         self.assertEqual(terminal.call_args_list, [call("w1:p1"), call("w1:p1")])
         start.assert_called_once()
+
+    def test_codex_switch_checks_the_rollout_when_the_footer_is_cut(self) -> None:
+        client = herdr.Herdr("fixture")
+        identity = fixture_runtime_id("destination")
+        started = session_records.process_start(os.getpid())
+        assert started is not None
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = home / "sessions" / f"rollout-{identity}.jsonl"
+        path.parent.mkdir()
+        now = datetime.now(timezone.utc).isoformat()
+        rows = ({"type": "session_meta", "payload": {"id": identity}},
+                {"type": "turn_context", "payload": {"model": "gpt-6.2-sol", "effort": "high"}})
+        _ = path.write_text("".join(json.dumps({**row, "timestamp": now}) + "\n" for row in rows))
+        process = herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), started, {"CODEX_HOME": str(home)})
+        launch = herdr.ForegroundLaunch(process, 42, str(home), ["codex", "--model", "gpt-6-astra"])
+        with (patch.object(client, "command_terminal", return_value="terminal-1"),
+              patch.object(client, "native_pane_process", return_value=process),
+              patch.object(client, "foreground_launch", return_value=launch) as foreground,
+              patch.object(client, "command_footer", return_value=("  long assignment | long folder…",)) as footer):
+            settings = models_registry.LaunchSettings("codex", "gpt-6.2-sol", "high", "")
+            restart.verify_live_pane_profile(client, "w1:p1", identity, settings)
+            with self.assertRaisesRegex(ValueError, "the live profile does not match"):
+                restart.verify_live_pane_profile(client, "w1:p1", identity, settings._replace(model="gpt-6-astra"))
+            foreground.side_effect = (launch, replace(launch, pid=43))
+            with self.assertRaisesRegex(herdr_types.HerdrFailure, "the Codex profile owner changed"):
+                restart.verify_live_pane_profile(client, "w1:p1", identity, settings)
+            foreground.side_effect = None
+            footer.return_value = ("  long assignment | long folder",)
+            with self.assertRaisesRegex(ValueError, "the live profile does not match"):
+                restart.verify_live_pane_profile(client, "w1:p1", identity, settings)
 
     def test_profile_switch_checks_saved_session_and_terminal_before_launch(self) -> None:
         client = herdr.Herdr("fixture")
@@ -914,7 +945,8 @@ class MixedRestartTests(ShutdownTestCase):
             herdr.forget_pane_evidence(name, pane)
             with patch.object(client, "result", return_value=foreground):
                 scan = client.scan_row_panes(staff.initial_snapshot(), [dict(location)])
-            self.assertEqual([(item.pane, item.reason) for item in scan.unknown], [(pane, "starting or exiting")])
+            self.assertEqual([(item.pane, item.reason) for item in scan.unknown], [
+                (pane, "agent argv is unavailable: /proc read ENOENT. Foreground programs are codex")])
             return server
 
         with (patch.object(stop_resume, "_signal_process", stop), patch.object(herdr, "restore_server", restore)):
@@ -1564,6 +1596,7 @@ class RestartTests(RestartTestCase):
             publish_record(session, entry)
         _ = self.enterContext(patch.object(pane_record, "write", side_effect=write))
         _ = self.enterContext(patch.object(herdr.Herdr, "result", side_effect=self.layout_result))
+        foreground_test_support.write_argv(herdr.proc_root(), 990090, ["zsh"])
         _ = self.enterContext(patch.object(herdr.Herdr, "panes", side_effect=self.panes))
         _ = self.enterContext(patch.object(herdr.Herdr, "native_session", side_effect=self.native))
         def native_process(pid: int, _kind: str) -> herdr.NativeAgentProcess:
@@ -1604,6 +1637,7 @@ class RestartTests(RestartTestCase):
             return {"panes": [{**pane, "tab_id": f"w1:t{pane['pane_id'].rsplit('p', 1)[1]}"} for pane in self.panes()]}
         if arguments[:3] == ("pane", "process-info", "--pane"):
             index = int(arguments[3].rsplit("p", 1)[1])
+            foreground_test_support.write_argv(herdr.proc_root(), 990100 + index, ["claude"], only_missing=True)
             return {"process_info": {"shell_pid": 990090, "foreground_process_group_id": 990100 + index,
                 "foreground_processes": [{"pid": 990100 + index, "argv": ["claude"]}]}}
         raise AssertionError(arguments)
@@ -3535,7 +3569,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                 def process(pid: int, _started: str) -> sessions.LiveSessionProcess:
                     return sessions.LiveSessionProcess(pid)
 
-                def native(pid: int, _kind: str) -> herdr.NativeAgentProcess:
+                def native(pid: int, _kind: str, _reported: str = "") -> herdr.NativeAgentProcess:
                     identity = str(self.rows[pid - 990100].current_session)
                     evidence = herdr.PaneSessionReport(identity) if kind == "codex" else herdr.EnvironmentThread(identity)
                     return herdr.NativeAgentProcess(evidence, "fixture-start", {})
@@ -3684,6 +3718,32 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                         self.assertIsInstance(cast(object, launch.call_args.args[5]),
                             herdr.OpeningPrompt if kind == "claude" and isinstance(opening, herdr.OpeningPrompt)
                             else herdr.NoOpeningPrompt)
+
+    def test_start_row_sends_the_resume_prompt_when_claude_becomes_ready_late(self) -> None:
+        """rca 261211-1: in a 74-session restart, Claude became ready after the launch deadline."""
+        row = self.rows[0]
+        late = herdr.ClaudeStartupUnconfirmed("unit: Claude did not become ready; send the resume prompt by hand")
+        for retried in (herdr.PromptSubmitted(datetime.now(timezone.utc)),
+                        herdr.PromptNotSubmitted("destination never became ready for input")):
+            with self.subTest(retried=type(retried).__name__):
+                self.running.clear()
+                client = herdr.Herdr("agents")
+                outcome: str | Exception
+                with (patch.object(restart, "session_launch",
+                                   return_value=("claude", {}, ["--resume", str(row.current_session)])),
+                      patch.object(herdr, "launch_prepared_agent", return_value=herdr.AgentLaunched("w1:p0", late)),
+                      patch.object(client, "submit_opening_prompt", return_value=retried) as submit):
+                    try:
+                        outcome = restart.start_row(row, staff.StaffSnapshot(self.rows), client,
+                                                    opening=herdr.OpeningPrompt("Continue where you stopped."))
+                    except OSError as error:
+                        outcome = error
+                self.assertEqual(submit.call_args.args[0], "w1:p0")
+                if isinstance(retried, herdr.PromptSubmitted):
+                    self.assertEqual(outcome, "w1:p0")
+                else:
+                    self.assertIsInstance(outcome, OSError)
+                    self.assertIn("by hand", str(outcome))
 
     def test_start_row_selects_the_workers_account_unless_the_target_is_explicit(self) -> None:
         self.running.clear()
@@ -4186,6 +4246,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                 if workspace_label == "morty" and own_only:
                     pid = 990102
                 argv = ["claude"] if pid in (990101, 990102) else ["zsh"]
+                foreground_test_support.write_argv(herdr.proc_root(), pid, argv)
                 return {"process_info": {"shell_pid": 990000, "foreground_process_group_id": pid,
                     "foreground_processes": [{"pid": pid, "name": argv[0], "argv": argv}]}}
             raise AssertionError(arguments)
@@ -4316,6 +4377,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                 process_info = client.result
                 def current_process(*arguments: str, deadline: float = math.inf) -> dict[str, object]:
                     if arguments == ("pane", "process-info", "--pane", "new") and producer.current_session in self.running:
+                        foreground_test_support.write_argv(herdr.proc_root(), 456, ["claude"])
                         return {"process_info": {"shell_pid": 998042, "foreground_process_group_id": 456,
                             "foreground_processes": [{"pid": 456, "name": "claude", "argv": ["claude"]}]}}
                     return process_info(*arguments, deadline=deadline)
@@ -5507,6 +5569,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
             if arguments == ("pane", "list"):
                 return {"panes": [*self.panes(), pane]}
             if arguments == ("pane", "process-info", "--pane", "w1:p9"):
+                foreground_test_support.write_argv(herdr.proc_root(), 990109, ["codex"])
                 return {"process_info": {"foreground_processes": [{"pid": 990109, "argv": ["codex"]}]}}
             return self.layout_result(*arguments)
 
@@ -5992,6 +6055,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                 self.assertEqual(arguments, ("pane", "process-info", "--pane", "w1:p0"))
                 reads += 1
                 pid = 990100 if reads == 1 else 990090
+                foreground_test_support.write_argv(herdr.proc_root(), pid, ["claude"] if reads == 1 else ["zsh"])
                 return {"process_info": {"shell_pid": 990090, "foreground_process_group_id": pid,
                     "foreground_processes": [{"pid": pid, "name": "claude" if reads == 1 else "zsh",
                                                "argv": ["claude"] if reads == 1 else ["zsh"]}]}}
@@ -6047,6 +6111,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                     selected = arguments[-1]
                     shell = selected == "w1:p0" and now[0] >= exit_at
                     pid = 990090 if shell else 990100 if selected == "w1:p0" else 990101
+                    foreground_test_support.write_argv(herdr.proc_root(), pid, ["zsh"] if shell else ["claude"])
                     return {"process_info": {"shell_pid": 990090, "foreground_process_group_id": pid,
                         "foreground_processes": [{"pid": pid, "name": "zsh" if shell else "claude",
                                                    "argv": ["zsh"] if shell else ["claude"]}]}}

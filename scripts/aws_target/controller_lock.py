@@ -6,6 +6,7 @@ import fcntl
 from pathlib import Path
 
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
+from scripts.lib import file_lock
 from scripts.lib.file_lock import LockResult
 
 
@@ -29,7 +30,8 @@ def ledger_writer(directory: Path) -> Generator[None]:
         yield
         return
     folder.mkdir(parents=True, exist_ok=True)
-    with (folder / _WRITERS_LOCK).open('a') as lock:
+    path = folder / _WRITERS_LOCK
+    with file_lock.open_lock_file(path) as lock, file_lock.recorded(lock.fileno(), path):
         try:
             fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -71,7 +73,8 @@ def account_stack_lock(directory: Path, *, shared: bool = False) -> Generator[Lo
     """Take the account stack lock without waiting."""
     gate = directory / 'gate-up'
     gate.mkdir(parents=True, exist_ok=True)
-    with (gate / 'controller.lock').open('a') as lock:
+    path = gate / 'controller.lock'
+    with file_lock.open_lock_file(path) as lock, file_lock.recorded(lock.fileno(), path):
         mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
         try:
             fcntl.flock(lock, mode | fcntl.LOCK_NB)
@@ -85,7 +88,10 @@ def account_stack_lock(directory: Path, *, shared: bool = False) -> Generator[Lo
 def control_lock(directory: Path, *, existing: bool = False) -> Generator[None, None, None]:
     if not existing:
         directory.mkdir(parents=True, exist_ok=True)
-    with (directory / 'controller.lock').open('r' if existing else 'a') as lock:
+    path = directory / 'controller.lock'
+    if existing and not path.exists():
+        raise FileNotFoundError(path)
+    with file_lock.open_lock_file(path) as lock, file_lock.recorded(lock.fileno(), path):
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
             yield

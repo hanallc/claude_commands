@@ -95,10 +95,42 @@ class QualifiedRecoveryTests(StaffTestCase):
             record, rows=tuple(fenced if row.id == fenced.id else row for row in record.rows)).encode())
         return fenced
 
+    def test_watchdog_selects_the_test_unit_route_by_kind(self) -> None:
+        live_parent = fixture_member("showrunner", name="fixture-live-parent")
+        test_parent = fixture_member("test_showrunner", name="fixture-test-parent")
+        live = fixture_member("unit", name="fixture-live", parent=live_parent.id,
+                              worktree=staff.PresentWorktree("natedev", self.root / "live"))
+        test = fixture_member("test_unit", name="fixture-test", parent=test_parent.id,
+                              worktree=staff.PresentWorktree("natedev", self.root / "test"))
+        groups = role_map.groups_file()
+        groups.parent.mkdir(parents=True, exist_ok=True)
+        _ = groups.write_text('{"units":"claude2","test":{"claude":"claude3"}}')
+        sources = unit_watchdog._sources  # pyright: ignore[reportPrivateUsage]
+        with (patch.object(unit_watchdog, "local_machine", return_value="natedev"),
+              patch.object(role_map, "is_role_map_host", return_value=True),
+              patch.object(accounts, "role_account", return_value=accounts.NamedAccount("claude2", self.root / ".claude2")),
+              patch.object(pane_record, "launch_for_session", return_value={"ended": False})):
+            live_source = sources()[live_parent.name, live.name]
+            test_source = sources(kind="test_unit")[test_parent.name, test.name]
+        assert isinstance(live_source, unit_watchdog.RecoverySource)
+        assert isinstance(test_source, unit_watchdog.RecoverySource)
+        self.assertEqual((live_source.kind, live_source.label), ("unit", "claude2"))
+        self.assertEqual((test_source.kind, test_source.label), ("test_unit", "claude3"))
+
+    def test_watchdog_checks_a_retained_test_unit_without_the_live_listing(self) -> None:
+        parent = fixture_member("test_showrunner", name="fixture-test-parent")
+        test = fixture_member("test_unit", name="fixture-test", parent=parent.id)
+        test_owner = unit_watchdog._checked_test_unit  # pyright: ignore[reportPrivateUsage]
+        with (patch.object(unit_lookup, "every_labeled_session", side_effect=AssertionError("live unit listing")),
+              patch.object(unit_lookup, "observed_session_labels",
+                           return_value=session_staff.SessionLabelObservations(())),
+              patch.object(unit_lookup, "member_sources", return_value=session_staff.MemberSources(()))):
+            self.assertIsInstance(test_owner(parent.name, test.id), unit_lookup.ProvedAbsentUnit)
+
     def test_queued_recovery_leaves_the_successor_alone(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-1"
-        parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
-        director = fixture_member("unit", name=f"{prefix}-director", parent=parent.id)
+        parent = fixture_member("test_showrunner", name=f"{prefix}-showrunner")
+        director = fixture_member("test_unit", name=f"{prefix}-director", parent=parent.id)
         first = staff.publish_owner(director, director.current_session, "claude", "natedev", started_at=NOW)
         owner = staff.resolve_owner(staff.snapshot(), director.id)
         assert isinstance(owner, staff.StaffOwner)
@@ -119,7 +151,7 @@ class QualifiedRecoveryTests(StaffTestCase):
 
     def test_queued_recovery_requires_a_native_stop_after_its_pane_is_absent(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-1"
-        parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
+        parent = fixture_member("test_showrunner", name=f"{prefix}-showrunner")
         cases = (
             ("stopped", herdr.StoppedConversation(), sessions.SessionNotLive(), ""),
             ("live", herdr.LiveConversation("codex", (123,)), sessions.LiveSessionProcess(123), ""),
@@ -128,7 +160,7 @@ class QualifiedRecoveryTests(StaffTestCase):
         )
         families: tuple[staff.NativeFamily, ...] = ("codex", "claude")
         for family in families:
-            director = fixture_member("unit", name=f"{prefix}-{family}", parent=parent.id)
+            director = fixture_member("test_unit", name=f"{prefix}-{family}", parent=parent.id)
             _ = staff.publish_owner(director, director.current_session, family, "natedev", started_at=NOW)
             owner = staff.resolve_owner(staff.snapshot(), director.id)
             assert isinstance(owner, staff.StaffOwner)
@@ -138,7 +170,8 @@ class QualifiedRecoveryTests(StaffTestCase):
                 with (self.subTest(family=family, native=native),
                       patch.object(unit_watchdog, "local_machine", return_value="natedev"),
                       patch.object(remote, "local_machine", return_value="natedev"),
-                      patch.object(unit_lookup, "every_labeled_session", return_value=observations),
+                      patch.object(unit_watchdog, "_checked_test_unit",
+                                   return_value=observations.checked_unit(parent.name, director.name)),
                       patch.object(herdr, "read_conversation", return_value=codex),
                       patch.object(sessions, "session_liveness", return_value=claude),
                       patch.object(stop_resume, "resume",
@@ -153,8 +186,8 @@ class QualifiedRecoveryTests(StaffTestCase):
 
     def test_watchdog_resumes_only_the_admitted_account_move(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-1"
-        parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
-        director = fixture_member("unit", name=f"{prefix}-director", parent=parent.id)
+        parent = fixture_member("test_showrunner", name=f"{prefix}-showrunner")
+        director = fixture_member("test_unit", name=f"{prefix}-director", parent=parent.id)
         _ = staff.publish_owner(director, director.current_session, "claude", "natedev", started_at=NOW)
         owner = staff.resolve_owner(staff.snapshot(), director.id)
         assert isinstance(owner, staff.StaffOwner)
@@ -167,7 +200,8 @@ class QualifiedRecoveryTests(StaffTestCase):
                                           moves.LatestMoveRequest("fixture-move", "claude2"))
         with (patch.object(unit_watchdog, "local_machine", return_value="natedev"),
               patch.object(remote, "local_machine", return_value="natedev"),
-              patch.object(unit_lookup, "every_labeled_session", return_value=observations),
+              patch.object(unit_watchdog, "_checked_test_unit",
+                           return_value=observations.checked_unit(parent.name, director.name)),
               patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
               patch.object(moves, "read_member_move_claims", return_value=claims),
               patch.object(role_map, "is_role_map_host", return_value=True),
@@ -189,8 +223,8 @@ class QualifiedRecoveryTests(StaffTestCase):
 
     def test_watchdog_recovers_the_saved_move_after_the_source_host_is_lost(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-1"
-        parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
-        director = fixture_member("unit", name=f"{prefix}-director", parent=parent.id,
+        parent = fixture_member("test_showrunner", name=f"{prefix}-showrunner")
+        director = fixture_member("test_unit", name=f"{prefix}-director", parent=parent.id,
                                   worktree=staff.PresentWorktree("natedev", self.root))
         first = staff.publish_owner(director, director.current_session, "claude", "natedev", started_at=NOW)
         original = staff.resolve_owner(staff.snapshot(), director.id)
@@ -231,14 +265,15 @@ class QualifiedRecoveryTests(StaffTestCase):
             observed = session_staff.LabeledProductions({}, members={parent.name: (adopted.name,)},
                                                         staff_owners={parent.name: {adopted.name: owner}})
             with (patch.object(remote, "local_machine", return_value="mac"),
-                  patch.object(unit_lookup, "every_labeled_session", return_value=observed),
+                  patch.object(unit_watchdog, "_checked_test_unit",
+                               return_value=observed.checked_unit(parent.name, adopted.name)),
                   patch.object(pane_record, "launch_for_session", return_value=None),
                   patch.object(moves, "store_file", return_value=destination_store),
                   patch.object(role_map, "is_role_map_host", return_value=False),
                   patch.object(role_map, "ssh_role_map", side_effect=authority_command) as authority):
                 self.assertIs(moves.read_member_move_claims(adopted.id).admitted, moves.NoAdmittedMemberMove.NONE)
                 self.assertIsInstance(moves.read_pending_move_request(adopted.current_session), moves.NoLatestMoveRequest)
-                source = unit_watchdog._sources()[(parent.name, adopted.name)]  # pyright: ignore[reportPrivateUsage]
+                source = unit_watchdog._sources(kind="test_unit")[(parent.name, adopted.name)]  # pyright: ignore[reportPrivateUsage]
                 assert isinstance(source, unit_watchdog.RecoverySource)
                 self.assertEqual(source.label, "claude2")
                 authority.assert_called_once_with(("member-move-claim", "recover", adopted.id, adopted.current_session))
@@ -273,8 +308,8 @@ class QualifiedRecoveryTests(StaffTestCase):
 
     def test_quota_signal_rechecks_the_move_claim_and_account_capacity(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-1"
-        parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
-        director = fixture_member("unit", name=f"{prefix}-director", parent=parent.id)
+        parent = fixture_member("test_showrunner", name=f"{prefix}-showrunner")
+        director = fixture_member("test_unit", name=f"{prefix}-director", parent=parent.id)
         _ = staff.publish_owner(director, director.current_session, "codex", "natedev", started_at=NOW)
         lifetime = ProcessLifetime(12345, "fixture-start")
         process = codex_hard_stop.AccountStopProcess(
@@ -336,8 +371,8 @@ class QualifiedRecoveryTests(StaffTestCase):
 
     def test_quota_signal_requires_an_exact_native_claim_when_no_staff_row_matches(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-1"
-        parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
-        director = fixture_member("unit", name=f"{prefix}-director", parent=parent.id)
+        parent = fixture_member("test_showrunner", name=f"{prefix}-showrunner")
+        director = fixture_member("test_unit", name=f"{prefix}-director", parent=parent.id)
         _ = staff.publish_owner(director, director.current_session, "codex", "natedev", started_at=NOW)
         leader = ProcessLifetime(12345, "fixture-start")
         process = codex_hard_stop.AccountStopProcess(
@@ -390,15 +425,15 @@ class QualifiedRecoveryTests(StaffTestCase):
 
     def test_notice_retry_keeps_its_receipt_after_director_transfer(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-1"
-        parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
-        director = fixture_member("unit", name=f"{prefix}-director", parent=parent.id)
+        parent = fixture_member("test_showrunner", name=f"{prefix}-showrunner")
+        director = fixture_member("test_unit", name=f"{prefix}-director", parent=parent.id)
         first = staff.publish_owner(director, director.current_session, "codex", "natedev", started_at=NOW)
         successor = staff.native_id(fixture_runtime_id(f"{prefix}-successor"))
         sent: list[str] = []
         forwarded: list[tuple[str, int]] = []
         daemon = codex_daemon.CodexDaemon(self.root / "daemon", self.root / "codex.sock")
         world = PaneWorld()
-        self.addCleanup(world.process_directory.cleanup)
+        world.bind_process_root(self)
         pane_notice = "Fixture notice while the first pane lock is busy"
         config_dir = Path(os.environ["CONF_DIR"])
         _ = write_config_fixture(config_dir / "script_prompts.conf")
@@ -547,8 +582,8 @@ class QualifiedRecoveryTests(StaffTestCase):
     def test_notice_proof_write_failure_blocks_retry_past_the_cutoff(self) -> None:
         _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "machines.conf")
         prefix = f"i1716-{uuid4().hex[:8]}-5a"
-        parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
-        director = fixture_member("unit", name=f"{prefix}-director", parent=parent.id)
+        parent = fixture_member("test_showrunner", name=f"{prefix}-showrunner")
+        director = fixture_member("test_unit", name=f"{prefix}-director", parent=parent.id)
         first = staff.publish_owner(director, director.current_session, "codex", "natedev", started_at=NOW)
         owner = staff.resolve_owner(staff.snapshot(), director.id)
         assert isinstance(owner, staff.StaffOwner)
@@ -556,7 +591,7 @@ class QualifiedRecoveryTests(StaffTestCase):
         delivered: list[str] = []
         unproved: list[staff.DeliveryReservation] = []
         delivery_id = f"{prefix}-notice"
-        options = send.parse(["--announcement", "--from", prefix, "--to", director.id, "--recipient-kind", "unit",
+        options = send.parse(["--announcement", "--from", prefix, "--to", director.id, "--recipient-kind", "test_unit",
                               "--delivery-id", delivery_id, "--text", "Fixture recovery notice"])
 
         def visible(thread: str) -> roster.Roster:
@@ -819,6 +854,32 @@ class UnitWatchdogTests(unittest.TestCase):
         current = unit_watchdog._read_state()  # pyright: ignore[reportPrivateUsage]
         self.assertEqual(current["missing"], saved["missing"])
         self.assertIn("job", current["alpha"], "the healthy production must still start recovery")
+        self.complete_jobs()
+        self.assertEqual(len(self.commands), 1)
+
+    def test_test_discovery_reports_one_failure_after_live_recovery_dispatch(self) -> None:
+        from scripts.lib.file_lock import LockAvailability, probe_existing_exclusive
+
+        _ = self.add_unit("alpha")
+        self.die("alpha")
+        _ = self.pass_at(0)
+        sources = unit_watchdog._sources  # pyright: ignore[reportPrivateUsage]
+
+        def discover(report: Callable[[str], None], *, kind: Literal["unit", "test_unit"] = "unit"
+                     ) -> dict[tuple[str, str], unit_watchdog.RecoverySource | unit_watchdog.NoRecovery]:
+            if kind == "test_unit":
+                self.assertIn("job", unit_watchdog._read_state()["alpha"])  # pyright: ignore[reportPrivateUsage]
+                lock = unit_watchdog._state_file().with_suffix(".lock")  # pyright: ignore[reportPrivateUsage]
+                self.assertIs(probe_existing_exclusive(lock), LockAvailability.AVAILABLE)
+                raise OSError("fixture test lookup failed")
+            return sources(report, kind=kind)
+
+        with patch.object(unit_watchdog, "_sources", side_effect=discover):
+            lines = self.pass_at(2)
+            exit_report = self.pass_at(2, exited=unit_watchdog.ExitRecovery("alpha", None))
+        self.assertEqual([line for line in lines if "fixture test lookup failed" in line],
+                         ["watchdog: test unit discovery: fixture test lookup failed"])
+        self.assertFalse(any("test lookup" in line for line in exit_report))
         self.complete_jobs()
         self.assertEqual(len(self.commands), 1)
 

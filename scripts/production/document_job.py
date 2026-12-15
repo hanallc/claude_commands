@@ -18,7 +18,7 @@ from scripts.herdr import herdr, herdr_types, pane_launch, worker_panes
 from scripts.lib import atomic_file, conf, file_lock, models_registry, process_start, transcripts
 from scripts.message import session_send
 from scripts.production import staff, worker_admission
-from scripts.production.development_roles import is_test_role
+from scripts.production.development_roles import is_test_kind
 from scripts.whoami import quota_state
 
 if TYPE_CHECKING:
@@ -51,16 +51,18 @@ def document_job_profile(role: staff.DocumentJobRole, name: str, *, explicit_ast
 
 
 def document_job_launch_options(job: astra_work.DocumentJob, folder: Path) -> tuple[dict[str, str], list[str]]:
+    _, environment, arguments = _document_job_launch(job, folder)
+    return environment, arguments
+
+
+def _document_job_launch(job: astra_work.DocumentJob, folder: Path) -> tuple[astra_work.JobProfile, dict[str, str], list[str]]:
     from scripts.agents import member_launch
     from scripts.hooks import codex_hooks
-    from scripts.whoami.note_file import NumberedAccountLabel, parse_account_label
 
     profile = job.profile
-    choice = parse_account_label(profile.account)
-    if not isinstance(choice, NumberedAccountLabel) or choice.tool != profile.family:
-        raise ValueError("The saved document job account cannot run its native family.")
-    configured = member_launch.ConfiguredLaunch(choice, member_launch.ModelId(profile.model),
-                                                 member_launch.Effort(profile.effort))
+    settings = models_registry.LaunchSettings(profile.family, profile.model, profile.effort, profile.service_tier)
+    configured = member_launch.document_job_account(settings)
+    profile = replace(profile, account=configured.account.label)
     selected = accounts.configured_launch_account(configured)
     home = (selected.dir if isinstance(selected, accounts.NamedAccount) else selected.home).resolve()
     checkout = Path(job.brief.checkout)
@@ -68,7 +70,6 @@ def document_job_launch_options(job: astra_work.DocumentJob, folder: Path) -> tu
         hook = codex_hooks.document_job_hooks(folder, home, checkout, profile.family)
     except codex_hooks.HookError as error:
         raise ValueError(str(error)) from error
-    settings = models_registry.LaunchSettings(profile.family, profile.model, profile.effort, profile.service_tier)
     if profile.family == "claude":
         key = "CLAUDE_CONFIG_DIR"
         tools = "Read,Grep,Glob,Edit,Write" if job.brief.role == "designer" else worker_panes.CLAUDE_REVIEW_TOOLS
@@ -94,14 +95,15 @@ def document_job_launch_options(job: astra_work.DocumentJob, folder: Path) -> tu
             options.extend(("-c", f"model_instructions_file={json.dumps(str(context_path))}"))
         arguments = member_launch.codex_command(options, settings=settings, sandbox=sandbox,
                                                   trust_folder=checkout).arguments
-    return {key: str(home), astra_work.JOB_ENV: str(folder)}, arguments
+    return profile, {key: str(home), member_launch.DOCUMENT_JOB_ENV: str(folder)}, arguments
 
 
 def verify_document_job_policy(job: astra_work.DocumentJob, folder: Path, account_home: str, environment: dict[str, str],
                                arguments: list[str]) -> None:
+    from scripts.agents import member_launch
     profile = job.profile
     key = "CLAUDE_CONFIG_DIR" if profile.family == "claude" else "CODEX_HOME"
-    if environment.get(key) != account_home or environment.get(astra_work.JOB_ENV) != str(folder):
+    if environment.get(key) != account_home or environment.get(member_launch.DOCUMENT_JOB_ENV) != str(folder):
         raise ValueError("The native client did not select the saved account home.")
     required = {"--model": profile.model}
     if profile.family == "codex":
@@ -205,7 +207,7 @@ def start_document_job(folder: Path, caller: staff.StaffRow) -> astra_work.Docum
             for revision in job.brief.documents:
                 if astra_work.job_input_revision(checkout, folder, revision.path) != revision:
                     raise ValueError("A document revision changed before launch.")
-            environment, arguments = document_job_launch_options(job, folder)
+            profile, environment, arguments = _document_job_launch(job, folder)
             prepared = herdr.prepare_agent_environment(str(checkout), environment)
             if isinstance(prepared, nix_env.Refused):
                 raise ValueError(str(prepared))
@@ -218,7 +220,7 @@ def start_document_job(folder: Path, caller: staff.StaffRow) -> astra_work.Docum
             account_key = "CODEX_HOME" if job.profile.family == "codex" else "CLAUDE_CONFIG_DIR"
             attempt = astra_work.JobLaunchUnproved(remote.local_machine(), datetime.now(timezone.utc).isoformat(),
                                                   client.session, environment[account_key])
-            job = replace(job, launch=attempt)
+            job = replace(job, profile=profile, launch=attempt)
             pending = _job_pending_path(job.id)
             pending.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             atomic_file.write_text_atomic(pending, str(folder) + "\n", new_file_mode=0o600)
@@ -241,9 +243,18 @@ def start_document_job(folder: Path, caller: staff.StaffRow) -> astra_work.Docum
                 return job
             pane = launched.pane
         else:
+            from scripts.agents import member_launch
+
             attempt = job.launch
             if not staff.same_worktree_host(attempt.host, remote.local_machine()):
                 return job
+            profile = job.profile
+            settings = models_registry.LaunchSettings(profile.family, profile.model, profile.effort, profile.service_tier)
+            configured = member_launch.document_job_account(settings)
+            selected = accounts.configured_launch_account(configured)
+            home = selected.dir if isinstance(selected, accounts.NamedAccount) else selected.home
+            if Path(attempt.account_home) != home.resolve():
+                raise ValueError(f"The saved document job home does not match the {profile.family} test account {selected.label}.")
             client = herdr.Herdr(attempt.herdr_session)
             matches = [row for row in client.panes() if row.get("label") == job.name]
             if len(matches) != 1:
@@ -598,7 +609,7 @@ def _deliver_document_job_notice(folder: Path, job: astra_work.DocumentJob,
     if staff.delivery_recorded(caller, outcome.notice_id):
         return True
     target = staff.resolve_owner(staff.snapshot(), caller)
-    if not isinstance(target, (staff.StaffOwner, staff.LegacyOwner)) or not is_test_role(target.row.name):
+    if not isinstance(target, (staff.StaffOwner, staff.LegacyOwner)) or not is_test_kind(target.row.kind):
         return False
     script = Path(__file__).resolve().parents[1]
     host = job.launch.host if isinstance(job.launch, astra_work.DocumentJobClient) else remote.local_machine()

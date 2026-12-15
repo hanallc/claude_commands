@@ -91,6 +91,7 @@ from threading import Thread, get_ident
 from typing import Literal, Protocol, TypedDict, cast
 from urllib.parse import unquote, unquote_to_bytes, urlsplit
 
+from scripts.production.development_roles import base_kind
 from scripts.lib import build_folder_lock, build_folders, cargo_output, conf, copy_record, git_files, removal_guard, session_folder, time_limit  # noqa: E402
 from scripts.lib import recorder_snapshot  # noqa: E402
 from scripts.lib.cargo_output import CACHE_TAG as CACHE_TAG, CARGO_TAG_LINE as CARGO_TAG_LINE, STYLE_TARGET_NAME as STYLE_TARGET_NAME
@@ -1160,10 +1161,10 @@ def new_worker(word: str = "", *,
         scratch_settings = conf.read("scratch")
     record = staff.snapshot()
     worker = record.by_current_session(staff.runtime_id())
-    if worker is None or worker.kind != "worker" or not isinstance(worker.parent, staff.ReportsTo):
+    if worker is None or base_kind(worker.kind) != "worker" or not isinstance(worker.parent, staff.ReportsTo):
         raise ScratchError("--worker requires the caller's worker staff row")
     unit = record.by_id(worker.parent.id)
-    if unit is None or unit.kind != "unit" or not isinstance(unit.parent, staff.ReportsTo):
+    if unit is None or base_kind(unit.kind) != "unit" or not isinstance(unit.parent, staff.ReportsTo):
         raise ScratchError("--worker requires the worker's unit staff row")
     showrunner = record.by_id(unit.parent.id)
     if showrunner is None or showrunner.kind != "showrunner":
@@ -3936,6 +3937,42 @@ def remove_task_copy_locked(path: Path, task: str, now: float, *, require_task: 
     if not idle:
         return KeptFolder(path, BUSY_REASON)
     return remove_task_copy(path, task, now, require_task=require_task, scratch_settings=scratch_settings)
+
+
+RUN_VERIFY_CACHE = "verify_cache"
+# A folder holding any of these is a checkout or a cargo target.
+RUN_COPY_MARKERS = (".git", ".rustc_info.json", "CACHEDIR.TAG")
+
+
+def is_run_copy(folder: str) -> bool:
+    return any(os.path.lexists(os.path.join(folder, marker)) for marker in RUN_COPY_MARKERS)
+
+
+def run_scratch_folders(run: Path, protected: Collection[Path]) -> list[Path]:
+    """verify_cache/ and each outermost checkout or cargo target under run, never run itself or a protected folder."""
+    if run.is_symlink() or not run.is_dir():
+        return []
+    found: list[Path] = []
+    frontier = [str(run)]
+    while frontier:
+        current = frontier.pop()
+        try:
+            with os.scandir(current) as entries:
+                listed = list(entries)
+                folders = {entry.path for entry in listed if entry.is_dir(follow_symlinks=False)}
+        except OSError:
+            continue
+        for folder in sorted(folders):
+            candidate = Path(folder).resolve()
+            if candidate in protected:
+                continue
+            if ((current == str(run) and os.path.basename(folder) == RUN_VERIFY_CACHE)
+                    or is_run_copy(folder) or removal_mark(Path(folder)).exists()):
+                if not any(candidate in cwd.parents for cwd in protected):
+                    found.append(Path(folder))
+            else:
+                frontier.append(folder)
+    return found
 
 
 def chosen_task(arguments: argparse.Namespace) -> str:

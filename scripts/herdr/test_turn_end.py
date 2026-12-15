@@ -32,10 +32,11 @@ from typing import Literal, cast, final, override
 from unittest.mock import patch
 
 from scripts.accounts import accounts, refusal_watch, refusals
+from scripts.agents import detached_wait_test_support as waiter_fixture
 from scripts.agents import detached_run_process, detached_runs, restart, shutdown, shutdown_record, stop_resume, worker_lifecycle
 from scripts.astra import astra_roles
 from scripts.direct import assign, progress_history
-from scripts.herdr import herdr, pass_notices, side_pane, turn_end, worker_panes
+from scripts.herdr import herdr, herdr_types, pass_notices, side_pane, turn_end, worker_panes
 from scripts.herdr.test_worker_panes import live_detached_run, prepare_recorder_history
 from scripts.lib import atomic_file, copy_record, process_start, scratch, unit_runs
 from scripts.message import codex_daemon, roster, send
@@ -120,6 +121,79 @@ class NativeHookEntryTests(unittest.TestCase):
             start.assert_not_called()
             self.assertEqual(output.getvalue(), "")
 
+    def test_a_failed_separate_handler_tells_the_director(self) -> None:
+        value: dict[str, object] = {"hook_event_name": "Stop", "session_id": "native-thread",
+                                    "last_assistant_message": "The work is complete."}
+        failure = herdr_types.HerdrFailure("herdr agent get: agent_not_found")
+        with (patch.object(turn_end, "handle", side_effect=failure),
+              patch.object(turn_end, "_report_hook_failure") as report,
+              patch.object(sys, "stdin", io.StringIO(json.dumps(value))),
+              redirect_stderr(io.StringIO())):
+            self.assertEqual(turn_end.main(["--handle-hook"]), 1)
+        report.assert_called_once_with(replace(turn_end.WorkerEvent("native-thread", reply="The work is complete."),
+                                               native_stop=value), failure)
+
+    def failure_record(self) -> SimpleNamespace:
+        row = SimpleNamespace(name="test211b")
+        director = SimpleNamespace(id=staff.StaffId("director-id"))
+
+        def by_current_session(thread: str) -> SimpleNamespace | None:
+            return row if thread == "native-thread" else None
+
+        def parent_of(found: SimpleNamespace) -> SimpleNamespace | None:
+            return director if found is row else None
+
+        return SimpleNamespace(by_current_session=by_current_session, parent_of=parent_of)
+
+    def failure_keys(self, events: list[tuple[turn_end.WorkerEvent, str]]) -> list[str]:
+        keys: list[str] = []
+        for event, error in events:
+            with (patch.object(staff, "snapshot", return_value=self.failure_record()),
+                  patch.object(turn_end, "_log_hook_event"),
+                  patch.object(send, "send", return_value=SimpleNamespace(outcome="sent", detail="")) as sent):
+                turn_end._report_hook_failure(event, OSError(error))  # pyright: ignore[reportPrivateUsage]
+            keys.append(str(cast(send.Options, sent.call_args.args[0]).key))
+        return keys
+
+    def test_a_hook_failure_without_a_source_event_id_gets_its_own_key(self) -> None:
+        # A Claude Stop input has no turn_id: each failed Stop gets a new key, also with the same reply and error.
+        stop = turn_end.WorkerEvent("native-thread")
+        keys = self.failure_keys([(stop, "disk full"), (stop, "disk full")])
+        self.assertNotEqual(keys[0], keys[1])
+        finished = turn_end.WorkerEvent("native-thread", turn_end.EventKind.RUN_FINISHED)
+        keys = self.failure_keys([(finished, "disk full"), (finished, "disk full"), (finished, "lock lost")])
+        self.assertEqual(keys[0], keys[1])
+        self.assertEqual(len(set(keys)), 2)
+        coded = turn_end.WorkerEvent("native-thread", reply="Turn one.", source_event_id="native-thread:turn-1")
+        self.assertEqual(self.failure_keys([(coded, "disk full")]), ["worker-turn-hook-failed:native-thread:native-thread:turn-1"])
+
+    def test_a_hook_failure_is_logged_when_staff_is_unreadable(self) -> None:
+        event = turn_end.WorkerEvent("native-thread", reply="The work is complete.")
+        error = "x" * 5000
+        with (patch.object(staff, "snapshot", side_effect=staff.StaffUnreadable("staff record is locked")),
+              patch.object(turn_end, "_log_hook_event") as log,
+              patch.object(send, "send") as sent,
+              redirect_stderr(io.StringIO()) as errors):
+            turn_end._report_hook_failure(event, OSError(error))  # pyright: ignore[reportPrivateUsage]
+        logged = cast(str, log.call_args.args[1])
+        self.assertEqual((log.call_args.args[0], log.call_args.args[2]), (event, "unknown"))
+        self.assertTrue(logged.startswith("turn hook failed: OSError: x"))
+        self.assertEqual(len(logged), 1600)
+        sent.assert_not_called()
+        self.assertIn("StaffUnreadable: staff record is locked", errors.getvalue())
+
+    def test_a_hook_failure_notice_names_the_worker_and_the_error(self) -> None:
+        event = turn_end.WorkerEvent("native-thread", reply="The work is complete.", source_event_id="native-thread:turn-1")
+        record = self.failure_record()
+        with (patch.object(staff, "snapshot", return_value=record),
+              patch.object(turn_end, "_log_hook_event") as log,
+              patch.object(send, "send", return_value=SimpleNamespace(outcome="sent", detail="")) as sent):
+            turn_end._report_hook_failure(event, herdr_types.HerdrFailure("agent_not_found"))  # pyright: ignore[reportPrivateUsage]
+        log.assert_called_once_with(event, "turn hook failed: HerdrFailure: agent_not_found", "unknown")
+        options = cast(send.Options, sent.call_args.args[0])
+        self.assertIn("director-id", repr(options.selection))
+        self.assertEqual(options.text, "test211b: turn hook failed: HerdrFailure: agent_not_found")
+
 
 @final
 class PassNoticeOrderTests(unittest.TestCase):
@@ -201,6 +275,18 @@ class TurnEndTests(unittest.TestCase):
         self.case.setUp()
         self.addCleanup(self.case.doCleanups)
 
+    def use_test_parent(self) -> None:
+        self.case.fixture.use_test_parent()
+        owner = self.case.fixture.parent
+        _ = staff.set_run(owner.id, staff.OpenRun(self.case.run_dir))
+        path = self.case.run_dir / "progress_history_state.json"
+        saved = cast(dict[str, object], json.loads(path.read_text()))
+        saved["owner_staff_id"] = owner.id
+        main = cast(dict[str, object], saved["main_agent"])
+        main["session_id"] = owner.current_session
+        atomic_file.write_text_atomic(path, json.dumps(saved))
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"CODEX_THREAD_ID": owner.current_session})))
+
     def codex_caller(self, row: staff.StaffRow, host: str) -> roster.Roster:
         entry = roster.RosterEntry(
             machine=host, kind="codex", role="unit director", name=row.name, status="idle",
@@ -212,6 +298,7 @@ class TurnEndTests(unittest.TestCase):
         return roster.Roster([entry], [])
 
     def test_a_late_worker_result_follows_its_director_once_after_a_move(self) -> None:
+        self.use_test_parent()
         _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / "config/machines.conf",
                                      Path(os.environ["CONF_DIR"]) / "machines.conf")
         _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "staff.conf",
@@ -747,6 +834,7 @@ class TurnEndTests(unittest.TestCase):
                     stopped=quota_alert.StoppedWorker(str(self.case.fixture.parent.current_session), row.name))
 
     def test_manual_quota_refusal_retries_the_same_entry_until_relay_accepts(self) -> None:
+        self.use_test_parent()
         root = self.case.fixture.root
         name = f"i1716-{uuid4().hex[:8]}-1-impl"
         _ = write_registry(root / "conf/models.conf", {"assignments": {"direct": "codex"}})
@@ -1990,6 +2078,58 @@ class TurnEndTests(unittest.TestCase):
         self.assertEqual(self.case.finish(), turn_end.TurnOutcome.DONE)
         assert isinstance(active, progress_history.ActiveDispatch)
         self.assertTrue(self.case.reply.read_text().endswith(f"DONE {active.instance_id}\n"))
+
+    def test_an_agentless_pane_in_the_tab_keeps_the_no_done_notice_and_the_reply(self) -> None:
+        self.case.agent.without_done = True
+        self.assertIs(self.case.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        pane = self.case.agent.submitted[-1][0]
+        row = self.case.agent.row(pane)
+        with patch.dict(os.environ, {"HERDR_PANE_ID": pane, "CODEX_THREAD_ID": str(row.current_session)}):
+            shell = side_pane.open("shell-pane", worker_panes.launch_policy("impl"), cwd=self.case.fixture.root)
+        assert isinstance(shell, side_pane.OpenSidePane)
+        world = self.case.fixture.world
+        real_readiness = world.readiness
+
+        def readiness(pane_id: str) -> herdr.WorkerReadiness:
+            if pane_id == shell.pane:
+                raise herdr_types.HerdrFailure(f"herdr agent get: agent_not_found: agent target {pane_id} not found",
+                                               "agent_not_found")
+            return real_readiness(pane_id)
+
+        with patch.object(world, "readiness", side_effect=readiness) as probe:
+            self.assertIs(self.case.finish(), turn_end.TurnOutcome.NO_DONE)
+        probe.assert_any_call(shell.pane)
+        self.assertIn("no DONE", self.case.agent.notices[-1])
+        turn = self.case.reply.with_name(self.case.reply.stem + "_turn" + self.case.reply.suffix)
+        self.assertTrue(turn.read_text().strip())
+
+    def test_a_failed_friend_transcript_read_is_logged_and_gives_no_done(self) -> None:
+        self.case.agent.without_done = True
+        self.assertIs(self.case.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        pane = self.case.agent.submitted[-1][0]
+        row = self.case.agent.row(pane)
+        with patch.dict(os.environ, {"HERDR_PANE_ID": pane, "CODEX_THREAD_ID": str(row.current_session)}):
+            friend = side_pane.open("friend-private", worker_panes.launch_policy("impl"), cwd=self.case.fixture.root)
+        assert isinstance(friend, side_pane.OpenSidePane)
+        pid = self.case.fixture.world.foreground[friend.pane][0]
+        process = self.case.fixture.world.processes[pid]
+        self.case.fixture.world.processes[pid] = replace(process, identity=herdr.PaneSessionReport(process.identity.id))
+        self.case.fixture.world.locations[friend.pane]["agent_status"] = "working"
+        with (patch.object(worker_admission, "transcript_entries", side_effect=OSError("transcript unreadable")),
+              patch.object(turn_end, "_log_hook_event", wraps=turn_end._log_hook_event) as log):  # pyright: ignore[reportPrivateUsage]
+            self.assertIs(self.case.finish(), turn_end.TurnOutcome.NO_DONE)
+        reasons = [cast(str, call.args[1]) for call in log.call_args_list]
+        self.assertIn(f"friend pane {friend.pane} read failed: OSError: transcript unreadable", reasons)
+        self.assertIn("no DONE", self.case.agent.notices[-1])
+
+    def test_the_reply_stays_saved_when_a_later_call_fails(self) -> None:
+        self.case.agent.without_done = True
+        self.assertIs(self.case.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        turn = self.case.reply.with_name(self.case.reply.stem + "_turn" + self.case.reply.suffix)
+        with (patch.object(turn_end, "_friend_pending", side_effect=OSError("a later read failed")),
+              self.assertRaisesRegex(OSError, "a later read failed")):
+            _ = self.case.finish()
+        self.assertTrue(turn.read_text().strip())
 
     def test_a_final_diff_event_before_the_review_reply_keeps_the_same_pass(self) -> None:
         self.case.agent.finish_after = 1
@@ -3499,8 +3639,12 @@ class TurnEndTests(unittest.TestCase):
                         if order == "stage changed":
                             passed = worker_panes.worker_pass(row, self.case.run_dir)
                             stage = pass_recorder.dispatch_delivery(passed)
+                            next_id = f"{stage.completion_id}-2"
+                            line = stage.line.replace(f"DONE {stage.completion_id}", f"DONE {next_id}")
                             progress_history.save_dispatch_delivery(self.case.run_dir, str(passed["instance_id"]),
-                                replace(stage, completion_id=f"{stage.completion_id}-2"))
+                                replace(stage, line=line, completion_id=next_id))
+                            self.case.agent.submitted.append((pane, line))
+                            self.case.agent.append(pane, "user", line)
                         if order == "terminal changed":
                             self.case.fixture.world.locations[pane]["terminal_id"] = "replacement-terminal"
                     self.case.fixture.world.locations[pane]["agent_status"] = "idle"
@@ -3508,9 +3652,8 @@ class TurnEndTests(unittest.TestCase):
 
                 with (patch.object(self.case.fixture.world, "run", side_effect=submit),
                       patch.object(self.case.fixture.world, "wait_turn_end", side_effect=wait_for_idle),
-                      patch.object(detached_runs, "_retry_result_delivery", side_effect=worker_lifecycle.read_json_object),
                       patch.object(detached_runs, "_stopped_group_has_ended", return_value=True),
-                      patch.object(detached_runs, "_run", return_value=143 if self_stop else 0),
+                      patch.object(waiter_fixture, "run_command", return_value=143 if self_stop else 0),
                       patch.object(detached_runs, "deliver_in_fresh_process", side_effect=deliver)):
                     if order == "after idle":
                         with patch.object(detached_run_process, "supervises", return_value=True):
@@ -3525,7 +3668,7 @@ class TurnEndTests(unittest.TestCase):
                         self.assertEqual(submitted, [])
                     if transcript_unavailable:
                         with patch.object(detached_runs, "_result_received", side_effect=OSError("fixture read failure")):
-                            self.assertEqual(detached_runs.main(["supervise", str(path)]), 0)
+                            self.assertEqual(waiter_fixture.run_and_finish(path, retry=False), detached_runs.FINISH_RETRY)
                         saved = worker_lifecycle.read_json_object(path)
                         self.assertEqual(saved.get("delivery"),
                                          "deferred: worker transcript is unavailable: fixture read failure")
@@ -3539,14 +3682,15 @@ class TurnEndTests(unittest.TestCase):
                         self.assertNotIn("delivered_at", saved)
                         self.assertEqual(len(self.case.agent.notices), notices)
                     else:
-                        self.assertEqual(detached_runs.main(["supervise", str(path)]), 0)
+                        status = waiter_fixture.run_and_finish(path, retry=False)
+                        expected = detached_runs.FINISH_RETRY if changed or order == "during turn" else 0
+                        self.assertEqual(status, expected)
                     if changed:
                         self.assertEqual(submitted, [])
                         saved = worker_lifecycle.read_json_object(path)
                         self.assertEqual(saved.get("delivery"), "deferred: worker is working")
                         self.assertIs(saved.get("completion_pending"), True)
-                        continue
-                    if order == "during turn":
+                    if changed or order == "during turn":
                         saved = cast(detached_runs.RunRecord, json.loads(path.read_text()))
                         self.assertTrue(saved.get("completion_pending"))
                         self.assertEqual(submitted, [])
@@ -3565,6 +3709,8 @@ class TurnEndTests(unittest.TestCase):
                     self.assertTrue(saved.get("completion_pending"))
                     self.case.agent.complete(pane)
                     self.assertEqual(self.case.finish(name), turn_end.TurnOutcome.DONE)
+                    if changed or order == "during turn":
+                        self.assertEqual(waiter_fixture.finish(path, 143 if self_stop else 0), 0)
                     self.assertEqual(detached_runs.reap_orphans(str(self.case.run_dir)), [])
                     self.assertIs(worker_lifecycle.read_json_object(path).get("completion_pending"), False)
                 self.assertEqual(self.case.reply.read_text(), self.case.agent.replies[-1] + "\n")
@@ -3623,20 +3769,13 @@ class TurnEndTests(unittest.TestCase):
         atomic_file.write_text_atomic(module, source.replace(hook,
             hook + "    from scripts.direct import detached_completion_fixture\n"
                    + "    assert detached_completion_fixture.__file__\n", 1))
-        replacement = 'raise ImportError("the command replaced this dependency")\n'
+        replacement = deferred.read_text().replace("original source", "new source")
         record["command"] = [sys.executable, "-c", "from pathlib import Path; "
-            + f"Path({str(module)!r}).write_text({replacement!r}); "
             + f"Path({str(deferred)!r}).write_text({replacement!r})"]
         record["status"] = "running"
         atomic_file.write_text_atomic(path, json.dumps(record))
-        completion_sources = detached_runs.CompletionSources
-
-        def load_fixture_sources(_root: Path) -> detached_runs.CompletionSources:
-            return completion_sources(private_sources)
-
         def deliver_fixture(record_path: Path) -> int:
             self.assertEqual(record_path, path)
-            self.assertEqual(module.read_text(), replacement)
             self.assertEqual(deferred.read_text(), replacement)
             self.assertFalse(imported.exists())
             self.case.agent.append(pane, "user", "Detached run: changes-completion\nRun finished: private verification")
@@ -3644,15 +3783,17 @@ class TurnEndTests(unittest.TestCase):
             return 0
 
         package = sys.modules["scripts.direct"]
+        original_path = package.__path__
+        direct = str(module.parent)
         with (patch.dict(sys.modules), patch.object(package, "assign"),
               patch.object(package, "detached_completion_fixture", create=True),
-              patch.object(detached_runs, "CompletionSources", side_effect=load_fixture_sources),
+              patch.object(package, "__path__", [direct, *original_path]),
               patch.object(detached_runs, "deliver_in_fresh_process", side_effect=deliver_fixture)):
             delattr(package, "assign")
             delattr(package, "detached_completion_fixture")
             _ = sys.modules.pop("scripts.direct.assign")
-            self.assertEqual(detached_runs.main(["supervise", str(path)]), 0)
-        self.assertEqual(imported.read_text(), "original source")
+            self.assertEqual(waiter_fixture.run_and_finish(path), 0)
+        self.assertEqual(imported.read_text(), "new source")
         self.assertEqual(status.read_text(), "done\n")
         self.assertEqual(self.case.reply.read_text(), self.case.agent.replies[-1] + "\n")
         self.assertEqual(sum(": done; reply " in message for message in self.case.agent.notices), 1)
@@ -3671,7 +3812,7 @@ class TurnEndTests(unittest.TestCase):
         atomic_file.write_text_atomic(path, json.dumps(record))
         with (patch.object(worker_admission, "transcript_source", side_effect=OSError("transcript is unreadable")),
               patch.object(detached_runs, "deliver_in_fresh_process", return_value=0)):
-            self.assertEqual(detached_runs.main(["supervise", str(path)]), 0)
+            self.assertEqual(waiter_fixture.run_and_finish(path), 0)
         self.assertIs(worker_lifecycle.read_json_object(path).get("completion_pending"), True)
         self.assertFalse(self.case.reply.exists())
         self.assertEqual(self.case.agent.notices, [])
@@ -3769,7 +3910,13 @@ class TurnEndTests(unittest.TestCase):
             self.assertEqual(detached_runs.reap_orphans(str(self.case.run_dir)), [])
         else:
             self.assertEqual(self.case.finish(name), turn_end.TurnOutcome.DONE)
-        self.assertEqual(self.case.reply.read_text().rstrip(), done)
+        if deferred:
+            # The worker never read the deferred result, so the saved reply carries it (List 2792).
+            saved_reply = self.case.reply.read_text().rstrip()
+            self.assertIn(f"Detached run: {name}\n", saved_reply)
+            self.assertTrue(saved_reply.endswith(done.rpartition("\n")[2]))
+        else:
+            self.assertEqual(self.case.reply.read_text().rstrip(), done)
         self.assertEqual(worker_panes.worker_pass(row, self.case.run_dir)["status"], "completed")
         self.assertNotIn(pane, self.case.fixture.world.locations)
         self.assertEqual(self.case.agent.submitted, submissions)

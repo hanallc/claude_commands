@@ -211,6 +211,15 @@ class InventoryTests(ShutdownTestCase):
         self.assertEqual(decoded["sessions"][0]["updated_at"], timestamp)
 
 
+    def test_inventory_preserves_a_test_producer_kind(self) -> None:
+        producer = fixture_member("test_producer", name="i1716-fixture-12-producer", runtime_id=DESKTOP_ID)
+        self.write_session(DESKTOP_PID, producer.current_session, producer.name, self.root / "private-producer")
+
+        found = inventory.inventory(TARGET_LOGIN, only=frozenset({producer.current_session}))
+        decoded = inventory.parse_inventory(json.dumps(found))
+        session, = decoded["sessions"]
+        self.assertEqual((session["session_id"], session["kind"]), (producer.current_session, "test_producer"))
+
     def test_last_model_skips_trailing_metadata_and_invalid_json(self) -> None:
         transcript = self.root / "metadata.jsonl"
         entries: list[dict[str, object]] = [
@@ -594,9 +603,8 @@ class InventoryTests(ShutdownTestCase):
 
     def herdr_process(self, pid: int, parent: int, arguments: list[str], environment: dict[str, str]) -> None:
         process = self.proc / str(pid)
-        process.mkdir(exist_ok=True)
-        _ = (process / "stat").write_text(f"{pid} (fixture) S {parent} 0 0\n")
-        _ = (process / "cmdline").write_bytes(("\0".join(arguments) + "\0").encode())
+        (process / "stat").unlink(missing_ok=True)
+        fake_herdr.write_argv(self.proc, pid, arguments, parent=parent)
         _ = (process / "environ").write_bytes(
             ("\0".join(f"{key}={value}" for key, value in environment.items()) + "\0").encode()
         )
