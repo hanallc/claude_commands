@@ -1500,7 +1500,8 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
         next_text = DASH if move == "unselected" else _next_text(move, labels, reading.zone)
         if role in development_roles.TEST_KINDS:
             families = {facts[label].tool for label, _ in assignments}
-            routed = sorted(label for family in families if (label := role_map.reserved_test_label(reading.test_routes, family)))
+            routed = sorted(label for family in ("claude", "codex")
+                            if family in families and (label := role_map.reserved_test_label(reading.test_routes, family)))
             name = (", ".join(_spans([accounts.account_label_span(label, colors)]) for label in routed)
                     or '<span class="inactive">no account</span>')
             account_value = ", ".join(routed).casefold() or None
