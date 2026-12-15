@@ -576,7 +576,7 @@ SavedPilotPublication = PendingPilotPublication | ConfirmedPilotPublication
 PilotLaunch = NewPilotLaunch | SavedPilotPublication
 
 
-def read_pilot_approval(path: Path) -> SavedPilotPublication | NoPilotLaunch:
+def read_pilot_approval(path: Path, *, reservation: bool = False) -> SavedPilotPublication | NoPilotLaunch:
     try:
         saved = cast(object, json.loads(path.read_text(encoding="utf-8")))
     except FileNotFoundError:
@@ -584,6 +584,8 @@ def read_pilot_approval(path: Path) -> SavedPilotPublication | NoPilotLaunch:
     if not isinstance(saved, dict):
         raise Refusal(f"{path}: invalid pilot publication receipt")
     fields = cast(dict[str, object], saved)
+    if reservation and fields.get("pilot_admitted") is True:
+        return NoPilotLaunch()
     if not fields.keys() & {"pilot_expected_absent", "pilot_preconditions", "pilot_publication", "profile_commit"}:
         return NoPilotLaunch()
     rows = fields.get("pilot_preconditions")
@@ -609,13 +611,16 @@ def read_pilot_approval(path: Path) -> SavedPilotPublication | NoPilotLaunch:
             raise Refusal(f"{path}: invalid pilot publication receipt")
 
 
-def pilot_intent_text(intent: member_launch.UnitLaunchIntent, publication: SavedPilotPublication) -> str:
+def pilot_intent_text(intent: member_launch.UnitLaunchIntent, publication: SavedPilotPublication, *,
+                      admitted: bool = False) -> str:
     fields: dict[str, object] = {**intent.to_file(), "pilot_expected_absent": True,
                                 "pilot_preconditions": publication.preconditions.rows}
     if isinstance(publication, ConfirmedPilotPublication):
         fields.update(pilot_publication="confirmed", profile_commit=publication.receipt.commit_id)
     else:
         fields["pilot_publication"] = "pending"
+    if admitted:
+        fields["pilot_admitted"] = True
     return json.dumps(fields, sort_keys=True) + "\n"
 
 
@@ -660,13 +665,42 @@ def prepare_unit_profile(request: UnitLaunchConfiguration, record: staff.StaffSn
     return UnitProfilePreparation(owner, models_registry.resolve_owned_profile(owner, snapshot), NoUnitProfileEdit())
 
 
+def _pilot_intent_locator(parent: staff.StaffId, unit: str) -> Path:
+    return staff.record_path().with_name("pilot-launch-intents") / parent / f"{unit}.json"
+
+
+def _located_pilot_intent(parent: staff.StaffId, unit: str) -> Path | None:
+    locator = _pilot_intent_locator(parent, unit)
+    try:
+        location = Path(locator.read_text(encoding="utf-8").removesuffix("\n"))
+    except FileNotFoundError:
+        return None
+    if (not location.is_absolute() or location.name != locator.name or location.parent.name != parent
+            or location.parent.parent.name != "add-unit-intents"):
+        raise ValueError(f"{locator}: invalid pilot intent location")
+    try:
+        _ = location.stat()
+    except FileNotFoundError:
+        return None
+    return location
+
+
 def unit_intent_path(production: Production, unit: str) -> Path:
+    if development_roles.is_test_kind(production.owner.kind):
+        if (located := _located_pilot_intent(production.owner.id, unit)) is not None:
+            return located
     path = opening_record(production, unit)
     return path.parent.parent / "add-unit-intents" / production.owner.id / path.name
 
 
 def launch_intent_path(request: UnitLaunchConfiguration) -> Path:
     return unit_intent_path(request.production, request.unit_id)
+
+
+def _clear_unit_intent(production: Production, unit: str) -> None:
+    unit_intent_path(production, unit).unlink(missing_ok=True)
+    if development_roles.is_test_kind(production.owner.kind):
+        _pilot_intent_locator(production.owner.id, unit).unlink(missing_ok=True)
 
 
 def _pilot_intent_parents(record: staff.StaffSnapshot, address: registry_rows.RoleKey) -> tuple[staff.StaffRow, ...]:
@@ -681,22 +715,23 @@ def _pilot_intent_parents(record: staff.StaffSnapshot, address: registry_rows.Ro
 
 
 def pilot_intent_active_here(record: staff.StaffSnapshot, address: registry_rows.RoleKey, value: str) -> bool:
-    """Check the saved intent on the host that holds the production document."""
+    """Check the saved intent on this host."""
     parents = _pilot_intent_parents(record, address)
     name = address.components[-1]
     for parent in parents:
-        doc = parent.doc
-        if not isinstance(doc, (staff.LiveDoc, staff.WrappedDoc)) or not staff.same_worktree_host(
-                doc.machine, remote.local_machine()):
-            continue
         try:
-            _ = doc.path.stat()
-        except FileNotFoundError:
-            continue
-        try:
-            production = read_production(parent, record=record)
-            path = unit_intent_path(production, name)
-            if isinstance(read_pilot_approval(path), NoPilotLaunch):
+            path = _located_pilot_intent(parent.id, name)
+            if path is None:
+                doc = parent.doc
+                if not isinstance(doc, (staff.LiveDoc, staff.WrappedDoc)) or not staff.same_worktree_host(
+                        doc.machine, remote.local_machine()):
+                    continue
+                try:
+                    _ = doc.path.stat()
+                except FileNotFoundError:
+                    continue
+                path = unit_intent_path(read_production(parent, record=record), name)
+            if isinstance(read_pilot_approval(path, reservation=True), NoPilotLaunch):
                 continue
             intent = member_launch.read_unit_launch_intent(path)
         except Refusal as error:
@@ -713,18 +748,17 @@ def pilot_profile_reserved(address: registry_rows.RoleKey, value: str, record: s
     """Keep a matching profile only while the pilot intent exists."""
     if pilot_intent_active_here(record, address, value):
         return True
+    parents = _pilot_intent_parents(record, address)
+    if not parents:
+        return False
     peer = remote.other_machine()
-    peer_intents = False
-    for parent in _pilot_intent_parents(record, address):
+    for parent in parents:
         doc = parent.doc
         if not isinstance(doc, (staff.LiveDoc, staff.WrappedDoc)) or staff.same_worktree_host(
                 doc.machine, remote.local_machine()):
             continue
         if not staff.same_worktree_host(doc.machine, peer):
             raise ValueError(f"{parent.name}: the pilot intent host is unavailable")
-        peer_intents = True
-    if not peer_intents:
-        return False
     status, output = remote.run_remote(["_pilot-intent-active", address.encoded(), value])
     if status == 255 and sys.platform == "linux":
         return False
@@ -1024,6 +1058,9 @@ def save_director_intent(request: RequestedUnitLaunch, registry: Path,
         raise Refusal(f"{request.unit_id}: the saved unit launch binding changed; use --drop-launch-intent to clear it")
     path = launch_intent_path(request)
     if not isinstance(pilot, NoPilotLaunch):
+        locator = _pilot_intent_locator(request.production.owner.id, request.unit_id)
+        locator.parent.mkdir(parents=True, exist_ok=True)
+        write_text_atomic(locator, str(path) + "\n")
         if isinstance(pilot, NewPilotLaunch):
             assert isinstance(prepared.edit, models_registry.ConditionalProfileEdit)
             pilot = PendingPilotPublication(models_registry.freeze_pilot_preconditions(prepared.edit))
@@ -1392,7 +1429,7 @@ class VerifiedCodexLaunch(VerifiedDirectorPane):
 
 class UnitAdmissionOptions(TypedDict, total=False):
     allow_namesakes: bool
-    check_process: Callable[[], None]
+    unit_process: staff.UnitProcess
 
 
 class UnitResumeOptions(TypedDict, total=False):
@@ -1491,7 +1528,7 @@ def prove_claude_director(transcript: herdr.SessionTranscript, settings: models_
 def publish_unit_director(request: UnitLaunch, transcript: herdr.SessionTranscript, unit_type: staff.UnitType,
                           at: datetime, intent: member_launch.UnitLaunchIntent | member_launch.NoUnitLaunchIntent,
                           *, check_process: Callable[[], None] | None = None,
-                          check_generation: Callable[[], None] | None = None,
+                          unit_process: staff.UnitProcess | None = None,
                           ) -> None:
     if isinstance(intent, member_launch.UnitLaunchIntent):
         _ = verify_unit_profile(request, intent, check_capacity=False)
@@ -1500,8 +1537,8 @@ def publish_unit_director(request: UnitLaunch, transcript: herdr.SessionTranscri
     admission: UnitAdmissionOptions = {"allow_namesakes": True} if request.allow_namesakes else {}
     if check_process is not None:
         check_process()
-    if check_generation is not None:
-        admission["check_process"] = check_generation
+    if unit_process is not None:
+        admission["unit_process"] = unit_process
     row = ensure_staff_unit(request.production, request.unit_id,
         worktree=staff.PresentWorktree(remote.local_machine(), request.worktree.resolve()),
         runtime_id=transcript.session_id, unit_type=unit_type, **admission)
@@ -1509,7 +1546,12 @@ def publish_unit_director(request: UnitLaunch, transcript: herdr.SessionTranscri
         row = staff.set_home(row.id, staff.SessionHome(intent.home))
         if check_process is not None:
             check_process()
-        row = staff.publish_owner(row, row.current_session, intent.account.tool, remote.local_machine(), started_at=at)
+        row = staff.publish_owner(row, row.current_session, intent.account.tool, remote.local_machine(), started_at=at,
+                                  unit_process=unit_process)
+        path = launch_intent_path(request)
+        pilot = read_pilot_approval(path, reservation=True)
+        if isinstance(pilot, ConfirmedPilotPublication):
+            write_text_atomic(path, pilot_intent_text(intent, pilot, admitted=True))
     if isinstance(request.code_mode, staff.CodeMode):
         _ = staff.set_code_mode(row.id)
 
@@ -1835,12 +1877,14 @@ def recover_codex_unit(request: UnitLaunch, intent: member_launch.UnitLaunchInte
                         raise Refusal(f"pid {saved.pid}: the saved launch marker is unproved. "
                                       + f"Run ps -p {saved.pid} -o pid,lstart,args to inspect the process.")
                     raise Refusal(stop_first_turn(saved, "the Codex process still runs outside the claimed terminal"))
+        if saved is None and not marker and isinstance(row, herdr.NoPane) and not identity:
+            identity = fields.get("resume", "")
         if not identity:
             if not terminal and not isinstance(row, herdr.NoPane) and not isinstance(client.pane_activity(place.pane), herdr.PaneAtShell):
                 inspect = inspect_codex_pane(client, place.pane, "the claimed terminal is unknown")
                 clear = shlex.join(["rm", "--", str(pending)])
                 raise Refusal(f"{inspect} Run {clear} after you confirm the original launch has stopped.")
-            if saved is None and not marker:
+            if saved is None and not marker and not isinstance(row, herdr.NoPane):
                 raise Refusal(f"Run ps -u {os.getuid()} -o pid,lstart,args to inspect Codex processes. "
                               + f"After you confirm the saved launch has stopped, remove {shlex.quote(str(pending))}.")
             if not terminal or isinstance(row, herdr.NoPane):
@@ -2027,10 +2071,6 @@ def finish_codex_unit_opening(request: UnitLaunch, intent: member_launch.UnitLau
             reason = "the Codex process changed before publication"
             raise staff.StaffRefused(str(inspect_codex_pane(client, pane.place.pane, reason)))
 
-    def check_generation() -> None:
-        if not herdr.local_process_generation_matches(process):
-            raise staff.StaffRefused("the Codex process generation changed before publication")
-
     expected = fields.get("session_id") or fields.get("resume")
     if claimed_codex_process(client, pane.place.pane, terminal, saved_first_turn(fields),
                              fields.get("launch_marker", "")) != process:
@@ -2047,8 +2087,10 @@ def finish_codex_unit_opening(request: UnitLaunch, intent: member_launch.UnitLau
     fields["first_turn_start"] = str(process.start_ticks)
     write_text_atomic(pending, json.dumps(fields) + "\n")
     at = datetime.fromisoformat(fields["launched_at"])
+    unit_process = staff.UnitProcess(process.pid, process.start_ticks,
+                                     local_probe=lambda: herdr.local_process_generation_matches(process))
     publish_unit_director(request, pane.transcript, saved_unit_type(fields), at, intent,
-                          check_process=check_process, check_generation=check_generation)
+                          check_process=check_process, unit_process=unit_process)
 
     def remember_attempt() -> None:
         fields["prompt_attempted"] = "yes"
@@ -2473,7 +2515,7 @@ def ensure_staff_unit(production: Production, unit: str, *,
                       record: staff.StaffSnapshot | None = None,
                       unit_type: staff.UnitType | None = None,
                       allow_namesakes: bool = False,
-                      check_process: Callable[[], None] | None = None) -> staff.StaffRow:
+                      unit_process: staff.UnitProcess | None = None) -> staff.StaffRow:
     """Admit a unit with its location."""
     record = staff.initial_snapshot() if record is None else record
     found = checked_unit_member(production, unit, record,
@@ -2487,14 +2529,14 @@ def ensure_staff_unit(production: Production, unit: str, *,
         if isinstance(worktree, staff.WorktreeUnfilled) or worktree == found.row.worktree:
             return pane_launch.staff_admitted(found.row)
         return pane_launch.staff_admitted(staff.set_worktree(found.row.id, worktree,
-                                         expected=found.row.worktree, check_process=check_process))
+                                         expected=found.row.worktree, unit_process=unit_process))
     if isinstance(worktree, staff.WorktreeUnfilled):
         raise Refusal(f"unit {unit}: no filled worktree for admission")
     staff.validate_unit_name_for_write(unit)
     runner = ensure_staff_showrunner(production)
     return pane_launch.staff_admitted(staff.ensure("unit", name=unit_names.name(unit), parent=staff.ReportsTo(runner.id),
                                                   worktree=worktree, runtime_id=runtime_id, unit_type=unit_type,
-                                                  check_process=check_process))
+                                                  unit_process=unit_process))
 
 def _main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser()
@@ -2547,7 +2589,7 @@ def _main(argv: list[str]) -> int:
                 path = unit_intent_path(production, unit)
                 if isinstance(read_pilot_approval(path), ConfirmedPilotPublication):
                     raise Refusal(f"{unit}: cannot drop a launch intent with a confirmed pilot publication")
-                path.unlink(missing_ok=True)
+                _clear_unit_intent(production, unit)
             print(f"{unit}: launch intent cleared")
             return 0
         initial = staff.initial_snapshot()
@@ -2693,7 +2735,7 @@ def _main(argv: list[str]) -> int:
                 if reservation is not None:
                     confirm_admission(request, reservation)
                 record(request)
-                launch_intent_path(request).unlink(missing_ok=True)
+                _clear_unit_intent(request.production, request.unit_id)
                 print(f"{request.unit_id} started: {attach_hint(request)}")
                 return 0
             pending = _pending_launch(request)
@@ -2765,14 +2807,14 @@ def _main(argv: list[str]) -> int:
                 pid = finish_attach(handoff, unit_account, outcome, request.timeout)
                 record(request)
                 if isinstance(intent, member_launch.UnitLaunchIntent):
-                    launch_intent_path(request).unlink(missing_ok=True)
+                    _clear_unit_intent(request.production, request.unit_id)
                 print(f"attached {handoff.session_id} as {request.identity.unit}: one process, pid {pid}")
                 return 0
             if isinstance(intent, member_launch.NoUnitLaunchIntent) and isinstance(request.code_mode, staff.NoCodeMode):
                 _ = wait_for_remote_control(request)
             record(request)
             if isinstance(intent, member_launch.UnitLaunchIntent):
-                launch_intent_path(request).unlink(missing_ok=True)
+                _clear_unit_intent(request.production, request.unit_id)
             print(f"{request.identity.unit} started: {attach_hint(request)}")
             return 0
     except herdr.AgentNotReady as error:

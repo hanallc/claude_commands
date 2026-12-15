@@ -8,6 +8,7 @@ from functools import cached_property
 import io
 import json
 import os
+import time
 from pathlib import Path
 from typing import Literal, cast, final, override
 from unittest.mock import ANY, Mock, call, patch
@@ -588,6 +589,13 @@ class CloneCommandTests(StaffTestCase):
             self.assertEqual(shutdown.main(["clone", SOURCE, "alpha-copy"]), 2)
         self.assertIn("cannot prove the current model and effort", diagnostic.getvalue())
         cast(Mock, self.launch).assert_not_called()
+        complete = transcript.read_text()
+        _ = transcript.write_text(complete + '{"type":')
+        with (patch.object(time, "sleep", side_effect=AssertionError("a live Codex clone waited")),
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(shutdown.main(["clone", SOURCE, "alpha-copy"]), 2)
+        self.assertIn("cannot prove the current model and effort", errors.getvalue())
+        _ = transcript.write_text(complete)
         self.assertEqual(shutdown.main(["clone", SOURCE, "alpha-copy"]), 0)
         call = cast(Mock, self.launch).call_args
         assert call is not None

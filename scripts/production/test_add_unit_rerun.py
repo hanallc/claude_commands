@@ -469,6 +469,33 @@ class AddUnitRerunTests(AddUnitTestCase):
             with self.subTest(launch=case):
                 self.assert_fresh_codex_unit(production, pilot.name + "-" + case, case=case)
 
+    def test_codex_retry_clears_a_legacy_claim_when_the_pane_is_missing(self) -> None:
+        pilot = prepare_pilot_launch(self)
+        with patch.dict(os.environ, self.env):
+            production = read_production(pilot.parent.name)
+        self.assert_fresh_codex_unit(production, pilot.name, case="legacy-missing-pane")
+
+    def test_prune_releases_a_pilot_intent_after_admission_and_retirement(self) -> None:
+        pilot = prepare_pilot_launch(self)
+        with patch.dict(os.environ, self.env):
+            production = read_production(pilot.parent.name)
+        self.assert_fresh_codex_unit(production, pilot.name, case="admitted-intent")
+
+    def assert_pilot_prunes_after_retirement(self, production: Production, name: str, identity: str) -> None:
+        with patch.dict(os.environ, self.env):
+            recorded = staff.authority_snapshot()
+            self.assertIsNotNone(recorded.by_current_session(identity))
+            retired = replace(recorded, rows=tuple(row for row in recorded.rows if row.current_session != identity))
+            path = add_unit.unit_intent_path(production, name)
+            self.assertIsInstance(add_unit.read_pilot_approval(path), add_unit.ConfirmedPilotPublication)
+            with (patch.dict(os.environ, {"MODELS_CONFIG_PUBLISH": "0"}),
+                  patch.object(staff, "authority_snapshot", return_value=retired),
+                  patch.object(staff, "local_snapshot", return_value=retired),
+                  patch.object(remote, "run_remote", return_value=(0, "absent"))):
+                models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+            registry = models_registry.registry_path()
+            self.assertNotIn(f"unit.{name}.model", models_registry.parse_registry(registry.read_text())["roles"])
+
     def assert_fresh_codex_unit(self, production: Production, name: str, *, case: str) -> None:
         options = ("--plan", "docs/plans/given.md") if case == "plan" else ("--standby",)
         pane, terminal, pid = "w1:p1", "pilot-terminal", 199100
@@ -481,7 +508,7 @@ class AddUnitRerunTests(AddUnitTestCase):
         events: list[str] = []
         has_session = False
         replacement = case in ("other-codex", "other-wrong-home", "reused-editor", "resumed-replacement")
-        running = case == "prompt-not-delivered" or replacement
+        running = case in ("prompt-not-delivered", "unproved-legacy") or replacement
         retained = case in ("retained-shell", "prompt-not-delivered")
         current_pane = pane
         attempts = 0
@@ -499,20 +526,20 @@ class AddUnitRerunTests(AddUnitTestCase):
         real_start_command = herdr.Herdr.start_command
         saved_process = process if case == "live-pid" else (
             herdr.AgentProcessIdentity(pid, 124) if case == "reused-pid" else None)
-        if retained or case in ("missing-pane", "exited", "reused-pid", "live-pid",
+        if retained or case in ("missing-pane", "legacy-missing-pane", "exited", "reused-pid", "live-pid",
                                 "lost-uncaptured-process", "reused-pane", "missing-terminal", "unproved-legacy") or replacement:
             opening.parent.mkdir(parents=True, exist_ok=True)
             fields = {
                 "session_id": "", "unit_type": "direct", "prompt": "Wait on standby.", "resume": "",
                 "launched_at": datetime.now(timezone.utc).isoformat(), "herdr_session": "agents",
-                "pane": pane if retained or case == "missing-terminal" or replacement else "w1:p2",
+                "pane": pane if retained or case in ("missing-terminal", "unproved-legacy") or replacement else "w1:p2",
                 "terminal": terminal,
             }
             if case in ("exited", "reused-pid", "live-pid", "prompt-not-delivered", "reused-pane", "missing-terminal"):
                 fields.update(first_turn_pid=str(pid), first_turn_start="123")
             if case in ("lost-uncaptured-process", "missing-pane", "retained-shell", "other-codex", "other-wrong-home"):
                 fields["launch_marker"] = "profiles.unit_launch_lost.model=\"gpt-6-astra\""
-            if case in ("missing-terminal", "reused-editor"):
+            if case in ("missing-terminal", "reused-editor", "unproved-legacy"):
                 del fields["terminal"]
             if case == "resumed-replacement":
                 fields.update(session_id=identity, pane="w1:p2", terminal="missing-terminal",
@@ -740,6 +767,8 @@ class AddUnitRerunTests(AddUnitTestCase):
               patch.object(pane_record, "process_arguments", return_value=arguments)):
             _ = patches.enter_context(launch)
             _ = patches.enter_context(lock)
+            if case == "admitted-intent":
+                _ = patches.enter_context(patch.object(add_unit, "record", side_effect=SystemExit(91)))
             if case == "resumed-replacement":
                 _ = patches.enter_context(patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("codex", (pid,))))
                 _ = patches.enter_context(patch.object(herdr, "process_placement", return_value=replacement_pane))
@@ -793,6 +822,10 @@ class AddUnitRerunTests(AddUnitTestCase):
                             saved_process = None
                             running = False
                     result = pilot_cli(self, name, *options, "--account", "codex2")
+            if case == "admitted-intent":
+                self.assertEqual(result.returncode, 91, result.stderr)
+                self.assert_pilot_prunes_after_retirement(production, name, identity)
+                return
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(opened.call_count, int(not retained))
             prompted.assert_not_called()
@@ -889,11 +922,20 @@ class AddUnitRerunTests(AddUnitTestCase):
         with patch.dict(os.environ, self.env):
             models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
         self.assertEqual(pilot.registry.read_bytes(), before_prune)
+        with self.subTest(operation="prune after the production document moves"):
+            moved = replace(pilot.parent, doc=staff.LiveDoc("mac", self.root / "moved-production.md"))
+            with (patch.dict(os.environ, {**self.env, "MODELS_CONFIG_PUBLISH": "0"}),
+                  patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot((moved,))),
+                  patch.object(remote, "run_remote", return_value=(0, "absent")) as peer):
+                models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+            self.assertEqual(pilot.registry.read_bytes(), before_prune)
+            peer.assert_not_called()
         with self.subTest(operation="prune after the launch intent is gone"):
             saved_intent = intent.read_bytes()
             intent.unlink()
             try:
-                with patch.dict(os.environ, {**self.env, "MODELS_CONFIG_PUBLISH": "0"}):
+                with (patch.dict(os.environ, {**self.env, "MODELS_CONFIG_PUBLISH": "0"}),
+                      patch.object(remote, "run_remote", return_value=(0, "absent"))):
                     models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
                 self.assertNotIn(profile_key, models_registry.parse_registry(pilot.registry.read_text())["roles"])
             finally:

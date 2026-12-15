@@ -2392,6 +2392,37 @@ class PromptSubmissionTests(unittest.TestCase):
         self.assertEqual(self.typed, [])
         self.assertEqual(self.enters, [])
 
+    def test_codex_opening_retries_an_unconfirmed_pid_change(self) -> None:
+        pane = "destination:p1"
+        self.screen = "› "
+        self.submit_on_type = True
+        generation = herdr.AgentProcessIdentity(23456, 123)
+        recipient = herdr.ClaimedPromptRecipient("destination-terminal",
+            herdr.PromptRecipientProcess(generation.pid, "saved-start"), generation)
+        native = herdr.NativeAgentProcess(herdr.PaneSessionReport(self.transcript.session_id), "saved-start", {})
+        for pid in (23456, 23457):
+            foreground_test_support.write_argv(self.root / "proc", pid, ["codex"])
+
+        def pane_info(*_arguments: str) -> dict[str, object]:
+            pid = 23457 if self.elapsed == 0 else generation.pid
+            return {"process_info": {"shell_pid": 23455, "foreground_process_group_id": pid,
+                                     "foreground_processes": [{"pid": pid, "argv": ["codex"]}]}}
+
+        opening = herdr.OpeningPrompt("resume the saved work", self.transcript, codex=True, claimed_recipient=recipient)
+        with (patch.object(self.client, "result", side_effect=pane_info),
+              patch.object(self.client, "pane_agent_process", return_value=generation) as process,
+              patch.object(herdr, "native_process", return_value=native)):
+            process.return_value = herdr.AgentProcessIdentity(23457, 124)
+            refused = self.client.submit_opening_prompt(pane, opening, self.launched_at, 2000)
+            assert isinstance(refused, herdr.PromptNotSubmitted)
+            self.assertIn("recipient changed", refused.reason)
+            self.assertEqual(self.typed, [])
+            process.return_value = generation
+            outcome = self.client.submit_opening_prompt(pane, opening, self.launched_at, 2000)
+        self.assertIsInstance(outcome, herdr.PromptSubmitted)
+        self.assertEqual(len(self.typed), 1)
+        self.assertGreater(self.typed[0][2], 0)
+
     def test_codex_opening_reports_the_recipient_read_failure(self) -> None:
         self.screen = "› "
         opening = herdr.OpeningPrompt("resume the saved work", self.transcript, codex=True)
@@ -2460,7 +2491,8 @@ class PromptSubmissionTests(unittest.TestCase):
               patch.object(self.client, "foreground_launch", return_value=launch),
               patch.object(accounts, "_session_started_at", return_value=self.launched_at),
               patch.object(transcripts, "open_transcript", side_effect=append_on_first_read)):
-            restart.verify_live_pane_profile(self.client, pane, identity, settings, terminal=terminal)
+            restart.verify_live_pane_profile(self.client, pane, identity, settings, terminal=terminal,
+                                             owner_kind="test_unit")
         self.assertEqual(reads, 2)
 
     def test_restart_retries_a_codex_rollout_with_a_partial_record(self) -> None:
@@ -2500,7 +2532,8 @@ class PromptSubmissionTests(unittest.TestCase):
                       patch.object(accounts, "_session_started_at", return_value=self.launched_at),
                       patch.object(transcripts, "open_transcript", side_effect=count_reads),
                       patch.object(time, "sleep", side_effect=finish_record)):
-                    restart.verify_live_pane_profile(self.client, pane, identity, settings, terminal=terminal)
+                    restart.verify_live_pane_profile(self.client, pane, identity, settings, terminal=terminal,
+                                                     owner_kind="test_unit")
                 self.assertEqual(reads, 2)
 
     def test_opening_prompt_respects_a_codex_childs_terminal_input(self) -> None:

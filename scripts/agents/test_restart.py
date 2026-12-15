@@ -195,6 +195,12 @@ class ProfileSwitchPaneTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "the live profile does not match"):
                 restart.verify_live_pane_profile(client, "w1:p1", identity, settings)
 
+            footer.return_value = ("  long assignment | long folder…",)
+            _ = path.write_text(path.read_text() + '{"type":')
+            with (patch.object(time, "sleep", side_effect=AssertionError("a live Codex profile waited")),
+                  self.assertRaisesRegex(ValueError, "the live profile does not match")):
+                restart.verify_live_pane_profile(client, "w1:p1", identity, settings, owner_kind="unit")
+
     def test_profile_switch_checks_saved_session_and_terminal_before_launch(self) -> None:
         client = herdr.Herdr("fixture")
         for session, terminal, reason in (("other", "terminal-1", "Herdr session"),

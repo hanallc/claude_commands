@@ -397,7 +397,8 @@ def claude_pane_profile(client: herdr.Herdr, pane: str, terminal: str, identity:
 
 
 def verify_live_pane_profile(client: herdr.Herdr, pane: str, identity: str,
-                             settings: models_registry.LaunchSettings, *, terminal: str = "") -> None:
+                             settings: models_registry.LaunchSettings, *, terminal: str = "",
+                             owner_kind: staff.Kind | None = None) -> None:
     """Check the current model and effort of the verified pane."""
     terminal = terminal or client.command_terminal(pane)
     process = client.native_pane_process(pane, settings.kind, operation_deadline.remaining(herdr.PROGRAM_TIMEOUT_SECONDS))
@@ -412,7 +413,8 @@ def verify_live_pane_profile(client: herdr.Herdr, pane: str, identity: str,
         home = process_account_home(process.environment, "CODEX_HOME", "codex")
         footer = client.command_footer(pane, terminal, target=identity, codex=True)
         wanted = settings.model
-        visible = accounts.codex_pane_models(client, pane, terminal, identity, home, footer, retry_rollout=True)
+        visible = accounts.codex_pane_models(client, pane, terminal, identity, home, footer, retry_rollout=True,
+                                             owner_kind=owner_kind)
     if not any(current.model == wanted and (not settings.effort or current.effort == settings.effort)
                for current in visible):
         raise ValueError(f"{pane}: the live profile does not match {settings.model}:{settings.effort or 'native effort'}")
@@ -483,7 +485,8 @@ def start_profile_destination(launch: ProfileSwitchLaunch, pane: str, client: he
         pane_record.verify_native_profile(launch.settings, native.arguments, native.process.environment, launch.home.path)
         if _switch_permissions(native.arguments) != _switch_permissions(launch.arguments):
             raise ValueError("the destination has different role permissions")
-        verify_live_pane_profile(client, pane, identity, launch.settings, terminal=start.pane.terminal)
+        verify_live_pane_profile(client, pane, identity, launch.settings, terminal=start.pane.terminal,
+                                 owner_kind=launch.member.kind)
     except ValueError as error:
         raise ProfileDestinationRejected(identity, str(error)) from error
     return ProvedSwitchDestination(identity, pane,

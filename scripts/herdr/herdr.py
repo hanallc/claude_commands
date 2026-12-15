@@ -4942,7 +4942,10 @@ def check_target(target: str | AgentProcessIdentity, *, action: Literal["signal"
                 return retain("recipient is unknown; input retained")
             if recipient.pid != observed.pid:
                 if isinstance(observed, CodexPaneSession):
-                    raise HerdrFailure(f"recipient changed; would {verb} another process in session {target}", "wrong_target")
+                    current = client.pane_agent_process(place.pane, actual_terminal)
+                    if current.pid == observed.pid and isinstance(current.start_ticks, int):
+                        raise HerdrFailure(f"recipient changed; would {verb} another process in session {target}",
+                                           "wrong_target")
                 return retain("recorded recipient does not match the foreground agent; input retained")
         if keys:
             if isinstance(recipient, PromptRecipientProcess):
@@ -6535,14 +6538,8 @@ def agent_process_identity(pid: int) -> AgentProcessIdentity | None:
 
 def local_process_generation_matches(process: AgentProcessIdentity) -> bool:
     """Check one PID without reading Herdr or scanning process placement."""
-    if not isinstance(process.start_ticks, int):
-        return False
-    if _platform() == "darwin":
-        return _darwin_process_generation(process.pid) == process.start_ticks
-    try:
-        return _LinuxStartupProcesses().identity(process.pid) == process
-    except (OSError, ValueError, IndexError, _StartupProcessGone):
-        return False
+    return (isinstance(process.start_ticks, int)
+            and staff.UnitProcess(process.pid, process.start_ticks).matches_here())
 
 
 def _track_startup_identity(tracked: set[AgentProcessIdentity], identity: AgentProcessIdentity) -> None:
