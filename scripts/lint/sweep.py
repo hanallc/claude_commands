@@ -5713,6 +5713,10 @@ def row_kind(row: removal_guard.ListedEntry) -> removal_approval.RemovalKind | N
     kinds = removal_approval.RemovalKind
     if sys.platform == "darwin":
         return kinds.MAC
+    if row.tool is removal_guard.Tool.DATACLASS:
+        return kinds.DATACLASS_CODE
+    if row.tool is removal_guard.Tool.TEMPORARY:
+        return kinds.SCRATCH
     if row.reason in (session_sweep.ENDED_REASON, session_sweep.TARGET_REASON):
         return kinds.SESSION
     if row.reason == FINISHED_WORKTREE_REASON:
@@ -5727,10 +5731,15 @@ def row_kind(row: removal_guard.ListedEntry) -> removal_approval.RemovalKind | N
     return None
 
 
+# The tmp sweep publishes its own list (tmp_sweep.run). No removal exists for these kinds yet.
+TEMPORARY_KINDS = frozenset({removal_approval.RemovalKind.SCRATCH, removal_approval.RemovalKind.DATACLASS_CODE})
+
+
 def newest_report(tool: removal_guard.Tool) -> Path | None:
     """The newest published removal list of one tool."""
     folder = Path.home() / removal_guard.LIST_DIRECTORY
-    lists = [path for path in folder.glob(f"{tool.value}-*.jsonl") if removal_proof.LIST_NAME.fullmatch(path.name)]
+    name = re.compile(rf"{re.escape(tool.value)}-[0-9a-f]+\.jsonl")
+    lists = [path for path in folder.glob(f"{tool.value}-*.jsonl") if name.fullmatch(path.name)]
     return max(lists, key=lambda path: path.stat().st_mtime_ns, default=None)
 
 
@@ -5766,7 +5775,7 @@ def first_run(kind: removal_approval.RemovalKind) -> FirstRun | str:
         return "the outside sweep has no report yet"
     if (kind is removal_approval.RemovalKind.MAC) != (sys.platform == "darwin"):
         return f"run {kind.value} on {'the Mac' if kind is removal_approval.RemovalKind.MAC else 'natedev'}"
-    report = newest_report(removal_guard.Tool.BUILD)
+    report = newest_report(removal_guard.Tool.TEMPORARY if kind in TEMPORARY_KINDS else removal_guard.Tool.BUILD)
     if report is None:
         return "no removal list exists"
     lines = [line for line in report.read_text(encoding="utf-8").splitlines() if line]
@@ -5796,6 +5805,8 @@ def proof_state(kind: removal_approval.RemovalKind) -> tuple[str, bool]:
         return str(rule.path()), rule.proved()
     if kind is removal_approval.RemovalKind.MAC:
         return str(mac_sweep_proof_path()), mac_sweep_proved()
+    if kind in TEMPORARY_KINDS:
+        return "none: no removal exists for this kind yet", False
     return "none: this kind removed before the proof records (List 2828)", True
 
 
@@ -6315,7 +6326,7 @@ def sweep_unused_folders_all_machines() -> int:
 
 
 def sweep_scratch_folders() -> int:
-    """List idle scratch once a day and send the list to each scratch-folder-cleaner (List 749)."""
+    """List idle scratch once a day for nate's approval of each kind (List 749, List 2858). Ask nobody."""
     from scripts.lint import tmp_sweep
 
     try:
@@ -6323,7 +6334,7 @@ def sweep_scratch_folders() -> int:
     except conf.Unusable as error:
         print(f"lint sweep: {error}", file=sys.stderr)
         return 2
-    return report_assessment(lambda: tmp_sweep.run_if_due(False, lint_settings=settings, notify_cleaners=True),
+    return report_assessment(lambda: tmp_sweep.run_if_due(False, lint_settings=settings),
                              TemporarySweepFailureScope(), False, settings)
 
 
