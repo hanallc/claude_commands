@@ -31,6 +31,7 @@ from functools import cached_property
 from importlib import import_module
 from itertools import chain
 from pathlib import Path
+from threading import Lock
 from typing import TYPE_CHECKING, ClassVar, IO, Literal, NamedTuple, NewType, Protocol, Required, Self, TypedDict, TypeVar, cast, override
 from uuid import UUID, uuid4
 
@@ -1828,26 +1829,72 @@ def child_environment(environment: Mapping[str, str]) -> dict[str, str]:
             if not key.startswith("STAFF_ROW_FD_") and key != "STAFF_ID"}
 
 
+_staff_lock_exports: dict[int, bool] = {}
+_staff_lock_exports_guard = Lock()
+_darwin_staff_locks = os.uname().sysname == "Darwin"
+
+
 def operation_fds() -> tuple[int, ...]:
-    """Descriptors a nested tool must preserve with subprocess pass_fds."""
-    result: list[int] = []
-    if _joined_operation(_file().parent / "operation.lock"):
-        result.append(int(os.environ["STAFF_OPERATION_FD"]))
-    for variable in os.environ:
-        if variable.startswith("STAFF_ROW_FD_"):
-            path, variable = _row_lock(variable.removeprefix("STAFF_ROW_FD_"))
-            if _joined_operation(path, variable):
-                result.append(int(os.environ[variable]))
-    return tuple(result)
+    """Export the operation and row locks for subprocess pass_fds."""
+    with _staff_lock_exports_guard:
+        paths = [(_operation_lock_path(_file()), "STAFF_OPERATION_FD")]
+        paths.extend(_row_lock(variable.removeprefix("STAFF_ROW_FD_"))
+                     for variable in os.environ.copy() if variable.startswith("STAFF_ROW_FD_"))
+        result: list[int] = []
+        for path, variable in paths:
+            if (descriptor := _joined_descriptor(path, variable)) is None:
+                continue
+            if descriptor in _staff_lock_exports:
+                _staff_lock_exports[descriptor] = True
+            result.append(descriptor)
+        return tuple(result)
 
 
 def _row_lock(key: str) -> tuple[Path, str]:
     return _file().parent / "rows" / f"{key}.lock", "STAFF_ROW_FD_" + key
 
 
-def _release_staff_lock(lock: IO[bytes] | IO[str]) -> None:
-    """Release the lock even if a child still holds a copy of the descriptor."""
-    fcntl.flock(lock, fcntl.LOCK_UN)
+@contextmanager
+def _publish_staff_lock(lock: IO[bytes] | IO[str], variable: str) -> Generator[None]:
+    descriptor = lock.fileno()
+    previous = os.environ.get(variable)
+    with _staff_lock_exports_guard:
+        _staff_lock_exports[descriptor] = False
+    try:
+        os.environ[variable] = str(descriptor)
+        yield
+    finally:
+        if previous is None:
+            _ = os.environ.pop(variable, None)
+        else:
+            os.environ[variable] = previous
+
+
+def _release_staff_lock(lock: IO[bytes] | IO[str], *, joinable: bool) -> None:
+    if joinable:
+        with _staff_lock_exports_guard:
+            if _staff_lock_exports.pop(lock.fileno(), False):
+                return
+    try:
+        if joinable and _darwin_staff_locks:
+            # Clear the join flag before another descriptor can acquire the lock.
+            flags = fcntl.fcntl(lock, fcntl.F_GETFL)
+            _ = fcntl.fcntl(lock, fcntl.F_SETFL, flags & ~os.O_APPEND)
+    finally:
+        fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+@contextmanager
+def _release_staff_lock_on_exit(lock: IO[bytes] | IO[str], *, joinable: bool = False) -> Generator[None]:
+    """Install the unlock before a fresh descriptor can acquire the lock."""
+    try:
+        yield
+    except BaseException:
+        with suppress(OSError):
+            _release_staff_lock(lock, joinable=joinable)
+        raise
+    else:
+        _release_staff_lock(lock, joinable=joinable)
 
 
 def _current_slot_file(path: Path, descriptor: int) -> bool:
@@ -1863,16 +1910,13 @@ def _prune_slot_file(key: str) -> None:
         lock = path.open("rb")
     except FileNotFoundError:
         return
-    with lock:
+    with lock, _release_staff_lock_on_exit(lock):
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return
-        try:
-            if _current_slot_file(path, lock.fileno()):
-                path.unlink()
-        finally:
-            _release_staff_lock(lock)
+        if _current_slot_file(path, lock.fileno()):
+            path.unlink()
 
 
 _row_in_operation: ContextVar[StaffRow] = ContextVar("_row_in_operation")
@@ -1929,13 +1973,12 @@ def prove_slot_holder(key: str) -> lock_holder.ProvedLockHolder | None:
     from scripts.lib import lock_holder
 
     path, _ = _row_lock(key)
-    with path.open("rb") as lock:
+    with path.open("rb") as lock, _release_staff_lock_on_exit(lock):
         try:
             fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
             holder = _slot_holder(lock)
             return lock_holder.prove(path, [holder] if holder is not None else [])
-        _release_staff_lock(lock)
     return None
 
 
@@ -1997,15 +2040,14 @@ def wait_for_upkeep_row(row: StaffRow, deadline: float) -> None:
     """Wait for upkeep to release this row before reading liveness."""
     path, _variable = _row_lock(row.id)
     try:
-        with path.open("rb", buffering=0) as lock, upkeep_lock_wait(max(0, deadline - time.monotonic())):
+        with (path.open("rb", buffering=0) as lock, _release_staff_lock_on_exit(lock),
+              upkeep_lock_wait(max(0, deadline - time.monotonic()))):
             try:
                 _acquire_slot(lock, row.name)
             except UpkeepRowBusy:
                 raise
             except StaffRefused:
                 pass
-            else:
-                _release_staff_lock(lock)
     except FileNotFoundError:
         pass
 
@@ -2065,28 +2107,20 @@ def _slot_operation(key: str, name: str, *, join: bool = True,
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     while True:
-        with path.open("a+b", buffering=0) as lock:
+        with path.open("a+b", buffering=0) as lock, _release_staff_lock_on_exit(lock, joinable=True):
             if isinstance(reviewer_wait, ReviewerRowWait):
                 _wait_for_reviewer_row(lock, path, name, reviewer_wait.deadline, slot_key=key)
             else:
                 _acquire_slot(lock, name, wait_deadline=wait_deadline, slot_key=key)
+            # Retirement can unlink the file while an opener waits for the lock.
+            if not _current_slot_file(path, lock.fileno()):
+                continue
+            _write_slot_holder(lock)
             try:
-                # Retirement can unlink the file while an opener waits for the lock.
-                if not _current_slot_file(path, lock.fileno()):
-                    continue
-                previous = os.environ.get(variable)
-                _write_slot_holder(lock)
-                try:
-                    os.environ[variable] = str(lock.fileno())
+                with _publish_staff_lock(lock, variable):
                     yield
-                finally:
-                    _clear_slot_holder(lock)
-                    if previous is None:
-                        _ = os.environ.pop(variable, None)
-                    else:
-                        os.environ[variable] = previous
             finally:
-                _release_staff_lock(lock)
+                _clear_slot_holder(lock)
             return
 
 
@@ -2202,7 +2236,7 @@ def row_activity(key: str) -> RowAvailable | RowBusy | RowMoving:
         stream = path.open("rb")
     except FileNotFoundError:
         return RowAvailable()
-    with stream:
+    with stream, _release_staff_lock_on_exit(stream):
         try:
             fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -2213,7 +2247,6 @@ def row_activity(key: str) -> RowAvailable | RowBusy | RowMoving:
                 if isinstance(owner, process_start.Started) and owner.start == start:
                     return RowMoving(target)
             return RowBusy()
-        _release_staff_lock(stream)
         return RowAvailable()
 
 
@@ -2238,24 +2271,37 @@ def mark_row_move(key: str, target: str) -> Generator[None]:
             write(holder)
 
 
-def _joined_operation(path: Path, variable: str = "STAFF_OPERATION_FD") -> bool:
+def _descriptor_holds_staff_lock(descriptor: int) -> bool:
+    if _darwin_staff_locks:
+        import struct
+
+        # F_GETLK reports the current lock. Check the descriptor flags last.
+        layout = struct.Struct("=qqihh")
+        query = layout.pack(0, 0, 0, fcntl.F_RDLCK, os.SEEK_SET)
+        reply = fcntl.fcntl(descriptor, fcntl.F_GETLK, query)
+        if layout.unpack(reply) != (0, 0, -1, fcntl.F_WRLCK, os.SEEK_SET):
+            return False
+        flags = fcntl.fcntl(descriptor, fcntl.F_GETFL)
+        join_flags = os.O_APPEND | 0x4000  # Darwin FWASLOCKED
+        return flags & join_flags == join_flags
+    info = Path(f"/proc/self/fdinfo/{descriptor}").read_text(encoding="ascii")
+    return any(line.startswith("lock:") and line.split()[2:5] == ["FLOCK", "ADVISORY", "WRITE"]
+               for line in info.splitlines())
+
+
+def _joined_descriptor(path: Path, variable: str) -> int | None:
+    """Read the inherited lock proof without acquiring a lock."""
     try:
         descriptor = int(os.environ[variable])
-        opened, target = os.fstat(descriptor), path.stat()
-        if (opened.st_dev, opened.st_ino) != (target.st_dev, target.st_ino):
-            return False
-        # A distinct open must be blocked, and the inherited open description
-        # must already hold the lock. An unlocked fd is not proof.
-        with path.open("a", encoding="utf-8") as probe:
-            try:
-                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                return True
-            _release_staff_lock(probe)
-        return False
-    except (KeyError, ValueError, OSError):
-        return False
+        if _current_slot_file(path, descriptor) and _descriptor_holds_staff_lock(descriptor):
+            return descriptor
+    except (KeyError, ValueError, OverflowError, OSError):
+        pass
+    return None
+
+
+def _joined_operation(path: Path, variable: str = "STAFF_OPERATION_FD") -> bool:
+    return _joined_descriptor(path, variable) is not None
 
 
 def _operation_lock_holder(path: Path) -> str:
@@ -2303,21 +2349,14 @@ def operation() -> AbstractContextManager[None]:
             try:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 lock = resources.enter_context(path.open("a", encoding="utf-8"))
+                _ = resources.enter_context(_release_staff_lock_on_exit(lock, joinable=True))
                 _wait_for_operation_lock(lock.fileno(), path)
-                _ = resources.callback(_release_staff_lock, lock)
             except worker_lifecycle.OperationDeadlineExpired:
                 raise
             except OSError as error:
                 raise StaffUnreadable(f"staff operation: {error}") from error
-            previous = os.environ.get("STAFF_OPERATION_FD")
-            os.environ["STAFF_OPERATION_FD"] = str(lock.fileno())
-            try:
+            with _publish_staff_lock(lock, "STAFF_OPERATION_FD"):
                 yield
-            finally:
-                if previous is None:
-                    _ = os.environ.pop("STAFF_OPERATION_FD", None)
-                else:
-                    os.environ["STAFF_OPERATION_FD"] = previous
 
     return locked()
 
@@ -2977,9 +3016,8 @@ def wait_for_writes() -> None:
 
     path = _file()
     path.parent.mkdir(parents=True, exist_ok=True)
-    with _record_lock_path(path).open("a", encoding="utf-8") as lock:
+    with _record_lock_path(path).open("a", encoding="utf-8") as lock, _release_staff_lock_on_exit(lock):
         worker_lifecycle.acquire_flock(lock, mode=fcntl.LOCK_SH)
-        _release_staff_lock(lock)
 
 
 def initial_snapshot() -> StaffSnapshot:
@@ -3247,6 +3285,9 @@ def _require_unreserved_identities(rows: list[StaffRow], cleanup: Mapping[StaffI
                 raise StaffRefused(f"{identity}: copy cleanup is pending. Run agents retire {reserved[identity]} again.")
 
 
+_NO_CLEARED_TEST_MODEL_KEYS: frozenset[str] = frozenset()
+
+
 def _staff_transaction(
         edit: Callable[[list[StaffRow], set[StaffId], dict[StaffId, RetirementCleanupReceipt],
                         dict[PriorityRequestKey, PriorityRequestOutcome]], _Result],
@@ -3257,16 +3298,15 @@ def _staff_transaction(
         before_replace: Callable[[], None] | None = None, report_unchanged: bool = True,
         profile_operation: str = "", check_profile_fence: Callable[[], bool] | None = None,
         publication_ready: Callable[[_Result], bool] | None = None,
-        cleared_test_model_keys: frozenset[str] = frozenset()) -> _Result:
+        cleared_test_model_keys: frozenset[str] = _NO_CLEARED_TEST_MODEL_KEYS) -> _Result:
     from scripts.lib import atomic_file
     from scripts.agents import worker_lifecycle
 
     path = _file()
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        with _record_lock_path(path).open("a", encoding="utf-8") as lock, ExitStack() as release:
+        with _record_lock_path(path).open("a", encoding="utf-8") as lock, _release_staff_lock_on_exit(lock):
             worker_lifecycle.acquire_flock(lock)
-            _ = release.callback(_release_staff_lock, lock)
             for temporary in path.parent.glob(f".{path.name}.*"):
                 temporary.unlink()
             original = _load(initial=True)
