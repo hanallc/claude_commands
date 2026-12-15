@@ -2367,6 +2367,8 @@ class HostEvidenceWorker:
         self.guest_outages: dict[GuestProbeRoute, GuestProbeOutage] = {}
         self.dispatch_probes: dict[str, DispatchEvidenceProbe] = {}
         self.dispatch_observations: dict[str, DispatchEvidence] = {}
+        # The count of readings published from outside the probe, per key; a probe that started before one does not replace it.
+        self.publications: dict[placement.HostEvidenceKey, int] = {}
         self.due: dict[placement.HostEvidenceKey, float] = {key: 0.0}
         self.subscriptions: dict[placement.HostEvidenceKey, object] = {key: object()}
         # The probe time limit of each key; a call that passes it plus one pass gives an unreachable reading.
@@ -2394,6 +2396,7 @@ class HostEvidenceWorker:
 
     def publish(self, evidence: placement.HostEvidence, observed_monotonic: float) -> None:
         with self.lock:
+            self.publications[evidence.key] = self.publications.get(evidence.key, 0) + 1
             self._publish_evidence(evidence, observed_monotonic)
 
     def _publish_evidence(self, evidence: placement.HostEvidence, observed_monotonic: float) -> None:
@@ -2510,6 +2513,7 @@ class HostEvidenceWorker:
             _ = self.subscriptions.pop(key, None)
             _ = self.timeouts.pop(key, None)
             _ = self.observations.pop(key, None)
+            _ = self.publications.pop(key, None)
             for attempt, probe in tuple(self.dispatch_probes.items()):
                 if probe.key == key:
                     del self.dispatch_probes[attempt]
@@ -2573,6 +2577,7 @@ class HostEvidenceWorker:
             cycle = _MAC_HOST_PROBE_CYCLE.get()
             refresh_generation = (cycle.refresh_generation if isinstance(cycle, _MacHostProbeCycle)
                                   else self.refresh_generation)
+            publications = self.publications.get(key, 0)
         observed_at = self.clock.now()
         observed_monotonic = self.clock.monotonic()
         try:
@@ -2618,7 +2623,9 @@ class HostEvidenceWorker:
                 return True
             current = self.observations.get(key)
             # A reading published after this probe started is newer, so this probe does not replace it.
-            superseded = current is not None and current.observed_at > observed_at
+            # The count catches a reading with the same clock time as the probe start.
+            superseded = (self.publications.get(key, 0) != publications
+                          or (current is not None and current.observed_at > observed_at))
             repeated = not guest and not dispatches_read and repeated_refusal(current, evidence)
             if not guest and not superseded:
                 self._publish_evidence(evidence, observed_monotonic)
