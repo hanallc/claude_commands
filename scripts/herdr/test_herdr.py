@@ -44,6 +44,7 @@ from scripts.herdr import fake_herdr
 from scripts.message import codex_daemon
 from scripts.herdr.fake_herdr import CommandResponse
 from scripts.lib.agent_scope import agent_memory_properties, agents_slice
+from scripts.lib.agent_scope_test_support import fake_current_scope, run_scope_preamble, split_scope_preamble
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib import installed_tools, models_registry, operation_deadline, session_folder, transcripts
 from scripts.lib.conf_fixture import write_session_retries_fixture
@@ -3823,6 +3824,58 @@ class LaunchDestinationTests(StaffTestCase):
         _ = self.enterContext(patch.object(herdr, "_PLATFORM", "linux"))
         _ = self.enterContext(patch.object(herdr, "_startup_processes", return_value=herdr.PaneAtShell()))
 
+    def test_agent_launches_update_only_the_destination_scope(self) -> None:
+        reused = herdr.ExistingPane("target", "terminal")
+        for name, family, destination, worker, high, refused in (
+            ("restart", "claude", reused, False, "6", False),
+            ("resume", "codex", reused, False, "6", False),
+            ("account-move", "claude", reused, False, "6", False),
+            ("profile-switch", "codex", herdr.ProfileSwitchPaneLaunch("target", "terminal"), False, "6", False),
+            ("worker-restore", "codex", reused, True, "6", False),
+            ("claude-clone", "claude", herdr.ForkTab("source", "clone"), False, "6", False),
+            ("codex-clone", "codex", herdr.ForkTab("source", "clone"), False, "6", False),
+            ("uncapped", "codex", reused, False, "max", False),
+            ("refused", "claude", reused, False, "6", True),
+        ):
+            with (self.subTest(launch=name),
+                  fake_current_scope(self.root / name, "target.scope", high=high, refused=refused) as updates,
+                  redirect_stderr(io.StringIO()) as errors):
+                client = herdr.Herdr("agents")
+                want = " ".join(["--user", "set-property", "--runtime", "target.scope",
+                                 *agent_memory_properties(runtime=True)])
+                applied: list[str] = []
+
+                def run(*args: str) -> str:
+                    self.assertEqual(args[:3], ("pane", "run", "target"))
+                    run_scope_preamble(args[3])
+                    applied.append("target")
+                    return ""
+
+                def start(*_args: object, **_options: object) -> herdr.PromptSubmissionNotRequired:
+                    self.assertEqual(applied, ["target"])
+                    if high == "max":
+                        self.assertFalse(updates.exists())
+                    else:
+                        self.assertEqual(updates.read_text().splitlines(), [want])
+                    return herdr.PromptSubmissionNotRequired()
+
+                prepared = herdr.PreparedAgentEnvironment(self.root, {"UNIT_TEAM_ROLE": "worker"} if worker else {})
+                with (patch.object(client, "run", side_effect=run),
+                      patch.object(client, "panes", return_value=[{"pane_id": "target", "terminal_id": "terminal"}]),
+                      patch.object(client, "pane_row", return_value={"pane_id": "target", "terminal_id": "terminal"}),
+                      patch.object(client, "command_terminal", return_value="terminal"),
+                      patch.object(client, "open_tab", return_value=herdr.PlacedForkTab("target", "terminal")),
+                      patch.object(client, "start_agent", side_effect=start),
+                      patch.object(herdr, "start_agent", side_effect=start),
+                      patch.object(herdr, "trust_claude_launch"),
+                      patch.object(herdr, "check_target", return_value=True)):
+                    result = herdr.launch_prepared_agent("agents", destination, prepared,
+                        family, [], herdr.NoOpeningPrompt(), 5000, agent=name, client=client)
+                self.assertEqual(result.pane, "target")
+                self.assertIsInstance(result.outcome, herdr.PromptSubmissionNotRequired)
+                self.assertEqual(errors.getvalue().splitlines(), [
+                    "agent_scope: target.scope: stderr: refused the update"] if refused else [])
+
     def test_worker_launch_refuses_before_creating_a_pane_during_reboot(self) -> None:
         from scripts.herdr import test_worker_panes, worker_panes
 
@@ -4386,7 +4439,7 @@ with open({str(published)!r}, 'w') as output:
                 cast(Mock, client.run_in_pane).side_effect = run_command
                 def start(*_args: object, **_kwargs: object) -> herdr.PromptSubmissionNotRequired:
                     events.append("start")
-                    command = cast(str, cast(Mock, client.run).call_args.args[3])
+                    _, command = split_scope_preamble(cast(str, cast(Mock, client.run).call_args.args[3]))
                     alias = shlex.quote(f"CODEX_HOME=/wrong {shlex.quote(str(program))}")
                     shell = subprocess.run([shutil.which("zsh") or "/bin/zsh", "-c",
                                             f"alias codex={alias}\n{command}\ncodex\n"],
@@ -7143,7 +7196,7 @@ class HerdrTests(unittest.TestCase):
                 prepared, "claude", [], herdr.NoOpeningPrompt(), 5000, agent="worker")
         self.assertIsInstance(launched.outcome, herdr.PromptSubmissionNotRequired)
         _command, = [command for command in self.commands()
-                     if command[2:4] == ["pane", "run"] and command[5].startswith(". ")]
+                     if command[2:4] == ["pane", "run"] and split_scope_preamble(command[5])[1].startswith(". ")]
         script, = sourced
         exports = shlex.split(script.split(" && export ", 1)[1])
         removals = shlex.split(script.rsplit("unset ", 1)[1].split(" && export ", 1)[0])
