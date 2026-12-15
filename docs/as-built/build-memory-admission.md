@@ -2473,12 +2473,9 @@ While `/` has less free than `sweep_free_floor_gib.<host>` in `config/lint.conf`
   The tmp sweep lists eligible entries for vetted manual removal.
   It runs when `tmp-sweep.stamp` in the lint-sweep state folder is at least `RUN_INTERVAL_SECONDS` old (one hour).
   It updates the stamp before each run, so a failed run also waits an hour.
-  A list with rows from the nightly call goes to the staff row that holds the `scratch-folder-cleaner` duty (`staff.duty_holder`).
-  The notice has its own stamp, `tmp-sweep-notice.stamp`, and goes at most once in `NOTICE_INTERVAL_SECONDS` (20 hours).
-  A daily timer can start a little early, so the wait is less than a full day.
-  A due notice runs the sweep even when `tmp-sweep.stamp` is less than one hour old.
-  That unit removes the folders of ended sessions by `docs/as-built/removal-by-hand.md`. Folders of a running session stay.
-  No holder, two holders and a failed send are each a failed sweep entry, and the temporary sweep failure notice reports it.
+  The published list goes into nate's approval of each kind (List 2858). The sweep sends no notice and asks nobody.
+  `sweep.row_kind` gives its rows the kind `scratch` and its dataclass code rows the kind `dataclass-code`.
+  No removal exists for these two kinds yet, and nobody removes a listed entry by hand.
   Run `tmp_sweep.py [--dry-run]` to start an assessment now.
   Run `tmp_sweep.py --plan <new-plan.json>` to save each candidate with `keep` or `remove` and a reason.
   The diagnostic plan requires end evidence from ended workers, an expired scratch task, or a stopped Verify run.

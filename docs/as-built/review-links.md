@@ -949,10 +949,16 @@ A reply to an earlier Ask question keeps the latest question open.
 The native Question identifies the pending Ask if a stop advances the delivery slot before the Question save.
 The Review card shows on-time replies above their Asks in newest-first order.
 The card places a late reply below its Ask.
+Review uses the Ask ID to place a reply, including when two Asks have the same words.
+Review saves a reply from an earlier delivery slot even when it cannot identify the Ask in the log.
 For older replies, Review uses the saved exchange and any saved reply position.
+Review can match words to one unused Ask without an ID.
 An older reply with an ID and no position goes after the other replies to its Ask.
 Review preserves the Ask words, including a first line that starts with `For:`.
-The pending Studio message stores the question ID and the log position of its original Ask.
+The pending Review or Studio message stores its Ask ID and log position.
+The question queue saves the pending Ask and its log entry together. The delivery uses that log position.
+The saved reference survives a unit rename during the save.
+If the delivery slot write fails, Review uses the save receipt to restore the Ask reference and words before delivery.
 The first send and each retry use this same Ask ID in the sender log.
 A delayed message for a superseded Ask includes its original command and the supersession notice while the Question is open.
 A delayed message for a closed Question gives the closure notice and omits the reply command.
@@ -970,8 +976,10 @@ For a legacy entry without a recorded ID, Review renders each saved Ask with the
 The comparison includes the Ask words, the command, and any delayed delivery notice. It normalizes whitespace.
 If no Ask matches, Review compares the original Ask text with the full message and then without the first routing line.
 If more than one Ask matches at one step, Review uses the current Ask when its ID and exact text match the delivery slot.
-If two legacy Asks have the same words, an earlier slot with the requested ID can identify the reply.
-Review refuses a legacy reply if it cannot identify one Ask.
+Review can pair earlier slots with superseded Asks in save order when their words and counts match.
+An accepted message and the current slot's saved reference can identify one earlier Ask when the slot counts differ.
+The reply log saves the ID of the Ask that the reply answers.
+A legacy reply needs a saved Ask or a matching delivery slot.
 Review skips the write if that Ask already has the same answer, including a legacy answer without an ID.
 Ordinary reminders serve the owner's session; Review excludes them from items and counts.
 Questions without an owner remain visible under Owner unavailable.
@@ -1321,8 +1329,17 @@ Efficiencies use a lime zap icon.
 The HTTP server retains one `ReviewSnapshot` with the records, index and shell.
 The worker records file timestamps and timestamps for directories it scans before each read.
 Files such as the console's news record do not trigger a build when they share a source's parent directory.
-The background worker checks source timestamps every half second.
-Each input of a build has a timestamp, so the worker has no timed full check.
+On Linux, one inotify reader watches directories for both the Review and Studio workers.
+A source event wakes its worker to check stamps. A queue overflow wakes both workers.
+The reader watches each symbolic link on a source path, including paths to missing targets.
+The workers use `source_link_scan_entries` in `review_links.conf` to limit a shared scan for symbolic links.
+If a directory exceeds the limit, the workers check each source individually.
+Both workers check stamps every 30 seconds when all their directory watches work.
+When a watch is unavailable, Review checks stamps every half second.
+The Review worker also retries a failed build on the half-second timer.
+An explicit request for a full build stays pending until the worker publishes the full snapshot.
+One missing ancestor confirms that its missing descendants still have no stamp.
+If the ancestor appears or its check fails, the worker checks those descendants in the same pass.
 The inputs include each change image folder, the reply proof folder, the configuration files and each document's `.git` entry.
 A moved timestamp starts a build only when a read can change (List 1104).
 A moved folder with the same entry names and inodes reads the same, so the worker keeps the snapshot with the new timestamp.
@@ -1785,15 +1802,13 @@ Failed renders add no render time.
 A cached Accounts response carries its render failure to the status line.
 
 The Logins card appears before Accounts. When Moves is present, it appears after Moves.
-It lists reported login ends in date order, with one row per account and machine.
-The card matches each row by SSH alias and account.
+On natedev, it lists reported login ends in date order, with one row per account.
 A row clears when its stored end changes. Each row gives the `/login` action.
 The card uses account colors and formats dates in the user's zone.
 `login_card.error_days` and `login_card.warning_days` set the color limits.
 The card uses the timer's selector for the next sitting or safety request.
-On the other machine, the card reads the copy from the sending machine's timer.
-It shows **Login requests unavailable.** if the copy is missing or older than two peer intervals plus the peer timeout.
-It shows **No login request.** when no requested date remains.
+The card shows **Login requests unavailable.** if it cannot read the reminder state.
+The card is hidden when no reported date remains or when the page runs on the Mac.
 
 The Accounts table has two swatch columns without a heading.
 The account swatch column is between **account** and **left**.
@@ -2119,12 +2134,20 @@ The page has no age limit for a read.
 A background worker keeps the start query (no filters) and each query read in the last `studio_cache_warm_minutes` warm:
 - At live console start, it renders the start query before the first read. A fixture server renders only the queries it reads.
 - A pass with no query reads no settings.
+- Each pass checks the stamp of `review_links.conf` and reuses the parsed settings while the stamp matches.
+- Kept queries share input checks and file stamps within one pass. A render clears the shared checks.
+- The Studio worker reuses the last local staff read while the staff file stamp matches.
 - When the server closes, the worker stops. The close waits up to 5 seconds for a render in progress, so no render reads after the server closes.
 - After a write, it renders the query again before the next read.
+- The shared inotify reader wakes the Studio worker for a source event.
+- The Studio worker checks stamps as soon as its watch registration changes.
+- A change to the published Review version also wakes the Studio worker.
+- When a watch is unavailable, Studio checks its sources every second.
 - At `studio_cache_clock_seconds` of page age, it renders the query again, so time text such as an overdue ETA stays that new.
   A read during this render gets the kept page.
   The same render bounds a path that the render only tests for existence, which gets no stamp.
 The worker drops a query after its warm time, so the next read of that query renders.
+A clock or warm deadline can wake the worker while its file watches are quiet.
 A failed render keeps no page, and the next read tries again.
 A failed start render tries again at the clock age.
 The live console writes one journal line for each render (List 1104).
@@ -3251,6 +3274,15 @@ The page title is The Studio.
 `list_page.render` provides the rows, filters, script and status line.
 The Studio menu entry uses `list_page.waiting_updates` for its New badge.
 The first news request moves the saved List seen set to Studio and keeps any unread updates.
+The Delivered pill shows New when its count includes an unseen delivery.
+Clicking Delivered saves only the unseen deliveries that match the active filters.
+The Studio sends the server request token with the save.
+The Studio treats an invalid seen record as empty.
+Each save of the seen record renders each cached Studio query again.
+Reloading or refreshing the Studio keeps the mark off until another delivery appears.
+The Studio keeps saved acknowledgments when a List record cannot load.
+If a save fails, the Studio shows a retry message whenever the failed delivery shows the mark.
+If the save succeeds after a timeout, the next refresh clears the mark and the retry message.
 The Filter line follows the Producer picture tabs.
 The Owner and Tag filters share the same picker as the item tags.
 Click or tab to a filter to open its menu.

@@ -11,6 +11,11 @@ The output follows the existing sweep rule for expired output.
 Verify sets both the target directory and Cargo's intermediate build directory to paths under the configured build root.
 If it cannot prepare the output, it prints the checkout and reason on stderr and exits 2.
 
+AWS uses `<build root>/claude/.aws` for large image work and GPU trial inputs.
+The `cpu-gate-image` tool folder lasts for the upload scope.
+Each `trial-<id>` target folder lasts until the trial removes its inputs.
+The shared `closure-cache` target folder follows the existing unused-folder sweep rule.
+
 ## Paths and names
 
 The build root is `/build` on natedev and `~/build` on the Mac and the Hana AWS guest. The table uses `/build` for the build root.
@@ -316,6 +321,18 @@ A full `cargo clean` for an assigned worktree or linked main checkout empties it
 
 The Cargo seed is absent. The first test build of a new Hana worktree takes about 3.5 minutes more without it. The shared `sccache` stays warm.
 
+## Detached stage removal
+
+`tool_folder(..., detached_removal=True)` hands the delete of a finished tool folder to a removal service (List 2858).
+Only the `copies-source` snapshot of `copies.py` uses it, so the run ends without a wait on a large delete.
+1. Cleanup renames the folder to its `.removing-<pid>-<hex>` stage and keeps the stage record in the lease.
+2. After all locks and names are free, it starts one unit: `systemd-run --user --collect --no-block -- build_folders.py remove-stage <source> <stage> <device> <inode>`.
+3. `remove-stage` removes only the stage with that name, device and inode beside the source. It takes no list and no pattern.
+4. It refuses another inode, a held stage lock and a path outside the build root. It prints `kept <stage>: ...` and exits 1.
+5. If the unit does not start, cleanup prints `build folders: the removal service for <stage> did not start (<detail>); removing it here` and removes the stage itself.
+Off Linux and in a test run, the delete runs in the process.
+`RemoveStageTests` proves the removal and the three refusals in bubblewrap.
+
 ## Numbered copies and removal
 
 Use a numbered copy for tests and proofs that need a source copy.
@@ -618,7 +635,7 @@ See [Repository copies](copies.md) for the copy commands and [Worktrees](worktre
 ### nate's approval of each kind
 
 A proof record alone does not start a kind. Each kind also needs its own approval record (`scripts/lib/removal_approval.py`, List 2828).
-The kinds are `build-output`, `finished-worktree`, `idle-copy`, `session`, `old-unit`, `mac` and `outside`.
+The kinds are `build-output`, `finished-worktree`, `idle-copy`, `session`, `old-unit`, `mac`, `outside`, `scratch` and `dataclass-code`.
 `sweep.row_kind` gives the kind of each removal list row. On the Mac each row is `mac`.
 The record is `/var/lib/claude-removal/approvals/<kind>.json`. It holds `kind`, nate's `words`, and `first_run_sha256`.
 Root must own the record, its folder and each folder above it, and no group or other user may write them.
@@ -629,6 +646,7 @@ Inside a user namespace root cannot be checked. There the record is `~/.local/st
 The bubblewrap proofs write these records (`removal_bwrap_test_support`). The live sweep runs in the first user namespace and reads only the root record.
 `sweep.py first-run <kind>` prints the rows of one kind from the newest sweep removal list: path, size and reason, the total, and `first_run_sha256`.
 The digest is the SHA-256 of the list lines of those rows. It removes nothing. `outside` has no report yet.
+`scratch` and `dataclass-code` read the newest tmp sweep list (`tmp_sweep-<hex>.jsonl`). No removal and no proof record exist for them yet, so `approve` refuses them.
 nate writes a record with `sudo ~/.claude/scripts/lib/py ~/.claude/scripts/lint/sweep.py approve <kind>` at a natedev terminal.
 It refuses without root, without `SUDO_USER`, or without a terminal. It reads the removal lists and proof records of `SUDO_USER`.
 It shows the rule, the proof record and the first-run list with totals. A kind with a missing proof record cannot be approved.

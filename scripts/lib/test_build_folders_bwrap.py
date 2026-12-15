@@ -513,5 +513,101 @@ class ToolFolderRemovalTests(ToolFolderRemovalFixture):
         self.assert_kept(ClaimCase.HELD_LOCK)
 
 
+HAND_OFF_STAGE = """
+import json
+from pathlib import Path
+import subprocess
+import sys
+from unittest import mock
+
+sys.path.insert(0, sys.argv[1])
+from scripts.lib import build_folders
+
+calls = []
+original = subprocess.run
+
+
+def run(argv, **options):
+    if argv[0] != "systemd-run":
+        return original(argv, **options)
+    calls.append(list(argv))
+    return subprocess.CompletedProcess(argv, 0)
+
+
+with (mock.patch.object(build_folders, "active_test_run_folder", return_value=None),
+      mock.patch.object(subprocess, "run", side_effect=run)):
+    with build_folders.tool_folder("copies-source", detached_removal=True) as path:
+        (path / "output").write_text("x")
+(call,) = calls
+print(json.dumps(call[call.index("--") + 1:][3:]))
+"""
+
+
+HOLD_STAGE_LOCK = """
+import fcntl
+import os
+import subprocess
+import sys
+
+descriptor = os.open(sys.argv[1], os.O_RDONLY)
+fcntl.flock(descriptor, fcntl.LOCK_EX)
+result = subprocess.run(sys.argv[2:], capture_output=True, text=True, check=False)
+print(result.returncode)
+print(result.stderr, end="")
+"""
+
+
+@unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
+class RemoveStageTests(ToolFolderRemovalFixture):
+    def test_remove_stage_removes_only_the_matching_stage(self) -> None:
+        sandbox = self.sandbox()
+        outside = sandbox.outside.read_bytes()
+        self.assert_child_ok(sandbox.python("-c", PROBE_OUTSIDE, str(sandbox.outside)))
+        script = "scripts/lib/build_folders.py"
+        handed = sandbox.python("-c", HAND_OFF_STAGE, str(LINUX_CHECKOUT))
+        self.assert_child_ok(handed)
+        command, source, name, device, inode = cast(list[str], json.loads(handed.stdout.splitlines()[-1]))
+        self.assertEqual(command, "remove-stage")
+        stage = Path(source).with_name(name)
+        local = sandbox.host_path(stage)
+        self.assertFalse(sandbox.host_path(Path(source)).exists())
+        self.assertEqual((local / "output").read_text(), "x")
+        keep = local.parent / "keep"
+        self.canary(keep)
+        kept = f"kept {stage}: the stage, its identity, its lock or its root did not pass the removal checks\n"
+
+        with self.subTest(case="another inode"):
+            result = sandbox.script(script, "remove-stage", source, name, device, str(int(inode) + 1))
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (1, "", kept))
+            self.assertEqual((local / "output").read_text(), "x")
+
+        with self.subTest(case="held stage lock"):
+            lock = stage.with_name(stage.name + ".lock")
+            self.assertTrue(sandbox.host_path(lock).is_file())
+            result = sandbox.python("-c", HOLD_STAGE_LOCK, str(lock), str(LINUX_CHECKOUT / "scripts/lib/py"),
+                                    str(LINUX_CHECKOUT / script), "remove-stage", source, name, device, inode)
+            self.assert_child_ok(result)
+            self.assertEqual(result.stdout, f"1\n{kept}")
+            self.assertEqual((local / "output").read_text(), "x")
+
+        with self.subTest(case="path outside the root"):
+            foreign = sandbox.home / "outside-root" / name
+            sandbox.host_path(foreign).mkdir(parents=True)
+            self.canary(sandbox.host_path(foreign / "output"))
+            info = sandbox.host_path(foreign).stat()
+            result = sandbox.script(script, "remove-stage", str(foreign.with_name("copies-source")), name,
+                                    str(info.st_dev), str(info.st_ino))
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn(f"kept {foreign}:", result.stderr)
+            self.assert_canary(sandbox.host_path(foreign / "output"))
+
+        with self.subTest(case="matching stage"):
+            result = sandbox.script(script, "remove-stage", source, name, device, inode)
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, f"removed {stage}\n", ""))
+            self.assertFalse(local.exists())
+            self.assert_canary(keep)
+        self.assertEqual(sandbox.outside.read_bytes(), outside)
+
+
 if __name__ == "__main__":
     _ = unittest.main()

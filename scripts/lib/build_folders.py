@@ -4289,6 +4289,7 @@ class _TemporaryFolderRequest:
     request: UniqueBuildFolder | BuildFolderSpec
     cleanup: ExitStack
     keep_on_exit: Callable[[], bool] | Literal["remove"]
+    delete: StageHandOff | None = None
 
 
 @dataclass(frozen=True)
@@ -4367,7 +4368,14 @@ class AllocateCommandFolder:
     """Keep the folder's publication hold through command execution."""
 
 
-CommandFolderUse = AllocateFolderOnly | AllocateCommandFolder
+@dataclass(frozen=True)
+class AllocatePreparedFolder:
+    """Keep the folder's publication hold until the caller closes the scope, so no run takes the name before it is ready."""
+
+    scope: ExitStack = field(compare=False)
+
+
+CommandFolderUse = AllocateFolderOnly | AllocateCommandFolder | AllocatePreparedFolder
 ALLOCATE_FOLDER_ONLY = AllocateFolderOnly()
 
 
@@ -4614,6 +4622,8 @@ def _create_build_folder(request: _AllocationRequest,
                             release_hold = request.cleanup.enter_context(prefix.pop_all())
                         elif isinstance(command_use, AllocateCommandFolder):
                             _ = request.cleanup.enter_context(prefix.pop_all())
+                        elif isinstance(command_use, AllocatePreparedFolder):
+                            _ = command_use.scope.enter_context(prefix.pop_all())
                         retains_prefix = keep_release_prefix or isinstance(command_use, AllocateCommandFolder)
                         if spec.kind == "tool" and request.keep_on_exit == "remove":
                             _capture_folder_release(request.cleanup, path, allocation, descriptor, allocated,
@@ -4623,7 +4633,8 @@ def _create_build_folder(request: _AllocationRequest,
                                                      test_run_owner=test_run_owner,
                                                      release_hold=release_hold,
                                                      release_stage=cleanup_stage if retains_prefix else None,
-                                                     keep_on_exit=request.keep_on_exit, gate=gate)
+                                                     keep_on_exit=request.keep_on_exit, gate=gate,
+                                                     delete=request.delete)
                     return path
                 except BaseException:
                     _forget_build_lock(descriptor)
@@ -5366,6 +5377,48 @@ class StagedRemoval:
                                      check_absent=check_absent)
 
 
+class RemovalHandedOff(Exception):
+    """The delete action keeps the stage for a removal service."""
+
+
+@dataclass
+class StageHandOff:
+    """Keep the staged tree, and remove it in its own user service after the caller lets go (List 2858).
+
+    A stop of the caller's run slice then cannot end the delete. Off Linux and in a test run the delete runs
+    in this process, as before.
+    """
+
+    source: Path | None = None
+    staged: StagedRemoval | None = None
+
+    def __call__(self, tree: CheckedRemovalTree) -> None:
+        if sys.platform != "linux" or active_test_run_folder() is not None or not isinstance(tree.source, Path):
+            tree.remove(repair_access=True)
+            return
+        self.source, self.staged = tree.source, StagedRemoval.from_tree(tree)
+        raise RemovalHandedOff(str(tree.path))
+
+    def start(self) -> None:
+        """Start remove-stage for the kept stage. If the service does not start, remove the stage here."""
+        if self.source is None or self.staged is None:
+            return
+        source, staged = self.source, self.staged
+        stage = source.with_name(staged.name)
+        command = [sys.executable, "-u", str(Path(__file__).resolve()), "remove-stage", str(source), staged.name,
+                   str(staged.device), str(staged.inode)]
+        try:
+            _ = subprocess.run(["systemd-run", "--user", "--collect", "--no-block", "--quiet", "--", *command],
+                               check=True, capture_output=True, stdin=subprocess.DEVNULL, timeout=repository_git_timeout())
+            return
+        except (OSError, subprocess.SubprocessError) as error:
+            detail = " ".join(str(error).splitlines())
+            print(f"build folders: the removal service for {stage} did not start ({detail}); removing it here",
+                  file=sys.stderr)
+        if not recover_staged_folder(source, staged.name, staged.device, staged.inode, wait=True):
+            print(f"build folders: kept {stage}", file=sys.stderr)
+
+
 def _staging_identity(info: os.stat_result) -> dict[str, object]:
     return {"device": info.st_dev, "inode": info.st_ino}
 
@@ -5445,6 +5498,7 @@ def _remove_folder(path: Path, parent: AuthorizedRemovalParent, allocated: os.st
             return _removal_lease_refusal(stage)
         moved = False
         removed = False
+        handed_off = False
         keep_staging_record = False
         stage_sidecars: dict[str, SidecarIdentity] = {}
         try:
@@ -5485,6 +5539,9 @@ def _remove_folder(path: Path, parent: AuthorizedRemovalParent, allocated: os.st
                     tree.remove(repair_access=repair_access)
                 else:
                     delete(replace(tree, child_lease_fds=(*child_locks, *child_lease_fds)))
+            except RemovalHandedOff:
+                handed_off = keep_staging_record = True
+                return FolderRemovalResult.HANDED_OFF
             except OSError:
                 keep_staging_record = True
                 raise
@@ -5494,7 +5551,7 @@ def _remove_folder(path: Path, parent: AuthorizedRemovalParent, allocated: os.st
             if stage.removal_metadata(parent) != stage_sidecars:
                 return FolderRemovalResult.CLEANUP_KEPT
         finally:
-            if moved and not removed and _same_removal_tree(hidden, directory, allocated):
+            if moved and not removed and not handed_off and _same_removal_tree(hidden, directory, allocated):
                 _restore_removal(path, hidden, directory)
                 keep_staging_record = False
             if not keep_staging_record and not _folder_exists(hidden, directory):
@@ -6513,6 +6570,7 @@ class FolderRemovalResult(Enum):
     REVIEW_ONLY = "the folder requires review"
     CLEANUP_KEPT = "the cleanup kept the folder"
     FOLDER_PRESENT = "the folder still exists after cleanup"
+    HANDED_OFF = "a removal service removes the stage"
 
 
 _removal_metadata: ContextVar[dict[tuple[int, str], tuple[HeldFolderRemovalLease, dict[str, SidecarIdentity]]]] = (
@@ -6643,7 +6701,7 @@ def _remove_build_folder(path: Path, *, temporary: bool = True, parent: Authoriz
             result = _remove_folder(path, parent, allocated, wait=wait, repair_access=repair_access,
                                     child_locks=child_locks, delete=delete, before_stage=before_stage,
                                     review_temporary=review_temporary, reserved_stage=hidden)
-            if result is not FolderRemovalResult.REMOVED:
+            if result not in (FolderRemovalResult.REMOVED, FolderRemovalResult.HANDED_OFF):
                 return result if detailed_refusal else FolderRemovalResult.CLEANUP_KEPT
         except TemporaryFolderReview:
             return FolderRemovalResult.REVIEW_ONLY
@@ -7229,7 +7287,7 @@ def _finish_temporary(path: Path, parent: AuthorizedRemovalParent, allocated: os
                       release_hold: ExitStack | None = None,
                       release_stage: Path | None = None,
                       keep_on_exit: Callable[[], bool] | Literal["remove"] = "remove",
-                      gate: Path | None = None) -> None:
+                      gate: Path | None = None, delete: StageHandOff | None = None) -> None:
     if _locks.get(descriptor) != path:
         return
     retry_release: os.stat_result | None = None
@@ -7288,26 +7346,27 @@ def _finish_temporary(path: Path, parent: AuthorizedRemovalParent, allocated: os
             return not scratch.build_folder_has_borrowers(canonical)
 
         _ = _remove_build_folder(path, temporary=temporary, parent=parent, expected=allocated,
-                                 repair_access=True, prepare=prepare, owner_finished=True, reserved_stage=stage)
+                                 repair_access=True, prepare=prepare, owner_finished=True, reserved_stage=stage,
+                                 delete=delete)
 
 
 def recover_staged_folder(source: Path, name: str, device: int, inode: int, *,
                           parent: AuthorizedRemovalParent | None = None,
                           delete: RemovalTreeAction | None = None,
-                          check_absent: Callable[[], None] | None = None) -> bool:
-    """Resolve the staging folder recorded in the source removal intent."""
+                          check_absent: Callable[[], None] | None = None, wait: bool = False) -> bool:
+    """Resolve the staging folder recorded in the source removal intent. With wait, wait the lock probe time."""
     if _HIDDEN_REMOVAL.fullmatch(name) is None or name == source.name:
         return False
     path = source.with_name(name)
     if parent is not None:
-        return _recover_staged_folder(path, parent, wait=False, identity=(device, inode), source=source, delete=delete,
+        return _recover_staged_folder(path, parent, wait=wait, identity=(device, inode), source=source, delete=delete,
                                       check_absent=check_absent)
     with ExitStack() as parents:
         try:
             parent = parents.enter_context(authorized_removal_parent(path))
         except (FileNotFoundError, RemovalTreeChanged, NotADirectoryError):
             return False
-        return _recover_staged_folder(path, parent, wait=False, identity=(device, inode), source=source, delete=delete,
+        return _recover_staged_folder(path, parent, wait=wait, identity=(device, inode), source=source, delete=delete,
                                       check_absent=check_absent)
 
 
@@ -7322,7 +7381,7 @@ def _recover_staged_folder(path: Path, parent: AuthorizedRemovalParent, *, wait:
         original: os.stat_result | None = None
         child_lease_fds: list[int] = []
         try:
-            _ = leases.enter_context(hold_removal_names(source or path, parent, *((path,) if source else ())))
+            _ = leases.enter_context(hold_removal_names(source or path, parent, *((path,) if source else ()), wait=wait))
             parent.recheck(source or path)
             _check_removal_sidecars(path, parent)
             stage = _hold_free_lease(path, directory, leases, wait=wait, authorized=parent)
@@ -7424,11 +7483,19 @@ def sweep_temporary_build_folders(parent: Path, *, wait: bool = True,
 @contextmanager
 def temporary_build_folder(request: UniqueBuildFolder | BuildFolderSpec, *,
                            keep_on_exit: Callable[[], bool] | Literal["remove"] = "remove",
-                           command_use: CommandFolderUse = ALLOCATE_FOLDER_ONLY) -> Generator[Path]:
-    """Remove private work on exit unless the caller keeps it for the next sweep."""
+                           command_use: CommandFolderUse = ALLOCATE_FOLDER_ONLY,
+                           detached_removal: bool = False) -> Generator[Path]:
+    """Remove private work on exit unless the caller keeps it for the next sweep.
+
+    With detached_removal, a removal service deletes the renamed folder after every hold of this call ends.
+    """
     with ExitStack() as cleanup:
-        allocation = _TemporaryFolderRequest(request, cleanup, keep_on_exit)
-        if isinstance(command_use, AllocateCommandFolder):
+        hand_off = StageHandOff() if detached_removal else None
+        if hand_off is not None:
+            # The first callback runs last, after the folder lock and the publication names are free.
+            _ = cleanup.callback(hand_off.start)
+        allocation = _TemporaryFolderRequest(request, cleanup, keep_on_exit, hand_off)
+        if not isinstance(command_use, AllocateFolderOnly):
             path = create_build_folder(allocation, command_use=command_use)
         else:
             path = create_build_folder(allocation)
@@ -7500,14 +7567,15 @@ def _lease_owner_state(path: Path, directory: int, *, allow_released: bool = Fal
 
 @contextmanager
 def tool_folder(tool: str, parent: Path | None = None, *,
-                command_use: CommandFolderUse = ALLOCATE_FOLDER_ONLY) -> Generator[Path]:
+                command_use: CommandFolderUse = ALLOCATE_FOLDER_ONLY,
+                detached_removal: bool = False) -> Generator[Path]:
     """Give one tool run its own folder in the session folder, and remove it when the run ends.
 
     The parent is the caller's temporary parent unless the caller names one.
     """
     with ExitStack() as cleanup:
         yield _claim_tool_folder(tool, parent, lambda spec: cleanup.enter_context(
-            temporary_build_folder(spec, command_use=command_use)))
+            temporary_build_folder(spec, command_use=command_use, detached_removal=detached_removal)))
 
 
 def explicit_target_directory(command: Sequence[str]) -> str:
@@ -7812,6 +7880,20 @@ def _prune_roots(*, apply: bool) -> int:
     return 0
 
 
+def _remove_stage(source: Path, name: str, device: int, inode: int) -> int:
+    """Remove the one stage with this name, device and inode beside source (List 2858). Take no list and no pattern."""
+    stage = source.with_name(name)
+    if not source.is_absolute():
+        print(f"kept {stage}: the source path must be absolute", file=sys.stderr)
+        return 1
+    if recover_staged_folder(source, name, device, inode, wait=True):
+        print(f"removed {stage}")
+        return 0
+    print(f"kept {stage}: the stage, its identity, its lock or its root did not pass the removal checks",
+          file=sys.stderr)
+    return 1
+
+
 def _command(argv: Sequence[str]) -> int:
     import argparse
 
@@ -7877,10 +7959,18 @@ def _command(argv: Sequence[str]) -> int:
     _ = run.add_argument("--work", default="")
     _ = run.add_argument("--name", required=True)
     _ = run.add_argument("argv", nargs=argparse.REMAINDER)
+    remove_stage = commands.add_parser("remove-stage", help="remove one stage that a removal hand-off kept")
+    _ = remove_stage.add_argument("source", type=Path)
+    _ = remove_stage.add_argument("stage")
+    _ = remove_stage.add_argument("device", type=int)
+    _ = remove_stage.add_argument("inode", type=int)
     args = parser.parse_args(argv)
     request: BuildFolderRequest
     command = cast(str, args.command)
     try:
+        if command == "remove-stage":
+            return _remove_stage(cast(Path, args.source), cast(str, args.stage), cast(int, args.device),
+                                 cast(int, args.inode))
         if command == "create-verify-pin":
             created = create_verify_pin(cast(Path, args.parent), cast(int, args.owner),
                                         cast(Path, args.repository), cast(str, args.commit))

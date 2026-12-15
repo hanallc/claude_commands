@@ -790,6 +790,9 @@ The cleanup process delivers old results and prunes finished runs.
 The run log records cleanup errors (List 433).
 `send.py` uses the saved staff ID to deliver the result to the current session or queue it during a move.
 `detached_wait.sh` waits for the command. The waiter starts no Python process.
+`start` runs the waiter and the command's admission shell with `LC_ALL=C`, so neither loads a locale.
+The admission shell and the finish launcher give the caller's `LC_ALL` back before their exec, or unset it when the caller had none.
+The waiter waits with `wait -n`. In bash 5.3, `wait` with a PID allocates a table of about 512 KiB.
 The command waits for `start` to save its PID, group, and start identity before it can run.
 For Verify, `start` also accepts the script pin before the command can run.
 If the scope fails before admission, the waiter starts the unscoped command once.
@@ -798,11 +801,16 @@ On TERM, INT, or HUP, the waiter records the signal in the machine queue.
 The finisher uses the saved process identity to send TERM to the command group.
 It checks the identity again before it sends KILL after `stop_grace_seconds`.
 The waiter saves the group leader's exit status in a file beside the run record with an atomic rename.
-The waiter exits. Its shell launcher waits for that exit, enters a separate session, and takes the machine lock.
+The waiter exits. Its shell launcher waits for that exit, moves to `/`, enters a separate session, and tries the machine lock once.
 The launcher starts the finisher if the exit record still needs work. `start`, `stop`, and `reap` also wake the finisher for saved exits.
+A live finisher can hold the machine lock for hours. A launcher that meets the held lock becomes one standby: a small shell that waits with `flock`.
+The standby holds `.finish.standby.lock`. A second launcher that meets both held locks exits. The live finisher or the standby finishes its exit.
+With the machine lock, the standby runs `finish-pending` once for the whole queue. No Python launcher waits, and no launcher holds a work tree.
 The machine lock lets one `finish-pending` process handle signals and complete the queued exits.
 The launcher starts the finisher again if a signal kills the finisher. The launcher keeps the machine lock during the restart.
 A pinned Verify command runs from its pin. Its completion and retries use the source checkout.
+Other runs save the main checkout as their finish source, also when a work tree starts them. Code under change in a work tree never finishes a run.
+The waiter wakes the finisher from the saved finish source, so a removed work tree cannot stop the finish.
 `finish` records the command exit before it starts delivery.
 A slice read error keeps the exit file and requests another attempt.
 Worker restore reports a saved exit status and its log path while completion is pending.
@@ -822,8 +830,9 @@ A deferred replay keeps a saved push failure.
 `finish` uses the retry count in `detached_runs.conf` and requests another attempt if necessary.
 The finisher uses `result_push_retry_seconds` between delayed attempts and retries outcome 81 at once.
 Outcomes 0, 78, and 80 end the attempt for that record. The finisher continues with other records.
-A delivered result can wait only on the next worker reply. If that worker has no open pane, `finish` returns 0 and keeps `completion_pending`.
-The next worker turn end or a reap then completes the pass. A stopped worker takes no turn, so a retry loop cannot end.
+A delivered result can wait only on the next worker reply. If that worker is not in a turn, `finish` returns 0 and keeps `completion_pending`.
+Not in a turn means no open pane, or an open pane with the status idle or done.
+The next worker turn end or a reap then completes the pass. A worker that is not in a turn writes no reply, so a retry cannot change the result.
 The memory test samples the waiter and its descendants and excludes the workload and the finisher after handoff.
 Each sample measures the sum of Pss and swap. The limit is `waiter.memory_limit_kb`.
 `finish` sends again only when the previous attempt sent nothing.

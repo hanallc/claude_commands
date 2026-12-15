@@ -673,13 +673,17 @@ def news(root: Path, pages: tuple[ConsolePage, ...], opened: str) -> tuple[str, 
     return _record_news(root, pages, opened, item_sets)
 
 
-def _read_seen(folder: Path) -> dict[str, frozenset[str]]:
+def _read_seen(folder: Path, *, recover_invalid: bool = False) -> dict[str, frozenset[str]]:
     try:
         stored = cast(object, json.loads((folder / SEEN_NAME).read_text(encoding="utf-8")))
+        if not isinstance(stored, dict):
+            raise ValueError(f"{SEEN_NAME}: expected an object")
     except FileNotFoundError:
         return {}
-    if not isinstance(stored, dict):
-        raise ValueError(f"{SEEN_NAME}: expected an object")
+    except (ValueError, RecursionError):
+        if recover_invalid:
+            return {}
+        raise
     return {page: frozenset(str(key) for key in cast(list[object], keys))
             for page, keys in cast(dict[str, object], stored).items() if isinstance(keys, list)}
 
@@ -687,6 +691,29 @@ def _read_seen(folder: Path) -> dict[str, frozenset[str]]:
 def _write_seen(folder: Path, seen: dict[str, frozenset[str]]) -> None:
     atomic_file.write_text_atomic(folder / SEEN_NAME, json.dumps(
         {page: sorted(keys) for page, keys in seen.items()}, indent=1) + "\n")
+
+
+def _unseen_items(seen: NewsItemSets, scope: str, items: frozenset[str]) -> frozenset[str]:
+    return items - seen.get(scope, frozenset())
+
+
+def item_news(root: Path, scope: str, items: frozenset[str], *, recover_invalid: bool = False) -> frozenset[str]:
+    """Read the new rows without changing the seen record."""
+    seen = _read_seen(root / change_page.CONSOLE_FOLDER, recover_invalid=recover_invalid)
+    return _unseen_items(seen, scope, items)
+
+
+def update_seen_items(root: Path, scope: str, update: Callable[[frozenset[str]], frozenset[str]], *,
+                      recover_invalid: bool = False) -> None:
+    """Read, update and save the seen keys under one lock."""
+    folder = change_page.console_folder(root)
+    with file_lock.exclusive(folder / SEEN_LOCK):
+        seen = _read_seen(folder, recover_invalid=recover_invalid)
+        previous = seen.get(scope, frozenset())
+        items = update(previous)
+        if items != previous:
+            seen[scope] = items
+            _write_seen(folder, seen)
 
 
 def remove_delivered_state(root: Path) -> None:
@@ -722,7 +749,7 @@ def _record_news(root: Path, pages: tuple[ConsolePage, ...], opened: str,
             # A page with no record starts from its current item keys.
             if identity == opened or identity not in updated:
                 updated[identity] = items
-            elif items - updated[identity]:
+            elif _unseen_items(updated, identity, items):
                 fresh.append(identity)
         if updated != seen:
             _write_seen(folder, updated)
@@ -909,6 +936,7 @@ def render(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | Unavailable
                    + f'data-url="{for_you_page.PAGE_PATH}" data-title="For you" aria-label="For you" hidden>'
                    + icon_svg("inbox") + '<span class="entry-label">For you</span><b data-for-you-count></b></a>')
     content = (DOCUMENT.replace("<!-- ENTRIES -->", "\n".join(entries))
+               .replace("/* New marks. */", page_frame.NEW_MARK_STYLE)
                .replace("/* Quota tokens. */", console_theme.QUOTA_TOKENS).replace("/* Shell tokens. */", SHELL_TOKENS)
                .replace("/* Tooltip style. */", console_theme.TOOLTIP_STYLE))
     rebuilds_path = rebuilds.path if isinstance(rebuilds, AvailablePage) else ""
@@ -1085,7 +1113,7 @@ color:var(--muted);text-decoration:none;font-weight:550;white-space:nowrap}
 .nav-entry[aria-current=page]:before{content:"";position:absolute;left:-12px;top:13px;bottom:13px;width:3px;background:var(--accent);border-radius:0 3px 3px 0}
 :focus-visible{outline:2px solid var(--accent);outline-offset:3px}
 .unavailable-dot{width:6px;height:6px;border-radius:50%;background:var(--muted);margin:0 4px 0 auto}
-.new-mark{display:grid;place-items:center;margin-left:auto;color:var(--accent)}.new-mark svg{width:14px;height:14px;fill:currentColor}
+/* New marks. */
 .collapsed .new-mark{position:absolute;top:7px;left:33px;margin:0}.collapsed .new-mark svg{width:11px;height:11px}
 #nav-quota{display:grid;place-items:center;margin-left:auto}
 #nav-quota svg{width:19px;height:19px;display:block}

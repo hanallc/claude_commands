@@ -15,7 +15,7 @@ import sys
 import unittest
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AbstractContextManager, chdir, contextmanager, redirect_stderr, redirect_stdout
+from contextlib import AbstractContextManager, ExitStack, chdir, contextmanager, redirect_stderr, redirect_stdout
 from contextvars import Context
 from dataclasses import FrozenInstanceError, replace
 from datetime import datetime, timedelta, timezone, tzinfo
@@ -36,7 +36,7 @@ from scripts.agents.inventory import Inventory
 from scripts.agents.stop_results import ClaudeStartState
 from scripts.production.cli_fixture import ImmutableGitSeed, invoke_cli
 from scripts.copies import copies
-from scripts.herdr import herdr, worker_panes
+from scripts.herdr import herdr, launch_records, worker_panes
 from scripts.lib import atomic_file, build_folder_lock, build_folders, transcripts, unit_runs, folder_publication
 from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
@@ -2438,11 +2438,13 @@ class StaffTests(StaffCommandTestCase):
             with self.subTest(kind=kind):
                 runtime = staff.native_id(fixture_runtime_id(name))
                 with (self.machine("mac"), mock.patch.dict(os.environ, {"CODEX_THREAD_ID": runtime}),
-                      mock.patch.object(staff, "_producer_start", wraps=staff._producer_start) as probe):
+                      mock.patch.object(launch_records, "newest_publication",
+                                        wraps=launch_records.newest_publication) as probe):
+                    launch_directory = launch_records.record_directory()
                     admitted = staff.ensure("producer", name=name, runtime_id=runtime)
                 self.assertEqual((admitted.kind, admitted.current_session), (kind, runtime))
                 if kind == "test_producer":
-                    probe.assert_called_once_with(runtime)
+                    probe.assert_called_once_with(launch_directory, (runtime,))
                     [receipt] = admitted.owner_receipts
                     self.assertEqual((receipt.native_session, receipt.family, receipt.host), (runtime, "codex", "mac"))
                 else:
@@ -4560,17 +4562,20 @@ class StaffTests(StaffCommandTestCase):
         path = self.staff_file.parent / "rows" / f"{key}.lock"
         flock = fcntl.flock
         removed: list[os.stat_result] = []
+        # An unlocked handle keeps the removed file alive, so the new lock file cannot reuse its inode number.
+        kept = ExitStack()
 
         def remove_before_acquire(lock: int | IO[bytes], flags: int) -> None:
             descriptor = lock if isinstance(lock, int) else lock.fileno()
             if not removed and os.path.samestat(path.stat(), os.fstat(descriptor)):
+                _ = kept.enter_context(path.open("rb"))
                 with path.open("rb") as retiring:
                     flock(retiring.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                     removed.append(os.fstat(retiring.fileno()))
                     path.unlink()
             flock(descriptor, flags)
 
-        with mock.patch.object(fcntl, "flock", side_effect=remove_before_acquire), staff.slot_operation(key, "dwight"):
+        with kept, mock.patch.object(fcntl, "flock", side_effect=remove_before_acquire), staff.slot_operation(key, "dwight"):
             descriptor, = staff.operation_fds()
             self.assertTrue(os.path.samestat(path.stat(), os.fstat(descriptor)))
             self.assertFalse(os.path.samestat(path.stat(), removed[0]))

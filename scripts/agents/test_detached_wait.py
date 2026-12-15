@@ -26,19 +26,49 @@ from scripts.message.process_test_support import fixture_descendant_programs
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file
 
-
 SCRIPT = Path(detached_runs.__file__).resolve()
 CONFIG = SCRIPT.parents[2] / "config/detached_runs.conf"
+
+
+
+def waiting_launchers(queue: Path, holder: int) -> list[str]:
+    """The program name and working folder of each process other than the lock holder that names this finish queue."""
+    names: list[str] = []
+    for entry in Path("/proc").iterdir():
+        if entry.name == str(holder):
+            continue
+        try:
+            arguments = (entry / "cmdline").read_bytes().split(b"\0")
+            if str(queue).encode() in arguments or any(str(queue).encode() + b"/" in part for part in arguments):
+                names.append(f"{(entry / 'comm').read_text().strip()} {os.readlink(entry / 'cwd')}")
+        except OSError:
+            continue
+    return sorted(names)
+
+
+def locale_environment(environment: dict[str, str]) -> dict[str, str]:
+    """The locale variables and the waiter's locale note."""
+    return {key: value for key, value in environment.items()
+            if key.startswith("LC_") or key in ("LANG", "LANGUAGE", detached_runs.WAIT_LOCALE)}
 
 
 class DetachedWaitTests(unittest.TestCase):
     def test_the_waiter_keeps_only_the_command_and_finishes_without_a_staff_row(self) -> None:
         if not Path("/proc/self/smaps_rollup").is_file():
             self.skipTest("The waiter memory check requires Linux.")
+        # The waiter runs with LC_ALL=C. The workload gets the caller's locale back in each of these cases.
+        for locale in (None, "", "en_US.UTF-8"):
+            with self.subTest(LC_ALL=locale):
+                self.check_waiter(locale)
+
+    def check_waiter(self, locale: str | None) -> None:
         with tempfile.TemporaryDirectory(prefix="waiter-", dir="/tmp") as directory:
             root = Path(directory)
             environment = {**os.environ, "BUILDLOG_SCOPE": "0", "XDG_STATE_HOME": str(root / "state"),
                            "SHUTDOWN_STATE_DIR": str(root / "shutdown")}
+            _ = environment.pop("LC_ALL", None)
+            if locale is not None:
+                environment["LC_ALL"] = locale
             config_dir = root / "conf"
             config_dir.mkdir()
             environment["CONF_DIR"] = str(config_dir)
@@ -48,7 +78,7 @@ class DetachedWaitTests(unittest.TestCase):
             control = root / "control"
             os.mkfifo(ready)
             os.mkfifo(control)
-            with (isolated_staff_file(staff_path, environment), patch.dict(os.environ, environment),
+            with (isolated_staff_file(staff_path, environment), patch.dict(os.environ, environment, clear=True),
                   patch.object(detached_runs, "caller_from_environment",
                                return_value=detached_runs.DirectorCaller("fixture", staff.StaffId("fixture"))),
                   ready.open("r+b", buffering=0) as ready_pipe, control.open("r+b", buffering=0) as control_pipe):
@@ -81,6 +111,10 @@ class DetachedWaitTests(unittest.TestCase):
                             self.assertIs(detached_run_process.supervisor_match(process.pid, path), True)
                             saved = detached_run_record.read_detached_record(path)
                             self.assertIn(saved.get("command_pid"), fixture_descendant_programs(process))
+                            # The kernel keeps the environment that the workload received at its exec.
+                            received = Path(f"/proc/{saved.get('command_pid')}/environ").read_bytes().decode()
+                            workload = dict(entry.split("=", 1) for entry in received.split("\0") if entry)
+                            self.assertEqual(locale_environment(workload), locale_environment(environment))
                         finally:
                             _ = control_pipe.write(b"done\n")
                             self.assertEqual(process.wait(timeout=30), 0, path.with_suffix(".log").read_text())
@@ -358,6 +392,10 @@ raise SystemExit(detached_runs.main(sys.argv[1:]))
                     runs = root / detached_runs.DETACHED_RUNS_DIR
                     paths = sorted(runs.glob("*.json"))
                     self.wait_for_finishes(paths, lambda: len(list(runs.glob("*.exit"))) == count)
+                    # Behind a live lock holder, one small shell standby waits; no Python launcher waits.
+                    # The standby creates its lock file in the queue folder after it becomes the shell.
+                    # It waits in /, so no run checkout stays in use behind the lock (List 2876).
+                    wait_until(lambda: waiting_launchers(queue, dead.pid) == ["sh /"], queue, timeout=30)
                     self.assertFalse(finished.exists())
                     dead.kill()
                     self.assertEqual(dead.wait(timeout=20), -signal.SIGKILL)
@@ -373,7 +411,7 @@ raise SystemExit(detached_runs.main(sys.argv[1:]))
             wait_until(ready, paths[0].parent, timeout=30)
         except TimeoutError as error:
             logs = "\n".join(path.with_suffix(".log").read_text() for path in paths)
-            self.fail(f"{error}\n{logs}")
+            self.fail(f"{error}\n{logs}\n{getattr(self, 'seen_dbg', '')}")
 
     def test_director_start_module_budget(self) -> None:
         with tempfile.TemporaryDirectory(prefix="waiter-", dir="/tmp") as directory:

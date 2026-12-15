@@ -584,6 +584,32 @@ class DetachedRunsTests(unittest.TestCase):
         self.assertEqual(worker_lifecycle.read_json_object(record)["finish_source_root"], str(original))
         self.assertFalse(pin.exists())
 
+    def test_a_work_tree_run_finishes_with_the_main_checkout_code(self) -> None:
+        main = self.root / "main"
+        work = self.root / "work"
+        private = main / ".git/worktrees/work"
+        private.mkdir(parents=True)
+        _ = (private / "commondir").write_text("../..\n")
+        (work / "scripts/agents").mkdir(parents=True)
+        _ = (work / ".git").write_text(f"gitdir: {private}\n")
+        self.assertEqual(detached_runs._main_checkout(work), work)  # pyright: ignore[reportPrivateUsage]
+        (main / "scripts/agents").mkdir(parents=True)
+        (main / "scripts/agents/detached_runs.py").touch()
+        self.assertEqual(detached_runs._main_checkout(work), main.resolve())  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(detached_runs._main_checkout(main), main)  # pyright: ignore[reportPrivateUsage]
+
+    def test_the_waiter_wakes_the_finisher_from_the_recorded_main_checkout(self) -> None:
+        main = self.root / "main"
+        record = self.root / "run.json"
+        saved = {"kind": "detect", "log": str(self.root / "run.log"), "finish_source_root": str(main)}
+        with (patch.object(detached_runs, "_read_record", return_value=saved),
+              patch.object(detached_runs, "scope_prefix", return_value=[]),
+              patch.object(detached_runs, "command_to_exec", return_value=["true"]),
+              patch.object(detached_runs, "_start_waiter") as start, (self.root / "run.log").open("ab") as log):
+            _ = detached_runs._launch_supervisor(record, log, str(self.root), 1.0)  # pyright: ignore[reportPrivateUsage]
+        wake = cast(list[str], start.call_args.args[5])
+        self.assertEqual(wake[5:7], [str(main / "scripts/lib/py"), str(main / "scripts/agents/detached_runs.py")])
+
     def test_supervisor_keeps_completion_when_the_command_changes_its_module(self) -> None:
         module_name = "_fixture_detached_completion"
         module = self.root / f"{module_name}.py"
@@ -2154,6 +2180,112 @@ sys.exit(1)
         path = self.live_run(["bash", "verify.sh", "check"])
         self.assertEqual(detached_runs.reap_orphans(str(self.session)), [])
         self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["status"], "running")
+
+    def test_unit_gate_activity_checks_the_command_and_owner(self) -> None:
+        command = ["scripts/lib/py", "scripts/production/gate.py", "--affected"]
+        copied = ["scripts/lib/py", "scripts/copies/copies.py", "run", "--repo", ".", "--", *command]
+        unit_id = self.unit.id
+        started = datetime.fromisoformat(OLD_END).timestamp()
+        path = self.record(copied, run_id=f"gate@{unit_id}")
+        self.update_record(path, staff_id=unit_id, started_at=started, command_pid=DEAD_PID, command_group=DEAD_PID)
+        other_unit = fixture_member("unit", name="other-unit", parent=self.unit.parent)
+        worker = fixture_member("worker", name="impl1", parent=other_unit.id)
+        other_worker = self.record(command, run_id=f"worker@{worker.id}")
+        self.update_record(other_worker, staff_id=worker.id, command_pid=DEAD_PID, command_group=DEAD_PID)
+        other_command = self.record(["echo", command[1]], run_id=f"other-command@{unit_id}")
+        self.update_record(other_command, staff_id=unit_id, command_pid=DEAD_PID, command_group=DEAD_PID)
+        with (patch.object(detached_runs, "director_run_folder", return_value=self.session) as folder,
+              patch.object(worker_panes, "parent_run_index", return_value={})):
+            for argv in (command, copied):
+                with self.subTest(argv=argv):
+                    self.update_record(path, command=argv)
+                    os.utime(path, (started, started))
+                    with patch.object(detached_runs, "_group_is_live", return_value=True) as group:
+                        self.assertEqual(detached_runs.unit_gate_activity(unit_id), detached_runs.GateActivity(live=True))
+                        group.assert_called_once()
+                    with (patch.object(detached_runs, "_group_is_live", return_value=False) as group,
+                          patch.object(detached_runs, "_supervisor_alive", return_value=True)):
+                        self.assertEqual(detached_runs.unit_gate_activity(unit_id),
+                                         detached_runs.GateActivity(finished_at=started))
+                        group.assert_called_once()
+            finished = datetime.fromisoformat(OLD_END) + timedelta(minutes=1)
+            for exit_code in (0, 1):
+                with self.subTest(exit_code=exit_code):
+                    self.update_record(path, status="finished", exit_code=exit_code,
+                                       finished_at=finished.isoformat(timespec="microseconds"))
+                    self.assertEqual(detached_runs.unit_gate_activity(unit_id),
+                                     detached_runs.GateActivity(finished_at=finished.timestamp()))
+        folder.assert_called_with(unit_id)
+
+    def test_unit_gate_activity_includes_the_workers_linked_dispatch(self) -> None:
+        command = ["scripts/lib/py", "scripts/production/gate.py", "--affected"]
+        path = self.record(command, run_id=f"worker-gate@{self.worker_id}")
+        dispatch = self.root / "linked-dispatch"
+        runs = dispatch / detached_runs.DETACHED_RUNS_DIR
+        runs.mkdir(parents=True)
+        state = dispatch / unit_runs.STATE_FILE
+        _ = state.write_text(json.dumps({unit_runs.OWNER_FIELD: self.unit.id}))
+        link = staff.record_path().parent / "dispatches" / self.worker_id
+        link.parent.mkdir(exist_ok=True)
+        link.symlink_to(state)
+        path = path.rename(runs / path.name)
+        self.update_record(path, session_dir=str(dispatch), director_dir=str(dispatch), log=str(path.with_suffix(".log")),
+                           command_pid=DEAD_PID, command_group=DEAD_PID)
+        with (patch.object(detached_runs, "director_run_folder", return_value=self.session),
+              patch.object(worker_panes, "parent_run_index", return_value={}),
+              patch.object(detached_runs, "_group_is_live", return_value=True) as group):
+            self.assertEqual(detached_runs.unit_gate_activity(self.unit.id), detached_runs.GateActivity(live=True))
+            group.assert_called_once()
+
+    def test_unit_gate_activity_recognizes_a_systemd_scope_wrapper(self) -> None:
+        gate = ["scripts/lib/py", "scripts/production/gate.py", "--affected"]
+        copied = ["scripts/lib/py", "scripts/copies/copies.py", "run", "--repo", ".", "--", *gate]
+        scope = ["/usr/bin/systemd-run", "--user", "--scope", "--collect"]
+        unit_id = self.unit.id
+        path = self.record([*scope, *gate], run_id=f"scope-gate@{unit_id}")
+        self.update_record(path, staff_id=unit_id, command_pid=DEAD_PID, command_group=DEAD_PID)
+        with (patch.object(detached_runs, "director_run_folder", return_value=self.session),
+              patch.object(worker_panes, "parent_run_index", return_value={})):
+            for command in (
+                [*scope, *gate],
+                [*scope, "--", *gate],
+                [*scope, "-qp", "MemoryMax=4G", "--description", "Run tests", *gate],
+                ["env", "MODE=fixture", *scope, "--property=MemoryMax=4G", *copied],
+            ):
+                with self.subTest(command=command):
+                    self.update_record(path, command=command)
+                    with patch.object(detached_runs, "_group_is_live", return_value=True) as group:
+                        self.assertEqual(detached_runs.unit_gate_activity(unit_id), detached_runs.GateActivity(live=True))
+                        group.assert_called_once()
+            self.update_record(path, command=[*scope, "echo", "--", *gate])
+            self.assertEqual(detached_runs.unit_gate_activity(unit_id), detached_runs.GateActivity())
+
+    def test_unit_gate_activity_uses_the_latest_gate_end(self) -> None:
+        gate = ["scripts/lib/py", "scripts/production/gate.py", "--affected"]
+        unit_id = self.unit.id
+        started = datetime.fromisoformat(OLD_END)
+        stamped_end = started + timedelta(minutes=1)
+        log_end = (stamped_end + timedelta(minutes=1)).timestamp()
+        stamped = self.record(gate, run_id=f"stamped-gate@{unit_id}")
+        self.update_record(stamped, staff_id=unit_id, started_at=started.timestamp(), status="finished",
+                           finished_at=stamped_end.isoformat(timespec="microseconds"))
+        dead = self.record(gate, run_id=f"dead-gate@{unit_id}")
+        log = dead.with_name("custom.log")
+        _ = log.write_text("Gate output\n")
+        os.utime(log, (log_end, log_end))
+        self.update_record(dead, staff_id=unit_id, started_at=started.timestamp(), log=str(log),
+                           command_pid=DEAD_PID, command_group=DEAD_PID)
+        os.utime(dead, (started.timestamp(), started.timestamp()))
+        with (patch.object(detached_runs, "director_run_folder", return_value=self.session),
+              patch.object(worker_panes, "parent_run_index", return_value={}),
+              patch.object(detached_runs, "_group_is_live", return_value=True) as group):
+            self.assertEqual(detached_runs.unit_gate_activity(unit_id),
+                             detached_runs.GateActivity(live=True, finished_at=stamped_end.timestamp()))
+            group.return_value = False
+            self.assertEqual(detached_runs.unit_gate_activity(unit_id), detached_runs.GateActivity(finished_at=log_end))
+            log.unlink()
+            self.assertEqual(detached_runs.unit_gate_activity(unit_id),
+                             detached_runs.GateActivity(finished_at=stamped_end.timestamp()))
 
     def test_failed_ps_does_not_reap_a_run(self) -> None:
         absent = subprocess.CompletedProcess(["ps"], 1, "", "")
@@ -8891,22 +9023,26 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
         self.assertEqual(saved["delivery"], f"sent: worker {row.name} at {pane}")
         self.assertNotIn("push_retries", saved)
 
-    def test_waiter_ends_when_the_completion_waits_on_a_worker_with_no_open_pane(self) -> None:
-        for open_pane, expected in ((False, 0), (True, detached_runs.FINISH_RETRY)):
-            with self.subTest(open_pane=open_pane):
+    def test_waiter_ends_when_the_completion_waits_on_a_worker_that_is_not_in_a_turn(self) -> None:
+        statuses: tuple[herdr.AgentStatus | None, ...] = (
+            None, herdr.AgentStatus.IDLE, herdr.AgentStatus.DONE, herdr.AgentStatus.WORKING)
+        for index, status in enumerate(statuses):
+            with self.subTest(status=status):
                 row = self.fixture.worker(family="codex")
-                pane = f"w1:p{int(open_pane)}"
-                if open_pane:
-                    self.fixture.world.add(row, pane, family="codex")
-                record = self.record(row, f"reply-wait-{open_pane}")
+                pane = f"w1:p{index}"
+                record = self.record(row, f"reply-wait-{index}")
                 record.update(status="finished", exit_code=0, completion_pending=True, shell_waiter=True,
                               delivery=f"sent: worker {row.name} at {pane}")
                 path = Path(record["log"]).with_suffix(".json")
                 write_text_atomic(path, json.dumps(record))
+                observed = (worker_panes.ClosedWorker(row) if status is None
+                            else worker_panes.OpenWorker(row, pane, f"terminal-{pane}", status))
 
                 with (patch.object(turn_end, "run_finished",
                                    return_value=detached_runs.CompletionReplay.RETRY) as finished,
+                      patch.object(worker_panes, "observe_worker", return_value=observed),
                       patch.object(time, "sleep") as delay):
+                    expected = detached_runs.FINISH_RETRY if status == herdr.AgentStatus.WORKING else 0
                     self.assertEqual(waiter_fixture.finish(path, 0), expected)
                 finished.assert_called_once()
                 delay.assert_not_called()

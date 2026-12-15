@@ -1585,16 +1585,21 @@ def requested_source(source: Path, policy: SourcePolicy, merge: MergePolicy, *,
                      command_use: build_folders.CommandFolderUse = build_folders.ALLOCATE_FOLDER_ONLY) -> Generator[Path]:
     """Freeze the requested files for admission without taking a numbered copy."""
     with ExitStack() as lifetime, ExitStack() as claims:
-        # The snapshot is a full checkout, so it goes in the build root, not in the session temporary folder.
-        folder = lifetime.enter_context(build_folders.tool_folder("copies-source", build_folders.build_root(),
-                                                                  command_use=command_use))
-        _ = claims.enter_context(snapshot_inputs(source, policy, movable=release is not None))
-        tree = folder / "source"
-        # Keep the prefix through preparation so each Git command can use the same hold.
-        with build_folders.hold_publication_names(build_folders.path_change_names((tree,)), extend=True, wait=True):
-            tree.mkdir()
-            origin = prepare_requested_source(tree, source, policy, merge)
-            write_snapshot_origin(tree, origin, policy)
+        with ExitStack() as preparing:
+            # Keep the allocation hold until the source is ready: a run that takes free names cannot take this one (List 2887).
+            use = (command_use if isinstance(command_use, build_folders.AllocateCommandFolder)
+                   else build_folders.AllocatePreparedFolder(preparing))
+            # The snapshot is a full checkout, so it goes in the build root, not in the session temporary folder.
+            # A removal service deletes the snapshot after the run, so a stop of the run slice cannot leave a stage.
+            folder = lifetime.enter_context(build_folders.tool_folder("copies-source", build_folders.build_root(),
+                                                                      command_use=use, detached_removal=True))
+            _ = claims.enter_context(snapshot_inputs(source, policy, movable=release is not None))
+            tree = folder / "source"
+            # Keep the prefix through preparation so each Git command can use the same hold.
+            with build_folders.hold_publication_names(build_folders.path_change_names((tree,)), extend=True, wait=True):
+                tree.mkdir()
+                origin = prepare_requested_source(tree, source, policy, merge)
+                write_snapshot_origin(tree, origin, policy)
         token = ADMISSION_SOURCE_COPIES.set((*ADMISSION_SOURCE_COPIES.get(),
             AdmissionSourceCopy(tree, copy_source(source))))
         try:

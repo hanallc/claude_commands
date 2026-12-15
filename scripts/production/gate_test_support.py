@@ -49,6 +49,7 @@ from scripts.test_times.gate_record import GateRunRecord
 from scripts.buildlog import index
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS, LauncherHangGuard
+from scripts.lib.python_startup.sitecustomize import TEST_RUNNER_FILES
 
 
 # Script completion deadlines only bound hangs; startup can be slow under load.
@@ -56,6 +57,12 @@ SCRIPT = Path(__file__).with_name("gate.py")
 # Fixture data, independent of the checkout's test folders.
 FIXTURE_FOLDERS = ("lib", "hooks", "message", "notify", "direct", "fixture_a", "fixture_b", "fixture_c")
 # Each folder holds test_first.py, and lib also holds test_second.py.
+
+
+def fixture_type_folders(suites: Sequence[str]) -> list[str]:
+    """Name the folders supplied by the fixture and its runner files."""
+    files = (Path(name) for name in TEST_RUNNER_FILES if name.startswith("scripts/") and name.endswith(".py"))
+    return sorted({f"scripts/{suite}" for suite in suites} | {f"scripts/{path.parts[1]}" for path in files})
 
 GATE_TEST_SETTINGS = """# range: 1..
 gate_time_limit_factor=100
@@ -242,7 +249,10 @@ basedpyright)
     printf ran > "$state/types-ran" || exit 1
     [[ -e $state/types-barrier ]] && wait_for "$state/modules.jsonl"
     # The parent publishes only after measuring this type job's real RSS.
-    [[ -e $state/types-hold ]] && wait_for "$state/types-sampled"
+    if [[ -e $state/types-hold ]]; then
+        : > "$state/type-$$.started"
+        wait_for "$state/type-$$.sampled"
+    fi
     if [[ -e $state/types-red ]]; then
         printf 'scripts/fixture.py:1: error: fixture type error\n1 error, 0 warnings, 0 notes\n'
         exit 1

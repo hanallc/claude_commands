@@ -60,7 +60,7 @@ from enum import Enum
 from functools import cache, cached_property
 from pathlib import Path
 from types import FrameType
-from typing import TYPE_CHECKING, Literal, NoReturn, TypeGuard, cast
+from typing import TYPE_CHECKING, BinaryIO, Literal, NoReturn, TypeGuard, cast
 
 from scripts.alerts import switch
 from scripts.buildlog import filesystem
@@ -71,6 +71,7 @@ from scripts.buildlog.filesystem import (
 from scripts.message import send_budget, send_result, session_send
 from scripts.message.session_send import session_send_argv
 from scripts.lib import file_lock, process_group
+from scripts.lib.atomic_file import write_bytes_atomic
 from scripts.lib.file_lock import PROC_LOCKS as PROC_LOCKS
 from scripts.lib import build_folders, conf, finished_output, git_files, removal_approval, removal_guard, removal_proof
 from scripts.lib import target_leftovers
@@ -5713,6 +5714,10 @@ def row_kind(row: removal_guard.ListedEntry) -> removal_approval.RemovalKind | N
     kinds = removal_approval.RemovalKind
     if sys.platform == "darwin":
         return kinds.MAC
+    if row.tool is removal_guard.Tool.DATACLASS:
+        return kinds.DATACLASS_CODE
+    if row.tool is removal_guard.Tool.TEMPORARY:
+        return kinds.SCRATCH
     if row.reason in (session_sweep.ENDED_REASON, session_sweep.TARGET_REASON):
         return kinds.SESSION
     if row.reason == FINISHED_WORKTREE_REASON:
@@ -5727,16 +5732,51 @@ def row_kind(row: removal_guard.ListedEntry) -> removal_approval.RemovalKind | N
     return None
 
 
-def newest_report(tool: removal_guard.Tool) -> Path | None:
-    """The newest published removal list of one tool."""
+FULL_SWEEP_REPORT = "newest-full-sweep"
+# The tmp sweep publishes its own list (tmp_sweep.run). No removal exists for these kinds yet.
+TEMPORARY_KINDS = frozenset({removal_approval.RemovalKind.SCRATCH, removal_approval.RemovalKind.DATACLASS_CODE})
+
+
+@contextmanager
+def open_sweep_report(path: Path) -> Generator[BinaryIO]:
+    """Open a regular file for first-run review."""
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError(f"expected a regular file at {path}")
+        yield stream
+
+
+def newest_temporary_report() -> Path | None:
+    """Find the newest list that the tmp sweep published."""
     folder = Path.home() / removal_guard.LIST_DIRECTORY
-    lists = [path for path in folder.glob(f"{tool.value}-*.jsonl") if removal_proof.LIST_NAME.fullmatch(path.name)]
+    tool = removal_guard.Tool.TEMPORARY.value
+    name = re.compile(rf"{re.escape(tool)}-[0-9a-f]+\.jsonl")
+    lists = [path for path in folder.glob(f"{tool}-*.jsonl") if name.fullmatch(path.name)]
     return max(lists, key=lambda path: path.stat().st_mtime_ns, default=None)
+
+
+def newest_report() -> Path | None:
+    """Find the list that the newest full sweep published."""
+    folder = Path.home() / removal_guard.LIST_DIRECTORY
+    try:
+        with open_sweep_report(folder / FULL_SWEEP_REPORT) as marker:
+            line = marker.read(128).decode("ascii")
+        name, newline, rest = line.partition("\n")
+        if not newline or rest:
+            return None
+        if name.startswith(f"{removal_guard.Tool.BUILD.value}-") and removal_proof.LIST_NAME.fullmatch(name):
+            report = folder / name
+            if report.is_file(follow_symlinks=False):
+                return report
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 @dataclass(frozen=True)
 class FirstRun:
-    """The rows of one kind in the newest removal list, and the digest that the approval record names."""
+    """The rows of one kind in the full sweep list and their digest."""
 
     report: Path
     rows: tuple[removal_guard.ListedEntry, ...]
@@ -5761,22 +5801,26 @@ def parse_kind(command: str, argv: list[str]) -> removal_approval.RemovalKind | 
 
 
 def first_run(kind: removal_approval.RemovalKind) -> FirstRun | str:
-    """The first-run list of one kind from the newest report, or why there is none."""
+    """Read one kind from the newest full sweep list."""
     if kind is removal_approval.RemovalKind.OUTSIDE:
         return "the outside sweep has no report yet"
     if (kind is removal_approval.RemovalKind.MAC) != (sys.platform == "darwin"):
         return f"run {kind.value} on {'the Mac' if kind is removal_approval.RemovalKind.MAC else 'natedev'}"
-    report = newest_report(removal_guard.Tool.BUILD)
+    report = newest_temporary_report() if kind in TEMPORARY_KINDS else newest_report()
     if report is None:
-        return "no removal list exists"
-    lines = [line for line in report.read_text(encoding="utf-8").splitlines() if line]
-    rows = [(line, row) for line in lines if row_kind(row := removal_guard.ListedEntry.parse(line)) is kind]
+        return "no tmp sweep removal list exists" if kind in TEMPORARY_KINDS else "no full sweep removal list is available"
+    try:
+        with open_sweep_report(report) as source:
+            lines = source.read().decode("utf-8").splitlines()
+        rows = [(line, row) for line in lines if line and row_kind(row := removal_guard.ListedEntry.parse(line)) is kind]
+    except (OSError, ValueError) as error:
+        return f"cannot read the removal list: {removal_guard.single_line(error)}"
     digest = hashlib.sha256("".join(f"{line}\n" for line, _ in rows).encode()).hexdigest()
     return FirstRun(report, tuple(row for _, row in rows), digest)
 
 
 def first_run_main(argv: list[str]) -> int:
-    """Print the exact first-run list of one kind from the newest report: path, size, reason, totals. Remove nothing."""
+    """Print the paths, sizes, reasons, and totals for one kind in the full sweep list."""
     if (kind := parse_kind("first-run", argv)) is None:
         return 2
     if isinstance(listed := first_run(kind), str):
@@ -5787,7 +5831,7 @@ def first_run_main(argv: list[str]) -> int:
 
 
 def proof_state(kind: removal_approval.RemovalKind) -> tuple[str, bool]:
-    """The proof record of a kind and whether it is proved. A kind that removed before List 2828 has none."""
+    """Return the proof record path and whether the record proves the kind."""
     from scripts.lint import session_sweep
 
     rules = {removal_approval.RemovalKind.OLD_UNIT: target_leftovers.OLD_UNIT_RULE,
@@ -5796,7 +5840,9 @@ def proof_state(kind: removal_approval.RemovalKind) -> tuple[str, bool]:
         return str(rule.path()), rule.proved()
     if kind is removal_approval.RemovalKind.MAC:
         return str(mac_sweep_proof_path()), mac_sweep_proved()
-    return "none: this kind removed before the proof records (List 2828)", True
+    if kind in TEMPORARY_KINDS:
+        return "none: no removal exists for this kind yet", False
+    return "none", False
 
 
 def approve_main(argv: list[str]) -> int:
@@ -5811,14 +5857,14 @@ def approve_main(argv: list[str]) -> int:
         return 1
     # The removal lists and the proof records are in the home folder of the user who ran sudo.
     os.environ["HOME"] = pwd.getpwnam(user).pw_dir
+    if isinstance(listed := first_run(kind), str):
+        print(f"approve: {listed}", file=sys.stderr)
+        return 1
     record, proved = proof_state(kind)
     print(f"rule: {kind.value} removes {kind.words}; it removes only rows of the reasons in this list")
     print(f"proof record: {record} ({'proved' if proved else 'missing'})")
     if not proved:
-        print(f"approve: {kind.value} has no bubblewrap proof record yet", file=sys.stderr)
-        return 1
-    if isinstance(listed := first_run(kind), str):
-        print(f"approve: {listed}", file=sys.stderr)
+        print(f"approve: {kind.value} has no valid proof record", file=sys.stderr)
         return 1
     listed.show(kind)
     if input(f"Type yes to approve {kind.value}: ").strip() != "yes":
@@ -5874,11 +5920,11 @@ def list_leftovers(target: Path) -> None:
 
 
 def rebuilds_main(argv: list[str]) -> int:
-    lint_settings = conf.read("lint")
     if len(argv) != 2 or argv[0] != "--days" or not argv[1].isdigit() or int(argv[1]) <= 0:
         print("usage: sweep.py rebuilds --days N (N must be a positive integer)", file=sys.stderr)
         return 2
     days = int(argv[1])
+    lint_settings = conf.read("lint")
     cold_crates = lint_settings.whole("sweep_cold_crates")
     until = time.time()
     since = until - days * DAY_SECONDS
@@ -6230,6 +6276,8 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
         return 0
     listing = plan.publish()
     print(f"removal list: {listing}")
+    if isinstance(scope, finished_output.AllSweepFolders):
+        write_bytes_atomic(listing.with_name(FULL_SWEEP_REPORT), f"{listing.name}\n".encode("ascii"), mode=0o600)
     if not (finished.worktree_outputs or parts or finished.numbered_copies or worktree_rows
             or session_rows.folders or session_rows.targets):
         return 0
@@ -6315,7 +6363,7 @@ def sweep_unused_folders_all_machines() -> int:
 
 
 def sweep_scratch_folders() -> int:
-    """List idle scratch once a day and send the list to each scratch-folder-cleaner (List 749)."""
+    """List idle scratch once a day for nate's approval of each kind (List 749, List 2858). Ask nobody."""
     from scripts.lint import tmp_sweep
 
     try:
@@ -6323,7 +6371,7 @@ def sweep_scratch_folders() -> int:
     except conf.Unusable as error:
         print(f"lint sweep: {error}", file=sys.stderr)
         return 2
-    return report_assessment(lambda: tmp_sweep.run_if_due(False, lint_settings=settings, notify_cleaners=True),
+    return report_assessment(lambda: tmp_sweep.run_if_due(False, lint_settings=settings),
                              TemporarySweepFailureScope(), False, settings)
 
 
@@ -6355,8 +6403,69 @@ def unused_folders_main(argv: list[str]) -> int:
         return 1
 
 
+SWEEP_USAGE = f"""usage: sweep.py [options] or sweep.py <command>
+  -h, --help                        Show this usage.
+  --dry-run                         Show the assessment without writing a list.
+  {FLOOR_ONLY_FLAG}                      Skip the workspace assessment.
+  --host {{mac,natedev}}              Select the host. Use {FLOOR_ONLY_FLAG} for mac.
+  {TARGET_DIR_FLAG} DIR                  Assess one target folder.
+  rebuilds --days N                 Report cold rebuild costs.
+  hand-check PATH                   Check one absolute path for manual removal.
+  prove RULE LIST LIST LIST         Record proof for a sweep rule.
+  approve KIND                      Record approval for a removal kind.
+  first-run KIND                    Show one removal kind from the newest full sweep list.
+  --unused-folders [--all-machines | [--dry-run] [--repo PATH]]  Sweep unused folders.
+  --switch-removal-list             List legacy build folders for the switch."""
+
+
+def sweep_usage_error(error: str) -> int:
+    print(f"lint sweep: {error}", file=sys.stderr)
+    print(SWEEP_USAGE, file=sys.stderr)
+    return 2
+
+
+@dataclass(frozen=True)
+class SweepArguments:
+    dry_run: bool
+    floor_only: bool
+    host: str
+    target_dir: str | None
+
+
+def parse_sweep_arguments(argv: list[str]) -> SweepArguments | None:
+    dry_run = False
+    floor_only = False
+    host = ""
+    target_dir: str | None = None
+    args = iter(argv)
+    for arg in args:
+        if arg in ("--help", "-h"):
+            return None
+        if arg == "--dry-run":
+            dry_run = True
+        elif arg == FLOOR_ONLY_FLAG:
+            floor_only = True
+        elif arg == "--host":
+            host = next(args, "")
+            if host not in ("mac", "natedev"):
+                raise ValueError("--host must be mac or natedev")
+        elif arg == TARGET_DIR_FLAG:
+            target_dir = next(args, None)
+            if target_dir is None:
+                raise ValueError(f"{TARGET_DIR_FLAG} needs a directory")
+        else:
+            raise ValueError(f"unknown argument {display_field(arg)}")
+    if host == "mac" and not floor_only:
+        raise ValueError(f"--host mac requires {FLOOR_ONLY_FLAG}")
+    if host != "mac" and floor_only and target_dir is not None:
+        raise ValueError(f"{TARGET_DIR_FLAG} does not go with {FLOOR_ONLY_FLAG}")
+    return SweepArguments(dry_run, floor_only, host, target_dir)
+
+
 def main(argv: list[str]) -> int:
-    if argv == ["--switch-removal-list"]:
+    if argv[:1] == ["--switch-removal-list"]:
+        if len(argv) != 1:
+            return sweep_usage_error(f"unknown argument {display_field(argv[1])}")
         return switch_removal_list()
     if argv and argv[0] == "rebuilds":
         return rebuilds_main(argv[1:])
@@ -6370,45 +6479,51 @@ def main(argv: list[str]) -> int:
         return first_run_main(argv[1:])
     if argv[:1] == ["--unused-folders"]:
         return unused_folders_main(argv[1:])
-    if argv[:1] == [MAC_FLOOR_WORKER_FLAG]:
+    worker = argv[:1] == [MAC_FLOOR_WORKER_FLAG]
+    deadline = argv[:1] == [MAC_FLOOR_DEADLINE_FLAG]
+    sweep_argv = argv[1:] if worker else argv[2:] if deadline else argv
+    try:
+        args = parse_sweep_arguments(sweep_argv)
+    except ValueError as error:
+        return sweep_usage_error(str(error))
+    if args is None:
+        print(SWEEP_USAGE)
+        return 0
+    if worker:
         token = MAC_FLOOR_SESSION.set(MacFloorSession(sys.stdin.fileno()))
         try:
-            return assess_and_report(argv[1:])
+            return assess_and_report(args)
         except MacFloorReaderCancelled:
             return 129
         finally:
             MAC_FLOOR_SESSION.reset(token)
-    if argv[:1] == [MAC_FLOOR_DEADLINE_FLAG]:
-        sweep_args = argv[2:]
-        mac_floor = FLOOR_ONLY_FLAG in sweep_args and ("--host", "mac") in zip(sweep_args, sweep_args[1:])
-        if not (mac_floor and os.environ.get("SSH_TTY") and sys.stdin.isatty()):
-            print(f"lint sweep: {MAC_FLOOR_DEADLINE_FLAG} requires a Mac floor sweep over SSH", file=sys.stderr)
-            return 2
+    if deadline:
+        if not (args.host == "mac" and os.environ.get("SSH_TTY") and sys.stdin.isatty()):
+            return sweep_usage_error(f"{MAC_FLOOR_DEADLINE_FLAG} requires a Mac floor sweep over SSH")
         try:
             expires_at = float(argv[1])
         except ValueError:
             expires_at = math.nan
         if not math.isfinite(expires_at):
-            print(f"lint sweep: {MAC_FLOOR_DEADLINE_FLAG} needs a finite Unix time", file=sys.stderr)
-            return 2
+            return sweep_usage_error(f"{MAC_FLOOR_DEADLINE_FLAG} needs a finite Unix time")
         try:
-            command = [sys.executable, "-u", __file__, MAC_FLOOR_WORKER_FLAG, *sweep_args]
+            command = [sys.executable, "-u", __file__, MAC_FLOOR_WORKER_FLAG, *sweep_argv]
             return supervise_mac_floor(command, expires_at - time.time())
         except OSError as error:
             print(f"lint sweep: {removal_guard.single_line(error)}", file=sys.stderr)
             return 1
-    return assess_and_report(argv)
+    return assess_and_report(args)
 
 
-def assess_and_report(argv: list[str]) -> int:
-    if "--dry-run" in argv:
-        return assess(argv)
+def assess_and_report(args: SweepArguments) -> int:
+    if args.dry_run:
+        return assess(args)
     plan = removal_guard.RemovalList(removal_guard.Tool.BUILD)
     token = BUILD_LIST.set(plan)
     try:
-        status = assess(argv)
+        status = assess(args)
         check_mac_floor_reader()
-        if plan.rows or ("--host", "mac") not in zip(argv, argv[1:]):
+        if plan.rows or args.host != "mac":
             plan.report()
         return status
     except InterruptedError:
@@ -6420,36 +6535,11 @@ def assess_and_report(argv: list[str]) -> int:
         BUILD_LIST.reset(token)
 
 
-def assess(argv: list[str]) -> int:
+def assess(args: SweepArguments) -> int:
     from scripts.lint import tmp_sweep
 
-    dry_run = False
-    floor_only = False
-    host = ""
-    target_dir: str | None = None
-    args = iter(argv)
-    for arg in args:
-        if arg == "--dry-run":
-            dry_run = True
-        elif arg == FLOOR_ONLY_FLAG:
-            floor_only = True
-        elif arg == "--host":
-            host = next(args, "")
-            if host not in ("mac", "natedev"):
-                print("lint sweep: --host must be mac or natedev", file=sys.stderr)
-                return 2
-        elif arg == TARGET_DIR_FLAG:
-            target_dir = next(args, None)
-            if target_dir is None:
-                print(f"lint sweep: {TARGET_DIR_FLAG} needs a directory", file=sys.stderr)
-                return 2
-        else:
-            print(f"lint sweep: unknown argument {arg}", file=sys.stderr)
-            return 2
-    if host == "mac":
-        if not floor_only:
-            print("lint sweep: --host mac requires --floor-only", file=sys.stderr)
-            return 2
+    dry_run, floor_only, target_dir = args.dry_run, args.floor_only, args.target_dir
+    if args.host == "mac":
         try:
             with conf.diagnostics(report=False):
                 mac_settings = conf.read("mac_test")
@@ -6488,9 +6578,6 @@ def assess(argv: list[str]) -> int:
         return 2
     recent_minutes = recent_seconds / 60
     if target_dir is not None:
-        if floor_only:
-            print(f"lint sweep: {TARGET_DIR_FLAG} does not go with {FLOOR_ONLY_FLAG}", file=sys.stderr)
-            return 2
         # A CI runner hook sweeps its own target folder as the runner account. natedev's timer holds the floor.
         return sweep_workspace(target_dir, settings_read, dry_run, recent_minutes, lint_settings=settings_read)
     if floor is None and floor_key is not None:

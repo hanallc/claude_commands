@@ -64,6 +64,19 @@ STATE_CHIPS = {
 # Use the natedev font for the layout checks on each machine.
 LAYOUT_PROOF_FONT = '<style>html:root,body .page-owner{font-family:"Noto Sans",system-ui,sans-serif}</style>'
 
+DELIVERED_SEEN_FETCH_STUB = f"""
+function withDeliveredSeenResponse(fetchAction){{
+ return (path,options)=>{{
+  if(options?.method==='POST'){{
+   const target=new URL(path,location.href);
+   if(target.pathname==={json.dumps(studio_page.PAGE_PATH)}
+    && target.search==={json.dumps("?" + list_page.DELIVERED_SEEN_QUERY)}) return Promise.resolve(Response.json({{}}));
+  }}
+  return fetchAction(path,options);
+ }};
+}}
+"""
+
 
 def without_scripts(markup: str) -> str:
     return re.sub(r'<script\b[^>]*>.*?</script>', '', markup, flags=re.DOTALL)
@@ -341,9 +354,9 @@ class ListPageFixture(unittest.TestCase):
         refresh_trace: list[str] = []
         warm_once = studio_cache.StudioPageCache._warm_once  # pyright: ignore[reportPrivateUsage]
 
-        def warm_clock(cache: studio_cache.StudioPageCache) -> None:
+        def warm_clock(cache: studio_cache.StudioPageCache, *, check_clock: bool) -> None:
             if clock_due.is_set():
-                warm_once(cache)
+                warm_once(cache, check_clock=check_clock)
 
         case = self
         probe = r'''<script>
@@ -503,6 +516,7 @@ class ListPageFixture(unittest.TestCase):
                         cache.report = report
                         with patch.object(time, "time", return_value=NOW.timestamp() + 65):
                             clock_due.set()
+                            cache.wake_worker()
                             if not rendered.wait(TEST_HANG_GUARD_SECS):
                                 self.send_error(503)
                                 return
@@ -3018,7 +3032,7 @@ requestAnimationFrame(()=>requestAnimationFrame(()=>{frame.src=frame.dataset.src
                 markup = self.render_card_fixture(self.root / "reviews").decode()
         markup = re.sub(r'data-refresh-seconds="[^"]+"', 'data-refresh-seconds="0"', markup, count=1)
         markup = re.sub(r'data-park-retry-seconds="[^"]+"', 'data-park-retry-seconds="0"', markup, count=1)
-        setup = '''<script>
+        setup = '<script>' + DELIVERED_SEEN_FETCH_STUB + '''
 const requests=[],wordsStatusRequests=[],itemSnapshots=new Map();
 const initialCards=new Map();
 let finishPost,finishWordsStatus,losePost,lostHold,failPostBody,refreshMarkup,readback,deliveryPending,pageReads=0;
@@ -3027,7 +3041,7 @@ function studioFixtureMarkup(node){
  node.querySelector('meta[data-studio-detail-complete]')?.remove();
  return node.outerHTML+''' + json.dumps(complete_studio_detail('')) + ''';
 }
-window.fetch=async(path,options={})=>{
+window.fetch=withDeliveredSeenResponse(async(path,options={})=>{
  if(options.method!=='POST'){
   const query=new URL(path,location.href).searchParams;
   if(query.has('closed-rows')){
@@ -3073,7 +3087,7 @@ window.fetch=async(path,options={})=>{
   finishPost=result=>resolve({headers:new Headers(),ok:!result.reason,status:result.status ?? (result.reason ? 400 : 200),
    json:async()=>({unread:'true',...result})});
  });
-};
+});
 </script>'''
         probe = '''<script>
 (async()=>{
@@ -3590,11 +3604,11 @@ async function applyActionWords(""", 1)
         self.assertEqual(producer.top_item.number, second.number if mode == "reload" else item.number)
 
     def browser(self, markup: str) -> None:
-        setup = r'''<script>
+        setup = '<script>' + DELIVERED_SEEN_FETCH_STUB + r'''
 const nativeFetch=fetch, nativeTimeout=setTimeout, errors=[], reads=[],posts=[];
 let original=MARKUP,holdPost=false,finishPost,failRefresh=false,realFeedback=false,lostReplies=0;
 window.setInterval=()=>0;window.clearInterval=()=>{};
-window.fetch=async(_path,options={})=>{
+window.fetch=withDeliveredSeenResponse(async(_path,options={})=>{
  if(options.method==='POST'){
   const fields=new URLSearchParams(options.body);posts.push(fields);
   if(realFeedback){
@@ -3616,7 +3630,7 @@ window.fetch=async(_path,options={})=>{
  reads.push(1);if(failRefresh) throw new Error('fixture refresh failed');
  if(realFeedback) return await nativeFetch('/fresh');
  return {ok:true,status:200,text:async()=>original};
-};
+});
 addEventListener('error',event=>errors.push(event.message));
 addEventListener('unhandledrejection',event=>errors.push(String(event.reason)));
 </script>'''

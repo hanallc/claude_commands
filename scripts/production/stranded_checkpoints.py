@@ -213,7 +213,12 @@ def same_repository(left: Repository, right: Repository) -> bool:
 
 
 def overdue(checkpoint: checkpoint_store.Checkpoint, now: float, stall_minutes: float) -> bool:
-    return now - checkpoint.time > stall_minutes * 60
+    if checkpoint.gate_active:
+        return False
+    since = checkpoint.time
+    if checkpoint.gate_seen is not None:
+        since = max(since, checkpoint.gate_seen)
+    return now - since > stall_minutes * 60
 
 
 class CheckpointScopeUnavailable(ValueError):
