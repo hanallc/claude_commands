@@ -182,12 +182,17 @@ class AddShowrunnerTests(AddShowrunnerFixture):
             self.assertEqual(admitted.home, staff.SessionHome(codex))
             observed_attempts.append(opening.may_type)
             if first_outcome is not None and len(observed_attempts) == 1:
+                if first_outcome.state != "not_sent":
+                    assert opening.before_type is not None
+                    opening.before_type()
                 return first_outcome
             return herdr.PromptSubmitted(at)
 
         with (patch.object(role_map, "is_role_map_host", return_value=True),
               patch.object(herdr, "start_server"), patch.object(herdr, "launch_agent", side_effect=launch) as start,
               patch.object(herdr.Herdr, "codex_launch", side_effect=foreground),
+              patch.object(herdr.Herdr, "command_terminal", return_value="fixture-terminal"),
+              patch.object(herdr.Herdr, "pane_agent_process", return_value=herdr.AgentProcessIdentity(pid, 123)),
               patch.object(herdr.Herdr, "native_session", return_value=native),
               patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("codex", (pid,))),
               patch.object(herdr, "process_placement", return_value=herdr.HerdrPlace("agents", pane)),

@@ -998,6 +998,22 @@ class NamedModelCommandTests(StaffTestCase):
 
 class RetiredTestStateTests(StaffTestCase):
     def test_retiring_a_test_producer_removes_its_override_and_pins(self) -> None:
+        _ = fixture_member("producer", name="morty")
+        folder = self.root / "retiring-producer"
+        folder.mkdir()
+        (folder / "handoff.md").touch()
+        member = fixture_member("test_producer", name="retiring-producer",
+                                doc=staff.LiveDoc("natedev", folder))
+        with (mock.patch.object(producer_lifecycle, "_machinery_stop") as stopped,
+              mock.patch.object(staff, "require_stopped"),
+              mock.patch.object(update_registration, "question_records_for_document", return_value=[]),
+              mock.patch.object(the_list, "records", return_value=[]),
+              mock.patch.object(the_list, "require_no_open_producer_items", return_value=nullcontext())):
+            self.check_cleanup(member, ["retire", member.name])
+        stopped.assert_called_once_with(member)
+        self.assertIsNone(staff.authority_snapshot().by_id(member.id))
+
+    def test_retry_cleans_up_a_removed_legacy_test_producer(self) -> None:
         enrolled = fixture_member("test_producer", name="fixture-retiring-producer")
         member = staff_test_support.legacy_producer_fixture(enrolled.id, "codex:sol:high")
         with (mock.patch.object(producer_lifecycle, "_machinery_stop"),
@@ -2253,6 +2269,23 @@ class RetireUnitTests(ShutdownRepositoryFixture):
             self.assertIn("retired record removed", output)
             self.assert_slot_held(tree)
             self.assertTrue(tree.exists())
+
+    def test_retired_record_removal_cleans_the_copy_before_a_deferred_profile_write(self) -> None:
+        row = staff.by_id(self.unit_staff_id)
+        assert row is not None
+        location = staff.RemovedWorktree(remote.local_machine(), self.worktree, staff.ParkedBranch("alpha-branch"))
+        _ = staff.set_worktree(row.id, location, expected=row.worktree)
+        _ = self.stop_session(DIRECTOR)
+        _ = self.stop_session(SEAT)
+        _ = git(self.checkout, "worktree", "remove", "--force", str(self.worktree))
+        with (mock.patch.object(shutdown, "cleanup_retired_test_state",
+                                side_effect=staff.StaffRefused("fixture deferred profile write")),
+              mock.patch.object(shutdown, "resume_retired_copy_cleanup",
+                                return_value=shutdown.RetirementResult.COMPLETE) as cleanup):
+            code, output = self.retire()
+        cleanup.assert_called_once()
+        self.assertEqual(code, 2, output)
+        self.assertIn("fixture deferred profile write", output)
 
     def test_retired_record_removal_waits_for_busy_trees(self) -> None:
         cases = (

@@ -412,7 +412,7 @@ def verify_live_pane_profile(client: herdr.Herdr, pane: str, identity: str,
         home = process_account_home(process.environment, "CODEX_HOME", "codex")
         footer = client.command_footer(pane, terminal, target=identity, codex=True)
         wanted = settings.model
-        visible = accounts.codex_pane_models(client, pane, terminal, identity, home, footer)
+        visible = accounts.codex_pane_models(client, pane, terminal, identity, home, footer, retry_rollout=True)
     if not any(current.model == wanted and (not settings.effort or current.effort == settings.effort)
                for current in visible):
         raise ValueError(f"{pane}: the live profile does not match {settings.model}:{settings.effort or 'native effort'}")
