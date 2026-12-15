@@ -772,15 +772,17 @@ class AddUnitLaunchTests(AddUnitTestCase):
         old_doc = self.staff.production("old", "alpha", workspace="original")
         original = fixture_member("showrunner", name="original", doc=staff.LiveDoc("natedev", old_doc))
         old = fixture_member("unit", name="alpha", parent=original.id)
+        prefixed = staff.rename(fixture_member("unit", name="beta", parent=original.id).id, "i1716-beta")
         before = self.staff.staff_file.read_bytes()
         document = old_doc.read_bytes()
-        for attempt in range(2):
-            with self.subTest(attempt=attempt):
-                result = self.cli("alpha", "--plan", "docs/plans/given.md")
+        for row in (old, prefixed):
+            with self.subTest(name=row.name):
+                result = self.cli(row.name, "--plan", "docs/plans/given.md")
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                 self.assertEqual(result.stderr,
-                    "add_unit: alpha is under original; to move it, run: staff.py move original/alpha build-followups\n")
-                self.assertEqual(staff.by_id(old.id), old)
+                    f"add_unit: {row.name} is under original; to move it, run: "
+                    + f"staff.py move original/{row.name} build-followups\n")
+                self.assertEqual(staff.by_id(row.id), row)
                 self.assertEqual(self.staff.staff_file.read_bytes(), before)
                 self.assertEqual(old_doc.read_bytes(), document)
         self.assertEqual(self.herdr_calls(), [])

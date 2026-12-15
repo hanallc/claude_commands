@@ -310,10 +310,15 @@ def default_worktree(production: Production, unit: str) -> Path:
 
 def _unit_admission_kind(production: Production, name: str, record: staff.StaffSnapshot, native: str = "") -> staff.Kind:
     member = record.by_current_session(native) if native else None
-    if member is not None:
+    if member is not None and development_roles.base_kind(member.kind) == "unit":
         return member.kind
     member = next((row for row in record.children(production.owner.id, "unit") if row.name == name), None)
-    return member.kind if member is not None else staff.admission_kind("unit", name)
+    if member is not None:
+        return member.kind
+    for kind in ("unit", "test_unit"):
+        if any(row.name == name for row in record.find(kind=kind)):
+            return kind
+    return staff.admission_kind("unit", name)
 
 
 def launch_request(args: argparse.Namespace, *,

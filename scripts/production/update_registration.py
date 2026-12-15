@@ -988,7 +988,7 @@ def register(production: Production) -> None:
     # The staff row owns the timer.
     updates = f"showrunner-{owner.id}"
     _ = notifier(["new", updates, "--to", f"session:{owner.id}", "--every", str(DEFAULT_MINUTES),
-                  "--prompt", "scheduled", *(["--test-role", owner.name] if test_role else [])])
+                  "--prompt", "scheduled", *(["--test-role", owner.kind] if test_role else [])])
     _ = notifier(["stop", updates])
     if isinstance(instance("stall-watch"), InstanceAbsent):
         run = f"{Path.home()}/.claude/scripts/lib/py {Path.home()}/.claude/scripts/production/stall_watch.py"

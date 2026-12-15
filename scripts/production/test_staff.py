@@ -172,6 +172,22 @@ class StaffKindTests(StaffTestCase):
         self.assertCountEqual(written["rows"], [row.to_json() for row in (*saved, added)])
         self.assertCountEqual(staff.local_snapshot().rows, (*record.rows, added))
 
+    def test_rename_preserves_pending_delivery_for_a_test_member(self) -> None:
+        member = fixture_member("test_showrunner", name="i1716-fixture-scheduled")
+        _ = staff.publish_owner(member, member.current_session, "codex", "natedev",
+                                started_at=datetime.now(timezone.utc))
+        owner = staff.resolve_owner(staff.local_snapshot(), member.id)
+        assert isinstance(owner, staff.StaffOwner)
+        reservation = staff.reserve_delivery(owner, "fixture-delivery")
+        assert isinstance(reservation, staff.DeliveryReservation)
+        self.assertTrue(staff.start_delivery(reservation))
+        before = staff.local_snapshot().by_id(member.id)
+        assert before is not None
+        self.assertIn("fixture-delivery", before.pending_deliveries)
+        renamed = staff.rename(member.id, "fixture-renamed-scheduled")
+        self.assertEqual(renamed.pending_deliveries, before.pending_deliveries)
+        self.assertEqual(staff.local_snapshot().by_id(member.id), renamed)
+
     def test_admission_reuses_the_stored_kind_of_an_existing_member(self) -> None:
         live = fixture_member("showrunner", name="live-runner")
         live = staff.rename(live.id, "i1716-live-runner")
@@ -2300,7 +2316,6 @@ class StaffTests(StaffCommandTestCase):
         self.assertEqual(admitted, replace(row, current_session=staff.native_id(successor),
                                           worktree=location, doc=document))
         self.assertEqual(self.ssh_commands(), [
-            ["show", "--snapshot", "--gzip", "--json"],
             ["ensure", "producer", f"--name={row.name}", f"--runtime-id={successor}",
              "--worktree", "mac", str(location.path), "present", "--doc", "mac", str(document.path), "live", "--json"],
         ])

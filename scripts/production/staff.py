@@ -3667,10 +3667,18 @@ def _ensure_row(rows: list[StaffRow], kind: Kind, name: str, parent: ReportsTo |
                 showrunner_log: ShowrunnerLog | ShowrunnerLogUnfilled = SHOWRUNNER_LOG_UNFILLED,
                 runtime_id: str = "", unit_type: UnitType | None = None,
                 expected_owner: StaffRow | None = None,
-                owner_start: NativeOwnerStart | UnprovedNativeStart = UNPROVED_NATIVE_START,
+                owner_start: NativeOwnerStart | UnprovedNativeStart | Literal["probe"] = UNPROVED_NATIVE_START,
                 recover_committed: bool = False) -> StaffRow:
     existing = _admission_member(rows, kind, name, parent)
     kind = existing.kind if existing is not None else admission_kind(kind, name)
+    if not is_test_kind(kind):
+        expected_owner = None
+    if kind != "test_producer":
+        start = UNPROVED_NATIVE_START
+    elif owner_start == "probe":
+        start = _producer_start(runtime_id) if runtime_id else UNPROVED_NATIVE_START
+    else:
+        start = owner_start
     role = base_kind(kind)
     if unit_type is not None and (role != "unit" or unit_type not in UNIT_TYPES):
         raise StaffRefused(f"{kind}: invalid unit_type")
@@ -3701,13 +3709,13 @@ def _ensure_row(rows: list[StaffRow], kind: Kind, name: str, parent: ReportsTo |
         if runtime_id and is_test_kind(kind):
             if (recover_committed and expected_owner is not None
                     and existing.current_session == runtime_id != expected_owner.current_session):
-                committed = _changed_native_session(expected_owner, native_id(runtime_id), owner_start)
+                committed = _changed_native_session(expected_owner, native_id(runtime_id), start)
                 _check_handoff_owner(existing, committed)
                 return existing
             _check_handoff_owner(existing, expected_owner)
-            owner = _changed_native_session(existing, native_id(runtime_id), owner_start)
-            if role == "producer" and isinstance(owner_start, NativeOwnerStart):
-                owner = _with_owner_receipt(owner, owner_start.family, owner_start.host, owner_start.started_at)
+            owner = _changed_native_session(existing, native_id(runtime_id), start)
+            if isinstance(start, NativeOwnerStart):
+                owner = _with_owner_receipt(owner, start.family, start.host, start.started_at)
         elif runtime_id:
             owner = replace(existing, current_session=native_id(runtime_id))
         admitted = replace(owner,
@@ -3731,8 +3739,8 @@ def _ensure_row(rows: list[StaffRow], kind: Kind, name: str, parent: ReportsTo |
     details = UnitDetails(unit_type or "direct") if role == "unit" else NotUnit()
     row = StaffRow(staff_id, kind, name, parent, worktree, doc, current_session=staff_id, unit_type=details,
                    showrunner_log=showrunner_log)
-    if role == "producer" and isinstance(owner_start, NativeOwnerStart):
-        row = _with_owner_receipt(row, owner_start.family, owner_start.host, owner_start.started_at)
+    if isinstance(start, NativeOwnerStart):
+        row = _with_owner_receipt(row, start.family, start.host, start.started_at)
     rows.append(row)
     return row
 
@@ -3747,17 +3755,8 @@ def ensure(kind: Kind, *, name: str, parent: ReportsTo | StaffRoot = STAFF_ROOT,
     """Admit the identity and its location in the same owner transaction."""
     if kind == "session":
         raise StaffRefused("use create-session to admit a session")
-    selected_kind = kind
-    if not is_test_kind(kind) and (kind == "producer" or expected_owner is not None):
-        existing = _admission_member(initial_snapshot().all_rows, kind, name, parent)
-        selected_kind = existing.kind if existing is not None else admission_kind(kind, name)
-    test_producer = selected_kind == "test_producer"
-    if test_producer and runtime_id and producer_start == "probe":
-        producer_start = _producer_start(runtime_id)
-    start = producer_start if test_producer and isinstance(producer_start, NativeOwnerStart) else UNPROVED_NATIVE_START
-    if not is_test_kind(selected_kind):
+    if expected_owner is not None and not is_test_kind(expected_owner.kind):
         expected_owner = None
-        recover_committed = False
     arguments = ["ensure", kind, f"--name={name}", f"--runtime-id={runtime_id}"]
     if unit_type is not None:
         arguments.extend(("--unit-type", unit_type))
@@ -3772,15 +3771,20 @@ def ensure(kind: Kind, *, name: str, parent: ReportsTo | StaffRoot = STAFF_ROOT,
         arguments.append(f"--showrunner-log={showrunner_log.path.as_posix()}")
 
     def remote_write(command: list[str]) -> StaffRow:
+        start = producer_start
+        test_producer = kind == "test_producer" or (expected_owner is not None and expected_owner.kind == "test_producer")
+        if test_producer and runtime_id and start == "probe":
+            start = _producer_start(runtime_id)
         proof = start.encode() if isinstance(start, NativeOwnerStart) else ""
-        return _remote_handoff([*command, *([f"--producer-start={proof}"] if test_producer else []),
+        send_proof = base_kind(kind) == "producer" and (test_producer or isinstance(start, NativeOwnerStart))
+        return _remote_handoff([*command, *([f"--producer-start={proof}"] if send_proof else []),
                                 *(["--recover-committed"] if recover_committed and expected_owner is not None else [])],
                                expected_owner)
 
     def edit(rows: list[StaffRow]) -> StaffRow:
         return _ensure_row(rows, kind, name, parent, worktree=worktree, doc=doc, runtime_id=runtime_id,
                            unit_type=unit_type, showrunner_log=showrunner_log, expected_owner=expected_owner,
-                           owner_start=start, recover_committed=recover_committed)
+                           owner_start=producer_start, recover_committed=recover_committed)
 
     if not isinstance(worktree, WorktreeUnfilled):
         return _publish_staff_location(arguments, worktree, edit, remote_write=remote_write)
@@ -5959,8 +5963,6 @@ def rename(staff_id: StaffId, new_name: str, *,
                 require_available_name(new_name, others)
             renamed = replace(row, name=new_name, former_names=former_names, showrunner_log=showrunner_log
                               if isinstance(showrunner_log, ShowrunnerLog) else row.showrunner_log)
-            if is_test_kind(row.kind) and not is_test_role(new_name):
-                renamed = replace(renamed, pending_deliveries={})
             rows[rows.index(row)] = renamed
             return renamed
 
