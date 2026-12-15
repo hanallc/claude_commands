@@ -21,7 +21,7 @@ from scripts.lint.memory_test_support import write_config_fixture
 
 home = Path.home()
 (home / "worktrees").mkdir()
-(home / ".local/state").mkdir(parents=True)
+(home / ".local/state").mkdir(parents=True, exist_ok=True)
 write_config_fixture(home / "config/build_folders.conf", "removal.mode=remove\n")
 source = home / "rust/proof"
 os.environ.update({"GIT_AUTHOR_NAME": "Proof", "GIT_COMMITTER_NAME": "Proof",

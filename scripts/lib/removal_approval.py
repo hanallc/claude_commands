@@ -26,7 +26,6 @@ from typing import cast
 APPROVAL_DIRECTORY = Path("/var/lib/claude-removal/approvals")
 SANDBOX_APPROVALS = Path(".local/state/removal-approvals")
 ROOT_OWNER = 0
-RECORD_BYTES = 65536
 DIGEST = re.compile(r"[0-9a-f]{64}")
 INITIAL_UID_MAP = ["0", "0", "4294967295"]
 
@@ -110,7 +109,7 @@ def approval_fault(kind: RemovalKind) -> str:
             info = os.fstat(record.fileno())
             if not stat.S_ISREG(info.st_mode) or not _trusted(info, place.owner):
                 return f"{missing}; user {place.owner} does not own the record alone"
-            data = cast(object, json.loads(record.read(RECORD_BYTES)))
+            data = cast(object, json.loads(record.read(65536)))
     except (OSError, ValueError):
         return missing
     fields = cast(dict[str, object], data) if isinstance(data, dict) else {}
