@@ -1841,6 +1841,11 @@ def _row_lock(key: str) -> tuple[Path, str]:
     return _file().parent / "rows" / f"{key}.lock", "STAFF_ROW_FD_" + key
 
 
+def _release_staff_lock(lock: IO[bytes] | IO[str]) -> None:
+    """Release the lock even if a child still holds a copy of the descriptor."""
+    fcntl.flock(lock, fcntl.LOCK_UN)
+
+
 def _current_slot_file(path: Path, descriptor: int) -> bool:
     try:
         return os.path.samestat(path.stat(), os.fstat(descriptor))
@@ -1859,15 +1864,18 @@ def _prune_slot_file(key: str) -> None:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return
-        if _current_slot_file(path, lock.fileno()):
-            path.unlink()
+        try:
+            if _current_slot_file(path, lock.fileno()):
+                path.unlink()
+        finally:
+            _release_staff_lock(lock)
 
 
 _row_in_operation: ContextVar[StaffRow] = ContextVar("_row_in_operation")
 
 
 @contextmanager
-def row_operation(reference: str, *, unlock_on_exit: bool = False) -> Generator[None]:
+def row_operation(reference: str) -> Generator[None]:
     """Lock one staff row across lifecycle commands and inherited children."""
     if _joined_operation(*_row_lock(reference)):
         yield
@@ -1880,7 +1888,7 @@ def row_operation(reference: str, *, unlock_on_exit: bool = False) -> Generator[
     if row is None:
         yield
         return
-    with slot_operation(str(row.id), row.name, unlock_on_exit=unlock_on_exit):
+    with slot_operation(str(row.id), row.name):
         observation = _row_in_operation.set(row)
         try:
             yield
@@ -1923,6 +1931,7 @@ def prove_slot_holder(key: str) -> lock_holder.ProvedLockHolder | None:
         except BlockingIOError:
             holder = _slot_holder(lock)
             return lock_holder.prove(path, [holder] if holder is not None else [])
+        _release_staff_lock(lock)
     return None
 
 
@@ -1991,6 +2000,8 @@ def wait_for_upkeep_row(row: StaffRow, deadline: float) -> None:
                 raise
             except StaffRefused:
                 pass
+            else:
+                _release_staff_lock(lock)
     except FileNotFoundError:
         pass
 
@@ -2035,18 +2046,15 @@ def _wait_for_reviewer_row(lock: IO[bytes], path: Path, name: str, deadline: flo
 
 def slot_operation(key: str, name: str, *, join: bool = True,
                    layout_deadline: float | Literal["no_wait"] = "no_wait",
-                   reviewer_wait: ReviewerRowWait | Literal["no_wait"] = "no_wait",
-                   unlock_on_exit: bool = False) -> AbstractContextManager[None]:
+                   reviewer_wait: ReviewerRowWait | Literal["no_wait"] = "no_wait") -> AbstractContextManager[None]:
     """Lock a row or a named worker slot across inherited children."""
-    return _slot_operation(key, name, join=join, wait_deadline=layout_deadline, reviewer_wait=reviewer_wait,
-                           unlock_on_exit=unlock_on_exit)
+    return _slot_operation(key, name, join=join, wait_deadline=layout_deadline, reviewer_wait=reviewer_wait)
 
 
 @contextmanager
 def _slot_operation(key: str, name: str, *, join: bool = True,
                     wait_deadline: float | Literal["no_wait"] = "no_wait",
-                    reviewer_wait: ReviewerRowWait | Literal["no_wait"] = "no_wait",
-                    unlock_on_exit: bool = False) -> Generator[None]:
+                    reviewer_wait: ReviewerRowWait | Literal["no_wait"] = "no_wait") -> Generator[None]:
     path, variable = _row_lock(key)
     if join and _joined_operation(path, variable):
         yield
@@ -2058,23 +2066,23 @@ def _slot_operation(key: str, name: str, *, join: bool = True,
                 _wait_for_reviewer_row(lock, path, name, reviewer_wait.deadline, slot_key=key)
             else:
                 _acquire_slot(lock, name, wait_deadline=wait_deadline, slot_key=key)
-            # Retirement can unlink the file while an opener waits for the lock.
-            if not _current_slot_file(path, lock.fileno()):
-                continue
-            previous = os.environ.get(variable)
-            _write_slot_holder(lock)
             try:
-                os.environ[variable] = str(lock.fileno())
-                yield
+                # Retirement can unlink the file while an opener waits for the lock.
+                if not _current_slot_file(path, lock.fileno()):
+                    continue
+                previous = os.environ.get(variable)
+                _write_slot_holder(lock)
+                try:
+                    os.environ[variable] = str(lock.fileno())
+                    yield
+                finally:
+                    _clear_slot_holder(lock)
+                    if previous is None:
+                        _ = os.environ.pop(variable, None)
+                    else:
+                        os.environ[variable] = previous
             finally:
-                _clear_slot_holder(lock)
-                if previous is None:
-                    _ = os.environ.pop(variable, None)
-                else:
-                    os.environ[variable] = previous
-                if unlock_on_exit:
-                    # A concurrent fork can retain the descriptor after this scope ends.
-                    fcntl.flock(lock, fcntl.LOCK_UN)
+                _release_staff_lock(lock)
             return
 
 
@@ -2201,6 +2209,7 @@ def row_activity(key: str) -> RowAvailable | RowBusy | RowMoving:
                 if isinstance(owner, process_start.Started) and owner.start == start:
                     return RowMoving(target)
             return RowBusy()
+        _release_staff_lock(stream)
         return RowAvailable()
 
 
@@ -2239,6 +2248,7 @@ def _joined_operation(path: Path, variable: str = "STAFF_OPERATION_FD") -> bool:
             except BlockingIOError:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 return True
+            _release_staff_lock(probe)
         return False
     except (KeyError, ValueError, OSError):
         return False
@@ -2290,6 +2300,7 @@ def operation() -> AbstractContextManager[None]:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 lock = resources.enter_context(path.open("a", encoding="utf-8"))
                 _wait_for_operation_lock(lock.fileno(), path)
+                _ = resources.callback(_release_staff_lock, lock)
             except worker_lifecycle.OperationDeadlineExpired:
                 raise
             except OSError as error:
@@ -2960,6 +2971,7 @@ def wait_for_writes() -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with _record_lock_path(path).open("a", encoding="utf-8") as lock:
         worker_lifecycle.acquire_flock(lock, mode=fcntl.LOCK_SH)
+        _release_staff_lock(lock)
 
 
 def initial_snapshot() -> StaffSnapshot:
@@ -3221,8 +3233,9 @@ def _staff_transaction(
     path = _file()
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        with _record_lock_path(path).open("a", encoding="utf-8") as lock:
+        with _record_lock_path(path).open("a", encoding="utf-8") as lock, ExitStack() as release:
             worker_lifecycle.acquire_flock(lock)
+            _ = release.callback(_release_staff_lock, lock)
             for temporary in path.parent.glob(f".{path.name}.*"):
                 temporary.unlink()
             original = _load(initial=True)

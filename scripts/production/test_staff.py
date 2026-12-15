@@ -4525,6 +4525,16 @@ class StaffTests(StaffCommandTestCase):
             row = fixture_member("showrunner", name="after-failure")
         self.assertEqual(staff.by_id(row.id), row)
 
+    def test_operation_releases_the_lock_while_a_duplicate_is_open(self) -> None:
+        path = self.staff_file.parent / "operation.lock"
+        with ExitStack() as descriptors:
+            with staff.operation():
+                descriptor, = staff.operation_fds()
+                _ = descriptors.enter_context(os.fdopen(os.dup(descriptor), "rb"))
+            with path.open("rb") as probe:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(probe, fcntl.LOCK_UN)
+
     def test_operation_lock_errors_have_the_staff_unreadable_type(self) -> None:
         with mock.patch.object(fcntl, "flock", side_effect=OSError("lock failed")):
             with self.assertRaisesRegex(staff.StaffUnreadable, "staff operation: lock failed"):

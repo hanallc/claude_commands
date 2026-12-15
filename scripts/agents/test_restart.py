@@ -1418,11 +1418,11 @@ class MixedRestartTests(ShutdownTestCase):
             row_operation = staff.row_operation
 
             @contextmanager
-            def change_role_before_lock(reference: str, *, unlock_on_exit: bool = False) -> Generator[None]:
+            def change_role_before_lock(reference: str) -> Generator[None]:
                 if reference == workers[0].id:
                     with row_operation(reference):
                         _ = staff.set_worker_role(workers[0].id, staff.KnownWorkerRole("review"))
-                with row_operation(reference, unlock_on_exit=unlock_on_exit):
+                with row_operation(reference):
                     yield
 
             _ = fixture.enter_context(patch.object(staff, "row_operation", change_role_before_lock))
@@ -2048,10 +2048,10 @@ class RestartTests(RestartTestCase):
             return herdr.LiveConversation("claude", ())
 
         @contextmanager
-        def locked_row(reference: str, *, unlock_on_exit: bool = False) -> Generator[None]:
+        def locked_row(reference: str) -> Generator[None]:
             if reference == bob.id:
                 raise staff.StaffRefused("Herdr upkeep still holds bob (pid 123)")
-            with row_operation(reference, unlock_on_exit=unlock_on_exit):
+            with row_operation(reference):
                 yield
 
         def notice_stop(row: staff.StaffRow, _client: herdr.Herdr, **_options: object) -> bool:
@@ -2700,7 +2700,7 @@ def configure_collection():
         fcntl.flock = signal_during_lock
 
     staff.initial_snapshot = lambda: record
-    staff.row_operation = lambda *args, **kwargs: nullcontext()
+    staff.row_operation = lambda *args: nullcontext()
     herdr.restore_server = lambda *args, **kwargs: None
     herdr.Herdr.sort_tabs = lambda self: None
     shutdown_record.remove_started = remove_started
@@ -5894,10 +5894,10 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         refused = str(self.rows[0].id)
 
         @contextmanager
-        def lock(reference: str, *, unlock_on_exit: bool = False) -> Generator[None]:
+        def lock(reference: str) -> Generator[None]:
             if reference == refused:
                 raise staff.StaffRefused("fixture row lock refused")
-            with operation(reference, unlock_on_exit=unlock_on_exit):
+            with operation(reference):
                 yield
 
         for command in (["stop", "--all"], ["held-sessions"]):
