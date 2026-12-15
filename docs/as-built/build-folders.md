@@ -627,6 +627,12 @@ Inside a user namespace root cannot be checked. There the record is `~/.local/st
 The bubblewrap proofs write these records (`removal_bwrap_test_support`). The live sweep runs in the first user namespace and reads only the root record.
 `sweep.py first-run <kind>` prints the rows of one kind from the newest sweep removal list: path, size and reason, the total, and `first_run_sha256`.
 The digest is the SHA-256 of the list lines of those rows. It removes nothing. `outside` has no report yet.
+nate writes a record with `sudo ~/.claude/scripts/lib/py ~/.claude/scripts/lint/sweep.py approve <kind>` at a natedev terminal.
+It refuses without root, without `SUDO_USER`, or without a terminal. It reads the removal lists and proof records of `SUDO_USER`.
+It shows the rule, the proof record and the first-run list with totals. A kind with a missing proof record cannot be approved.
+nate types `yes` and then his words. The record holds them, the digest, the report path and the time.
+A kind gets no new class of row after nate approves it. `sweep.row_kind` maps a fixed set of reasons to each kind.
+A row of another reason has no kind and stays: `kept <path>: the reason '<reason>' is in no approved kind`.
 
 ## Cleanup of places outside the model
 

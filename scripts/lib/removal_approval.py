@@ -13,6 +13,7 @@ first user namespace and trusts only root.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from enum import Enum
 import json
 import os
@@ -118,3 +119,19 @@ def approval_fault(kind: RemovalKind) -> str:
             or not isinstance(digest, str) or not DIGEST.fullmatch(digest)):
         return missing
     return ""
+
+
+def write_record(kind: RemovalKind, words: str, digest: str, report: Path) -> Path:
+    """Write the approval record as root (`sudo sweep.py approve <kind>`). Only root can write the live folder."""
+    path = record_path(kind)
+    path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    record = {"kind": kind.value, "words": words, "first_run_sha256": digest, "report": str(report),
+              "approved_at": datetime.now(UTC).isoformat(timespec="seconds")}
+    staged = path.with_name(f".{path.name}.{os.getpid()}")
+    descriptor = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+        _ = output.write(json.dumps(record) + "\n")
+        output.flush()
+        os.fsync(output.fileno())
+    os.replace(staged, path)
+    return path

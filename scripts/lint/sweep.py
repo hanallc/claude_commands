@@ -32,6 +32,7 @@ import io
 import json
 import math
 import os
+import pwd
 import re
 import resource
 import select
@@ -2014,7 +2015,7 @@ def assess_form_folders(guard: removal_guard.RemovalGuard, plan: removal_guard.R
                 if inner.is_dir(follow_symlinks=False):
                     collect(Path(inner.path))
     for _, path in sorted(candidates):
-        finished_output.assess_whole_folder(guard, path, plan, "idle build folder", check_use=form_folder_use)
+        finished_output.assess_whole_folder(guard, path, plan, IDLE_REASON, check_use=form_folder_use)
 
 
 def unused_cutoff(now: float) -> float:
@@ -2153,7 +2154,9 @@ def remove_checked_part(row: removal_guard.ListedEntry, checked: removal_guard.C
 
 def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.RemovalGuard,
                          ) -> removal_guard.Removed | removal_guard.Kept:
-    if fault := removal_approval.approval_fault(row_kind(row)):
+    if (kind := row_kind(row)) is None:
+        return removal_guard.Kept(f"the reason {row.reason!r} is in no approved kind")
+    if fault := removal_approval.approval_fault(kind):
         return removal_guard.Kept(fault)
     on_failure = SWEEP_NOTICES.get().record_failure
     try:
@@ -5695,10 +5698,16 @@ def prove_main(argv: list[str]) -> int:
 
 
 COPY_REASONS = frozenset({"saved numbered copy removal", "expired build folder"})
+IDLE_REASON = "idle build folder"
+# A kind gets no new class of row after nate approves it. A new reason is a new kind or a new approval.
+BUILD_OUTPUT_REASONS = frozenset({
+    finished_output.FINISHED_REASON, IDLE_REASON,
+    target_leftovers.Kind.OLD_LAYOUT.value, target_leftovers.Kind.OLDER_SESSION.value,
+})
 
 
-def row_kind(row: removal_guard.ListedEntry) -> removal_approval.RemovalKind:
-    """The removal kind of one removal list row, as nate approves it."""
+def row_kind(row: removal_guard.ListedEntry) -> removal_approval.RemovalKind | None:
+    """The removal kind of one removal list row, as nate approves it. A reason of no kind gives None and stays."""
     from scripts.lint import session_sweep
 
     kinds = removal_approval.RemovalKind
@@ -5713,7 +5722,9 @@ def row_kind(row: removal_guard.ListedEntry) -> removal_approval.RemovalKind:
     # A numbered copy name is a decimal number; a worktree short name has another character.
     if row.reason in COPY_REASONS and row.path.name.isdecimal():
         return kinds.IDLE_COPY
-    return kinds.BUILD_OUTPUT
+    if row.reason in BUILD_OUTPUT_REASONS:
+        return kinds.BUILD_OUTPUT
+    return None
 
 
 def newest_report(tool: removal_guard.Tool) -> Path | None:
@@ -5723,34 +5734,101 @@ def newest_report(tool: removal_guard.Tool) -> Path | None:
     return max(lists, key=lambda path: path.stat().st_mtime_ns, default=None)
 
 
-def first_run_main(argv: list[str]) -> int:
-    """Print the exact first-run list of one kind from the newest report: path, size, reason, totals. Remove nothing."""
+@dataclass(frozen=True)
+class FirstRun:
+    """The rows of one kind in the newest removal list, and the digest that the approval record names."""
+
+    report: Path
+    rows: tuple[removal_guard.ListedEntry, ...]
+    digest: str
+
+    def show(self, kind: removal_approval.RemovalKind) -> None:
+        print(f"{kind.value} ({kind.words}), first-run list from {self.report}")
+        for row in self.rows:
+            size = f"{row.size / 2**30:.2f} GiB" if row.size else "not measured"
+            print(f"{row.path}\t{size}\t{row.reason}")
+        total = sum(row.size for row in self.rows)
+        print(f"total: {len(self.rows)} rows, {total / 2**30:.2f} GiB measured")
+        print(f"first_run_sha256: {self.digest}")
+
+
+def parse_kind(command: str, argv: list[str]) -> removal_approval.RemovalKind | None:
     kinds = {kind.value: kind for kind in removal_approval.RemovalKind}
     if len(argv) != 1 or argv[0] not in kinds:
-        print(f"usage: sweep.py first-run {{{','.join(kinds)}}}", file=sys.stderr)
-        return 2
-    kind = kinds[argv[0]]
+        print(f"usage: sweep.py {command} {{{','.join(kinds)}}}", file=sys.stderr)
+        return None
+    return kinds[argv[0]]
+
+
+def first_run(kind: removal_approval.RemovalKind) -> FirstRun | str:
+    """The first-run list of one kind from the newest report, or why there is none."""
     if kind is removal_approval.RemovalKind.OUTSIDE:
-        print("first-run: the outside sweep has no report yet", file=sys.stderr)
-        return 1
+        return "the outside sweep has no report yet"
     if (kind is removal_approval.RemovalKind.MAC) != (sys.platform == "darwin"):
-        print(f"first-run: run {kind.value} on {'the Mac' if kind is removal_approval.RemovalKind.MAC else 'natedev'}",
-              file=sys.stderr)
-        return 1
+        return f"run {kind.value} on {'the Mac' if kind is removal_approval.RemovalKind.MAC else 'natedev'}"
     report = newest_report(removal_guard.Tool.BUILD)
     if report is None:
-        print("first-run: no removal list exists", file=sys.stderr)
-        return 1
+        return "no removal list exists"
     lines = [line for line in report.read_text(encoding="utf-8").splitlines() if line]
     rows = [(line, row) for line in lines if row_kind(row := removal_guard.ListedEntry.parse(line)) is kind]
-    print(f"{kind.value} ({kind.words}), first-run list from {report}")
-    for _, row in rows:
-        size = f"{row.size / 2**30:.2f} GiB" if row.size else "not measured"
-        print(f"{row.path}\t{size}\t{row.reason}")
-    total = sum(row.size for _, row in rows)
-    print(f"total: {len(rows)} rows, {total / 2**30:.2f} GiB measured")
     digest = hashlib.sha256("".join(f"{line}\n" for line, _ in rows).encode()).hexdigest()
-    print(f"first_run_sha256: {digest}")
+    return FirstRun(report, tuple(row for _, row in rows), digest)
+
+
+def first_run_main(argv: list[str]) -> int:
+    """Print the exact first-run list of one kind from the newest report: path, size, reason, totals. Remove nothing."""
+    if (kind := parse_kind("first-run", argv)) is None:
+        return 2
+    if isinstance(listed := first_run(kind), str):
+        print(f"first-run: {listed}", file=sys.stderr)
+        return 1
+    listed.show(kind)
+    return 0
+
+
+def proof_state(kind: removal_approval.RemovalKind) -> tuple[str, bool]:
+    """The proof record of a kind and whether it is proved. A kind that removed before List 2828 has none."""
+    from scripts.lint import session_sweep
+
+    rules = {removal_approval.RemovalKind.OLD_UNIT: target_leftovers.OLD_UNIT_RULE,
+             removal_approval.RemovalKind.SESSION: session_sweep.SESSION_RULE}
+    if rule := rules.get(kind):
+        return str(rule.path()), rule.proved()
+    if kind is removal_approval.RemovalKind.MAC:
+        return str(mac_sweep_proof_path()), mac_sweep_proved()
+    return "none: this kind removed before the proof records (List 2828)", True
+
+
+def approve_main(argv: list[str]) -> int:
+    """nate's approval of one kind at a natedev terminal: sudo sweep.py approve <kind>. Writes the root record."""
+    if (kind := parse_kind("approve", argv)) is None:
+        return 2
+    if os.geteuid() != 0 or not (user := os.environ.get("SUDO_USER")):
+        print("approve: run it with sudo at a terminal", file=sys.stderr)
+        return 1
+    if not sys.stdin.isatty():
+        print("approve: nate types the answer at a terminal", file=sys.stderr)
+        return 1
+    # The removal lists and the proof records are in the home folder of the user who ran sudo.
+    os.environ["HOME"] = pwd.getpwnam(user).pw_dir
+    record, proved = proof_state(kind)
+    print(f"rule: {kind.value} removes {kind.words}; it removes only rows of the reasons in this list")
+    print(f"proof record: {record} ({'proved' if proved else 'missing'})")
+    if not proved:
+        print(f"approve: {kind.value} has no bubblewrap proof record yet", file=sys.stderr)
+        return 1
+    if isinstance(listed := first_run(kind), str):
+        print(f"approve: {listed}", file=sys.stderr)
+        return 1
+    listed.show(kind)
+    if input(f"Type yes to approve {kind.value}: ").strip() != "yes":
+        print(f"{kind.value} not approved")
+        return 1
+    if not (words := input("Your words: ").strip()):
+        print(f"{kind.value} not approved: no words")
+        return 1
+    path = removal_approval.write_record(kind, words, listed.digest, listed.report)
+    print(f"{kind.value} approved: {path}")
     return 0
 
 
@@ -6286,6 +6364,8 @@ def main(argv: list[str]) -> int:
         return hand_check_main(argv[1:])
     if argv[:1] == ["prove"]:
         return prove_main(argv[1:])
+    if argv[:1] == ["approve"]:
+        return approve_main(argv[1:])
     if argv[:1] == ["first-run"]:
         return first_run_main(argv[1:])
     if argv[:1] == ["--unused-folders"]:

@@ -7,12 +7,14 @@ import io
 import json
 import os
 from pathlib import Path
+import pwd
+import sys
 import tempfile
 from typing import override
 import unittest
 from unittest import mock
 
-from scripts.lib import removal_approval, removal_guard, target_leftovers
+from scripts.lib import finished_output, removal_approval, removal_guard, target_leftovers
 from scripts.lib.removal_approval import ApprovalPlace, RemovalKind
 from scripts.lint import session_sweep, sweep
 
@@ -134,3 +136,63 @@ class FirstRunTests(unittest.TestCase):
     def test_no_list_and_the_outside_kind_print_no_rows(self) -> None:
         self.assertEqual(self.first_run("session")[0], 1)
         self.assertEqual(self.first_run("outside")[0], 1)
+
+    def test_a_row_of_an_unknown_reason_has_no_kind(self) -> None:
+        line = row("/build/a/target/debug/x", "a new class of row", 1)
+        self.assertIsNone(sweep.row_kind(removal_guard.ListedEntry.parse(line)))
+        self.assertIs(sweep.row_kind(removal_guard.ListedEntry.parse(
+            row("/build/a/target", finished_output.FINISHED_REASON, 1))), RemovalKind.BUILD_OUTPUT)
+
+
+class ApproveTests(unittest.TestCase):
+    home: Path = Path()
+    place: ApprovalPlace = ApprovalPlace(Path(), 0, Path())
+    rows: list[str] = []
+
+    @override
+    def setUp(self) -> None:
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="approve-"))).resolve()
+        os.chmod(self.home, 0o755)
+        self.place = ApprovalPlace(self.home / "approvals", os.getuid(), self.home)
+        lists = self.home / removal_guard.LIST_DIRECTORY
+        lists.mkdir(parents=True)
+        self.rows = [row("/build/a/target", finished_output.FINISHED_REASON, 2**30)]
+        _ = (lists / "sweep-1.jsonl").write_text(self.rows[0] + "\n" + row("/session/s", session_sweep.ENDED_REASON, 1) + "\n")
+        account = mock.Mock(spec=pwd.struct_passwd)
+        account.pw_dir = str(self.home)
+        _ = self.enterContext(mock.patch.object(removal_approval, "approval_place", return_value=self.place))
+        _ = self.enterContext(mock.patch.object(pwd, "getpwnam", return_value=account))
+        _ = self.enterContext(mock.patch.object(os, "geteuid", return_value=0))
+        _ = self.enterContext(mock.patch.object(sys.stdin, "isatty", return_value=True))
+        self.enterContext(mock.patch.dict(os.environ, {"SUDO_USER": "nate", "HOME": os.environ.get("HOME", "/")}))
+
+    def approve(self, kind: str, *answers: str) -> tuple[int, str]:
+        out = io.StringIO()
+        with mock.patch("builtins.input", side_effect=list(answers)), redirect_stdout(out):
+            code = sweep.approve_main([kind])
+        return code, out.getvalue()
+
+    def test_yes_and_words_write_a_record_that_names_the_first_run_digest(self) -> None:
+        code, out = self.approve("build-output", "yes", "start old build output")
+        self.assertEqual(code, 0, out)
+        self.assertIn("total: 1 rows, 1.00 GiB measured", out)
+        record = json.loads((self.place.folder / "build-output.json").read_text())  # pyright: ignore[reportAny]
+        self.assertEqual(record, record | {"kind": "build-output", "words": "start old build output",
+                                           "first_run_sha256": hashlib.sha256(f"{self.rows[0]}\n".encode()).hexdigest()})
+        self.assertEqual(removal_approval.approval_fault(RemovalKind.BUILD_OUTPUT), "")
+        self.assertNotEqual(removal_approval.approval_fault(RemovalKind.SESSION), "")
+
+    def test_any_answer_but_yes_or_no_words_approves_nothing(self) -> None:
+        self.assertEqual(self.approve("build-output", "y")[0], 1)
+        self.assertEqual(self.approve("build-output", "yes", " ")[0], 1)
+        self.assertFalse(self.place.folder.exists())
+
+    def test_a_kind_without_its_proof_record_cannot_be_approved(self) -> None:
+        with mock.patch.object(sweep, "proof_state", return_value=("proof.json", False)):
+            self.assertEqual(self.approve("session")[0], 1)
+        self.assertFalse(self.place.folder.exists())
+
+    def test_without_sudo_nothing_is_asked_or_written(self) -> None:
+        with mock.patch.object(os, "geteuid", return_value=1000):
+            self.assertEqual(self.approve("build-output")[0], 1)
+        self.assertFalse(self.place.folder.exists())
