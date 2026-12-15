@@ -164,20 +164,21 @@ def running(production_name: str) -> bool:
     return bool(showrunners.current_address(production_name))
 
 
-def checked(child: ProductionDocument, caller: str, ending: EndingTab = NO_ENDING_TAB, start_in: Path | None = None, *,
-            config_dir: Path, root: bool = False) -> None:
+def checked(child: ProductionDocument, caller: str | staff.StaffRow, ending: EndingTab = NO_ENDING_TAB,
+            start_in: Path | None = None, *, config_dir: Path) -> None:
     """Check whether `child` can start; raise Refusal naming what is in the way.
 
     `ending` identifies the unit's tab that closes before launch, or says no tab ends.
     """
     del start_in, config_dir
 
-    if not caller and not root:
-        raise Refusal(f"this session runs no production, so it has nothing to attach {child.name} to")
-    if child.name == caller:
-        raise Refusal(f"{child.name} is this session's own production")
-    if caller and caller in showrunner_tree.descendants_of(child.name, record=staff.initial_snapshot()):
-        raise Refusal(f"{caller} already reports to {child.name}, directly or through others")
+    if isinstance(caller, str):
+        if not caller:
+            raise Refusal(f"this session runs no production, so it has nothing to attach {child.name} to")
+        if child.name == caller:
+            raise Refusal(f"{child.name} is this session's own production")
+        if caller in showrunner_tree.descendants_of(child.name, record=staff.initial_snapshot()):
+            raise Refusal(f"{caller} already reports to {child.name}, directly or through others")
     try:
         taken = running(child.name)
     except OSError as error:
@@ -548,7 +549,7 @@ def _main(argv: list[str]) -> int:
                 place = pane.place
                 identity = ShowrunnerLaunch(pane.transcript.session_id, pane.transcript.config_dir, started_at)
         ending = EndingUnitTab(place.pane) if isinstance(place, herdr.HerdrPlace) else NO_ENDING_TAB
-        checked(child, caller, ending=ending, start_in=cwd, config_dir=home, root=producer is not None)
+        checked(child, producer if producer is not None else caller, ending=ending, start_in=cwd, config_dir=home)
         if resume and isinstance(place, herdr.NotInHerdr):
             from scripts.message import sessions
             if family == "codex":
