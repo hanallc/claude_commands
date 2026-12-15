@@ -15,6 +15,7 @@ import os
 import posixpath
 import re
 import select
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -1250,6 +1251,11 @@ def widen_live_dispatch(run: Path, ticket_id: str, widened: tuple[str, ...]) -> 
         previous = paths_file.read_text() if paths_file.exists() else ""
         dispatched = cast(list[str], manifest["paths"])
         updated = list(dict.fromkeys((*dispatched, *widened)))
+        files = directory / phase_reservation.FILES_FILE
+        listed = files.read_text().splitlines() if files.exists() else dispatched
+        phase_paths = list(dict.fromkeys((*listed, *updated)))
+        if phase_paths != listed or not files.exists():
+            atomic_write(files, ("\n".join(phase_paths) + "\n").encode())
         if updated != dispatched:
             manifest["paths"] = updated
             atomic_write(manifest_path, json.dumps(manifest).encode())
@@ -3144,6 +3150,25 @@ class NoWorkerDispatch:
 _NO_WORKER_DISPATCH = NoWorkerDispatch()
 
 
+def ticket_phase_board(worktree: Path, ticket_id: str) -> str:
+    """Read the board status for phase enrollment."""
+    if shutil.which("cargo-berth") is None:
+        config = Path(".claude/config/berth.toml")
+        common = Path(git(worktree, "rev-parse", "--path-format=absolute", "--git-common-dir").rstrip("\n"))
+        roots = (worktree, common.parent) if common.name == ".git" else (worktree,)
+        for root in roots:
+            try:
+                _ = (root / config).stat()
+            except FileNotFoundError:
+                continue
+            raise style_ledger.LedgerError(f"{ticket_id}: cargo-berth is required for {root}")
+        return "unconfigured"
+    board = berth_board.read_board(worktree)
+    if isinstance(board, berth_board.BoardUnavailable):
+        raise style_ledger.LedgerError(f"{ticket_id}: Berth board unavailable: {board.reason}")
+    return "board_ready" if board.configured else "unconfigured"
+
+
 def restore_ticket_worker(run: Path, worktree: Path, plan: Path, ticket_id: str,
                           authorized: tuple[str, ...]) -> None:
     """Restore one ticket's phase and submit only a missing or failed worker dispatch."""
@@ -3176,8 +3201,18 @@ def restore_ticket_worker(run: Path, worktree: Path, plan: Path, ticket_id: str,
     record = cast(dict[str, object], json.loads(record_path.read_text())) if record_path.exists() else {}
     passes = cast(dict[str, dict[str, object]], record.get("pass", {}))
     passed = passes.get(slot, {})
-    if passed.get("status") != "active" or not paths.exists():
-        atomic_write(paths, ("\n".join(authorized) + "\n").encode())
+    files = directory / phase_reservation.FILES_FILE
+    with (directory / "ticket-paths.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if passed.get("status") != "active" or not paths.exists():
+            content = ("\n".join(authorized) + "\n").encode()
+            if not paths.exists() or paths.read_bytes() != content:
+                atomic_write(files, content)
+                atomic_write(paths, content)
+        if not files.exists():
+            atomic_write(files, paths.read_bytes())
+        if not (directory / phase_reservation.STATE_FILE).exists() and not (directory / phase_reservation.RELEASED_FILE).exists():
+            _ = phase_reservation.enroll(directory, phase_id, ticket_phase_board(worktree, ticket_id))
     commands: list[list[str]] = []
     if not record:
         commands.append([str(SCRIPTS / "lib/py"), str(SCRIPTS / "direct/progress_history.py"), "start-run",
