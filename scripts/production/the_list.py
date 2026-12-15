@@ -3529,14 +3529,30 @@ def records(keeper: staff.StaffId, *, include_closed: bool = False,
     return sorted(visible, key=lambda item: item.number)
 
 
+def read_records_for_write(keeper: staff.StaffId) -> list[ListItem]:
+    """Read all List rows for a keeper before a batch write."""
+    store = _store(keeper)
+    zone = _kept_zone()
+    items: list[ListItem] = []
+    for path in issues.source_paths(store.folder(), "L*.md", sources=[]):
+        if not store.valid_id(path.stem):
+            continue
+        try:
+            items.append(_load(store, path.stem, zone))
+        except RecursionError as error:
+            raise store.invalid(path.stem, error) from error
+    return sorted(items, key=lambda item: item.number)
+
+
 def _report_display_read_error(path: Path, error: Exception, sources: list[Path] | None,
                                on_read_error: Callable[[Path, Exception], None] | None) -> None:
     if isinstance(sources, record_store.RecordReadFailures):
         sources.unavailable.add(path)
     if on_read_error is not None:
         on_read_error(path, error)
-    detail = " ".join(str(error).splitlines())
-    print(f"List item {path}: {detail}", file=sys.stderr)
+    else:
+        detail = " ".join(str(error).splitlines())
+        print(f"List item {path}: {detail}", file=sys.stderr)
 
 
 class IncompleteListScan(OSError):
@@ -5713,8 +5729,11 @@ def _exchange_list_destinations(key: str, rows: tuple[ScannedListRow, ...]) -> t
 
 def _read_question_route_log(log: str, number: int) -> Iterator[ItemChange]:
     def read(first_or_second: str) -> ItemChange:
-        return _read_log_line(first_or_second.removesuffix("\r"), number,
-                              lambda value: _read_schedule(value, series_run_limit))
+        change = _read_log_line(first_or_second.removesuffix("\r"), number,
+                                lambda value: _read_schedule(value, series_run_limit))
+        _validate_log_source(change.source)
+        _validate_time(change.time)
+        return change
 
     first, _, rest = log.partition("\n")
     if first.startswith("- {"):
@@ -5722,7 +5741,9 @@ def _read_question_route_log(log: str, number: int) -> Iterator[ItemChange]:
         if entry.get("action") == "Added":
             # The source and evidence determine the route for an Added entry.
             source = _field_text(entry["source"], "log source")
+            _validate_log_source(source)
             time = _required_time(_field_text(entry["time"], "log time"))
+            _validate_time(time)
             fields = _json_fields(entry["fields"])
             evidence = _field_text(fields.get("evidence", ""), "evidence")
             yield ItemChange(time, FieldChange("Added", {"evidence": evidence}), source)
@@ -6840,7 +6861,7 @@ def clean_evidence(keeper: staff.StaffId, *, source: str) -> tuple[int, int]:
     store = _store(keeper)
     changed = unchanged = 0
     with store.locked():
-        for item in records(keeper, include_closed=True):
+        for item in read_records_for_write(keeper):
             evidence = _without_checkins_copy(item.evidence)
             cleaned = _without_row_copy(evidence, item.number)
             if cleaned == item.evidence:

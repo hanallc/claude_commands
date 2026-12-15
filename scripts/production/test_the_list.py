@@ -40,7 +40,7 @@ from scripts.production import change_review, change_routing, delivery_state, go
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.staff_rows_test_support import OWNER, OTHER, RUNNER
 from scripts.review_links import list_question_delivery
-from scripts.review_links import change_page, go_ledger, image_store, images, list_page, new_item_dialog, question_record, review_items, review_submissions, staff_names, studio_cache
+from scripts.review_links import change_page, go_ledger, image_store, images, list_draft, list_page, new_item_dialog, question_record, review_items, review_submissions, staff_names, studio_cache
 
 MORTY = staff.StaffRow(staff.StaffId("536997b5-4415-4cb1-b683-d777e02e9a22"), "producer", "morty", staff.StaffRoot(),
                        current_session=staff.StaffId("20fa30c6-3cad-493a-b74a-0e408a93f865"))
@@ -4204,6 +4204,25 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(self.command("clean-evidence", "--source", "morty"), (0, "0 changed; 9 unchanged\n", ""))
         self.assertEqual([(path.read_bytes(), path.stat().st_mtime_ns) for path in paths], after)
 
+    def test_clean_evidence_refuses_a_recursive_row_before_changing_other_rows(self) -> None:
+        evidence = 'Source checkins.json item:\n\n{"owner": "sdlc"}\n'
+        cleanable = self.add("Cleanable item", changes={"evidence": evidence})
+        damaged = self.add("Unreadable item")
+        store = list_draft.list_records(MORTY.id, the_list.ListError)
+        fields, body = store.read(damaged.id)
+        depth = 20_000
+        fields["schedule"] = "[" * depth + "0" + "]" * depth
+        store.write(damaged.id, fields, body)
+        paths = (store.path(cleanable.id), store.path(damaged.id))
+        before = [path.read_bytes() for path in paths]
+
+        status, output, errors = self.command("clean-evidence", "--source", "morty")
+
+        for path, original in zip(paths, before, strict=True):
+            self.assertTrue(path.read_bytes() == original, f"{path.name} changed")
+        self.assertEqual((status, output), (1, ""))
+        self.assertIn(damaged.id, errors)
+
     def test_clean_evidence_removes_the_matching_row_copy_once(self) -> None:
         block = ("## {number}. The former title\n\n**List state:** Working\n\n"
                  + "- **Owner:** sdlc\n- **Next:** Check the result\n  on the other machine.\n")
@@ -7525,7 +7544,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 self.assertEqual([row.item.id for row in rows], [first.id, last.id])
                 self.assertEqual(reported, [path])
                 self.assertEqual(failures.unavailable, {path})
-                self.assertIn(str(path), stderr.getvalue())
+                self.assertEqual(stderr.getvalue(), "")
         with self.assertRaisesRegex(the_list.ListError, "invalid requester"):
             _ = the_list.load(MORTY.id, damaged.id)
 

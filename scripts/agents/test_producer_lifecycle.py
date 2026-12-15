@@ -29,6 +29,7 @@ from scripts.production import staff, the_list, update_registration
 from scripts.production.staff_test_support import (
     fixture_member, fixture_runtime_id, legacy_producer_fixture, write_staff_launch_accounts,
 )
+from scripts.review_links import list_draft
 
 SUBMIT_OPENING = herdr.Herdr.submit_opening_prompt
 OPENING_TEXT = script_prompt("Read ~/rust/hanadocs/dwight/README.md, then run /producer:produce.")
@@ -845,6 +846,37 @@ class ProducerLifecycleTests(unittest.TestCase):
         self.assertIsNone(staff.snapshot().by_id(row.id))
         self.assertFalse((self.root / "documents/dwight/handoff.md").exists())
         send.assert_called_once()
+
+    def test_retirement_refuses_a_recursive_list_row_before_moving_other_rows(self) -> None:
+        source = self.producer("morty")
+        owner = fixture_member("showrunner", name="show")
+        assert isinstance(source.worktree, staff.PresentWorktree)
+        row = producer_creation.admit_clone("dwight", fixture_runtime_id("clone with damaged work"),
+            staff.ProducerClone(source.id), source.worktree, staff.SessionHome(self.root / ".claude3"))
+        _ = write_config_fixture(self.config / "console.conf", f"page.list.owner={source.id}\n")
+        item = the_list.add(source.id, "Open work", owner=owner.id, source="fixture", changes={"producer": row.id})
+        damaged = the_list.add(source.id, "Unreadable work", owner=owner.id, source="fixture", changes={})
+        store = list_draft.list_records(source.id, the_list.ListError)
+        fields, body = store.read(damaged.id)
+        depth = 20_000
+        fields["schedule"] = "[" * depth + "0" + "]" * depth
+        store.write(damaged.id, fields, body)
+        paths = (store.path(item.id), store.path(damaged.id))
+        before = [path.read_bytes() for path in paths]
+
+        with (patch.object(producer_lifecycle, "_machinery_stop") as stop,
+              patch.object(staff, "require_stopped"),
+              patch.object(restart_support, "send_message", return_value={"kind": "sent"}) as send):
+            try:
+                status, output, errors = command("retire", row.name)
+            finally:
+                for path, original in zip(paths, before, strict=True):
+                    self.assertTrue(path.read_bytes() == original, f"{path.name} changed")
+            stop.assert_not_called()
+            send.assert_not_called()
+        self.assertEqual((status, output), (2, ""))
+        self.assertIn(damaged.id, errors)
+        self.assertIsNotNone(staff.snapshot().by_id(row.id))
 
     def test_retirement_retry_checks_creation_ownership_under_the_add_slot(self) -> None:
         row = self.producer("dwight")

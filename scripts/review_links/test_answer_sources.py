@@ -502,6 +502,52 @@ class AnswerSourceTests(unittest.TestCase):
             self.assertIs(the_list.exchange_reservation(key), the_list.NextNumber.AVAILABLE)
             self.assertFalse(the_list.exchange_filing_started(key))
 
+    def test_required_filing_refuses_a_blank_added_source(self) -> None:
+        record = self.cut_native_question("blank-added-source")
+        key = update_registration.staff_question_source_key(record)
+        evidence = "/console/review.html#" + urlencode({"jump": key})
+        item = the_list.add(KEEPER.id, "Existing destination", owner=OWNER.id, source=the_list.PAGE_SOURCE,
+                            changes={"evidence": evidence})
+        self.assertEqual(the_list.original_question_link(item), key)
+        store = list_draft.list_records(KEEPER.id, the_list.ListError)
+        fields, body = store.read(item.id)
+        original_source = '"source": ' + json.dumps(the_list.PAGE_SOURCE)
+        self.assertIn(original_source, body)
+        store.write(item.id, fields, body.replace(original_source, '"source": ""', 1))
+        path = store.path(item.id)
+        before = path.read_bytes()
+        counter = store.counter_path().read_bytes()
+
+        with self.subTest("filing refuses the unreadable destination"):
+            with self.assertRaisesRegex(the_list.IncompleteListScan, item.id):
+                answer_sources.file_saved_question(record, MEMBERS, required=True)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual((store.counter_path().read_bytes(), the_list.exchange_reservation(key)),
+                         (counter, the_list.NextNumber.AVAILABLE))
+        self.assertFalse(the_list.exchange_filing_started(key))
+        self.assertEqual(list(store.folder().glob("L*.md")), [path])
+
+    def test_review_reports_a_recursive_list_row_once_and_keeps_its_neighbor(self) -> None:
+        saved = the_list.add(KEEPER.id, "Visible destination", owner=OWNER.id, source="nate", changes={})
+        damaged = the_list.add(KEEPER.id, "Unreadable destination", owner=OWNER.id, source="nate", changes={})
+        store = list_draft.list_records(KEEPER.id, the_list.ListError)
+        fields, body = store.read(damaged.id)
+        depth = 20_000
+        fields["schedule"] = "[" * depth + "0" + "]" * depth
+        store.write(damaged.id, fields, body)
+        path = store.path(damaged.id)
+        with self.assertRaises(RecursionError):
+            _ = the_list.load(KEEPER.id, damaged.id)
+
+        with self.assertLogs(review_items.__name__, "WARNING") as logs, redirect_stderr(io.StringIO()) as stderr:
+            publication = review_page.ListReviewPublicationInputs.read()
+
+        self.assertEqual([row.item.id for row in publication.rows], [saved.id])
+        self.assertEqual(publication.sources.notices, {(path, ""): f"Could not load {path}."})
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn(str(path), logs.output[0])
+        self.assertEqual(stderr.getvalue(), "")
+
     def test_command_answer_and_withdraw_check_only_the_selected_followup(self) -> None:
         pending = self.cut_native_question("pending", waiting=True)
         scope = update_registration.ProducerQuestions(OWNER)

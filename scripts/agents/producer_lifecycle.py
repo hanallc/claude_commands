@@ -477,13 +477,14 @@ def _retire(row: staff.StaffRow, record: staff.StaffSnapshot, path: Path, to: st
         _request_handoff(row, handoff)
         print(f"{row.name}: run agents retire again after {handoff} exists.")
         return RetirementOutcome.HANDOFF_REQUESTED
+    open_items = [item.id for item in the_list.read_records_for_write(keeper.id)
+                  if item.state is not the_list.ItemState.CLOSED and item.producer == row.id]
     if not saved:
         saved = {"destination": destination.id, "session": row.current_session,
                  "pending": [], "notified": [], "notice": uuid4().hex}
         _write(path, saved)
     _machinery_stop(row)
-    pending = list(dict.fromkeys([*_receipt_item_ids(saved, "pending"),
-        *(item.id for item in the_list.records(keeper.id) if item.producer == row.id)]))
+    pending = list(dict.fromkeys([*_receipt_item_ids(saved, "pending"), *open_items]))
     notified = _receipt_item_ids(saved, "notified")
     saved["pending"] = pending
     _write(path, saved)
