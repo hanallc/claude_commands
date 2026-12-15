@@ -770,8 +770,8 @@ class WorktreeAttributionTests(unittest.TestCase):
                         return subprocess.CompletedProcess(command, 0, json.dumps({"payload": {"data": board}}), "")
                     self.assertEqual(command, ["cargo-berth", "resolve", "stale", "--retire-orphan", "--why",
                                                "The phase checkout is gone.", "--json"])
-                    board["lifecycle"] = {"status": ("released_after_checkpoint" if status == "outstanding"
-                                                     else "released_without_checkpoint")}
+                    self.assertEqual(status, "active")
+                    board["lifecycle"] = {"status": "released_without_checkpoint"}
                     return subprocess.CompletedProcess(command, 0, "", "")
 
                 with (mock.patch.object(subprocess, "run", side_effect=run),
@@ -783,8 +783,8 @@ class WorktreeAttributionTests(unittest.TestCase):
                         _ = phase_reservation.clear(directory, repo=self.first)
                     commands = [match[1] for match in re.finditer(r"`([^`]+)`", str(refused.exception))]
                     self.assertEqual([match[1] for match in re.finditer(r"`([^`]+)`", str(clear.exception))], commands)
-                    instruction = (f"Tell your showrunner. Run this only on its word: `{commands[-2]}`. "
-                                   f"Then run `{commands[-1]}`.")
+                    action = "Tell your showrunner. Run this only on its word: " if status == "active" else "Run "
+                    instruction = f"{action}`{commands[-2]}`. Then run `{commands[-1]}`."
                     self.assertIn(instruction, str(refused.exception))
                     self.assertIn(instruction, str(clear.exception))
                     verbs: list[str] = []
@@ -797,9 +797,49 @@ class WorktreeAttributionTests(unittest.TestCase):
                         else:
                             self.assertEqual(phase_reservation.main(argv[2:]), 0)
                             verbs.append(argv[2])
-                    self.assertEqual(verbs, ["committed", "resolve", "clear"] if status == "outstanding"
+                    self.assertEqual(verbs, ["committed", "clear"] if status == "outstanding"
                                      else ["resolve", "clear"])
                     self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
+
+    def test_gone_unit_home_uses_the_surviving_main_checkout_for_the_query(self) -> None:
+        directory, _ = self.gone_checkout_phase()
+        (directory / phase_reservation.WORKTREE_FILE).unlink()
+        shutil.rmtree(self.first)
+        record = worktree_records.record_file(self.first)
+        for have_record in (True, False):
+            with self.subTest(have_record=have_record):
+                if not have_record:
+                    record.unlink()
+                with (mock.patch.object(phase_reservation, "_reservation_board_data", return_value={}) as board,
+                      self.assertRaises(phase_reservation.StateRefused) as refused):
+                    phase_reservation.reset_for_start(directory, "2")
+                board.assert_called_once_with(self.main, "stale")
+                self.assertIn(f"because {self.first} is missing", str(refused.exception))
+                query = shlex.split(str(refused.exception).split("`")[1])
+                self.assertEqual(query, ["cd", str(self.main), "&&", "cargo-berth", "board",
+                                         "--reservation", "stale", "--json"])
+                self.assertTrue(Path(query[1]).is_dir())
+
+    def test_gone_checkout_board_query_names_the_follow_up_commands(self) -> None:
+        directory, _ = self.gone_checkout_phase()
+        for lifecycle in ({}, {"status": "outstanding"}):
+            with (self.subTest(lifecycle=lifecycle),
+                  mock.patch.object(phase_reservation, "_reservation_board_data",
+                                    return_value={"reservation_id": "stale", "lifecycle": lifecycle}),
+                  self.assertRaises(phase_reservation.StateRefused) as refused):
+                phase_reservation.reset_for_start(directory, "2")
+            message = str(refused.exception)
+            commands = [shlex.split(match[1]) for match in re.finditer(r"`([^`]+)`", message)]
+            query, released, retire, active, committed, clear = commands
+            self.assertEqual(query[3:], ["cargo-berth", "board", "--reservation", "stale", "--json"])
+            self.assertEqual(released, active)
+            self.assertEqual(released[2], "clear")
+            self.assertIn("--retire-orphan", retire)
+            self.assertIn("For active, follow these steps. Tell your showrunner. Run this only on its word:", message)
+            self.assertEqual(committed[2], "committed")
+            self.assertEqual(committed[-2:], ["--commit", "$tip"])
+            self.assertEqual(clear[2], "clear")
+            self.assertEqual(clear[-2:], ["--released", "$tip"])
 
     def test_gone_checkout_refusal_keeps_its_path_when_staff_is_unreadable(self) -> None:
         directory, missing = self.gone_checkout_phase()

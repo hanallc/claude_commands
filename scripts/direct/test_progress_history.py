@@ -9096,6 +9096,38 @@ with patch.object(fcntl, "flock", admission):
                 self.assertEqual(self.open_phase_ids(session_dir), ["45"])
                 self.assertEqual(phase_reservation.read_state(directory)["kind"], phase_reservation.AWAITING_FIRST_TOUCH)
 
+    def test_reopening_a_phase_with_a_gone_checkout_clears_an_outstanding_reservation(self) -> None:
+        checkpoint = commit_repository(self.working_dir, "Checkpoint", allow_empty=True)
+        session_dir = self.start_run("gone-checkout", 40_000, unit_owned=True)
+        self.start_numbered_phase(session_dir, "45", 40_010)
+        directory = phase_reservation.phase_directory(session_dir, "45")
+        _ = phase_reservation.enroll(directory, "45", "board_ready")
+        self.assertTrue(phase_reservation.record_active(directory, phase_reservation.Acquisition("r1", "c1", checkpoint)))
+        missing = self.root / "gone"
+        _ = (directory / phase_reservation.WORKTREE_FILE).write_text(str(missing), encoding="utf-8")
+        self.finish_numbered_phase(session_dir, 40_020)
+
+        board = {"reservation_id": "r1", "lifecycle": {"status": "outstanding", "protected_tip": checkpoint}}
+        with patch.object(phase_reservation, "_reservation_board_data", return_value=board) as read_board:
+            result = self.run_failing_command(
+                "start-phase", "--session-dir", str(session_dir), "--phase-id", "45",
+                "--phase-title", "New start", at=40_030,
+            )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"because {missing} is missing", result.stderr)
+        read_board.assert_called_once_with(self.working_dir, "r1")
+        commands = [shlex.split(command)[2:] for command in result.stderr.split("`")[1::2]]
+        common = ["--session-dir", str(session_dir), "--phase", "45", "--repo", str(self.working_dir)]
+        self.assertEqual(commands, [["committed", *common, "--commit", checkpoint],
+                                    ["clear", *common, "--released", checkpoint]])
+        with (patch.object(phase_reservation, "_berth", side_effect=AssertionError("Unexpected Berth call")),
+              redirect_stdout(io.StringIO())):
+            for command in commands:
+                self.assertEqual(phase_reservation.main(command), 0)
+            self.start_numbered_phase(session_dir, "45", 40_040)
+        self.assertEqual(self.open_phase_ids(session_dir), ["45"])
+        self.assertEqual(phase_reservation.read_state(directory)["kind"], phase_reservation.AWAITING_FIRST_TOUCH)
+
     def test_an_open_phase_retry_keeps_its_claim_from_any_cwd(self) -> None:
         source = self.model_phase_source()
         _ = subprocess.run(["git", "init", "-q", str(source)], check=True, capture_output=True,

@@ -1428,6 +1428,25 @@ def _phase_state_command(directory: Path, repo: Path, verb: str, *options: str) 
                        "--phase", directory.name, "--repo", str(repo), *options])
 
 
+def _missing_home_repository(root: Path) -> Path | None:
+    """Find a surviving checkout from the worktree record or model path."""
+    try:
+        record = worktree_records.checkout_record(root)
+        if record is not None:
+            repo = Path(record.repo)
+            if repo.is_absolute() and repository_root(repo) == repo:
+                return repo
+    except (OSError, ValueError):
+        pass
+    try:
+        model = _model_worktree_path(root)
+        if isinstance(model, _ModelWorktreePath):
+            return worktree_records.main_checkout_for_word(model.repo)
+    except (OSError, RuntimeError, ValueError, worktree_records.Refused):
+        pass
+    return None
+
+
 def _missing_phase_checkout(directory: Path, root: Path, state: dict[str, object], *,
                             home: Path | None = None) -> StateRefused:
     detail = f"Phase {directory.name} cannot read its checkout because {root} is missing."
@@ -1436,9 +1455,10 @@ def _missing_phase_checkout(directory: Path, root: Path, state: dict[str, object
             home = home_worktree(directory)
         except (StateRefused, OSError) as error:
             return StateRefused(f"{detail} Cannot read the unit checkout. {error}")
+    repo = home if home.is_dir() else _missing_home_repository(root)
     if reservation := _recorded(state):
-        board = _reservation_board_data(home, reservation)
-        return StateRefused(f"{detail} {_missing_checkout_release(directory, home, reservation, board)}")
+        board = _reservation_board_data(repo, reservation) if repo is not None else {}
+        return StateRefused(f"{detail} {_missing_checkout_release(directory, repo, reservation, board)}")
     pending = _object(state.get(PENDING_FIELD))
     if ticket := _string(pending.get(HELD_FOR_TICKET)):
         command = shlex.join(["python3", str(Path(__file__).resolve().parents[1] / "style/style_ledger.py"),
@@ -1446,7 +1466,7 @@ def _missing_phase_checkout(directory: Path, root: Path, state: dict[str, object
         return StateRefused(f"{detail} Restore that checkout and run `{command}`.")
     checkpoint = _string(pending.get("checkpoint_commit"))
     options = ("--released", checkpoint) if checkpoint else ()
-    command = _phase_state_command(directory, home, "clear", *options)
+    command = _phase_state_command(directory, repo or WORKING_DIRECTORY, "clear", *options)
     return StateRefused(f"{detail} After Berth confirms release, run `{command}`.")
 
 
@@ -1602,31 +1622,39 @@ def _released_active_recovery(directory: Path, root: Path, reservation: str) -> 
     return f"Phase {directory.name} still records Active. Berth reports {status} for reservation {reservation}. Run `{command}`."
 
 
-def _missing_checkout_release(directory: Path, repo: Path, reservation: str, board: dict[str, object]) -> str:
-    """Name the release and clear commands that can use the remaining checkout."""
-    location = f"cd {shlex.quote(str(repo))} && "
+def _missing_checkout_checkpoint(directory: Path, repo: Path, tip: str) -> str:
+    tip_argument = shlex.quote(tip) if tip else '"$tip"'
+    committed_command = _phase_state_command(directory, repo, "committed", "--commit")
+    clear_command = _phase_state_command(directory, repo, "clear", "--released")
+    return f"Run `{committed_command} {tip_argument}`. Then run `{clear_command} {tip_argument}`."
+
+
+def _missing_checkout_release(directory: Path, repo: Path | None, reservation: str, board: dict[str, object]) -> str:
+    """Give recovery commands for the lifecycle on the board."""
+    location = f"cd {shlex.quote(str(repo))} && " if repo is not None else ""
+    command_repo = repo or WORKING_DIRECTORY
     found = _object(board.get("lifecycle")) if board.get("reservation_id") == reservation else {}
     status = _string(found.get("status"))
     tip = _string(found.get("protected_tip"))
+    clear_command = _phase_state_command(directory, command_repo, "clear")
     if status == RELEASED_WITHOUT_CHECKPOINT:
-        return f"Run `{_phase_state_command(directory, repo, 'clear')}`."
-    if status == ACTIVE or (status in CHECKPOINT_RELEASED and tip):
-        steps: list[str] = []
-        if status in CHECKPOINT_RELEASED:
-            committed_command = _phase_state_command(directory, repo, "committed", "--commit", tip)
-            steps.append(f"Run `{committed_command}`.")
-        if status in (ACTIVE, "outstanding"):
-            retire_command = location + shlex.join([
-                "cargo-berth", "resolve", reservation, "--retire-orphan",
-                "--why", "The phase checkout is gone.", "--json",
-            ])
-            steps.append(f"Tell your showrunner. Run this only on its word: `{retire_command}`.")
-        options = ("--released", tip) if status in CHECKPOINT_RELEASED else ()
-        clear_command = _phase_state_command(directory, repo, "clear", *options)
-        steps.append(f"Then run `{clear_command}`.")
-        return " ".join(steps)
+        return f"Run `{clear_command}`."
+    if status in CHECKPOINT_RELEASED and tip:
+        return _missing_checkout_checkpoint(directory, command_repo, tip)
+    retire_command = location + shlex.join([
+        "cargo-berth", "resolve", reservation, "--retire-orphan",
+        "--why", "The phase checkout is gone.", "--json",
+    ])
+    retire = f"Tell your showrunner. Run this only on its word: `{retire_command}`. Then run `{clear_command}`."
+    if status == ACTIVE:
+        return retire
     query = location + shlex.join(["cargo-berth", "board", "--reservation", reservation, "--json"])
-    return f"Read release proof for reservation {reservation}. Run `{query}`."
+    checkout = "Use a surviving checkout of this repository. " if repo is None else ""
+    checkpoint = _missing_checkout_checkpoint(directory, command_repo, "")
+    return (f"{checkout}Run `{query}`. Use the lifecycle for the matching reservation ID. "
+            + f"For released_without_checkpoint, run `{clear_command}`. For active, follow these steps. {retire} "
+            + "If outstanding or released_after_checkpoint includes a protected tip, set the shell variable tip to lifecycle.protected_tip. "
+            + f"{checkpoint} Keep the record if the query gives no proof.")
 
 
 def _active_release_checkpoint(directory: Path, repo: Path, state: dict[str, object]) -> str:
