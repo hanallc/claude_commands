@@ -928,7 +928,7 @@ def submit_command(argv):
             patch.dict(os.environ, self.env),
             redirect_stderr(error),
         ):
-            arguments = ["--production", "unused", "alpha", "--plan", "unused"]
+            arguments = ["--production", self.production_name, "alpha", "--plan", "unused"]
             result = add_unit.main(arguments)
         if result == 0:
             wait.assert_called_once_with(request)

@@ -308,6 +308,20 @@ def default_worktree(production: Production, unit: str) -> Path:
     return path
 
 
+def _unit_admission_kind(production: Production, name: str, record: staff.StaffSnapshot, native: str = "") -> staff.Kind:
+    member = record.by_current_session(native) if native else None
+    if member is not None and development_roles.base_kind(member.kind) == "unit":
+        return member.kind
+    member = next((row for row in record.children(production.owner.id, "unit") if row.name == name), None)
+    if member is not None:
+        return member.kind
+    kinds = ("unit", "test_unit") if development_roles.is_test_kind(production.owner.kind) else ("unit",)
+    for kind in kinds:
+        if any(row.name == name for row in record.find(kind=kind)):
+            return kind
+    return staff.admission_kind("unit", name)
+
+
 def launch_request(args: argparse.Namespace, *,
                    record: staff.StaffSnapshot | None = None, allow_namesakes: bool = False,
                    profile_snapshot: models_registry.RegistryEditBase | None = None) -> RequestedUnitLaunch:
@@ -319,7 +333,9 @@ def launch_request(args: argparse.Namespace, *,
         raise Refusal(str(error)) from error
     if name in ("main", "ci"):
         raise Refusal(f"unit name {name!r} is reserved")
-    if not development_roles.is_test_role(name):
+    resumed = cast(str | None, args.resume)
+    attached = cast(str | None, getattr(args, "attach", None))
+    if not development_roles.is_test_kind(_unit_admission_kind(production, name, record, resumed or attached or "")):
         allow_namesakes = False
     elif profile_snapshot is not None:
         allow_namesakes = (bool(cast(str, args.profile))
@@ -329,8 +345,6 @@ def launch_request(args: argparse.Namespace, *,
     given_brief = cast(str | None, args.brief)
     standby = cast(bool, args.standby)
     permanent = cast(bool, args.permanent)
-    resumed = cast(str | None, args.resume)
-    attached = cast(str | None, getattr(args, "attach", None))
     if (not any((given_plan is not None, given_brief is not None, standby, permanent))
             and (resumed is not None or attached is not None)):
         member = checked_unit_member(production, name, record,
@@ -622,7 +636,8 @@ def pilot_intent_text(intent: member_launch.UnitLaunchIntent, publication: Saved
 def unit_profile_owner(request: UnitLaunchConfiguration, record: staff.StaffSnapshot,
                        intent_id: str) -> models_registry.EnrolledProfileOwner | models_registry.ProspectiveUnitOwner:
     parent_id = request.production.owner.id
-    member = next((row for row in staff.active(record, staff.admission_kind("unit", request.unit_id))
+    kind = _unit_admission_kind(request.production, request.unit_id, record)
+    member = next((row for row in staff.active(record, kind)
                    if row.name == request.unit_id and row.parent == staff.ReportsTo(parent_id)), None)
     if member is not None:
         owner = models_registry.resolve_profile_owner("unit", member.id, record)
@@ -638,7 +653,7 @@ def prepare_unit_profile(request: UnitLaunchConfiguration, record: staff.StaffSn
     owner = unit_profile_owner(request, record, intent_id)
     if not isinstance(pilot, NoPilotLaunch):
         if (not isinstance(request.session, NewSession)
-                or not (development_roles.is_test_role(request.unit_id)
+                or not (development_roles.is_test_kind(_unit_admission_kind(request.production, request.unit_id, record))
                         and development_roles.is_test_kind(request.production.owner.kind))):
             raise Refusal("--profile requires a new test unit and test parent")
         if isinstance(pilot, (PendingPilotPublication, ConfirmedPilotPublication)):
@@ -746,8 +761,6 @@ class PilotWorkerResult(NamedTuple):
 
 
 def _pilot_assignment(parent: str, unit: str, worker: str, parent_assignment_id: str) -> PilotAssignment:
-    if not all(development_roles.is_test_role(name) for name in (parent, unit, worker)):
-        raise Refusal("the pilot assignment requires a test parent, unit and worker")
     if not parent_assignment_id.strip():
         raise Refusal("the pilot assignment requires a parent assignment ID")
     return PilotAssignment(parent, unit, worker, parent_assignment_id)
@@ -895,7 +908,7 @@ def _pilot_assignment_command(argv: list[str]) -> int:
 
 def has_unit_launch_profile(production: Production, unit: str, record: staff.StaffSnapshot,
                             snapshot: models_registry.RegistryEditBase) -> bool:
-    if not development_roles.is_test_role(unit):
+    if not development_roles.is_test_kind(_unit_admission_kind(production, unit, record)):
         return False
     name = registry_rows.encode_component(unit)
     parent = registry_rows.encode_component(production.name)
@@ -904,10 +917,10 @@ def has_unit_launch_profile(production: Production, unit: str, record: staff.Sta
     if f"unit.{parent}/{name}.model" in role_keys:
         return True
     namesakes = [row for row in staff.active(record, "test_unit") if row.name == unit]
-    own = any(row.parent == staff.ReportsTo(production.owner.id) for row in namesakes)
-    if own and len(namesakes) > 1:
+    own = next((row for row in namesakes if row.parent == staff.ReportsTo(production.owner.id)), None)
+    if own is not None and (len(namesakes) > 1 or staff.test_unit_profile_key(own.id) in role_keys):
         return True
-    if namesakes and not own:
+    if namesakes and own is None:
         # A fresh namesake inherits while the existing unit keeps its override.
         return (any(key in role_keys for key in registry_rows.parse_role_key(bare).settings())
                 or any(f"unit.{registry_rows.encode_component(owner.name)}/{name}.model" in role_keys
@@ -941,7 +954,8 @@ def verify_unit_profile(request: UnitLaunchConfiguration, intent: member_launch.
     snapshot = unit_profile_snapshot()
     if not isinstance(pilot, NoPilotLaunch):
         if (intent.parent_id != request.production.owner.id or intent.name != request.unit_id
-                or not (development_roles.is_test_role(intent.name) and development_roles.is_test_kind(request.production.owner.kind))):
+                or not (development_roles.is_test_kind(_unit_admission_kind(request.production, intent.name, record))
+                        and development_roles.is_test_kind(request.production.owner.kind))):
             raise Refusal(f"{request.unit_id}: the pilot name or parent changed")
         if (not isinstance(pilot, ConfirmedPilotPublication)
                 or installed_pilot_commit(snapshot.path, intent) != pilot.receipt):
@@ -2217,7 +2231,9 @@ def account_for_launch(request: RequestedUnitLaunch, target: str = "", config_di
         elif source_fallback:
             raise Refusal("--source-fallback requires a resumed session and its pane launch account")
         if test_role is None:
-            test_role = development_roles.is_test_role(request.unit_id)
+            native = request.session.session_id if isinstance(request.session, ResumedSession) else ""
+            test_role = development_roles.is_test_kind(
+                _unit_admission_kind(request.production, request.unit_id, staff.initial_snapshot(), native))
         if test_role:
             return accounts.account_for_group_launch("unit", resume=isinstance(request.session, ResumedSession),
                                                      target=target, config_dir=config_dir, test_role=True)
@@ -2430,11 +2446,11 @@ def checked_unit_member(production: Production, unit: str,
                         ) -> staff_sources.MemberFound | staff_sources.NoSuchMember:
     """Validate existing ownership before admission makes any repository change."""
     selector = staff_sources.UnitMember(production.name, unit)
+    rows = record.find(kind=_unit_admission_kind(production, unit, record))
     if isinstance(identity, session_staff.LiveSession):
         found = staff_sources.member(staff_sources.ObservedUnit(unit, identity), record)
     else:
         # A new admission checks reserved names in staff, without observing a process.
-        rows = record.find(kind=staff.admission_kind("unit", unit))
         for row in rows:
             if (row.parent == staff.ReportsTo(production.owner.id) and row.name != unit
                     and unit_names.stem(row.name) == unit_names.stem(unit)):
@@ -2449,7 +2465,7 @@ def checked_unit_member(production: Production, unit: str,
         if (isinstance(identity, session_staff.LiveSession)
                 and any(row.name == unit_names.name(unit)
                         and (not allow_namesakes or row.parent == staff.ReportsTo(production.owner.id))
-                        for row in record.find(kind=staff.admission_kind("unit", unit)))):
+                        for row in rows)):
             raise Refusal(f"{unit}: native session conflicts with retained staff identity")
         try:
             staff.require_available_name(unit_names.name(unit), record.all_rows)
@@ -2528,7 +2544,10 @@ def _main(argv: list[str]) -> int:
     try:
         from scripts.accounts import moves
 
-        test_role = development_roles.is_test_role(unit)
+        initial = staff.initial_snapshot()
+        production = read_production(cast(str, args.production), record=initial)
+        native = cast(str | None, args.resume) or cast(str | None, args.attach) or ""
+        test_role = development_roles.is_test_kind(_unit_admission_kind(production, unit, initial, native))
         candidate = cast(str, args.profile)
         drop_intent = cast(bool, args.drop_launch_intent)
         if not test_role and (candidate or drop_intent):
@@ -2543,17 +2562,14 @@ def _main(argv: list[str]) -> int:
             except unit_names.BadName as error:
                 raise Refusal(str(error)) from error
             with staff.slot_operation(claim, unit):
-                production = read_production(cast(str, args.production), record=staff.initial_snapshot())
                 path = unit_intent_path(production, unit)
                 if isinstance(read_pilot_approval(path), ConfirmedPilotPublication):
                     raise Refusal(f"{unit}: cannot drop a launch intent with a confirmed pilot publication")
                 path.unlink(missing_ok=True)
             print(f"{unit}: launch intent cleared")
             return 0
-        initial = staff.initial_snapshot()
         snapshot = None
         if test_role:
-            production = read_production(cast(str, args.production), record=initial)
             pilot_retry = not isinstance(read_pilot_approval(unit_intent_path(production, unit)), NoPilotLaunch)
             if not pilot_retry:
                 snapshot = unit_profile_snapshot()
@@ -2573,9 +2589,8 @@ def _main(argv: list[str]) -> int:
                                staff.authority_snapshot() if named_launch else staff.initial_snapshot())
             request = (launch_request(args, record=identity_record, allow_namesakes=True) if named_launch else
                        launch_request(args, record=identity_record))
-            if isinstance(request.session, ResumedSession):
-                if (owner := identity_record.by_current_session(request.session.session_id)) is not None:
-                    test_role = development_roles.is_test_kind(owner.kind)
+            test_role = development_roles.is_test_kind(
+                _unit_admission_kind(request.production, request.unit_id, identity_record, native))
             explicit_autocompact = cast(str, args.autocompact)
             if (explicit_autocompact and isinstance(request.session, ResumedSession)
                     and isinstance(request.session.handoff, ResumeStoppedSession)

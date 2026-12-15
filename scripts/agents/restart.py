@@ -1606,7 +1606,7 @@ def producer_launch(row: staff.StaffRow, *, configuration: models_registry.Launc
                     ) -> tuple[Literal["claude", "codex"], dict[str, str], list[str]]:
     """Resume the producer's current conversation with its configured settings."""
     configuration = models_registry.launch_snapshot() if configuration is None else configuration
-    settings = models_registry.producer_launch_settings(name=row.name, configuration=configuration)
+    settings = models_registry.producer_launch_settings(name=row.name, staff_id=row.id, kind=row.kind, configuration=configuration)
     if settings.kind == "codex":
         command = member_launch.codex_command(operation="resume", identity=row.current_session, settings=settings)
         return settings.kind, command.environment, command.arguments
@@ -1623,7 +1623,7 @@ def producer_resume(row: staff.StaffRow, entry: pane_record.PaneLaunch, *,
                     ) -> tuple[Literal["claude", "codex"], dict[str, str], list[str]]:
     """Keep saved launch options with the producer's current model settings; a Claude producer runs with Remote Control."""
     configuration = models_registry.launch_snapshot() if configuration is None else configuration
-    settings = models_registry.producer_launch_settings(name=row.name, configuration=configuration)
+    settings = models_registry.producer_launch_settings(name=row.name, staff_id=row.id, kind=row.kind, configuration=configuration)
     if settings.kind == "claude":
         entry = entry.copy()
         entry["remote_control"] = True
@@ -2106,8 +2106,8 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
             opening = opening.for_backend(kind)
         expectation = None
         if base_kind(row.kind) == "producer":
-            if configuration is not None and models_registry.producer_profile_is_bound(row.name, configuration):
-                profile = models_registry.producer_launch_settings(name=row.name, configuration=configuration)
+            if configuration is not None and models_registry.producer_profile_is_bound(row.name, configuration, kind=row.kind):
+                profile = models_registry.producer_launch_settings(name=row.name, staff_id=row.id, kind=row.kind, configuration=configuration)
                 expectation = pane_record.producer_launch_request(
                     row, row.current_session, Path(folder), selected_home, profile, configuration)
             else:

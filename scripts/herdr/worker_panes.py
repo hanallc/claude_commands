@@ -1760,7 +1760,7 @@ def launch_policy(role: WorkerRole, family: Literal["claude", "codex", "assigned
     configuration = models_registry.launch_snapshot() if configuration is None else configuration
     if member is not None and registry_rows.approved_role_form(configuration.text) and not role.startswith("astra-"):
         settings = models_registry.resolve_profile(
-            "worker", member.name, "", member.id, role, configuration, requested_family=family).settings
+            "worker", member.name, "", member.id, role, configuration, kind=member.kind, requested_family=family).settings
     else:
         settings = role_launch_settings(role, family, configuration)
     sandbox = READ_ONLY_SANDBOX if role in REVIEW_ROLES else WORKER_SANDBOX
@@ -1816,7 +1816,7 @@ def bind_worker_launch(record: staff.StaffSnapshot, owner: staff.StaffRow, name:
             return BaseWorkerLaunch.LEGACY
         row = worker_admission.find_worker(record, owner.id, name.value)
         if row is not None:
-            settings = models_registry.resolve_profile(role, row.name, owner.name, row.id, "", configuration).settings
+            settings = models_registry.resolve_profile(role, row.name, owner.name, row.id, "", configuration, kind=row.kind).settings
         else:
             settings = role_launch_settings(role, "assigned", configuration)
         if model_override is not None:
@@ -2943,7 +2943,7 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
     environment.update(role_environment)
     if berth_session:
         environment[phase_reservation.SESSION_ENVIRONMENT] = berth_session
-        if ((is_test_kind(row.kind) if row is not None else is_test_role(name.value))
+        if (is_test_kind(kind)
                 and phase_reservation.retained_phase_environment(owner).get("UNIT_RUN_DIR") == str(allowed.run)):
             environment[BOUND_PHASE_ENVIRONMENT] = "1"
     else:
