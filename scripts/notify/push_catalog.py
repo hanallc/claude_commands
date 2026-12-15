@@ -321,13 +321,15 @@ NEEDS_GO_TEXT = "session.needs_go"
 NEEDS_GO_ASK = ('~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py ask "L{item}"'
                 + ' --kind go --target "<staff id>" --what "<change>" --why "<reason>"')
 ENTRIES = (
-    PushText("accounts.login_sitting", "accounts", "note", "Claude logins will expire", NoActionNeeded(),
-        "You asked for early login reminders.\nWithout renewal, Claude work stops at these login end dates:\n{accounts}\nFor each account:\n"
+    PushText("accounts.login_sitting", "accounts", "note", "Your Claude work stops if logins expire", NoActionNeeded(),
+        "You asked for early login reminders. Renew these logins to keep your Claude work running on natedev.\n\n"
+        + "Claude login end dates in your time zone\n{accounts}\n\n"
+        + "For each account, use the browser on natedev for steps 1 and 2.\n"
         + "1. Sign out of claude.ai in the browser.\n2. Sign in as that account.\n"
         + "3. On natedev, run /login in a Claude session on that account.",
-        (PushExample("weekly", {"accounts": "claude1: Fri 12-11\nclaude2: Sat 12-12\nclaude3: Sun 12-13\n"
-            + "claude4: Mon 12-14\nclaude5: Tue 12-15"}),
-         PushExample("safety", {"accounts": "claude4: Mon 12-14"})),
+        (PushExample("weekly", {"accounts": "claude1: Fri 12-25\nclaude2: Sat 12-26\nclaude3: Sun 12-27\n"
+            + "claude4: Mon 12-28\nclaude5: Tue 12-29"}),
+         PushExample("safety", {"accounts": "claude4: Fri 12-18"})),
         purpose="The weekly sitting or safety margin requires a preventive Claude login.", header=False),
     PushText("aws.snapshot_failed", "buildlog", "note", "AWS refused {read_summary}",
         ActionTemplate("Do the step under For you on the console."),

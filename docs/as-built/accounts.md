@@ -226,6 +226,7 @@ The key uses the push kind and the machine, account, and end date for each entry
 A retry of the same batch uses the same key. Silence retains different batches under different keys.
 The timer checks saved observations even if a date read fails.
 It retires a batch when the saved end differs for every date in it.
+It tries to retire an old Mac-only batch on the first pass.
 It uses `send.py retire` with the batch key and the same sender as the push.
 It removes the batch after successful retirement. A failed retirement keeps the batch for the next pass.
 It keeps a batch with a current or unknown date.
