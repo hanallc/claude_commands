@@ -1590,8 +1590,9 @@ def requested_source(source: Path, policy: SourcePolicy, merge: MergePolicy, *,
             use = (command_use if isinstance(command_use, build_folders.AllocateCommandFolder)
                    else build_folders.AllocatePreparedFolder(preparing))
             # The snapshot is a full checkout, so it goes in the build root, not in the session temporary folder.
+            # A removal service deletes the snapshot after the run, so a stop of the run slice cannot leave a stage.
             folder = lifetime.enter_context(build_folders.tool_folder("copies-source", build_folders.build_root(),
-                                                                      command_use=use))
+                                                                      command_use=use, detached_removal=True))
             _ = claims.enter_context(snapshot_inputs(source, policy, movable=release is not None))
             tree = folder / "source"
             # Keep the prefix through preparation so each Git command can use the same hold.

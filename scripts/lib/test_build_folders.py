@@ -6699,6 +6699,55 @@ os._exit(0)
             _ = (path / "output").write_text("x")
         self.assertEqual(sorted(entry.name for entry in self.root.iterdir()), [])
 
+    def detached_tool_folder(self, systemd_run: Callable[[list[str]], subprocess.CompletedProcess[str]]) -> Path:
+        original = subprocess.run
+
+        def run(argv: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if argv[0] == "systemd-run":
+                return systemd_run(argv)
+            return cast(subprocess.CompletedProcess[str], original(argv, **options))  # pyright: ignore[reportArgumentType, reportCallIssue]
+
+        with (mock.patch.object(folders, "active_test_run_folder", return_value=None),
+              mock.patch.object(subprocess, "run", side_effect=run)):
+            with folders.tool_folder("copies-source", detached_removal=True) as path:
+                _ = (path / "output").write_text("x")
+        return path
+
+    def test_a_detached_removal_keeps_one_stage_for_the_removal_service(self) -> None:
+        calls: list[list[str]] = []
+
+        def started(argv: list[str]) -> subprocess.CompletedProcess[str]:
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0)
+
+        path = self.detached_tool_folder(started)
+        self.assertFalse(path.exists())
+        (stage,) = [entry for entry in self.root.iterdir() if entry.name.startswith(".removing-") and entry.is_dir()]
+        self.assertEqual((stage / "output").read_text(), "x")
+        info = stage.stat()
+        (call,) = calls
+        self.assertEqual(call[:5], ["systemd-run", "--user", "--collect", "--no-block", "--quiet"])
+        command = call[call.index("--") + 1:]
+        self.assertEqual(command[3:], ["remove-stage", str(path), stage.name, str(info.st_dev), str(info.st_ino)])
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(folders.main([*command[3:-1], str(info.st_ino + 1)]), 1)
+        self.assertIn(f"kept {stage}", errors.getvalue())
+        self.assertTrue(stage.is_dir())
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(folders.main(command[3:]), 0)
+        self.assertEqual(output.getvalue(), f"removed {stage}\n")
+        self.assertEqual(sorted(entry.name for entry in self.root.iterdir()), [])
+
+    def test_a_detached_removal_whose_service_does_not_start_removes_the_stage_here(self) -> None:
+        def refused(_argv: list[str]) -> subprocess.CompletedProcess[str]:
+            raise OSError("no user manager")
+
+        with redirect_stderr(io.StringIO()) as errors:
+            path = self.detached_tool_folder(refused)
+        self.assertIn("did not start (no user manager); removing it here", errors.getvalue())
+        self.assertFalse(path.exists())
+        self.assertEqual(sorted(entry.name for entry in self.root.iterdir()), [])
+
     def test_a_second_run_at_once_gets_a_number_and_the_name_is_free_again_after(self) -> None:
         with folders.tool_folder("verify") as first, folders.tool_folder("verify") as second:
             with folders.tool_folder("verify") as third:
