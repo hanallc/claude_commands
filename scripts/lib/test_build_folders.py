@@ -43,6 +43,7 @@ from scripts.lib.build_copies_test_support import fixture_live_build_root, write
 from scripts.lib.boot_identity import boot_identity
 from scripts.lib.process_start import Started, process_start
 from scripts.lint.memory_test_support import ADMISSION_CONFIG_FIXTURE, FixtureConfigValues, config_environment, write_config_fixture
+from scripts.lint.memory_test_support import private_folder_model
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS, LauncherHangGuard
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.production import staff
@@ -5470,6 +5471,8 @@ assert not loaded, loaded
                     private = os.fsencode(copied.resolve() / "build")
                     expected = expected.replace(b"roots.build=~/build", b"roots.build=" + private)
                     expected = expected.replace(b"roots.build.natedev=/build", b"roots.build.natedev=" + private)
+                if source.name == "folder_model.conf":
+                    expected = private_folder_model(expected.decode()).encode()
                 self.assertEqual((config.parent / source.name).read_bytes(), expected)
         _ = write_config_fixture(config, "prefixes.admit-test=admit-test-\nroots.system=/tmp\n")
         original = config.read_text()

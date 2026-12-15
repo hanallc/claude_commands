@@ -149,6 +149,8 @@ class ConfigFixtureTests(unittest.TestCase):
                             self.assertEqual(actual, reference.read_text(encoding="utf-8"))
                         self.assertEqual(second_text.replace(str(second.resolve()), str(first.resolve())), first_text)
                     else:
+                        if name == "folder_model.conf":
+                            expected = memory_test_support.private_folder_model(expected)
                         self.assertEqual(first_text, expected)
                         self.assertEqual(second_text, first_text)
 
