@@ -1110,6 +1110,7 @@ gpt-test=medium,high
                         allowed = worker_admission.WorkerStartAllowed(turn.name, self.row.id, turn.run,
                                                                       worker_admission.NewWorkerSlot())
                         with (patch.object(subprocess, "Popen", side_effect=run_accounts_child),
+                              staff.supplied_snapshot(staff.StaffSnapshot((self.row,))),
                               patch.object(worker_admission, "admit", return_value=allowed),
                               patch.object(worker_admission, "switch_worker", side_effect=start_worker),
                               patch.object(worker_admission, "assignment_id"),
@@ -1403,11 +1404,17 @@ gpt-test=medium,high
         routes = role_map.RoleMap({"units": "claude2"}, "")
         intent = member_launch.UnitLaunchIntent("intent", parent, "unused", "", self.unit, "enrollment",
             note_file.NumberedAccountLabel("claude", 2), self.home, profile, "unit@example.invalid")
-        cases: tuple[tuple[staff.Kind, str, bool], ...] = (
-            ("unit", "i1716-live", False), ("test_unit", "test-unit", True), ("unit", "i1716-new", True))
-        for kind, name, test in cases:
-            member = replace(self.row, kind=kind, name=name, parent=staff.ReportsTo(parent))
-            record = staff.StaffSnapshot(() if name == "i1716-new" else (member,))
+        cases: tuple[tuple[str, staff.Kind, staff.Kind | None, bool], ...] = (
+            ("i1716-live", "showrunner", "unit", False),
+            ("test-unit", "test_showrunner", "test_unit", True),
+            ("new-unit", "test_showrunner", None, True),
+            ("i1716-new", "showrunner", None, False),
+        )
+        for name, parent_kind, kind, test in cases:
+            owner = staff.StaffRow(parent, parent_kind, "parent", staff.STAFF_ROOT, current_session=parent)
+            members = () if kind is None else (
+                replace(self.row, kind=kind, name=name, parent=staff.ReportsTo(parent)),)
+            record = staff.StaffSnapshot((owner, *members))
             with (self.subTest(name=name),
                   patch.object(accounts, "read_authoritative_role_map", return_value=routes),
                   patch.object(accounts, "profile_preview_account", return_value=intent.account) as select,

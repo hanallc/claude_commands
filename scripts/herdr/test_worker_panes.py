@@ -707,7 +707,7 @@ class WorkerPaneTests(StaffTestCase):
             pin = note_file.NumberedAccountLabel("codex", 9 if test else 2)
             with (self.subTest(name=name), patch.object(moves, "member_pin", return_value=pin) as read,
                   patch.object(moves, "test_member_account") as unbound):
-                launch = worker_panes._configured_worker_profile(worker, settings, name=name)  # pyright: ignore[reportPrivateUsage]
+                launch = worker_panes._configured_worker_profile(worker, settings)  # pyright: ignore[reportPrivateUsage]
                 self.assertEqual(launch.account, pin)
                 read.assert_called_once_with(identity, "workers", test_pin=test)
                 unbound.assert_not_called()
@@ -748,7 +748,7 @@ class WorkerPaneTests(StaffTestCase):
         self.use_test_parent()
         _ = write_registry(self.root / "conf/models.conf", {"roles": {"worker.implement.model": "codex:gpt-test:high"}}, update=True)
         configuration = models_registry.launch_snapshot()
-        name = staff.WorkerName.parse("i1716-fixture-new-worker")
+        name = staff.WorkerName.parse("fixture-new-worker")
         groups = checked_groups_file(self.root / "groups.json")
         with (patch.object(role_map, "groups_file", return_value=groups),
               patch.object(role_map, "is_role_map_host", return_value=True),
@@ -757,10 +757,15 @@ class WorkerPaneTests(StaffTestCase):
             assert isinstance(refused, worker_panes.StartRefused), refused
             self.assertIn("missing codex test account", refused.detail)
             self.assertEqual(self.world.launches, [])
-            _ = groups.write_text('{"test":{"codex":"codex9"}}')
+            _ = groups.write_text('{"workers":"codex2","test":{"codex":"codex1"}}')
             binding = worker_panes.bind_worker_launch(staff.snapshot(), self.parent, name, "impl", configuration=configuration)
-        assert isinstance(binding, worker_panes.WorkerLaunchBinding), binding
-        self.assertEqual(binding.configured.account.label, "codex9")
+            assert isinstance(binding, worker_panes.WorkerLaunchBinding), binding
+            self.assertEqual(binding.configured.account.label, "codex1")
+            result = worker_panes.start_or_resume(self.parent.id, name, "impl")
+        assert isinstance(result, worker_panes.OpenWorker), result
+        self.assertEqual(result.row.kind, "test_worker")
+        self.assertEqual(len(self.world.requests), 1)
+        self.assertEqual(self.world.requests[0][2]["CODEX_HOME"], str(Path.home() / ".codex1"))
 
     def observation(self, row: staff.StaffRow) -> worker_panes.WorkerPane:
         return next(item for item in worker_panes.observe(self.parent.id, staff.snapshot()) if item.row.id == row.id)

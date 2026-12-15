@@ -1372,6 +1372,7 @@ class StaffRecord(StaffDesignFields, total=False):
     pending_retire: list[StaffId]
     inputs: list[str]
     retirement_cleanup: dict[StaffId, object]
+    retired_test_model_keys: list[str]
     priority_request_proofs: dict[str, PriorityRequestOutcome]
     completeness: StaffCompleteness
     publication_receipts: dict[str, list[str]]
@@ -1390,6 +1391,7 @@ class StaffSnapshot:
     running_sessions: frozenset[str] | None = field(default=None, compare=False)
     retirement_cleanup: Mapping[StaffId, RetirementCleanupReceipt] = field(
         default_factory=lambda: dict[StaffId, RetirementCleanupReceipt](), kw_only=True)
+    retired_test_model_keys: frozenset[str] = field(default=frozenset(), kw_only=True)
 
     retired_producers: tuple[StaffRow, ...] = field(default=(), kw_only=True)
     priority_request_proofs: Mapping[PriorityRequestKey, PriorityRequestOutcome] = field(
@@ -1431,6 +1433,8 @@ class StaffSnapshot:
                                      **_design_worker_fields(self.design_workers, self.sealed_design_starts)}
         if self.retirement_cleanup:
             fields["retirement_cleanup"] = _retirement_receipts_json(self.retirement_cleanup)
+        if self.retired_test_model_keys:
+            fields["retired_test_model_keys"] = sorted(self.retired_test_model_keys)
         if self.publication_receipts:
             fields["publication_receipts"] = _publication_receipts_json(self.publication_receipts)
         return json.dumps(fields, sort_keys=True)
@@ -2628,6 +2632,9 @@ def _snapshot_value(fields: dict[str, object]) -> StaffSnapshot:
         if isinstance(decoded, RetiredUnitCopyCleanup) and StaffId(identity) not in decoded.members:
             raise StaffUnreadable("invalid retired unit copy cleanup owner")
         cleanup[StaffId(identity)] = decoded
+    model_keys = fields.get("retired_test_model_keys", [])
+    if not isinstance(model_keys, list) or any(not isinstance(key, str) for key in cast(list[object], model_keys)):
+        raise StaffUnreadable("invalid retired test model keys")
     proofs = fields.get("priority_request_proofs", {})
     if not isinstance(proofs, dict):
         raise StaffUnreadable("invalid priority request proofs")
@@ -2646,6 +2653,7 @@ def _snapshot_value(fields: dict[str, object]) -> StaffSnapshot:
                          all("current_session" in item for item in cast(list[dict[str, object]], fields.get("rows", []))),
                          priority_request_proofs=priority_request_proofs,
                          retirement_cleanup=cleanup,
+                         retired_test_model_keys=frozenset(cast(list[str], model_keys)),
                          design_workers=_design_workers(fields, rows), sealed_design_starts=starts,
                          completeness=completeness,
                          publication_receipts=_decode_publication_receipts(fields.get("publication_receipts", {})))
@@ -3050,6 +3058,26 @@ def _location_paths(row: StaffRow) -> tuple[Path, ...]:
                  if isinstance(location, (LiveDoc, WrappedDoc, PresentWorktree, RemovedWorktree, SessionLaunchFolder)))
 
 
+def _retired_test_model_keys(previous: StaffSnapshot, rows: Sequence[StaffRow]) -> frozenset[str]:
+    """Keep the model keys of removed test members."""
+    from scripts.lib import registry_rows
+
+    enrolled = {row.id for row in rows}
+    test_keys: set[str] = set()
+    live_keys: set[str] = set()
+    for row in previous.all_rows:
+        role = base_kind(row.kind)
+        if row.id in enrolled or role not in ("producer", "unit"):
+            continue
+        keys = test_keys if is_test_kind(row.kind) else live_keys
+        keys.update(registry_rows.RoleKey(role, (name,), "model").encoded()
+                    for name in row.current_and_former_names)
+        if role == "unit" and (parent := previous.parent_of(row)) is not None:
+            keys.update(registry_rows.RoleKey(role, (parent_name, name), "model").encoded()
+                        for parent_name in parent.current_and_former_names for name in row.current_and_former_names)
+    return (previous.retired_test_model_keys | test_keys) - live_keys
+
+
 def _store(rows: list[StaffRow], pending: set[StaffId], previous: StaffSnapshot, *,
            before_replace: Callable[[], None] | None = None) -> None:
     from scripts.lib import atomic_file
@@ -3068,6 +3096,8 @@ def _store(rows: list[StaffRow], pending: set[StaffId], previous: StaffSnapshot,
         document["pending_retire"] = sorted(pending)
     if previous.retirement_cleanup:
         document["retirement_cleanup"] = _retirement_receipts_json(previous.retirement_cleanup)
+    if model_keys := _retired_test_model_keys(previous, rows):
+        document["retired_test_model_keys"] = sorted(model_keys)
     if previous.priority_request_proofs:
         document["priority_request_proofs"] = {key.value: outcome
                                                for key, outcome in previous.priority_request_proofs.items()}
@@ -3208,7 +3238,8 @@ def _staff_transaction(
         publication_outcome: PublicationOutcome = PublicationOutcome.COMMITTED,
         before_replace: Callable[[], None] | None = None, report_unchanged: bool = True,
         profile_operation: str = "", check_profile_fence: Callable[[], bool] | None = None,
-        publication_ready: Callable[[_Result], bool] | None = None) -> _Result:
+        publication_ready: Callable[[_Result], bool] | None = None,
+        cleared_test_model_keys: frozenset[str] = frozenset()) -> _Result:
     from scripts.lib import atomic_file
     from scripts.agents import worker_lifecycle
 
@@ -3252,6 +3283,8 @@ def _staff_transaction(
             _require_unclaimed_worktrees(proposed, original, cleanup)
             _require_unreserved_identities(proposed, cleanup)
             updated = _seal_design_start(original, seal_design_start)
+            if updated.retired_test_model_keys & cleared_test_model_keys:
+                updated = replace(updated, retired_test_model_keys=updated.retired_test_model_keys - cleared_test_model_keys)
             if path.resolve() == _default_file().resolve():
                 previous = {row.id: row for row in original.all_rows}
                 for row in proposed:
@@ -3282,6 +3315,13 @@ def _staff_transaction(
         if isinstance(error, StaffUnreadable):
             raise
         raise StaffUnreadable(f"cannot write staff record: {error}") from error
+
+
+def clear_retired_test_model_keys(keys: frozenset[str]) -> None:
+    """Clear evidence for model rows that cleanup removed."""
+    if keys:
+        _staff_transaction(lambda _rows, _pending, _cleanup, _proofs: None, report_unchanged=False,
+                           cleared_test_model_keys=keys)
 
 
 def _record_transaction(
@@ -3660,9 +3700,10 @@ _clone_start: ContextVar[NativeOwnerStart | UnprovedNativeStart | Literal["probe
     "_clone_start", default="probe")
 
 
-def admission_kind(kind: Kind, name: str) -> Kind:
-    """Choose the kind for a new name."""
-    return staff_kind(base_kind(kind), test=is_test_kind(kind) or is_test_role(name))
+def admission_kind(kind: Kind, name: str, *, parent_kind: Kind | None = None) -> Kind:
+    """Choose the kind for a new member."""
+    test = is_test_kind(parent_kind) if parent_kind is not None else is_test_kind(kind) or is_test_role(name)
+    return staff_kind(base_kind(kind), test=test)
 
 
 def _admission_member(rows: Sequence[StaffRow], kind: Kind, name: str, parent: ReportsTo | StaffRoot) -> StaffRow | None:
@@ -3681,8 +3722,13 @@ def _ensure_row(rows: list[StaffRow], kind: Kind, name: str, parent: ReportsTo |
                 expected_owner: StaffRow | None = None,
                 owner_start: NativeOwnerStart | UnprovedNativeStart | Literal["probe"] = UNPROVED_NATIVE_START,
                 recover_committed: bool = False) -> StaffRow:
+    if isinstance(parent, ReportsTo) and (owner := _row_by_id(rows, parent.id)) is not None:
+        kind = admission_kind(kind, name, parent_kind=owner.kind)
     existing = _admission_member(rows, kind, name, parent)
-    kind = existing.kind if existing is not None else admission_kind(kind, name)
+    if existing is not None:
+        kind = existing.kind
+    elif isinstance(parent, StaffRoot) and base_kind(kind) == "producer":
+        kind = admission_kind(kind, name)
     if not is_test_kind(kind):
         expected_owner = None
     if kind != "test_producer":
@@ -3963,10 +4009,9 @@ def admit_producer_clone(name: str, identity: str, clone_of: ProducerClone, fold
                          home: SessionHome) -> StaffRow:
     """Admit a producer clone in one staff write."""
     start = _clone_start.get()
-    if not is_test_role(name):
-        start = UNPROVED_NATIVE_START
-    elif start == "probe":
+    if start == "probe":
         start = _producer_start(identity)
+    session_id = native_id(identity)
 
     def edit(rows: list[StaffRow]) -> StaffRow:
         source = _row_by_id(rows, clone_of.source)
@@ -3974,14 +4019,15 @@ def admit_producer_clone(name: str, identity: str, clone_of: ProducerClone, fold
             raise StaffRefused(f"{clone_of.source}: producer clone source is unavailable")
         if any(row.name.casefold() == name.casefold() for row in rows):
             raise StaffRefused(f"{name}: another staff row has this name")
-        row = _ensure_row(rows, "producer", name, STAFF_ROOT, worktree=folder, runtime_id=identity)
-        clone = replace(row, home=home, clone_of=clone_of)
-        if isinstance(start, NativeOwnerStart):
+        if any(session_id in (row.id, row.current_session) for row in rows):
+            raise StaffRefused(f"{session_id}: runtime identity already belongs to another member")
+        clone = StaffRow(session_id, source.kind, name, STAFF_ROOT, worktree=folder,
+                         current_session=session_id, home=home, clone_of=clone_of)
+        if clone.kind == "test_producer" and isinstance(start, NativeOwnerStart):
             clone = _with_owner_receipt(clone, start.family, start.host, start.started_at)
-        rows[rows.index(row)] = clone
+        rows.append(clone)
         return clone
 
-    session_id = native_id(identity)
     command = _clone_command(name, session_id, folder, home, clone_of)
 
     def remote_write(arguments: list[str]) -> StaffRow:

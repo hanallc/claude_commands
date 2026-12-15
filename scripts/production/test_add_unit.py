@@ -311,11 +311,38 @@ class AddUnitLaunchTests(AddUnitTestCase):
             refused_drop = invoke_cli(add_unit, lambda: add_unit.main(arguments), arguments, self.env, self.checkout,
                                       production_state=True)
         self.assertEqual(refused.returncode, 2, refused.stderr)
-        self.assertIn("--profile requires a test unit", refused.stderr)
+        self.assertIn(f"The staff record classifies {pilot.name} as a live unit.", refused.stderr)
+        self.assertIn(f"--production {pilot.parent.name} {pilot.name} --standby --account codex2.", refused.stderr)
+        self.assertNotIn("--profile", refused.stderr)
         clear.assert_not_called()
         self.assertEqual(refused_drop.returncode, 2, refused_drop.stderr)
-        self.assertIn("--drop-launch-intent requires a test unit", refused_drop.stderr)
+        self.assertIn(f"The staff record classifies {pilot.name} as a live unit.", refused_drop.stderr)
+        self.assertIn("Substitute a test unit name for TEST_UNIT", refused_drop.stderr)
+        self.assertIn(f"--production {pilot.parent.name} TEST_UNIT --drop-launch-intent.", refused_drop.stderr)
         drop.assert_not_called()
+
+    def test_live_production_profile_and_drop_refusals_give_retry_commands(self) -> None:
+        name = "i1716-live-fixture"
+        launch_args = ["--production", self.production_name, name, "--standby", "--profile=claude:opus:high"]
+        drop_args = ["--production", self.production_name, name, "--drop-launch-intent"]
+        launch = invoke_cli(add_unit, lambda: add_unit.main(launch_args), launch_args, self.env, self.checkout,
+                            production_state=True)
+        drop = invoke_cli(add_unit, lambda: add_unit.main(drop_args), drop_args, self.env, self.checkout,
+                          production_state=True)
+
+        for result in (launch, drop):
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn(f"The production {self.production_name} is live.", result.stderr)
+        self.assertIn(f"--production {self.production_name} {name} --standby.", launch.stderr)
+        self.assertNotIn("--profile", launch.stderr)
+        self.assertIn("--production TEST_PRODUCTION TEST_UNIT --drop-launch-intent.", drop.stderr)
+        self.assertEqual(self.herdr_calls(), [])
+
+    def test_retry_without_profile_keeps_the_other_arguments(self) -> None:
+        retry = add_unit._retry_without_profile([
+            "--profile=claude:opus:high", "--prof", "codex:astra:xhigh", "--brief", "Use the saved plan", "--", "unit",
+        ])
+        self.assertEqual(shlex.split(retry)[2:], ["--brief", "Use the saved plan", "--", "unit"])
 
     def test_new_test_unit_selects_the_test_account_before_pilot_validation(self) -> None:
         pilot = prepare_pilot_launch(self)
@@ -348,8 +375,14 @@ class AddUnitLaunchTests(AddUnitTestCase):
         before = self.repository_state(), self.staff.staff_file.read_bytes(), pilot.registry.read_bytes()
         with patch.dict(os.environ, self.env):
             production = read_production(pilot.parent.name)
+        arguments = ["--production", "build-followups", "fixture-control", "--standby", "--profile", PILOT_PROFILE]
+        refused = invoke_cli(add_unit, lambda: add_unit.main(arguments), arguments, self.env, self.checkout,
+                             production_state=True)
+        self.assertEqual(refused.returncode, 2, refused.stdout)
+        self.assertIn("The production build-followups is live.", refused.stderr)
+        self.assertIn("--production build-followups fixture-control --standby.", refused.stderr)
+        self.assertEqual((self.repository_state(), self.staff.staff_file.read_bytes(), pilot.registry.read_bytes()), before)
         for name, profile, flags, problem in (
-            ("fixture-control", PILOT_PROFILE, (), "requires a test unit"),
             (pilot.name, "codex:astra", (), "<family>:<model>:<effort>"),
             (pilot.name, PILOT_PROFILE, ("--model", "opus"), "--model requires --resume"),
             (occupied, PILOT_PROFILE, (), "requires a new unit"),

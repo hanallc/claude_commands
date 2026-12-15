@@ -23,6 +23,7 @@ from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.test_models_registry import registry_text, write_registry
 from scripts.agents import inventory, member_launch, pane_record
 from scripts.accounts import accounts, role_map, worker_names
+from scripts.accounts.test_role_map import set_fixture_test_route
 from scripts.herdr import herdr, pane_launch
 from scripts.lint.memory_test_support import write_main_checkout_fixture
 from scripts.message import sessions
@@ -289,6 +290,28 @@ class AddUnitAccountsTests(AddUnitTestCase):
         self.assertEqual(self.pane_environment()["CLAUDE_CONFIG_DIR"], str(Path(self.env["HOME"]) / ".claude2"))
         self.assertEqual(self.pane_environment()["CLAUDE_CODE_REMOTE_MEMORY_DIR"], str(Path(self.env["HOME"]) / ".claude"))
 
+    def test_new_claude_test_merge_starts_on_the_test_account(self) -> None:
+        self.check_new_claude_test_unit_account("merge")
+
+    def test_new_claude_test_director_starts_on_the_test_account(self) -> None:
+        self.check_new_claude_test_unit_account("direct")
+
+    def test_new_claude_test_style_starts_on_the_test_account(self) -> None:
+        self.check_new_claude_test_unit_account("style")
+
+    def check_new_claude_test_unit_account(self, unit_type: staff.UnitType) -> None:
+        test_home = self.prepare_unit_account("claude3")
+        _ = self.select_unit_account("claude2")
+        set_fixture_test_route(Path(self.env["HOME"]), claude="claude3")
+        self.use_test_production()
+        name = f"launch-{unit_type}"
+        _ = self.successful(name, "--unit-type", unit_type, "--standby", "--code-mode")
+        self.assertEqual(self.pane_environment()["CLAUDE_CONFIG_DIR"], str(test_home))
+        with patch.dict(os.environ, self.env):
+            row = staff.initial_snapshot().by_current_session(self.env["FAKE_CLAUDE_SESSION_ID"])
+        assert row is not None
+        self.assertEqual((row.name, row.kind, row.unit_type), (name, "test_unit", staff.UnitDetails(unit_type)))
+
     def test_new_named_unit_passes_selected_account_variables(self) -> None:
         self.write_agent_config()
         _ = write_registry(self.agent_config, {"roles": {"unit.compact_window": "250k"}}, update=True)
@@ -506,7 +529,9 @@ class AddUnitAccountsTests(AddUnitTestCase):
             refused = invoke_cli(add_unit, lambda: add_unit.main(arguments), arguments, self.env, self.checkout,
                                  production_state=True)
             self.assertEqual(refused.returncode, 2, refused.stderr)
-            self.assertIn("--profile requires a test unit name", refused.stderr)
+            self.assertIn(f"The production {self.production_name} is live.", refused.stderr)
+            self.assertIn("--account claude1.", refused.stderr)
+            self.assertNotIn("--profile", refused.stderr)
             self.assertEqual(self.herdr_calls(), [])
             self.assertEqual(self.agent_config.read_bytes(), before)
             _ = self.successful(*flags)
@@ -605,20 +630,25 @@ class AddUnitAccountsTests(AddUnitTestCase):
 
     def test_named_codex_unit_reuses_its_pending_account_after_authority_returns(self) -> None:
         self.use_test_production()
-        name = "i1716-00e4a339-5-codex-director"
+        for unit_type in ("merge", "direct", "style"):
+            with self.subTest(unit_type=unit_type):
+                self.check_named_codex_unit_account(unit_type)
+
+    def check_named_codex_unit_account(self, unit_type: staff.UnitType) -> None:
+        name = f"i1716-00e4a339-5-codex-{unit_type}"
         identity = fixture_runtime_id(name)
         _ = write_registry(self.agent_config, {
             "roles": {"unit.model": "claude:opus:high", f"unit.{name}.model": "codex:gpt-test:high"},
         })
         home = Path(self.env["HOME"])
         codex = home / ".codex2"
-        codex.mkdir()
+        codex.mkdir(exist_ok=True)
         write_codex_auth(codex, "pilot@example.invalid")
         _ = (Path(self.env["AGENT_NOTES_DIR"]) / "codex2.md").write_text(
             "---\nlogin: pilot@example.invalid\nsessions: 1\n---\n")
         workers = worker_names.migrated_accounts_state(home).file
         workers.parent.mkdir(parents=True, exist_ok=True)
-        _ = workers.write_text('{"workers":"codex2"}')
+        _ = workers.write_text('{"workers":"codex1"}')
         write_test_codex_route(workers, "codex2")
         attempts: list[list[str]] = []
         prompts: list[bool] = []
@@ -677,7 +707,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
         def arguments(_pid: int) -> list[str]:
             return native_arguments
 
-        command = (name, "--standby")
+        command = (name, "--standby", "--unit-type", unit_type)
         with patch.dict(os.environ, self.env):
             production = read_production(self.production_name)
         intent_file = add_unit.unit_intent_path(production, name)
@@ -745,6 +775,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
         assert owner is not None
         self.assertEqual(owner.id, first_owner.id)
         self.assertEqual((owner.name, owner.home), (name, staff.SessionHome(codex)))
+        self.assertEqual((owner.kind, owner.unit_type), ("test_unit", staff.UnitDetails(unit_type)))
         self.assertEqual(owner.ownership, staff.RecordedOwnership(1, "codex", "natedev"))
 
     def test_missing_claude_director_set_returns_resolver_error_before_change(self) -> None:
