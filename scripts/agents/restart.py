@@ -2820,10 +2820,12 @@ def _restart_one(reference: str, why: str) -> str:
     from scripts.herdr import worker_panes
 
     member = staff.native_id(reference)
-    settings = conf.read("shutdown")
-    record_wait = settings.number("restart_record_lock_seconds")
-    deadline = time.monotonic() + (settings.number("start_seconds") + settings.whole("stop_grace_seconds")
-                                  + settings.whole("kill_grace_seconds") + record_wait)
+    shutdown_settings = conf.read("shutdown")
+    record_wait = shutdown_settings.number("restart_record_lock_seconds")
+    deadline = time.monotonic() + (
+        shutdown_settings.number("start_seconds") + shutdown_settings.whole("stop_grace_seconds")
+        + shutdown_settings.whole("kill_grace_seconds") + record_wait
+    )
     with (operation_deadline.within(deadline), herdr.reboot_lock(), ExitStack() as locks,
           shutdown_record.active_operation(record_lock_seconds=record_wait) as operation):
         record = staff.initial_snapshot()
