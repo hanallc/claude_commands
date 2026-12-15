@@ -700,10 +700,27 @@ def _named_profile_member(key: registry_rows.RoleKey, record: staff.StaffSnapsho
     return matches[0] if len(matches) == 1 else None
 
 
-def _test_profile_keys(keys: Sequence[str], record: staff.StaffSnapshot) -> tuple[str, ...]:
-    return tuple(key for key in keys
-                 if (row := _named_profile_member(registry_rows.parse_role_key(key), record)) is not None
-                 and is_test_kind(row.kind))
+def _unowned_test_unit_address(key: registry_rows.RoleKey, record: staff.StaffSnapshot) -> bool:
+    if key.role != "unit" or len(key.components) != 2 or key.components[0].startswith(TEST_UNIT_PROFILE_SCOPE):
+        return False
+    parent_name, name = key.components
+    units = tuple(row for row in record.all_rows if base_kind(row.kind) == "unit" and row.name == name)
+    if any((parent := record.parent_of(row)) is not None and parent.name == parent_name for row in units):
+        return False
+    return any(row.kind == "test_unit" for row in units) or any(
+        row.name == parent_name and row.kind in ("test_showrunner", "test_unit") for row in record.rows)
+
+
+def _test_profile_keys(keys: Sequence[str], record: staff.StaffSnapshot, *,
+                       include_unowned: bool = False) -> tuple[str, ...]:
+    selected: list[str] = []
+    for key in keys:
+        address = registry_rows.parse_role_key(key)
+        row = _named_profile_member(address, record)
+        if (row is not None and is_test_kind(row.kind)
+                or row is None and include_unowned and _unowned_test_unit_address(address, record)):
+            selected.append(key)
+    return tuple(selected)
 
 
 def _profile_staff_snapshot() -> staff.StaffSnapshot:
@@ -762,6 +779,10 @@ def resolve_profile_owner(role: str, selector: str,
             parent_name, _, name = selector.rpartition("/")
             matches = [row for row in candidates if row.name == name
                        and (parent := record.parent_of(row)) is not None and parent.name == parent_name]
+            if not matches and parent_name and name:
+                address = registry_rows.RoleKey("unit", (parent_name, name), "model")
+                if _unowned_test_unit_address(address, record):
+                    _require_available_profile((address.encoded(),), test_member=True)
         else:
             matches = [row for row in candidates if row.name == selector]
         if len(matches) > 1:
@@ -3269,7 +3290,7 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
     if named_keys:
         from scripts.production import staff
 
-        profile_keys = _test_profile_keys(named_keys, _profile_staff_snapshot())
+        profile_keys = _test_profile_keys(named_keys, _profile_staff_snapshot(), include_unowned=True)
         if profile_keys:
             _require_available_profile(profile_keys, test_member=True, operation=profile_operation)
         if profile_keys and staff.is_owner():
