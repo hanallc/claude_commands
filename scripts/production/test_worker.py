@@ -6346,6 +6346,25 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual(progress_history.pass_for_finalization(self.run_dir, instance)["status"], "active")
         self.assertEqual(staff.by_id(row.id), row)
 
+    def test_end_keeps_a_pass_whose_transcript_turns_cannot_be_read(self) -> None:
+        # List 2830: a torn tail is most likely in a live turn, so an unreadable transcript is no proof of an ended turn.
+        self.agent.without_done = True
+        self.agent.final = ""
+        self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        pane, _ = self.agent.submitted[-1]
+        row = self.agent.row(pane)
+        instance = str(worker_panes.worker_pass(row, self.run_dir)["instance_id"])
+        self.agent.append_codex_record(pane, {"timestamp": datetime.now(timezone.utc).isoformat(), "type": "event_msg",
+                                              "payload": {"type": "task_complete", "last_agent_message": None}})
+        self.fixture.world.locations[pane]["agent_status"] = "idle"
+        # The torn tail comes after the receipt read, while the worker writes.
+        with patch.object(worker_panes, "transcript_turn_events", return_value=None):
+            code, _, errors = self.command("end", row.name)
+        self.assertEqual((code, errors), (worker.ExitCode.KEPT,
+            f"{row.name}: the worker transcript cannot be read; run end again after the turn ends\n"))
+        self.assertEqual(progress_history.pass_for_finalization(self.run_dir, instance)["status"], "active")
+        self.assertEqual(staff.by_id(row.id), row)
+
     def test_end_stops_a_pass_whose_turn_left_no_reply(self) -> None:
         self.assert_end_saves_what_an_ended_turn_left(None, worker.NO_TURN_REPLY)
 
