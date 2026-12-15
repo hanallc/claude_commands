@@ -2136,6 +2136,9 @@ A step with no other place keeps its wait on the closed lane.
 `lanes.natedev.hana` permits one Hana Verify run at a time on natedev.
 `lanes.natedev.cargo-liner` permits one cargo-liner Verify run at a time on natedev.
 A run limit holds only candidates on that machine.
+A wait for the run limit, the GPU test slot, or a busy Cargo folder names each holder as session and step (List 2862).
+`RunLimitWait.holders`, `GpuSlotWait.holders` and `CargoFolderWait.holders` carry the names, for example `1 of 1 hana runs on natedev (p45-merge nextest)`.
+A run with no recorded session shows as `run <pid>`. The names are not part of the wait's identity, so two waits with the same counts are equal.
 A follower can start on the Mac while a natedev-only head waits for a run limit, Cargo folder, build space, or memory.
 The head keeps its place for natedev.
 A local run limit lets the head check its other candidates while the local token check or reading is pending.

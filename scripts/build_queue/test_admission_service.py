@@ -11014,7 +11014,7 @@ class RoomAndSlotTests(unittest.TestCase):
             waiting, = peer.replies()
             assert isinstance(waiting, wire.PlacementWait), waiting
             assert isinstance(waiting.wait, wire.Wait), waiting.wait
-            self.assertEqual(waiting.wait.text, placement.CARGO_FOLDER_WAIT_REASON)
+            self.assertEqual(waiting.wait.text, placement.CARGO_FOLDER_WAIT_REASON + ": fixture nextest")
             self.assertEqual(fixture.server.reservations[direct.episode].cargo_folder, placement.CargoFolder(folder))
 
             fixture.release(granted)
