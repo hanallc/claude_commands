@@ -636,6 +636,21 @@ A row of another reason has no kind and stays: `kept <path>: the reason '<reason
 
 ## Cleanup of places outside the model
 
+### The folder model and the outside sweep
+
+`config/folder_model.conf` names the known top entries of each area: `areas.home`, `areas.root` and `areas.build`, with a host suffix.
+`none` means that the area is not read. The other hosts and the Mac read no area yet.
+The model folders are not in the file. `outside_sweep.model_names` adds the roots of `build_folders.conf`, the main checkouts, the repository folders, the protected build folders and the tool folders.
+A lease or lock file goes with its folder. Each path of `disks.conf` `cleanup.dead` is a row too. A dead pattern with `**` is not walked, and its line says so.
+On natedev the full sweep (`scripts/lint/outside_sweep.py`) checks each entry outside the model:
+1. No process of this user uses a path in it.
+2. No process holds its lock file.
+3. Nothing in it changed within `folders.unused_days`.
+4. Each Git repository in it has no work that is not on a remote.
+An entry that passes is a manual list row: `kept for a manual removal list: <path> (sweep, outside the folder model)`. Each other entry prints `kept <path>: outside the folder model; <reason>`.
+`, NEW` marks an entry that the last sweep did not report (`outside-seen.txt` in the sweep state folder).
+The rows are of kind `outside`. The kind has no removal step, so `sweep.py approve outside` refuses. `OutsideProofTests` proves both modes in bubblewrap.
+
 Run `~/.claude/scripts/lib/py ~/.claude/scripts/disks/cleanup_old_folders.py` to list old places outside the model.
 On natedev, Nate runs the list by hand with sudo first.
 

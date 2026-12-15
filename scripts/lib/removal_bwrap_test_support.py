@@ -155,7 +155,14 @@ class RemovalSandbox:
             {"id": unit, "parent": showrunner, "kind": "unit", "name": "unit", "unit_type": "direct"},
         ]}))
         _ = self.outside.write_text("outside the removal fixture\n")
+        # The proofs read no area outside the model unless a test names one (scripts/lint/outside_sweep.py).
+        self.set_areas()
         self.approve(*removal_approval.RemovalKind)
+
+    def set_areas(self, *, home: str = "", root: str = "", build: str = "") -> None:
+        """Write the folder model of the sandbox. An empty area is none: it is not read."""
+        _ = self.host_path(self.home / "config/folder_model.conf").write_text(
+            f"areas.home={home or 'none'}\nareas.root={root or 'none'}\nareas.build={build or 'none'}\n")
 
     def approve(self, *kinds: removal_approval.RemovalKind) -> None:
         """Write the sandbox approval record of each kind. In a user namespace the sweep trusts its own user."""

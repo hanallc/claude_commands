@@ -5708,7 +5708,7 @@ BUILD_OUTPUT_REASONS = frozenset({
 
 def row_kind(row: removal_guard.ListedEntry) -> removal_approval.RemovalKind | None:
     """The removal kind of one removal list row, as nate approves it. A reason of no kind gives None and stays."""
-    from scripts.lint import session_sweep
+    from scripts.lint import outside_sweep, session_sweep
 
     kinds = removal_approval.RemovalKind
     if sys.platform == "darwin":
@@ -5717,6 +5717,8 @@ def row_kind(row: removal_guard.ListedEntry) -> removal_approval.RemovalKind | N
         return kinds.SESSION
     if row.reason == FINISHED_WORKTREE_REASON:
         return kinds.FINISHED_WORKTREE
+    if row.reason == outside_sweep.OUTSIDE_REASON:
+        return kinds.OUTSIDE
     if row.reason == target_leftovers.Kind.OLD_UNIT.value:
         return kinds.OLD_UNIT
     # A numbered copy name is a decimal number; a worktree short name has another character.
@@ -5762,8 +5764,6 @@ def parse_kind(command: str, argv: list[str]) -> removal_approval.RemovalKind | 
 
 def first_run(kind: removal_approval.RemovalKind) -> FirstRun | str:
     """The first-run list of one kind from the newest report, or why there is none."""
-    if kind is removal_approval.RemovalKind.OUTSIDE:
-        return "the outside sweep has no report yet"
     if (kind is removal_approval.RemovalKind.MAC) != (sys.platform == "darwin"):
         return f"run {kind.value} on {'the Mac' if kind is removal_approval.RemovalKind.MAC else 'natedev'}"
     report = newest_report(removal_guard.Tool.BUILD)
@@ -5796,6 +5796,8 @@ def proof_state(kind: removal_approval.RemovalKind) -> tuple[str, bool]:
         return str(rule.path()), rule.proved()
     if kind is removal_approval.RemovalKind.MAC:
         return str(mac_sweep_proof_path()), mac_sweep_proved()
+    if kind is removal_approval.RemovalKind.OUTSIDE:
+        return "none: the outside kind has no removal step yet", False
     return "none: this kind removed before the proof records (List 2828)", True
 
 
@@ -6221,6 +6223,10 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
 
     session_rows = (session_sweep.session_rows(plan, cutoff)
                     if isinstance(scope, finished_output.AllSweepFolders) else session_sweep.SessionRows())
+    if isinstance(scope, finished_output.AllSweepFolders) and sys.platform != "darwin":
+        from scripts.lint import outside_sweep
+
+        _ = outside_sweep.outside_rows(plan, cutoff)
     fixed = finished_output.fixed_build_folders(root) if has_root else ()
     if isinstance(scope, finished_output.RepositorySweep):
         fixed = tuple(path for path in fixed if path.parent == root / scope.word)
