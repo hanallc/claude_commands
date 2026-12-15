@@ -91,12 +91,13 @@ class DemoteShowrunnerTests(StaffTestCase):
         _ = self.enterContext(private_publication_peer(self.root))
         # The fixture files live in a temporary folder; no test reads their durability on disk.
         _ = self.enterContext(mock.patch.object(os, "fsync", return_value=None))
+        home = self.root / "home"
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             **fixture_git_environment(self.root), "GIT_CONFIG_SYSTEM": os.devnull,
-            "AGENT_NOTES_DIR": str(Path.home() / "launch-notes"),
+            "HOME": str(home), "AGENT_NOTES_DIR": str(home / "launch-notes"),
         }, clear=True)))
         create_staff_launch_claude_account("claude2", "showrunner-fixture@example.invalid")
-        set_fixture_test_route(claude="claude2", codex="codex1")
+        set_fixture_test_route(home, claude="claude2", codex="codex1")
         self.checkout = self.root / "parent"
         self.checkout.mkdir()
         self.child_tree = self.root / self.child_branch

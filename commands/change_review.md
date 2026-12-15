@@ -276,8 +276,17 @@ A delivery that already has a record is not listed.
 
 At the end of each merge tool (merge_checkpoint, gate.py and fast_track), and in the nightly run, `change_record_alert.py` counts the deliveries to main.
 The count starts on `change_record_count_since` in `config/change_review.conf`.
-A delivery with no record or no entry on its List item is a problem.
+A finished change counts when it has a visible Change-Review line and no entry on its List item.
+A record that waits for its reviewer does not count. A delivery that needs no entry does not count: all lines say none, it names no item, or an outer merge to main has its entry.
+The number counts changes: one change for two items counts once.
 The holder of the duty in `change_record_alert_recipient` gets alert 72 once, and again only for a new missing change.
+A change that clears and comes back sends no second alert. With no duty holder, nothing is sent and stderr names the duty.
+add-entries uses the same rule: it records each change that the count names, then adds its entry.
+For a change that main already has, the entry takes the title and steps of the Change-Review line of its commit.
+add-entries also fills each entry on main that still has no check steps, when its commit has such a line.
+The fill changes the entry row and adds no new row. A rerun changes nothing.
+The count keeps what each merge brought and the files of each commit in `delivery_walk.json` in the history folder.
+A push then asks git only about its new commits.
 While the alert is active, a warning box at the top of the Studio names the items and the holder.
 A clean count clears the box. A fault in the count is named on stderr and does not stop the merge tool.
 

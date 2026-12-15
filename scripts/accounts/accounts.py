@@ -2561,8 +2561,7 @@ def quota_recovery_target(row: staff.StaffRow, record: staff.StaffSnapshot, fami
     if family == "claude":
         configured = member_launch.staff_launch_settings(row, record, models_registry.launch_snapshot(), worker_family=family)
         model_family = refusals.model_family(configured.model, refusals.claude_families())
-    candidate = pick(family, now, exclude=frozenset({source}), prefer_weekly_room=True, family=model_family, only=only,
-                     test_role=test_role)
+    candidate = pick(family, now, exclude=frozenset({source}), prefer_weekly_room=True, family=model_family, only=only)
     if isinstance(candidate, PickedAccount) and not account_quota_available(family, candidate.label, candidate.dir, now):
         return NoAccountWithRoom(NoResetKnown(), candidate.reasons)
     return candidate
@@ -3462,20 +3461,13 @@ def fable_weekly_reading(reading: FreshReading | StaleReading | refusals.NoReadi
 def pick(tool: Literal["claude", "codex"], now: datetime, *, exclude: frozenset[str] = _NO_EXCLUSIONS, keep: KeepAccount | NoKeep = _NO_KEEP, prefer_weekly_room: bool = False,
          reading_age_minutes: int | ConfiguredReadingAge = _CONFIGURED_READING_AGE, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS,
          family: refusals.ModelFamily | refusals.UnknownFamily = refusals.UNKNOWN_FAMILY,
-         require_fable_weekly: bool = False, only: str = "", test_role: bool = False) -> PickedAccount | NoAccountWithRoom:
+         require_fable_weekly: bool = False, only: str = "") -> PickedAccount | NoAccountWithRoom:
     """Keep a working account, otherwise spend the weekly allowance resetting soonest.
 
     A refusal for another model family leaves the account a candidate; an unknown family honors every refusal.
     """
     needs_fable = tool == "claude" and (require_fable_weekly or family == refusals.FABLE_FAMILY)
     exclude = frozenset(numbered_account_label(label, tool).label for label in exclude)
-    if not test_role:
-        try:
-            test_label = role_map.reserved_test_label(read_role_map().test, tool)
-        except AccountsError:
-            test_label = ""
-        if test_label:
-            exclude |= frozenset({test_label})
     keep = KeepAccount(numbered_account_label(keep.label, tool).label) if isinstance(keep, KeepAccount) else keep
     candidates: list[tuple[str, Path, str]] = []
     if tool == "claude":
@@ -3950,9 +3942,6 @@ def placement(group: ClaudeGroup, now: datetime, *, exclude: frozenset[str] = _N
     if isinstance(chosen, NoAccountWithRoom):
         routes = read_role_map()
         label = group_label(_group_accounts(routes.groups), group)
-        test_label = role_map.reserved_test_label(routes.test, "claude")
-        if test_label and isinstance(label, str) and note_file.canonical_label(label) == test_label:
-            label = GROUP_NOT_CONFIGURED
         directory = claude_account_dir(label) if isinstance(label, str) and _label_is(label, "claude") else GROUP_NOT_CONFIGURED
         return GroupPlacement(group, label, directory, GroupNoRoom(chosen), chosen.reasons)
     eligible: list[PickedAccount] = []
@@ -4229,7 +4218,6 @@ def claim_group_selection(group: ClaudeGroup, holder: moves.GroupLockHolder = mo
 
 def _reusable_group_transition(group: ClaudeGroup, label: str) -> GroupTransition | None:
     routes = read_role_map(fresh=True)
-    role_map.check_live_account(routes.test, label)
     with role_map.supplied_role_map(routes):
         transition = group_transition(group)
         current = group_label(group_accounts(), group)
@@ -7479,6 +7467,7 @@ class StatusReading:
     explicit_role_assignments: dict[str, str] | None = None
     local_sessions: LocalRoleSessions | LocalSessionsNotObserved = field(default_factory=LocalSessionsNotObserved)
     legacy_workers_target: str | None = None
+    test_routes: role_map.TestAccounts | role_map.MalformedTestAccounts = field(default_factory=role_map.TestAccounts)
 
 
 @dataclass(frozen=True)
@@ -9140,9 +9129,11 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
             _observe_status_problem(_usage_problem_identity(problem, row, status))
     workers_claude_label = ""
     explicit_role_assignments: dict[str, str] | None = None
+    test_routes: role_map.TestAccounts | role_map.MalformedTestAccounts = role_map.TestAccounts()
     try:
         groups = group_accounts()
         routes = read_role_map()
+        test_routes = routes.test
         explicit_role_assignments = {role: selected for role in CLAUDE_GROUPS
                                      if isinstance(selected := groups.get(role), str)}
         if routes.workers:
@@ -9237,7 +9228,7 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
     return StatusReading(rows, tuple(notes), detail_lines, zone, now, tuple(represented_stderr), session_inputs,
                          claude_registry_unreadable=counts.claude_registry_unreadable,
                          live_claude_accounts=local_sessions.live_claude_accounts, hand_steps=hand_steps,
-                         explicit_role_assignments=explicit_role_assignments, local_sessions=local_sessions,
+                         explicit_role_assignments=explicit_role_assignments, local_sessions=local_sessions, test_routes=test_routes,
                          legacy_workers_target=(saved.legacy_workers_target(source.legacy_claude_home, group_directories)
                              if isinstance(source, AccountsPageUsage) and saved is not None else None))
 
@@ -10190,12 +10181,15 @@ def _worker_transcript_records(source: Path, started: datetime, *, thread: str =
     timeout = operation_deadline.remaining()
     with open_transcript(source, decode_timeout=timeout if math.isfinite(timeout) else None) as stream:
         if thread:
-            header = _model_fields(cast(object, json.loads(stream.readline())))
+            first_line = stream.readline()
+            if not first_line.endswith(b"\n"):
+                raise _CodexRolloutPending("the Codex rollout has an incomplete header")
+            header = _model_fields(cast(object, json.loads(first_line)))
             if header.get("type") != "session_meta" or _model_fields(header.get("payload")).get("id") != thread:
                 raise ValueError("the Codex rollout belongs to another conversation")
             end = herdr.complete_transcript_offset(stream)
             if stream.seek(0, os.SEEK_END) != end:
-                raise ValueError("the Codex rollout has an incomplete record")
+                raise _CodexRolloutPending("the Codex rollout has an incomplete record")
         for line in herdr.complete_transcript_lines_from_end(stream):
             operation_deadline.check()
             try:
@@ -10400,7 +10394,8 @@ class WorkerModelRecorder:
                         _ = found.setdefault(key, path)
         return [(os.path.basename(key), Path(path)) for key, path in sorted(found.items(), key=lambda item: item[1])]
 
-    def codex_transcript_model(self, home: Path, identity: str, started: datetime, *, live: bool = False) -> SessionModel:
+    def codex_transcript_model(self, home: Path, identity: str, started: datetime, *, live: bool = False,
+                               report_change: bool = False) -> SessionModel:
         """Find a model pair that agrees with later records from this launch."""
         later_model, later_effort = "", ""
         try:
@@ -10412,8 +10407,8 @@ class WorkerModelRecorder:
             if live and len(sources) != 1:
                 return SessionModelUnknown()
             source = max(sources, key=lambda path: path.stat().st_mtime)
-            before = source.stat() if live else None
-            with closing(_worker_transcript_records(source, started, thread=identity if live else "")) as records:
+            with (_stable_codex_rollout(source) if live else nullcontext(),
+                  closing(_worker_transcript_records(source, started, thread=identity if live else "")) as records):
                 for _, row in records:
                     payload = _model_fields(row.get("payload"))
                     if row.get("type") == "turn_context":
@@ -10432,11 +10427,8 @@ class WorkerModelRecorder:
                             or model and later_model and model != later_model
                             or effort and later_effort and effort != later_effort):
                         break
-                    if before is not None:
-                        after = source.stat()
-                        if (re.fullmatch(r"[a-z0-9][a-z0-9._-]*", model) and effort in ("none", "minimal", *MODEL_EFFORTS)
-                                and (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
-                                == (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)):
+                    if live:
+                        if re.fullmatch(r"[a-z0-9][a-z0-9._-]*", model) and effort in ("none", "minimal", *MODEL_EFFORTS):
                             return ObservedSessionModel(model, effort)
                         break
                     if _full_session_model(model) and effort in MODEL_EFFORTS:
@@ -10445,14 +10437,42 @@ class WorkerModelRecorder:
                     later_effort = later_effort or effort
         except TimeoutError:
             raise
+        except _CodexRolloutPending:
+            if report_change:
+                raise
         except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
             pass
         return SessionModelUnknown()
 
 
+class _CodexRolloutPending(OSError):
+    """The rollout changed or has a partial record."""
+
+
+@contextmanager
+def _stable_codex_rollout(source: Path) -> Generator[None]:
+    def revision() -> tuple[int, int, int, int]:
+        observed = source.stat()
+        return observed.st_dev, observed.st_ino, observed.st_size, observed.st_mtime_ns
+
+    before = revision()
+    try:
+        yield
+    except TimeoutError:
+        raise
+    except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
+        if revision() != before:
+            raise _CodexRolloutPending() from None
+        raise
+    if revision() != before:
+        raise _CodexRolloutPending()
+
+
 def codex_pane_models(client: herdr.Herdr, pane: str, terminal: str, identity: str, home: Path,
-                      footer: tuple[str, ...]) -> set[session_footer.ScreenModel]:
+                      footer: tuple[str, ...], *, retry_rollout: bool = False) -> set[session_footer.ScreenModel]:
     """Read the checked footer. Use the Codex rollout if a cut hides the profile."""
+    from scripts.herdr import herdr
+
     shown = session_footer.current_codex_models(footer, session_footer.codex_models(home))
     if shown or not _codex_footer_is_cut(footer):
         return shown
@@ -10471,12 +10491,23 @@ def codex_pane_models(client: herdr.Herdr, pane: str, terminal: str, identity: s
     started = _session_started_at(launch.pid, launch.process.started)
     if not isinstance(started, datetime):
         return set()
-    profile = WorkerModelRecorder().codex_transcript_model(home, identity, started, live=True)
-    if not isinstance(profile, ObservedSessionModel):
-        return set()
-    current = owner()
-    if (current.pid, current.process.started) != (launch.pid, launch.process.started):
-        raise herdr_types.HerdrFailure(f"{pane}: the Codex profile owner changed", "wrong_target")
+    deadline = time.monotonic() + operation_deadline.remaining(herdr.PROGRAM_TIMEOUT_SECONDS) if retry_rollout else 0.0
+    with operation_deadline.within(deadline) if retry_rollout else nullcontext():
+        while True:
+            try:
+                profile = WorkerModelRecorder().codex_transcript_model(
+                    home, identity, started, live=True, report_change=retry_rollout)
+                break
+            except _CodexRolloutPending:
+                remaining = deadline - time.monotonic()
+                if remaining <= herdr.PANE_POLL_SECONDS:
+                    return set()
+                time.sleep(herdr.PANE_POLL_SECONDS)
+        if not isinstance(profile, ObservedSessionModel):
+            return set()
+        current = owner()
+        if (current.pid, current.process.started) != (launch.pid, launch.process.started):
+            raise herdr_types.HerdrFailure(f"{pane}: the Codex profile owner changed", "wrong_target")
     return {session_footer.ScreenModel(profile.model, profile.effort)}
 
 
@@ -11062,7 +11093,7 @@ def _count_role_sessions(rows: tuple[StatusRow, ...], observed: LocalRoleSession
     for row in rows:
         directory = Path(row.folder).expanduser()
         roles = tuple(dict.fromkeys((*row.roles, *(role for folder, role in counts if folder == directory))))
-        if any(role != "spare" for role in roles):
+        if any(role != "spare" and (row.tool != "codex" or role not in TEST_KINDS) for role in roles):
             roles = tuple(role for role in roles if role != "spare")
         members: dict[str, session_state.SessionState] = {}
         models: dict[str, Counter[ObservedSessionModel]] = {}

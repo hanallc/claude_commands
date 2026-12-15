@@ -100,16 +100,25 @@ def any_active() -> bool:
     return bool(_read(_path()))
 
 
-def prepare(identity: str, notice: RestartFailureNotice) -> RestartFailureNotice:
-    if "failure_id" in notice:
-        return notice
-    pair = _pair(identity, notice["account"])
+def _reserve_failure(identity: str, account: str) -> ActiveRestartFailure:
+    pair = _pair(identity, account)
     with _edit() as failures:
         failure = failures.get(pair)
         if failure is None:
             failure = ActiveRestartFailure(uuid4().hex, False)
             failures[pair] = failure
-    return {**notice, "failure_id": failure.id}
+    return failure
+
+
+def prepare(identity: str, notice: RestartFailureNotice) -> RestartFailureNotice:
+    if "failure_id" in notice:
+        return notice
+    return {**notice, "failure_id": _reserve_failure(identity, notice["account"]).id}
+
+
+def reserve_notice_key(identity: str, account: str) -> str:
+    """Use the same key space as the restart failure notice."""
+    return _KEY_PREFIX + _reserve_failure(identity, account).id
 
 
 def deliver(identity: str, notice: RestartFailureNotice, send: Callable[[str], bool]) -> bool:

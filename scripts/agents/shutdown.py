@@ -33,6 +33,7 @@ def _usage() -> str:
   agents move SESSION_OR_GROUP ACCOUNT_OR_GROUP [--dry-run] [--why TEXT]
   agents reboot [--dry-run]
   agents restart [ACCOUNT] [--all] [--dry-run] [--only ID[,ID...]] [--here]
+  agents restart-one STAFF_ID --why REASON
   agents stop SESSION [--dry-run] | --all [--dry-run] [--only ID[,ID...]] [--account ACCOUNT]
   agents remove-stray NAME SESSION
   agents transfer NAME
@@ -77,7 +78,7 @@ from scripts.direct import progress_history, recorder_state
 from scripts.herdr import herdr, pane_launch, worker_panes
 from scripts.lib import (
     process_group, process_start, conf, berth_board, git_exclude, git_files, git_merge_tree, unit_runs, build_folders,
-    waiting_rows, models_registry,
+    waiting_rows, models_registry, registry_rows,
 )
 from scripts.lib.file_lock import exclusive
 from scripts.lib.conf import UseConfiguredValue
@@ -963,6 +964,9 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     _ = command.add_argument("--only", default="")
     _ = command.add_argument("--here", action="store_true")
     _ = command.add_argument("account", nargs="?")
+    command = commands.add_parser("restart-one", help="Restart one idle agent in its pane.")
+    _ = command.add_argument("session", nargs="?", default="", metavar="STAFF_ID")
+    _ = command.add_argument("--why", default="", metavar="REASON")
     status_entry.add_arguments(commands.add_parser("status"))
     command = commands.add_parser("records")
     _ = command.add_argument("--json", action="store_true", dest="as_json")
@@ -1041,7 +1045,9 @@ def cleanup_retired_test_state(members: Sequence[staff.StaffRow] | None = None, 
                 raise OSError(output or "the staff and account authority is unavailable")
             return
         pins = moves.test_pin_members() if members is None else frozenset(row.id for row in members)
-        models_registry.remove_retired_test_models(members, pins)
+        from scripts.production import add_unit
+
+        models_registry.remove_retired_test_models(members, pins, pilot_reserved=add_unit.pilot_profile_reserved)
         moves.remove_retired_test_pins(pins)
     except (OSError, ValueError) as error:
         raise staff.StaffRefused(f"test retirement cleanup is incomplete: {error}. Run agents prune-test-state.") from error
@@ -1052,10 +1058,8 @@ def _retire_member(options: CommandLine) -> int:
         cleanup_retired_test_state((row,))
 
     record = staff.initial_snapshot()
-    if producer_lifecycle.pending_admission(options.session):
-        return producer_lifecycle.retire(options.session, to=options.to, duty_to=options.duty_to)
-    producer = producer_lifecycle.lookup(options.session, record)
-    if producer is not None:
+    if (producer_lifecycle.pending_admission(options.session)
+            or producer_lifecycle.lookup(options.session, record) is not None):
         return producer_lifecycle.retire(options.session, to=options.to, duty_to=options.duty_to,
                                          cleanup_profile=cleanup_producer)
     if "/" not in options.session and not any(options.session in (row.name, row.id, row.current_session)
@@ -1185,6 +1189,20 @@ def main(argv: list[str] | None = None) -> int:
         return recover_director_groups(staff.StaffId(arguments[1]))
     if arguments == ["_scan-director-groups"]:
         return scan_director_group_recovery()
+    if len(arguments) == 3 and arguments[0] == "_pilot-intent-active":
+        try:
+            _, key, value = arguments
+            record = staff.initial_snapshot()
+            if record.completeness is not staff.StaffCompleteness.COMPLETE:
+                raise ValueError("the staff record is incomplete")
+            from scripts.production import add_unit
+
+            active = add_unit.pilot_intent_active_here(record, registry_rows.parse_role_key(key), value)
+            print("active" if active else "absent")
+            return 0
+        except (OSError, ValueError, staff.StaffRefused) as error:
+            print(error)
+            return 1
     if arguments == ["_cleanup-retired-test-state"]:
         try:
             value = cast(object, json.loads(sys.stdin.read()))
@@ -1256,6 +1274,8 @@ def main(argv: list[str] | None = None) -> int:
                 dry_run=options.dry_run, here=options.here)
             return restart.run_command(lambda: restart.restart(stop_all=selection.all_rows, dry_run=selection.dry_run,
                                    only=selection.only, account=_restart_account(selection.account), why=selection.why), selection)
+        if options.command == "restart-one":
+            return restart.restart_one(options.session, options.why)
         if options.command == "records":
             print(json.dumps(shutdown_record.read()))
             return 0
@@ -4261,9 +4281,10 @@ def remove_retired_record(unit: RetiringUnit, location: staff.RemovedWorktree, r
         elif isinstance(saved, LegacyRetirementJournal):
             _ = forget_retirement_journal(row.id, row.name)
     if isinstance(removal, staff.RetiredUnitRemoved):
-        cleanup_retired_test_state((row, *record.children(row.id, "worker")))
         print(f"{unit.name}: retired record removed")
-        return resume_retired_copy_cleanup(row.id, removal.cleanup)
+        result = resume_retired_copy_cleanup(row.id, removal.cleanup)
+        cleanup_retired_test_state((row, *record.children(row.id, "worker")))
+        return result
     print(f"{unit.name}: staff record is absent")
     return RetirementResult.COMPLETE
 

@@ -10,6 +10,7 @@ import os
 import select
 import shlex
 import signal
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -27,8 +28,10 @@ from scripts.agents import (
 from scripts.herdr import herdr, herdr_types, pane_launch
 from scripts.herdr.test_herdr import codex_foreground_cases
 from scripts.herdr.test_worker_panes import PaneWorld
-from scripts.lib import atomic_file, build_folders, conf, finished_output, git_exclude, waiting_rows
+from scripts.lib import atomic_file, build_folders, conf, finished_output, git_exclude, module_budget, waiting_rows, waits
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
+from scripts.lib.groups_file_test_support import checked_groups_file, fixture_groups_file
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import roster, send as message_send, send_budget, sessions
 from scripts.production import (
@@ -43,6 +46,65 @@ if TYPE_CHECKING:
 
 
 NATIVE_PROCESS = herdr.native_process
+
+
+class DirectorGroupRecoveryShellTests(StaffTestCase):
+    def recovery_command(self) -> list[str]:
+        agents, lib = self.root / "agents", self.root / "lib"
+        agents.mkdir()
+        lib.mkdir()
+        launcher = agents / "director_group_recovery.sh"
+        _ = shutil.copy2(Path(shutdown.__file__).with_name(launcher.name), launcher)
+        python = lib / "py"
+        _ = python.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\" >> " + shlex.quote(str(self.root / "calls")) + "\n")
+        python.chmod(0o755)
+        self.enterContext(patch.dict(os.environ, HOME=str(self.root), XDG_STATE_HOME=str(self.root / "xdg")))
+        return [str(launcher), "director"]
+
+    def test_no_saved_group_starts_no_python(self) -> None:
+        result = subprocess.run(self.recovery_command(), capture_output=True, text=True,
+                                check=False, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        self.assertFalse((self.root / "calls").exists())
+
+    def test_each_timer_tick_finds_new_groups_and_the_staff_mailbox(self) -> None:
+        command = self.recovery_command()
+        groups = self.root / ".local/state/adhoc_review/.batches"
+        groups.mkdir(parents=True)
+        damaged = groups / "director:damaged.json"
+        _ = damaged.write_text("{")
+        _ = subprocess.run(command, check=True, timeout=TEST_HANG_GUARD_SECS)
+        damaged.unlink()
+        saved = groups / "director:later.json"
+        saved.touch()
+        _ = subprocess.run(command, check=True, timeout=TEST_HANG_GUARD_SECS)
+        saved.unlink()
+        mailbox = self.root / "xdg/message/queue/staff_director.jsonl"
+        mailbox.parent.mkdir(parents=True)
+        mailbox.touch()
+        _ = subprocess.run(command, check=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual((self.root / "calls").read_text().splitlines(),
+                         [str(self.root / "agents/shutdown.py"), "_recover-director-groups", "director"] * 3)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux memory accounting")
+    def test_empty_recovery_tick_shell_memory_stays_below_the_limit(self) -> None:
+        command = self.recovery_command()
+        # Keep this shell open after the empty check so the test can measure it.
+        with subprocess.Popen(["/bin/sh", "-c", '. "$0"; printf "ready\\n"; read -r _', *command],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as process:
+            assert process.stdout is not None
+            try:
+                ready, _, _ = select.select([process.stdout], [], [], TEST_HANG_GUARD_SECS)
+                self.assertTrue(ready)
+                self.assertEqual(process.stdout.readline(), "ready\n")
+                memory = module_budget.process_memory(process.pid)
+                limit = waits.wait_memory_limit_kb()
+                used = memory.pss_kb + memory.swap_kb
+                print(f"director recovery shell Pss plus swap {used} kB, limit {limit} kB", file=sys.__stdout__)
+                self.assertLessEqual(used, limit)
+                self.assertFalse((self.root / "calls").exists())
+            finally:
+                _ = process.communicate("\n", timeout=TEST_HANG_GUARD_SECS)
 
 
 def local_unit(name: str, parent: staff.StaffId) -> staff.StaffRow:
@@ -775,8 +837,9 @@ class ProfileResumeTests(StaffTestCase):
         registry = ProfileWorkerGroupTests.profile_registry(fixture, "claude")
         at = datetime.now(timezone.utc).isoformat()
         member_with_pause = staff.set_hold(member.id, staff.Paused(at, "", "Fixture pause."))
+        _ = checked_groups_file(role_map.groups_file())
         role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude2", "Fixture account.", at))
-        set_fixture_test_route(claude="claude2")
+        set_fixture_test_route(fixture.root / "home", claude="claude2")
         self.assertTrue(moves.pin_member(member.id, "showrunners", "claude2", test_pin=True))
         scope = (moves.ProfileMoveScope("impl") if legacy_group else
                  moves.ProfileMoveScope("worker", member.name if alternate_registry else member.id))
@@ -813,7 +876,7 @@ class ProfileResumeTests(StaffTestCase):
         other_registry = self.root / "other-models.conf"
         _ = other_registry.write_bytes(before)
         if remote_receipt:
-            groups = role_map.groups_file()
+            groups = fixture_groups_file(fixture.root / "home")
             data = cast(dict[str, object], json.loads(groups.read_text()))
             pins = cast(dict[str, dict[str, object]], data["paused_profile_pins"])
             pins[member.id]["registry_host"] = "registry-fixture"
@@ -874,7 +937,7 @@ class ProfileResumeTests(StaffTestCase):
         choice = accounts.PickReason("claude2", accounts.NoWindow(), accounts.NoWindow(), "ready", has_room=True)
         entry = next_moves.ProfileNextMove("queued-quota-fixture", registry, moves.ProfileMoveScope("worker", worker.id),
             moves.ProfileMoveTarget("opus", "medium", "claude2"), "claude", next_moves.TargetReset(now), now)
-        set_fixture_test_route(claude="claude2")
+        set_fixture_test_route(fixture.root / "home", claude="claude2")
         routes = role_map.RoleMap(role_map.StoredGroupSelections(showrunners="claude2"), "codex2",
                                   test=role_map.TestAccounts(claude="claude2"))
         refusal = accounts.MoveRefused("claude2 is out of usage", quota=True)

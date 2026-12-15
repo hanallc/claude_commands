@@ -40,6 +40,7 @@ from scripts.agents.test_support import write_machine_config
 from scripts.astra import astra_work
 from scripts.herdr import herdr, pane_launch, worker_panes
 from scripts.lib import atomic_file, conf, conf_reads, live_settings, machines, main_publish, models_registry, tune, waiting_rows
+from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.message import session_records, sessions
 from scripts.production import document_job, staff, worker_admission
@@ -807,6 +808,8 @@ class AccountsPageTests(unittest.TestCase):
             self.test_move_form_separates_test_jobs_with_an_unreadable_claude_registry.__name__,
             self.test_accounts_move_form_keeps_a_test_worker_out_of_the_live_workers_line.__name__,
             self.test_document_jobs_show_local_counts_and_names_independently_of_the_peer.__name__,
+            self.test_roles_shows_the_test_route_without_changing_live_rows.__name__,
+            self.test_codex_pair_keeps_its_test_worker_account.__name__,
             self.test_served_profile_dialog_uses_the_shared_account_frame.__name__,
             self.test_pilot_model_search_fits_the_next_dialog.__name__,
             self.test_pilot_account_selects_its_family_default.__name__,
@@ -3113,6 +3116,26 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
                 self.assertEqual(saved, accounts_page.ContextWindowSaved("unit", 284000))
                 self.assertEqual(models_registry.parse_registry(registry.read_text(encoding="utf-8")), expected)
 
+    def test_roles_shows_the_test_route_without_changing_live_rows(self) -> None:
+        live = replace(status_row("claude1"), roles=("producers",), selected_roles=("producers",))
+        test = replace(status_row("claude3"), roles=("test_producer",),
+                       named_sessions_by_role={"test_producer": (accounts.NamedSession("fixture-producer", "busy"),)})
+        reading = accounts.StatusReading((live, test), (), (), timezone.utc, AT,
+                                         first_next_moves=first_moves(claude_move("producers", "claude2")))
+        routes = role_map.test_accounts({"test": {"claude": "claude3", "codex": "codex1"}})
+
+        def role_row(reading: accounts.StatusReading, role: str) -> str:
+            table = accounts_page.board(reading).split('<h2>Roles</h2>', 1)[1]
+            return table.split(f">{role}</span>", 1)[1].split("</tr>", 1)[0]
+
+        routed = replace(reading, test_routes=routes)
+        test_row = role_row(routed, "test_producer")
+        self.assertIn('<td class="left"><span class="default bold">claude3</span></td>', test_row)
+        self.assertNotIn("no account", test_row)
+        for role in ("producers", "showrunners", "units", "workers"):
+            with self.subTest(role=role):
+                self.assertEqual(role_row(routed, role), role_row(reading, role))
+
     def test_roles_shows_each_account_and_keeps_the_total(self) -> None:
         rows = (
             replace(status_row("claude1"), roles=("units", "producers"),
@@ -3469,6 +3492,28 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
         total = roles_table.split("<tr data-summary>", 1)[1].split("</tr>", 1)[0]
         self.assertEqual(warning(total), "4 not running: 3 paused (tile, 2 names unknown), 1 exited (fix2)")
         self.assertEqual(roles_table.count('<span class="not-running" id="role-not-running-'), 3)
+
+    def test_codex_pair_keeps_its_test_worker_account(self) -> None:
+        home = self.review_root.parent / ".codex1"
+        observed = accounts.LocalRoleSessions({(home, "test_worker"): {"fixture-worker": "busy"}},
+                                              {}, (), (), (), False, frozenset())
+        for working in ("codex1", "codex2"):
+            with self.subTest(working=working):
+                rows = tuple(replace(status_row(label), tool="codex", folder=str(home.with_name(f".{label}")),
+                                     roles=("workers" if label == working else "spare",))
+                             for label in ("codex1", "codex2"))
+                counted, _ = accounts._count_role_sessions(rows, observed, include_test=True)  # pyright: ignore[reportPrivateUsage]
+                reading = accounts.StatusReading(counted, (), (), timezone.utc, AT, test_routes=role_map.TestAccounts(codex="codex1"),
+                                                 first_next_moves=accounts.FirstNextMoveEntries())
+                with patch.object(quota_state, "no_worker_mode", return_value=False):
+                    table = accounts_page.board(reading).split('<h2>Roles</h2>', 1)[0]
+                tip = f"codex1 and codex2 alternate when available. {working} is working right now."
+                self.assertEqual(table.count(tip), 2)
+                self.assertIn('id="pair-auto-codex1-tip"', table)
+                self.assertIn('id="pair-auto-codex2-tip"', table)
+                test_row, = [row for row in table.split("</tr>") if ">test_worker</span>" in row]
+                self.assertIn('data-account-row="codex1"', test_row)
+                self.assertNotIn("pair-auto-", test_row)
 
     def test_codex_pair_rows_carry_the_tint_and_the_hover_text(self) -> None:
         statusline = Path(os.environ["CONF_DIR"]) / "statusline.conf"
@@ -4324,7 +4369,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         lookback = 40
         _ = write_config_fixture(conf.path("accounts"), f"rate.lookback_minutes={lookback}\n")
         moved_at = AT - timedelta(minutes=10)
-        map_path = accounts.groups_file()
+        map_path = checked_groups_file(accounts.groups_file())
         map_path.parent.mkdir(parents=True, exist_ok=True)
         _ = map_path.write_text(json.dumps({"showrunners": "claude1"}))
         with patch.object(role_map, "is_role_map_host", return_value=True):

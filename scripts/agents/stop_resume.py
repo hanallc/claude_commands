@@ -43,7 +43,7 @@ from scripts.accounts import accounts, moves, role_map
 from scripts.production.staff import STAFF_ROOT
 from scripts.whoami import account as account_reader
 from scripts.whoami import agent_accounts, note_file
-from scripts.lib import agent_program, build_folders, conf, file_lock, limit_stops, lock_holder, models_registry, nix_env, operation_deadline, registry_rows, session_folder
+from scripts.lib import agent_program, agent_scope, build_folders, conf, file_lock, limit_stops, lock_holder, models_registry, nix_env, operation_deadline, registry_rows, session_folder
 from scripts.lib.probe_session import PROBE_ENV
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.script_envelope import script_prompt
@@ -73,7 +73,7 @@ from scripts.lib.resume_message import (
 from scripts.agents.stop_results import (
     Stopped as Stopped, NotRunning as NotRunning, StopFailed as StopFailed,
     SESSION_WITHOUT_STAFF_ROW, SessionWithoutStaffRow,
-    StopUnproved as StopUnproved,
+    StopUnproved as StopUnproved, IdleRestartBusy,
     ClaudeUp as ClaudeUp, ClaudeStartState, ResumePending as ResumePending, MoveHandedOff as MoveHandedOff, ResumeFailed as ResumeFailed,
     SessionNotFound as SessionNotFound, MoveResult as MoveResult, claude_up_line as claude_up_line,
     ResumeResult as ResumeResult, StopResult, SourceRelease, SourceReleased, SourceUnresolved, SourceReleaseUnknown,
@@ -915,7 +915,8 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
                 arguments = models_registry.claude_arguments(arguments,
                     configuration.environment(herdr.agent_base_environment(
                         account_reader.named_account_environment(pending.home), herdr.NO_ENVIRONMENT_REMOVALS)))
-            client.run_in_pane(pending.pane, ["eval", herdr.agent_alias_script(kind, {}) + shell_setup], terminal=pending.terminal)
+            command = herdr.AgentLaunchCommand(["eval", herdr.agent_alias_script(kind, {}) + shell_setup])
+            client.run_in_pane(pending.pane, command, terminal=pending.terminal)
             folder_member = (session_folder.Member(str(member.id), member.name) if isinstance(member, staff.StaffRow)
                              else session_folder.FolderOwner.UNSTAFFED)
             start_seconds = conf.read("shutdown").number("start_seconds")
@@ -2082,13 +2083,20 @@ def _recover_profile_source(record: StaffSnapshot, original: models_registry.Lau
     return ProfileSwitchRolledBack(published, journal.reason)
 
 
+class StopWithoutIdleCheck(Enum):
+    CURRENT = "use the regular stop policy"
+
+
 def stop(session: str, kind: str = "", *, deadline: float = math.inf,
-         codex: herdr.CodexConversations | None = None, exact_native: bool = False) -> StopResult:
+         codex: herdr.CodexConversations | None = None, exact_native: bool = False,
+         idle_restart: herdr.IdleRestartSource | StopWithoutIdleCheck = StopWithoutIdleCheck.CURRENT) -> StopResult:
     try:
         source = _profile_stop_source.get()
         row_lock = staff.slot_operation(source.id, source.name) if source is not None else staff.row_operation(session)
         with operation_deadline.within(deadline), row_lock:
             shared: StopReadArguments = {"codex": codex} if codex is not None else {}
+            if isinstance(idle_restart, herdr.IdleRestartSource):
+                return _stop_recorded(session, kind, idle_restart=idle_restart, **shared)
             if exact_native:
                 return _stop(staff.native_id(session), kind, exact_native=True, **shared)
             return _stop_recorded(session, kind, **shared)
@@ -2134,7 +2142,8 @@ def stop_producer(identity: StaffId, why: str, *, deadline: float,
 
 
 def _stop_recorded(session: str, kind: str = "", *,
-                   codex: herdr.CodexConversations | None = None) -> StopResult:
+                   codex: herdr.CodexConversations | None = None,
+                   idle_restart: herdr.IdleRestartSource | StopWithoutIdleCheck = StopWithoutIdleCheck.CURRENT) -> StopResult:
     """Stop on purpose; retain its launch for an explicit resume, not crash recovery."""
     from scripts.herdr import worker_panes
     from scripts.production import session_staff
@@ -2147,10 +2156,12 @@ def _stop_recorded(session: str, kind: str = "", *,
     row = record.by_id(source.id) if source is not None else _stop_staff_row(record, session)
     if source is not None and not _matches_profile_source(row, source, session):
         return StopFailed(session, "the fenced source changed before the stop")
+    if isinstance(idle_restart, herdr.IdleRestartSource) and (row is None or row.current_session != idle_restart.identity):
+        return StopFailed(session, "The staff binding changed before the stop")
     if row is not None and development_roles.is_test_kind(row.kind) and isinstance(row.job_binding, staff.DocumentJobBinding):
         return stop_document_job(record, row)
     before = None
-    if row is not None and base_kind(row.kind) == "worker":
+    if row is not None and base_kind(row.kind) == "worker" and not isinstance(idle_restart, herdr.IdleRestartSource):
         worker = session_staff.worker_backend(record, row.id)
         if isinstance(worker, session_staff.RecordedWorker):
             kind = worker.backend.family
@@ -2162,9 +2173,12 @@ def _stop_recorded(session: str, kind: str = "", *,
             _worker_stopped(before, kind, codex=codex), NotRunning):
         result: StopResult = NotRunning(str(before.row.current_session))
     else:
-        _record_launches([session])
         shared: StopReadArguments = {"codex": codex} if codex is not None else {}
-        result = _stop(session, kind, **shared)
+        if isinstance(idle_restart, herdr.IdleRestartSource):
+            result = _stop(session, kind, exact_native=True, idle_restart=idle_restart, **shared)
+        else:
+            _record_launches([session])
+            result = _stop(session, kind, **shared)
         after = (None if codex is None else herdr.CodexConversations(
             {identity: pids for identity, pids in codex.live.items() if identity != result.session_id},
             codex.unknown)) if isinstance(result, (Stopped, NotRunning)) else codex
@@ -2176,11 +2190,14 @@ def _stop_recorded(session: str, kind: str = "", *,
         _retire_prompt(result.session_id)
     if isinstance(result, Stopped):
         try:
-            owner = herdr.shared_session()
-            for pane, entry in pane_record.read(owner).items():
-                member = record.by_member_reference(pane_launch.reference_id(entry))
-                if pane_launch.reference_id(entry) == result.session_id or (member is not None and member.current_session == result.session_id):
-                    pane_record.end(owner, pane, result.session_id, record=record)
+            if isinstance(idle_restart, herdr.IdleRestartSource):
+                pane_record.end(idle_restart.client.session, idle_restart.pane, result.session_id, record=record)
+            else:
+                owner = herdr.shared_session()
+                for pane, entry in pane_record.read(owner).items():
+                    member = record.by_member_reference(pane_launch.reference_id(entry))
+                    if pane_launch.reference_id(entry) == result.session_id or (member is not None and member.current_session == result.session_id):
+                        pane_record.end(owner, pane, result.session_id, record=record)
         except (OSError, ValueError) as error:
             print(f"{result.session_id}: stop note anomaly: {error}", file=sys.stderr)
     return result
@@ -2337,7 +2354,8 @@ def stop_target(session: str, *, strict: bool = False) -> str | SessionNotFound 
 
 
 def _stop(session: str, kind: str = "", *,
-          codex: herdr.CodexConversations | None = None, exact_native: bool = False) -> StopResult:
+          codex: herdr.CodexConversations | None = None, exact_native: bool = False,
+          idle_restart: herdr.IdleRestartSource | StopWithoutIdleCheck = StopWithoutIdleCheck.CURRENT) -> StopResult:
     """Signal only the process that proves the current conversation."""
     from scripts.message import review_hold, send
 
@@ -2398,6 +2416,8 @@ def _stop(session: str, kind: str = "", *,
                 staff.StaffId(director_batch.value), timeout=0))
         except OSError as error:
             group_lock_error = send.one_line(str(error))
+            if isinstance(idle_restart, herdr.IdleRestartSource):
+                return IdleRestartBusy(identity, "A message delivery holds the session")
         kind = kind or _stop_backend(identity)
         observed = herdr.read_conversation(identity, kind, **({"codex": codex} if codex is not None else {}))
         if isinstance(observed, herdr.StoppedConversation):
@@ -2417,6 +2437,9 @@ def _stop(session: str, kind: str = "", *,
         if proved.current_identity != identity:
             return StopFailed(identity, "process runs another conversation; no signal sent")
         started = proved.started
+        if isinstance(idle_restart, herdr.IdleRestartSource) and (
+                identity != idle_restart.identity or (live.pid, started) != (idle_restart.pid, idle_restart.started)):
+            return StopFailed(identity, "The source process changed before the stop")
         if isinstance(pinned, MoveStopTarget):
             source = pinned.source
             if not isinstance(source, LiveMoveSource) or (source.pid, source.started) != (live.pid, started):
@@ -2441,6 +2464,11 @@ def _stop(session: str, kind: str = "", *,
                         return moves.MoveSuperseded(identity)
                 elif rollback is not None:
                     rollback.verify(observed.kind, live.pid, proved)
+                if isinstance(idle_restart, herdr.IdleRestartSource):
+                    try:
+                        idle_restart.check_idle()
+                    except herdr.IdleRestartBecameBusy as error:
+                        return IdleRestartBusy(identity, str(error))
                 _signal_process(live.pid, signal.SIGTERM)
                 first_signal = monotonic() if stop_started is not None else None
             if isinstance(attempt, MoveStopAttempt) and stop_started is not None and first_signal is not None:
@@ -2699,6 +2727,7 @@ def _exec_in_own_pane(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch
     try:
         child_env = staff.child_environment(environment)
         member = session_folder.member_for(row, record) if row is not None else session_folder.FolderOwner.UNSTAFFED
+        agent_scope.apply_current()
         raise SystemExit(accounts.exec_prepared_agent(kind, program, command[1:], child_env, member=member))
     except (OSError, accounts.AccountsError) as error:
         if row is not None and row.home != selected_home and isinstance(row.home, staff.SessionHome):
@@ -2862,7 +2891,7 @@ def _start_session(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch, a
     if isinstance(cursor, herdr.TranscriptCursor):
         cursor.since = launched_at
     operation_deadline.check()
-    client.run_in_pane(tab.pane_id, command)
+    client.run_in_pane(tab.pane_id, herdr.AgentLaunchCommand(command))
     deadline = worker_lifecycle.effective_deadline(monotonic() + start_seconds)
     while monotonic() < deadline:
         live = _resume_liveness(entry["session_id"], deadline=deadline)

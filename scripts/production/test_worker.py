@@ -31,6 +31,7 @@ import unittest
 from unittest.mock import ANY, Mock, call, patch
 from uuid import UUID, uuid4
 
+from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.agents import detached_run_process, detached_runs, restart_support, stop_resume, worker_lifecycle
 from scripts.agents import pane_record
@@ -934,6 +935,51 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual(report.restored, set())
         self.assertEqual(report.skipped[row.id], "The director received the launcher instruction")
 
+    def test_restart_restore_waits_for_the_name_and_dispatch_locks(self) -> None:
+        opened = self.opened()
+        row = opened.row
+        parent = self.fixture.parent.id
+        self.fixture.world.locations[opened.pane]["agent_status"] = "working"
+        lock_folder = staff.record_path().parent / "locks"
+        lock_folder.mkdir(parents=True, exist_ok=True)
+        for name in (f"{parent}-{row.name}", str(row.id)):
+            with self.subTest(lock=name), (lock_folder / f"{name}.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+                def release(*_args: object) -> tuple[list[int], list[int], list[int]]:
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+                    return [], [], []
+
+                report = worker.RestoreReport()
+                with patch.object(select, "select", side_effect=release) as waited:
+                    self.assertIs(worker.restore(parent, only=frozenset({row.id}), report=report,
+                                                 mode=worker.RestoreMode.RESTART), worker.ExitCode.OK)
+                waited.assert_called_once()
+                self.assertEqual(report.restored, {row.id})
+
+    def test_restart_restore_keeps_the_live_run_as_the_reply_route(self) -> None:
+        opened = self.opened()
+        row = opened.row
+        instance = progress_history.begin_dispatch(self.run_dir, slot=row.name, phase="8", role="impl",
+            worker_name=row.name, worker_id=row.id, launcher_command=["assign.sh"], prompt=self.prompt, kind="impl", lens="")
+        line = f"Review the files. End your final reply with DONE {instance}."
+        progress_history.save_dispatch_delivery(self.run_dir, instance,
+            pass_recorder.DispatchDelivery(line, instance, str(self.reply)))
+        self.agent.append(opened.pane, "user", line)
+        self.agent.append(opened.pane, "assistant", f"The report is ready.\nDONE {instance}")
+        self.fixture.world.locations[opened.pane]["agent_status"] = "working"
+        launch = progress_history.ParkedWorkerLaunch(row.current_session, "codex", "fixture-model", "", "", "", "")
+        self.assertTrue(progress_history.record_worker_park(self.run_dir, row.id, instance, instance, launch=launch))
+        report = worker.RestoreReport()
+        with (pane_fixtures.live_detached_run(self.run_dir, row),
+              patch.object(worker, "_resume_launcher") as resume, patch.object(worker_panes, "close") as close):
+            self.assertIs(worker.restore(self.fixture.parent.id, only=frozenset({row.id}), report=report,
+                                         mode=worker.RestoreMode.RESTART), worker.ExitCode.OK)
+        self.assertEqual(report.waiting_for_result, {row.id})
+        self.assertEqual(report.restored, {row.id})
+        resume.assert_not_called()
+        close.assert_not_called()
+
     def test_restore_reports_no_worker_mode_as_an_intentional_omission(self) -> None:
         from scripts.whoami import quota_state
 
@@ -1099,7 +1145,7 @@ class WorkerCommandTests(unittest.TestCase):
     def test_restart_plain_report_directs_inspection_of_an_unresolved_worker(self) -> None:
         self.check_restore_parked_account("legacy result without the prompt", retry="plain report")
 
-    def test_restart_bulk_report_directs_inspection_of_an_unresolved_worker(self) -> None:
+    def test_restart_bulk_report_explains_an_unresolved_worker(self) -> None:
         self.check_restore_parked_account("legacy result without the prompt", retry="bulk report")
 
     def test_restore_keeps_an_accepted_result_for_director_review(self) -> None:
@@ -1221,12 +1267,13 @@ class WorkerCommandTests(unittest.TestCase):
                                     return 0
 
                                 self.assertEqual(restart.run_command(report_bulk, restart.BulkCommand()), 0)
-                                self.assertIn("The affected directors inspect the workers.", output.getvalue())
                                 message = output.getvalue()
+                                self.assertIn("The result arrived.", message)
+                                self.assertNotIn("The director must inspect the worker", message)
                             else:
                                 results.report()
                                 message = errors.getvalue()
-                        self.assertIn("The director must inspect the worker.", message)
+                                self.assertIn("The director must inspect the worker.", message)
                         self.assertNotIn("worker.py restore", message)
                         self.assertEqual(shutdown_record.read(), restart_entry)
         self.assertEqual(sent, [])
@@ -2801,7 +2848,8 @@ class WorkerCommandTests(unittest.TestCase):
                     send_keys(pane, *keys, target=target, expected_text=expected_text)
                     self.agent.compact_inputs[pane] = ""
 
-                def compact_composer(pane: str) -> herdr.ComposerInput:
+                def compact_composer(pane: str, *, codex: bool = False) -> herdr.ComposerInput:
+                    del codex
                     return herdr.ComposerInput(self.agent.compact_inputs.get(pane, ""))
 
                 with (patch.object(self.fixture.world, "composer", side_effect=compact_composer),
@@ -2935,7 +2983,8 @@ class WorkerCommandTests(unittest.TestCase):
                     send_keys(pane, *keys, target=target, expected_text=expected_text)
                     self.agent.compact_inputs[pane] = ""
 
-                def compact_composer(pane: str) -> herdr.ComposerInput:
+                def compact_composer(pane: str, *, codex: bool = False) -> herdr.ComposerInput:
+                    del codex
                     return herdr.ComposerInput(self.agent.compact_inputs.get(pane, ""))
 
                 with (ExitStack() as live_runs, patch.object(worker, "_spawn_compaction", side_effect=queue),
@@ -8678,7 +8727,7 @@ class WorkerCommandTests(unittest.TestCase):
             paths.append(path)
             _ = staff.set_worker_role(row.id, staff.KnownWorkerRole("review"))
             _ = staff.set_home(row.id, staff.SessionHome(Path.home() / (".codex2" if family == "codex" else ".claude2")))
-        atomic_file.write_text_atomic(accounts.groups_file(), json.dumps({"units": "claude2"}))
+        atomic_file.write_text_atomic(checked_groups_file(accounts.groups_file()), json.dumps({"units": "claude2"}))
         atomic_file.write_text_atomic(accounts.accounts_config_file(), json.dumps({"workers": "codex2"}))
         return first, second, paths
 
@@ -9833,6 +9882,21 @@ class WorkerCommandTests(unittest.TestCase):
                              worker.DispatchEvidenceUnknown("director session is unavailable"))
         prompt.assert_not_called()
 
+    def test_restart_launcher_uses_the_director_when_its_tab_appears(self) -> None:
+        opened = self.opened()
+        parent = self.fixture.parent
+        tab = herdr.TabSession("w1:p0", parent.name, "fixture", parent.current_session)
+        plan = worker.WorkerResume(worker.UnsubmittedAssignment("saved-pass", ("assign.sh",)))
+        with (patch.object(self.fixture.world, "tab_sessions", side_effect=[[], [tab]]),
+              patch.object(time, "sleep") as waited,
+              patch.object(self.fixture.world, "prompt") as prompt):
+            result = worker._resume_launcher(opened, plan, recovery=worker.RestoreMode.RESTART)  # pyright: ignore[reportPrivateUsage]
+        self.assertIs(result, worker.ExitCode.OK)
+        waited.assert_called_once()
+        prompt.assert_called_once()
+        self.assertEqual(prompt.call_args.args[0], tab.pane_id)
+        self.assertEqual(prompt.call_args.kwargs["target"], parent.current_session)
+
     def test_publication_failure_reports_that_its_new_pane_close_failed(self) -> None:
         with (patch.object(staff, "ensure_worker", side_effect=staff.StaffRefused("TEST admission refused")),
               patch.object(self.fixture.world, "close_pane", return_value=False),
@@ -9845,7 +9909,7 @@ class WorkerCommandTests(unittest.TestCase):
 
     def test_list_all_resolves_the_legacy_unit_account_once_from_stored_history(self) -> None:
         _first, second, _paths = self.recorded_list_fixture()
-        atomic_file.write_text_atomic(accounts.groups_file(), json.dumps({"units": "default"}))
+        atomic_file.write_text_atomic(checked_groups_file(accounts.groups_file()), json.dumps({"units": "default"}))
         atomic_file.write_text_atomic(accounts.roles_history_file(), json.dumps({
             "role": "unit", "label": "default", "account_label": "claude2", "at": "2026-10-08T00:00:00Z"}) + "\n")
         with patch.object(accounts, "resolve_history_label", wraps=accounts.resolve_history_label) as resolved:
@@ -9858,7 +9922,7 @@ class WorkerCommandTests(unittest.TestCase):
 
     def test_list_all_reads_only_the_needed_default_account_history_once(self) -> None:
         _first, second, _paths = self.recorded_list_fixture()
-        atomic_file.write_text_atomic(accounts.groups_file(), json.dumps({"units": "default", "showrunners": "default"}))
+        atomic_file.write_text_atomic(checked_groups_file(accounts.groups_file()), json.dumps({"units": "default", "showrunners": "default"}))
         history = accounts.roles_history_file()
         atomic_file.write_text_atomic(history, "".join(json.dumps(row) + "\n" for row in (
             {"role": "unit", "label": "default", "account_label": "claude2", "at": "2026-10-08T00:00:00Z"},
