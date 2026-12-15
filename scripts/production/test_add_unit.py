@@ -323,8 +323,12 @@ class AddUnitLaunchTests(AddUnitTestCase):
 
     def test_live_production_profile_and_drop_refusals_give_retry_commands(self) -> None:
         name = "i1716-live-unit"
-        launch = self.cli(name, "--standby", "--profile=claude:opus:high")
-        drop = self.cli(name, "--drop-launch-intent")
+        launch_args = ["--production", self.production_name, name, "--standby", "--profile=claude:opus:high"]
+        drop_args = ["--production", self.production_name, name, "--drop-launch-intent"]
+        launch = invoke_cli(add_unit, lambda: add_unit.main(launch_args), launch_args, self.env, self.checkout,
+                            production_state=True)
+        drop = invoke_cli(add_unit, lambda: add_unit.main(drop_args), drop_args, self.env, self.checkout,
+                          production_state=True)
 
         for result in (launch, drop):
             self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
@@ -375,7 +379,8 @@ class AddUnitLaunchTests(AddUnitTestCase):
         refused = invoke_cli(add_unit, lambda: add_unit.main(arguments), arguments, self.env, self.checkout,
                              production_state=True)
         self.assertEqual(refused.returncode, 2, refused.stdout)
-        self.assertIn("requires a test unit", refused.stderr)
+        self.assertIn("The production build-followups is live.", refused.stderr)
+        self.assertIn("--production build-followups fixture-control --standby.", refused.stderr)
         self.assertEqual((self.repository_state(), self.staff.staff_file.read_bytes(), pilot.registry.read_bytes()), before)
         for name, profile, flags, problem in (
             (pilot.name, "codex:astra", (), "<family>:<model>:<effort>"),

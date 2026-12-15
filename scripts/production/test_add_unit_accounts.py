@@ -529,7 +529,9 @@ class AddUnitAccountsTests(AddUnitTestCase):
             refused = invoke_cli(add_unit, lambda: add_unit.main(arguments), arguments, self.env, self.checkout,
                                  production_state=True)
             self.assertEqual(refused.returncode, 2, refused.stderr)
-            self.assertIn("--profile requires a test unit name", refused.stderr)
+            self.assertIn(f"The production {self.production_name} is live.", refused.stderr)
+            self.assertIn("--account claude1.", refused.stderr)
+            self.assertNotIn("--profile", refused.stderr)
             self.assertEqual(self.herdr_calls(), [])
             self.assertEqual(self.agent_config.read_bytes(), before)
             _ = self.successful(*flags)
