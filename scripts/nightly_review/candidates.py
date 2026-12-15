@@ -360,17 +360,17 @@ class OutcomeRefused(ValueError):
 
 
 def record_outcome(identity: str, state: str, applied: str, ledger: Path, *, waiting_why: str = "") -> tuple[bool, str]:
-    """Write one candidate's outcome on its own ledger line; E<n> is the line's number.
+    """Save the outcome and close its List item when the outcome is final."""
+    def save() -> tuple[bool, str]:
+        return record_ledger_outcome(identity, state, applied, ledger, waiting_why=waiting_why)
 
-    A final outcome also closes the line's List item. Returns whether the line changed, and the line.
-    """
-    changed, line = record_ledger_outcome(identity, state, applied, ledger, waiting_why=waiting_why)
-    if state != "deferred":
-        close_line = cast(Callable[[Path, int, str], None], import_module(DECISION_ITEMS).close_ledger_line)
-        found = EFFICIENCY_ID.match(identity)
-        assert found is not None
-        close_line(ledger, int(found["number"]) - 1, line)
-    return changed, line
+    if state == "deferred":
+        return save()
+    found = EFFICIENCY_ID.match(identity)
+    assert found is not None
+    close_line = cast(Callable[[Path, int, Callable[[], tuple[bool, str]]], tuple[bool, str]],
+                      import_module(DECISION_ITEMS).close_ledger_line)
+    return close_line(ledger, int(found["number"]) - 1, save)
 
 
 def record_ledger_outcome(identity: str, state: str, applied: str, ledger: Path, *,

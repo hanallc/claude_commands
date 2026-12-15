@@ -9657,6 +9657,29 @@ document.body.append(result);
             self.assertEqual(list_page.delivered_seen(root), frozenset())
             self.assertEqual(seen.read_text(), "{")
 
+    def test_delivered_seen_defers_the_baseline_until_all_deliveries_are_readable(self) -> None:
+        root = self.root / "reviews"
+        first = self.add("Readable delivery", the_list.ItemState.DELIVERED)
+        damaged = self.add("Unreadable delivery", the_list.ItemState.DELIVERED)
+        path = the_list.folder(MORTY.id) / f"{damaged.id}.md"
+        original = path.read_bytes()
+        _ = path.write_bytes(b"missing frontmatter")
+        scope = list_page.DELIVERED_NEWS_SCOPE
+        seen = change_page.console_folder(root) / console.SEEN_NAME
+        previous = json.dumps({"other": ["kept"]})
+        _ = seen.write_text(previous)
+
+        try:
+            with self.assertRaisesRegex(OSError, damaged.id):
+                _ = list_page.delivered_seen(root)
+        finally:
+            self.assertEqual(seen.read_text(), previous)
+
+        _ = path.write_bytes(original)
+        keys = frozenset(list_page.ListRecord(MORTY.id, item).delivery_key for item in (first, damaged))
+        self.assertEqual(list_page.delivered_seen(root), keys)
+        self.assertEqual(json.loads(seen.read_text()), {"other": ["kept"], scope: sorted(keys)})
+
     def test_studio_render_reads_no_seen_record(self) -> None:
         root = self.root / "reviews"
         delivery = self.add("Delivery beside the cached page", the_list.ItemState.DELIVERED)
