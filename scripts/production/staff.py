@@ -6623,13 +6623,18 @@ def _require_known_retirement_duties(row: StaffRow) -> None:
         raise StaffRefused(f"{row.name} holds duties unknown to this copy: {names}. Run retirement from a current copy.")
 
 
+def retirement_duties(row: StaffRow) -> tuple[Duty, ...]:
+    """Return the duties that retirement must transfer."""
+    _require_known_retirement_duties(row)
+    return tuple(dict.fromkeys(row.duties)) if _current_staff_row(row) else ()
+
+
 def hand_over_retirement_duties(record: StaffSnapshot, row: StaffRow, to: str | None, *,
                                list_to: str | None = None) -> bool:
     """Require a recipient for the duties before retirement continues."""
-    _require_known_retirement_duties(row)
-    if not row.duties or not _current_staff_row(row):
+    duties = retirement_duties(row)
+    if not duties:
         return False
-    duties = tuple(dict.fromkeys(row.duties))
     if to is None:
         candidates = sorted((member for member in record.rows if member.id != row.id and can_take_duty(member)),
                             key=lambda member: (member.kind, record.qualified_name(member), member.id))

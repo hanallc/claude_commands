@@ -3137,6 +3137,7 @@ class RetireUnitTests(ShutdownRepositoryFixture):
         _ = self.enterContext(mock.patch.object(shutdown, "MAC_CLAIMS", self.root / "claims"))
         _ = self.enterContext(mock.patch.object(shutdown, "retirement_production_of", production_of))
         _ = self.enterContext(mock.patch.object(shutdown, "retirement_run", self.fake_run))
+        _ = self.enterContext(mock.patch.object(shutdown, "read_peer_retirement_mirrors", side_effect=self.peer_mirror_call))
         _ = self.enterContext(mock.patch.object(stop_resume, "stop", self.stop_session))
         _ = self.enterContext(mock.patch.object(unit_move, "processes_inside", nothing_inside))
         _ = self.enterContext(mock.patch.object(shutdown, "retirement_reservations", no_reservations))
@@ -3209,6 +3210,14 @@ class RetireUnitTests(ShutdownRepositoryFixture):
         output = io.StringIO()
         with redirect_stdout(output), redirect_stderr(output):
             code = shutdown.main(["retire", reference or str(self.unit_staff_id), *arguments])
+        return code, output.getvalue()
+
+    def peer_mirror_call(self, identity: staff.StaffId) -> tuple[int, str]:
+        self.assertEqual(identity, self.unit_staff_id)
+        output = io.StringIO()
+        with (mock.patch.object(copies, "remote_registry", return_value=self.root / "peer-mirrors"),
+              redirect_stdout(output)):
+            code = shutdown.main(["_retire-check-mirrors", identity])
         return code, output.getvalue()
 
     def remote_call(self, args: list[str], stdin: str = "", limit: remote.RemoteCallLimit = remote.STANDARD_TIME_LIMIT, *,
@@ -3952,6 +3961,45 @@ class RetireUnitTests(ShutdownRepositoryFixture):
 
     def test_retirement_reports_remote_completion_errors_and_preserves_race_refusals(self) -> None:
         row = self.move_to_other_machine()
+        reference = staff.authority_snapshot().qualified_name(row)
+        journal = self.root / "remote-shutdown/retire-worktrees" / f"{row.id}.json"
+        with mock.patch.object(copies, "remove_trees", side_effect=copies.CopyError("fixture copy failure")):
+            code, output = self.retire()
+        self.assertEqual(code, 0, output)
+
+        def fail_completion(args: list[str], stdin: str = "",
+                            limit: remote.RemoteCallLimit = remote.STANDARD_TIME_LIMIT) -> tuple[int, str]:
+            del limit
+            request = cast(dict[str, object], json.loads(stdin))
+            self.assertEqual(args, ["_unit-local"])
+            self.assertEqual(request["action"], "retire-complete")
+            return 1, json.dumps({
+                "code": 1, "identity": row.id, "session": row.current_session,
+                "machine": "mac", "worktree": str(self.worktree), "output": "fixture remote completion failed",
+            })
+
+        with mock.patch.object(shutdown, "run_remote", side_effect=fail_completion):
+            code, output = self.retire(reference=reference)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(output.splitlines(), [
+            "Remote cleanup is incomplete: fixture remote completion failed. Cleanup journal retained. "
+            + f"Run agents retire {row.id} again.",
+        ])
+        self.assertTrue(journal.exists())
+        self.assertTrue(shutdown.retirement_journal(row).exists())
+        _ = git(self.worktree, "switch", "-qc", "replacement")
+        code, output = self.retire(reference=reference)
+        self.assertEqual(code, 1, output)
+        self.assertEqual(output.splitlines(), [
+            "The local branch changed after the merge check. The checkout is present. "
+            + f"This attempt removed no branch refs. Run agents retire {row.id} again.",
+        ])
+        self.assertEqual(git(self.worktree, "branch", "--show-current"), "replacement")
+        self.assertTrue(journal.exists())
+        self.assertTrue(shutdown.retirement_journal(row).exists())
+
+    def test_staff_id_retirement_retry_exits_one_when_ssh_fails(self) -> None:
+        row = self.move_to_other_machine()
         journal = self.root / "remote-shutdown/retire-worktrees" / f"{row.id}.json"
         with mock.patch.object(copies, "remove_trees", side_effect=copies.CopyError("fixture copy failure")):
             code, output = self.retire()
@@ -3966,13 +4014,20 @@ class RetireUnitTests(ShutdownRepositoryFixture):
 
         with mock.patch.object(shutdown, "run_remote", side_effect=fail_completion):
             code, output = self.retire()
-        self.assertEqual(code, 0, output)
+        self.assertEqual(code, 1, output)
         self.assertEqual(output.splitlines(), [
             "Remote cleanup is incomplete: fixture remote completion failed. Cleanup journal retained. "
             + f"Run agents retire {row.id} again.",
         ])
         self.assertTrue(journal.exists())
         self.assertTrue(shutdown.retirement_journal(row).exists())
+
+    def test_retirement_reports_a_remote_checkout_race(self) -> None:
+        row = self.move_to_other_machine()
+        journal = self.root / "remote-shutdown/retire-worktrees" / f"{row.id}.json"
+        with mock.patch.object(copies, "remove_trees", side_effect=copies.CopyError("fixture copy failure")):
+            code, output = self.retire()
+        self.assertEqual(code, 0, output)
         _ = git(self.worktree, "switch", "-qc", "replacement")
 
         def retry_reply(args: list[str], stdin: str = "",
@@ -5294,6 +5349,20 @@ fi
         row = self.move_to_other_machine()
         registry = self.root / "caller-mirrors"
         remote_registry = self.root / "worktree-mirrors"
+        remote_registry.mkdir()
+
+        def registry_for_host() -> Path:
+            return remote_registry if remote.local_machine() == "mac" else registry
+
+        with mock.patch.object(copies, "remote_registry", side_effect=registry_for_host):
+            self.check_busy_mirror_refusal(row)
+        self.assertEqual(list(remote_registry.glob("*.json")), [])
+        self.assertFalse((self.root / "remote-shutdown/retire-worktrees" / f"{row.id}.json").exists())
+
+    def test_remote_retirement_refuses_a_busy_worktree_mirror_without_writing_a_forwarding_journal(self) -> None:
+        row = self.move_to_other_machine()
+        registry = self.root / "caller-mirrors"
+        remote_registry = self.root / "worktree-mirrors"
 
         def registry_for_host() -> Path:
             return remote_registry if remote.local_machine() == "mac" else registry
@@ -5321,10 +5390,18 @@ fi
         parent = before.parent_of(row)
         assert parent is not None
         mirror = copies.RemoteMirror(str(row.id), copies.SelectedRepository("hana"), "mac", "mirror/alpha", "alpha-session")
-        copies.register_remote(mirror)
+        registry = self.root / "worktree-mirrors"
+        with mock.patch.object(copies, "remote_registry", return_value=registry):
+            copies.register_remote(mirror)
+            registration = copies.remote_record_path(mirror)
+
+        def registry_for_host() -> Path:
+            return registry if remote.local_machine() == "mac" else self.root / "caller-mirrors"
+
         journal = shutdown.retirement_journal(row)
         worktree_journal = self.root / "remote-shutdown/retire-worktrees" / journal.name
-        with (mock.patch.object(copies, "request_mirror_removal",
+        with (mock.patch.object(copies, "remote_registry", side_effect=registry_for_host),
+              mock.patch.object(copies, "request_mirror_removal",
                                side_effect=[None, copies.RemoteHostUnreachable("fixture mirror host offline")]) as probe,
               mock.patch.object(shutdown, "retirement_move_list_items", wraps=shutdown.retirement_move_list_items) as move):
             code, output = self.retire("--duty-to", parent.id)
@@ -5335,10 +5412,11 @@ fi
         self.assertEqual(self.stops(), [])
         self.assertFalse(journal.exists())
         self.assertFalse(worktree_journal.exists())
-        self.assertTrue(copies.remote_record_path(mirror).is_file())
+        self.assertTrue(registration.is_file())
         move.assert_not_called()
 
-        with fake_remote_removal((mirror,)), mock.patch.object(copies, "request_mirror_removal"):
+        with (mock.patch.object(copies, "remote_registry", side_effect=registry_for_host),
+              fake_remote_removal(()), mock.patch.object(copies, "request_mirror_removal")):
             code, output = self.retire("--duty-to", parent.id)
         self.assertEqual(code, 0, output)
         self.assertIn("alpha retired", output)
@@ -5387,6 +5465,48 @@ fi
                 self.assertFalse(journal.exists())
                 self.assertFalse(worktree_journal.exists())
 
+    def test_remote_retirement_checks_unknown_and_test_duties_before_writing_journals(self) -> None:
+        row = self.move_to_other_machine()
+        snapshot = staff.authority_snapshot()
+        parent = snapshot.parent_of(row)
+        assert parent is not None
+        unknown = replace(row, unknown_duties=("future-duty",))
+        atomic_file.write_text_atomic(self.staff.staff_file, replace(snapshot, rows=tuple(
+            unknown if member.id == row.id else member for member in snapshot.rows)).encode())
+        test_parent = fixture_member("test_showrunner", name="fixture-test-showrunner")
+        test_unit = fixture_member("test_unit", name="fixture-test-unit", parent=test_parent.id,
+                                   worktree=staff.PresentWorktree("mac", self.root / "test-checkout"))
+        before = staff.authority_snapshot()
+        for member, expected in ((unknown, "holds duties unknown to this copy"), (test_unit, "is a test unit")):
+            with (self.subTest(kind=member.kind),
+                  mock.patch.object(shutdown, "save_retirement_completion") as save):
+                code, output = self.retire("--duty-to", parent.id, reference=member.id)
+            self.assertEqual(code, 1, output)
+            self.assertIn(expected, output)
+            self.assertIn("Retirement removed nothing", output)
+            self.assertEqual(staff.authority_snapshot(), before)
+            self.assertEqual(self.stops(), [])
+            save.assert_not_called()
+
+        arguments = {"action": "retire", "identity": row.id, "merge_branch": "main", "duty_to": parent.id,
+                     "rows": [member.to_json() for member in before.rows]}
+        with mock.patch.object(shutdown, "save_retirement_completion") as save:
+            code, output = self.remote_call(["_unit-local"], json.dumps(arguments))
+        self.assertEqual(code, 1, output)
+        reply = cast(dict[str, object], json.loads(output))
+        self.assertIs(reply.get("retirement_started"), False)
+        self.assertIn("holds duties unknown to this copy", str(reply["output"]))
+        save.assert_not_called()
+
+    def test_retirement_completion_keeps_duties_on_inactive_rows(self) -> None:
+        row = fixture_member("producer", name="fixture-inactive-duty", worktree=staff.PresentWorktree("mac", self.worktree))
+        row = replace(row, duties=(staff.Duty.SCRATCH_FOLDER_CLEANER,))
+        for inactive in (replace(row, retirement=staff.RetiredProducer("fixture")),
+                         replace(row, doc=staff.WrappedDoc("mac", self.doc))):
+            with self.subTest(row=inactive):
+                self.assertFalse(staff.hand_over_retirement_duties(staff.StaffSnapshot((inactive,)), inactive, row.id))
+                self.assertEqual(shutdown.retirement_completed_row(inactive), inactive)
+
     def test_remote_retirement_keeps_the_forwarding_journal_when_retire_loses_ssh(self) -> None:
         row = self.move_to_other_machine()
         before = staff.authority_snapshot()
@@ -5407,7 +5527,7 @@ fi
         with mock.patch.object(shutdown, "run_remote", side_effect=lose_retire):
             code, output = self.retire()
         self.assertEqual(code, 1, output)
-        self.assertEqual(actions, ["retire-check", "retire-v3"])
+        self.assertEqual(actions, ["retire-check", "retire"])
         self.assertIn("Cannot confirm retirement on the worktree host", output)
         self.assertIn("Cleanup journal retained.", output)
         self.assertNotIn("Retirement removed nothing", output)
@@ -5494,50 +5614,6 @@ fi
         self.assertFalse(worktree_journal.exists())
         self.assertFalse(self.worktree.exists())
 
-    def test_remote_retirement_refuses_incompatible_replies(self) -> None:
-        row = self.move_to_other_machine()
-        before = staff.authority_snapshot()
-        journal = shutdown.retirement_journal(row)
-        worktree_journal = self.root / "remote-shutdown/retire-worktrees" / journal.name
-
-        for incompatible_step in (shutdown.RetirementRun.CHECK, shutdown.RetirementRun.RETIRE):
-            with self.subTest(step=incompatible_step):
-                actions: list[object] = []
-
-                def older_host(args: list[str], stdin: str = "", limit: remote.RemoteCallLimit = remote.STANDARD_TIME_LIMIT,
-                               *, propagate_timeout: bool = False) -> tuple[int, str]:
-                    if args == ["_unit-local"]:
-                        payload = cast(dict[str, object], json.loads(stdin))
-                        action = payload["action"]
-                        actions.append(action)
-                        if action == incompatible_step.value:
-                            return 0, json.dumps({
-                                "code": 0, "identity": row.id, "session": row.current_session,
-                                "machine": "mac", "worktree": str(self.worktree), "output": "",
-                                "cleanup_pending": incompatible_step is shutdown.RetirementRun.RETIRE,
-                                "retirement_started": incompatible_step is shutdown.RetirementRun.RETIRE,
-                            })
-                    return self.remote_call(args, stdin, limit, propagate_timeout=propagate_timeout)
-
-                with mock.patch.object(shutdown, "run_remote", side_effect=older_host):
-                    code, output = self.retire()
-                self.assertEqual(code, 1, output)
-                self.assertIn("Update the retirement command on mac", output)
-                if incompatible_step is shutdown.RetirementRun.CHECK:
-                    self.assertIn("Retirement removed nothing", output)
-                    self.assertFalse(journal.exists())
-                    expected = ["retire-check"]
-                else:
-                    self.assertNotIn("Retirement removed nothing", output)
-                    self.assertIn("Cleanup journal retained.", output)
-                    self.assertTrue(journal.exists())
-                    expected = ["retire-check", "retire-v3"]
-                self.assertEqual(actions, expected)
-                self.assertEqual(staff.authority_snapshot(), before)
-                self.assertEqual(self.stops(), [])
-                self.assertFalse(worktree_journal.exists())
-                self.assertTrue(self.worktree.is_dir())
-
     def test_remote_retirement_keeps_both_journals_after_a_duty_transfer(self) -> None:
         row = self.move_to_other_machine()
         duty = staff.Duty.SCRATCH_FOLDER_CLEANER
@@ -5547,18 +5623,17 @@ fi
         journal = shutdown.retirement_journal(row)
         worktree_journal = self.root / "remote-shutdown/retire-worktrees" / journal.name
 
-        def lose_protocol(args: list[str], stdin: str = "", limit: remote.RemoteCallLimit = remote.STANDARD_TIME_LIMIT,
+        def lose_reply(args: list[str], stdin: str = "", limit: remote.RemoteCallLimit = remote.STANDARD_TIME_LIMIT,
                           *, propagate_timeout: bool = False) -> tuple[int, str]:
             code, output = self.remote_call(args, stdin, limit, propagate_timeout=propagate_timeout)
             if args == ["_unit-local"] and json.loads(stdin)["action"] == shutdown.RetirementRun.RETIRE.value:
                 reply = cast(dict[str, object], json.loads(output))
                 self.assertIs(reply["retirement_started"], True)
-                del reply["retirement_protocol"]
-                output = json.dumps(reply)
+                return 255, ""
             return code, output
 
         with mock.patch.object(staff, "remove_unit_for_retirement", side_effect=OSError("fixture staff removal failure")):
-            with mock.patch.object(shutdown, "run_remote", side_effect=lose_protocol):
+            with mock.patch.object(shutdown, "run_remote", side_effect=lose_reply):
                 code, output = self.retire("--duty-to", parent.id)
             self.assertEqual(code, 1, output)
             self.assertIn("Cannot confirm retirement on the worktree host", output)
@@ -5581,6 +5656,43 @@ fi
         self.assertIn("alpha retired", output)
         self.assertFalse(journal.exists())
         self.assertFalse(worktree_journal.exists())
+
+    def test_remote_retirement_refuses_to_lose_duties_on_an_older_host(self) -> None:
+        row = self.move_to_other_machine()
+        duty = staff.Duty.SCRATCH_FOLDER_CLEANER
+        _ = staff.move_duty(duty, row.id)
+        before = staff.authority_snapshot()
+        holder = before.by_id(row.id)
+        parent = before.parent_of(row)
+        assert holder is not None and parent is not None
+        actions: list[object] = []
+
+        def older_host(args: list[str], stdin: str = "",
+                       limit: remote.RemoteCallLimit = remote.STANDARD_TIME_LIMIT) -> tuple[int, str]:
+            if args != ["_unit-local"]:
+                return self.remote_call(args, stdin, limit)
+            payload = cast(dict[str, object], json.loads(stdin))
+            action = payload["action"]
+            actions.append(action)
+            if action == "retire":
+                # The old host removes the row and ignores the requested duty transfer.
+                staff.remove_unit_for_retirement(holder, parent, before.children(row.id, "worker"), "a" * 32)
+                return 1, ""
+            code, output = self.remote_call(args, stdin, limit)
+            reply = cast(dict[str, object], json.loads(output))
+            self.assertEqual(code, 0, output)
+            del reply["retirement_protocol"]
+            return code, json.dumps(reply)
+
+        with mock.patch.object(shutdown, "run_remote", side_effect=older_host):
+            code, output = self.retire("--duty-to", parent.id)
+        self.assertEqual(code, 1, output)
+        self.assertEqual(actions, ["retire-check"])
+        self.assertIn("Update the retirement command on mac", output)
+        self.assertIn(f"agents retire {row.id} --duty-to {parent.id}", output)
+        self.assertEqual(staff.authority_snapshot(), before)
+        self.assertFalse(shutdown.retirement_journal(row).exists())
+        self.assertFalse((self.root / "remote-shutdown/retire-worktrees" / f"{row.id}.json").exists())
 
     def test_legacy_mirror_check_preserves_the_old_callers_status_codes(self) -> None:
         before = staff.authority_snapshot()
@@ -5678,7 +5790,7 @@ fi
         other = copies.RemoteMirror("beta-unit", copies.SelectedRepository("hana"), "mac", "mirror/beta", "beta-session")
         copies.register_remote(other)
         with (mock.patch.object(shutdown, "other_machine", return_value="mac"),
-              mock.patch.object(shutdown, "run_remote", return_value=(255, "")) as peer):
+              mock.patch.object(shutdown, "read_peer_retirement_mirrors", return_value=(255, "")) as peer):
             code, output = self.retire()
         self.assertEqual(code, 0, output)
         self.assertIsNone(staff.by_id(self.unit_staff_id), output)
@@ -5691,7 +5803,7 @@ fi
                                      str(self.root / "mirrors/alpha"), "alpha-session")
         with (local_mirror_removal_transport(self.root),
               mock.patch.object(shutdown, "other_machine", return_value="mac"),
-              mock.patch.object(shutdown, "run_remote", return_value=(255, "")) as peer):
+              mock.patch.object(shutdown, "read_peer_retirement_mirrors", return_value=(255, "")) as peer):
             _ = write_shutdown_fixture_setting(self.root / ".claude/config/mac_test.conf", "mirror_root=~/mirrors\n")
             self.assertEqual(publish_mirror(mirror), 0)
             code, _, diagnostic = self.retire_with_mirror_diagnostic()
@@ -5701,27 +5813,31 @@ fi
         self.assertFalse(copies.remote_record_path(mirror).exists(), diagnostic)
         peer.assert_not_called()
 
-    def test_local_mac_retirement_leaves_a_busy_mirror_in_the_natedev_registry(self) -> None:
+    def test_local_mac_retirement_refuses_a_busy_mirror_in_the_natedev_registry(self) -> None:
         row = staff.by_id(self.unit_staff_id)
         assert row is not None
         row = staff.set_worktree(row.id, staff.PresentWorktree("mac", self.worktree), expected=row.worktree)
+        before = staff.authority_snapshot()
+        sessions_before = self.claude.copy()
         mirror = copies.RemoteMirror(str(row.id), copies.SelectedRepository("hana"), "mac", "mirror/alpha", "alpha-session")
         with (ExitStack() as held, mock.patch.object(shutdown, "local_machine", return_value="mac"),
               mock.patch.object(shutdown, "other_machine", return_value="natedev"),
-              mock.patch.object(remote, "local_machine", return_value="mac"),
-              mock.patch.object(shutdown, "run_remote", return_value=(255, "")) as peer):
+              mock.patch.object(shutdown, "retirement_move_list_items") as move_items):
             with mock.patch.object(copies, "remote_registry", return_value=self.root / "peer-mirrors"):
                 copies.register_remote(mirror)
                 _ = held.enter_context(copies.remote_lease(mirror))
                 registration = copies.remote_record_path(mirror)
             code, output = self.retire()
-        self.assertEqual(code, 0, output)
-        self.assertIn("alpha retired", output)
-        self.assertIsNone(staff.by_id(row.id))
+        self.assertEqual(code, 1, output)
+        self.assertIn("alpha-session", output)
+        self.assertIn("mirror/alpha", output)
+        self.assertEqual(staff.authority_snapshot(), before)
+        self.assertEqual(self.claude, sessions_before)
+        self.assertEqual(self.stops(), [])
         self.assertFalse(shutdown.retirement_journal(row).exists())
-        self.assertFalse(self.worktree.exists())
+        self.assertTrue(self.worktree.exists())
         self.assertTrue(registration.is_file())
-        peer.assert_not_called()
+        move_items.assert_not_called()
 
     def check_busy_mirror_refusal(self, row: staff.StaffRow) -> None:
         staff_before = staff.authority_snapshot()
