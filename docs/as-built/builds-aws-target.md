@@ -1192,8 +1192,10 @@ The table and snapshot commands never deploy a policy.
 `DoorStartStopPolicy` (`natedev-door-start-stop`) lets the scaler user start and stop only the natedev-door relay (List 2880).
 It allows `ec2:StartInstances` and `ec2:StopInstances` on us-east-2 instances with the tag `Name=natedev-door` and no `Workload` tag.
 The budget block denies `ec2:StartInstances`, so a relay start fails while the block is attached.
-The first deploy of this policy requires `deploy.py up --approve-resources`.
-Until then, a gate change refuses, because it changes only resources whose names start with `Gate`.
+The first deploy of this policy requires `deploy.py prepare`, then `deploy.py apply --approve-resources`.
+That apply also replaces the scaler key.
+`deploy.py up` cannot deploy it: a gate change refuses a resource whose name does not start with `Gate`.
+Until the apply, `deploy.py up` refuses each gate change for this reason.
 The snapshot atomically writes prices and quota values together in `spot-prices.json`.
 The existing `prices` array keeps its ranking format: `region`, `zone`, `instance_type`, `usd_per_hour`, and `read_at`.
 The new `regions` array stores `region`, `read_at`, `standard_vcpus`, and `gpu_vcpus`.
