@@ -584,6 +584,20 @@ class DetachedRunsTests(unittest.TestCase):
         self.assertEqual(worker_lifecycle.read_json_object(record)["finish_source_root"], str(original))
         self.assertFalse(pin.exists())
 
+    def test_a_work_tree_run_finishes_with_the_main_checkout_code(self) -> None:
+        main = self.root / "main"
+        work = self.root / "work"
+        private = main / ".git/worktrees/work"
+        private.mkdir(parents=True)
+        _ = (private / "commondir").write_text("../..\n")
+        (work / "scripts/agents").mkdir(parents=True)
+        _ = (work / ".git").write_text(f"gitdir: {private}\n")
+        self.assertEqual(detached_runs._main_checkout(work), work)  # pyright: ignore[reportPrivateUsage]
+        (main / "scripts/agents").mkdir(parents=True)
+        (main / "scripts/agents/detached_runs.py").touch()
+        self.assertEqual(detached_runs._main_checkout(work), main.resolve())  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(detached_runs._main_checkout(main), main)  # pyright: ignore[reportPrivateUsage]
+
     def test_supervisor_keeps_completion_when_the_command_changes_its_module(self) -> None:
         module_name = "_fixture_detached_completion"
         module = self.root / f"{module_name}.py"
@@ -8891,22 +8905,26 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
         self.assertEqual(saved["delivery"], f"sent: worker {row.name} at {pane}")
         self.assertNotIn("push_retries", saved)
 
-    def test_waiter_ends_when_the_completion_waits_on_a_worker_with_no_open_pane(self) -> None:
-        for open_pane, expected in ((False, 0), (True, detached_runs.FINISH_RETRY)):
-            with self.subTest(open_pane=open_pane):
+    def test_waiter_ends_when_the_completion_waits_on_a_worker_that_is_not_in_a_turn(self) -> None:
+        statuses: tuple[herdr.AgentStatus | None, ...] = (
+            None, herdr.AgentStatus.IDLE, herdr.AgentStatus.DONE, herdr.AgentStatus.WORKING)
+        for index, status in enumerate(statuses):
+            with self.subTest(status=status):
                 row = self.fixture.worker(family="codex")
-                pane = f"w1:p{int(open_pane)}"
-                if open_pane:
-                    self.fixture.world.add(row, pane, family="codex")
-                record = self.record(row, f"reply-wait-{open_pane}")
+                pane = f"w1:p{index}"
+                record = self.record(row, f"reply-wait-{index}")
                 record.update(status="finished", exit_code=0, completion_pending=True, shell_waiter=True,
                               delivery=f"sent: worker {row.name} at {pane}")
                 path = Path(record["log"]).with_suffix(".json")
                 write_text_atomic(path, json.dumps(record))
+                observed = (worker_panes.ClosedWorker(row) if status is None
+                            else worker_panes.OpenWorker(row, pane, f"terminal-{pane}", status))
 
                 with (patch.object(turn_end, "run_finished",
                                    return_value=detached_runs.CompletionReplay.RETRY) as finished,
+                      patch.object(worker_panes, "observe_worker", return_value=observed),
                       patch.object(time, "sleep") as delay):
+                    expected = detached_runs.FINISH_RETRY if status == herdr.AgentStatus.WORKING else 0
                     self.assertEqual(waiter_fixture.finish(path, 0), expected)
                 finished.assert_called_once()
                 delay.assert_not_called()

@@ -1785,15 +1785,13 @@ Failed renders add no render time.
 A cached Accounts response carries its render failure to the status line.
 
 The Logins card appears before Accounts. When Moves is present, it appears after Moves.
-It lists reported login ends in date order, with one row per account and machine.
-The card matches each row by SSH alias and account.
+On natedev, it lists reported login ends in date order, with one row per account.
 A row clears when its stored end changes. Each row gives the `/login` action.
 The card uses account colors and formats dates in the user's zone.
 `login_card.error_days` and `login_card.warning_days` set the color limits.
 The card uses the timer's selector for the next sitting or safety request.
-On the other machine, the card reads the copy from the sending machine's timer.
-It shows **Login requests unavailable.** if the copy is missing or older than two peer intervals plus the peer timeout.
-It shows **No login request.** when no requested date remains.
+The card shows **Login requests unavailable.** if it cannot read the reminder state.
+The card is hidden when no reported date remains or when the page runs on the Mac.
 
 The Accounts table has two swatch columns without a heading.
 The account swatch column is between **account** and **left**.
@@ -3251,6 +3249,15 @@ The page title is The Studio.
 `list_page.render` provides the rows, filters, script and status line.
 The Studio menu entry uses `list_page.waiting_updates` for its New badge.
 The first news request moves the saved List seen set to Studio and keeps any unread updates.
+The Delivered pill shows New when its count includes an unseen delivery.
+Clicking Delivered saves only the unseen deliveries that match the active filters.
+The Studio sends the server request token with the save.
+The Studio treats an invalid seen record as empty.
+Each save of the seen record renders each cached Studio query again.
+Reloading or refreshing the Studio keeps the mark off until another delivery appears.
+The Studio keeps saved acknowledgments when a List record cannot load.
+If a save fails, the Studio shows a retry message whenever the failed delivery shows the mark.
+If the save succeeds after a timeout, the next refresh clears the mark and the retry message.
 The Filter line follows the Producer picture tabs.
 The Owner and Tag filters share the same picker as the item tags.
 Click or tab to a filter to open its menu.

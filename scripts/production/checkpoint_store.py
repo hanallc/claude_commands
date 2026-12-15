@@ -8,6 +8,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 from pathlib import Path
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
@@ -96,19 +97,18 @@ def _locked(folder: Path) -> Generator[None]:
         os.close(descriptor)
 
 
-def save(state_dir: Path, checkpoint: Checkpoint, *, only_if_absent: bool = False) -> bool:
+def save(state_dir: Path, checkpoint: Checkpoint) -> bool:
     path = checkpoint_path(state_dir, checkpoint.unit_id, checkpoint.phase, checkpoint.commit)
     path.parent.mkdir(parents=True, exist_ok=True)
     with _locked(path.parent):
         previous = _read(path)
-        if only_if_absent:
-            if previous is not None:
-                return False
-            if not path.exists():
-                return create_text_atomic(path, _encode(checkpoint))
         if previous is not None:
-            if (previous.time, previous.event_id) >= (checkpoint.time, checkpoint.event_id):
+            old_key = previous.time, previous.event_id
+            new_key = checkpoint.time, checkpoint.event_id
+            if old_key > new_key or (old_key == new_key and previous.repository == checkpoint.repository):
                 return False
+            if old_key == new_key:
+                checkpoint = checkpoint._replace(seen_tick=previous.seen_tick)
             checkpoint = checkpoint._replace(reported=previous.reported)
         write_text_atomic(path, _encode(checkpoint))
         return True
@@ -184,27 +184,128 @@ def read_all(state_dir: Path) -> tuple[list[Checkpoint], list[str]]:
     return checkpoints, problems
 
 
-def event_repository(event: dict[str, object], start: dict[str, object]) -> Path:
-    from scripts.direct import pass_record
+def is_commit(checkout: Path, commit: str, *, strict: bool = False, timeout: float | None = None) -> bool:
+    try:
+        result = subprocess.run(["git", "-C", str(checkout), "rev-parse", "--verify", "--quiet", "--end-of-options",
+                                 f"{commit}^{{commit}}"], capture_output=True, text=True, check=False, timeout=timeout,
+                                env={**os.environ, "GIT_NO_LAZY_FETCH": "1"} if strict else None)
+    except subprocess.TimeoutExpired as error:
+        raise TimeoutError(f"{checkout}: Git rev-parse exceeded its deadline") from error
+    if strict and (result.returncode not in (0, 1) or result.stderr):
+        raise ValueError(f"{checkout}: {result.stderr.strip() or 'cannot read the checkpoint commit'}")
+    return result.returncode == 0 and result.stdout.strip() == commit
+
+
+def phase_checkout_override(session_dir: Path, phase: str, *, strict: bool = False,
+                            timeout: float | None = None) -> Path | None:
+    from scripts.direct import phase_reservation
     from scripts.lib import git_files
+
+    directory = phase_reservation.phase_directory(session_dir, phase)
+    baseline_path = directory / phase_reservation.BASELINE_FILE
+    try:
+        checkout = phase_reservation.phase_worktree_override(directory)
+        if checkout is None or not checkout.is_dir() or not baseline_path.is_file():
+            return None
+        baseline = phase_reservation.read_baseline_file(baseline_path)
+        _ = git_files.at(checkout.resolve())
+    except (FileNotFoundError, git_files.NotACheckout, git_files.MissingReferencedGitDirectory):
+        return None
+    except (OSError, UnicodeError, git_files.GitFilesError):
+        if strict:
+            raise
+        return None
+    return checkout if baseline is not None and COMMIT.fullmatch(baseline) and is_commit(
+        checkout, baseline, strict=strict, timeout=timeout) else None
+
+
+class MissingCheckpointWorktree(ValueError):
+    """No saved worktree remains for the checkpoint."""
+
+
+def event_repository(event: dict[str, object], start: dict[str, object], *,
+                     session_dir: Path | None = None, phase_working_dir: str = "",
+                     seed_git_seconds: float | None = None) -> Path:
+    from scripts.direct import pass_record
+    from scripts.lib import git_files, unit_runs
     from scripts.worktree.worktree_records import resolve_saved_path
 
+    for_seed = seed_git_seconds is not None
     saved = pass_record.string(event.get("checkpoint_repository"))
     if saved and Path(saved).is_absolute():
-        return resolve_saved_path(Path(saved))
-    folder = Path(pass_record.string(event.get("working_dir")) or pass_record.string(start.get("working_dir")))
-    if not folder.is_absolute():
-        raise ValueError("the checkpoint has no saved worktree")
-    return git_files.locate(resolve_saved_path(folder)).common_dir
+        repository = resolve_saved_path(Path(saved))
+        if for_seed:
+            try:
+                repository = repository.resolve(strict=True)
+            except FileNotFoundError as error:
+                raise MissingCheckpointWorktree(repository) from error
+        return repository
+    commit = _text(event, "checkpoint_commit")
+    phase = _text(event, "phase_id")
+    if not COMMIT.fullmatch(commit):
+        raise ValueError("invalid checkpoint commit")
+    folders = (pass_record.string(event.get("working_dir")), phase_working_dir,
+               pass_record.string(start.get("working_dir")))
+    checked: set[Path] = set()
+    found: list[Path] = []
+
+    def check(checkout: Path) -> Path | None:
+        if checkout in checked:
+            return None
+        checked.add(checkout)
+        if for_seed:
+            try:
+                _ = checkout.stat()
+                repository = git_files.locate(checkout).common_dir
+            except (FileNotFoundError, git_files.NotACheckout, git_files.MissingReferencedGitDirectory):
+                return None
+            found.append(repository)
+            return repository if is_commit(checkout, commit, strict=True, timeout=seed_git_seconds) else None
+        return git_files.locate(checkout).common_dir if is_commit(checkout, commit) else None
+
+    for folder in folders:
+        if Path(folder).is_absolute() and (repository := check(resolve_saved_path(Path(folder)))) is not None:
+            return repository
+
+    saved_run = Path(pass_record.string(event.get("session_dir")) or pass_record.string(start.get("session_dir")))
+    run_id = pass_record.string(event.get("run_id")) or pass_record.string(start.get("run_id"))
+    if session_dir is not None:
+        runs = (session_dir,)
+    elif saved_run.is_absolute():
+        runs = (saved_run,)
+    elif run_id and Path(run_id).name == run_id and run_id not in (".", ".."):
+        runs = tuple(root / run_id for root in unit_runs.run_roots())
+    else:
+        runs = ()
+    for run in runs:
+        if (checkout := phase_checkout_override(run, phase, strict=for_seed, timeout=seed_git_seconds)) is not None:
+            if (repository := check(checkout)) is not None:
+                return repository
+    if for_seed:
+        if found:
+            return found[0]
+        raise MissingCheckpointWorktree(f"no saved worktree for checkpoint {commit}")
+    raise ValueError(f"cannot find checkpoint {commit} in the saved worktree")
 
 
-def history_checkpoints(selection: tuple[str, str, str] | None = None) -> tuple[list[Checkpoint], list[str]]:
+class HistoryCheckpoints(NamedTuple):
+    records: list[Checkpoint]
+    problems: list[str]
+    skipped: int
+
+
+def history_checkpoints(selection: tuple[str, str, str] | None = None, *,
+                        seed_git_seconds: float | None = None,
+                        verified: dict[tuple[str, str], Checkpoint] | None = None) -> HistoryCheckpoints:
     from scripts.direct import pass_record, plan_history
     from scripts.lib import unit_runs
 
     candidates: dict[tuple[str, str, str], Checkpoint] = {}
+    newest_only = seed_git_seconds is not None or verified is not None
+    newest: dict[tuple[str, str], tuple[float, str]] = {}
     drops: dict[tuple[str, str], float] = {}
     problems: list[str] = []
+    skipped = 0
     folder = plan_history.history_root() / "runs"
     try:
         paths = sorted(folder.iterdir())
@@ -223,6 +324,9 @@ def history_checkpoints(selection: tuple[str, str, str] | None = None) -> tuple[
             continue
         if not unit:
             continue
+        phase_folders = {pass_record.string(event.get("phase_instance_id")):
+                         pass_record.string(event.get("working_dir"))
+                         for event in history.events if event.get("event_type") == "phase_started"}
         for event in history.events:
             kind = event.get("event_type")
             if kind not in ("checkpoint", "phase_dropped"):
@@ -236,19 +340,81 @@ def history_checkpoints(selection: tuple[str, str, str] | None = None) -> tuple[
                     when = finite_timestamp(event["timestamp_epoch"])
                     drops[unit, phase] = max(when, drops.get((unit, phase), when))
                     continue
-                record = from_event(unit, event, event_repository(event, start))
+                if newest_only:
+                    # A missing checkout still excludes older checkpoints of this phase.
+                    order = finite_timestamp(event["timestamp_epoch"]), _text(event, "event_id")
+                    newest[unit, phase] = max(order, newest.get((unit, phase), order))
+                if verified is None:
+                    phase_folder = phase_folders.get(pass_record.string(event.get("phase_instance_id")), "")
+                    repository = event_repository(event, start, phase_working_dir=phase_folder,
+                                                  seed_git_seconds=seed_git_seconds)
+                    record = from_event(unit, event, repository)
+                else:
+                    candidate = verified.get((unit, pass_record.string(event.get("event_id"))))
+                    if candidate is None or from_event(unit, event, candidate.repository) != candidate:
+                        continue
+                    record = candidate
                 key = unit, phase, record.commit
                 previous = candidates.get(key)
                 if previous is None or (record.time, record.event_id) > (previous.time, previous.event_id):
                     candidates[key] = record
+            except MissingCheckpointWorktree:
+                skipped += 1
             except (*CHECKPOINT_ERRORS, RuntimeError) as error:
                 problems.append(f"{path}: {error}")
-    return [record for record in candidates.values()
-            if (drop := drops.get((record.unit_id, record.phase))) is None or record.time > drop], problems
+    records: list[Checkpoint] = []
+    for record in candidates.values():
+        phase_key = record.unit_id, record.phase
+        drop = drops.get(phase_key)
+        if drop is not None and record.time <= drop:
+            continue
+        if newest_only and (record.time, record.event_id) != newest[phase_key]:
+            continue
+        records.append(record)
+    return HistoryCheckpoints(records, problems, skipped)
 
 
 def latest_checkpoint(unit: str, phase: str, commit: str) -> Checkpoint | None:
-    checkpoints, problems = history_checkpoints((unit, phase, commit))
+    checkpoints, problems, _ = history_checkpoints((unit, phase, commit))
     if problems:
         raise ValueError(". ".join(problems))
     return next(iter(checkpoints), None)
+
+
+def save_seed(state_dir: Path, records: list[Checkpoint]) -> tuple[int, list[str]]:
+    """Create missing files and remove new files for events that no longer qualify."""
+    if not records:
+        return 0, []
+    folder = state_dir / "checkpoints"
+    folder.mkdir(parents=True, exist_ok=True)
+    problems: list[str] = []
+    created: dict[Checkpoint, Path] = {}
+    for row in records:
+        try:
+            path = checkpoint_path(state_dir, row.unit_id, row.phase, row.commit)
+            with _locked(folder):
+                if _read(path) is None and create_text_atomic(path, _encode(row)):
+                    created[row] = path
+        except CHECKPOINT_ERRORS as error:
+            problems.append(f"{row.unit_id} phase {row.phase}: {error}")
+    if not created:
+        return 0, problems
+
+    # The recorder saves a void or drop before it changes the checkpoint file.
+    try:
+        current, history_problems, _ = history_checkpoints(verified={(row.unit_id, row.event_id): row for row in created})
+        problems.extend(history_problems)
+    except (*CHECKPOINT_ERRORS, RuntimeError) as error:
+        current = []
+        problems.append(str(error))
+    stale = created.keys() - set(current)
+    for row in stale:
+        try:
+            path = created[row]
+            with _locked(folder):
+                saved = _read(path)
+                if saved is not None and saved.event_id == row.event_id:
+                    path.unlink()
+        except CHECKPOINT_ERRORS as error:
+            problems.append(f"{row.unit_id} phase {row.phase}: {error}")
+    return len(created) - len(stale), problems
