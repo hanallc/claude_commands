@@ -24,8 +24,8 @@ shift 4
 if [[ "$separate_group" == 1 ]]; then set -m; else set +m; fi
 (
     eval "exec $output_fd>&- $error_fd>&-"
-    if [[ -n "$owner_pid" ]]; then trap - INT QUIT; fi
-    exec "$@"
+    if [[ -n "$owner_pid" ]]; then trap - QUIT; fi
+    exec env --default-signal=INT "$@"
 ) <&0 >&"$output_fd" 2>&"$error_fd" &
 child_pid=$!
 set +m
