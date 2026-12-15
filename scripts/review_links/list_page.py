@@ -49,7 +49,8 @@ COUNTS_AND_LINKS_QUERY = COUNTS_QUERY + "&linked-reviews=1"
 # The page reads the Closed rows after its first paint.
 CLOSED_ROWS_QUERY = "closed-rows=1"
 DELIVERED_SEEN_QUERY = "delivered-seen=1"
-DELIVERED_NEWS_QUERY = "delivered-news=1"
+DELIVERED_SEEN_HEADER = "X-Delivered-Seen"
+DELIVERED_SEEN_ATTRIBUTE = "data-delivered-seen"
 DELIVERED_NEWS_SCOPE = "studio-delivered"
 ROW_SEARCH_QUERY = "row-search=1"
 # Closed rows sort after every open row, and their panel ids never meet an open row's id.
@@ -8252,18 +8253,11 @@ const pendingDeliveries=new Set();
 const deliverySaveFailures=new Map();
 let visibleUnseenDeliveries=[];
 let savingDeliveredNews=false;
-// The seen keys come from their own request, so a seen save leaves the cached Studio page as it is.
-let deliveredSeen=null,deliveredSeenRead=0,deliveryView=null;
-async function loadDeliveredSeen(){
- const read=++deliveredSeenRead;
- try{
-  const response=await fetch(content.dataset.listPath+'?''' + DELIVERED_NEWS_QUERY + r'''',
-   {cache:'no-store',signal:listRequestSignal()});
-  if(!response.ok) return;
-  const {seen}=await response.json();
-  if(read!==deliveredSeenRead) return;
-  deliveredSeen=new Set(seen);
- }catch(_){return;}
+// The server adds the seen keys to each Studio response, so a seen save leaves the cached Studio page as it is.
+let deliveredSeen=null,deliveryView=null;
+function applyDeliveredSeen(keys){
+ if(!keys) return;
+ try{deliveredSeen=new Set(JSON.parse(keys));}catch(_){return;}
  if(deliveryView) selectUnseenDeliveries(...deliveryView);
 }
 function selectUnseenDeliveries(rows,active,matches){
@@ -8322,6 +8316,7 @@ async function markDeliveredSeen(){
  savingDeliveredNews=false;
 }
 function bindListControls(){
+ applyDeliveredSeen(content.getAttribute("''' + DELIVERED_SEEN_ATTRIBUTE + r'''"));
  for(const retry of content.querySelectorAll('[data-retry-list-read]'))
   retry.onclick=()=>void pageRefresh.refresh(true);
  content.querySelector('[data-retry-linked-read]')?.addEventListener('click',()=>void loadListCounts());
@@ -10029,7 +10024,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  if(!response.ok && !unchanged) throw new Error('HTTP '+response.status);
  const answeredAt=Date.now()/1000;
  void linkedReviewSaveReports.flush();
- void loadDeliveredSeen();
+ applyDeliveredSeen(response.headers?.get("''' + DELIVERED_SEEN_HEADER + r'''"));
  const partial=response.headers?.get('Content-Type')===studioDeltaMedia;
  const delta=partial ? await response.json() : null;
  const markup=unchanged ? '' : delta ? delta.shell : await readCompleteDetail(response,'The Studio page is not available.');
@@ -11465,7 +11460,6 @@ if(window.frameElement?.hasAttribute('data-studio-card-host')){
  host.dispatchEvent(new Event('studio-card-ready'));
 }
 void loadListCounts();
-void loadDeliveredSeen();
 watchClosedRowsEnd();loadClosedRowsWhenShown();
 ''' + studio_page.ORG_SCRIPT + '''})();''')
 VERSION_PARTS = (change_page.DOCUMENT_ASSETS, STYLE, studio_page.STYLE, DIALOGS, SCHEDULE_TEMPLATES, SCRIPT)

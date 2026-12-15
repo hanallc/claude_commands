@@ -2796,19 +2796,23 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         server = cast(ReviewLinksServer, self.server)
         return isinstance(token, str) and token.isascii() and secrets.compare_digest(token, server.new_item_token)
 
-    def delivered_seen_get(self) -> None:
-        """Send the saved Delivered keys apart from the cached Studio page."""
+    def studio_delivered_seen(self) -> str:
+        """Read the saved Delivered keys for one Studio response. An empty text keeps the keys the page has."""
         server = cast(ReviewLinksServer, self.server)
-        started = time.monotonic()
         try:
             with server.list_store_access(), server.staff_read_scope():
-                seen = list_page.delivered_seen(server.root)
+                return json.dumps(sorted(list_page.delivered_seen(server.root)))
         except (OSError, ValueError) as error:
             self.log_error("Studio Delivered seen read: %s", error)
-            self.send_detail(self.path, b"{}", started, status=503, content_type="application/json")
-        else:
-            self.send_detail(self.path, json.dumps({"seen": sorted(seen)}).encode(), started,
-                             content_type="application/json")
+            return ""
+
+    @staticmethod
+    def with_delivered_seen(content: bytes, seen: str) -> bytes:
+        """Add the saved Delivered keys to a Studio document outside the cached render."""
+        if not seen:
+            return content
+        state = html.escape(seen, quote=True)
+        return content.replace(b'<div data-list ', f'<div data-list {list_page.DELIVERED_SEEN_ATTRIBUTE}="{state}" '.encode(), 1)
 
     def delivered_seen_post(self) -> None:
         """Save the Delivered keys that the browser displayed."""
@@ -3731,9 +3735,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if query == list_page.CLOSED_ROWS_QUERY:
             self.list_closed_rows()
             return
-        if query == list_page.DELIVERED_NEWS_QUERY:
-            self.delivered_seen_get()
-            return
         if query == list_page.ROW_SEARCH_QUERY:
             started = time.monotonic()
             try:
@@ -3807,10 +3808,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             print(f"review-links studio: {error}", file=sys.stderr)
             self.html_response(503, change_page.document(f"<p>{studio_page.TITLE} page is not available.</p>"))
             return
+        seen = self.studio_delivered_seen()
         if isinstance(page, studio_cache.StudioPage):
-            self.studio_response(page, delivery, conditional="delivery" not in fields)
+            self.studio_response(page, delivery, conditional="delivery" not in fields, seen=seen)
         else:
-            self.html_response(200, self.studio_picture_deletes(page), delivery_pending=delivery)
+            self.html_response(200, self.with_delivered_seen(self.studio_picture_deletes(page), seen),
+                               delivery_pending=delivery)
 
     def studio_picture_deletes(self, content: bytes) -> bytes:
         """Include the active picture holds at the time the server sends the page."""
@@ -3821,9 +3824,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         state = html.escape(json.dumps(deletes), quote=True)
         return content.replace(b'<div data-list ', f'<div data-list data-picture-deletes="{state}" '.encode(), 1)
 
-    def studio_response(self, page: studio_cache.StudioPage, delivery: bool, *, conditional: bool) -> None:
+    def studio_response(self, page: studio_cache.StudioPage, delivery: bool, *, conditional: bool, seen: str) -> None:
         """Send the current Studio page, its changes, or an empty confirmation."""
         headers = {"ETag": page.etag, "X-Item-Delivery-Pending": str(delivery).lower()}
+        if seen:
+            headers[list_page.DELIVERED_SEEN_HEADER] = seen
         if conditional and self.static_file_unchanged(page.etag.removeprefix("W/")):
             self.send_response(304)
             self.send_header("Cache-Control", "no-store")
@@ -3839,6 +3844,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.send_encoded_response(200, delta.body, studio_page.DELTA_MEDIA, headers, delta.gzip_body)
             return
         content = self.studio_picture_deletes(page.body)
+        # A page refresh reads the keys from the header, so only a navigation compresses the page again.
+        if self.headers.get("Sec-Fetch-Mode") == "navigate":
+            content = self.with_delivered_seen(content, seen)
         prepared = page.gzip_body if content is page.body else b""
         self.encoded_response(200, content, "text/html; charset=utf-8", headers, prepared, apply_theme=False)
 

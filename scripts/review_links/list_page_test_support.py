@@ -70,10 +70,7 @@ function withDeliveredSeenResponse(fetchAction){{
   const target=new URL(path,location.href);
   if(target.pathname==={json.dumps(studio_page.PAGE_PATH)}){{
    if(options?.method==='POST' && target.search==={json.dumps("?" + list_page.DELIVERED_SEEN_QUERY)})
-    return Promise.resolve(Response.json({{}}));
-   if(!options?.method && target.search==={json.dumps("?" + list_page.DELIVERED_NEWS_QUERY)})
-    return Promise.resolve(Response.json({{seen:[]}}));
-  }}
+    return Promise.resolve(Response.json({{}}));  }}
   return fetchAction(path,options);
  }};
 }}
@@ -480,13 +477,13 @@ class ListPageFixture(unittest.TestCase):
 
         class Handler(serve.ReviewLinksHandler):
             @override
-            def studio_response(self, page: studio_cache.StudioPage, delivery: bool, *, conditional: bool) -> None:
+            def studio_response(self, page: studio_cache.StudioPage, delivery: bool, *, conditional: bool, seen: str) -> None:
                 previous = page.previous.etag if isinstance(page.previous, studio_cache.PreviousStudioRender) else ""
                 refresh_trace.append(
                     f"{self.path} requested {self.headers.get('If-None-Match')} "
                     + f"delta {self.headers.get(studio_page.DELTA_HEADER)}. Current {page.etag}. Previous {previous}."
                 )
-                super().studio_response(page, delivery, conditional=conditional)
+                super().studio_response(page, delivery, conditional=conditional, seen=seen)
 
             @override
             def send_encoded_response(self, status: int, content: bytes, content_type: str,
@@ -2486,10 +2483,8 @@ window.fixtureRefreshList=async()=>{
   check(unpark?.getClientRects().length,'The waiting row shows Unpark in the shared form.');
  }
  const methods=[];
- // The Delivered seen read is its own request beside each page refresh.
  window.fetch=new Proxy(window.fetch,{apply(fetch,receiver,args){
-  if(!String(args[0]).includes('delivered-news=1')) methods.push(args[1]?.method || 'GET');
-  return Reflect.apply(fetch,receiver,args);
+  methods.push(args[1]?.method || 'GET');return Reflect.apply(fetch,receiver,args);
  }});
  refreshMarkup=fixture.saved;
  // Item 1084: the log is folded under its button. Open it before the save: the row in motion takes no click.
