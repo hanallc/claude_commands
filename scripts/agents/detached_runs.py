@@ -495,6 +495,38 @@ def record_lock(path: Path) -> Generator[None]:
         yield
 
 
+_SYSTEMD_RUN_VALUE_OPTIONS = frozenset({
+    "--host", "--machine", "--unit", "--property", "--description", "--slice", "--expand-environment",
+    "--service-type", "--uid", "--gid", "--nice", "--working-directory", "--root-directory", "--setenv",
+    "--json", "--job-mode", "--background", "--path-property", "--socket-property", "--on-active", "--on-boot",
+    "--on-startup", "--on-unit-active", "--on-unit-inactive", "--on-calendar", "--timer-property",
+})
+
+
+def _scope_command_tail(command: Sequence[str]) -> list[str] | None:
+    """Read the command after a systemd-run scope wrapper."""
+    if not command or Path(command[0]).name != "systemd-run":
+        return None
+    scope = False
+    options = iter(enumerate(command[1:], start=1))
+    for index, option in options:
+        if option in ("-", "--") or not option.startswith("-"):
+            start = index + 1 if option == "--" else index
+            return list(command[start:]) if scope else None
+        if option.startswith("--"):
+            name, equals, _ = option.partition("=")
+            scope |= option == "--scope"
+            if not equals and name in _SYSTEMD_RUN_VALUE_OPTIONS:
+                _ = next(options, None)
+        else:
+            for position, flag in enumerate(option[1:], start=2):
+                if flag in "HMupE":
+                    if position == len(option):
+                        _ = next(options, None)
+                    break
+    return None
+
+
 def release_copies_source() -> None:
     """Save source release for the current copies command generation."""
     from scripts.lib.build_steps import OtherCommand, parse_command_program
@@ -521,8 +553,8 @@ def release_copies_source() -> None:
                     while command and ("=" in command[0] or command[0] == "--"):
                         cancellation.check()
                         command = command[1:]
-                elif launcher == "systemd-run" and "--scope" in command and "--" in command:
-                    command = command[command.index("--") + 1:]
+                elif (inner := _scope_command_tail(command)) is not None:
+                    command = inner
                 else:
                     break
         program = parse_command_program(command)
@@ -2200,11 +2232,16 @@ def _record_owner(path: Path) -> str:
     return path.stem.partition("@")[2]
 
 
-def _worker_run_objects(runs: Path, identity: staff.StaffId) -> Generator[tuple[Path, dict[str, object]]]:
+def _staff_run_objects(runs: Path, identities: Collection[staff.StaffId]
+                       ) -> Generator[tuple[Path, dict[str, object]]]:
     for path in _run_record_paths(runs):
-        if (owner := _record_owner(path)) and owner != identity:
+        if (owner := _record_owner(path)) and staff.StaffId(owner) not in identities:
             continue
         yield path, worker_lifecycle.read_json_object(path)
+
+
+def _worker_run_objects(runs: Path, identity: staff.StaffId) -> Generator[tuple[Path, dict[str, object]]]:
+    return _staff_run_objects(runs, (identity,))
 
 
 def _registered_runs(runs: Path, identity: staff.StaffId) -> Generator[RunRecord]:
@@ -2271,6 +2308,63 @@ def run_finish_time(record: RunRecord) -> float | RunFinishedBefore | RunFinishT
         at = at.replace(tzinfo=timezone.utc)
     # Old records truncate to seconds.
     return at.timestamp() if value[19:20] == "." else RunFinishedBefore(at.timestamp() + 1)
+
+
+@dataclass(frozen=True)
+class GateActivity:
+    live: bool = False
+    finished_at: float | None = None
+
+
+def _unit_gate_run_folders(identity: staff.StaffId) -> dict[Path, set[staff.StaffId]]:
+    membership = staff.local_snapshot()
+    workers = membership.children(identity, "worker")
+    director_folder = director_run_folder(identity)
+    owners = {director_folder: {identity, *(worker.id for worker in workers)}}
+    if workers:
+        from scripts.herdr import worker_panes
+
+        directories = worker_panes.worker_detached_directories(membership)
+        for worker in workers:
+            for folder in directories.by_worker.get(worker.id, ()):
+                owners.setdefault(folder, set()).add(worker.id)
+    return owners
+
+
+def unit_gate_activity(identity: staff.StaffId) -> GateActivity:
+    """Read live gates and the latest gate end evidence for the unit."""
+    from scripts.lib.build_steps import CopiesRunCommand, command_program, copies_run_command
+
+    live = False
+    finished: list[float] = []
+    for folder, owners in _unit_gate_run_folders(identity).items():
+        for path, raw in _staff_run_objects(folder / DETACHED_RUNS_DIR, owners):
+            if not _is_run_record(raw) or staff.StaffId(raw["staff_id"]) not in owners:
+                continue
+            command = raw["command"]
+            scope = _scope_command_tail(command[_command_program_index(command):])
+            argv = command if scope is None or _uses_unsupported_systemd_run(command) else scope
+            copied = copies_run_command(argv)
+            if command_program(copied.arguments if isinstance(copied, CopiesRunCommand) else argv) != "gate.py":
+                continue
+            end = run_finish_time(raw)
+            if raw["status"] == "running" and isinstance(end, RunFinishTimeUnknown):
+                if raw.get("command_pid") or raw.get("command_group") or _has_saved_cgroup(raw):
+                    running = not _command_has_ended(raw, raw["pid"])
+                else:
+                    running = _command_can_still_run(path, dict(raw))
+                if running:
+                    live = True
+                    continue
+            if isinstance(end, RunFinishTimeUnknown):
+                try:
+                    finished.append(Path(raw["log"]).stat().st_mtime)
+                except FileNotFoundError:
+                    with contextlib.suppress(FileNotFoundError):
+                        finished.append(path.stat().st_mtime)
+            else:
+                finished.append(end.exclusive_bound if isinstance(end, RunFinishedBefore) else end)
+    return GateActivity(live=live, finished_at=max(finished, default=None))
 
 
 @dataclass(frozen=True)

@@ -1,4 +1,4 @@
-"""Test local checkpoint seeding."""
+"""Test local checkpoint records and seeding."""
 
 from __future__ import annotations
 
@@ -69,6 +69,18 @@ class StrandedCheckpointTests(StaffTestCase):
         self.git(checkout, "remote", "add", "origin", "../origin")
         self.git(checkout, "push", "origin", "main")
         return checkout, main
+
+    def test_legacy_checkpoint_loads_without_gate_fields(self) -> None:
+        state = self.root / "stall-watch"
+        record = checkpoint_store.Checkpoint("unit-one", "delivery", "a" * 40, 100, self.root, "old-event",
+                                             seen_tick=2, reported=250)
+        path = checkpoint_store.checkpoint_path(state, record.unit_id, record.phase, record.commit)
+        path.parent.mkdir(parents=True)
+        _ = path.write_text(json.dumps({"unit_id": record.unit_id, "phase": record.phase, "commit": record.commit,
+                                        "time": record.time, "repository": str(record.repository),
+                                        "event_id": record.event_id, "seen_tick": 2, "reported": 250}),
+                            encoding="utf-8")
+        self.assertEqual(checkpoint_store.read_all(state), ([record], []))
 
     def test_seed_creates_only_absent_files_from_local_histories(self) -> None:
         state = self.root / "stall-watch"
