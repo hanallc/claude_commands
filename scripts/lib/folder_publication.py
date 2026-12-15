@@ -561,7 +561,6 @@ class PublicationNameHeld(BlockingIOError):
 
 # Each frame of these files is part of the lock code, so the asking call is the first frame outside them.
 _LOCK_CODE_FILES = frozenset(("folder_publication.py", "build_folders.py", "build_folder_lock.py", "contextlib.py"))
-_COMMAND_TEXT_LIMIT = 200
 _PROC = Path("/proc")
 
 
@@ -581,8 +580,6 @@ def _holder_text(descriptor: int, locks: str = file_lock.PROC_LOCKS, proc: Path 
             command = " ".join((proc / str(pid) / "cmdline").read_bytes().decode(errors="replace").split("\0")).strip()
         except OSError:
             command = "command unreadable"
-        if len(command) > _COMMAND_TEXT_LIMIT:
-            command = command[:_COMMAND_TEXT_LIMIT] + "..."
         words.append(f"pid {pid} ({'exclusive' if mode == 'WRITE' else 'shared'}): {command}")
     return "held by " + "; ".join(words)
 
