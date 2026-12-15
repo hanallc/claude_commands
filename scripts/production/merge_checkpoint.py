@@ -2871,7 +2871,8 @@ def finish_checkpoint(request: MergeRequest, merge_head: str, tests_green: str, 
             raise checkpoint_gate.Stop("record", "failed", str(error), "Retry the bound phase release.") from error
     end_phase_scratch(request)
     record_land(request, landed=True, group_id=group_id)
-    print(f"send {request.unit.name}: phase {request.phase} merged and pushed as {merge_head}; continue with the next step")
+    promotion.report_checkpoint_publication(showrunner_checkout(request.production), request.production.merge_branch,
+                                            promotion.CheckpointMainNotice(request.unit.name, request.phase, merge_head))
     try:
         promotion_done.parent.mkdir(parents=True, exist_ok=True)
         promotion_done.touch()
@@ -5079,7 +5080,11 @@ def _complete_group_rows_on_main(batch: _GroupBatch, group: merge_group_record.G
         receipts = {row: _record_row_on_main(batch, members[row], main) for row in rows}
         for row in rows:
             _group_land_receipt(batch.requests[row], group, landed=True, step="", state="", detail="")
-        return group.complete_on_main(frozenset(rows), main, receipts)
+        group = group.complete_on_main(frozenset(rows), main, receipts)
+        if not promotion.is_main_branch(batch.production.merge_branch):
+            for row in rows:
+                promotion.CheckpointMainNotice(row.unit, row.phase, row.commit).on_main(main)
+        return group
 
 
 def _main_delivery(checkout: Path, commit: str, main: str) -> tuple[str, str]:

@@ -1498,6 +1498,12 @@ The runner reuses the saved gate result unless the base or gate policy changed.
 It retains the merge lock across this reload.
 A resumed publication checks origin before it retries a push.
 An accepted push resumes at promotion or completion.
+A direct push to main reports `merged and pushed as <hash>` and tells the unit to continue.
+When main lacks an integration merge, the notice gives the branch and merge hash.
+The notice tells the unit to wait for the on-main notice.
+Promotion prints one `on main <hash>` line for each saved row that origin main contains.
+If origin main already contains the merge at completion, the command prints the on-main line alone.
+These rules apply to groups and single checkpoints.
 A change review scan failure leaves completed checkpoints done and lets the next group claim proceed.
 The next scan for that branch adds the remaining review rows from merged history.
 A search limit resumes from the saved position when main and the base are the same.
