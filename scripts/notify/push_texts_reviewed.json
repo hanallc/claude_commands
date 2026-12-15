@@ -2,13 +2,13 @@
   "accounts.login_sitting": {
     "safety": {
       "reviewer": "claude-opus-5-5",
-      "sha256": "a653daa6d7809dab6981efee2c66c1aebd3a5472402d60fd7ebcd1ce178899f4",
-      "time": "2026-12-15T02:33:13.823114-05:00"
+      "sha256": "8c9c033b8b7bda5d6c8143866d5d91f63ee859b931a629ebdb962ad00fea1809",
+      "time": "2026-12-15T03:46:50.301349-05:00"
     },
     "weekly": {
       "reviewer": "claude-opus-5-5",
-      "sha256": "a653daa6d7809dab6981efee2c66c1aebd3a5472402d60fd7ebcd1ce178899f4",
-      "time": "2026-12-15T02:33:03.692973-05:00"
+      "sha256": "8c9c033b8b7bda5d6c8143866d5d91f63ee859b931a629ebdb962ad00fea1809",
+      "time": "2026-12-15T03:46:43.050795-05:00"
     }
   },
   "alert.blocked": {

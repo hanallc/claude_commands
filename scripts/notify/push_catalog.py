@@ -324,7 +324,7 @@ ENTRIES = (
     PushText("accounts.login_sitting", "accounts", "note", "Your Claude work stops if logins expire", NoActionNeeded(),
         "You asked for early login reminders. Renew these logins to keep your Claude work running on natedev.\n\n"
         + "Claude login end dates in your time zone\n{accounts}\n\n"
-        + "For each account, use the browser on natedev for steps 1 and 2.\n"
+        + "For each account, use the browser that opens the login link for steps 1 and 2.\n"
         + "1. Sign out of claude.ai in the browser.\n2. Sign in as that account.\n"
         + "3. On natedev, run /login in a Claude session on that account.",
         (PushExample("weekly", {"accounts": "claude1: Fri 12-25\nclaude2: Sat 12-26\nclaude3: Sun 12-27\n"
