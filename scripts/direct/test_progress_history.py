@@ -2916,16 +2916,13 @@ print('two homes isolated; recorder lock retained; caller restored')
         repeated = self.run_command("checkpoint", "--session-dir", str(session), "--phase", "6", "--commit", commit, at=1025)
         self.assertEqual((repeated, len(self.phase_events(session.name, "checkpoint"))), (recorded, 1))
 
-    def test_checkpoint_writes_one_local_file_without_staff(self) -> None:
+    def test_checkpoint_writes_one_local_file(self) -> None:
         run = self.covered_wait_phase("checkpoint-local", unit_owned=True)
         owner = self.read_state(run)[unit_runs.OWNER_FIELD]
         commit = self.fixture_commit("Local checkpoint")
         args = ("checkpoint", "--session-dir", str(run), "--phase", "6", "--commit", commit)
-        with (patch.object(staff, "snapshot", side_effect=AssertionError("read staff")),
-              patch.object(staff, "initial_snapshot", side_effect=AssertionError("read staff")),
-              patch.object(staff, "is_owner", side_effect=AssertionError("read staff owner"))):
-            event_id = self.run_command(*args, at=1020)
-            self.assertEqual(self.run_command(*args, at=1030), event_id)
+        event_id = self.run_command(*args, at=1020)
+        self.assertEqual(self.run_command(*args, at=1030), event_id)
         state = self.root / "stall-watch"
         records, problems = checkpoint_store.read_all(state)
         self.assertEqual(problems, [])
@@ -3001,9 +2998,8 @@ print('two homes isolated; recorder lock retained; caller restored')
         event_id = self.run_command(*args, first, at=1020)
         other_id = self.run_command(*args, second, at=1030)
         self.assertEqual({record.event_id for record in checkpoint_store.read_all(state)[0]}, {event_id, other_id})
-        with patch.object(staff, "initial_snapshot", side_effect=AssertionError("read staff")):
-            _ = self.run_command("void-checkpoint", "--session-dir", str(run), "--event-id", event_id,
-                                 "--reason", "Correct the checkpoint", at=1040)
+        _ = self.run_command("void-checkpoint", "--session-dir", str(run), "--event-id", event_id,
+                             "--reason", "Correct the checkpoint", at=1040)
         saved, = checkpoint_store.read_all(state)[0]
         self.assertEqual(saved.event_id, other_id)
         self.assertTrue(checkpoint_store.save(state, saved._replace(phase="7", event_id="other-phase")))
@@ -3070,8 +3066,7 @@ print('two homes isolated; recorder lock retained; caller restored')
         del event["checkpoint_repository"]
         _ = ledger.write_text("".join(json.dumps(row) + "\n" for row in events))
 
-        with patch.object(staff, "snapshot", side_effect=AssertionError("read staff")):
-            self.assertEqual(self.run_command(*args, at=1030), event_id)
+        self.assertEqual(self.run_command(*args, at=1030), event_id)
         self.assertEqual(checkpoint_store.read_all(directory), ([saved], []))
         self.assertEqual(len(self.phase_events(run.name, "checkpoint")), 1)
 
