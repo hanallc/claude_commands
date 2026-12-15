@@ -1,17 +1,21 @@
 #!/bin/sh
-# Check for saved groups and the director's mailbox on each tick.
+# Start the scan or check the director's saved groups and mailbox.
 set -u
 
 if [ "$#" -lt 1 ]; then
-    printf '%s\n' 'Usage: director_group_recovery.sh STAFF-ID' >&2
+    printf '%s\n' 'Usage: director_group_recovery.sh --scan | STAFF-ID' >&2
     exit 2
+fi
+
+agents=${0%/*}
+if [ "$1" = --scan ]; then
+    exec "$agents/../lib/py" "$agents/shutdown.py" _scan-director-groups
 fi
 
 identity=$1
 groups=$HOME/.local/state/adhoc_review/.batches
 mailbox=${XDG_STATE_HOME:-"$HOME/.local/state"}/message/queue/staff_$identity.jsonl
 recover() {
-    agents=${0%/*}
     exec "$agents/../lib/py" "$agents/shutdown.py" _recover-director-groups "$identity"
 }
 

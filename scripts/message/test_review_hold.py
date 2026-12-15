@@ -98,7 +98,13 @@ else:
                               if Path(arg).name == "director_group_recovery.sh"), None)
                 if shell is None:
                     continue
-                callback = ["_recover-director-groups", args[shell + 1]]
+                argument = args[shell + 1]
+                if argument == "--scan":
+                    if not include_scan:
+                        continue
+                    callback = ["_scan-director-groups"]
+                else:
+                    callback = ["_recover-director-groups", argument]
             unit = next(arg.removeprefix("--unit=") for arg in args if arg.startswith("--unit="))
             callbacks.append(TimerCallback(args, unit, callback))
         return callbacks
@@ -426,6 +432,27 @@ class ProducerBatchTests(unittest.TestCase):
             self.assertEqual(shutdown.scan_director_group_recovery(), 0)
         callback, = (timer for timer in FakeProducerTimers(self.root).active_callbacks() if timer.unit == unit)
         self.assertTrue(service.read_text().endswith("/director_group_recovery.sh director-fixed"))
+        self.assertIn(f"--on-unit-inactive={review_hold.batch_retry_seconds()}s", callback.arguments)
+
+    def test_busy_director_recovery_migrates_the_legacy_scan_timer(self) -> None:
+        self.director_config(4096)
+        identity = staff.StaffId("director-fixed")
+        retry = review_hold.director_retry_unit(identity)
+        scan = "director-group-scan-linux"
+        for unit, action in ((retry, "_recover-director-groups director-fixed"), (scan, "_scan-director-groups")):
+            (self.root / f"{unit}.timer").touch()
+            _ = (self.root / f"{unit}.service").write_text(f"/old/python shutdown.py {action}")
+        (self.root / f"{retry}.running").touch()
+
+        review_hold.arm_director_group_retry(identity)
+        retry_command = (self.root / f"{retry}.service").read_text()
+        self.assertTrue(retry_command.startswith("/old/python "))
+        self.assertTrue((self.root / f"{retry}.timer").exists())
+        callback, = FakeProducerTimers(self.root).active_callbacks(include_scan=True)
+        self.assertEqual(callback.unit, scan)
+        self.assertEqual(callback.callback, ["_scan-director-groups"])
+        shell = Path(review_hold.__file__).resolve().parents[1] / "agents/director_group_recovery.sh"
+        self.assertEqual(callback.arguments[-2:], [str(shell), "--scan"])
         self.assertIn(f"--on-unit-inactive={review_hold.batch_retry_seconds()}s", callback.arguments)
 
 

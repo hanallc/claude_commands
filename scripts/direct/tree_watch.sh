@@ -47,35 +47,52 @@ if [[ "$mode" == --check ]]; then
 fi
 
 IFS= read -r interval < "$start.interval" || exit 3
-exec {check_fd}<> <(:)
-check_pid=
+if (( BASH_VERSINFO[0] >= 4 )) && [[ "$OSTYPE" != darwin* ]]; then
+    exec 69<> <(:)
+    builtin_pause=1
+else
+    builtin_pause=0
+fi
+child_pid=
 stopping=0
-trap 'stopping=1; printf "\n" >&"$check_fd"' INT HUP TERM
-trap 'if [[ -n "$check_pid" ]]; then kill -KILL -- "-$check_pid" 2>/dev/null; fi' EXIT
+if (( builtin_pause )); then
+    trap 'stopping=1; printf "\n" >&69' INT HUP TERM
+else
+    trap 'stopping=1' INT HUP TERM
+fi
+trap 'if [[ -n "$child_pid" ]]; then kill -KILL -- "-$child_pid" 2>/dev/null; fi' EXIT
 
-# Give each check a separate process group. Use the pipe to detect parent exit during a check.
+collect_child() {
+    child_pid=$!
+    (( ! stopping )) || exit 0
+    wait "$child_pid" 2>/dev/null
+    local status=$?
+    (( ! stopping )) || exit 0
+    if (( status > 128 )); then kill -KILL -- "-$child_pid" 2>/dev/null; fi
+    child_pid=
+    return "$status"
+}
+
+# Give each check a separate process group.
 set -m
 while (( ! stopping )) && parent_alive; do
     (
         set +m
         check_tree "$@"
-        printf '%s\n' "$?" >&"$check_fd"
     ) &
-    check_pid=$!
-    while (( ! stopping )); do
-        IFS= read -r -t "$interval" -u "$check_fd" status && break
-        parent_alive || exit 3
-    done
-    (( ! stopping )) || exit 0
-    wait "$check_pid" 2>/dev/null
-    (( ! stopping )) || exit 0
-    check_pid=
-    case "$status" in
+    collect_child
+    case $? in
         10) exit 0 ;;
         3) exit 3 ;;
     esac
     (( ! stopping )) || exit 0
-    read -r -t "$interval" -u "$check_fd" _ 2>/dev/null
+    if (( builtin_pause )); then
+        read -r -t "$interval" -u 69 _ 2>/dev/null
+    else
+        # Bash 3.2 accepts only whole seconds for read -t.
+        sleep "$interval" &
+        collect_child
+    fi
 done
 (( ! stopping )) && exit 3
 exit 0

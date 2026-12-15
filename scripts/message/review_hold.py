@@ -1351,13 +1351,6 @@ def _director_recovery_command(*arguments: str) -> list[str]:
     return [sys.executable, str(shutdown), *arguments]
 
 
-def _arm_director_timer(unit: str, command: list[str]) -> bool:
-    if _timer_active(unit):
-        return True
-    return _launch_timer(unit, ProducerReleaseTime(time() + 30), command,
-                         report_failure=False) or _timer_active(unit)
-
-
 def retirement_journal_folder() -> Path:
     return Path(os.environ.get("SHUTDOWN_STATE_DIR", str(Path.home() / ".local/state/shutdown"))) / "retire-worktrees"
 
@@ -1374,7 +1367,7 @@ def _director_group_scan_unit() -> str:
 
 
 def _arm_director_scan_timer() -> bool:
-    return _arm_director_timer(_director_group_scan_unit(), _director_recovery_command("_scan-director-groups"))
+    return _arm_director_timer(_director_group_scan_unit(), _director_timer_command("--scan"))
 
 
 def arm_director_group_scan() -> None:
@@ -1393,36 +1386,40 @@ def stop_director_group_scan() -> None:
     _ = _stop_timer(_director_group_scan_unit())
 
 
-def _director_retry_service(unit: str) -> dict[str, str]:
+def _director_timer_command(argument: str) -> list[str]:
+    shell = Path(__file__).resolve().parents[1] / "agents/director_group_recovery.sh"
+    return [str(shell), argument]
+
+
+def _director_timer_service(unit: str) -> dict[str, str]:
     output = _timer_output(["systemctl", "--user", "show", "--property=ActiveState,ExecStart", f"{unit}.service"],
                            report_failure=False)
     return dict(line.split("=", 1) for line in (output or "").splitlines() if "=" in line)
 
 
-def _arm_director_retry(unit: str, invocation: list[str]) -> bool:
+def _arm_director_timer(unit: str, invocation: list[str], *, scan_can_retry: bool = False) -> bool:
     command, _ = _timer_invocation(invocation)
     expected = f" ; argv[]={' '.join(command)} ; "
     replacing = _timer_active(unit)
     if replacing:
-        service = _director_retry_service(unit)
+        service = _director_timer_service(unit)
         if expected in service.get("ExecStart", ""):
             return True
         # The scan retries migration after an active callback exits.
-        if not _arm_director_scan_timer():
-            return False
         if service.get("ActiveState") not in ("inactive", "failed"):
-            return True
+            return scan_can_retry and _arm_director_scan_timer()
         if not _stop_timer(unit):
             return False
     if _launch_timer(unit, ProducerReleaseTime(time() + 30), invocation, report_failure=False):
         return True
-    # A tick can start before the stop takes effect. Let the scan retry.
-    return replacing or (_timer_active(unit) and expected in _director_retry_service(unit).get("ExecStart", ""))
+    if _timer_active(unit) and expected in _director_timer_service(unit).get("ExecStart", ""):
+        return True
+    # A tick can start before the stop takes effect. Let the scan retry recovery migration.
+    return replacing and scan_can_retry and _arm_director_scan_timer()
 
 
 def arm_director_group_retry(identity: StaffId) -> None:
-    shell = Path(__file__).resolve().parents[1] / "agents/director_group_recovery.sh"
-    if not _arm_director_retry(director_retry_unit(identity), [str(shell), identity]):
+    if not _arm_director_timer(director_retry_unit(identity), _director_timer_command(identity), scan_can_retry=True):
         raise OSError(f"cannot start the group retry timer for staff ID {identity}")
 
 

@@ -26,6 +26,8 @@ from scripts.direct.tree_watch_test_support import (
 )
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
+BASH32 = os.environ.get("TREE_WATCH_BASH32", "/bin/bash" if sys.platform == "darwin" else "")
+
 
 @final
 class ShellWatcher:
@@ -46,7 +48,7 @@ class ShellWatcher:
 @final
 class TreeWatchTests(TreeWatchFixture):
     def shell_watcher(self, parent: int, package: str = "sample", *,
-                      paced: bool = True) -> tuple[ShellWatcher, Path, str]:
+                      paced: bool = True, shell: str = "", python: str = sys.executable) -> tuple[ShellWatcher, Path, str]:
         folder = Path(self.enterContext(tempfile.TemporaryDirectory(dir=self.root.parent)))
         start, fired, metadata = (folder / name for name in ("start", "fired", "metadata"))
         before = self.key(package, start=str(start))
@@ -60,23 +62,28 @@ class TreeWatchTests(TreeWatchFixture):
             startup = folder / "bash-env"
             _ = startup.write_text("""
 if [[ "$0" == */tree_watch.sh ]]; then
+    watch_pause() {
+        printf '%s\n' "$1" > "$TREE_WAIT_INTERVAL_FILE"
+        printf . >&"$TREE_READY_FD"
+        builtin read -r -u "$TREE_WAIT_FD" _ || :
+    }
     read() {
-        if [[ "${2:-}" == -t && "${!#}" == _ ]]; then
-            printf '%s\\n' "$3" > "$TREE_WAIT_INTERVAL_FILE"
-            printf . >&"$TREE_READY_FD"
-            builtin read -r -u "$TREE_WAIT_FD" _ || :
+        if [[ "${2:-}" == -t ]]; then
+            watch_pause "$3"
             return 1
         fi
         builtin read "$@"
     }
+    sleep() { watch_pause "$1"; }
 fi
 """)
             environment.update(BASH_ENV=str(startup), TREE_READY_FD=str(report), TREE_WAIT_FD=str(permit),
                                TREE_WAIT_INTERVAL_FILE=str(folder / "interval-used"))
         tree = Path(tree_watch.__file__)
+        command = [str(tree.with_suffix(".sh")), "--wait", python, str(tree), str(start), str(fired),
+                   str(parent), str(metadata), *self.key_arguments(package)]
         try:
-            process = subprocess.Popen([str(tree.with_suffix(".sh")), "--wait", sys.executable, str(tree),
-                                        str(start), str(fired), str(parent), str(metadata), *self.key_arguments(package)],
+            process = subprocess.Popen([shell, *command] if shell else command,
                                        cwd=self.root, env=environment, pass_fds=(report, permit),
                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         finally:
@@ -200,6 +207,36 @@ fi
             _ = self.key(start=str(start))
         self.assertIn("sample/src/created.rs", start.with_suffix(".paths").read_text())
         self.assertFalse((start.with_suffix(".stat") / "values").exists())
+
+    def test_the_watcher_starts_and_detects_an_edit_under_bash_32(self) -> None:
+        if not BASH32:
+            self.skipTest("Bash 3.2 is unavailable. Set TREE_WATCH_BASH32 to its executable.")
+        version = subprocess.check_output([BASH32, "-c", 'printf "%s\\n" "$BASH_VERSION"'], text=True,
+                                          timeout=WATCH_DEADLINE)
+        self.assertTrue(version.startswith("3.2."), version)
+        watcher, fired, before = self.shell_watcher(os.getpid(), shell=BASH32, paced=False)
+        _ = (self.root / "sample/src/lib.rs").write_text("// edit under Bash 3.2\n")
+        self.assert_fires(watcher.process, fired, before)
+
+    def test_the_watcher_retries_after_a_check_is_killed(self) -> None:
+        marker = self.root / "kill-next-check"
+        wrapper = self.root / "tools/check-python"
+        _ = wrapper.write_text("#!/usr/bin/env bash\n"
+            + f"if [[ -e {shlex.quote(str(marker))} ]]; then\n"
+            + f"    unlink {shlex.quote(str(marker))}\n"
+            + '    kill -KILL "$PPID"\n'
+            + "    exit 0\n"
+            + "fi\n"
+            + f"exec {shlex.quote(sys.executable)} \"$@\"\n")
+        wrapper.chmod(0o755)
+        watcher, fired, before = self.shell_watcher(os.getpid(), python=str(wrapper))
+        marker.touch()
+        _ = (self.root / "sample/src/lib.rs").write_text("// edit before the killed check\n")
+        watcher.advance()
+        watcher.observed()
+        self.assertFalse(marker.exists())
+        self.assertFalse(fired.exists())
+        self.assert_shell_fires(watcher, fired, before)
 
     def test_stopping_the_watcher_kills_a_stalled_git_check(self) -> None:
         git = shutil.which("git")
