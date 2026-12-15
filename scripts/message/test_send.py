@@ -1235,6 +1235,16 @@ class RecipientStaffFixture:
 
 
 class SendTests(RecipientStaffFixture, ShutdownTestCase):
+    @contextmanager
+    def expire_lock_waits(self) -> Generator[None]:
+        acquire = file_lock.exclusive_within
+
+        def acquire_now(path: Path, _seconds: float) -> AbstractContextManager[file_lock.LockResult]:
+            return acquire(path, 0)
+
+        with mock.patch.object(file_lock, "exclusive_within", side_effect=acquire_now):
+            yield
+
     def decision_arguments(self, *extra: str) -> list[str]:
         entry = next(entry for entry in push_texts.catalog() if entry.id == "decision.choices")
         return ["--to", "user", "--text-id", entry.id,
@@ -3596,12 +3606,9 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             "batch": key.state_path.with_suffix(".lock"),
             "delivery": send.STATE / "delivery-locks" / f"{delivery}.lock",
         }
-        acquire = file_lock.exclusive_within
         with mock.patch.object(send, "now", return_value=due):
             for lock, path in paths.items():
-                with (file_lock.exclusive(path), redirect_stderr(io.StringIO()) as error,
-                      mock.patch.object(file_lock, "exclusive_within",
-                                        side_effect=lambda path, _seconds: acquire(path, 0))):
+                with file_lock.exclusive(path), redirect_stderr(io.StringIO()) as error, self.expire_lock_waits():
                     expected = send.EXIT["retry"] if lock == "delivery" else send.EXIT["failed"]
                     self.assertEqual(send.main(callback.callback), expected, lock)
                     self.assertEqual("Retry every 43 seconds." in error.getvalue(), lock == "message", lock)
@@ -3690,9 +3697,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         def forward(*args: object, **_kwargs: object) -> None:
             claim = args[7]
             assert isinstance(claim, send.DirectRelayClaim)
-            acquire = file_lock.exclusive_within
-            with (file_lock.exclusive(send.STATE / ".lock"),
-                  mock.patch.object(file_lock, "exclusive_within", side_effect=lambda path, _seconds: acquire(path, 0))):
+            with file_lock.exclusive(send.STATE / ".lock"), self.expire_lock_waits():
                 _ = send.mark_direct_relay_write(claim)
             self.fail("The relay took a busy message lock.")
 
