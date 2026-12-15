@@ -140,7 +140,7 @@ class StaffKindTests(StaffTestCase):
         self.assertTrue(synced)
         self.assertEqual(self.staff_file.read_bytes(), before)
 
-    def test_peer_unit_admission_proves_the_process_under_the_owner_lock(self) -> None:
+    def test_peer_unit_admission_proves_the_process_before_the_owner_lock(self) -> None:
         runner = fixture_member("test_showrunner", name="peer-process-owner")
         before = self.staff_file.read_bytes()
         lock_path = self.staff_file.with_name(self.staff_file.name + ".lock")
@@ -154,7 +154,7 @@ class StaffKindTests(StaffTestCase):
                 case "unit-process-proof":
                     self.assertEqual(machine, "mac")
                     self.assertEqual(arguments, ["unit-process-proof", "mac", process.encode()])
-                    with lock_path.open("a") as lock, self.assertRaises(BlockingIOError):
+                    with lock_path.open("a") as lock:
                         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     self.assertEqual(self.staff_file.read_bytes(), before)
                     checks.append("process")

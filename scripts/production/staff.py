@@ -3582,7 +3582,7 @@ def _publish_staff_location(command: list[str], destination: PresentWorktree | R
         return result
 
 
-def _required(rows: list[StaffRow], staff_id: StaffId) -> StaffRow:
+def _required(rows: Sequence[StaffRow], staff_id: StaffId) -> StaffRow:
     row = _row_by_id(rows, staff_id)
     if row is None:
         raise StaffNotFound(staff_id)
@@ -3754,16 +3754,19 @@ class UnitProcess:
             raise StaffRefused("invalid unit process generation")
         return process
 
-    def verify(self, machine: str) -> None:
+    def publication_check(self, machine: str) -> Callable[[], None] | None:
         from scripts.agents import remote
 
         if same_worktree_host(remote.local_machine(), machine):
-            probe = self.local_probe if self.local_probe is not None else self.matches_here
-            if probe():
-                return
-        elif _remote(["unit-process-proof", machine, self.encode()], machine=worktree_host(machine)) is True:
-            return
-        raise StaffRefused("the Codex process generation changed before publication")
+            return self.require_here
+        if _remote(["unit-process-proof", machine, self.encode()], machine=worktree_host(machine)) is not True:
+            raise StaffRefused("the Codex process generation changed before publication")
+        return None
+
+    def require_here(self) -> None:
+        probe = self.local_probe if self.local_probe is not None else self.matches_here
+        if not probe():
+            raise StaffRefused("the Codex process generation changed before publication")
 
     def matches_here(self) -> bool:
         """Compare one native process generation without reading the pane."""
@@ -3825,7 +3828,8 @@ def ensure(kind: Kind, *, name: str, parent: ReportsTo | StaffRoot = STAFF_ROOT,
         if kind != "test_unit" or not isinstance(worktree, PresentWorktree):
             raise StaffRefused("unit process proof requires a test unit with a present worktree")
         arguments.extend(("--unit-process", unit_process.encode()))
-        before_replace = lambda: unit_process.verify(worktree.machine)
+        if is_owner():
+            before_replace = unit_process.publication_check(worktree.machine)
     if not isinstance(doc, DocUnfilled):
         arguments.extend(("--doc", doc.machine, str(doc.path), "live" if isinstance(doc, LiveDoc) else "wrapped"))
     if isinstance(showrunner_log, ShowrunnerLog):
@@ -4828,11 +4832,12 @@ def publish_owner(expected: StaffRow, native_session: StaffId, family: NativeFam
             raise StaffRefused("unit process proof requires a Codex test unit with a present worktree")
         if not same_worktree_host(host, expected.worktree.machine):
             raise StaffRefused("the Codex owner host differs from the worktree host")
-        before_replace = lambda: unit_process.verify(host)
     if not is_owner():
         return StaffRow.from_json(_remote_owner_write("publish", expected, {
             "native_session": native_session, "family": family, "host": host, "started_at": started_at.isoformat(),
             **({"unit_process": unit_process.encode()} if unit_process is not None else {})}))
+    if unit_process is not None:
+        before_replace = unit_process.publication_check(host)
 
     def edit(rows: list[StaffRow]) -> StaffRow:
         row = _required(rows, expected.id)
@@ -6367,7 +6372,10 @@ def set_worktree(unit: StaffId, worktree: PresentWorktree | RemovedWorktree, *,
         if not isinstance(worktree, PresentWorktree):
             raise StaffRefused("unit process proof requires a present worktree")
         command.extend(("--unit-process", unit_process.encode()))
-        before_replace = lambda: unit_process.verify(worktree.machine)
+        if is_owner():
+            if _required(local_snapshot().all_rows, unit).kind != "test_unit":
+                raise StaffRefused("unit process proof requires a test unit")
+            before_replace = unit_process.publication_check(worktree.machine)
 
     def edit(rows: list[StaffRow]) -> StaffRow:
         row = _required(rows, unit)
@@ -7976,7 +7984,7 @@ def _main(arguments: _Arguments) -> int:
         process = UnitProcess.decode(arguments.unit_process)
         if process is None or not same_worktree_host(remote.local_machine(), arguments.machine):
             raise StaffRefused("the unit process proof requires its local host")
-        process.verify(arguments.machine)
+        process.require_here()
         print(json.dumps(True))
         return 0
     if arguments.verb == "profile-operation":

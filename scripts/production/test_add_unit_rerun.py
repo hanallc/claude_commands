@@ -475,32 +475,63 @@ class AddUnitRerunTests(AddUnitTestCase):
             production = read_production(pilot.parent.name)
         self.assert_fresh_codex_unit(production, pilot.name, case="legacy-missing-pane")
 
-    def test_prune_releases_a_pilot_intent_after_admission_and_retirement(self) -> None:
+    def test_add_unit_reuses_the_name_after_an_admitted_pilot_retires(self) -> None:
         pilot = prepare_pilot_launch(self)
         with patch.dict(os.environ, self.env):
             production = read_production(pilot.parent.name)
         self.assert_fresh_codex_unit(production, pilot.name, case="admitted-intent")
-
-    def assert_pilot_prunes_after_retirement(self, production: Production, name: str, identity: str) -> None:
         with patch.dict(os.environ, self.env):
             recorded = staff.authority_snapshot()
-            self.assertIsNotNone(recorded.by_current_session(identity))
-            retired = replace(recorded, rows=tuple(row for row in recorded.rows if row.current_session != identity))
-            path = add_unit.unit_intent_path(production, name)
+            member = recorded.by_current_session(fixture_runtime_id(pilot.name))
+            assert member is not None
+            path = add_unit.unit_intent_path(production, pilot.name)
             self.assertIsInstance(add_unit.read_pilot_approval(path), add_unit.ConfirmedPilotPublication)
-            with (patch.dict(os.environ, {"MODELS_CONFIG_PUBLISH": "0"}),
-                  patch.object(staff, "authority_snapshot", return_value=retired),
-                  patch.object(staff, "local_snapshot", return_value=retired),
-                  patch.object(remote, "run_remote", return_value=(0, "absent"))):
+            token = uuid4().hex
+            staff.remove_unit_for_retirement(member, pilot.parent, (), token)
+            staff.finish_unit_retirement(member.id, token)
+            with patch.object(remote, "run_remote", return_value=(0, "absent")):
                 models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
-            registry = models_registry.registry_path()
-            self.assertNotIn(f"unit.{name}.model", models_registry.parse_registry(registry.read_text())["roles"])
+            self.assertNotIn(f"unit.{pilot.name}.model", models_registry.parse_registry(pilot.registry.read_text())["roles"])
+        self.assert_fresh_codex_unit(production, pilot.name, case="reuse-retired-name", native_suffix="-reused")
+        with patch.dict(os.environ, self.env):
+            reused = staff.authority_snapshot().by_current_session(fixture_runtime_id(pilot.name + "-reused"))
+            assert reused is not None
+            self.assertEqual(reused.name, pilot.name)
 
-    def assert_fresh_codex_unit(self, production: Production, name: str, *, case: str) -> None:
+    def test_codex_retry_keeps_a_legacy_claim_when_the_enrolled_conversation_runs(self) -> None:
+        pilot = prepare_pilot_launch(self)
+        with patch.dict(os.environ, self.env):
+            production = read_production(pilot.parent.name)
+        self.assert_fresh_codex_unit(production, pilot.name, case="admitted-intent")
+        with patch.dict(os.environ, self.env):
+            record = staff.authority_snapshot()
+            member = record.by_current_session(fixture_runtime_id(pilot.name))
+            assert member is not None
+            owner = models_registry.resolve_profile_owner("unit", member.id, record)
+            assert isinstance(owner, models_registry.EnrolledProfileOwner)
+            intent = add_unit.unit_intent_path(production, pilot.name)
+            fields = cast(dict[str, object], json.loads(intent.read_text()))
+            fields["enrollment_revision"] = owner.enrollment_revision
+            _ = intent.write_text(json.dumps(fields))
+        opening = add_unit.opening_record(production, pilot.name)
+        claim = json.dumps({"herdr_session": "agents", "pane": "w1:p2", "terminal": "old-terminal"})
+        _ = opening.write_text(claim)
+        with (patch.object(herdr.Herdr, "pane_row", return_value=herdr.NoPane("w1:p2")),
+              patch.object(herdr.Herdr, "panes", return_value=[]),
+              patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("codex", (199100,))) as read,
+              patch.object(add_unit, "launch_session", side_effect=Refusal("The fixture refused a second launch.")) as launch):
+            result = pilot_cli(self, pilot.name, "--standby", "--account", "codex2")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("the enrolled Codex conversation still runs", result.stderr)
+        self.assertEqual(opening.read_text(), claim)
+        read.assert_called_once_with(fixture_runtime_id(pilot.name), "codex")
+        launch.assert_not_called()
+
+    def assert_fresh_codex_unit(self, production: Production, name: str, *, case: str, native_suffix: str = "") -> None:
         options = ("--plan", "docs/plans/given.md") if case == "plan" else ("--standby",)
         pane, terminal, pid = "w1:p1", "pilot-terminal", 199100
         process = herdr.AgentProcessIdentity(pid, 123)
-        identity = fixture_runtime_id(name)
+        identity = fixture_runtime_id(name + native_suffix)
         opening = add_unit.opening_record(production, name)
         worktree = self.unit_tree(name)
         environment: dict[str, str] = {}
@@ -824,7 +855,6 @@ class AddUnitRerunTests(AddUnitTestCase):
                     result = pilot_cli(self, name, *options, "--account", "codex2")
             if case == "admitted-intent":
                 self.assertEqual(result.returncode, 91, result.stderr)
-                self.assert_pilot_prunes_after_retirement(production, name, identity)
                 return
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(opened.call_count, int(not retained))
@@ -851,7 +881,7 @@ class AddUnitRerunTests(AddUnitTestCase):
             models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=peer_reservation)
         self.assertNotIn(key, models_registry.parse_registry(registry.read_text()).get("roles", {}))
 
-    def test_prune_removes_an_orphan_unit_profile_when_the_mac_is_offline(self) -> None:
+    def test_prune_requires_the_peer_to_confirm_the_pilot_is_absent(self) -> None:
         key = "unit.i1716-orphan.model"
         registry = write_registry(self.root / "prune-models.conf", {"roles": {key: PILOT_PROFILE}})
         identity = staff.native_id(fixture_runtime_id("remote-production"))
@@ -862,10 +892,29 @@ class AddUnitRerunTests(AddUnitTestCase):
               patch.object(remote, "local_machine", return_value="natedev"),
               patch.object(remote, "other_machine", return_value="mac"),
               patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot((parent,))),
-              patch.object(remote, "run_remote", return_value=(255, "")) as peer):
-            models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
-        peer.assert_called_once_with(["_pilot-intent-active", key, PILOT_PROFILE])
-        self.assertNotIn(key, models_registry.parse_registry(registry.read_text()).get("roles", {}))
+              patch.object(remote, "run_remote") as peer):
+            for reply in ((255, ""), (1, "unavailable"), (0, "unknown"), (0, "active"), (0, "absent")):
+                with self.subTest(reply=reply):
+                    peer.reset_mock(return_value=True)
+                    peer.return_value = reply
+                    models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+                    peer.assert_called_once_with(["_pilot-intent-active", key, PILOT_PROFILE])
+                    roles = models_registry.parse_registry(registry.read_text()).get("roles", {})
+                    self.assertEqual(key in roles, reply != (0, "absent"))
+
+    def test_prune_keeps_a_replaced_profile_without_a_checked_reservation(self) -> None:
+        key = "unit.i1716-replaced.model"
+        updated = "codex:gpt-6-astra:high"
+        registry = write_registry(self.root / "prune-models.conf", {"roles": {key: PILOT_PROFILE}})
+
+        def peer(_address: registry_rows.RoleKey, value: str, _record: staff.StaffSnapshot) -> bool:
+            self.assertEqual(value, PILOT_PROFILE)
+            _ = registry.write_text(registry.read_text().replace(PILOT_PROFILE, updated))
+            return False
+
+        with patch.dict(os.environ, {**self.env, "MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"}):
+            models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=peer)
+        self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"][key], updated)
 
     def test_pilot_retry_keeps_its_publication_and_pending_native_pane(self) -> None:
         pilot = prepare_pilot_launch(self)

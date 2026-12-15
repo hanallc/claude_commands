@@ -612,15 +612,15 @@ def read_pilot_approval(path: Path, *, reservation: bool = False) -> SavedPilotP
 
 
 def pilot_intent_text(intent: member_launch.UnitLaunchIntent, publication: SavedPilotPublication, *,
-                      admitted: bool = False) -> str:
+                      admitted_owner: staff.StaffId | None = None) -> str:
     fields: dict[str, object] = {**intent.to_file(), "pilot_expected_absent": True,
                                 "pilot_preconditions": publication.preconditions.rows}
     if isinstance(publication, ConfirmedPilotPublication):
         fields.update(pilot_publication="confirmed", profile_commit=publication.receipt.commit_id)
     else:
         fields["pilot_publication"] = "pending"
-    if admitted:
-        fields["pilot_admitted"] = True
+    if admitted_owner is not None:
+        fields.update(pilot_admitted=True, pilot_admitted_owner=admitted_owner)
     return json.dumps(fields, sort_keys=True) + "\n"
 
 
@@ -703,6 +703,29 @@ def _clear_unit_intent(production: Production, unit: str) -> None:
         _pilot_intent_locator(production.owner.id, unit).unlink(missing_ok=True)
 
 
+def _clear_retired_pilot_intent(production: Production, unit: str, record: staff.StaffSnapshot) -> None:
+    """Release a completed intent after the authority removes its member."""
+    if record.completeness is not staff.StaffCompleteness.COMPLETE:
+        return
+    path = unit_intent_path(production, unit)
+    if not isinstance(read_pilot_approval(path), ConfirmedPilotPublication):
+        return
+    fields = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
+    if fields.get("pilot_admitted") is not True:
+        return
+    opening = path.parents[2] / "add-unit-openings" / path.name
+    pending = read_opening(opening)
+    native = pending.get("session_id") or pending.get("resume")
+    owner = fields.get("pilot_admitted_owner")
+    if any((owner == row.id or native == row.current_session
+            or (owner is None and unit in row.current_and_former_names
+                and row.parent == staff.ReportsTo(production.owner.id)))
+           for row in record.all_rows):
+        return
+    opening.unlink(missing_ok=True)
+    _clear_unit_intent(production, unit)
+
+
 def _pilot_intent_parents(record: staff.StaffSnapshot, address: registry_rows.RoleKey) -> tuple[staff.StaffRow, ...]:
     if address.role != "unit" or address.setting != "model" or len(address.components) not in (1, 2):
         raise ValueError("expected a named unit profile")
@@ -758,13 +781,9 @@ def pilot_profile_reserved(address: registry_rows.RoleKey, value: str, record: s
                 doc.machine, remote.local_machine()):
             continue
         if not staff.same_worktree_host(doc.machine, peer):
-            raise ValueError(f"{parent.name}: the pilot intent host is unavailable")
+            return True
     status, output = remote.run_remote(["_pilot-intent-active", address.encoded(), value])
-    if status == 255 and sys.platform == "linux":
-        return False
-    if status or output not in ("active", "absent"):
-        raise OSError(output or "the pilot intent host is unavailable")
-    return output == "active"
+    return status != 0 or output != "absent"
 
 
 class PilotAssignment(NamedTuple):
@@ -1551,7 +1570,7 @@ def publish_unit_director(request: UnitLaunch, transcript: herdr.SessionTranscri
         path = launch_intent_path(request)
         pilot = read_pilot_approval(path, reservation=True)
         if isinstance(pilot, ConfirmedPilotPublication):
-            write_text_atomic(path, pilot_intent_text(intent, pilot, admitted=True))
+            write_text_atomic(path, pilot_intent_text(intent, pilot, admitted_owner=row.id))
     if isinstance(request.code_mode, staff.CodeMode):
         _ = staff.set_code_mode(row.id)
 
@@ -1832,8 +1851,11 @@ def recover_codex_unit(request: UnitLaunch, intent: member_launch.UnitLaunchInte
     """Recover the same native pane or prove that no pending opening runs."""
     pending = opening_record(request.production, request.unit_id)
     fields = read_opening(pending)
-    owner = unit_profile_owner(request, staff.authority_snapshot(), intent.intent_id)
+    record = staff.authority_snapshot()
+    owner = unit_profile_owner(request, record, intent.intent_id)
+    enrolled = record.by_id(staff.StaffId(owner.staff_id)) if isinstance(owner, models_registry.EnrolledProfileOwner) else None
     identity = fields.get("session_id", "")
+    legacy_enrolled_claim = False
     if fields.get("herdr_session") and fields.get("pane"):
         place = herdr.HerdrPlace(fields["herdr_session"], fields["pane"])
         client = herdr.Herdr(place.session)
@@ -1878,7 +1900,8 @@ def recover_codex_unit(request: UnitLaunch, intent: member_launch.UnitLaunchInte
                                       + f"Run ps -p {saved.pid} -o pid,lstart,args to inspect the process.")
                     raise Refusal(stop_first_turn(saved, "the Codex process still runs outside the claimed terminal"))
         if saved is None and not marker and isinstance(row, herdr.NoPane) and not identity:
-            identity = fields.get("resume", "")
+            legacy_enrolled_claim = enrolled is not None
+            identity = enrolled.current_session if enrolled is not None else fields.get("resume", "")
         if not identity:
             if not terminal and not isinstance(row, herdr.NoPane) and not isinstance(client.pane_activity(place.pane), herdr.PaneAtShell):
                 inspect = inspect_codex_pane(client, place.pane, "the claimed terminal is unknown")
@@ -1890,14 +1913,15 @@ def recover_codex_unit(request: UnitLaunch, intent: member_launch.UnitLaunchInte
             if not terminal or isinstance(row, herdr.NoPane):
                 pending.unlink(missing_ok=True)
             return NoPendingOpening()
-    if not identity and isinstance(owner, models_registry.EnrolledProfileOwner):
-        row = staff.authority_snapshot().by_id(staff.StaffId(owner.staff_id))
-        identity = row.current_session if row is not None else ""
+    if not identity and enrolled is not None:
+        identity = enrolled.current_session
     if not identity:
         return NoPendingOpening()
     observed = herdr.read_conversation(identity, "codex")
     if isinstance(observed, herdr.UnknownConversation):
         raise Refusal(f"{identity}: {observed.reason}")
+    if legacy_enrolled_claim and isinstance(observed, herdr.LiveConversation):
+        raise Refusal(f"{identity}: the enrolled Codex conversation still runs")
     if isinstance(observed, herdr.StoppedConversation):
         receipt = None
         if fields.get("prompt_attempted") == "yes":
@@ -2629,6 +2653,8 @@ def _main(argv: list[str]) -> int:
             # Readers import this module from copied trees without accounts.
             from scripts.accounts import accounts
 
+            if named_launch:
+                _clear_retired_pilot_intent(request.production, request.unit_id, identity_record)
             prior_intent = (member_launch.read_unit_launch_intent(launch_intent_path(request))
                             if named_launch else member_launch.NO_UNIT_LAUNCH_INTENT)
             pilot = read_pilot_approval(launch_intent_path(request)) if named_launch else NoPilotLaunch()

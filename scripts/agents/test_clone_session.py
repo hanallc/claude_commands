@@ -570,6 +570,13 @@ class CloneCommandTests(StaffTestCase):
         assert call is not None
         self.assertIn('model_reasoning_effort="ultra"', cast(list[str], call.args[4]))
 
+    def test_real_codex_clone_reads_the_footer_without_listing_panes(self) -> None:
+        home = self.clone_scratch / ".codex"
+        self.source("codex", home, ["codex"], footer=" gpt-6.1-sol high")
+        with patch.object(self.client, "pane_row", side_effect=AssertionError("The footer listed the panes.")):
+            self.assertEqual(shutdown.main(["clone", SOURCE, "alpha-copy"]), 0)
+        self.assert_new_row(home)
+
     def test_codex_clone_uses_the_current_rollout_when_the_footer_is_cut(self) -> None:
         home = self.clone_scratch / ".codex4"
         started = process_identity.process_start(os.getpid())

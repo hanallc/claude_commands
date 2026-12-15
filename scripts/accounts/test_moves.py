@@ -3193,7 +3193,9 @@ class ProfileWorkerGroupTests(unittest.TestCase):
             self.assertGreater(timeout, 0)
             return foreground(selected, kind).process
 
-        def footer(selected: str, terminal: str, *, target: str, codex: bool) -> tuple[str, ...]:
+        def footer(selected: str, terminal: str, *, target: str, codex: bool,
+                   owner_kind: staff.Kind | None = None) -> tuple[str, ...]:
+            del owner_kind
             self.assertEqual((selected, target, codex), (pane, destinations[0], target_family == "codex"))
             self.assertEqual(terminal, fixture.world.locations[pane]["terminal_id"])
             return (visible_codex_profile if codex else "Opus 4.8 high",)
