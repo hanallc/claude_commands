@@ -957,8 +957,8 @@ unit.director=flex
         return cast(set_model.ModelPreview, json.loads(output))
 
     def test_named_model_preview_uses_only_the_test_account(self) -> None:
-        name = "i1716-fixture-preview-producer"
-        row = replace(self.member(name), home=staff.SessionHome(self.root / ".claude2"))
+        name = "fixture-preview-test-producer"
+        row = replace(self.member(name, "test_producer"), home=staff.SessionHome(self.root / ".claude2"))
         routes = role_map.RoleMap(role_map.StoredGroupSelections(producers="claude2"), "codex2",
                                   test=role_map.TestAccounts(claude="claude9"))
         scope = set_model.ProfileMoveScope("producers", name)
@@ -1193,14 +1193,14 @@ unit.director=flex
 
     def test_live_uuid_submission_uses_base_member_validation(self) -> None:
         identity = staff.native_id(fixture_runtime_id("live-model-member"))
-        member = replace(self.member("live-model-member"), id=identity)
+        member = replace(self.member("live-model-member"), id=identity, name="i1716-live-model-member")
         before = self.registry.read_bytes()
         with patch.object(moves, "store_file", side_effect=AssertionError("read a saved submission")):
             code, output, error = self.invoke("producers", "opus", "high", "--member", identity,
                                              "--request-id", "fixture-request", "--preview-id", "fixture-preview",
                                              absent=(member,))
         self.assertEqual((code, output), (2, ""))
-        self.assertEqual(error, "set-model: live-model-member: --member requires a test role\n")
+        self.assertEqual(error, "set-model: i1716-live-model-member: --member requires a test role\n")
         self.assertEqual(self.registry.read_bytes(), before)
 
     def check_group_submission_conflict(self, member: staff.StaffRow,
@@ -1276,7 +1276,8 @@ unit.director=flex
         installed = REGISTRY.replace("direct=codex", "direct=codex\ndesign_roles=codex") + (
             "[design_roles.codex]\ndesigner=astra:high\n")
         role_first = REGISTRY + conf_fixture.APPROVED_MODEL_PROFILES.replace(":xhigh", ":high")
-        name = "i1716-00e4a339-12-preview-designer"
+        name = "preview-test-designer"
+        designer = replace(self.member(name, "test_worker"), role=staff.KnownWorkerRole("astra-designer"))
         named_key = f"designer.{name}.model"
         for before, role, member, section, key, source, value in (
             (installed, "designer", name, "roles", named_key, named_key, "codex:sol:medium"),
@@ -1290,12 +1291,13 @@ unit.director=flex
                 request = (role, "sol", "medium", "--request-id", PROFILE_FIXTURE + f"next-job-{key}")
                 if member:
                     request += ("--member", member)
-                preview = self.profile_preview(*request, "--dry-run", members=())
+                preview = self.profile_preview(*request, "--dry-run", members=(designer,) if member else ())
                 self.assertTrue(preview["eligible"])
                 self.assertEqual((preview["account"], preview["account_verified"]), ("", False))
                 self.assertEqual((preview["source"], preview["key"]), (source, key))
                 self.assertEqual(self.registry.read_text(), before)
-                submitted = self.profile_preview(*request, "--preview-id", preview["preview_id"], members=())
+                submitted = self.profile_preview(*request, "--preview-id", preview["preview_id"],
+                                                 members=(designer,) if member else ())
                 self.assertEqual(submitted, preview)
                 after = self.registry.read_text()
                 self.assertEqual(registry_rows.changes(before, after),

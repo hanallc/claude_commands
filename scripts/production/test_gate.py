@@ -44,6 +44,7 @@ from scripts.buildlog.store import host_name
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.copies import caller_env, copies
 from scripts.lib import folder_publication
+from scripts.lib import removal_approval
 from scripts.lib import (build_folders, conf, conf_fixture, output_sweep_request, process_group, removal_guard, scratch,
                          session_folder, testing_folders, waiting_rows, waits)
 from scripts.lib.build_copies import CopyQueuePosition
@@ -490,6 +491,7 @@ class GateFolderGuardTests(unittest.TestCase):
                   build_folders.use_build_root(build),
                   mock.patch.object(sweep, "form_folder_use", return_value=""),
                   mock.patch.object(sweep, "record_target_deletes"),
+                  mock.patch.object(removal_approval, "approval_fault", return_value=""),
                   mock.patch.object(finished_output, "record_sweep_removal", return_value=True)):
                 guard = removal_guard.read(build_top=build, names=names)
                 with guard.check(output) as checked:

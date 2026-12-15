@@ -99,8 +99,10 @@ OPERATOR_CLAUDE_ROUTE_END = datetime.max.replace(tzinfo=timezone.utc)
 
 def quota_test_role() -> str:
     """Return the test role only when HOME and the quota state are private."""
+    from scripts.production import staff
+
     name = os.environ.get(QUOTA_TEST_ROLE, "")
-    if not development_roles.is_test_role(name):
+    if not name:
         return ""
     try:
         login_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
@@ -110,6 +112,12 @@ def quota_test_role() -> str:
         if quota_state.state_path().resolve() == live_state.resolve():
             return ""
     except (KeyError, OSError, RuntimeError):
+        return ""
+    try:
+        member = staff.local_snapshot().resolve_member_reference(name)
+    except (OSError, RuntimeError):
+        return name
+    if isinstance(member, staff.StaffRow) and not development_roles.is_test_kind(member.kind):
         return ""
     return name
 

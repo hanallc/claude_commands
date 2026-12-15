@@ -21,7 +21,7 @@ from urllib.parse import unquote, urlsplit, urlunsplit
 from scripts.accounts import accounts, moves, refusals
 from scripts.lib import atomic_file, conf, file_lock, models_registry, registry_rows
 from scripts.production import staff
-from scripts.production.development_roles import is_test_role
+from scripts.production.development_roles import is_test_kind
 from scripts.production.change_review import ChangeReviewError
 from scripts.production.production_doc import Refusal
 from scripts.review_links import (
@@ -111,6 +111,11 @@ def _move_id(value: object) -> str:
     return identifier
 
 
+def _test_named_profile(record: staff.StaffSnapshot, name: str) -> bool:
+    member = record.resolve_member_reference(name)
+    return isinstance(member, staff.StaffRow) and is_test_kind(member.kind)
+
+
 def accounts_move_request(value: object) -> AccountsMoveRequest:
     fields = _move_object(value)
     action = AccountsMoveAction(_move_text(fields.get("action")))
@@ -127,8 +132,6 @@ def accounts_move_request(value: object) -> AccountsMoveRequest:
         if role not in DOCUMENT_PROFILE_ROLES or not separator:
             raise ValueError("Select an exact named designer or reviewer profile.")
         member = _move_text(registry_rows.decode_component(component))
-        if not is_test_role(member):
-            raise ValueError("The named profile must belong to a test role.")
     elif scope.keys() == {"group", "member"}:
         role = ACCOUNT_MOVE_GROUPS.get(_move_text(scope["group"]), "")
         member = _move_text(scope["member"])
@@ -307,10 +310,15 @@ def accounts_move(request: AccountsMoveRequest) -> dict[str, object]:
         report = _move_report(saved)
         _verify_move_family(request, report)
     else:
-        if not request.profile_key and request.scope.member:
-            row = staff.initial_snapshot().by_id(staff.StaffId(request.scope.member))
-            if row is None or not moves.is_test_profile_member(row, request.scope.role):
-                raise ValueError("Select a current test member by its ID.")
+        if request.scope.member:
+            record = staff.initial_snapshot()
+            if request.profile_key:
+                if not _test_named_profile(record, request.scope.member):
+                    raise ValueError("The named profile must belong to a test role.")
+            else:
+                row = record.by_id(staff.StaffId(request.scope.member))
+                if row is None or not moves.is_test_profile_member(row, request.scope.role):
+                    raise ValueError("Select a current test member by its ID.")
         if isinstance(request, AccountsMoveSubmission) and not request.profile_key:
             result = accounts.apply_move(request.preview_id, request.request_id, scope=request.scope, target=request.target,
                                          digest=True, family=request.family, pilot=True)
@@ -464,7 +472,7 @@ def accounts_move_data() -> dict[str, object]:
             key = owner.key.removesuffix(".model")
             members.append(dict(id=key, name=key, group=role, profile_key=key, account="", profile=profile.triple.value(),
                                 source=profile.key, override=profile.key == owner.key, revision=revision,
-                                editable=is_test_role(name)))
+                                editable=_test_named_profile(record, name)))
     profiles = _accounts_profile_choices(snapshot)
     labels = _profile_model_labels(snapshot)
     capacity_error = ""

@@ -2104,8 +2104,9 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
         elif isinstance(intent, member_launch.UnitLaunchIntent):
             _ = environment.pop(member_launch.UNIT_LAUNCH_INTENT_ENV, None)
             row = _launch_member(tool, arguments, identity)
-            validate_unit_launch_account(intent)
             record = staff.authority_snapshot()
+            validate_unit_launch_account(intent, record=record,
+                                         member=row if isinstance(row, staff.StaffRow) else None)
             if isinstance(row, member_launch.LaunchWithoutStaff):
                 owner = models_registry.prospective_unit_owner(intent.name, intent.parent_id, intent.intent_id, record)
                 configured = intent.launch()
@@ -2636,12 +2637,20 @@ def select_unit_codex_account(requested: str = "", *, test_role: bool = False) -
     return selected
 
 
-def validate_unit_launch_account(intent: member_launch.UnitLaunchIntent) -> None:
+def validate_unit_launch_account(intent: member_launch.UnitLaunchIntent, *,
+                                 record: staff.StaffSnapshot | None = None,
+                                 member: staff.StaffRow | None = None) -> None:
     """Check that current authority and local login still permit this launch."""
-    from scripts.production import development_roles
+    from scripts.production import development_roles, staff
 
     label = intent.account.label
-    test_role = development_roles.is_test_role(intent.name)
+    if member is None:
+        record = staff.initial_snapshot() if record is None else record
+        member = next((row for row in record.rows if base_kind(row.kind) == "unit"
+                       and row.parent == staff.ReportsTo(staff.StaffId(intent.parent_id))
+                       and row.name == intent.name), None)
+    kind = member.kind if member is not None else staff.admission_kind("unit", intent.name)
+    test_role = development_roles.is_test_kind(kind)
     if intent.account.tool == "codex":
         selected_codex = select_unit_codex_account(label, test_role=True) if test_role else select_unit_codex_account(label)
         home, login = selected_codex.home, selected_codex.login

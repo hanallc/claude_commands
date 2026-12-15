@@ -87,23 +87,23 @@ Stored references keep the staff id and resolve current staff facts when used.
 
 ## Test-role routes
 
-`is_test_role` in `scripts/production/development_roles.py` selects names that start with `i1716-`.
+`is_test_kind` in `scripts/production/development_roles.py` checks the stored staff kind.
 Live rows use the legacy route.
 
 | File | Function | Gate |
 |---|---|---|
-| `scripts/production/update_registration.py` | `register` | Use Codex identity and mark the scheduled timer only for test names. Require `CLAUDE_CODE_SESSION_ID` for live names. |
+| `scripts/production/update_registration.py` | `register` | Accept Codex identity for a test showrunner. Store its kind in the timer. Require `CLAUDE_CODE_SESSION_ID` for a live showrunner. |
 | `scripts/hooks/staff_start.py` | `record_hook_start` | Collect start evidence for a test producer, including on Stop. |
-| `scripts/production/staff.py` | `StaffRow.from_json`, `_resolve_owner` | Read and resolve recorded ownership only for test names. Keep the new fields as unknown data on live rows. |
-| `scripts/production/staff.py` | `publish_owner` | Publish owner proof only when the expected and current names are test names. |
-| `scripts/production/staff.py` | `ensure`, `_ensure_row`, `admit_producer_clone`, `transfer_producer` | Use owner observations and probe for start evidence only for test names. |
+| `scripts/production/staff.py` | `StaffRow.from_json`, `_resolve_owner` | Read and resolve recorded ownership for test kinds. Keep the ownership fields as unknown data on live rows. |
+| `scripts/production/staff.py` | `publish_owner` | Publish owner proof for a stored test kind. |
+| `scripts/production/staff.py` | `ensure`, `_ensure_row`, `admit_producer_clone`, `transfer_producer` | Use owner observations and probe for start evidence for test producers. |
 | `scripts/production/staff.py` | `ensure`, `update_current_session` | Include `--recover-committed` in the peer command only when the caller supplies an expected owner and requests recovery. |
 | `scripts/production/staff.py` | `_check_handoff_owner`, `_changed_native_session`, `_found_backends` | Use recorded proof to check handoffs, change generations, and select worker backends. Refuse a handoff with incomplete test owner proof. |
 | `scripts/production/staff.py` | `_with_owner_receipt`, `record_start` | Save dated start evidence for test producers. |
 | `scripts/production/staff.py` | `reserve_delivery` | Reserve a delivery only for a test role at the staff authority. |
 | `scripts/production/staff.py` | `publish_document_job`, `bind_document_job`, `resolve_document_job`, `retire_document_job` | Bind a fresh test job to a proved native worker generation. Resolve and retire that binding by its job and owner. |
 | `scripts/production/staff.py` | `reserve_document_job_host`, `publish_document_job_reply` | Reserve a designer's plan paths across hosts. Allow a new job on those paths after the authority saves the reply. |
-| `scripts/production/staff.py` | `rename` | Clear recorded ownership and delivery state when a test role gets a live name. |
+| `scripts/production/staff.py` | `rename` | Keep the stored kind, recorded ownership, and delivery state when the name changes. |
 | `scripts/agents/stop_resume.py` | `code_mode_opening`, `confirm_director_opening` | Save and check the observed owner for a test director. |
 | `scripts/message/roster.py` | `_current_owner_entries` | Use resolved proof for recorded addresses, host checks, and parent links. |
 | `scripts/message/send.py` | `_staff_recipient_match`, `_staff_delivery_owner`, `main` | Use the recorded owner for test delivery and scheduled target lookup. |

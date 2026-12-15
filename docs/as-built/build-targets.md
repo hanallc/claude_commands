@@ -913,8 +913,18 @@ Files inside `UNIT_SESSION_DIR` and `UNIT_RUN_DIR` do not count.
 `start_tree_watch` and `finish_tree_watch` enclose nextest, including a remote nextest run.
 Lint watches only the clippy judgment after mend, fixes, and formatting.
 Other commands have no tree watcher.
-The watcher checks every `VERIFY_TREE_WATCH_S` seconds, with a default of five seconds.
-A changed nonempty key writes `FIRED`, records the changed path, and sends USR2 to the parent.
+At startup, Python saves file details for the watched inputs and their directories.
+It also saves details for the global Git excludes file and its parent directory.
+`tree_watch.sh` checks these details every five seconds.
+`VERIFY_TREE_WATCH_S` can change this interval.
+The shell starts Python when the details change.
+The shell uses Python on every check until the file details cover all key inputs.
+Each check runs in a separate process group.
+Verify stops the watcher during cleanup. The watcher then stops the check group.
+The watcher retries after a check dies.
+A changed nonempty key writes `FIRED` and records the changed path.
+Python stops the registered workload after it writes the result.
+Verify reads the result and cancels the run.
 An unreadable snapshot cannot prove a change and does not fire.
 A missing parent ends the watcher with status 3.
 

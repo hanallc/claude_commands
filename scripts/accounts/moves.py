@@ -2489,16 +2489,20 @@ def group_member_admissions(batch_id: str, *,
 def _add_claim_admissions(batch_id: str, development_members: Collection[staff.StaffId],
                           admissions: dict[str, GroupMemberAdmission]) -> None:
     for member in development_members:
-        if member in admissions:
-            continue
-        try:
-            claim = read_member_move_claims(member).admitted
-        except (OSError, ValueError, RecursionError):
-            continue
-        if isinstance(claim, MemberMoveClaim) and claim.request.operation == batch_id:
-            driver = claim.request.driver
-            if isinstance(driver, NativeGroupMove) and driver.reference == member:
-                admissions[member] = GroupMemberAdmission(member, driver.identity, claim.request.account)
+        if member not in admissions and (admission := _group_claim_admission(batch_id, member)) is not None:
+            admissions[member] = admission
+
+
+def _group_claim_admission(batch_id: str, member: staff.StaffId) -> GroupMemberAdmission | None:
+    try:
+        claim = read_member_move_claims(member).admitted
+    except (OSError, ValueError, RecursionError):
+        return None
+    if isinstance(claim, MemberMoveClaim) and claim.request.operation == batch_id:
+        driver = claim.request.driver
+        if isinstance(driver, NativeGroupMove) and driver.reference == member:
+            return GroupMemberAdmission(member, driver.identity, claim.request.account)
+    return None
 
 
 def remove_group_batch_requests(batch_id: str, *, retained: Collection[str] = ()) -> None:
@@ -2790,15 +2794,19 @@ def finish_stopped_group_batch(record: TrackedMove, stop: GroupStopRequest) -> N
     write_move_progress(stopped_group_batch_result(record, stop))
 
 
-def is_development_move_name(name: str) -> bool:
-    """Check a saved move name for a test role, including qualified names."""
-    return development_roles.is_test_role(name.rpartition("/")[2])
-
-
 def development_group_members(progress: MoveProgress) -> tuple[staff.StaffId, ...]:
-    """Identify test staff from the names saved with the move."""
-    return tuple(staff.StaffId(row.member.reference) for row in progress.members
-                 if row.kind is MoveMemberKind.STAFF and is_development_move_name(row.member.name))
+    """Identify test staff from the member IDs saved with the move."""
+    identities = tuple(staff.StaffId(row.member.reference) for row in progress.members
+                       if row.kind is MoveMemberKind.STAFF)
+    if not identities:
+        return ()
+    try:
+        record = staff.local_snapshot()
+    except staff.StaffUnreadable:
+        record = staff.StaffSnapshot(())
+    return tuple(identity for identity in identities
+                 if (development_roles.is_test_kind(member.kind) if (member := record.by_id(identity)) is not None
+                     else _group_claim_admission(progress.batch_id, identity) is not None))
 
 
 def stopped_group_batch_result(record: TrackedMove, stop: GroupStopRequest) -> TrackedMove:
@@ -2849,13 +2857,19 @@ def _preserve_group_recovery(batch_id: str, recovery: dict[str, str], *, preserv
     retained: set[str] = set()
     if not recovery:
         return retained
+    try:
+        membership = staff.local_snapshot()
+    except staff.StaffUnreadable:
+        membership = staff.StaffSnapshot(())
     with claim_lock():
         for identity, target in recovery.items():
             saved = _read_move_request(latest_request_path(identity))
             if isinstance(saved, PendingMoveRequest) and saved.request.request_id == batch_id:
                 account = saved.request.target if saved.request.explicit_group_scope else target
                 test_producer = identity in test_producers
-                test_role = test_producer or bool(saved.request.generation)
+                owner = membership.by_current_session(identity)
+                test_role = test_producer or (development_roles.is_test_kind(owner.kind) if owner is not None
+                                              else bool(saved.request.generation))
                 keep_id = test_producer or (preserve_operation and test_role)
                 request = replace(saved.request, request_id=batch_id if keep_id else uuid4().hex, target=account,
                                   explicit_group_scope=True, owner=None)
@@ -3717,9 +3731,15 @@ def _read_move_request(path: Path) -> PendingMoveRequest | NoLatestMoveRequest:
                 and isinstance(name, str) and name and isinstance(explicit_group_scope, bool)
                 and isinstance(source_account, str)
                 and (owner is not None or pid is None and start is None)):
-            generation = fields.get("generation", "") if is_development_move_name(name) else ""
+            generation = fields.get("generation", "")
             if not isinstance(generation, str):
-                raise ValueError("invalid latest move request")
+                try:
+                    member = staff.local_snapshot().by_current_session(native_session)
+                except staff.StaffUnreadable:
+                    member = None
+                if member is not None and development_roles.is_test_kind(member.kind):
+                    raise ValueError("invalid latest move request")
+                generation = ""
             return PendingMoveRequest(MoveMember(native_session, name),
                                       LatestMoveRequest(request_id, target, explicit_group_scope, owner, source_account, generation))
     raise ValueError("invalid latest move request")
@@ -3854,9 +3874,8 @@ def set_claim_owner(native_session: str, request_id: str, owner: ClaimOwner | No
         if not isinstance(saved, PendingMoveRequest) or saved.request.request_id != request_id:
             return owner is not None and request_id in queued
         if saved.request.owner != owner:
-            test_role = bool(saved.request.generation) and is_development_move_name(saved.member.name)
             write_latest_request(native_session, replace(saved.request, owner=owner), name=saved.member.name,
-                                 test_role=test_role)
+                                 test_role=bool(saved.request.generation))
         return True
 
 

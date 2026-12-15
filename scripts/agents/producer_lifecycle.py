@@ -22,7 +22,7 @@ from scripts.lib import atomic_file, build_folders, models_registry
 from scripts.maintenance.vault_save import install_producer_media_rules
 from scripts.message import roster
 from scripts.production import staff
-from scripts.production.development_roles import base_kind, is_test_kind, is_test_role
+from scripts.production.development_roles import base_kind, is_test_kind
 
 if TYPE_CHECKING:
     from scripts.production import the_list
@@ -74,8 +74,6 @@ def pending_rename(old: str) -> bool:
 
 def pending_test_rename_reference(old: str, new: str, record: staff.StaffSnapshot) -> staff.StaffId | None:
     """Find the journal when a retry uses the original test producer name."""
-    if not (is_test_role(old) and is_test_role(new)):
-        return None
     row = lookup(new, record)
     if row is None or row.name != new or not is_test_kind(row.kind):
         return None
@@ -139,7 +137,7 @@ def add(name: str, *, job: str = "") -> int:
     path = producer_creation.record_path(name)
     with producer_creation.operation(name):
         record = staff.initial_snapshot()
-        matches = [row for row in record.find(kind=staff.admission_kind("producer", name)) if row.name == name]
+        matches = [row for row in _producer_rows(record, name) if row.name == name]
         if len(matches) > 1:
             raise ValueError(f"{name}: several producer rows have this name")
         own = matches[0] if matches else None
@@ -162,7 +160,7 @@ def add(name: str, *, job: str = "") -> int:
             require_free_name(name, record, own=own, pane=_text(reservation, "pane") if reservation else "")
         else:
             require_free_name(name, record)
-            _ = models_registry.producer_launch_settings(name=name)
+            _ = models_registry.producer_launch_settings(name=name, kind=staff.admission_kind("producer", name))
             template = TEMPLATE.read_text(encoding="utf-8")
             values = {"name": name, "job": job}
             readme = re.sub(r"\{(name|job)\}", lambda match: values[match[1]], template)
