@@ -11010,5 +11010,48 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
         spawn.assert_called_once()
 
 
+
+class SignaledWaiterFinishTests(unittest.TestCase):
+    """A finisher completes a signaled run whose command already ended."""
+
+    def test_a_stale_signal_note_with_a_gone_leader_finishes_the_saved_exit(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        config = root / "config"
+        config.mkdir()
+        for name in ("detached_runs", "shutdown"):
+            _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / f"config/{name}.conf",
+                                         config / f"{name}.conf")
+        _ = self.enterContext(patch.dict(os.environ, {"XDG_STATE_HOME": str(root / "state"), "CONF_DIR": str(config)}))
+        queue = root / "state/detached-runs"
+        queue.mkdir(parents=True)
+        path = root / "run.json"
+        write_text_atomic(path, "{}")
+        write_text_atomic(path.with_suffix(".exit"), "143\n")
+        (queue / path.name).symlink_to(path)
+        # The waiter saved the signal note. The first finisher sent TERM and exited before the exit file.
+        (queue / f"{path.stem}.signaled").touch()
+        leader = subprocess.Popen(["true"])
+        self.assertEqual(leader.wait(timeout=TEST_HANG_GUARD_SECS), 0)
+        record = cast(detached_runs.RunRecord, {"command_group": leader.pid, "command_pid": leader.pid,
+                                                "command_started": "fixture start", "pid": DEAD_PID})
+        signal_command = detached_runs._signal_waiter_command  # pyright: ignore[reportPrivateUsage]
+        calls: list[Path] = []
+
+        def signal_once(path: Path, record: detached_runs.RunRecord, deadline: float | None, now: float) -> float:
+            calls.append(path)
+            if len(calls) > 1:
+                raise AssertionError("the finisher signaled the ended command again")
+            return signal_command(path, record, deadline, now)
+
+        lock = os.open(queue / ".finish.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, lock)
+        with (patch.object(detached_runs, "_read_record_if_present", return_value=record),
+              patch.object(detached_runs, "_signal_waiter_command", signal_once),
+              patch.object(detached_runs, "_finish_queued", return_value=0) as finish):
+            self.assertEqual(detached_runs.main(["finish-pending", str(lock)]), 0)
+        self.assertEqual(calls, [path])
+        finish.assert_called_once_with(path, lock)
+
+
 if __name__ == "__main__":
     _ = unittest.main()
