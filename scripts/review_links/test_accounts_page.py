@@ -63,8 +63,6 @@ LOGIN_CARD_SETTINGS = (
     "login_sitting_machine=natedev\nlogin_sitting_first=2026-11-15T07:00:00-08:00\n"
     "# whole: 1..\nlogin_sitting_interval_days=5\n"
     "# whole: 1..\nlogin_safety_margin_days=3\n"
-    "# whole: 1..\nlogin_peer_read_minutes=60\n"
-    "# whole: 1..\nlogin_peer_read_timeout_seconds=30\n"
     "# whole: 1..\nlogin_card.error_days=2\n"
     "# whole: 1..\nlogin_card.warning_days=6\n"
 )
@@ -835,7 +833,7 @@ class AccountsPageTests(unittest.TestCase):
             _ = self.enterContext(patch.object(accounts_page, "active_faults", return_value=""))
             _ = self.enterContext(patch.object(github_unlock, "read_all", return_value=()))
             _ = self.enterContext(patch.object(login_sittings, "login_requests",
-                return_value=login_sittings.LoginRequests((), login_sittings.NoLoginRequest(), False)))
+                return_value=login_sittings.LoginRequests((), login_sittings.NoLoginRequest())))
             _ = self.enterContext(patch.object(accounts, "roles_history_file", return_value=scratch / "roles.jsonl"))
         else:
             source_config = Path(__file__).resolve().parents[2] / "config"
@@ -1366,15 +1364,20 @@ window.fetch=(path,options)=>{
                 "move", initiator=moves.MoveInitiator.CONSOLE)
 
     def login_card_reading(self) -> accounts.StatusReading:
-        urgent = login_sittings.LoginEnd("mac", "claude2", AT + timedelta(days=1, hours=2))
+        urgent = login_sittings.LoginEnd("natedev", "claude2", AT + timedelta(days=1, hours=2))
         warning = login_sittings.LoginEnd("natedev", "claude1", AT + timedelta(days=2))
-        default = login_sittings.LoginEnd("mac", "claude1", AT + timedelta(days=6))
-        next_mac = login_sittings.LoginEnd("mac", "claude3", AT + timedelta(days=9))
+        default = login_sittings.LoginEnd("natedev", "claude5", AT + timedelta(days=6))
+        legacy = {"machine": "mac", "label": "claude3", "login_ends_at": (AT + timedelta(days=9)).isoformat()}
         login_sittings.save_state(self.reminder_state, login_sittings.ReminderState(
-            sitting=AT, named={default, warning, urgent}, peer=(default, next_mac, urgent)))
+            sitting=AT, named={default, warning, urgent}))
+        saved = cast(dict[str, object], json.loads(self.reminder_state.read_text(encoding="utf-8")))
+        cast(list[object], saved["named"]).append(legacy)
+        saved["peer"] = [legacy]
+        _ = self.reminder_state.write_text(json.dumps(saved), encoding="utf-8")
         rows = (
             replace(status_row("claude3"), login_ends_at=agent_accounts.LoginEndKnown(AT + timedelta(days=10))),
-            replace(status_row("claude1"), login_ends_at=agent_accounts.LoginEndKnown(warning.at)),
+            *(replace(status_row(end.account), login_ends_at=agent_accounts.LoginEndKnown(end.at))
+              for end in (warning, urgent, default)),
         )
         return accounts.StatusReading(rows, (), (), ZoneInfo("America/Los_Angeles"), AT)
 
@@ -1388,16 +1391,17 @@ window.fetch=(path,options)=>{
         card = page[start:page.index("</section>", start)]
         self.assertLess(start, page.index('<h2>Accounts</h2>'))
         self.assertEqual(re.findall(r'<th class="left" scope="col">(.*?)</th>', card),
-                         ["account", "machine", "login ends", "action"])
+                         ["account", "login ends", "action"])
         self.assertEqual(re.findall(r'/login in a [^<]+', card), [
-            "/login in a claude2 session on mac",
-            "/login in a claude1 session on natedev",
-            "/login in a claude1 session on mac",
+            "/login in a claude2 session",
+            "/login in a claude1 session",
+            "/login in a claude5 session",
         ])
         self.assertIn('style="color:#b294bb" data-color-text="account.claude2">claude2</span>', card)
-        self.assertIn('Next request: claude3 on mac, Fri 11-20', card)
+        self.assertIn('Next request: claude3, Fri 11-20', card)
+        self.assertNotIn("natedev", card)
         self.assertNotIn("fixture@example.invalid", card)
-        self.assertIn('<button type="button" data-read-logins data-login-read-timeout-ms="60000">Read now</button>', card)
+        self.assertIn('<button type="button" data-read-logins data-login-read-timeout-ms="30000">Read now</button>', card)
         status.assert_called_once_with(source=accounts.AccountsPageUsage(), include_models=True,
                                        include_upcoming_move_lines=False, account_config=ANY)
 
@@ -1411,19 +1415,16 @@ window.fetch=(path,options)=>{
             ("default", "Sat 11-21 07:00 PST"),
         ])
 
-    def test_login_card_removes_only_the_machine_date_that_changes(self) -> None:
+    def test_login_card_removes_only_the_account_date_that_changes(self) -> None:
         reading = self.login_card_reading()
-        state = login_sittings.load_state(self.reminder_state)
-        state.local = tuple(end for end in state.named if end.machine == "natedev")
-        login_sittings.save_state(self.reminder_state, state)
         original = self.reminder_state.read_bytes()
         for days in (1, 30):
             with self.subTest(days=days):
                 changed = replace(reading.rows[1], login_ends_at=agent_accounts.LoginEndKnown(AT + timedelta(days=days)))
-                card = accounts_page.logins_board(replace(reading, rows=(reading.rows[0], changed)))
-                self.assertNotIn("/login in a claude1 session on natedev", card)
-                self.assertIn("/login in a claude1 session on mac", card)
-                self.assertIn("/login in a claude2 session on mac", card)
+                card = accounts_page.logins_board(replace(reading, rows=(reading.rows[0], changed, *reading.rows[2:])))
+                self.assertNotIn("/login in a claude1 session", card)
+                self.assertIn("/login in a claude2 session", card)
+                self.assertIn("/login in a claude5 session", card)
         self.assertEqual(self.reminder_state.read_bytes(), original)
 
     def test_login_card_is_hidden_when_no_login_is_due(self) -> None:
@@ -1433,7 +1434,6 @@ window.fetch=(path,options)=>{
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required")
     def test_read_now_shows_failures_enables_retry_and_removes_the_empty_card(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "page_refresh_seconds=15\naccounts_page_seconds=2.5\n")
-        _ = write_config_fixture(conf.path("accounts"), "login_peer_read_timeout_seconds=11\n")
         reading = self.login_card_reading()
         with patch.object(accounts, "read_status", return_value=reading):
             page = accounts_page.page().decode()
@@ -1461,16 +1461,16 @@ window.fetch=(url,options)=>{{
   button.focus();button.click();button.dispatchEvent(new MouseEvent('click',{bubbles:true}));
   check(button.disabled && requests.length===1,'One read starts while the button is disabled.');
   check(requests[0].body==='read_logins=now','The read uses the Accounts POST.');
-  requests[0].reply({ok:false,json:async()=>({reason:'The Mac login dates could not be read.'})});
+  requests[0].reply({ok:false,json:async()=>({reason:'The login dates could not be read.'})});
   await paint();
   check(!button.disabled && !message.hidden,'A failed read enables the button and shows a message.');
-  check(message.textContent==='The Mac login dates could not be read.','The card shows one short message.');
+  check(message.textContent==='The login dates could not be read.','The card shows one short message.');
   check(document.querySelector('.lg-card tbody').textContent===rows,'A failed read keeps the rows.');
   const timeout=AbortSignal.timeout, deadline=new AbortController();
   let timeoutMs;
   AbortSignal.timeout=ms=>{timeoutMs=ms;return deadline.signal;};
   try{button.click();}finally{AbortSignal.timeout=timeout;}
-  check(timeoutMs===13500,'The deadline uses the configured peer and local read limits.');
+  check(timeoutMs===2500,'The deadline uses the configured Accounts page limit.');
   const pending=requests[1];
   check(pending.signal===deadline.signal,'The POST uses the deadline signal.');
   pending.reply({ok:true,json:()=>new Promise((resolve,reject)=>{
@@ -1499,51 +1499,23 @@ window.fetch=(url,options)=>{{
             with self.subTest(ends_in=ends_in):
                 row = replace(status_row("claude4"), login_ends_at=agent_accounts.LoginEndKnown(AT + timedelta(days=ends_in)))
                 card = accounts_page.logins_board(replace(reading, rows=(*reading.rows, row)))
-                self.assertIn(f"Next request: claude4 on natedev, {requests_on}", card)
+                self.assertIn(f"Next request: claude4, {requests_on}", card)
 
     def test_login_card_uses_account_label_fallback_for_missing_and_invalid_colors(self) -> None:
         reading = self.login_card_reading()
         with patch.object(accounts, "role_colors", return_value={"account.claude2": "invalid"}):
             card = accounts_page.logins_board(reading)
-        self.assertEqual(card.count('<span class="default bold">claude1</span>'), 2)
+        self.assertIn('<span class="default bold">claude1</span>', card)
         self.assertIn('<span class="default bold">claude2</span>', card)
         self.assertNotIn("data-color-text", card)
 
-    def test_mac_login_card_reads_the_local_copy_until_it_is_stale(self) -> None:
-        leader_reading = self.login_card_reading()
-        state = login_sittings.load_state(self.reminder_state)
-        state.local = tuple(login_sittings.LoginEnd("natedev", row.label, row.login_ends_at.at)
-                            for row in leader_reading.rows
-                            if isinstance(row.login_ends_at, agent_accounts.LoginEndKnown))
-        mac_rows = tuple(replace(status_row(end.account), login_ends_at=agent_accounts.LoginEndKnown(end.at))
-                         for end in state.peer)
+    def test_mac_login_card_is_hidden_without_reading_reminder_state(self) -> None:
+        reading = self.login_card_reading()
         with (patch.object(remote, "local_machine", return_value="fixture-mac-host"),
               patch.object(machines, "sys", SimpleNamespace(platform="darwin")),
-              patch.object(accounts, "read_status", return_value=replace(leader_reading, rows=mac_rows)),
-              patch.object(subprocess, "run", side_effect=AssertionError("unexpected process"))):
-            self.assertEqual(remote.local_machine(), "fixture-mac-host")
-            self.assertEqual(remote.this_machine(), "mac")
-            mac_reading = replace(leader_reading, rows=mac_rows)
-            self.assertIn("Login requests unavailable.", accounts_page.logins_board(mac_reading))
-            copy = login_sittings.ReminderStateCopy("natedev", AT, state)
-            self.assertEqual(login_sittings.main(["exchange"], io.StringIO(copy.encode()), io.StringIO(), io.StringIO()), 0)
-            card = accounts_page.logins_board(mac_reading)
-            self.assertEqual(accounts_page.logins_board(replace(mac_reading, rows=())), card)
-            renewed = tuple(replace(row, login_ends_at=agent_accounts.LoginEndKnown(AT + timedelta(days=30)))
-                            if row.label == "claude1" else row for row in mac_rows)
-            renewed_card = accounts_page.logins_board(replace(mac_reading, rows=renewed))
-            self.assertNotIn("/login in a claude1 session on mac", renewed_card)
-            self.assertIn("/login in a claude1 session on natedev", renewed_card)
-            boundary = AT + timedelta(hours=2, seconds=30)
-            boundary_card = accounts_page.logins_board(replace(mac_reading, checked_at=boundary))
-            self.assertIn("Next request: claude3 on mac, Fri 11-20", boundary_card)
-            self.assertIn("/login in a claude1 session on natedev", boundary_card)
-            stale = accounts_page.logins_board(replace(mac_reading, checked_at=boundary + timedelta(seconds=1)))
-            self.assertIn("Login requests unavailable.", stale)
-            self.assertNotIn("<table", stale)
-        self.assertNotIn("Read now", card)
-        leader_card = accounts_page.logins_board(leader_reading)
-        self.assertEqual(card.split("<table", 1)[1], leader_card.split("<table", 1)[1])
+              patch.object(login_sittings, "load_state") as load):
+            self.assertEqual(accounts_page.logins_board(reading), "")
+        load.assert_not_called()
 
     def test_page_reads_quota_clear_state_from_the_fixture_root(self) -> None:
         reading = accounts.StatusReading((replace(status_row("claude1"), weekly_left_percent=4),),

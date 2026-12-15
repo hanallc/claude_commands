@@ -35,6 +35,7 @@ from scripts.agents import detached_run_process, detached_run_record, remote
 from scripts.build_hold.build_hold_test_support import write_holder
 from scripts.buildlog.test_holds import write_mac_block
 from scripts.lib import unit_runs
+from scripts.lib.main_push_lock import merge_lock
 from scripts.lib.test_models_registry import write_registry
 from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.socket_test_support import short_socket_directory
@@ -914,15 +915,27 @@ runpy.run_path(str(script), run_name='__main__')
 
     def checkpoint_send_settings(self, *, batch_bytes: int = 32768, timeout: int = 40) -> None:
         _ = (self.root / "send.conf").write_text(
-            f"# whole: 1..1048576\ndirector_batch_bytes={batch_bytes}\n# range: 0.001..\ndelivery_timeout={timeout}\n")
+            f"# whole: 1..1048576\ndirector_batch_bytes={batch_bytes}\n"
+            + f"# range: 0.001..\ndelivery_timeout={timeout}\n# range: 0.001..\ncheck_timeout=20\n")
 
     def test_checkpoint_fetches_only_when_ready_and_sends_one_group(self) -> None:
         self.configure({"showrunner": ["unit-one"]}, stall_minutes=10)
         record = self.open_checkpoint(START - 510)
         second = record._replace(phase="second", event_id="second-event")
         reported = record._replace(phase="reported", event_id="reported-event", reported=START - 60)
-        for item in (second, reported):
-            self.assertTrue(checkpoint_store.save(self.state, item))
+        self.assertTrue(checkpoint_store.update(self.state, record, None))
+        history = self.root / "history"
+        runs = history / "runs"
+        runs.mkdir(parents=True)
+        start = {"event_type": "run_started", unit_runs.OWNER_FIELD: record.unit_id}
+        events = [{"event_type": "checkpoint", "phase_id": item.phase, "checkpoint_commit": item.commit,
+                   "timestamp_epoch": item.time, "event_id": item.event_id, "checkpoint_repository": str(item.repository)}
+                  for item in (record, second)]
+        _ = (runs / "run.jsonl").write_text("".join(json.dumps(row) + "\n" for row in (start, *events)))
+        with (mock.patch.dict(os.environ, {"UNIT_HISTORY_DIR": str(history)}), redirect_stdout(io.StringIO())):
+            self.assertEqual(stranded_checkpoints.seed(self.state), 0)
+        self.assertCountEqual(self.checkpoint_records(), (record, second))
+        self.assertTrue(checkpoint_store.save(self.state, reported))
         with mock.patch.object(stranded_checkpoints, "refresh_main", wraps=stranded_checkpoints.refresh_main) as fetch:
             for at in (START, START + 60, START + 120):
                 result = self.tick(at)
@@ -1044,6 +1057,29 @@ runpy.run_path(str(script), run_name='__main__')
         record, = self.checkpoint_records()
         self.assertEqual(record.reported, START + 60)
 
+    def test_shared_checkpoint_completes_when_one_owner_has_no_route(self) -> None:
+        self.configure({"showrunner": ["unit-one"], "unrouted": []})
+        original = self.open_checkpoint()
+        self.assertTrue(checkpoint_store.update(self.state, original, None))
+        retired = original._replace(unit_id="retired")
+        self.assertTrue(checkpoint_store.save(self.state, retired))
+        owner = showrunner_relationship("showrunner").id
+        recipient = stall_watch.CheckpointRecipient(f"staff:{owner}", ZoneInfo("UTC"))
+        with (mock.patch.object(stall_watch, "read_production", return_value=mock.Mock(checkout=retired.repository)),
+              mock.patch.object(stall_watch, "checkpoint_routes", return_value={owner: recipient}),
+              mock.patch.object(stranded_checkpoints, "refresh_main", wraps=stranded_checkpoints.refresh_main) as fetch):
+            errors: list[str] = []
+            for at in (START, START + 60, START + 120):
+                result = self.tick(at)
+                self.assertEqual(result.returncode, 0)
+                errors.extend(result.stderr.splitlines())
+        self.assertEqual(errors, ["stall-watch: checkpoint: retired: no route to unrouted"])
+        fetch.assert_called_once()
+        notice, = self.sent()
+        self.assertEqual(notice["to"], f"staff:{owner}")
+        record, = self.checkpoint_records()
+        self.assertEqual(record.reported, START + 60)
+
     def test_checkpoint_skips_a_bad_file_and_missing_commit(self) -> None:
         record = self.open_checkpoint()
         missing = record._replace(phase="missing", commit="f" * 40, event_id="missing-event")
@@ -1072,6 +1108,19 @@ runpy.run_path(str(script), run_name='__main__')
         notice, = self.sent()
         self.assertLessEqual(len(notice["text"].encode()), limit)
         self.assertTrue(notice["text"].endswith("3 more checkpoints."))
+        self.assertTrue(all(item.reported == START + 60 for item in self.checkpoint_records()))
+
+    def test_checkpoint_group_sends_a_compact_notice_at_40_bytes(self) -> None:
+        record = self.open_checkpoint()
+        self.checkpoint_send_settings(batch_bytes=40)
+        other = record._replace(phase="長い-checkpoint-phase", event_id="second")
+        self.assertTrue(checkpoint_store.save(self.state, other))
+        for at in (START, START + 60):
+            result = self.tick(at)
+            self.assertEqual((result.returncode, result.stderr), (0, ""))
+        notice, = self.sent()
+        self.assertLessEqual(len(notice["text"].encode()), 40)
+        self.assertEqual(notice["text"], f"Checkpoint {record.commit[:9]} +1 more.")
         self.assertTrue(all(item.reported == START + 60 for item in self.checkpoint_records()))
 
     def test_checkpoint_pass_kills_a_child_blocked_in_a_file_read(self) -> None:
@@ -1543,6 +1592,35 @@ raise SystemExit(stall_watch.main())
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         self.assertEqual(len(self.sent()), 1)
         self.assertEqual([item.phase for item in self.checkpoint_records()], ["delivery"])
+
+    def test_direct_land_defers_only_its_repository(self) -> None:
+        record = self.open_checkpoint()
+        self.checkpoint_main(record.repository, record.commit)
+        stranded_checkpoints.refresh_main(record.repository, time.monotonic() + TEST_HANG_GUARD_SECS)
+        closing = record._replace(phase="closing", reported=START, event_id="closing")
+        self.assertTrue(checkpoint_store.save(self.state, closing))
+        other = self.root / "other-checkout"
+        env = fixture_git_environment(self.root)
+        for command in (["git", "init", "-qb", "main", str(other)],
+                        ["git", "-C", str(other), "remote", "add", "origin", "."]):
+            _ = subprocess.run(command, env=env, capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS)
+        base = commit_repository(other, "Other main", allow_empty=True, env=env)
+        _ = subprocess.run(["git", "-C", str(other), "switch", "-qc", "checkpoint", base],
+                           env=env, capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS)
+        unrelated = record._replace(repository=other, phase="other", event_id="other",
+                                     commit=commit_repository(other, "Other checkpoint", allow_empty=True, env=env))
+        self.assertTrue(checkpoint_store.save(self.state, unrelated))
+        with (mock.patch.dict(os.environ, self.environment), merge_lock(record.repository, "showrunner"),
+              land_runs.landing(["f" * 40])):
+            for at in (START, START + 60):
+                result = self.tick(at)
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+            self.assertCountEqual([(item.phase, item.reported) for item in self.checkpoint_records()],
+                                  [("closing", START), ("delivery", None), ("other", START + 60)])
+        notice, = self.sent()
+        self.assertIn("phase other", notice["text"])
+        self.assertEqual(self.tick(START + 120).returncode, 0)
+        self.assertEqual([item.phase for item in self.checkpoint_records()], ["other"])
 
     def test_checkpoint_checks_exact_hashes_before_loading_any_destination(self) -> None:
         record = self.open_checkpoint()

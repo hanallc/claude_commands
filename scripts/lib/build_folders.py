@@ -4368,7 +4368,14 @@ class AllocateCommandFolder:
     """Keep the folder's publication hold through command execution."""
 
 
-CommandFolderUse = AllocateFolderOnly | AllocateCommandFolder
+@dataclass(frozen=True)
+class AllocatePreparedFolder:
+    """Keep the folder's publication hold until the caller closes the scope, so no run takes the name before it is ready."""
+
+    scope: ExitStack = field(compare=False)
+
+
+CommandFolderUse = AllocateFolderOnly | AllocateCommandFolder | AllocatePreparedFolder
 ALLOCATE_FOLDER_ONLY = AllocateFolderOnly()
 
 
@@ -4615,6 +4622,8 @@ def _create_build_folder(request: _AllocationRequest,
                             release_hold = request.cleanup.enter_context(prefix.pop_all())
                         elif isinstance(command_use, AllocateCommandFolder):
                             _ = request.cleanup.enter_context(prefix.pop_all())
+                        elif isinstance(command_use, AllocatePreparedFolder):
+                            _ = command_use.scope.enter_context(prefix.pop_all())
                         retains_prefix = keep_release_prefix or isinstance(command_use, AllocateCommandFolder)
                         if spec.kind == "tool" and request.keep_on_exit == "remove":
                             _capture_folder_release(request.cleanup, path, allocation, descriptor, allocated,
@@ -7486,7 +7495,7 @@ def temporary_build_folder(request: UniqueBuildFolder | BuildFolderSpec, *,
             # The first callback runs last, after the folder lock and the publication names are free.
             _ = cleanup.callback(hand_off.start)
         allocation = _TemporaryFolderRequest(request, cleanup, keep_on_exit, hand_off)
-        if isinstance(command_use, AllocateCommandFolder):
+        if not isinstance(command_use, AllocateFolderOnly):
             path = create_build_folder(allocation, command_use=command_use)
         else:
             path = create_build_folder(allocation)

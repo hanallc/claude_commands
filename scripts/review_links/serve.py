@@ -2500,6 +2500,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     else:
                         self.review_attempt_reply(admission, hold_admission=True)
                 return
+        if route.path == studio_page.PAGE_PATH and route.query == list_page.DELIVERED_SEEN_QUERY:
+            self.delivered_seen_post()
+            return
         if route.path == for_you_page.CLEAR_PATH:
             self.for_you_clear_post(route.query)
             return
@@ -2792,6 +2795,38 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     def valid_request_token(self, token: object) -> bool:
         server = cast(ReviewLinksServer, self.server)
         return isinstance(token, str) and token.isascii() and secrets.compare_digest(token, server.new_item_token)
+
+    def delivered_seen_post(self) -> None:
+        """Save the Delivered keys that the browser displayed."""
+        server = cast(ReviewLinksServer, self.server)
+        if not self.same_origin(required=True):
+            self.json_response(403, {"reason": "Open the Studio Delivered pill."})
+            return
+        try:
+            lengths = self.headers.get_all("Content-Length", [])
+            if (len(lengths) != 1 or self.headers.get("Transfer-Encoding")
+                    or self.headers.get_content_type() != "application/json"
+                    or not 0 < int(lengths[0]) <= new_item_dialog.read_new_item_limits().body_read_bytes):
+                raise ValueError("Use the Studio Delivered pill.")
+            payload = cast(object, json.loads(self.rfile.read(int(lengths[0]))))
+            if not isinstance(payload, dict):
+                raise ValueError("Use the Studio Delivered pill.")
+            fields = cast(dict[str, object], payload)
+            if not self.valid_request_token(fields.get("token")):
+                self.json_response(403, {"reason": "The Delivered token expired. Refresh the page."})
+                return
+            keys = fields.get("keys")
+            if not isinstance(keys, list) or not all(isinstance(key, str) for key in cast(list[object], keys)):
+                raise ValueError("Use Delivered item keys.")
+            shown = frozenset(cast(list[str], keys))
+            with server.list_store_access(), server.staff_read_scope():
+                list_page.mark_delivered_seen(server.root, shown)
+        except ValueError as error:
+            self.browser_failure(400, "Use the Studio Delivered pill.", error)
+        except OSError as error:
+            self.browser_failure(503, "The seen items could not save.", error)
+        else:
+            self.json_response(200, {})
 
     def for_you_clear_form(self, body: bytes, *, replay: bool = False) -> str:
         """Read the signed Clear form for one card."""
@@ -6316,7 +6351,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         live = self.mode is ServerMode.LIVE
         reviews = self.list_review_records()
         content = list_page.render(self.root, include_counts=live, defer_counts=True,
-                                   status=self.delivery_status, query=query,
+                                   status=self.delivery_status, query=query, request_token=self.new_item_token,
                                    rows_from=list_page.StudioRows.PUBLISHED,
                                    source_stamps=studio_cache.source_stamps(),
                                    held_unlinks=self.send_holds.sequence_unlinks(),
