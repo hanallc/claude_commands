@@ -41,7 +41,7 @@ from scripts.lib import conf, limit_stops, models_registry, nix_env, operation_d
 from scripts.lib.atomic_file import create_text_atomic
 from scripts.lib.script_envelope import script_prompt
 from scripts.lib.transcripts import codex_transcript_homes, open_transcript, transcript_paths
-from scripts.agents import code_mode, member_account, member_launch, shutdown_record, pane_record
+from scripts.agents import code_mode, member_account, member_launch, shutdown_failures, shutdown_record, pane_record
 from scripts.agents.stop_results import StopResult, Stopped, NotRunning, StopFailed, shutdown_state_root
 from scripts.herdr import pane_launch
 from scripts.direct import phase_reservation
@@ -61,6 +61,7 @@ class StopReadArguments(TypedDict, total=False):
 class AgentLookupArguments(TypedDict):
     agent: str
     agent_name: NotRequired[str]
+    retain_start: NotRequired[bool]
 
 
 @dataclass(frozen=True)
@@ -706,6 +707,7 @@ class DirectorResumeCheck:
     name: str
     text: str
     reader: herdr.TranscriptCursor | CodexResumeTranscript
+    staff_id: str = ""
 
     def progress(self) -> ResumeCheckState:
         if isinstance(self.reader, CodexResumeTranscript):
@@ -796,6 +798,10 @@ class WorkerRestoreIncomplete(OSError):
     """Keep the relevant rows in the restart record."""
 
 
+class RestartReadinessUnconfirmed(OSError):
+    """The launch retains its process or its opening prompt receipt."""
+
+
 @dataclass(frozen=True)
 class FollowUp:
     name: str
@@ -826,6 +832,18 @@ class DetachedReport(TypedDict):
     targets: dict[str, str]
     units: dict[str, str]
     issues: dict[str, FollowUpFields]
+    stop_ids: NotRequired[list[str]]
+    saved_ids: NotRequired[list[str]]
+
+
+@dataclass(frozen=True)
+class DetachedRestartPlan:
+    stop_ids: frozenset[staff.StaffId]
+    saved_ids: tuple[staff.StaffId, ...]
+
+
+class RestartPlanSource(Enum):
+    DISCOVER = "discover the stop and restore rows"
 
 
 class LogWriter(Enum):
@@ -853,18 +871,57 @@ class BulkReport:
     stop_signal: signal.Signals | None = None
     not_started: dict[str, str] = field(default_factory=dict)
     reboot: bool = False
+    restart_plan: DetachedRestartPlan | RestartPlanSource = RestartPlanSource.DISCOVER
+    rows: dict[str, staff.StaffRow] = field(default_factory=dict)
+    launch_accounts: dict[str, str] = field(default_factory=dict)
+    row_status: dict[str, str] = field(default_factory=dict)
+    timing: dict[str, list[tuple[str, float]]] = field(default_factory=dict)
+    notice_keys: dict[str, str] = field(default_factory=dict)
     on_finish: Callable[[str, int, int], None] | None = None
     _progress_lock: Lock = field(default_factory=Lock, init=False, repr=False, compare=False)
 
     def track(self, row: staff.StaffRow, record: staff.StaffSnapshot) -> None:
         owner = record.parent_of(row) if base_kind(row.kind) == "worker" else row
         with self._progress_lock:
+            self.rows[row.id] = row
             self.targets[row.id] = f"{owner.name} / {row.name}" if base_kind(row.kind) == "worker" and owner is not None else row.name
             if owner is not None and base_kind(owner.kind) in ("unit", "showrunner"):
                 self.units[row.id] = owner.name
 
+    @property
+    def reports_restart(self) -> bool:
+        return self.command == "agents restart" and not self.reboot
+
+    def step_time(self, key: str, step: str, began: float) -> None:
+        self.record_time(key, step, time.monotonic() - began)
+
+    def record_time(self, key: str, step: str, seconds: float) -> None:
+        with self._progress_lock:
+            self.timing.setdefault(key, []).append((step, seconds))
+
+    def timing_lines(self) -> str:
+        if not self.reports_restart:
+            return ""
+        return "".join(f"{self.targets.get(key, key)} ({key}): {step} {seconds:.3f} s\n"
+                       for key in self.targets for step, seconds in self.timing.get(key, ()))
+
+    def record_failure_notices(self, issues: Mapping[str, FollowUp]) -> None:
+        for key, issue in issues.items():
+            row = self.rows.get(key)
+            if row is None or key in self.notice_keys or (key in self.completed and key not in self.issues):
+                continue
+            if key in self.row_status and key not in self.issues:
+                continue
+            account = self.launch_accounts.get(key) or (
+                accounts.claude_config_label(row.home.path) if isinstance(row.home, staff.SessionHome) else "unknown account")
+            try:
+                self.notice_keys[key] = shutdown_failures.reserve_notice_key(row.current_session, account)
+            except (OSError, ValueError) as error:
+                self.issues[key] = replace(issue, reason=f"{issue.reason}. Could not save the notice key. {_error_reason(error)}")
+
     def failure(self, key: str, name: str, reason: str) -> None:
-        self.issues[key] = FollowUp(self.targets.get(key, name), reason, f"Nate runs {self.retry} again.", operator=True)
+        step = "" if self.reports_restart else f"Nate runs {self.retry} again."
+        self.issues[key] = FollowUp(self.targets.get(key, name), reason, step, operator=bool(step))
 
     def detached_row_failure(self, key: str, error: BaseException) -> None:
         status = "stopped" if self.command == "agents stop --all" else "back"
@@ -920,6 +977,9 @@ class BulkReport:
             "units": self.units,
             "issues": issues,
         }
+        if isinstance(self.restart_plan, DetachedRestartPlan):
+            data["stop_ids"] = sorted(self.restart_plan.stop_ids)
+            data["saved_ids"] = list(self.restart_plan.saved_ids)
         return json.dumps(data)
 
     def receive(self, data: DetachedReport) -> None:
@@ -928,6 +988,9 @@ class BulkReport:
         self.units.update(data["units"])
         self.issues.update({key: FollowUp(**issue) for key, issue in data["issues"].items()})
         self.inherited.update(self.issues)
+        if "stop_ids" in data and "saved_ids" in data:
+            self.restart_plan = DetachedRestartPlan(frozenset(map(staff.StaffId, data["stop_ids"])),
+                tuple(map(staff.StaffId, data["saved_ids"])))
 
     def follow_ups(self, *, dry_run: bool = False, failure: FollowUp | None = None) -> dict[str, FollowUp]:
         status = "stopped" if self.command == "agents stop --all" else "back"
@@ -940,7 +1003,7 @@ class BulkReport:
             if earlier is not None:
                 reason = f"{reason}. {earlier.reason}"
             issues[key] = FollowUp(self.targets[key], reason, self.not_started[key], operator=True)
-        missing = targets - completed - issues.keys()
+        missing = targets - completed - issues.keys() - self.row_status.keys()
         received = self.stop_signal
         if failure is not None and not missing and failure not in issues.values():
             issues["detached"] = failure
@@ -962,8 +1025,24 @@ class BulkReport:
         status = "stopped" if self.command == "agents stop --all" else "back"
         targets = self.targets.keys() if self.fixed_targets is None else self.fixed_targets
         suffix = " (dry run)" if dry_run else ""
-        lines = [f"{self.command}: {len(targets & self.completed)} of {len(targets)} sessions {status}{suffix}.", *self.preview]
         issues = self.follow_ups(dry_run=dry_run, failure=failure)
+        completed = targets & self.completed
+        if self.reports_restart:
+            completed -= self.issues.keys()
+        lines = [f"{self.command}: {len(completed)} of {len(targets)} sessions {status}{suffix}.", *self.preview]
+        if self.reports_restart and not dry_run:
+            for key in sorted(targets, key=lambda key: (self.targets[key], key)):
+                issue = issues.get(key)
+                reason = (issue.reason if issue is not None else self.row_status.get(key, "The session is back"))
+                if key in self.notice_keys:
+                    reason = f"{reason.rstrip('.')}. Notice key {self.notice_keys[key]}"
+                lines.append(FollowUp(self.targets[key], reason, "").line())
+            for key in sorted(issues.keys() - targets):
+                issue = issues[key]
+                lines.append(replace(issue, step="").line())
+            if self.stop_signal is not None:
+                lines.append(f"{self.command}: {self.stop_signal.name} stopped the run.")
+            return lines
         lines.extend(item.line() for item in sorted(issues.values(), key=lambda issue: (issue.name, issue.reason)))
         received = self.stop_signal
         actions: list[str] = []
@@ -1132,10 +1211,12 @@ def run_command(action: Callable[[], int], command: BulkCommand) -> int:
             print(flush=True)
         if code and not report.issues:
             report.failure("", report.command, "Could not complete the command")
+        if report.reports_restart and not command.dry_run:
+            report.record_failure_notices(report.follow_ups())
         result = "\n".join(report.lines(dry_run=command.dry_run)) + "\n"
         if log is not None and report.writer is LogWriter.LOCAL:
             try:
-                _write_log(log, result)
+                _write_log(log, result + report.timing_lines())
             except (OSError, ValueError) as error:
                 print(f"Could not finish writing the log at {path}. {_error_reason(error)}",
                       file=sys.stderr, flush=True)
@@ -1153,7 +1234,7 @@ class WorkerRestoreReports:
         if attempt is None:
             return set()
         _owner, result = attempt
-        return result.restored | (result.skipped.keys() - result.failures.keys())
+        return (result.restored | result.skipped.keys()) - result.failures.keys()
 
     def report(self) -> None:
         from scripts.production.worker import RestoreFailureAction
@@ -1170,6 +1251,7 @@ class WorkerRestoreReports:
             skipped: dict[staff.StaffId, str] = {}
             record_busy: set[staff.StaffId] = set()
             failure_actions: dict[staff.StaffId, RestoreFailureAction] = {}
+            waiting_for_result: set[staff.StaffId] = set()
             for result in scopes[owner.id].values():
                 restored.update(result.restored)
                 failures.update(result.failures)
@@ -1177,14 +1259,22 @@ class WorkerRestoreReports:
                 skipped.update(result.skipped)
                 record_busy.update(result.record_busy)
                 failure_actions.update(result.failure_actions)
+                waiting_for_result.update(result.waiting_for_result)
             if (bulk := _BULK_REPORT.get()) is not None:
                 for identity in restored:
                     _ = bulk.targets.setdefault(identity, str(identity))
                     bulk.finish(identity)
+                    if identity in waiting_for_result:
+                        bulk.row_status[identity] = "The worker waits for its detached result"
                 for identity, (name, reason) in failures.items():
-                    bulk.targets[identity] = name
                     label = f"{owner.name} / {name}"
-                    if failure_actions.get(identity) is RestoreFailureAction.INSPECT_WORKER:
+                    _ = bulk.targets.setdefault(identity, label)
+                    if bulk.reports_restart:
+                        action = failure_actions.get(identity)
+                        if action is RestoreFailureAction.INSPECT_WORKER:
+                            reason = reason.removesuffix(action.value).rstrip()
+                        bulk.failure(identity, label, reason)
+                    elif failure_actions.get(identity) is RestoreFailureAction.INSPECT_WORKER:
                         bulk.issues[identity] = FollowUp(label, reason, "", owner.name, worker_inspection=True)
                     elif identity in record_busy:
                         step = _record_retry_step(replace(self.command, only=(identity,)).retry())
@@ -1194,26 +1284,30 @@ class WorkerRestoreReports:
                             f"The director runs worker.py restore in {owner.name}.", owner.name)
                 for identity, reason in skipped.items():
                     if identity in bulk.targets and identity not in restored and identity not in failures:
-                        bulk.issues[identity] = FollowUp(bulk.targets[identity], reason,
-                            "The director assigns work when needed.")
+                        bulk.row_status[identity] = reason
+                        if not bulk.reports_restart:
+                            bulk.issues[identity] = FollowUp(bulk.targets[identity], reason,
+                                "The director assigns work when needed.")
                 if run_failures:
                     reason = "; ".join(f"{run}: {error}" for run, error in sorted(run_failures.items()))
-                    bulk.issues[f"run:{owner.id}"] = FollowUp(owner.name, f"Could not reap detached runs: {reason}",
-                        f"The director runs worker.py restore in {owner.name}.", owner.name)
+                    if bulk.reports_restart:
+                        for identity in (owner.id,) if owner.id in bulk.targets else scopes[owner.id]:
+                            detail = f"Could not reap detached runs. {reason}"
+                            if (earlier := bulk.issues.get(identity)) is not None:
+                                detail = f"{earlier.reason.rstrip('.')}. {detail}"
+                            bulk.failure(identity, owner.name, detail)
+                    else:
+                        bulk.issues[f"run:{owner.id}"] = FollowUp(owner.name, f"Could not reap detached runs: {reason}",
+                            f"The director runs worker.py restore in {owner.name}.", owner.name)
                 continue
             count = len(restored)
-            next_step = f"run worker.py restore in {owner.name}"
             for identity, (name, reason) in sorted(failures.items(), key=lambda item: item[1]):
                 status = "restored" if identity in restored else "not restored"
                 detail = " ".join(reason.splitlines())
-                if failure_actions.get(identity) is not RestoreFailureAction.INSPECT_WORKER:
-                    step = (_record_retry_step(replace(self.command, only=(identity,)).retry())
-                            if identity in record_busy else next_step)
-                    detail = f"{detail}; {step}"
                 print(f"restart anomaly: {owner.name}: worker {name} {status}: {detail}", file=sys.stderr)
             for run, reason in sorted(run_failures.items()):
                 print(f"restart anomaly: {owner.name}: cannot reap detached runs in {run}: "
-                      + f"{' '.join(reason.splitlines())}; {next_step}", file=sys.stderr)
+                      + " ".join(reason.splitlines()), file=sys.stderr)
             not_restored = len(failures.keys() - restored)
             if not_restored:
                 print(f"{owner.name}: {count} of {count + not_restored} workers restored; see anomaly")
@@ -1266,6 +1360,12 @@ class DirectorResumeChecks:
 
     def report_check(self, check: DirectorResumeCheck, state: ResumeCheckState) -> None:
         if (bulk := _BULK_REPORT.get()) is not None:
+            if bulk.reports_restart:
+                if state is not ResumeCheckState.NO_WORK:
+                    row = bulk.rows.get(check.staff_id)
+                    if row is not None:
+                        bulk.failure(row.id, row.name, state.value)
+                return
             _ = bulk.issues.setdefault(f"check:{check.name}", FollowUp(check.name, state.value,
                 "The director checks the continuation message.", check.name, director_check=True))
         else:
@@ -1614,19 +1714,31 @@ def _restore_workers(row: staff.StaffRow, record: staff.StaffSnapshot, *,
     else:
         return ""
     bulk = _BULK_REPORT.get()
+    if bulk is not None:
+        bulk.rows.update((member.id, member) for member in members)
     report = (worker.RestoreReport(restored=RestoredWorkers(bulk, record))
               if bulk is not None and bulk.reboot else worker.RestoreReport())
+    began = time.monotonic()
     try:
         with defer_worker_anomalies():
             result = worker.restore(parent.id, record=record, only=only, started_panes=started_panes,
                 account=target_account if only != "all" else "",
                 runs=observed.runs if observed is not None else None,
-                codex=observed.codex if observed is not None else herdr.CodexLaunchRead.CURRENT, report=report)
+                codex=observed.codex if observed is not None else herdr.CodexLaunchRead.CURRENT, report=report,
+                mode=worker.RestoreMode.RESTART if reports is not None else worker.RestoreMode.DIRECT)
     except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
         for member in members:
             if member.id not in report.restored:
                 _ = report.failures.setdefault(member.id, (member.name, _error_reason(error)))
         result = worker.ExitCode.UNCERTAIN
+    finally:
+        if bulk is not None:
+            group_duration = time.monotonic() - began
+            for member in members:
+                if member.id in report.elapsed:
+                    bulk.record_time(member.id, "worker restore", report.elapsed[member.id])
+                else:
+                    bulk.record_time(member.id, "worker restore group", group_duration)
     if started_panes and stop_resume.has_restart_failures():
         for member in members:
             if pane := started_panes.get(member.id):
@@ -1642,9 +1754,7 @@ def _restore_workers(row: staff.StaffRow, record: staff.StaffSnapshot, *,
     else:
         reports.attempts[row.id] = parent, report
     if result != worker.ExitCode.OK:
-        if worker.RestoreFailureAction.INSPECT_WORKER in report.failure_actions.values():
-            raise WorkerRestoreIncomplete(worker.RestoreFailureAction.INSPECT_WORKER.value)
-        raise WorkerRestoreIncomplete(f"run worker.py restore in {parent.name}")
+        raise WorkerRestoreIncomplete(f"Worker restore is incomplete for {parent.name}")
     return started_panes.get(row.id, "")
 
 
@@ -1878,6 +1988,8 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
             selected = accounts.configured_launch_account(configured)
         else:
             selected = member_account.resume_account(kind, row, to=target_account)
+        if (bulk := _BULK_REPORT.get()) is not None:
+            bulk.launch_accounts[row.id] = selected.label
         implicit = (member_account.implicit_claude_resume(row, projected, target_account)
                     if projected is not None else pane_launch.SelectedClaudeAccount.USE_SELECTION)
         configuration_environment = {key: environment[key] for key in models_registry.OPERATION_ENVIRONMENT[:1]
@@ -2023,6 +2135,8 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                                                 datetime.now(timezone.utc))
             code_mode.ensure_launch(environment)
         check: DirectorResumeCheck | NoDirectorResumeChecks = NoDirectorResumeChecks.CURRENT
+        retained_terminal = ""
+        adoption_deadline = 0.0
         if isinstance(opening, herdr.OpeningPrompt):
             native = "" if isinstance(switch, code_mode.CodeModeSwitch) else str(row.current_session)
             transcript = herdr.SessionTranscript(selected_home, native)
@@ -2036,7 +2150,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                           CodexResumeTranscript(transcript, since))
                 if isinstance(reader, CodexResumeTranscript):
                     reader.skip_existing_turns()
-                progress = DirectorResumeCheck(row.name, opening.text, reader)
+                progress = DirectorResumeCheck(row.name, opening.text, reader, str(row.id))
                 check = progress
                 if isinstance(reader, herdr.TranscriptCursor):
                     cursor = reader
@@ -2059,29 +2173,52 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
             lookup: AgentLookupArguments = {"agent": row.name}
             if isinstance(switch, code_mode.CodeModeSwitch):
                 lookup = {"agent": row.current_session, "agent_name": row.name}
+            elif kind == "codex" and isinstance(resume_checks, DirectorResumeChecks):
+                lookup["retain_start"] = True
             try:
                 if kind == "codex":
                     arguments = member_launch.codex_command(arguments, trust_folder=folder).arguments
                 stop_resume.check_group_resume_owner()
                 launched_at = datetime.now(timezone.utc)
-                result = herdr.launch_prepared_agent(client.session, target, prepared, kind,
-                    arguments,
-                    opening if kind == "claude" else NO_RESTART_MESSAGE,
-                    int(allowed * 1000), **lookup,
-                    reported_unknown=(current.reason if isinstance(current, herdr.UnknownConversation) else
-                                      live.reason if isinstance(live, herdr.UnknownConversation) else ""),
-                    codex=observed.codex if observed is not None else herdr.CodexLaunchRead.CURRENT, client=client,
-                    configured=configured)
-                if (kind == "claude" and isinstance(opening, herdr.OpeningPrompt)
+                try:
+                    result = herdr.launch_prepared_agent(client.session, target, prepared, kind,
+                        arguments, opening if kind == "claude" else NO_RESTART_MESSAGE, int(allowed * 1000), **lookup,
+                        reported_unknown=(current.reason if isinstance(current, herdr.UnknownConversation) else
+                                          live.reason if isinstance(live, herdr.UnknownConversation) else ""),
+                        codex=observed.codex if observed is not None else herdr.CodexLaunchRead.CURRENT, client=client,
+                        configured=configured)
+                finally:
+                    if (bulk := _BULK_REPORT.get()) is not None:
+                        bulk.step_time(row.id, "launch and initial readiness", began)
+                if (isinstance(result.outcome, herdr.RetainedAgentStart)
+                        and isinstance(switch, code_mode.ResumeConversation)
+                        and not isinstance(pending, code_mode.PendingDirectorOpening)):
+                    adoption_started = time.monotonic()
+                    retained_terminal = result.outcome.terminal
+                    try:
+                        adoption_deadline = adoption_started + operation_deadline.remaining(launch_seconds)
+                        outcome = client.adopt_restart(result.pane, result.outcome, str(row.current_session), kind,
+                            opening if kind == "claude" else NO_RESTART_MESSAGE, launched_at, adoption_deadline,
+                            name=row.name)
+                        result = replace(result, outcome=outcome)
+                    except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+                        raise RestartReadinessUnconfirmed(f"Last readiness condition: {_error_reason(error)}") from error
+                    finally:
+                        if (bulk := _BULK_REPORT.get()) is not None:
+                            bulk.step_time(row.id, "adopt", adoption_started)
+                elif (not isinstance(resume_checks, DirectorResumeChecks)
+                        and kind == "claude" and isinstance(opening, herdr.OpeningPrompt)
                         and isinstance(result.outcome, herdr.ClaudeStartupUnconfirmed)):
-                    # rca 261211-1: in a large restart, Claude can become ready after the launch deadline.
-                    # Wait for it one more time and send the resume prompt, so no hand step is needed.
-                    # A failed second wait keeps the first outcome, which names the hand step.
                     with suppress(TimeoutError, OSError, herdr_types.HerdrFailure, subprocess.SubprocessError):
                         retried = client.submit_opening_prompt(result.pane, opening, launched_at,
                             int(operation_deadline.remaining(launch_seconds) * 1000))
                         if retried.state == "confirmed":
                             result = replace(result, outcome=retried)
+                if (isinstance(result.outcome, herdr.PromptNotSubmitted) and result.outcome.state == "unknown"
+                        and isinstance(opening, herdr.OpeningPrompt) and isinstance(opening.cursor, herdr.TranscriptCursor)):
+                    receipt = opening.cursor.submitted_prompt(script_prompt(opening.text))
+                    if isinstance(receipt, herdr.PromptSubmitted):
+                        result = replace(result, outcome=receipt)
             except Exception:
                 limit_stops.record_spent(launch_limit, launch_seconds, allowed, time.monotonic() - began, launch_work)
                 raise
@@ -2096,7 +2233,13 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                 and result.outcome.state != "confirmed"):
             if isinstance(switch, code_mode.ResumeConversation) and isinstance(target, herdr.ExistingPane) and not target.terminal:
                 return result.pane
-            raise OSError(result.outcome.reason)
+            reason = result.outcome.reason
+            if isinstance(resume_checks, DirectorResumeChecks):
+                reason = reason.split("; The resume prompt was not sent", 1)[0]
+                reason = reason.split("; Herdr could not confirm the resume prompt", 1)[0]
+                if not isinstance(result.outcome, herdr.AgentNotStarted):
+                    raise RestartReadinessUnconfirmed(f"Last readiness condition: {reason}")
+            raise OSError(reason)
         if isinstance(pending, code_mode.PendingDirectorOpening):
             current = herdr.read_conversation(pending.session, "claude")
             if not isinstance(current, herdr.LiveConversation):
@@ -2109,15 +2252,29 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                 raise OSError(f"{row.name}: the takeover session binding is unavailable")
             return finish_takeover(result.pane, pending, check)
         if kind == "codex" and isinstance(opening, herdr.OpeningPrompt):
+            reason = ""
             try:
+                if retained_terminal:
+                    client.check_command_target(result.pane, retained_terminal, target=row.current_session, codex=True)
                 client.prompt(result.pane, opening.text, target=str(row.current_session))
             except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
                 reason = f"Could not send the continuation message: {_error_reason(error)}"
+            if retained_terminal:
+                receipt = (check.reader if isinstance(check, DirectorResumeCheck) and isinstance(check.reader, CodexResumeTranscript)
+                           else CodexResumeTranscript(herdr.SessionTranscript(selected_home, row.current_session), launched_at))
+                while receipt.progress(opening.text) not in (ResumeCheckState.NO_WORK, ResumeCheckState.RESUMED):
+                    remaining = adoption_deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise RestartReadinessUnconfirmed(reason or "The continuation message has no transcript receipt")
+                    time.sleep(min(settings.number("resume_check_interval_seconds"), remaining))
+            elif reason:
                 if (bulk := _BULK_REPORT.get()) is not None:
+                    if bulk.reports_restart:
+                        raise RestartReadinessUnconfirmed(reason)
                     bulk.issues[f"check:{row.name}"] = FollowUp(row.name, reason,
                         "The director checks the continuation message.", row.name, director_check=True)
                 else:
-                    _anomaly(row, f"continuation message was not sent: {error}")
+                    _anomaly(row, reason)
         if base_kind(row.kind) == "producer":
             home = selected.dir if isinstance(selected, accounts.NamedAccount) else selected.home
             try:
@@ -2515,10 +2672,11 @@ class AfterStop(Enum):
     KEEP_STOPPED = "keep the selected rows for the next restart"
 
 
-def _detach_stop(command: BulkCommand, selected: list[staff.StaffRow], record: staff.StaffSnapshot) -> int:
+def _detach_stop(command: BulkCommand, selected: list[staff.StaffRow], record: staff.StaffSnapshot, *,
+                 stop_ids: frozenset[staff.StaffId]) -> int:
     report = _BULK_REPORT.get()
     if report is None:
-        return run_command(lambda: _detach_stop(command, selected, record), command)
+        return run_command(lambda: _detach_stop(command, selected, record, stop_ids=stop_ids), command)
     for row in selected:
         report.track(row, record)
 
@@ -2533,7 +2691,11 @@ def _detach_stop(command: BulkCommand, selected: list[staff.StaffRow], record: s
     else:
         launch_error: Exception | None = None
         try:
-            arguments = replace(command, only=tuple(str(row.id) for row in selected)).arguments()
+            if command.verb == "restart":
+                report.restart_plan = DetachedRestartPlan(stop_ids, tuple(row.id for row in selected if row.id not in stop_ids))
+                arguments = command.arguments()
+            else:
+                arguments = replace(command, only=tuple(str(row.id) for row in selected)).arguments()
             _ = stop_resume.detach([*arguments, "--parent-report", report.detach_data()], "restart",
                                    program=Path(__file__).resolve(), log=report.log, log_fd=stream.fileno())
         except Exception as error:
@@ -2592,6 +2754,7 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
                           account=None if isinstance(account, AllRestartAccounts) else account.label,
                           all_rows=stop_all, only=only, why=why, dry_run=dry_run)
     retry = report.retry if report is not None else command.retry()
+    plan = report.restart_plan if report is not None else RestartPlanSource.DISCOVER
 
     def stop_requested() -> bool:
         return report is not None and report.stop_signal is not None
@@ -2602,11 +2765,15 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
     upkeep_blocked: dict[staff.StaffId, tuple[staff.StaffRow, staff.UpkeepRowBusy]] = {}
     try:
         record = staff.initial_snapshot()
+        if report is not None and report.fixed_targets is not None:
+            report.rows.update((row.id, row) for row in record.rows if row.id in report.fixed_targets)
         if stop_all and not dry_run:
             deadline = time.monotonic() + conf.read("shutdown").number("upkeep_row_wait_seconds")
             only = tuple(str(row.id) if (row := record.by_member_reference(reference)) is not None else reference
                          for reference in only)
             for row in record.find(kind="producer"):
+                if isinstance(plan, DetachedRestartPlan) and row.id not in plan.stop_ids and row.id not in plan.saved_ids:
+                    continue
                 if only and row.id not in only:
                     continue
                 try:
@@ -2621,6 +2788,8 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
         return 0
     selection = (SelectedRestartRows(frozenset(row.id for reference in only
         if (row := record.by_member_reference(reference)) is not None)) if only else AllRestartRows.CURRENT)
+    if isinstance(plan, DetachedRestartPlan):
+        selection = SelectedRestartRows(plan.stop_ids)
     preview = report.preview.append if report is not None else print
     with herdr.observation_snapshot():
         resolver = session_staff.RowResolver(record)
@@ -2633,7 +2802,8 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
                                 observed=observed, selection=selection)
             if isinstance(reading, PartialLiveRows) and reading.registry_discovery_failed:
                 return 1
-            selected = [row for row in reading.rows if row.id not in upkeep_blocked]
+            selected = [row for row in reading.rows if row.id not in upkeep_blocked
+                        and (not isinstance(plan, DetachedRestartPlan) or row.id in plan.stop_ids)]
             if upkeep_blocked:
                 reading = PartialLiveRows(selected)
                 for identity, (before, error) in upkeep_blocked.items():
@@ -2641,8 +2811,10 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
                     if report is not None:
                         report.track(row, record)
                     _anomaly(row, error, retry=retry)
+        stop_ids = frozenset(row.id for row in selected)
         select_only = bool(only) and not stop_all
-        pending_ids = ([] if after_stop == AfterStop.KEEP_STOPPED else
+        pending_ids = (list(map(str, plan.saved_ids)) if isinstance(plan, DetachedRestartPlan) else
+                       [] if after_stop == AfterStop.KEEP_STOPPED else
                        list(only) if select_only else
                        [] if stop_all and (only or not isinstance(account, AllRestartAccounts)) else shutdown_record.read())
         if dry_run and not select_only and not stop_all and isinstance(account, AllRestartAccounts):
@@ -2775,7 +2947,7 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
         if report is not None and report.reboot:
             _discovery_anomaly("The stop includes the session that runs this reboot")
             return 1
-        return _detach_stop(command, selected, record)
+        return _detach_stop(command, selected, record, stop_ids=stop_ids)
     lock_wait = conf.read("shutdown").number("upkeep_row_wait_seconds") if holders else 0
     from scripts.herdr.worker_panes import (
         CheckedRolePolicy, StartRefused, checked_role_policy, dispatch_role, use_checked_resume_policies,
@@ -2804,7 +2976,7 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
         omit_refused_workers(refused_workers)
 
     if report is not None and _DETACHED_CHILD.get() and stop_all:
-        _record_stop_plan(report, (row for row in selected if row.id not in refused_workers))
+        _record_stop_plan(report, (row for row in selected if row.id in stop_ids and row.id not in refused_workers))
     saved_before: set[str] = set()
     if stop_all and after_stop is AfterStop.KEEP_STOPPED and not only and isinstance(account, AllRestartAccounts):
         if report is not None and report.reboot:
@@ -2813,7 +2985,8 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
             prune_live_rows(reading, command=replace(command, verb="held-sessions", all_rows=False))
 
     pre_stop_codex = observed.codex
-    keep_running = (frozenset(row.id for row in record.rows if row.kind == "worker" and row.id not in worker_policies)
+    keep_running = (frozenset(row.id for row in record.rows if row.kind == "worker"
+                             and (row.id not in worker_policies or row.id not in stop_ids))
                     if stop_all and after_stop is AfterStop.RESTART else frozenset[staff.StaffId]())
     unconfirmed: set[staff.StaffId] = set()
     unconfirmed_workers: set[staff.StaffId] = set()
@@ -2835,6 +3008,7 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
         return changed
 
     def stop_holder(holder: staff.StaffRow, previous: Event, recorded: Event) -> tuple[bool, tuple[staff.StaffId, ...]] | None:
+        began = time.monotonic()
         try:
             _ = previous.wait()
             if stop_requested():
@@ -2884,7 +3058,7 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
                                 row = record.rows_by_id[identity]
                                 if identity not in report.issues and identity in failures:
                                     report.failure(identity, row.name, failures[identity])
-                stopped = stop_row(holder, client, codex=observed.codex)
+                stopped = holder.id not in stop_ids or stop_row(holder, client, codex=observed.codex)
                 if stopped and operation is not None and after_stop is AfterStop.RESTART:
                     operation.claim_rows([member for member in saved_by_holder[holder.id]
                                           if staff.StaffId(member) not in changed and staff.StaffId(member) not in workers])
@@ -2896,12 +3070,17 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
                 return stopped, workers
         finally:
             recorded.set()
+            if report is not None:
+                for member in members_by_holder[holder.id]:
+                    if staff.StaffId(member) in stop_ids:
+                        report.step_time(member, "stop", began)
 
     stop_failed = False
-    if stop_all and holders:
-        recorded = [Event() for _ in range(len(holders) + 1)]
+    stopping = {identity: holder for identity, holder in holders.items()
+                if any(staff.StaffId(member) in stop_ids for member in members_by_holder[identity])}
+    if stop_all and stopping:
+        recorded = [Event() for _ in range(len(stopping) + 1)]
         recorded[0].set()
-        stopping = holders.copy()
         stop_jobs = {holder.id: partial(stop_holder, holder, recorded[index], recorded[index + 1])
                      for index, holder in enumerate(stopping.values())}
 
@@ -3017,8 +3196,11 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
             for member in members_by_holder[holder.id]:
                 identity = staff.StaffId(member)
                 if identity != holder.id and identity not in blocked_workers:
-                    report.issues[member] = FollowUp(report.targets[member], "Work stays on hold",
-                                                     "The director resumes the session when ready.")
+                    if report.reports_restart:
+                        report.row_status[member] = "Work stays on hold"
+                    else:
+                        report.issues[member] = FollowUp(report.targets[member], "Work stays on hold",
+                                                         "The director resumes the session when ready.")
         done = [member for member in members_by_holder[holder.id]
                 if (member_id := staff.StaffId(member)) not in blocked_workers
                 and (member_id in resolved or base_kind(record.rows_by_id[member_id].kind) != "worker")]
@@ -3037,8 +3219,11 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
 
     def start_holder(holder: staff.StaffRow, focus: bool,
                      success_report: RestartSuccessReport = RestartSuccessReport.START_ROW) -> RestartDisposition | None:
+        began = time.monotonic()
         with ExitStack() as locks, use_checked_resume_policies(resume_policies), staff.upkeep_lock_wait(lock_wait):
             members = members_by_holder[holder.id]
+            if report is not None:
+                _ = locks.callback(report.step_time, holder.id, "start and restore", began)
             if operation is not None:
                 _ = locks.callback(operation.release_rows, members)
             if stop_requested():
@@ -3068,8 +3253,8 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
                     _report_record_busy(holder.id, name, error, resume_retry(gone))
                     return RestartDisposition.REMOVED
                 if report is not None:
-                    report.issues[holder.id] = FollowUp(name, reason if retired else "The staff row is gone",
-                                                       "Restart removed the entry.")
+                    report.row_status[holder.id] = "The restart entry was removed"
+                    report.issues[holder.id] = FollowUp(name, reason if retired else "The staff row is gone", "")
                 print(f"{name}: restart anomaly: {reason}; removed from the restart record", file=sys.stderr)
                 return RestartDisposition.REMOVED
             current_record = replace(current_record, rows=tuple(row for row in current_record.rows if row.id not in blocked_workers))
@@ -3077,7 +3262,10 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
                 if report is not None:
                     step = "The director resumes the session when ready." if report.reboot else "The session stays stopped."
                     for member in members_by_holder[holder.id]:
-                        report.issues[member] = FollowUp(report.targets[member], f"{current.name} is exited", step)
+                        if report.reports_restart:
+                            report.row_status[member] = f"{current.name} is exited"
+                        else:
+                            report.issues[member] = FollowUp(report.targets[member], f"{current.name} is exited", step)
                 print(f"{current.name}: exited")
                 return RestartDisposition.HELD
             director = base_kind(current.kind) in ("unit", "showrunner")
@@ -3138,44 +3326,35 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
 
     failed_starts: list[FailedHolderStart] = []
     start_failed = False
-    if holders:
-        focused = next(iter(holders)) if present else None
-        start_jobs = {holder.id: partial(start_holder, holder, holder.id == focused) for holder in holders.values()}
+    focused = next(iter(holders), None) if present else None
 
-        def finish_start(identity: staff.StaffId, future: Future[RestartDisposition | None]) -> None:
-            nonlocal exit_code, start_failed
-            holder = holders[identity]
-            try:
-                disposition = future.result()
-                if disposition is None:
-                    defer_resume(identity)
-                else:
-                    record_start(holder, disposition)
-            except ClaudeTrustWriteFailed:
-                exit_code = 1
-                if report is not None:
-                    report.failure(identity, holder.name, "Could not write the account trust record")
-            except shutdown_record.RecordBusy as error:
-                record_busy(holder, error, resuming=True)
-            except staff.StaffRefused as error:
-                _anomaly(holder, error)
-            except errors as error:
-                failed_starts.append(FailedHolderStart(holder, identity == focused, error))
-            except BaseException as error:
-                if report is None or not _DETACHED_CHILD.get():
-                    raise
-                report.detached_row_failure(identity, error)
-                start_failed = True
+    def finish_start(identity: staff.StaffId, future: Future[RestartDisposition | None]) -> None:
+        nonlocal exit_code, start_failed
+        holder = holders[identity]
+        try:
+            disposition = future.result()
+            if disposition is None:
+                defer_resume(identity)
+            else:
+                record_start(holder, disposition)
+        except ClaudeTrustWriteFailed:
+            exit_code = 1
+            if report is not None:
+                report.failure(identity, holder.name, "Could not write the account trust record")
+        except shutdown_record.RecordBusy as error:
+            record_busy(holder, error, resuming=True)
+        except (staff.StaffRefused, RestartReadinessUnconfirmed) as error:
+            _anomaly(holder, error)
+        except errors as error:
+            failed_starts.append(FailedHolderStart(holder, identity == focused, error))
+        except BaseException as error:
+            if report is None or not _DETACHED_CHILD.get():
+                raise
+            report.detached_row_failure(identity, error)
+            start_failed = True
 
-        _collect_restart_results(start_jobs, finish_start)
-    if start_failed:
-        resume_checks.worker_restores.report()
-        for failed in failed_starts:
-            if not isinstance(failed.error, WorkerRestoreIncomplete):
-                _anomaly(failed.holder, failed.error)
-        report_record_save_failures()
-        raise DetachedRowsFailed("One or more session resumes failed")
-    for failed in failed_starts:
+    def retry_start(failed: FailedHolderStart) -> None:
+        nonlocal exit_code
         holder = failed.holder
         fresh: herdr.LiveConversation | herdr.StoppedConversation | herdr.UnknownConversation
         fresh = herdr.UnknownConversation(str(failed.error))
@@ -3187,13 +3366,13 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
         if not isinstance(fresh, herdr.StoppedConversation):
             if not isinstance(failed.error, WorkerRestoreIncomplete):
                 _anomaly(holder, failed.error)
-            continue
+            return
         try:
             disposition = start_holder(holder, failed.focus, RestartSuccessReport.CALLER)
             if disposition is None:
                 if not isinstance(failed.error, WorkerRestoreIncomplete):
                     _anomaly(holder, failed.error)
-                continue
+                return
             record_start(holder, disposition)
             if disposition is RestartDisposition.STARTED:
                 print(f"{holder.name}: down; started")
@@ -3202,7 +3381,7 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
             if report is not None:
                 report.failure(holder.id, holder.name, "Could not write the account trust record")
         except WorkerRestoreIncomplete:
-            continue
+            return
         except shutdown_record.RecordBusy as error:
             record_busy(holder, error, resuming=True)
         except staff.StaffRefused as error:
@@ -3212,6 +3391,36 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
                 report.failure(holder.id, holder.name, _error_reason(error))
             else:
                 print(f"{holder.name}: down: {_error_reason(error)}")
+
+    dependent_workers: dict[staff.StaffId, staff.StaffRow] = {}
+    for identity, holder in holders.items():
+        if base_kind(holder.kind) == "worker":
+            parent = record.parent_of(holder)
+            if parent is not None and parent.id in holders:
+                dependent_workers[identity] = parent
+    batches = ({identity: holder for identity, holder in holders.items() if identity not in dependent_workers},
+               {identity: holders[identity] for identity in dependent_workers})
+    for batch in batches:
+        jobs: dict[staff.StaffId, Callable[[], RestartDisposition | None]] = {}
+        for identity, holder in batch.items():
+            parent = dependent_workers.get(identity)
+            if parent is not None and parent.id not in started:
+                _anomaly(holder, f"The director {parent.name} is not ready")
+                continue
+            jobs[identity] = partial(start_holder, holder, identity == focused)
+        if not jobs:
+            continue
+        failed_starts.clear()
+        _collect_restart_results(jobs, finish_start)
+        if start_failed:
+            resume_checks.worker_restores.report()
+            for failed in failed_starts:
+                if not isinstance(failed.error, WorkerRestoreIncomplete):
+                    _anomaly(failed.holder, failed.error)
+            report_record_save_failures()
+            raise DetachedRowsFailed("One or more session resumes failed")
+        for failed in failed_starts:
+            retry_start(failed)
     if started:
         try:
             _ = client.sort_tabs()
@@ -3258,13 +3467,15 @@ def _run_detached_child(action: Callable[[], int], report: BulkReport, log_fd: i
         nonlocal report_committed
         received = report.stop_signal
         offset = log.tell()
-        _save_detached_report(log, report_text(failure, prefix))
+        if report.reports_restart and not dry_run:
+            report.record_failure_notices(report.follow_ups(failure=failure))
+        _save_detached_report(log, report_text(failure, prefix) + report.timing_lines())
         report_committed = True
         # Include a signal that arrived during the first sync.
         if report.stop_signal != received:
             _ = log.truncate(offset)
             _ = log.seek(offset)
-            _save_detached_report(log, report_text(failure, prefix))
+            _save_detached_report(log, report_text(failure, prefix) + report.timing_lines())
 
     # Update test_detached_child_reports_each_fault_after_the_claim when you change these steps.
     try:
