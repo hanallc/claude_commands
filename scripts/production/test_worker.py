@@ -928,12 +928,29 @@ class WorkerCommandTests(unittest.TestCase):
             pass_recorder.DispatchDelivery(f"Review the files. End your final reply with DONE {instance}.",
                                            instance, str(self.reply)))
         self.fixture.world.locations[opened.pane]["agent_status"] = "working"
-        report = worker.RestoreReport()
         with patch.object(worker, "_resume_launcher", return_value=worker.ExitCode.OK) as resume:
-            self.assertIs(worker.restore(self.fixture.parent.id, only=frozenset({row.id}), report=report), worker.ExitCode.OK)
-        resume.assert_called_once()
-        self.assertEqual(report.restored, set())
-        self.assertEqual(report.skipped[row.id], "The director received the launcher instruction")
+            direct = worker.RestoreReport()
+            self.assertIs(worker.restore(self.fixture.parent.id, only=frozenset({row.id}), report=direct), worker.ExitCode.OK)
+            restart = worker.RestoreReport()
+            self.assertIs(worker.restore(self.fixture.parent.id, only=frozenset({row.id}), report=restart,
+                                         mode=worker.RestoreMode.RESTART), worker.ExitCode.OK)
+        self.assertEqual(resume.call_count, 2)
+        self.assertEqual(direct.restored, set())
+        self.assertEqual(direct.skipped[row.id], "The director received the launcher instruction")
+        self.assertEqual(restart.restored, {row.id})
+        self.assertEqual(restart.skipped, {})
+
+    def test_restart_restore_keeps_a_worker_idle_without_a_dispatch(self) -> None:
+        opened = self.opened()
+        row = opened.row
+        report = worker.RestoreReport()
+        with (patch.object(worker_panes, "close") as close, patch.object(worker, "_resume_launcher") as submit):
+            self.assertIs(worker.restore(self.fixture.parent.id, only=frozenset({row.id}), report=report,
+                                         mode=worker.RestoreMode.RESTART), worker.ExitCode.OK)
+        self.assertEqual(report.restored, {row.id})
+        self.assertEqual(report.failures, {})
+        close.assert_not_called()
+        submit.assert_not_called()
 
     def test_restart_restore_waits_for_the_name_and_dispatch_locks(self) -> None:
         opened = self.opened()
@@ -1142,7 +1159,7 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertIs(worker_admission.dispatch_record(self.run_dir, row.name).state,
                       worker_admission.SwitchState.ASSIGNMENT_ACCEPTED)
 
-    def test_restart_plain_report_directs_inspection_of_an_unresolved_worker(self) -> None:
+    def test_restart_plain_report_gives_the_cause_for_an_unresolved_worker(self) -> None:
         self.check_restore_parked_account("legacy result without the prompt", retry="plain report")
 
     def test_restart_bulk_report_explains_an_unresolved_worker(self) -> None:
@@ -1273,7 +1290,8 @@ class WorkerCommandTests(unittest.TestCase):
                             else:
                                 results.report()
                                 message = errors.getvalue()
-                                self.assertIn("The director must inspect the worker.", message)
+                                self.assertIn("The result arrived", message)
+                                self.assertNotIn("The director must inspect the worker", message)
                         self.assertNotIn("worker.py restore", message)
                         self.assertEqual(shutdown_record.read(), restart_entry)
         self.assertEqual(sent, [])
@@ -1450,8 +1468,55 @@ class WorkerCommandTests(unittest.TestCase):
                 elif retry in ("plain report", "bulk report"):
                     self.check_result_review(self.agent.row(reopened), reopened, parked_before, "retained idle",
                                              report_format=retry)
+                elif retry in ("restart with receipt", "restart awaiting DONE"):
+                    self.check_restart_result_notice(self.agent.row(reopened), reopened, path,
+                                                     awaits_done=retry == "restart awaiting DONE")
                 else:
                     self.check_saved_result_restore(self.agent.row(reopened), reopened, active, path, retry)
+
+    def test_restart_forwards_an_arrived_result_from_its_receipt(self) -> None:
+        self.check_restore_parked_account("legacy result without the prompt", retry="restart with receipt")
+
+    def test_restart_forwards_a_result_that_awaits_matching_done(self) -> None:
+        self.check_restore_parked_account("legacy result without the prompt", retry="restart awaiting DONE")
+
+    def check_restart_result_notice(self, row: staff.StaffRow, pane: str, path: Path, *, awaits_done: bool) -> None:
+        self.fixture.world.locations[pane]["agent_status"] = "idle"
+        saved = worker_lifecycle.read_json_object(path)
+        passed = worker_panes.worker_pass(row, self.run_dir)
+        instance = pass_recorder.string(passed.get("instance_id"))
+        run_id = path.stem
+        notice_start = len(self.agent.notices)
+        original_reply = self.reply.read_bytes() if self.reply.exists() else None
+        if awaits_done:
+            del saved["worker_result_receipt"]
+            saved["delivery"] = f"already delivered: {run_id}"
+            atomic_file.write_text_atomic(path, json.dumps(saved))
+            pending_launch = progress_history.ParkedWorkerLaunch(row.current_session, "codex", "fixture-model",
+                                                                 "", "", "", "")
+            completion = pass_recorder.dispatch_delivery(passed).completion_id
+            self.assertTrue(progress_history.record_worker_park(self.run_dir, row.id, instance, completion,
+                                                                launch=pending_launch))
+        # Preserve the active pass. The notice reports the run's result only.
+        with ExitStack() as fixtures:
+            _ = fixtures.enter_context(patch.object(turn_end, "recover_completion",
+                                                    return_value=worker.CompletionRecovery.WAITING_ON_REPLY))
+            if awaits_done:
+                _ = fixtures.enter_context(patch.object(worker, "dispatch_receipt", return_value=
+                    worker.DispatchAwaitingReply("", (run_id,), worker.NoMatchingDone.UNRECORDED)))
+            for _attempt in range(2):
+                report = worker.RestoreReport()
+                self.assertIs(worker.restore(self.fixture.parent.id, only=frozenset({row.id}), report=report,
+                                             mode=worker.RestoreMode.RESTART), worker.ExitCode.OK, report.failures)
+                self.assertEqual(report.restored, {row.id})
+                self.assertEqual(report.failures, {})
+        notice, = (text for text in self.agent.notices[notice_start:] if f"{row.name}: done; pass {instance}\n" in text)
+        self.assertIn(f"Detached run: {run_id}\n", notice)
+        self.assertTrue(pass_notices.is_settled(self.run_dir, instance, f"detached-result:{run_id}"))
+        active = progress_history.active_dispatch(row.id, self.run_dir)
+        assert isinstance(active, progress_history.ActiveDispatch)
+        self.assertEqual(active.instance_id, instance)
+        self.assertEqual(self.reply.read_bytes() if self.reply.exists() else None, original_reply)
 
     def check_saved_result_restore(self, row: staff.StaffRow, pane: str, active: progress_history.ActiveDispatch,
                                    path: Path, evidence: str) -> None:
