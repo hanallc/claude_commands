@@ -1047,7 +1047,16 @@ class RetiredTestStateTests(StaffTestCase):
               mock.patch.object(role_map, "is_role_map_host", return_value=True),
               redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
             self.assertEqual(shutdown.main(["prune-test-state"]), 0, errors.getvalue())
-        self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"], kept)
+            self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"], kept)
+            remaining = staff.authority_snapshot().retired_test_model_keys
+            self.assertNotIn(f"producer.{removed.name}.model", remaining)
+            self.assertIn(f"producer.{live.name}.model", remaining)
+
+            # A live launch can save a profile before it has a staff row.
+            restored = {**kept, f"producer.{removed.name}": "claude:sonnet:high"}
+            _ = write_registry(registry, {"roles": restored}, replace_sections=("assignments",))
+            self.assertEqual(shutdown.main(["prune-test-state"]), 0, errors.getvalue())
+            self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"], restored)
 
     def test_prune_uses_test_showrunner_retirement_receipts_and_keeps_live_namesakes(self) -> None:
         registry = self.root / "models.conf"

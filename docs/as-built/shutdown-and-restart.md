@@ -753,6 +753,8 @@ It keeps the conversation files and document folder.
 A producer clone skips the handoff.
 When staff removes a test producer, it records the model keys for the producer's current and former names.
 `agents prune-test-state` removes those model overrides after the test producer is absent.
+After the registry save succeeds, prune clears the keys for the overrides it removed.
+A later producer can use the same name and save a new override before admission.
 Prune keeps an override if an enrolled producer owns the name.
 
 ### First start

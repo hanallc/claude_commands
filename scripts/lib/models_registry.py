@@ -691,6 +691,14 @@ def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
                           edit_latest=edit_latest, publish_conditionally=True)
     if saved.publication in (RegistryPublication.DEFERRED, RegistryPublication.UNCONFIRMED):
         raise OSError(saved.detail)
+    if local_authority and authority.retired_test_model_keys:
+        roles = registry_rows.role_values(saved.text)
+        approved = registry_rows.approved_role_form(before)
+        keys = frozenset(address.encoded() for section, key in selected
+                         if (address := registry_rows.role_row_key(
+                             registry_rows.RegistryRow(section, key, "", ""), approved=approved)) is not None
+                         and ("roles", address.encoded()) not in roles)
+        staff.clear_retired_test_model_keys(keys & authority.retired_test_model_keys)
 
 
 class ProfileChangePending(ValueError):
