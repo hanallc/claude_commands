@@ -2298,12 +2298,6 @@ def moves_dialog(history: Sequence[moves.MoveProgress], zone: tzinfo,
     return page_frame.console_dialog(MOVES_DIALOG, "accounts-moves-title", "Moves", body)
 
 
-def _login_read_seconds(settings: conf.ConfigRead, page_settings: conf.ConfigRead | None = None) -> float:
-    peer_seconds = settings.whole("login_peer_read_timeout_seconds")
-    local_seconds = (conf.read("review_links") if page_settings is None else page_settings).number("accounts_page_seconds")
-    return peer_seconds + local_seconds
-
-
 def logins_board(reading: accounts.StatusReading, *, settings: conf.ConfigRead | None = None,
                  page_settings: conf.ConfigRead | None = None, colors: dict[str, str] | None = None) -> str:
     heading = '<section class="card lg-card"><h2>Logins</h2>'
@@ -2314,12 +2308,13 @@ def logins_board(reading: accounts.StatusReading, *, settings: conf.ConfigRead |
         if not requests.current:
             return ""
         thresholds = login_sittings.LoginCardThresholds.read(settings)
-        if requests.can_read_now:
-            timeout_ms = ceil(_login_read_seconds(settings, page_settings) * 1000)
-            heading = ('<section class="card lg-card"><div class="lg-heading"><h2>Logins</h2>'
-                       f'<button type="button" data-read-logins data-login-read-timeout-ms="{timeout_ms}">'
-                       'Read now</button></div>'
-                       '<p class="lg-next error" data-login-read-error role="status" hidden></p>')
+        if page_settings is None:
+            page_settings = conf.read("review_links")
+        timeout_ms = ceil(page_settings.number("accounts_page_seconds") * 1000)
+        heading = ('<section class="card lg-card"><div class="lg-heading"><h2>Logins</h2>'
+                   f'<button type="button" data-read-logins data-login-read-timeout-ms="{timeout_ms}">'
+                   'Read now</button></div>'
+                   '<p class="lg-next error" data-login-read-error role="status" hidden></p>')
     except (OSError, ValueError):
         return heading + '<p class="lg-next next-muted">Login requests unavailable.</p></section>'
     if colors is None:
@@ -2327,21 +2322,20 @@ def logins_board(reading: accounts.StatusReading, *, settings: conf.ConfigRead |
     rows: list[str] = []
     for end in requests.current:
         account = _spans([accounts.account_label_span(end.account, colors)])
-        machine = html.escape(end.machine)
         at = end.at.astimezone(reading.zone)
         remaining = end.at - reading.checked_at
         tone = "error" if remaining < thresholds.error else "warning" if remaining < thresholds.warning else "default"
         when = f'<time datetime="{end.at.isoformat()}"><span class="{tone}">{at:%a %m-%d %H:%M %Z}</span></time>'
-        action = f"/login in a {html.escape(end.account)} session on {machine}"
-        rows.append("<tr>" + _cell(account) + _cell(machine) + _cell(when) + _cell(action) + "</tr>")
+        action = f"/login in a {html.escape(end.account)} session"
+        rows.append("<tr>" + _cell(account) + _cell(when) + _cell(action) + "</tr>")
     upcoming = ""
     if isinstance(requests.upcoming, login_sittings.ScheduledLoginRequest):
-        next_end = min(requests.upcoming.batch.ends, key=lambda end: (end.at, end.account, end.machine))
+        next_end = min(requests.upcoming.batch.ends, key=lambda end: (end.at, end.account))
         at = requests.upcoming.at.astimezone(reading.zone)
-        upcoming = (f'<p class="lg-next next-muted">Next request: {html.escape(next_end.account)} '
-                    f'on {html.escape(next_end.machine)}, {at:%a %m-%d}</p>')
+        upcoming = (f'<p class="lg-next next-muted">Next request: {html.escape(next_end.account)}, '
+                    f'{at:%a %m-%d}</p>')
     headers = "".join(f'<th class="left" scope="col">{name}</th>'
-                      for name in ("account", "machine", "login ends", "action"))
+                      for name in ("account", "login ends", "action"))
     return (heading + '<div class="scroll"><table aria-label="Logins">'
             + f'<thead><tr>{headers}</tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
             + upcoming + "</section>")
@@ -2353,13 +2347,12 @@ def read_logins_now() -> Saved | Refused | SaveFailed:
 
     try:
         done = subprocess.run((*CHILD[:2], "scripts.accounts.login_sittings", "read-now"),
-                              capture_output=True, timeout=_login_read_seconds(conf.read("accounts")), check=False)
+                              capture_output=True, timeout=conf.read("review_links").number("accounts_page_seconds"),
+                              check=False)
     except (OSError, ValueError, subprocess.SubprocessError):
         return SaveFailed("The login dates could not be read.")
     if done.returncode == login_sittings.LoginReadExit.SAVED:
         return Saved()
-    if done.returncode == login_sittings.LoginReadExit.PEER_FAILED:
-        return SaveFailed("The Mac login dates could not be read.")
     if done.returncode == login_sittings.LoginReadExit.BUSY:
         return Refused("A login date read is in progress.")
     if done.returncode == login_sittings.LoginReadExit.WRONG_HOST:

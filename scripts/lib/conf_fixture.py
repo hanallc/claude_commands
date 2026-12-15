@@ -111,7 +111,6 @@ TEST_CONFIG_DEFAULTS = {
         "codex_update_timeout_seconds=30\n"
         "login_probe_timeout_seconds=30\n"
         "role_map_timeout_seconds=20\n"
-        "login_peer_read_timeout_seconds=30\n"
         "codex_credit_accounts=none\n"
         "no_worker_mode_fyi=no-worker-mode-notices\n"
         "no_worker_mode_on=Codex workers have no capacity. Send no assign. Do your current work yourself: write the code, run the tests and do the reviews directly. Keep to this rule until the workers-back notice arrives.\n"
