@@ -21,7 +21,7 @@ from typing import Literal, Self, cast, override
 from unittest.mock import MagicMock, Mock, patch
 from uuid import uuid4
 
-from scripts.lib.groups_file_test_support import checked_groups_file
+from scripts.lib.groups_file_test_support import checked_groups_file, fixture_groups_file
 from scripts.lib.signal_test_support import install_signal_pid_guard
 from scripts.accounts.home_test_support import scratch_account_home
 from scripts.accounts.move_test_support import write_claude_move_credentials
@@ -40,8 +40,8 @@ from scripts.whoami.account_test_support import store_usage, write_codex_auth
 send_role_map_command = role_map.ssh_role_map
 
 
-def set_fixture_test_route(*, claude: str, codex: str = "codex2") -> None:
-    path = checked_groups_file(role_map.groups_file())
+def set_fixture_test_route(home: Path, *, claude: str, codex: str = "codex2") -> None:
+    path = fixture_groups_file(home)
     groups = cast(dict[str, object], json.loads(path.read_text())) if path.exists() else {}
     groups["test"] = {"claude": claude, "codex": codex}
     path.parent.mkdir(parents=True, exist_ok=True)

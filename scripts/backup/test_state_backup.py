@@ -1815,7 +1815,7 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
         with (patch.dict(os.environ, self.env, clear=True), patch("socket.gethostname", return_value="natedev"),
               patch("scripts.production.worker_admission.catch_up_context", return_value=b"worker fixture context"),
               patch.object(state_backup_peer, "_foreground_account", return_value=str(home))):
-            set_fixture_test_route(claude="claude2")
+            set_fixture_test_route(Path(self.env["HOME"]), claude="claude2")
             self.export_switch_fixture(source, operation, (first, second))
             self.assertIs(moves.read_member_move_claims(unit.id).admitted, moves.NoAdmittedMemberMove.NONE)
             revision = state_backup_peer.read_revision(self.peer_archive(1))
@@ -1916,7 +1916,7 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
               patch.object(stop_resume, "_alert_pending_moves"),
               patch.object(stop_resume, "_await_row_operation", side_effect=AssertionError("the move waited for a row")),
               patch.object(state_backup_peer, "_foreground_account", return_value=str(home))):
-            set_fixture_test_route(claude="claude2")
+            set_fixture_test_route(Path(self.env["HOME"]), claude="claude2")
             with (patch("scripts.production.worker_admission.catch_up_context", side_effect=read_context),
                   patch.object(state_backup_peer, "stage_revision", side_effect=stage)):
                 self.export_switch_fixture(source, operation, (unit, reviewer))

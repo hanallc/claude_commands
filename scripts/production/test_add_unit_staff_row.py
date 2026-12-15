@@ -77,8 +77,7 @@ class AddUnitStaffRowTests(AddUnitTestCase):
     def check_namesake_launch(self, suffix: str, already_qualified: bool, rerun: bool) -> None:
         from scripts.accounts.test_role_map import set_fixture_test_route
 
-        with patch.dict(os.environ, self.env):
-            set_fixture_test_route(claude="claude2")
+        set_fixture_test_route(Path(self.env["HOME"]), claude="claude2")
         self.use_test_production()
         name = f"i1716-00e4a339-5-duplicate-{suffix}"
         parent = f"i1716-00e4a339-5-east-{suffix}"
