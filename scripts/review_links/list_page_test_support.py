@@ -32,8 +32,9 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links.test_page_question import question_outcome
 from scripts.production import (change_review, delivery_state, investigation, list_exchange, record_store, repeat_rule,
                                 staff, the_list, update_registration)
+from scripts.review_links import list_question_delivery
 from scripts.review_links import console, list_page, serve, settings_page, staff_names, studio_cache, studio_page
-from scripts.review_links import (answer_sources, change_browser, change_page, new_item_dialog, page_question,
+from scripts.review_links import (answer_sources, change_browser, change_page, new_item_dialog, question_answers,
                                   question_record)
 from scripts.review_links import review_actions, review_items, review_page, review_submissions, send_hold
 from scripts.review_links.browser_test_support import Chrome, MarionetteFirefox, firefox_probe_results, shared_firefox
@@ -43,7 +44,7 @@ from scripts.statusline import rebuild_row
 
 
 MORTY = staff.StaffRow(staff.StaffId("536997b5-4415-4cb1-b683-d777e02e9a22"), "producer", "morty", staff.StaffRoot(),
-                        current_session=staff.StaffId("536997b5-4415-4cb1-b683-d777e02e9a22"))
+                        current_session=staff.StaffId("536997b5-4415-4cb1-b683-d777e02e9a22"), duties=(staff.Duty.GO_COPIES,))
 OWNER = staff.StaffRow(staff.StaffId("a0882376-677b-4da5-adbb-f11db9146021"), "showrunner", "sdlc", staff.StaffRoot(),
                         current_session=staff.StaffId("a0882376-677b-4da5-adbb-f11db9146021"),
                         showrunner_log=staff.ShowrunnerLog(Path("progress.log")))
@@ -56,7 +57,7 @@ STATE_CHIPS = {
     the_list.ItemState.NEW: list_page.ListChip.NEW,
     the_list.ItemState.WORKING: list_page.ListChip.WORKING,
     the_list.ItemState.ANSWERED: list_page.ListChip.DELIVERED,
-    the_list.ItemState.SCHEDULED: list_page.ListChip.NEW,
+    the_list.ItemState.SCHEDULED: list_page.ListChip.SCHEDULED,
     the_list.ItemState.DELIVERED: list_page.ListChip.DELIVERED,
     the_list.ItemState.QUEUED: list_page.ListChip.NEW,
 }
@@ -68,9 +69,13 @@ def without_scripts(markup: str) -> str:
     return re.sub(r'<script\b[^>]*>.*?</script>', '', markup, flags=re.DOTALL)
 
 
+def complete_studio_detail(markup: str) -> str:
+    return markup if markup.endswith(list_page.STUDIO_DETAIL_END) else markup + list_page.STUDIO_DETAIL_END
+
+
 class FixtureCardFields(TypedDict):
     parked: bool
-    visibility: the_list.WaitingForAnswer | the_list.QuestionAttention
+    visibility: list_question_delivery.WaitingForAnswer | list_question_delivery.QuestionAttention
     replies: list_page.UnreadItemReplies
     schedule: list_page.DisplayedSchedule
     mark: list_page.TopPriorityMark
@@ -87,7 +92,7 @@ def rows_with_fixture_cards[**P](
     def render_row(entry: list_page.ListRecord, names: staff_names.StaffNames, today: datetime, index: int,
                    secret: str, reviews: list_page.ReviewDisplay, /, *args: P.args, **kwargs: P.kwargs) -> str:
         row = render(entry, names, today, index, secret, reviews, *args, **kwargs)
-        # Use the same row data for the card, including deferred review links.
+        # The browser fixture includes the detail that Studio reads when the row opens.
         fields = cast(FixtureCardFields, cast(object, kwargs))
         item = entry.item
         links = fields["links"]
@@ -1437,7 +1442,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
             _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
             snapshot = review_page.build_snapshot(root)
             page = self.render_card_fixture(root, include_counts=False, review_records=snapshot.records)
-            card = snapshot.body(key, view=review_page.ReviewBodyView.CARD)
+            card = complete_studio_detail(snapshot.body(key, view=review_page.ReviewBodyView.CARD).decode()).encode()
         return page, card
 
     def check_linked_response_with_later_words(self, *, readable: bool) -> None:
@@ -1696,6 +1701,32 @@ window.fixtureRefreshList=async()=>{
                 {'name': 'prefers-reduced-motion', 'value': 'reduce'}]}, browser.session)
             yield item, page, status, deliveries
 
+    @contextmanager
+    def delay_change_delivery_until_report(self, rows: tuple[str, ...]) -> Generator[None]:
+        reported = {row: threading.Event() for row in rows}
+        report = serve.ReviewLinksHandler.review_failure_post
+        deliver = change_page.deliver_with_outcome
+
+        def report_then_release(handler: serve.ReviewLinksHandler, query: str) -> None:
+            report(handler, query)
+            event = reported.get(handler.headers.get('X-Fixture-Change', ''))
+            if event is not None:
+                event.set()
+
+        def deliver_after_report(message: change_page.MessageDelivery | change_page.NoMessageDelivery,
+                                 status: change_page.DeliveryStatus) -> change_page.DeliveryOutcome:
+            if isinstance(message, change_page.MessageDelivery) and (event := reported.get(message.row)) is not None:
+                self.assertTrue(event.wait(TEST_HANG_GUARD_SECS), f"No save report for {message.row}.")
+            return deliver(message, status)
+
+        with (patch.object(serve.ReviewLinksHandler, 'review_failure_post', report_then_release),
+              patch.object(change_page, 'deliver_with_outcome', deliver_after_report)):
+            try:
+                yield
+            finally:
+                for event in reported.values():
+                    event.set()
+
     def check_studio_linked_changes(self, steps: str) -> None:
         self.studio_review_check(r"""
  const change=number=>document.querySelector('[data-studio-change="sdlc/C'+number+'"]');
@@ -1788,6 +1819,21 @@ window.fixtureRefreshList=async()=>{
         fields = {match[1]: html.unescape(match[2]) for match in
                   re.finditer(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', form)}
         return {**fields, 'action': 'read', 'words': '', 'until': ''}
+
+    def read_answered_list_question(self) -> the_list.ListItem:
+        key = "submission/question/read-answer"
+        reply = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, key, "followup:1",
+            list_exchange.Direction.ANSWER_TO_NATE, "Which layout fits?", NOW, list_exchange.Nate.USER, OWNER.id,
+            list_exchange.ExchangeAnswer("Use the wide layout.", NOW, list_exchange.AnswerRead.READ))
+        pending = replace(reply, exchange_id="followup:2", question="Will it fit a phone?",
+                          answer=list_exchange.QuestionWithoutAnswer.OPEN)
+        with the_list.lock_exchange_source(key) as source:
+            row = the_list.file_exchanges(source, (reply, pending), reply.question, linked=the_list.NextNumber.AVAILABLE,
+                                          owner=OWNER.id, members=staff.snapshot())
+        identity = f"L{row.number}"
+        path = the_list.folder(row.keeper) / f"{identity}.md"
+        _ = path.write_text(path.read_text().replace('state: "Working"\n', 'state: "Answered"\n', 1))
+        return the_list.load(row.keeper, identity)
 
     def ask_first_linked_change_question(self) -> None:
         self.check_studio_linked_changes(r"""
@@ -1884,7 +1930,7 @@ window.fixtureRefreshList=async()=>{
         moment = NOW - timedelta(minutes=minutes_ago)
         clock = Mock(wraps=datetime)
         clock.configure_mock(**{"now.return_value": moment})
-        with (patch.object(page_question, "datetime", clock), patch.object(the_list, "now", return_value=moment),
+        with (patch.object(question_answers, "datetime", clock), patch.object(the_list, "now", return_value=moment),
               patch.object(staff, "caller_identity", return_value=MORTY.current_session), redirect_stdout(io.StringIO())):
             self.assertEqual(the_list.main(["answer", item.id, "--question", question_id, "--text", words]), 0)
 
@@ -2065,12 +2111,15 @@ window.fixtureRefreshList=async()=>{
  const updated=nextPage.querySelector('[data-feedback-form]');
  if(!ASK_AVAILABLE){
   updated.querySelector('[value="question"]').remove();
-  refreshMarkup='<!doctype html>'+nextPage.documentElement.outerHTML;
+  refreshMarkup='<!doctype html>'+studioFixtureMarkup(nextPage.documentElement);
  }
  const content=document.querySelector('[data-list]');
- await new Promise(resolve=>{
+ await new Promise((resolve,reject)=>{
+  const deadline=setTimeout(()=>{
+   observer.disconnect();reject(new Error('The new Studio page did not replace the list.'));
+  },3500);
   const observer=new MutationObserver(()=>{
-   if(!content.isConnected){observer.disconnect();resolve();}
+   if(!content.isConnected){observer.disconnect();clearTimeout(deadline);resolve();}
   });
   observer.observe(content.parentElement,{childList:true});
   document.dispatchEvent(new Event('visibilitychange'));
@@ -2231,7 +2280,7 @@ window.fixtureRefreshList=async()=>{
         _ = write_config_fixture(config / "review_links.conf", f"studio_avatar_root={self.root / 'avatars'}\n")
         _ = write_config_fixture(config / "console.conf", f"page.list.owner={MORTY.id}\n")
         _ = (config / "change_review.conf").write_text(
-            f"lists_directory={changes}\nreview_links_directory={self.root / 'reviews'}\n")
+            f"lists_directory={changes}\nreview_links_directory={self.root / 'reviews'}\n# whole: 1..\ngit_step_timeout_seconds=300\n")
         environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
         environment.update({"CONF_DIR": str(config), "CHANGE_REVIEW_DIR": str(changes),
             "SHOWRUNNER_STATE_DIR": str(self.root / "state"), "STAFF_FILE": str(self.root / "staff.json"),
@@ -2272,6 +2321,7 @@ window.fixtureRefreshList=async()=>{
         # Item 753: only a record from before the type field has no type.
         path = the_list.folder(MORTY.id) / f"{item.id}.md"
         _ = path.write_text(re.sub(r"^item_type: .*\n", "", path.read_text(), count=1, flags=re.MULTILINE))
+        the_list.publish_list_replacements((path,))
         return the_list.load(MORTY.id, item.id)
 
     def fixture_items(self) -> list[the_list.ListItem]:
@@ -2525,7 +2575,7 @@ window.fixtureRefreshList=async()=>{
 
     def file_repaired_report(self, title: str, instructions: str = "Open the menu.", *,
                              kind: the_list.ReportKind = the_list.ReportKind.BUG) -> the_list.ListItem:
-        native = investigation.file(OWNER.id, title, "The menu hides choices.", waiting_why="sdlc checks the menu.")
+        native = investigation.write_record(OWNER.id, title, "The menu hides choices.", waiting_why="sdlc checks the menu.")
         report = the_list.ListReport(kind, review_items.investigation_record_key(native), native.question)
         destination = the_list.file_report(MORTY.id, report, native.title, owner=OWNER.id, producer=DWIGHT.id,
                                            unit="", source="nate")
@@ -2541,7 +2591,7 @@ window.fixtureRefreshList=async()=>{
         self.assertNotIn("exceptionDetails", result, result)
         return cast(dict[str, object], result["result"]).get("value")
 
-    def studio_click(self, expression: str) -> None:
+    def studio_click(self, expression: str, *, before_release: Callable[[], None] | None = None) -> None:
         browser = self.chrome()
         point = self.studio_evaluate("""(async()=>{
  const end=performance.now()+3000;
@@ -2557,6 +2607,8 @@ window.fixtureRefreshList=async()=>{
  throw new Error('The button did not become available.');
 })()""".replace("BUTTON", expression))
         for event, buttons in (("mousePressed", 1), ("mouseReleased", 0)):
+            if event == "mouseReleased" and before_release is not None:
+                before_release()
             _ = browser.command("Input.dispatchMouseEvent",
                 {**cast(dict[str, object], point), "type": event, "button": "left", "buttons": buttons, "clickCount": 1},
                 browser.session)
@@ -2971,6 +3023,10 @@ const requests=[],wordsStatusRequests=[],itemSnapshots=new Map();
 const initialCards=new Map();
 let finishPost,finishWordsStatus,losePost,lostHold,failPostBody,refreshMarkup,readback,deliveryPending,pageReads=0;
 let closedRowsMarkup=''' + json.dumps(closed_rows) + ''' ?? undefined,closedRowReads=0;
+function studioFixtureMarkup(node){
+ node.querySelector('meta[data-studio-detail-complete]')?.remove();
+ return node.outerHTML+''' + json.dumps(complete_studio_detail('')) + ''';
+}
 window.fetch=async(path,options={})=>{
  if(options.method!=='POST'){
   const query=new URL(path,location.href).searchParams;
@@ -2985,7 +3041,7 @@ window.fetch=async(path,options={})=>{
    const item=snapshot && rowIn(snapshot,key);
    const body=(item && recordDetails(item).innerHTML) || initialCards.get(key);
    if(!body) throw new Error('Fixture detail refused');
-   return {ok:true,text:async()=>'<div data-list-card-detail>'+body+'</div>'};
+   return {ok:true,text:async()=>'<div data-list-card-detail>'+body+''' + json.dumps(complete_studio_detail('</div>')) + '''};
   }
   if(query.has('words-status')){
    wordsStatusRequests.push(query);
@@ -3038,7 +3094,7 @@ window.fetch=async(path,options={})=>{
   const page=document.documentElement.cloneNode(true);
   const view=page.querySelector('[data-record-inline-view]');
   if(view) view.replaceWith(...view.querySelector('[data-record-inline-detail]').childNodes);
-  return page.outerHTML;
+  return studioFixtureMarkup(page);
  };
  const finishRowMotion=async()=>{
   const motions=document.querySelectorAll('[data-record-motion]');
@@ -3119,6 +3175,8 @@ window.fetch=async(path,options={})=>{
 const frame=document.querySelector('iframe'),errors=[],mode='PROBE_MODE';
 const progress=new EventTarget();
 const reportProgress=()=>progress.dispatchEvent(new Event('change'));
+// Page requests that have not answered yet. A handled check can still change the card while one runs.
+let inFlight=0;
 function until(condition,message,handled){
  document.title=message;
  return new Promise((resolve,reject)=>{
@@ -3134,11 +3192,12 @@ function until(condition,message,handled){
    try{
     if(handled && !handled()) return;
     if(condition()){finish();resolve();return;}
-    // A newer check of the same words can replace the handled one; give that check time to settle the card.
-    if(handled && deadline===undefined){
-     deadline=setTimeout(()=>{finish();reject(new Error(message));},5000);
-     watch();
-    }
+    // A newer check of the same words can replace the handled one. Under load its requests can take long,
+    // so fail only after 5 s with no page request in flight.
+    if(!handled) return;
+    if(inFlight){clearTimeout(deadline);deadline=null;}
+    else if(!deadline) deadline=setTimeout(()=>{finish();reject(new Error(message));},5000);
+    watch();
    }catch(error){finish();reject(error);}
   }
   if(!handled) watch();
@@ -3166,6 +3225,7 @@ function until(condition,message,handled){
   let finishedRetries=0;
   let syncSaveFinished=false,syncRecoveryStarted=false;
   let lostStatus=false,firstTop,topStatus,checkedRefusal=false,latePost,releaseStatus,releaseRetry;
+  let firstDeliveryToken,firstDeliveryStatus;
   const beforePost=['in-transit','reload','retry-first'].includes(mode);
   const postWins=mode==='in-transit' || mode==='reload';
   if(mode==='early' || beforePost) frame.contentDocument.querySelector('[data-list]').dataset.requestTimeoutSeconds='1';
@@ -3185,11 +3245,13 @@ function until(condition,message,handled){
      if(topRequests.length===2) return Response.json({priority_request:request,words_receipt:true});
      if(topRequests.length===3)
       return Response.json({priority_request:topRequests[0],priority_outcome:'saved',words_receipt:true});
-     await fetch(path,options);
+     const saved=await fetch(path,options);
+     firstDeliveryToken=(await saved.json()).delivery;
      return Response.json({priority_request:request,priority_outcome:'unknown',words_receipt:true});
     }
     const response=await fetch(path,options);
     topStatus=response.status;
+    if(mode==='lost') firstDeliveryToken=(await response.json()).delivery;
     reportProgress();
     if(mode==='lost' || (mode==='refused' && response.status===409) ||
        (mode==='prepare-failure' && response.status===503)) throw new Error('The action response was lost.');
@@ -3197,6 +3259,10 @@ function until(condition,message,handled){
    }
    if(url.searchParams.has('words-status')){
     if(mode==='sync' && url.searchParams.get('request')===topRequests[0]) syncRecoveryStarted=true;
+    if(firstDeliveryToken && url.searchParams.get('request')===topRequests.at(-1)){
+     url.searchParams.set('delivery',firstDeliveryToken);
+     firstDeliveryStatus=url;
+    }
     if(mode==='invalid-response'){
      await new Promise(resolve=>{releaseStatus=resolve;reportProgress();});
      return Response.json({priority_outcome:'unknown',priority_request:topRequests.at(-1),
@@ -3231,8 +3297,14 @@ function until(condition,message,handled){
    }
    return fetch(path,options);
   };
+  const tracked=async(path,options)=>{
+   inFlight++;
+   reportProgress();
+   try{return await intercept(path,options);}
+   finally{inFlight--;reportProgress();}
+  };
   function watchWords(){
-   win.fetch=intercept;
+   win.fetch=tracked;
    win.addEventListener('fixture-words-handled',event=>{
     if(event.detail.retry) finishedRetries++;
     else checkedRequests.add(event.detail.request);
@@ -3244,6 +3316,14 @@ function until(condition,message,handled){
    if(!syncSaveFinished) return false;
    if(!syncRecoveryStarted) throw new Error('The save handler did not start words recovery.');
    return statusHandled();
+  }
+  async function waitForFirstDelivery(){
+   if(!firstDeliveryStatus) throw new Error('The saved request did not provide a delivery token.');
+   const receipt=await fetch(firstDeliveryStatus);
+   const first=await receipt.json();
+   if(!receipt.ok || first.priority_request!==topRequests.at(-1) || first.priority_outcome!=='saved' ||
+      first.words_receipt!==true || first.words_delivery!=='unconfirmed')
+    throw new Error('The initial delivery did not leave saved words to retry.');
   }
   function pressRetry(){
    const next=finishedRetries+1;
@@ -3273,8 +3353,9 @@ function until(condition,message,handled){
     releaseStatus();
     await until(()=>retryReady() && notice()==='The server has not confirmed the priority save.',
      'An unknown outcome must keep Retry words.',statusHandled);
-    const retryHandled=pressRetry();
     const final=response==='an unknown outcome' ? 'delivered' : 'not_saved';
+    if(final==='delivered') await waitForFirstDelivery();
+    const retryHandled=pressRetry();
     await until(()=>retries.at(-1)?.request===topRequests.at(-1) && retries.at(-1)?.result===final && form() && !retry(),
      'Retry did not reach the final result.',retryHandled);
    }
@@ -3320,6 +3401,8 @@ function until(condition,message,handled){
   }else{
    await until(()=>retryReady() && (mode==='sync' ? topStatus!==undefined : lostStatus),
     'The item offers Retry words after a save error.',mode==='sync' ? syncStatusHandled : statusHandled);
+   // The probe reads the receipt after both page responses are lost.
+   if(mode==='lost') await waitForFirstDelivery();
    if(mode==='sync' && topStatus!==503) throw new Error('The sync error did not return 503.');
    if(mode==='reload'){
     await new Promise(resolve=>{frame.onload=resolve;win.location.reload();});

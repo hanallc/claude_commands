@@ -215,6 +215,31 @@ class MergeGateSignalsTests(GateSuitesFixture):
         recovery.folders.append(str(folder))
         return folder
 
+    def test_recovery_saves_the_token_removal_before_returning_it(self) -> None:
+        self.supply_jobserver(b"")
+        fifo = Path(self.environment["BUILDLOG_JOBSERVER_FIFO"])
+        status = fifo.stat()
+        token = gate.HeldGateToken(str(fifo), status.st_dev, status.st_ino, b"Q".hex())
+        path = self.state / "dead-token-owner.json"
+        recovery = gate.GateRecovery(path, str(self.checkout), 5_000_001, "dead", tokens=[token])
+        recovery.save()
+        save = gate.GateRecovery.save
+
+        def fail_token_save(record: gate.GateRecovery) -> None:
+            if not record.tokens:
+                raise OSError("cannot save the token removal")
+            save(record)
+
+        with (mock.patch.dict(os.environ, self.environment, clear=True),
+              mock.patch.object(gate, "process_start", return_value=Gone())):
+            with (mock.patch.object(gate.GateRecovery, "save", new=fail_token_save),
+                  self.assertRaisesRegex(OSError, "cannot save the token removal")):
+                gate.recover_gate_record(path)
+            self.assertEqual(self.jobserver_tokens(), b"")
+            gate.recover_gate_record(path)
+            gate.recover_gate_record(path)
+        self.assertEqual(self.jobserver_tokens(), b"Q")
+
     def test_recovery_kills_a_term_ignoring_member_after_its_leader_ends(self) -> None:
         self.supply_jobserver(b"Q")
         source = """import subprocess, sys
@@ -700,30 +725,35 @@ gate.run_gate_suites = terminate_nightly
         for case, signum, status, cleanup_time in cases:
             with self.subTest(case=case, signum=signum):
                 ready = self.state / f"nightly-child-{case}"
+                forwarded = self.state / f"nightly-forwarded-{case}"
                 ended = self.state / f"nightly-ended-{case}"
                 write_nightly_child_program(self.checkout, dedent(f"""\
                     from contextlib import nullcontext
                     import os
                     import signal
                     import time
+                    from scripts.direct.wait_for_test_state import wait_for_file
+                    from scripts.lib import cancellation
                     from scripts.production import nightly_run
 
                     gate.nightly_owner = lambda args: "fixture"
                     gate.gate_suite_target = lambda *args: nullcontext("natedev")
                     gate._sweep_nightly_build_folders = lambda: None
                     nightly_run.tell_not_run = lambda *args: None
-                    signal.signal(signal.SIGINT, signal.SIG_DFL)
 
                     def stop_the_launcher(*args, **kwargs):
                         Path({str(ready)!r}).write_text(str(os.getpid()))
                         try:
-                            os.kill(os.getppid(), {int(signum)})
-                            signal.pause()
+                            # Keep the stop request until the launcher records the forward.
+                            with cancellation.deferred_stops():
+                                os.kill(os.getppid(), {int(signum)})
+                                wait_for_file(Path({str(forwarded)!r}))
                         except (KeyboardInterrupt, SystemExit) as error:
                             time.sleep({cleanup_time})
                             observed = signal.SIGINT if isinstance(error, KeyboardInterrupt) else signal.SIGTERM
                             Path({str(ended)!r}).write_text(observed.name)
                             raise
+                        raise AssertionError("The nightly child did not receive the forwarded stop")
 
                     gate.run_gate_suites = stop_the_launcher
                     raise SystemExit(gate.main())
@@ -732,9 +762,16 @@ gate.run_gate_suites = terminate_nightly
                 _ = self.git(self.checkout, "push", "origin", "integration")
                 preamble = dedent(f"""\
                     from contextlib import contextmanager, suppress
+                    from scripts.copies import copies
 
-                    signal.signal(signal.SIGINT, signal.SIG_DFL)
-                    standing = gate.copies.standing
+                    standing = copies.standing
+                    send_process_group = gate.process_group.send_process_group
+
+                    def record_forwarded_stop(pid, signum):
+                        send_process_group(pid, signum)
+                        child = Path({str(ready)!r})
+                        if child.is_file() and child.read_text() == str(pid):
+                            Path({str(forwarded)!r}).touch()
 
                     @contextmanager
                     def watch_child_reap(*args, **kwargs):
@@ -757,7 +794,8 @@ gate.run_gate_suites = terminate_nightly
                                             os.kill(pid, signal.SIGKILL)
                                         os.waitpid(pid, 0)
 
-                    gate.copies.standing = watch_child_reap
+                    copies.standing = watch_child_reap
+                    gate.process_group.send_process_group = record_forwarded_stop
                     gate._sweep_nightly_build_folders = lambda: None
                     """)
                 if case == "cleanup":
@@ -849,7 +887,7 @@ gate.run_gate_suites = whole_gate
                 process = subprocess.Popen(
                     [*self.gate_command(preamble=preamble), "--repo", str(self.checkout), "--merge-branch", "integration",
                      "--unit-branch", "unit-phase", "--checkpoint", self.checkpoint, "--previous-checkpoint", self.base,
-                     "--unit", "fixture", "--phase", "repair",
+                     "--unit", "fixture", "--phase", "l4",
                      "--production", "quiet"], env=self.environment, stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 try:
@@ -938,7 +976,7 @@ gate.run_gate_suites = whole_gate
         process = subprocess.Popen(
             [*self.gate_command(), "--repo", str(self.checkout), "--merge-branch", "integration",
              "--unit-branch", "unit-phase", "--checkpoint", self.checkpoint, "--previous-checkpoint", self.base,
-             "--unit", "fixture", "--phase", "repair",
+             "--unit", "fixture", "--phase", "l4",
              "--production", "quiet"],
             env=self.environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:

@@ -1,6 +1,7 @@
 """Background Claude publishes its observed identity before the opening work."""
 from __future__ import annotations
 
+from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.process_supervisor import launch as launch_process
 
 from functools import cached_property
@@ -10,7 +11,6 @@ from dataclasses import dataclass
 import json
 import io
 import os
-import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -26,17 +26,18 @@ from scripts.accounts.nix_env_fake import installed_program
 from scripts.lib.helper_tree_test_support import copy_helpers
 
 from scripts.direct import worker_state
-from scripts.lib import models_registry, nix_env, session_folder
+from scripts.lib import build_folders, models_registry, nix_env, session_folder
 from scripts.direct import claude_worker
 from scripts.lib.test_models_registry import write_registry
 from scripts.message import sessions
 from scripts.production import staff, worker_admission
 from scripts.usage import agents_log
-from scripts.production.staff_test_support import CHECKOUT, StaffTestCase, fixture_runtime_id, fixture_worker, transcript_fixture, stopped_worker_module
+from scripts.production.staff_test_support import CHECKOUT, StaffTestCase, fixture_member, fixture_runtime_id, fixture_worker, transcript_fixture, stopped_worker_module
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.socket_test_support import ShortUnixSocket
 from scripts.lib.transcript_test_support import compressed_copy
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
+from scripts.lint.memory_test_support import FixtureConfigValues, config_environment
 
 
 BACKEND = '''import json, os, sys, socket
@@ -157,13 +158,14 @@ class ClaudeStartTests(unittest.TestCase):
         member = session_folder.Member("worker-id", "fixture")
         for loaded in (nix_env.Loaded({"CONF_DIR": str(root / "envrc-config")}, root / ".envrc"),
                        nix_env.Loaded({}, root / ".envrc"), nix_env.NoEnvrc({})):
-            prepared = claude_worker.PreparedClaudeLaunch("", caller, loaded, ())
+            prepared = claude_worker.PreparedClaudeLaunch("", caller, loaded, (), test_role=True)
             with (self.subTest(loaded=loaded), patch.object(subprocess, "Popen") as start,
                   patch.object(claude_worker, "_banner_identity", return_value="abcdef12")):
-                _ = claude_worker._start(turn, "fixture-claude", dict(caller), member, prepared)  # pyright: ignore[reportPrivateUsage]
+                _ = claude_worker._start(turn, "fixture-claude", dict(caller), member, prepared, kind="test_worker")  # pyright: ignore[reportPrivateUsage]
                 call = start.call_args
                 assert call is not None
                 arguments = cast(list[str], call.args[0])
+                self.assertEqual(arguments[2:7], ["exec-prepared-worker", "", "test_worker", "fixture-claude", "--bg"])
                 settings = cast(dict[str, object], json.loads(arguments[arguments.index("--settings") + 1]))
                 worker_environment = cast(dict[str, str], settings["env"])
                 launch_environment = cast(dict[str, str], call.kwargs["env"])
@@ -225,7 +227,7 @@ class NativeClaudeWorkerTests(StaffTestCase):
         self.write_json(home / ".claude.json", {"oauthAccount": {"emailAddress": "fixture@example.invalid"}})
         (home / ".claude2").mkdir()
         self.write_json(home / ".claude2/.claude.json", {"oauthAccount": {"emailAddress": "worker@example.invalid"}})
-        groups = home / ".local/state/accounts/groups.json"
+        groups = checked_groups_file(home / ".local/state/accounts/groups.json")
         groups.parent.mkdir(parents=True, exist_ok=True)
         self.write_json(groups, {"showrunners": "claude2"})
         work = self.root / "project"
@@ -245,10 +247,10 @@ class NativeClaudeWorkerTests(StaffTestCase):
                   "sessionId": identity, "name": "fresh-impl", "entrypoint": "cli",
                   "messagingSocketPath": "", "updatedAt": 1, "formerNames": [], "tmux": ""}
         config = self.root / "config"
-        _ = shutil.copytree(CHECKOUT / "config", config)
+        config_env = config_environment(config, values=FixtureConfigValues.EXACT)
         _ = write_registry(config / "models.conf")
-        environment = {**os.environ, "CODEX_THREAD_ID": unit.id, "UNIT_RUN_DIR": str(run_dir),
-            "CONF_DIR": str(config), "UNIT_WORKER_POLL_SECS": "0",
+        environment = {**os.environ, **config_env, "CODEX_THREAD_ID": unit.id, "UNIT_RUN_DIR": str(run_dir),
+            "UNIT_WORKER_POLL_SECS": "0",
             "CLAUDE_BIN": str(backend), "CLAUDE_WORKER_SEND_SCRIPT": str(sender),
             "FIXTURE_CHECKOUT": str(CHECKOUT), "FIXTURE_NATIVE_ID": identity,
             "FIXTURE_BACKEND_LOG": str(backend_log), "FIXTURE_SENT": str(sent),
@@ -276,6 +278,21 @@ class NativeClaudeWorkerTests(StaffTestCase):
 
     def backend_calls(self) -> list[dict[str, object]]:
         return [cast(dict[str, object], json.loads(line)) for line in self.fixture.backend_log.read_text().splitlines()]
+
+    def test_fresh_worker_publishes_with_a_private_build_root(self) -> None:
+        session_root = self.root / "worker-session-folders"
+        session_root.mkdir()
+        # Keep the guard active without redirecting publication to the test run.
+        result = self.launch(**{
+            session_folder.ROOT_ENV: str(session_root),
+            build_folders.TEST_LIVE_BUILD_ROOT_ENV: str(build_folders.live_build_root()),
+            build_folders.TEST_RUN_FOLDER_ENV: "",
+            build_folders.GATE_MODULE_TEMP_DIR: "",
+        })
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(session_folder.folder_for(session_root, self.fixture.identity), session_root / "fresh-impl")
+        self.assertTrue(self.fixture.sent.is_file())
 
     def test_a_log_directory_uses_the_fallback_summary(self) -> None:
         log = self.root / "log-directory"
@@ -431,6 +448,8 @@ class NativeClaudeWorkerTests(StaffTestCase):
                 self.clear_worker(row)
 
     def test_fresh_claude_publication_precedes_work_for_each_parent_state(self) -> None:
+        with patch.dict(os.environ, self.fixture.environment):
+            self.assertEqual(build_folders.build_root(), (self.root / "config/build").resolve())
         _ = write_registry(models_registry.registry_path(self.fixture.environment),
                            {"compact_windows": {"worker": "200k"}}, update=True)
         root = self.root / "worker-session-folders"
@@ -499,6 +518,60 @@ class NativeClaudeWorkerTests(StaffTestCase):
         self.assertEqual(arguments[arguments.index("--effort") + 1], "xhigh")
         self.assertEqual(started["account"], str(Path.home() / ".claude2"))
         self.assertEqual(started["STAFF_ID"], "")
+
+    def test_background_test_worker_uses_only_the_test_account_before_enrollment(self) -> None:
+        from scripts.production.staff_test_support import use_test_tree
+
+        _ = use_test_tree(self.fixture.unit)
+        command = worker_command("i1716-fixture-worker", self.fixture.run_dir, self.fixture.work,
+                                 self.fixture.prompt, self.root / "summary", self.root / "log", role="impl")
+        environment = self.fixture.environment
+        missing = subprocess.run(command, cwd=self.fixture.work, env=environment, capture_output=True,
+                                 text=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(missing.returncode, 1, missing.stdout + missing.stderr)
+        self.assertIn("missing claude test account", missing.stderr)
+        self.assertFalse(self.fixture.backend_log.exists())
+        self.assertFalse(self.fixture.sent.exists())
+
+        home = Path.home()
+        test_account = home / ".claude9"
+        test_account.mkdir()
+        self.write_json(test_account / ".claude.json", {"oauthAccount": {"emailAddress": "test@example.invalid"}})
+        self.write_json(checked_groups_file(home / ".local/state/accounts/groups.json"),
+                        {"showrunners": "claude2", "test": {"claude": "claude9"}})
+        launched = subprocess.run(command, cwd=self.fixture.work, env=environment, capture_output=True,
+                                  text=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(launched.returncode, 0, launched.stdout + launched.stderr)
+        started, = self.backend_calls()
+        self.assertEqual(started["account"], str(test_account))
+        self.assertEqual(started["STAFF_ID"], "")
+        self.assertTrue(self.fixture.sent.exists())
+
+    def test_existing_claude_worker_uses_its_staff_kind_for_the_account(self) -> None:
+        home = Path.home()
+        test_account = home / ".claude9"
+        test_account.mkdir()
+        self.write_json(test_account / ".claude.json", {"oauthAccount": {"emailAddress": "test@example.invalid"}})
+        self.write_json(checked_groups_file(home / ".local/state/accounts/groups.json"),
+                        {"showrunners": "claude2", "test": {"claude": "claude9"}})
+        runner = fixture_member("test_showrunner", name="i1716-launch-runner")
+        director = fixture_member("test_unit", name="i1716-launch-director", parent=runner.id)
+        test = fixture_worker("i1716-launch-worker", director.id)
+        renamed = staff.rename(test.id, "fixture-renamed-worker")
+        live = fixture_worker("fixture-live-worker", self.fixture.unit.id)
+        for member, turn_name, expected in (
+                (renamed, renamed.name, test_account),
+                (live, "i1716-launch-worker", home / ".claude2")):
+            with (self.subTest(member=member.name),
+                  patch.object(staff, "local_snapshot", side_effect=staff.StaffUnreadable("fixture staff is unreadable")) as read):
+                turn = claude_worker.ClaudeTurn(turn_name, self.fixture.run_dir, self.fixture.work,
+                    self.fixture.prompt, self.root / "summary", self.root / "log", "", "", "impl",
+                    member.id, True, self.fixture.environment)
+                prepared = claude_worker.prepare_launch(turn)
+                self.assertIsInstance(prepared, claude_worker.PreparedClaudeLaunch)
+                assert isinstance(prepared, claude_worker.PreparedClaudeLaunch)
+                self.assertEqual(prepared.environment["CLAUDE_CONFIG_DIR"], str(expected))
+                read.assert_not_called()
 
     def test_worker_waits_for_its_registry_record_after_the_banner_then_publishes(self) -> None:
         fake_modules = self.root / "fake-modules"

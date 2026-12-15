@@ -33,7 +33,7 @@ from subprocess import Popen
 from typing import Literal, cast
 
 from scripts.lib import conf
-from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.atomic_file import write_locked_atomic
 
 NOTICE_SENDER = "send-repeat-guard"
 
@@ -354,7 +354,8 @@ def _stored_check(root: Path, attempt: Attempt, *, event: bool = False) -> Decis
         if max(len(attempt.sender), len(attempt.receiver)) > limits.preview_characters:
             raise ValueError("routing identity exceeds configured capacity")
         with sender_record(root, attempt.sender) as path:
-            if path.exists():
+            new_sender = not path.exists()
+            if not new_sender:
                 try:
                     state = decode(path.read_text())
                     if state.sender != attempt.sender or len(state.receivers) > limits.max_keys or len(state.floods) > limits.max_keys or len(state.rates) > limits.max_keys:
@@ -363,17 +364,20 @@ def _stored_check(root: Path, attempt: Attempt, *, event: bool = False) -> Decis
                     path.unlink(missing_ok=True)
                     raise
             else:
+                state = SenderState(attempt.sender, attempt.host, attempt.at)
+            decision = transition(state, attempt, limits)
+            encoded = json.dumps(asdict(state))
+            if new_sender:
                 capacity = os.open(root, os.O_RDONLY)
                 try:
                     fcntl.flock(capacity, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     if len(list(root.glob("*.json"))) >= limits.max_senders:
                         raise ValueError("sender state capacity reached")
-                    state = SenderState(attempt.sender, attempt.host, attempt.at)
-                    write_text_atomic(path, json.dumps(asdict(state)))
+                    write_locked_atomic(path, encoded)
                 finally:
                     os.close(capacity)
-            decision = transition(state, attempt, limits)
-            write_text_atomic(path, json.dumps(asdict(state)))
+            else:
+                write_locked_atomic(path, encoded)
             if event and decision.held:
                 record_event(root.parent, attempt, "held")
             return decision
@@ -558,7 +562,7 @@ def drain(root: Path, deliver: Callable[[SenderState, Notice, Limits], NoticeOut
                             if flood is not None:
                                 notice.copies, notice.receivers, notice.last = flood.count, len(flood.receivers), flood.last
                             pending.append(notice)
-                    write_text_atomic(locked_path, json.dumps(asdict(state)))
+                    write_locked_atomic(locked_path, json.dumps(asdict(state)))
                 for notice in pending:
                     # Progress records admitted attempts, never inspection: a budget
                     # deferral leaves the sender cursor and notice order unchanged.
@@ -571,8 +575,8 @@ def drain(root: Path, deliver: Callable[[SenderState, Notice, Limits], NoticeOut
                         selected.status = "claimed"
                         latest.notices.remove(selected)
                         latest.notices.append(selected)
-                        write_text_atomic(locked_path, json.dumps(asdict(latest)))
-                        write_text_atomic(cursor, path.name)
+                        write_locked_atomic(locked_path, json.dumps(asdict(latest)))
+                        write_locked_atomic(cursor, path.name)
                     try:
                         outcome = deliver(state, notice, limits)
                     except Exception as error:
@@ -584,7 +588,7 @@ def drain(root: Path, deliver: Callable[[SenderState, Notice, Limits], NoticeOut
                             if (saved.id, saved.kind) == (notice.id, notice.kind):
                                 saved.status = "pending" if outcome == "failed" else outcome
                                 saved.attempted = at
-                        write_text_atomic(locked_path, json.dumps(asdict(latest)))
+                        write_locked_atomic(locked_path, json.dumps(asdict(latest)))
             except Exception as error:
                 warn(f"{path.name}: {error}")
     except BlockingIOError:

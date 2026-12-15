@@ -4,6 +4,7 @@ This module is also the fake provider that the child imports, so its top level i
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 import sys
 import threading
 import time
@@ -65,17 +66,21 @@ class ScalerChildTests(unittest.TestCase):
             _ = child.read(SuiteMode.GATE)
 
     def test_a_child_without_an_answer_in_the_limit_ends_and_the_next_reading_starts_a_new_child(self) -> None:
-        child = ScalerChild(__name__, answer_limit=lambda: SHORT_ANSWER_LIMIT_SECONDS)
+        # Only the silent request gets the short limit: under load, a new child can take longer than it to start.
+        limit = [ANSWER_LIMIT_SECONDS]
+        child = ScalerChild(__name__, answer_limit=lambda: limit[0])
         try:
             self.assertEqual(child.read(SuiteMode.TARGETED), placement.TemporaryExclusion(TARGETED_FULL))
             silent = child.availability.process
             assert silent is not None
+            limit[0] = SHORT_ANSWER_LIMIT_SECONDS
             started = time.monotonic()
             with self.assertRaises(ScalerReadingFailed) as failed:
                 _ = child.read(SuiteMode.GATE, OutsideDailyLimit("nate: test"))
             self.assertLess(time.monotonic() - started, SHORT_ANSWER_LIMIT_SECONDS * 10)
             self.assertEqual(str(failed.exception), no_answer_in(SHORT_ANSWER_LIMIT_SECONDS))
             self.assertIsNotNone(silent.poll())
+            limit[0] = ANSWER_LIMIT_SECONDS
             self.assertEqual(child.read(SuiteMode.TARGETED), placement.TemporaryExclusion(TARGETED_FULL))
             self.assertIsNot(child.availability.process, silent)
         finally:
@@ -88,7 +93,8 @@ class ScalerChildTests(unittest.TestCase):
         finally:
             child.close()
 
-    def test_spending_child_uses_a_rewritten_ledger(self) -> None:
+    def test_spending_child_delivers_a_saved_refusal_in_the_parent_after_midnight(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
         import os
         from decimal import Decimal
         from pathlib import Path
@@ -96,11 +102,21 @@ class ScalerChildTests(unittest.TestCase):
         from unittest import mock
 
         from scripts.aws_target import ledger
-        from scripts.aws_target.ledger_test_support import account_fixture_path, install_aws_fixture_settings, numeric_settings
-        from scripts.build_queue.scaler_reading import aws_gate_spending
+        from scripts.aws_target.ledger_test_support import (
+            account_fixture_path, install_aws_fixture_settings, instant, numeric_settings,
+        )
         from scripts.lint.memory_test_support import config_environment
 
-        now = 1768471200
+        midnight = instant('2026-01-16T00:00:00+00:00')
+        now = midnight - 1
+        timers: list[threading.Timer] = []
+        real_timer = threading.Timer
+
+        def track_timer(seconds: float, expire: Callable[[], None]) -> threading.Timer:
+            timer = real_timer(seconds, expire)
+            timers.append(timer)
+            return timer
+
         with TemporaryDirectory() as directory:
             root = Path(directory)
             settings = root / 'aws_target.conf'
@@ -112,21 +128,125 @@ class ScalerChildTests(unittest.TestCase):
             book = ledger.CostLedger(root / 'aws')
             book.record_inventory(ledger.ResourceInventory(now - 3600, (), 'fixture', builder_removed=True))
             book.observe(ledger.InstanceObservation(now - 3600, 'terminated', 'fixture'))
-            with mock.patch.dict(os.environ, {
-                    **config_environment(root), 'HOME': str(root), 'BUILD_TARGETS_STATE_DIR': str(root)}):
-                child = ScalerChild(__name__, answer_limit=lambda: ANSWER_LIMIT_SECONDS)
+            child = ScalerChild(__name__, answer_limit=lambda: ANSWER_LIMIT_SECONDS)
+            awake, sending, release = threading.Event(), threading.Event(), threading.Event()
+            sends: list[tuple[ledger.LimitEvent, bool, bool, bool, str]] = []
+            senders: list[threading.Thread] = []
+
+            def sender(*, target: Callable[[Path, float, Callable[[ledger.LimitEvent], bool]], None],
+                       args: tuple[Path, float, Callable[[ledger.LimitEvent], bool]],
+                       name: str, daemon: bool) -> threading.Thread:
+                worker = threading.Thread(target=target, args=args, name=name, daemon=daemon)
+                senders.append(worker)
+                return worker
+
+            def notify(event: ledger.LimitEvent) -> bool:
+                sends.append((event, timers[-1].finished.is_set(), child.spending_child.lock.locked(),
+                              awake.is_set(), threading.current_thread().name))
+                sending.set()
+                return release.wait(timeout=20)
+
+            with (mock.patch.dict(os.environ, {
+                    **config_environment(root), 'HOME': str(root), 'BUILD_TARGETS_STATE_DIR': str(root)}),
+                  mock.patch.object(time, 'time', return_value=midnight),
+                  mock.patch.object(threading, 'Timer', side_effect=track_timer),
+                  mock.patch.object(ledger, 'Thread', side_effect=sender),
+                  ThreadPoolExecutor(max_workers=1) as reloader,
+                  mock.patch.object(ledger, 'send_limit_event', side_effect=notify)):
                 try:
-                    expected = aws_gate_spending((), now)
-                    self.assertEqual(expected, placement.AllowedHost())
-                    self.assertEqual(child.spending((), now, lambda: None).result(timeout=10), expected)
+                    self.assertEqual(child.spending((), now, lambda: None).result(timeout=10), placement.AllowedHost())
                     with book.transaction() as state:
-                        state.gate_reservations.append(ledger.GateReservation('open', now, now + 3600,
+                        state.gate_reservations.append(ledger.GateReservation('open', now - 3600, now + 3600,
                             Decimal(2), Decimal(0), instance_type='c7a.4xlarge'))
-                    expected = aws_gate_spending((), now)
-                    self.assertEqual(expected, placement.TemporaryExclusion('daily_limit'))
-                    self.assertEqual(child.spending((), now, lambda: None).result(timeout=10), expected)
+                    answer = child.spending((), now, awake.set)
+                    self.assertTrue(sending.wait(timeout=10))
+                    self.assertTrue(answer.done())
+                    self.assertEqual(answer.result(), placement.TemporaryExclusion('daily_limit'))
+                    event, = book.read_snapshot().events
+                    self.assertIs(event.delivery, ledger.DeliveryState.PENDING)
+                    with book.transaction() as state:
+                        state.gate_reservations.clear()
+                    self.assertEqual(child.spending((), now, lambda: None).result(timeout=10), placement.AllowedHost())
+                    reloader.submit(child.close).result(timeout=5)
                 finally:
+                    release.set()
                     child.close()
+                    for worker in senders:
+                        worker.join(timeout=5)
+                        self.assertFalse(worker.is_alive())
+
+            (notice, deadline_cancelled, child_lock_held, woke_before_send, thread_name), = sends
+            self.assertEqual((notice.event_id, notice.at), ('daily:2026-01-15', now))
+            self.assertTrue(deadline_cancelled)
+            self.assertFalse(child_lock_held)
+            self.assertTrue(woke_before_send)
+            self.assertEqual(thread_name, 'aws-limit-notices')
+            event, = book.read_snapshot().events
+            self.assertEqual(event.event_id, notice.event_id)
+            self.assertIs(event.delivery, ledger.DeliveryState.DELIVERED)
+
+    def test_queue_spending_holds_both_locks_while_a_peer_waits_to_publish_spot_prices(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        import os
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest import mock
+
+        from scripts.aws_target import ledger
+        from scripts.aws_target.ledger_test_support import account_fixture_path, install_aws_fixture_settings
+        from scripts.build_queue.scaler_reading import aws_gate_spending
+        from scripts.lib.file_lock import LockAvailability, probe_existing_exclusive
+        from scripts.lint.memory_test_support import config_environment
+
+        now = 1768471200
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            settings = root / 'aws_target.conf'
+            install_aws_fixture_settings(root)
+            account = account_fixture_path(root)
+            account.parent.mkdir(parents=True)
+            _ = account.write_bytes(settings.read_bytes())
+            source = ledger.CostLedger(root / 'source')
+            source.record_inventory(ledger.ResourceInventory(now, (), 'fixture', builder_removed=True))
+            source.observe(ledger.InstanceObservation(now, 'terminated', 'fixture'))
+            aws = root / 'aws'
+            reader = ledger.GateSpendingReader(aws)
+            read = reader.read_snapshot
+            check = reader.gate_booking_refusal
+            release_writer, checked_locks, published = threading.Event(), threading.Event(), threading.Event()
+            locks = (aws / 'cost-ledger.lock', aws / ledger.LAUNCH_JOURNAL_LOCK)
+            held = (LockAvailability.HELD, LockAvailability.HELD)
+
+            def write_spot() -> tuple[LockAvailability, ...]:
+                self.assertTrue(release_writer.wait(timeout=5))
+                available = tuple(probe_existing_exclusive(path) for path in locks)
+                checked_locks.set()
+                ledger.publish_spot_snapshot(aws, '{}\n')
+                published.set()
+                return available
+
+            def read_with_peer() -> ledger.GateSpendingSnapshot:
+                snapshot = read()
+                release_writer.set()
+                self.assertTrue(checked_locks.wait(timeout=5))
+                return snapshot
+
+            def check_with_peer(snapshot: ledger.GateSpendingSnapshot, settings_path: Path,
+                                request: ledger.GateReservation, *, ledger_locked: bool = False) -> str:
+                self.assertEqual(tuple(probe_existing_exclusive(path) for path in locks), held)
+                self.assertFalse(published.is_set())
+                return check(snapshot, settings_path, request, ledger_locked=ledger_locked)
+
+            with mock.patch.dict(os.environ, {**config_environment(root), 'HOME': str(root)}):
+                source.stage_gate_start(aws, settings, now)
+                ledger.publish_spot_snapshot(aws, '{}')
+                with (mock.patch.object(reader, 'read_snapshot', read_with_peer),
+                      mock.patch.object(reader, 'gate_booking_refusal', check_with_peer),
+                      ThreadPoolExecutor(max_workers=1) as executor):
+                    peer = executor.submit(write_spot)
+                    self.assertEqual(aws_gate_spending((), now, spending_reader=reader), placement.AllowedHost())
+                    self.assertEqual(peer.result(timeout=5), held)
+                self.assertEqual((aws / 'spot-prices.json').read_text(), '{}\n')
 
     def test_a_cost_file_change_during_the_check_gives_no_answer_and_keeps_the_limit(self) -> None:
         import os
@@ -159,18 +279,20 @@ class ScalerChildTests(unittest.TestCase):
             writes: list[int] = []
 
             def write_during_check(self: ledger.GateSpendingReader, snapshot: ledger.GateSpendingSnapshot,
-                                   settings_path: Path, request: ledger.GateReservation) -> str:
-                # Another process appends a launch row while this check runs.
+                                   settings_path: Path, request: ledger.GateReservation, *,
+                                   ledger_locked: bool = False) -> str:
+                # Append a launch row without the journal lock to exercise the version guard.
                 store.append_line(book.launch_history_path, {'time': now, 'attempt': f'other-{len(writes)}'})
                 writes.append(now)
-                return check(self, snapshot, settings_path, request)
+                return check(self, snapshot, settings_path, request, ledger_locked=ledger_locked)
 
             with mock.patch.dict(os.environ, {
                     **config_environment(root), 'HOME': str(root), 'BUILD_TARGETS_STATE_DIR': str(root)}):
                 with mock.patch.object(ledger.GateSpendingReader, 'gate_booking_refusal', write_during_check):
                     for _ in range(3):
                         self.assertEqual(aws_gate_spending((), now, spending_reader=reader), changed)
-                self.assertEqual(len(writes), 3)
+                    self.assertEqual(aws_gate_spending((), now), changed)
+                self.assertEqual(len(writes), 4)
                 self.assertEqual(aws_gate_spending((), now, spending_reader=reader), placement.AllowedHost())
                 with book.transaction() as state:
                     state.gate_reservations.append(ledger.GateReservation('open', now, now + 3600,

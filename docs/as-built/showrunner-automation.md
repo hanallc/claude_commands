@@ -308,6 +308,9 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
   Completion and delivery compare the current tip, pid, and process start under `checkpoint_gate.record_lock`.
   A replaced runner cannot publish a result or deliver a notice.
   Red results reach the unit and showrunner; green results reach the showrunner.
+  A gate blocked by a placement fault ran no tests.
+  `bump_gate.py --record <step record> --retry-placement` starts it once more in a new `builds.slice` scope.
+  The command refuses any other result, and a second placement fault.
   Delivery resolves current sessions from the recorded fixed owner and unit ids.
   Each successful recipient is saved, and a failed send gets one retry.
   `MERGE_CHECKPOINT_SEND` selects the sender for tests.
@@ -348,14 +351,26 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
   3. *conflicts*: `merge-tree --write-tree --name-only` exit 1 is held, asking the unit to merge the merge branch and send a new hash.
   4. *other units*: overlap of this change's paths with each other unit's branch diff and its worktree's `status --short`, printed as data, never a stop.
   5. *merge*: `<scratch>/merge_<short>.msg` (subject `Merge <unit> phase <N>[ shrink] (<short>) into <merge branch>`, body `--delivers` or `Phase plan shrink.`, then trailers), `merge --no-ff -q -F`.
-  6. *test*: `prepare_checkpoint` merges `origin/main` before test selection.
-     For a docs-only checkpoint, the merge skips the tests and reports the number of changed paths.
-     Git compares the exact checkpoint to its merge base with the destination before the checkpoint merge.
-     The docs-only rule requires every changed path to be a Markdown file under `docs/plans/` or `docs/as-built/`.
-     Git checks both paths in a rename. A batch skips tests when every checkpoint meets this rule.
-     Main changes that join the merge do not affect this decision. The push and promotion checks still apply.
+  6. *test*: The merge classifies each checkpoint before it checks for the gate executable.
+     Git compares the checkpoint with its merge base with the destination.
+     Each changed path must be a regular Markdown file under `docs/` or a `README.md`.
+     No `*test*.py` file in the checkpoint or destination can name the path.
+     Git checks both paths in a rename.
+     Child hand-off checkpoints use the same rule. Shrink and as-built checkpoints never run tests (nate: "i do not need test runs for document merges ever").
+     A docs-only row skips all checks in the merge test step.
+     In a mixed batch, only rows that require tests select gate checks.
+     If all rows are docs-only, the merge reports the number of changed Markdown files.
+     The full gate includes the role terms audit and the model name scan.
+     Main changes do not affect gate selection.
      When tests run, the merge selects every changed path from before the checkpoint merge through the prepared tip.
-     Packages run through `verify.sh test`, and changed examples run through `verify.sh example`.
+     Packages that can use the same Cargo workspace root share one Verify step list and one queue place.
+     For example, the gate runs `verify.sh test alpha + test beta` from their workspace root.
+     Verify logs each package's exit status. The gate uses that status to name the failed package.
+     A package with its own Cargo configuration below the workspace root runs from its package folder.
+     A standalone package runs from its package folder. A separate workspace gets its own Verify call.
+     A bump gate uses the same joined command to prepare admission and run the first group from the checkout root.
+     When the first group needs another folder, Verify requests admission from that folder.
+     Changed examples run through `verify.sh example`.
      Then each configured Merge tests command runs without a shell.
      Gate commands run through `copies.py run --repo <checkout> --commit <tested tip> -- <command>`.
      The gate uses the copy path for `--checkout` and the normal target selection.
@@ -375,7 +390,8 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      A remaining `$VAR` or an unavailable executable refuses the command by name.
      Output enters `<scratch>/merge_<short>_test.log` with `<name>_EXIT=<rc>` lines.
      A command that cannot start has exit 127.
-     A shrink runs no tests.
+     A shrink or as-built runs no tests.
+     If the gate executable is missing, the batch records a test failure for each row.
   7. *red*: run each failed command once alone.
      A gate rerun uses `copies.py run` with the same commit.
      If every nextest `FAIL` row names a Known flaky test, run only those tests again.
@@ -423,18 +439,15 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      Before it moves the checkout that the running code imports from, `code_pin.pin_before_move` pins later `scripts` imports to that checkout's start commit.
      So a step after the promotion never imports a new module beside old modules in memory. A checkout with local changes under `scripts` is not pinned.
      It pushes main only when main holds no foreign commits outside origin main and the production merge branch.
-     Mac promotion calls `pull_mac_checkout(mac, source)` with the first Promote checkout as source.
-     The Mac pulls through [`main_publish.mac_pull_command`](repair-rounds.md#mac-pulls-and-visible-change-ownership).
-     It reads the printed `rc=` line and uses `mac_pull_tries` and `mac_pull_retry_seconds` from `config/merge_checkpoint.conf`.
-     An unreachable Mac queues its target and source through `main_publish` and permits the merge to finish.
-     An answering Mac whose pull fails still fails promotion.
+     A merge does nothing for the Mac (nate, Dec 11). The Mac's own 15 minute `claude-sync` job (nixos `modules/common/claude-sync.nix`) pulls main from GitHub.
+     A `mac` entry in the Promote line is read and ignored.
   10. Record the code checkpoint's review ledger row and production log line.
      The merge command passes the checkpoint commit as the required `--checkpoint` argument to `review_regime.py add`.
      It also passes the configured plan, unit, phase, merge time, review numbers, and any exclusion.
      The review ledger matches rows by unit, plan, phase and checkpoint.
      The LOG line identifies the checkpoint, merge, tests, push, and promotion.
      An existing matching log line skips the write.
-- **Merge report.** Step 9 prints `into: <path> (<branch>) — <why>; unblocks: <what>` as it reaches each place: the merge-branch checkout (`the merge branch collects every unit's checkpoints`; unblocks `<gate id>: <Waiting cell>` for each Gates row whose **Waits on** is `<unit> phase <N>`, else `no gate`), then each Promote checkout and the Mac (`sessions on <machine> run the installed commands from it`; unblocks `the live gate of <unit> phase <N>`). Only a code checkpoint's first merge names a gate.
+- **Merge report.** Step 9 prints `into: <path> (<branch>) — <why>; unblocks: <what>` as it reaches each place: the merge-branch checkout (`the merge branch collects every unit's checkpoints`; unblocks `<gate id>: <Waiting cell>` for each Gates row whose **Waits on** is `<unit> phase <N>`, else `no gate`), then each Promote checkout (`sessions on <machine> run the installed commands from it`; unblocks `the live gate of <unit> phase <N>`). Only a code checkpoint's first merge names a gate.
 - **Rerun.** A published checkpoint resumes its completion steps.
   A published handoff retries the showrunner fast-forward even when the production has no promotion target.
   The gate can resume an unpublished push only when its exact tip has a matching green record.
@@ -569,6 +582,9 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
   Writers take the directory lock before the image reference lock.
   Image rendering and Git commits run outside the image reference lock.
   Unknown image ids produce refusals and never produce empty image cells.
+  A readiness scan reports a refused image of a checkpoint only the first time; later scans do not report it again.
+  The merge stays unfinished, so a later scan writes the row when the image is back.
+  A commit trailer cannot change. When a line's image is gone and its merge's entry row has a picture that a merge tool put there, the line fills the entry with that picture. The merge then finishes, and no later scan reads the gone image.
   `list-ready` and `live` report imageless visible lines and add no rows, including for historical commits.
   Register an image with `change_review.py image --image <png>` or `--output <text file>`.
   Then pass the returned id with `--image`.
@@ -1010,6 +1026,9 @@ Other state changes receive one refusal line.
 3. Mark its answer read with `investigation.py read --id I<n>`.
 4. List waiting investigations with `investigation.py list`.
 5. Include read investigations with `investigation.py list --all`.
+6. Remove an entry from Review with `investigation.py remove --id I<n>`. Use `--owner <staff ID>` for an entry that a descendant owns.
+
+The remove command keeps the native record as List evidence. It refuses a missing entry or an entry outside the caller's staff chain.
 
 Answer and read commands accept `--owner <staff id>` to select another owner's record.
 The native answer command accepts an initial investigation answer without a Review exchange.
@@ -1043,6 +1062,12 @@ New answers mark the navigation entry until the user visits the page.
   `OUTSTANDING` is `<SHOWRUNNER_STATE_DIR>/outstanding/<showrunner staff id>.json`.
   A missing `open_for_user` key preserves the existing items.
   A new question requires its full text.
+  When a title occurs more than once, the command uses its first entry.
+  For an open question or a reminder, the command keeps the stored fields.
+  A rewrite needs a title free of conflicts with open items, sibling entries, and other rewrites in the submission.
+  The title check includes the legacy questions that the list writer keeps.
+  A submitted question without a live record needs review, even if its title and body match a legacy entry.
+  The command ignores outer whitespace when it checks for title conflicts in rewrites and resends.
   The `questions` command uses the same fast check and model review as `ask`.
 
 - `ask --ask "<one line>" [--context "<why now>"] [--item "<entry>" ...] [--recommend "<choice and why>"] [--choice "<answer>" ...] [--unit <unit>]` files a reviewed question without a reply to the user.
@@ -1054,14 +1079,41 @@ New answers mark the navigation entry until the user visits the page.
   This applies to drafts with or without parts and to results that hold the draft.
   A change to the draft, including spaces between parts, requires a new draft verdict.
   The cache reuses independent verdicts for unchanged parts with the same rules, date, and time zone.
-  The check keeps each passed sentence. A later draft fails only on a new or changed sentence, or on one that failed before.
-  A sentence that a model pass did not name stays passed, so a fault that the pass missed in it is not named later.
-  This is the accepted cost of a check that ends (morty, Dec 3).
+  The check keeps passed sentences across edits.
+  After a refusal, the check can keep earlier findings that still match sentences that need review.
+  The rewrite request includes those findings. An accepted draft clears the findings for later drafts.
   On each save, the cache removes verdicts more than seven days old and verdicts without a valid save time.
   It removes the record of a draft inactive for seven days.
   If a cache lock stays busy until the deadline, the filing command holds the draft.
   The review allows at most three questions for missing facts across all verdicts.
   The filing command returns the failed rules and quotes to the writer. The hold keeps the draft.
+  A filing with a stable key can receive one model refusal. Fixed rules apply on every retry.
+  List fields and efficiency candidates show the original refusal.
+  For other drafts, the check can ask for one rewrite after a code or model rule fails.
+  The rewrite keeps the `ask` title and the proposal file stem exact.
+  A finding in one of those fields gives the original refusal without a rewrite.
+  The check runs the code rules again. It sends the original draft and the entire rewrite to the model.
+  The model must confirm that the rewrite preserves every fact, number, name, and choice in a valid verdict.
+  The rewrite and its check must preserve quoted words exactly.
+  If the rewrite passes, the refusal shows it and asks the writer to send it again only if it is clear and accurate.
+  The registration command prints the rewrite verbatim after its report line.
+  The writer can also send their own corrected text.
+  The cache accepts the checked rewrite for the request without a model call on the same local date.
+  A rewrite with a revised `questions` title uses the key for that title.
+  The filing command prepares the rewrite with the same field rules it uses for submitted drafts.
+  Image answers trim outer whitespace. The file checker converts line endings to LF.
+  If the command cannot file the prepared fields, it shows the original refusal.
+  The approval key uses the exact title. It converts CRLF to LF and removes outer whitespace from the full draft.
+  The file checker distinguishes opening prose from an indented code block.
+  If a lock or write fails during cleanup, the check reports the error and accepts the approved draft.
+  An edit to the rewrite follows the normal check.
+  If the rewrite fails or its model is unavailable, the refusal shows the original findings.
+  The command saves an answer to Nate's question on the first call.
+  If the review confirms that a rewrite keeps the original facts, the command saves the rewrite.
+  If the first review fails without rule findings, the command saves the original answer.
+  The command also saves the original answer if the rewrite check fails, times out, or returns an invalid verdict.
+  If the initial model check is unavailable, filing records that result. A cached verdict for an unchanged part can still hold the draft.
+  Mark read checks the words for a question under the List write lock. That check uses only the fast rules.
   A quote that differs from the draft keeps the draft on hold.
   A quote can join lines from several parts with `; ` or a line break. Each piece must be in the draft.
   If the model is unavailable, `ask` records the reason.
@@ -1190,6 +1242,22 @@ Pane labels do not identify a consultation.
   Copied `STAFF_ID`, timer targets, folders, and names do not select a row.
   Quota and notifier refresh paths keep their own behavior.
 
+- **Codex status line.** `scripts/statusline/codex_footer.py` serves the footer through an MCP resource.
+  Set `features.tui_extensions_statusline` and select `local-statusline` and `statusline` in `tui.status_line_provider`.
+  The provider uses the displayed thread ID, folder, model, effort, context use, and quota from Codex.
+  It gets the account label from the local Codex home and account notes.
+  Both footers use the same local row reader and `statusline.jq` formatter.
+  The Codex provider shares one local staff snapshot and reads local action and rebuild records without locks or writes.
+  On natedev, `mcp_servers.local-statusline` looks for the provider in `~/.claude` first and uses the rollout worktree if necessary.
+  The registration uses `/run/current-system/sw/bin/python3 -I -B -S` to skip startup hooks and bytecode writes.
+  The launcher puts the selected checkout first on `sys.path` and uses its module as the entry point.
+  It passes `-c 'import runpy, sys; sys.path.insert(0, sys.argv[1]); runpy.run_module("scripts.statusline.codex_footer", run_name="__main__", alter_sys=True)'` and the selected checkout path.
+  Merge the provider to main, then check the footer in a fresh Codex session.
+  After the check passes, remove the worktree fallback from `~/.codex/config.toml` and `~/.chatgpt-app/codex/config.toml`.
+  Codex draws its own shortcut hints and limits the space for status rows.
+  Codex 0.174.0 shows one status row in inline mode when the shortcut hints are visible.
+  Fullscreen mode can show three status rows with the shortcut hints.
+
 - **Review row.** The status line `Review:` row shows only the session's adhoc review items (List 1096, nate 2026-12-01).
   It shows no production counts in any role, and the status line does not run `counts_row.py`.
 
@@ -1309,7 +1377,7 @@ An unstaffed session requires an explicit native id and an explicit unit name.
     A missing pane launch record does not make a resolved staff worker unknown.
     `scripts/message/morty_identity.py` supplies the native ID on the producer staff row named `morty`.
     `CodexProcessThreads` reads it one time for each report. A process with that ID produces no anomaly.
-    `unit_phases.send_anomalies` sends all lines once to `unit_anomalies_to` from `config/production.conf` (`sdlc`).
+    `unit_phases.send_anomalies` sends all lines once to the holder of the duty in `unit_anomalies_to`.
     The same text to the same recipient sends once inside `units_anomaly_repeat_minutes`.
     A failed send adds one anomaly line and preserves the table and exit code.
   - **Pause and exit:** `agents pause <unit> --why "<why>"` records `paused: {since, by, why}` and stops the workers.
@@ -1387,6 +1455,9 @@ An unstaffed session requires an explicit native id and an explicit unit name.
     `SentCommit` retains the checkpoint's `timestamp_epoch`, or `CheckpointTimeUnrecorded` when the event has no time.
     A checkpoint outside the line uses `Checkpoint <9 hash characters> at <time>; not in <production>'s merge line`.
     Without a production name, the text ends with `not in the merge line`.
+    Each local checkpoint file with a report time supplies one row for its unit and phase.
+    The row shows the checkpoint hash, checkpoint time, and report time.
+    The board reads the files without changing them.
     A finished phase counts as merged through checkpoint ancestry, a successful result for its unit and phase, or a matching merge subject.
     A finished phase also counts as merged when main has a non-merge commit with the same author time and subject as its checkpoint.
     The board reads main's non-merge commits once per render and caches each unresolved checkpoint's identity check.
@@ -1511,6 +1582,101 @@ A unit uses its Unit value or its current session name.
 `named_unit` (`scratch-test`, `eta-request`) refuses a retired unit as `unknown unit <name>`.
 
 ### Status and stall watch
+
+A checkpoint command writes the run history event first.
+On natedev it then saves one local JSON file per unit ID, phase, and commit in the stall-watch state directory.
+The command reads the unit ID and checkout path from local run data.
+It writes one diagnostic on stderr if the file write fails.
+A failed file write leaves the history event in place and the checkpoint command succeeds.
+When an older event lacks a repository path, the recorder and seed check the saved worktrees for the commit.
+They record the repository that contains the commit.
+On natedev, `void-checkpoint` restores the latest valid event for the same unit, phase, and commit.
+It excludes events at or before the latest phase drop.
+It removes the file when no valid event remains.
+If the earlier history is unreadable, it removes the voided file and prints a diagnostic.
+Run the seed command after the history becomes readable to restore proven checkpoints.
+`drop-phase` removes local checkpoint files for the phase that are no newer than the drop.
+
+Showrunner registration can install stall-watch on natedev and the Mac.
+Only natedev runs the checkpoint check, using its local files and merge line.
+The checkpoint watcher is off on the Mac.
+Mac checkpoint commands write the history event and skip the local checkpoint file.
+Mac checkpoints get no stranded notice.
+The natedev board can show Mac checkpoint history through its usual sources.
+It shows no Mac report time from the checkpoint watcher.
+The child process starts after pane alerts and RCA reminders.
+It has a separate deadline that leaves time before the notifier watchdog.
+It limits the time for each repository check and resumes after the last attempt on the next tick.
+A checkpoint must exceed `stall_minutes` at two consecutive ticks before it needs a fetch.
+The watcher follows the local move journal to resolve the repository path.
+The watcher checks the merge line before it fetches.
+It skips the checkpoint check if it cannot read the merge line.
+It fetches `origin/main` once per repository for eligible checkpoints outside the merge line.
+It removes a file when its commit is on `origin/main`.
+A reported file can close when the local tracking ref shows its commit on `origin/main`.
+A reported file does not cause a fetch.
+Main ancestry proves closure without a queue ancestry check.
+
+The watcher reads the merge line and active bump claims before it fetches main.
+For a direct land, the watcher reads the repository from the land process's open merge lock.
+The watcher defers checkpoint notices and closures for that repository during the land.
+If the watcher cannot identify the land repository, it prints a diagnostic and defers all checkpoint decisions for that tick.
+The watcher checks exact hashes before it opens destination documents.
+The destination identifies the repository for each merge row.
+The watcher can check ancestry in the destination checkout when the checkpoint repository lacks a tip.
+Each malformed row keeps its error and readable hashes.
+The watcher tries each destination checkout lookup once per tick.
+When a row has no verified repository scope, the tick sends no notices and closes no files.
+An unreadable batch for a known repository defers its notices.
+A failed file, Git, or queue read defers checks that need that evidence.
+An unreadable checkpoint file does not stop checks for other files.
+
+A checkpoint outside main and the merge line can get one notice.
+The watcher groups checkpoints by their unit's current showrunner.
+For a retired unit or a unit without a showrunner, it sends the notice to each showrunner that matches the repository.
+If the watcher finds no match, it prints a diagnostic.
+The board lists overdue local checkpoints without a unit showrunner when the merge line does not carry them.
+It verifies the repository and commit before it shows a pending report.
+It uses the local `origin/main` to hide pending reports for merged commits.
+It uses the Send check timeout for Git reads.
+It names the repository if a Git read times out.
+It shows recorded report times without a fetch.
+It sends one group per showrunner per tick.
+The watcher rotates the first showrunner and bounds each attempt with the configured Send timeout.
+The existing `director_batch_bytes` limit sets the message size.
+When the full list exceeds the limit, the message names the first checkpoint and counts the rest.
+If the limit cannot fit the full hash, the message uses a short hash or the checkpoint count.
+The watcher saves the report time after Send confirms delivery or durable handoff for each owner with a route.
+When the watcher saves the report time, it prints one diagnostic for the owners without a route.
+After a timeout or an unconfirmed result, the next tick checks main and the merge line before retrying.
+The Send key uses the sorted checkpoint file names.
+For a shared checkpoint, the key also uses the recipient's staff ID.
+A retry of the same group uses the same key and can recover durable acceptance.
+
+Run the seed command on natedev to recover files from its local histories.
+
+```sh
+~/.claude/scripts/lib/py ~/.claude/scripts/production/stranded_checkpoints.py seed
+```
+
+The command reads local run histories to find repositories.
+It uses local Git refs for each check and leaves all refs intact.
+It skips a repository if it cannot resolve the local `origin/main` commit.
+It uses the Send check timeout for Git commands.
+The seed selects the newest checkpoint for each unit and phase.
+It creates a missing file only if that commit is the checked-out branch head and is outside `origin/main`.
+The seed checks the verified unit worktree and registered phase worktrees of active units on natedev.
+It reads the histories again outside the checkpoint lock after it creates files.
+It removes files it created for events that the history no longer permits.
+It locks each file operation separately.
+It preserves existing files and their report times.
+It prints one count for checkpoints with missing or removed worktrees.
+It prints the number of files it creates.
+Read errors make the command exit with status 1.
+The watcher closes the files when their commits reach main.
+
+Add `--dry-run` to list the missing files without creating them.
+Each row gives the unit ID, phase, full commit hash, and branch name in tab-separated fields.
 
 The stall watch reads each live showrunner pane from the shared pane scan, including panes for wrapped productions.
 It checks the screen for a permission prompt and uses the same notice delay and phone alert grace as for a unit.

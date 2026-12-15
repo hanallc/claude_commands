@@ -1,6 +1,7 @@
 """Test the sender command and its refusal without live delivery."""
 from __future__ import annotations
 
+import inspect
 import os
 from pathlib import Path
 import subprocess
@@ -64,7 +65,7 @@ class SenderRequest(unittest.TestCase):
     def test_sender(self):
         if mode == "fake":
             with mock.patch.object(session_send, "SEND_SCRIPT", fake):
-                result = subprocess.run(session_send.session_send_argv("fixture"),
+                result = subprocess.run(session_send.session_send_argv("fixture", urgent=False),
                                         capture_output=True, text=True, check=True)
             self.assertEqual(result.stdout, "fake sender ran\n")
             self.assertFalse(marker.exists())
@@ -109,7 +110,7 @@ class SenderRequest(unittest.TestCase):
                 subprocess.run([sys.executable, str(real), "--help"], check=True)
             refused = marker.read_text()
             with mock.patch.object(session_send, "SEND_SCRIPT", fake):
-                result = subprocess.run(session_send.session_send_argv("fixture"),
+                result = subprocess.run(session_send.session_send_argv("fixture", urgent=False),
                                         capture_output=True, text=True, check=True)
             self.assertEqual(result.stdout, "fake sender ran\n")
             self.assertEqual(marker.read_text(), refused)
@@ -194,17 +195,44 @@ class SessionSendTests(unittest.TestCase):
         arguments = ("retire", "--to", "session:fixture", "--key", "fixture key")
         for sender in (session_send.SEND_SCRIPT, Path("/fixture/sender.py")):
             with self.subTest(sender=sender):
-                self.assertEqual(session_send.send_argv(*arguments, send_script=sender),
+                self.assertEqual(session_send.send_argv(*arguments, send_script=sender, urgent=False),
                                  [sys.executable, str(sender), *arguments])
-        self.assertEqual(session_send.send_argv(*arguments),
+        self.assertEqual(session_send.send_argv(*arguments, urgent=False),
                          [sys.executable, str(session_send.SEND_SCRIPT), *arguments])
-        self.assertEqual(session_send.send_argv(*arguments, python_interpreter=session_send.PYTHON_LAUNCHER),
+        self.assertEqual(session_send.send_argv(*arguments, python_interpreter=session_send.PYTHON_LAUNCHER, urgent=False),
                          [str(session_send.PYTHON_LAUNCHER), str(session_send.SEND_SCRIPT), *arguments])
+
+    def test_senders_require_explicit_urgency(self) -> None:
+        for sender, arguments in ((session_send.send_argv, ()), (session_send.session_send_argv, ("fixture",))):
+            with self.subTest(sender=sender), self.assertRaisesRegex(TypeError, "urgent"):
+                _ = inspect.signature(sender).bind(*arguments)
+
+    def test_urgent_command_adds_the_session_send_flag(self) -> None:
+        routine = session_send.send_argv("--to", "session:fixture", "--text", "Deliver now.", urgent=False)
+        urgent = session_send.send_argv("--to", "session:fixture", "--text", "Deliver now.", urgent=True)
+        self.assertEqual(urgent, [*routine, "--urgent"])
+
+    def test_shell_command_requires_urgency_and_passes_the_sender_arguments(self) -> None:
+        arguments = ["--to", "uds:/fixture/socket", "--text", "Line one.\nLine two."]
+        launcher = str(session_send.PYTHON_LAUNCHER)
+        sender = [launcher, str(session_send.SEND_SCRIPT), *arguments]
+        with mock.patch.object(os, "execv") as exec_sender:
+            with mock.patch.object(sys, "argv", ["session_send", *arguments]):
+                with self.assertRaisesRegex(SystemExit, "usage"):
+                    session_send.main()
+                exec_sender.assert_not_called()
+            with mock.patch.object(sys, "argv", ["session_send", "--routine", *arguments]):
+                session_send.main()
+                exec_sender.assert_called_once_with(launcher, sender)
+            exec_sender.reset_mock()
+            with mock.patch.object(sys, "argv", ["session_send", "--urgent", *arguments]):
+                session_send.main()
+                exec_sender.assert_called_once_with(launcher, [*sender, "--urgent"])
 
     def test_general_command_reads_the_current_sender_at_call_time(self) -> None:
         sender = Path("/fixture/patched-send.py")
         with mock.patch.object(session_send, "SEND_SCRIPT", sender):
-            command = session_send.send_argv("x")
+            command = session_send.send_argv("x", urgent=False)
         self.assertEqual(command, [sys.executable, str(sender), "x"])
 
     def test_command_uses_the_selected_sender_and_timeout(self) -> None:
@@ -215,8 +243,8 @@ class SessionSendTests(unittest.TestCase):
             _ = settings.write_text("# range: 1..\nsweep_sender_timeout_seconds=17\n")
             with (mock.patch.object(session_send, "SEND_SCRIPT", sender),
                   mock.patch.dict(os.environ, {"CONF_DIR": directory})):
-                command = session_send.session_send_argv("natedev", sender="build-admission", lint_settings=conf.read("lint"))
-                default_command = session_send.session_send_argv("natedev")
+                command = session_send.session_send_argv("natedev", sender="build-admission", lint_settings=conf.read("lint"), urgent=False)
+                default_command = session_send.session_send_argv("natedev", urgent=False)
         self.assertEqual(command, [sys.executable, str(sender), "--to", "natedev", "--from", "build-admission", "--timeout", "17"])
         self.assertEqual(default_command, [sys.executable, str(sender), "--to", "natedev", "--from", "disk_floor", "--timeout", "17"])
 

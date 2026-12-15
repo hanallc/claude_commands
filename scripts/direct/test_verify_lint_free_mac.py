@@ -107,7 +107,7 @@ class VerifyLintFreeMacTests(VerifyHoldTools):
         output = self.finish_lint(process)
         self.assertIn("the Mac fix pass did not finish; natedev repairs the tree", output)
         self.assertEqual(self.mac_verbs(), ["mend-check", "mend-fix", "clippy", "clippy"])
-        self.assertEqual(self.local_mend(), [["mend", "--all-targets", "--workspace", "--fix"]])
+        self.assertEqual(self.local_mend(), [["mend", "--all-targets", "--workspace", "--fix", "--fail-on-warn"]])
         local = [row["args"] for row in self.cargo_events()]
         self.assertFalse(any(arguments[:1] == ["clippy"] for arguments in local), local)
 
@@ -138,7 +138,7 @@ class VerifyLintFreeMacTests(VerifyHoldTools):
         output = self.finish_lint(process)
         self.assertIn("the Mac fix pass did not finish; natedev repairs the tree", output)
         self.assertEqual(self.mac_verbs(), ["mend-check", "mend-fix", "clippy", "clippy"])
-        self.assertEqual(self.local_mend(), [["mend", "--all-targets", "--workspace", "--fix"]])
+        self.assertEqual(self.local_mend(), [["mend", "--all-targets", "--workspace", "--fix", "--fail-on-warn"]])
 
     def test_refused_mac_fix_does_not_cache_failed_lint(self) -> None:
         self.set_verb_answer("mend-check", "failed", 1)
@@ -158,7 +158,7 @@ if arguments[:1] == ["mend"]:
         self.assertEqual(process.returncode, 1, output + errors)
         self.assertIn("the Mac fix pass did not finish", output)
         self.assertEqual(self.mac_verbs(), ["mend-check", "mend-fix", "clippy"])
-        self.assertEqual(self.local_mend(), [["mend", "--all-targets", "--workspace", "--fix"]])
+        self.assertEqual(self.local_mend(), [["mend", "--all-targets", "--workspace", "--fix", "--fail-on-warn"]])
         cache = self.board / "verify_cache"
         self.assertTrue(cache.is_dir())
         self.assertEqual(list(cache.glob("*.fail")), [])
@@ -174,7 +174,7 @@ if arguments[:1] == ["mend"]:
         self.assertEqual(self.mac_verbs(), [])
         self.assertEqual(sum(row["args"][:1] == ["clippy"] and "--fix" not in row["args"]
                              for row in self.cargo_events()), 1)
-        self.assertEqual(self.local_mend(), [["mend", "--all-targets", "--workspace", "--fix"]])
+        self.assertEqual(self.local_mend(), [["mend", "--all-targets", "--workspace", "--fix", "--fail-on-warn"]])
 
     def test_mend_installed_during_the_memory_wait_prevents_cache_publication(self) -> None:
         self.environment["TEST_RUNNER_BUSY_UNTIL"] = str(self.runner_state / "mac-free")
@@ -185,7 +185,7 @@ if arguments[:1] == ["mend"]:
 
         _ = self.finish_lint(process)
         self.assertEqual(self.runner_events(), [])
-        self.assertEqual(self.local_mend(), [["mend", "--all-targets", "--workspace", "--fix"]])
+        self.assertEqual(self.local_mend(), [["mend", "--all-targets", "--workspace", "--fix", "--fail-on-warn"]])
         cache = self.board / "verify_cache"
         self.assertTrue(cache.is_dir())
         self.assertEqual(list(cache.glob("*.pass")), [])

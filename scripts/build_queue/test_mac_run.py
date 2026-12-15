@@ -34,7 +34,7 @@ from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import (
     UNREACHABLE_WAIT_FIXTURE, UNREACHABLE_WAIT_FIXTURE_SECONDS, write_config_fixture,
 )
-from scripts.mac_test import claim_state, eligibility, mac_queue_run, mac_test, offload
+from scripts.mac_test import claim_state, eligibility, mac_queue_run, mac_test, offload, run_token
 from scripts.production.gate_routes import SuiteMode
 from scripts.worktree import worktrees
 
@@ -405,6 +405,7 @@ sys.exit(71)
         other.mkdir()
         marker = self.root / "ended"
         owner = self.native_claim(self.repo)
+        identity = claim_state.claim_identity(held.record)
 
         def local_ssh(_settings: eligibility.SshConnectionSettings, host: str,
                       script: str, target: str) -> offload.LeftoverObservation:
@@ -417,6 +418,8 @@ sys.exit(71)
                 + f"kill() {{ [ \"$1\" = 41 ] && touch {shlex.quote(str(marker))}; }}\n"
                 + "sleep() { :; }\n"
             )
+            # The run token marks pid 41, the process that ran in the claim's mirror.
+            script = script.replace(run_token.kill_command(run_token.token(identity)), "kill 41")
             result = subprocess.run(["bash", "-c", fixture + script], check=True, capture_output=True,
                                     text=True, timeout=5)
             return offload.LeftoverObservation(offload.parse_leftover_check(result.stdout), result.stdout)
@@ -464,8 +467,10 @@ sys.exit(71)
                 mock.patch.object(offload, "check_leftovers", return_value=offload.LeftoversEnded()) as check, \
                 redirect_stderr(diagnostic):
             build_targets.cleanup_refused_claims(target, args, session=NoOwningSession())
-        folder = offload.fixed_folder_record(claim_state.ClaimIdentity("second", "wait", "attempt"), "mac", "second")
-        check.assert_called_once_with(config, "second", offload.ALL_MIRRORS, "mac", 1, saved_folder=folder)
+        second_identity = claim_state.ClaimIdentity("second", "wait", "attempt")
+        folder = offload.fixed_folder_record(second_identity, "mac", "second")
+        check.assert_called_once_with(config, "second", offload.ALL_MIRRORS, "mac", 1, saved_folder=folder,
+                                      identity=second_identity)
         self.assertIn(str(lease), diagnostic.getvalue())
         self.assertEqual(first.read_bytes(), before)
         self.assertFalse(second.exists())
@@ -712,9 +717,10 @@ sys.exit(71)
             self.assertEqual({key: value for key, value in after.items() if key not in changed},
                              {key: value for key, value in before.items() if key not in changed})
             build_targets.cleanup_refused_claims(target, args, session=NoOwningSession())
-        folder = offload.fixed_folder_record(claim_state.ClaimIdentity("old", "old-episode", "old-attempt"),
-                                            "mac", path.stem)
-        check.assert_called_once_with(connection, "fixture-mac", offload.ALL_MIRRORS, "mac", 1, saved_folder=folder)
+        old = claim_state.ClaimIdentity("old", "old-episode", "old-attempt")
+        folder = offload.fixed_folder_record(old, "mac", path.stem)
+        check.assert_called_once_with(connection, "fixture-mac", offload.ALL_MIRRORS, "mac", 1, saved_folder=folder,
+                                      identity=old)
         self.assertEqual(claim_state.read_claims(self.paths), ())
 
     def test_legacy_wait_claim_retires_under_the_new_execution_lease(self) -> None:
@@ -1351,13 +1357,15 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
             return [sys.executable, "-c", script, "none", str(completed.path), *command[2:]]
 
         def finish_cleanup(*_args: object,
-                           saved_folder: offload.SavedOffloadFolder | offload.NoFixedOffloadFolder) -> offload.LeftoversEnded:
+                           saved_folder: offload.SavedOffloadFolder | offload.NoFixedOffloadFolder,
+                           identity: claim_state.ClaimIdentity | claim_state.NoClaimIdentity) -> offload.LeftoversEnded:
             retained, = claim_state.read_claims(self.paths)
             self.assertEqual(retained.path, completed.path)
             self.assertTrue(retained.record.get("cleanup_pending"))
-            identity = claim_state.claim_identity(completed.record)
+            expected = claim_state.claim_identity(completed.record)
+            self.assertEqual(identity, expected)
             scope = claim_state.claim_fence_scope_key(completed.path, completed.record)
-            self.assertEqual(saved_folder, offload.fixed_folder_record(identity, "mac", scope))
+            self.assertEqual(saved_folder, offload.fixed_folder_record(expected, "mac", scope))
             return offload.LeftoversEnded()
 
         with (
@@ -1554,7 +1562,7 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
                     self.assertEqual(take.call_count, 2)
                     saved_folder = offload.fixed_folder_record(identity, "mac", "run")
                     check.assert_called_once_with(config, "old-mac", offload.ALL_MIRRORS if legacy else repo,
-                                                  "mac", 1, saved_folder=saved_folder)
+                                                  "mac", 1, saved_folder=saved_folder, identity=identity)
                     release_child.assert_called_once()
                     run.assert_called_once()
 
@@ -1701,7 +1709,8 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
             self.assertIsInstance(result, offload.PassedOnMac)
             self.assertEqual(claim.call_count, 3)
             check.assert_called_once_with(config, config.host, offload.ALL_MIRRORS, "mac", 1,
-                                          saved_folder=offload.NO_FIXED_OFFLOAD_FOLDER)
+                                          saved_folder=offload.NO_FIXED_OFFLOAD_FOLDER,
+                                          identity=claim_state.NO_CLAIM_IDENTITY)
             release.assert_called_once()
             run.assert_called_once()
 

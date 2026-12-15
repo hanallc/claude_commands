@@ -11,6 +11,15 @@ from typing import Literal, cast
 
 from scripts.buildlog import store
 from scripts.lib import git_files
+from scripts.lib.build_folder_names import (
+    BUILD_FOLDER_SIDECAR as BUILD_FOLDER_SIDECAR,
+    CLAIM_LOCKS as CLAIM_LOCKS,
+    UNIT_LOCKS as UNIT_LOCKS,
+    InvalidFolderForm as InvalidFolderForm,
+    build_folder_component as build_folder_component,
+    check_build_folder_component as check_build_folder_component,
+    metadata_folder_name as metadata_folder_name,
+)
 
 GIT_TIMEOUT_S = 5
 MANIFEST_IDENTITY_PREFIX = "manifest-path:"
@@ -146,38 +155,6 @@ def _git_checkout(directory: str) -> git_files.Checkout | None:
         return git_files.locate(Path(directory))
     except git_files.GitFilesError:
         return None
-
-
-BUILD_FOLDER_SIDECAR = re.compile(r"(.+)\.(?:lock|lease\.json(?:\.[0-9a-f]{16}\.tmp)?)")
-UNIT_LOCKS = ".unit-locks"
-CLAIM_LOCKS = ".build-claim-locks"
-
-
-class InvalidFolderForm(ValueError):
-    """A value cannot identify a folder in the build layout."""
-
-
-def metadata_folder_name(name: str) -> str:
-    """Return the folder name for a sidecar, or the unchanged name."""
-    match = BUILD_FOLDER_SIDECAR.fullmatch(name)
-    return match[1] if match else name
-
-
-def check_build_folder_component(name: str) -> None:
-    if name in (".", "..") or "/" in name or "\x00" in name:
-        raise ValueError("a build folder name must be one path component")
-
-
-def build_folder_component(name: str) -> str:
-    if not name:
-        raise InvalidFolderForm("a build folder name must not be empty")
-    if metadata_folder_name(name) != name or name in (UNIT_LOCKS, CLAIM_LOCKS):
-        raise InvalidFolderForm(f"{name!r} is reserved for build folder metadata")
-    try:
-        check_build_folder_component(name)
-    except ValueError as error:
-        raise InvalidFolderForm(str(error)) from error
-    return name
 
 
 def build_repository_name(name: str) -> str:

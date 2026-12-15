@@ -647,7 +647,7 @@ from scripts.message import repeat_guard as g
 def stalled(path, text):
     Path(sys.argv[2]).write_text(str(path) + "\\n" + text)
     threading.Event().wait()
-g.write_text_atomic = stalled
+g.write_locked_atomic = stalled
 print(json.dumps(asdict(g._stored_check(Path(sys.argv[1]), g.Attempt('watchdog','session:morty','Morty: worker stopped','fixture-host',4)))))
 """
         start = time.monotonic()

@@ -172,17 +172,33 @@ class FindingResults:
     def load(self, finding: str, view: str, identity: object,
              available: Callable[[tuple[str, ...]], bool],
              approved: Callable[[Path], bool]) -> StoredFindingProof | UnstoredFact:
-        row = cast(tuple[str, int, str, str, str] | None, self.facts.connection.execute(
-            "SELECT f.input_identity,f.dirty_version,r.result,f.objects,f.approvals FROM refill_findings f "
-            + "JOIN refill_finding_results r ON r.digest=f.result WHERE f.consumer_key=?",
-            (self.key(finding, view),)).fetchone())
-        if row is None or row[0] != input_identity((FINDING_RESULT_VERSION, identity)) or row[1]:
+        return self._load(finding, view, identity, available, approved, "r.result")
+
+    def load_follow_outcome(self, finding: str, identity: object,
+                            available: Callable[[tuple[str, ...]], bool],
+                            approved: Callable[[Path], bool]) -> StoredFindingProof | UnstoredFact:
+        """Read the outcome without sending the source proof to Python."""
+        result = ("CASE json_extract(r.result,'$.tuple[0].type') "
+                  + "WHEN 'scripts.style.style_ledger.DeclarationInPlace' THEN 'in_place' "
+                  + "WHEN 'scripts.style.style_ledger.DeclarationNotRead' THEN 'not_read' "
+                  + "ELSE json_extract(r.result,'$.tuple[0]') END")
+        return self._load(finding, "synced", identity, available, approved, result)
+
+    def _load(self, finding: str, view: str, identity: object,
+              available: Callable[[tuple[str, ...]], bool],
+              approved: Callable[[Path], bool], result: str) -> StoredFindingProof | UnstoredFact:
+        row = cast(tuple[str, str, str] | None, self.facts.connection.execute(
+            f"SELECT {result},f.objects,f.approvals FROM refill_findings f "
+            + "JOIN refill_finding_results r ON r.digest=f.result "
+            + "WHERE f.consumer_key=? AND f.input_identity=? AND f.dirty_version=0",
+            (self.key(finding, view), input_identity((FINDING_RESULT_VERSION, identity)))).fetchone())
+        if row is None:
             return UnstoredFact()
-        objects = tuple(cast(list[str], json.loads(row[3])))
-        approvals = tuple((path, answer) for path, answer in cast(list[tuple[str, bool]], json.loads(row[4])))
+        objects = tuple(cast(list[str], json.loads(row[1])))
+        approvals = tuple((path, answer) for path, answer in cast(list[tuple[str, bool]], json.loads(row[2])))
         if not available(objects) or any(approved(Path(path)) != answer for path, answer in approvals):
             return UnstoredFact()
-        return StoredFindingProof(row[2], objects, approvals)
+        return StoredFindingProof(row[0], objects, approvals)
 
     def store(self, finding: str, view: str, identity: object, result: object,
               versions: tuple[tuple[str, int], ...], edges: tuple[tuple[str, str, str], ...],
@@ -200,13 +216,18 @@ class FindingResults:
                 "SELECT result FROM refill_findings WHERE consumer_key=?", (key,)).fetchone())
             # A proof is stored once by its digest, so a dirty mark or an unchanged recomputation rewrites no proof.
             _ = connection.execute("INSERT OR IGNORE INTO refill_finding_results VALUES (?,?)", (digest, encoded))
-            _ = connection.execute(
-                "INSERT OR REPLACE INTO refill_findings "
-                + "(consumer_key,catalog,finding_id,view,input_identity,dirty_version,result,objects,approvals,"
-                + "crate,old_name,new_name,owner,footprint) VALUES (?,?,?,?,?,0,?,?,?,?,?,?,?,?)",
-                (key, self.facts.catalog, finding, view, input_identity((FINDING_RESULT_VERSION, identity)),
-                 digest, json.dumps(objects), json.dumps(approvals, ensure_ascii=False),
-                 crate, old_name, new_name, owner, json.dumps(footprint, ensure_ascii=False)))
+            row: dict[str, object] = {
+                "consumer_key": key, "catalog": self.facts.catalog, "finding_id": finding, "view": view,
+                "input_identity": input_identity((FINDING_RESULT_VERSION, identity)), "dirty_version": 0,
+                "result": digest, "objects": json.dumps(objects), "approvals": json.dumps(approvals, ensure_ascii=False),
+                "crate": crate, "old_name": old_name, "new_name": new_name, "owner": owner,
+                "footprint": json.dumps(footprint, ensure_ascii=False)}
+            if view == "built":
+                # An update of a built row's dirty_version fires refill_built_endpoint_dirty; a replacement does not.
+                _ = connection.execute(f"INSERT OR REPLACE INTO refill_findings ({','.join(row)}) VALUES "
+                                       + f"({','.join('?' * len(row))})", tuple(row.values()))
+            else:
+                self.facts.replace_row("refill_findings", row)
             if previous is not None and previous[0] != digest:
                 _ = connection.execute(
                     "DELETE FROM refill_finding_results WHERE digest=? "

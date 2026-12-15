@@ -1,6 +1,7 @@
 """The shared owner/Mac staff fixture, source builders and real fake-SSH transport."""
 from __future__ import annotations
 
+import atexit
 import fcntl
 import io
 import json
@@ -33,16 +34,23 @@ from typing import Literal, TextIO, TypedDict, cast, override
 from unittest import mock
 from uuid import NAMESPACE_URL, uuid5
 
+from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.conf_fixture import APPROVED_CLI_CHOICES
+from scripts.lib.test_models_registry import write_registry
 from scripts.accounts import worker_names
 from scripts.production import staff
 from scripts.herdr import pane_launch
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.agents import member_launch, pane_record, remote, staff_record
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
+from scripts.production.development_roles import base_kind, staff_kind
 
 _LOGIN_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
-_FIXTURE_ACCOUNTS = tempfile.TemporaryDirectory(prefix="staff-test-accounts-")
+# A TemporaryDirectory that is collected during a test writes a ResourceWarning into the
+# stderr that the test reads, so the folder is removed at exit instead (List 2840).
+_FIXTURE_ACCOUNTS = Path(tempfile.mkdtemp(prefix="staff-test-accounts-"))
+_ = atexit.register(shutil.rmtree, _FIXTURE_ACCOUNTS, ignore_errors=True)
 _PRIVATE_STAFF_FILE: ContextVar[Path | None] = ContextVar("private_staff_file", default=None)
 
 
@@ -68,7 +76,7 @@ def fixture_account_home(home: Path) -> Path:
     """Keep fixture sessions outside the login user's real account folders."""
     for candidate, login in ((Path(os.path.abspath(home)), _LOGIN_HOME), (home.resolve(), _LOGIN_HOME.resolve())):
         if candidate.parent == login and candidate.name.startswith((".claude", ".codex")):
-            return Path(_FIXTURE_ACCOUNTS.name) / candidate.name
+            return _FIXTURE_ACCOUNTS / candidate.name
     return home
 
 
@@ -197,7 +205,7 @@ def write_staff_launch_accounts(home: Path, *, claude: str = "claude2", codex: s
     """Supply numbered selections for a test with a private home."""
     legacy = worker_names.legacy_accounts_state(home).file
     accounts = worker_names.migrated_accounts_state(home).file
-    groups = accounts.with_name("groups.json")
+    groups = checked_groups_file(accounts.with_name("groups.json"))
     if home.resolve() == _LOGIN_HOME.resolve() or any(
         not path.resolve().is_relative_to(home.resolve()) for path in (legacy, accounts, groups)
     ):
@@ -242,6 +250,12 @@ def production_staff_record() -> Generator[None, None, None]:
 def fixture_runtime_id(label: str) -> str:
     """A fake backend returns one repeatable native id for this fixture label."""
     return str(uuid5(NAMESPACE_URL, "staff-test-backend:" + label))
+
+
+def duty_holder_fixture(duty: staff.Duty, name: str = "duty-holder") -> staff.StaffRow:
+    """Make a duty holder for a private staff snapshot."""
+    return staff.StaffRow(staff.StaffId(fixture_runtime_id(name)), "producer", name, staff.StaffRoot(),
+                          current_session=staff.StaffId(fixture_runtime_id(name + "-session")), duties=(duty,))
 
 
 def build_fixture_sessions(fallback: str) -> dict[str, str]:
@@ -397,7 +411,7 @@ with patch.object(stop_resume, "stop", return_value=stop_resume.Stopped(row.curr
 def fixture_unit_saved_name(row: staff.StaffRow, name: str) -> staff.StaffRow:
     """Seed an old unit name in the private staff file."""
     configured = os.environ.get("STAFF_FILE") or os.environ.get("STAFF_TEST_OWNER_FILE")
-    if row.kind != "unit" or not configured:
+    if base_kind(row.kind) != "unit" or not configured:
         raise AssertionError("A saved unit name requires a private staff fixture.")
     path = Path(configured).resolve()
     temporary_roots = (Path(tempfile.gettempdir()), Path("/tmp"))
@@ -418,7 +432,7 @@ def legacy_producer_fixture(identity: staff.StaffId, profile: str) -> staff.Staf
     record = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
     for row in cast(list[dict[str, object]], record["rows"]):
         if row["id"] == identity:
-            assert row["kind"] == "producer"
+            assert row["kind"] in ("producer", "test_producer")
             if profile:
                 row[staff.LEGACY_PRODUCER_MARK] = profile
             else:
@@ -436,6 +450,7 @@ def fixture_member(kind: staff.Kind, *, name: str,
                    runtime_id: str = "",
                    backend: staff.ClaudeBackend | staff.CodexBackend = CLAUDE_BACKEND) -> staff.StaffRow:
     """Publish the identity returned by the private fixture backend, never live evidence."""
+    kind = staff.admission_kind(kind, name)
     relationship = (parent if isinstance(parent, (staff.ReportsTo, staff.StaffRoot)) else
                     staff.ReportsTo(parent) if parent is not None else staff.StaffRoot())
     parent_id = relationship.id if isinstance(relationship, staff.ReportsTo) else None
@@ -443,17 +458,17 @@ def fixture_member(kind: staff.Kind, *, name: str,
                 if row.name == name and row.parent == relationship]
     identity = runtime_id or (existing[0].current_session if len(existing) == 1 else
                               fixture_runtime_id(f"{kind}:{parent_id or ''}:{name}"))
-    if (kind == "showrunner" and not isinstance(doc, staff.DocUnfilled)
+    if (base_kind(kind) == "showrunner" and not isinstance(doc, staff.DocUnfilled)
             and isinstance(showrunner_log, staff.ShowrunnerLogUnfilled)
             and all(isinstance(row.showrunner_log, staff.ShowrunnerLogUnfilled) for row in existing)):
         showrunner_log = staff.ShowrunnerLog(DEFAULT_SHOWRUNNER_LOG)
-    if kind == "worker":
+    if base_kind(kind) == "worker":
         if parent_id is None:
             raise staff.StaffRefused("a fixture worker requires a parent")
         row = staff.ensure_worker(staff.native_id(identity), name, parent_id)
         fixture_session(identity, backend)
         return staff.by_id(row.id) or row
-    if kind == "unit" and not existing:
+    if base_kind(kind) == "unit" and not existing:
         try:
             staff.validate_unit_name_for_write(name)
         except staff.StaffRefused:
@@ -463,6 +478,29 @@ def fixture_member(kind: staff.Kind, *, name: str,
             return fixture_unit_saved_name(row, name)
     return staff.ensure(kind, name=name, parent=relationship,
                         worktree=worktree, doc=doc, showrunner_log=showrunner_log, runtime_id=identity)
+
+
+def use_test_tree(root: staff.StaffRow) -> staff.StaffRow:
+    """Mark one private fixture tree with test kinds."""
+    path = staff.record_path()
+    if (private := _PRIVATE_STAFF_FILE.get()) is None or path.resolve() != private:
+        raise AssertionError("a test tree must use the private staff fixture")
+    record = staff.initial_snapshot()
+    members = {root.id}
+    row = root
+    while (parent := record.parent_of(row)) is not None:
+        members.add(parent.id)
+        row = parent
+    while descendants := {row.id for row in record.rows if isinstance(row.parent, staff.ReportsTo)
+                          and row.parent.id in members and row.id not in members}:
+        members.update(descendants)
+    changed = replace(record, rows=tuple(
+        replace(row, kind=staff_kind(base_kind(row.kind), test=True)) if row.id in members else row
+        for row in record.rows))
+    write_text_atomic(path, changed.encode())
+    result = changed.by_id(root.id)
+    assert result is not None
+    return result
 
 
 def fixture_worker(name: str, parent: staff.StaffId, *, runtime_id: str = "",
@@ -589,7 +627,7 @@ def private_publication_peer(root: Path) -> Generator[None]:
 
 
 @contextmanager
-def isolated_staff_file(path: Path, environment: dict[str, str]) -> Generator[None]:
+def isolated_staff_file(path: Path, environment: dict[str, str], *, private_model_config: bool = False) -> Generator[None]:
     """Use private staff and registry paths in this process and its fixture children."""
     environment["STAFF_FILE"] = str(path)
     if "XDG_CONFIG_HOME" not in environment or environment["XDG_CONFIG_HOME"] == os.environ.get("XDG_CONFIG_HOME"):
@@ -608,9 +646,15 @@ def isolated_staff_file(path: Path, environment: dict[str, str]) -> Generator[No
     _ = environment.setdefault("SHUTDOWN_STATE_DIR", os.environ.get("SHUTDOWN_STATE_DIR", str(path.parent / "shutdown")))
     with ExitStack() as contexts:
         configured = environment.get("CONF_DIR") or os.environ.get("CONF_DIR")
-        if configured is None:
+        if private_model_config or configured is None:
             configured = contexts.enter_context(tempfile.TemporaryDirectory(prefix="staff-config-", dir="/tmp"))
-            _ = config_environment(Path(configured))
+            folder = Path(configured)
+            if private_model_config:
+                _ = write_registry(folder / "models.conf")
+                _ = (folder / "cli.conf").write_text(APPROVED_CLI_CHOICES, encoding="utf-8")
+                _ = contexts.enter_context(cast(AbstractContextManager[object], mock.patch.dict(
+                    os.environ, {"MODELS_CONFIG_FILE": str(folder / "models.conf")})))
+            _ = config_environment(folder)
         configuration = Path(configured) / "staff.conf"
         if not configuration.exists():
             _ = write_config_fixture(configuration, "producer_workspace=producers\n")
@@ -652,7 +696,7 @@ def isolated_staff_file(path: Path, environment: dict[str, str]) -> Generator[No
 def showrunner_relationship(name: str, parent: str = "") -> staff.StaffRow:
     """Find fixture identities by their short names, then set the desired edge."""
     with staff.operation():
-        rows = {row.name: row for row in staff.initial_snapshot().find(kind="showrunner")}
+        rows = {row.name: row for row in staff.initial_snapshot().rows if base_kind(row.kind) == "showrunner"}
 
         def intended_row(short_name: str) -> staff.StaffRow:
             if short_name not in rows:
@@ -667,7 +711,7 @@ def showrunner_relationship(name: str, parent: str = "") -> staff.StaffRow:
 def recorded_showrunner(name: str, doc: Path, parent: str = "", *,
                         log: Path = DEFAULT_SHOWRUNNER_LOG) -> staff.StaffRow:
     """Record the document that identifies one private production owner."""
-    rows = [row for row in staff.initial_snapshot().find(kind="showrunner") if row.name == name]
+    rows = [row for row in staff.initial_snapshot().find(kind=staff.admission_kind("showrunner", name)) if row.name == name]
     row = rows[0] if rows and not parent else showrunner_relationship(name, parent)
     location = staff.LiveDoc(remote.local_machine(), doc)
     if row.doc != location:
@@ -716,7 +760,7 @@ def unit_membership(showrunner: str, unit: str) -> staff.StaffRow:
     """Add an intended fixture member using its displayed short name."""
     from scripts.production import unit_names
 
-    parents = [row for row in staff.initial_snapshot().find(kind="showrunner") if row.name == showrunner]
+    parents = [row for row in staff.initial_snapshot().find(kind=staff.admission_kind("showrunner", showrunner)) if row.name == showrunner]
     parent = parents[0] if parents else fixture_member("showrunner", name=showrunner)
     return fixture_member("unit", name=unit_names.name(unit), parent=parent.id)
 
@@ -1131,6 +1175,7 @@ class SharedStaffOwner:
 
 
 class StaffTestCase(unittest.TestCase):
+    private_model_config: bool = False
     root: Path = Path()
     staff_file: Path = Path()
     mac_file: Path = Path()
@@ -1188,7 +1233,7 @@ class StaffTestCase(unittest.TestCase):
             "PYTHONDONTWRITEBYTECODE": "1",
         }, clear=True)))
         _ = os.environ.pop("CLAUDE_PYTHON", None)
-        _ = self.enterContext(isolated_staff_file(self.staff_file, {}))
+        _ = self.enterContext(isolated_staff_file(self.staff_file, {}, private_model_config=self.private_model_config))
         _ = self.enterContext(self.machine("natedev"))
         _ = self.enterContext(mock.patch.object(subprocess, "run", owner_ssh_in_process(ssh, subprocess.run)))
 
@@ -1353,7 +1398,7 @@ class StaffTestCase(unittest.TestCase):
                                    expected=row.worktree)
         # Do not import the checkout's real showrunner registry into the fill.
         registry = Path(os.environ["CONF_DIR"]) / "showrunners.conf"
-        _ = write_config_fixture(registry, "always=\n")
+        _ = write_config_fixture(registry, "always=quota-notices\n")
         return doc
 
     def row_production(self) -> RowProductionFixture:
@@ -1434,12 +1479,12 @@ class StaffTestCase(unittest.TestCase):
         record = staff.local_snapshot()
         owner = record.by_current_session(director)
         if owner is None:
-            owner = next(row for row in record.find(kind="unit") if row.name == unit)
+            owner = next(row for row in record.find(kind=staff.admission_kind("unit", unit)) if row.name == unit)
         participants: dict[str, object] = {}
         for passed in passes:
             reference = passed.get("worker_id")
             member = (record.by_id(staff.StaffId(reference)) if isinstance(reference, str) else
-                      next((row for row in record.find(kind="worker", parent=owner.id)
+                      next((row for row in record.children(owner.id, "worker")
                             if row.name == passed.get("worker_name")), None))
             if member is not None and member.parent == staff.ReportsTo(owner.id):
                 participants[str(passed.get("team_slot") or member.id)] = {

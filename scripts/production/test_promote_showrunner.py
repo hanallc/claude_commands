@@ -17,6 +17,7 @@ import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Callable, cast, final, override
@@ -83,6 +84,33 @@ def commit_all(path: Path) -> None:
 
 @final
 class PromoteShowrunnerTests(unittest.TestCase):
+    def test_promotion_retains_a_bound_run_by_staff_kind(self) -> None:
+        from scripts.direct import phase_reservation
+
+        unit = self.staff_unit()
+        record = staff.snapshot()
+        parent = record.parent_of(unit)
+        assert parent is not None
+        run = staff.OpenRun(self.root / "open-run")
+        test = replace(unit, kind="test_unit", run=run, ownership=staff.RecordedOwnership(1, "claude", "natedev"))
+        live = replace(unit, run=run)
+        for member, owner, destination, retained in (
+            (test, replace(parent, kind="test_showrunner"), "child", run),
+            (live, parent, "i1716-child", staff.NoRun()),
+        ):
+            with (self.subTest(kind=member.kind),
+                  mock.patch.object(phase_reservation, "retained_phase_home", return_value=self.worktree) as binding,
+                  mock.patch.object(promote_showrunner, "check_director") as check):
+                promotion = promote_showrunner.checked(unit.name, destination, self.child_doc,
+                                                        record=staff.StaffSnapshot((owner, member)),
+                                                        log=staff.ShowrunnerLog(Path("child-log.md")))
+                check.assert_called_once_with(unit.name, promotion.marked, promotion.native, self.worktree,
+                                              retained_run=retained)
+                if member.kind == "test_unit":
+                    binding.assert_called_once_with(member)
+                else:
+                    binding.assert_not_called()
+
     def test_promotion_closes_other_workers_after_one_native_lookup_fails(self) -> None:
         from scripts.herdr import pane_launch
 
@@ -257,7 +285,7 @@ class PromoteShowrunnerTests(unittest.TestCase):
         self.staff.setUp()
         self.addCleanup(self.staff.doCleanups)
         configuration = Path(os.environ["CONF_DIR"])
-        _ = write_config_fixture(configuration / "showrunners.conf", "faults_to=fixture\nalways=\n")
+        _ = write_config_fixture(configuration / "showrunners.conf", "faults_to=showrunner-faults\nalways=quota-notices\n")
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = self.enterContext(private_publication_peer(self.root))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
@@ -515,8 +543,12 @@ class PromoteShowrunnerTests(unittest.TestCase):
                         *, identity: add_showrunner.ShowrunnerLaunch,
                         before_prompt: Callable[[herdr.SessionTranscript], object],
                         configuration: models_registry.LaunchModelConfiguration,
-                        profile: models_registry.ResolvedProfile | None) -> herdr.PromptSubmitted:
-            _ = configuration, profile
+                        profile: models_registry.ResolvedProfile | None,
+                        bind_recipient: Callable[[herdr.ClaimedPromptRecipient], None],
+                        before_type: Callable[[], None],
+                        opening_receipt: herdr.PromptSubmitted | None) -> herdr.PromptSubmitted:
+            _ = configuration, profile, bind_recipient, before_type
+            self.assertIsNone(opening_receipt)
             self.assertEqual((resume, cwd), (SESSION, self.worktree))
             self.assertEqual(identity.session_id, SESSION)
             _ = before_prompt(herdr.SessionTranscript(_selected.dir, SESSION))

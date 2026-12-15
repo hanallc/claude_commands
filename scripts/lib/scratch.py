@@ -91,8 +91,10 @@ from threading import Thread, get_ident
 from typing import Literal, Protocol, TypedDict, cast
 from urllib.parse import unquote, unquote_to_bytes, urlsplit
 
+from scripts.production.development_roles import base_kind
 from scripts.lib import build_folder_lock, build_folders, cargo_output, conf, copy_record, git_files, removal_guard, session_folder, time_limit  # noqa: E402
-from scripts.direct import recorder_state  # noqa: E402
+from scripts.lib import recorder_snapshot  # noqa: E402
+from scripts.lib.cargo_output import CACHE_TAG as CACHE_TAG, CARGO_TAG_LINE as CARGO_TAG_LINE, STYLE_TARGET_NAME as STYLE_TARGET_NAME
 from scripts.lib.conf import UseConfiguredValue
 from scripts.lib.copy_record import RemovalIntentAccess as RemovalIntentAccess
 
@@ -147,10 +149,7 @@ class _HeldRemovalLock:
 
 _REMOVAL_LOCKS: ContextVar[tuple[_HeldRemovalLock, ...]] = ContextVar("scratch_removal_locks", default=())
 USE_STAMP = ".lint-sweep-used"
-CACHE_TAG = "CACHEDIR.TAG"
 CACHE_TAG_SIGNATURE = "Signature: 8a477f597d28d172789f06886806bc55"
-CARGO_TAG_LINE = "# This file is a cache directory tag created by cargo."
-STYLE_TARGET_NAME = "style-sync-target"
 STYLE_LOCK_NAME = "sync.lock"
 
 
@@ -989,7 +988,7 @@ def checked_task(task: str) -> re.Match[str]:
 def registered_plan(unit: str) -> Path:
     """Resolve the plan from the unit's staff parent and production record."""
     from scripts.direct import phase_table
-    from scripts.production import proposals_table, staff, unit_lookup
+    from scripts.production import staff, unit_lookup
     from scripts.production.production_doc import Refusal
 
     try:
@@ -1000,13 +999,13 @@ def registered_plan(unit: str) -> Path:
     if not isinstance(value, dict):
         raise ScratchError(f"{unit}: production plan records are not an object")
     records = cast(dict[str, object], value)
-    plans = proposals_table.unit_plan_paths(records)
-    if unit not in plans:
-        record = records.get(unit)
-        cause = cast(dict[str, object], record).get("unavailable") if isinstance(record, dict) else None
-        raise ScratchError(f"{unit}: no registered plan in production {parent.doc}: "
-                           + (str(cause) if cause else "no staff row or plan"))
-    return plans[unit]
+    record = records.get(unit)
+    fields: dict[str, object] = cast(dict[str, object], record) if isinstance(record, dict) else {}
+    if isinstance(plan := fields.get("plan"), str):
+        return Path(plan)
+    cause = fields.get("unavailable")
+    raise ScratchError(f"{unit}: no registered plan in production {parent.doc}: "
+                       + (str(cause) if cause else "no staff row or plan"))
 
 
 def validate_phase_task(match: re.Match[str]) -> None:
@@ -1162,10 +1161,10 @@ def new_worker(word: str = "", *,
         scratch_settings = conf.read("scratch")
     record = staff.snapshot()
     worker = record.by_current_session(staff.runtime_id())
-    if worker is None or worker.kind != "worker" or not isinstance(worker.parent, staff.ReportsTo):
+    if worker is None or base_kind(worker.kind) != "worker" or not isinstance(worker.parent, staff.ReportsTo):
         raise ScratchError("--worker requires the caller's worker staff row")
     unit = record.by_id(worker.parent.id)
-    if unit is None or unit.kind != "unit" or not isinstance(unit.parent, staff.ReportsTo):
+    if unit is None or base_kind(unit.kind) != "unit" or not isinstance(unit.parent, staff.ReportsTo):
         raise ScratchError("--worker requires the worker's unit staff row")
     showrunner = record.by_id(unit.parent.id)
     if showrunner is None or showrunner.kind != "showrunner":
@@ -1844,9 +1843,9 @@ def record_lifetime(path: Path, now: float, ending_task: str = "", *,
         run, phase = record.fields.get("run_dir"), record.fields.get("phase_id")
         if not isinstance(run, str) or not run or not isinstance(phase, str) or not phase:
             return Unknown(f"repair record {path / copy_record.RECORD}: phase needs run_dir and phase_id")
-        progress = Path(run) / recorder_state.STATE_FILENAME
+        progress = Path(run) / recorder_snapshot.STATE_FILENAME
         try:
-            state = recorder_state.read_state(progress)
+            state = recorder_snapshot.read_state(progress)
             current = state.get("phase")
             opened = state.get("open_phases", [])
             if (current is not None and not isinstance(current, dict)) or not isinstance(opened, list):
@@ -1865,7 +1864,7 @@ def record_lifetime(path: Path, now: float, ending_task: str = "", *,
             if record.task == ending_task or task_has_end_evidence(record):
                 return Ended(f"task {record.task} ended; phase is no longer open in {progress}") if isinstance(protection, Ended) else protection
             raise ValueError(f"phase {phase} has no end record")
-        except recorder_state.OldRecorderState as error:
+        except recorder_snapshot.OldRecorderState as error:
             return Unknown(str(error))
         except (OSError, ValueError, UnicodeError) as error:
             return Unknown(f"repair progress file {progress}: {error}")
@@ -3938,6 +3937,42 @@ def remove_task_copy_locked(path: Path, task: str, now: float, *, require_task: 
     if not idle:
         return KeptFolder(path, BUSY_REASON)
     return remove_task_copy(path, task, now, require_task=require_task, scratch_settings=scratch_settings)
+
+
+RUN_VERIFY_CACHE = "verify_cache"
+# A folder holding any of these is a checkout or a cargo target.
+RUN_COPY_MARKERS = (".git", ".rustc_info.json", "CACHEDIR.TAG")
+
+
+def is_run_copy(folder: str) -> bool:
+    return any(os.path.lexists(os.path.join(folder, marker)) for marker in RUN_COPY_MARKERS)
+
+
+def run_scratch_folders(run: Path, protected: Collection[Path]) -> list[Path]:
+    """verify_cache/ and each outermost checkout or cargo target under run, never run itself or a protected folder."""
+    if run.is_symlink() or not run.is_dir():
+        return []
+    found: list[Path] = []
+    frontier = [str(run)]
+    while frontier:
+        current = frontier.pop()
+        try:
+            with os.scandir(current) as entries:
+                listed = list(entries)
+                folders = {entry.path for entry in listed if entry.is_dir(follow_symlinks=False)}
+        except OSError:
+            continue
+        for folder in sorted(folders):
+            candidate = Path(folder).resolve()
+            if candidate in protected:
+                continue
+            if ((current == str(run) and os.path.basename(folder) == RUN_VERIFY_CACHE)
+                    or is_run_copy(folder) or removal_mark(Path(folder)).exists()):
+                if not any(candidate in cwd.parents for cwd in protected):
+                    found.append(Path(folder))
+            else:
+                frontier.append(folder)
+    return found
 
 
 def chosen_task(arguments: argparse.Namespace) -> str:

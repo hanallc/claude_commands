@@ -119,7 +119,7 @@ class LetteredPhaseTest(unittest.TestCase):
             return orders
 
     def test_lettered_phase_validates(self) -> None:
-        for identifier in ("1", "4b", "46c", "44al", "14.5", "D0a", "N4", "N4b", "N15", "S1", "M3"):
+        for identifier in ("1", "4b", "46c", "44al", "14.5", "D0a", "N4", "N4b", "N15", "S1", "M3", "5p2", "5p12"):
             with self.subTest(identifier=identifier):
                 orders = self._orders((identifier,), EveryWorkOrderSelection())
                 self.assertEqual([order.phase for order in orders], [identifier])
@@ -143,6 +143,8 @@ class LetteredPhaseTest(unittest.TestCase):
             ("N15", "N1"),
             ("S1", "S15"),
             ("M3", "M30"),
+            ("5p2", "5p12"),
+            ("5p12", "5p2"),
         ):
             with self.subTest(selector=selector, other=other):
                 orders = self._orders((other, selector), ExactPhaseSelection(selector))

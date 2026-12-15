@@ -1,5 +1,9 @@
 #!/usr/bin/env -S ${HOME}/.claude/scripts/lib/py
-"""Prepare local evidence and deploy resources only through an explicit user command."""
+"""Prepare local evidence and deploy resources only through an explicit user command.
+
+Commands that need the account stack lock try it once.
+If the lock is busy, they refuse before any passphrase prompt.
+"""
 from __future__ import annotations
 try:
     with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
@@ -47,6 +51,10 @@ from scripts.lib import conf, process_stop
 from scripts.build_targets import target_config
 from scripts.lib.atomic_file import write_bytes_atomic, write_text_atomic
 from scripts.lib.file_lock import LockResult
+
+from scripts.aws_target.controller_lock import ledger_writer
+
+LEDGER_WRITER_PROTOCOL = 3
 
 TEMPLATE = Path(__file__).resolve().parents[2] / 'docs/plans/builds-aws/cloudformation.json'
 # AWS CloudTrail retains 90 days of event history.
@@ -185,8 +193,11 @@ class ScalerProbePassed:
 class ScalerProbeFailure:
     operation: str
     code: str
+    advice: str = ''
 
     def next_step(self) -> str:
+        if self.advice:
+            return self.advice
         if self.code in PROBE_DENIED_CODES or self.code in ('AuthFailure', 'TerminationGrantDenied'):
             return 'Check the gate scaler permissions and repeat approved setup.'
         if ((self.operation, self.code) == ('get-cost-and-usage', 'LimitExceededException')
@@ -218,11 +229,19 @@ def run_scaler_probes(label: str, api: AwsCli, probes: Iterable[ScalerProbe], *,
     failures: list[ScalerProbeFailure] = []
     for probe in probes:
         code = ''
+        advice = ''
         try:
             result = probe.call(api)
         except (KeyError, OSError, ValueError, AwsUnavailable, subprocess.SubprocessError) as error:
-            code = aws_error_code(error, allow_status=show_codes) if isinstance(error, AwsUnavailable) else ''
-            code = code or (type(error).__name__ if show_codes else '')
+            cause = error.__cause__ if isinstance(error, ledger.ChargeReadError) else error
+            if isinstance(cause, ledger.CostExplorerDailyLimit):
+                code = 'The Cost Explorer daily read limit is reached'
+                if not isinstance(cause, ledger.CostExplorerReadStoppedAtLimit):
+                    code = 'not run. ' + code
+                advice = str(cause)
+            else:
+                code = aws_error_code(cause, allow_status=show_codes) if isinstance(cause, AwsUnavailable) else ''
+                code = code or (type(error).__name__ if show_codes else '')
             verdict = gate_probe.ProbeVerdict.FAIL
             reason = (gate_probe.ProbeReason.SCALER_IDENTITY_MISMATCH if isinstance(error, ScalerIdentityMismatch)
                       else gate_probe.ProbeReason.CHECK_FAILED)
@@ -238,7 +257,7 @@ def run_scaler_probes(label: str, api: AwsCli, probes: Iterable[ScalerProbe], *,
             checks.append(gate_probe.ProbeCheck(operation, verdict, reason))
             operation = operation.operation
         if verdict is gate_probe.ProbeVerdict.FAIL:
-            failures.append(ScalerProbeFailure(operation, code))
+            failures.append(ScalerProbeFailure(operation, code, advice))
         report = gate_probe.format_verdict(operation, verdict, reason, failure_code=code, show_success_code=show_codes)
         print(f'{label}: {report}', flush=True)
     return ScalerProbeRun(tuple(checks), tuple(failures))
@@ -693,12 +712,12 @@ class Deployment:
         self._confirm_preparation(settings, parameters)
 
     @contextmanager
-    def _require_account_stack(self, command: str) -> Generator[None]:
+    def _require_account_stack(self, command: str, *, writes_ledger: bool = True) -> Generator[None]:
         with account_stack_lock(self.directory) as access:
             if access is LockResult.BUSY:
-                raise DeploymentRefused(f'{command}: Another command is using the AWS account stack. '
-                                        + 'Run the same command again when that command ends.')
-            yield
+                raise DeploymentRefused(f'{command}: Gate launches hold the AWS account lock. Try again in a minute.')
+            with ledger_writer(self.directory) if writes_ledger else nullcontext():
+                yield
 
     def cpu_gate_image(self, result: Path, *, approve_resources: bool = False) -> bool:
         """Register the built CPU gate image in Ohio."""
@@ -710,9 +729,11 @@ class Deployment:
         packages = list(cloud_gate.settings().words('packages'))
         current_tools: dict[str, object] = {'revision': aws_trial.host_nixpkgs_revision(), 'packages': packages}
         if approve_resources:
-            self._authorize(True)
+            self._require_resource_approval(approve_resources)
         lock = self._require_account_stack('gate-image') if approve_resources else nullcontext()
         with lock:
+            if approve_resources:
+                self._check_credentials()
             try:
                 registered = self._register_cpu_gate_image(settings, result, current_tools, approve_resources)
             except Exception:
@@ -1141,12 +1162,11 @@ class Deployment:
             preflight['at'] = int(self.clock())
             write_text_atomic(self.output / 'preflight.json', json.dumps(preflight, sort_keys=True) + '\n')
 
-    def _authorize(self, approve_resources: bool) -> None:
+    def _require_resource_approval(self, approve_resources: bool) -> None:
         if isinstance(self.mode, plan_run.PlanRun):
             raise plan_run.unsupported('this command requires approved setup')
         if not approve_resources:
             raise DeploymentRefused('the user must pass --approve-resources at their terminal')
-        self._check_credentials()
 
     def _check_credentials(self) -> None:
         admin_secrets.refuse_plain_admin(self.settings_path)
@@ -1159,8 +1179,9 @@ class Deployment:
 
 
     def apply(self, *, approve_resources: bool = False) -> dict[str, str]:
-        self._authorize(approve_resources)
+        self._require_resource_approval(approve_resources)
         with self._require_account_stack('apply'):
+            self._check_credentials()
             settings, parameters = self._load(read_budget_notification_address(self.settings_path))
             stack = self._stack(settings)
             previous_path = self.directory / 'deployment.json'
@@ -1272,18 +1293,16 @@ class Deployment:
     def remove_hana_snapshots(self, *, approve_destroy: bool = False) -> None:
         self._check_credentials()
         settings = read_deployment_settings(self.settings_path)
-        lock = self._require_account_stack('remove-hana-snapshots') if approve_destroy else nullcontext()
-        with lock:
-            teardown.remove_old_hana_snapshots(self._api(settings), approve_destroy=approve_destroy)
+        teardown.remove_old_hana_snapshots(self._api(settings), approve_destroy=approve_destroy)
 
     def remove_images(self, *, approve_destroy: bool = False) -> bool:
         """Boot gates from the official image and delete the saved gate and former builder images."""
         if not approve_destroy:
             print(teardown.IMAGES_DRY_RUN)
             return True
-        self._check_credentials()
-        settings = read_deployment_settings(self.settings_path)
         with self._require_account_stack('remove-images'):
+            self._check_credentials()
+            settings = read_deployment_settings(self.settings_path)
             api = self._api(settings)
             deployment = gate_deployment(self.directory / 'gate-deployment.json', settings.region)
             home = ledger.rows(deployment, 'regions')[0]
@@ -1800,7 +1819,8 @@ class Deployment:
     def gpu_size_trial(self, folder: Path, *, approve_resources: bool = False) -> bool:
         """Check terminal approval and start the scaler service."""
         from scripts.aws_target import cloud_gate, gpu_size_trial
-        self._authorize(approve_resources)
+        self._require_resource_approval(approve_resources)
+        self._check_credentials()
         limits = gpu_size_trial.settings()
         timeout = (limits.lifetime_minutes * 60 * (len(limits.spot_max_usd_per_hour) + 2)
                    + cloud_gate.settings().number('termination_timeout_s') * len(limits.spot_max_usd_per_hour))
@@ -1814,7 +1834,7 @@ class Deployment:
         """Preview the approved gate update in configured region order."""
         if not isinstance(self.mode, plan_run.PlanRun):
             raise DeploymentRefused('The gate plan requires the plan identity.')
-        with self._require_account_stack('up --workload gates --plan'):
+        with self._require_account_stack('up --workload gates --plan', writes_ledger=False):
             self._gate_plan_locked(self.mode)
 
     def _gate_plan_locked(self, plan: plan_run.PlanRun) -> None:
@@ -2003,8 +2023,9 @@ class Deployment:
                 raise DeploymentRefused(f'{size} is not an extra CPU gate trial type')
             _ = cloud_gate.cpu_trial_policy(values, size)
         configured = machines.listed('cpu', values)
-        self._authorize(approve_resources)
+        self._require_resource_approval(approve_resources)
         with self._require_account_stack('up --trial-instance-types-only'):
+            self._check_credentials()
             settings = read_deployment_settings(self.settings_path)
             stack_id = ledger.text(deployment_record(self.directory), 'stack_id')
             manifest_path = self.directory / 'gate-deployment.json'
@@ -2035,8 +2056,9 @@ class Deployment:
         """Deploy the gate resources and report CPU image coverage."""
         from scripts.aws_target import aws_trial, cloud_gate
 
-        self._authorize(approve_resources)
+        self._require_resource_approval(approve_resources)
         with self._require_account_stack('up --workload gates'):
+            self._check_credentials()
             values = cloud_gate.settings()
             settings = read_deployment_settings(self.settings_path)
             regions = gate_regions(settings.region)
@@ -2274,7 +2296,6 @@ class Deployment:
         deployment_id = ledger.text(manifest, 'deployment_id')
         now = int(self.clock())
         started = datetime.fromtimestamp(now, UTC).isoformat()
-        utc_day = now - now % 86400
         nonce = uuid4().hex
         key = gpu_size_trial.GPU_TRIAL_ARTIFACT_PREFIX + 'setup-probe.json'
         input_key = gpu_size_trial.GPU_TRIAL_REQUEST_PREFIX + 'setup-probe.json'
@@ -2383,6 +2404,11 @@ class Deployment:
             reply = api.call('create-multipart-upload', *location, service='s3api')
             _ = api.call('abort-multipart-upload', *location, '--upload-id', ledger.text(reply, 'UploadId'), service='s3api')
 
+        def account_charges(api: AwsCli) -> None:
+            ledger.CostLedger(self.directory).probe_charges(
+                self.settings_path, self.clock,
+                lambda start, end, now, fee: fetch_account_charges(api, start, end, now, fee))
+
         def probes() -> Iterable[ScalerProbe]:
             regional = gate_probe.RegionalCheck
             name = gate_probe.RegionalCheckName
@@ -2391,8 +2417,7 @@ class Deployment:
             yield ScalerProbe(regional(name.SPOT_PRICES, api.region), lambda api: api.call('describe-spot-price-history',
                 '--instance-types', *types, '--product-descriptions', 'Linux/UNIX', '--start-time', started))
             yield ScalerProbe(regional(name.SPOT_QUOTA, api.region), lambda api: spot_quota(api, 'L-3819A6DF'))
-            yield ScalerProbe(gate_probe.AccountCheck(gate_probe.AccountCheckName.ACCOUNT_CHARGES),
-                lambda api: fetch_account_charges(api, utc_day - 86400, utc_day, now, spending.cost_explorer_read_usd))
+            yield ScalerProbe(gate_probe.AccountCheck(gate_probe.AccountCheckName.ACCOUNT_CHARGES), account_charges)
             deadline = time.monotonic() + values.whole('gpu_setup_dry_run_retry_timeout_s')
             for size in types:
                 yield ScalerProbe(gate_probe.GpuLaunchCheck(api.region, size),
@@ -2476,22 +2501,22 @@ class Deployment:
             print(teardown.DRY_RUN)
             print('down would empty and delete the regional GPU input buckets.')
             return True
-        self._check_credentials()
-        settings = read_deployment_settings(self.settings_path)
-        with (self._require_account_stack('down'),
-              step('down', 'removing local and cloud resources', self.settings_path)):
-            removal = teardown.TargetRemoval(self.settings_path, self.directory, self.output, self.admin,
-                self._api(settings), self.execute, tailnet=box.tailnet_request, clock=self.clock,
-                image_removal=self.image_removal)
-            if not removal.run():
-                return False
-            try:
-                with control_lock(self.directory / 'gpu-size-trial' / 'uploads'):
-                    remove_gpu_input_buckets(removal.api, removal.identity)
-            except (OSError, ValueError, AwsUnavailable, subprocess.SubprocessError) as error:
-                print('regional GPU buckets: refused: ' + self.admin.redact(str(error)))
-                return False
-            return True
+        with self._require_account_stack('down'):
+            self._check_credentials()
+            settings = read_deployment_settings(self.settings_path)
+            with step('down', 'removing local and cloud resources', self.settings_path):
+                removal = teardown.TargetRemoval(self.settings_path, self.directory, self.output, self.admin,
+                    self._api(settings), self.execute, tailnet=box.tailnet_request, clock=self.clock,
+                    image_removal=self.image_removal)
+                if not removal.run():
+                    return False
+                try:
+                    with control_lock(self.directory / 'gpu-size-trial' / 'uploads'):
+                        remove_gpu_input_buckets(removal.api, removal.identity)
+                except (OSError, ValueError, AwsUnavailable, subprocess.SubprocessError) as error:
+                    print('regional GPU buckets: refused: ' + self.admin.redact(str(error)))
+                    return False
+                return True
 
 
 def remove_gpu_input_buckets(api: AwsCli, identity: teardown.RemovalIdentity) -> None:
@@ -2786,9 +2811,13 @@ def main() -> int:
     _ = parser.add_argument('--settings', type=Path)
     _ = parser.add_argument('--directory', type=Path)
     _ = parser.add_argument('--output', type=Path)
-    _ = parser.add_argument('--approve-resources', action='store_true')
-    _ = parser.add_argument('--approve-destroy', action='store_true')
-    _ = parser.add_argument('--plan', action='store_true', help='Check setup with the AWS plan identity.')
+    _ = parser.add_argument('--approve-resources', action='store_true',
+                            help='Approve resource changes. Gate setup, gate-image, and apply take the account stack lock first.')
+    _ = parser.add_argument('--approve-destroy', action='store_true',
+                            help='Approve deletion. down, remove-images, and retire-gate-regions take the account stack lock. '
+                                 + 'remove-hana-snapshots checks image references and deletes without that lock.')
+    _ = parser.add_argument('--plan', action='store_true',
+                            help='Take the account stack lock and check setup with the AWS plan identity.')
     _ = parser.add_argument('--check', action='store_true', help='Verify the saved plan or test identity without a prompt.')
     _ = parser.add_argument('--dry-run', action='store_true', help='Print the CloudTrail export plan without making AWS calls.')
     args = parser.parse_args(namespace=DeploymentArguments())

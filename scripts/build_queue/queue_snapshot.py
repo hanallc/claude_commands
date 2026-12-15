@@ -11,6 +11,8 @@ from scripts.build_queue import admission_protocol as wire, admission_records
 from scripts.build_queue import snapshot_codec as codec
 
 VIEW_NAME = "view.json"
+_ITEM_ROW_KINDS = frozenset({"RunningStep", "WaitingStep", "EndedStepFacts", "Identity"})
+_MISSING_ITEM = codec.snapshot_value(admission_records.MISSING_ITEM)
 
 
 @dataclass(frozen=True)
@@ -54,6 +56,20 @@ def write_view_snapshot(directory: Path, written_at: float, fresh_until: float, 
                                            "reply": reply.decode("utf-8")})
 
 
+def _read_row_item(row: dict[str, object]) -> dict[str, object]:
+    kind = row.get("kind")
+    if "item" not in row or row["item"] is None:
+        return row
+    if not (isinstance(kind, str) and kind in _ITEM_ROW_KINDS
+            or kind is None and {"pid", "start_time", "need"} <= row.keys()):
+        return row
+    try:
+        _ = codec.parse_snapshot_value(row["item"], admission_records.ItemRecord)
+    except (ValueError, TypeError, KeyError):
+        row["item"] = _MISSING_ITEM
+    return row
+
+
 def read_view_snapshot(directory: Path) -> PublishedView:
     """Read the complete published view or report the queue read error."""
     try:
@@ -66,7 +82,11 @@ def read_view_snapshot(directory: Path) -> PublishedView:
         encoded = fields["reply"]
         if not isinstance(encoded, str):
             raise ValueError("invalid view reply")
-        reply = wire.parse_reply(encoded)
+        try:
+            reply = wire.parse_reply(encoded)
+        except ValueError:
+            repaired = cast(object, json.loads(encoded, object_hook=_read_row_item))
+            reply = wire.parse_reply(json.dumps(repaired))
         if not isinstance(reply, wire.ViewReply):
             raise ValueError("invalid view reply")
         return PublishedView(written_at, fresh_until, reply.reading)
@@ -77,7 +97,7 @@ def read_view_snapshot(directory: Path) -> PublishedView:
 def read_queue_snapshot(directory: Path) -> QueueSnapshot | NoQueueSnapshot:
     """Refuse missing or incomplete evidence without reading the live queue."""
     try:
-        raw = cast(object, json.loads((directory / "queue.json").read_text()))
+        raw = cast(object, json.loads((directory / "queue.json").read_text(), object_hook=_read_row_item))
         if not isinstance(raw, dict):
             return NoQueueSnapshot()
         envelope = cast(dict[str, object], raw)
