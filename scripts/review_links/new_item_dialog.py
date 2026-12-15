@@ -1909,7 +1909,7 @@ function bindDraft(dialog, fresh = false) {
   input.name = name;
   input.value = choice.id;
   input.checked = choice.id === selected;
-  const face = node('span', choice.name);
+  const face = node('span', choice.label || choice.name);
   face.setAttribute('data-button-face', '');
   label.append(input, face);
   return label;
@@ -1963,7 +1963,7 @@ function bindDraft(dialog, fresh = false) {
   const alphabetical = new Intl.Collator(undefined, {sensitivity: 'base'});
   const ordered = [...assignees].sort((a, b) => alphabetical.compare(a.name, b.name));
   const chips = ordered.map(choice => {
-   const chip = node('button', choice.name, 'new-item-chip');
+   const chip = node('button', choice.label || choice.name, 'new-item-chip');
    chip.type = 'button';
    chip.value = choice.id;
    chip.setAttribute('aria-pressed', String(choice.id === pageAssignee));
@@ -1990,10 +1990,10 @@ function bindDraft(dialog, fresh = false) {
    input.checked = input.value === (selectedAssignee ?? '');
   const producer = recipients.find(choice => choice.id === selectedRecipient);
   const assignee = assignees.find(choice => choice.id === selectedAssignee);
-  const subject = producer?.name || 'The producer';
+  const subject = producer?.label || producer?.name || 'The producer';
   // List 1114: the owner of a Task does it, so a Task has no "assigns it" step.
   const task = form.elements.kind.value === 'task';
-  routeAssignee.textContent = assignee?.name || (task ? subject : subject + ' assigns it');
+  routeAssignee.textContent = assignee?.label || assignee?.name || (task ? subject : subject + ' assigns it');
   routeAssigned.textContent = task ? 'does it' : 'assigned';
   routeAssigned.hidden = !assignee && !task;
   changeAssignee.hidden = !producer || !assignees.length;

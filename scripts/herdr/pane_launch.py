@@ -19,6 +19,7 @@ from uuid import uuid4
 if TYPE_CHECKING:
     from scripts.production.session_labels import StaffLabels
 
+from scripts.production.development_roles import base_kind
 from scripts.message import sessions
 from scripts.herdr.place import HerdrPlace
 from scripts.herdr import herdr_types
@@ -407,7 +408,7 @@ def reference_panes(reference: StaffLaunchReference | NativeLaunchReference,
     occupied = {str(pane["pane_id"]) for matches in found.values() for pane in matches}
     candidates = [pane for pane in panes
                   if str(pane["pane_id"]) in retained and str(pane["pane_id"]) not in occupied
-                  and (owner is None or owner.kind != "worker" or str(pane["pane_id"]) not in unknown)]
+                  and (owner is None or base_kind(owner.kind) != "worker" or str(pane["pane_id"]) not in unknown)]
     retained_matches: list[dict[str, object]] = []
     for pane in candidates:
         identity = str(pane["pane_id"])
@@ -840,12 +841,12 @@ def write(path: Path, launch: PaneLaunch, *, sources: Sequence[Path] = ()) -> No
         membership = staff.StaffSnapshot(())
         owner = None
     with locked(path):
-        if owner is not None and owner.kind == "producer":
+        if owner is not None and base_kind(owner.kind) == "producer":
             if _stop_publication_capture.get() is not None and _stop_publication_edit.get() is not None:
                 return
             request = process_producer_launch_request(owner.id)
             if isinstance(request, ProducerLaunchRequest) and request.session != native_session:
-                if development_roles.is_test_role(owner.name) and isinstance(request.settings, models_registry.LaunchSettings):
+                if development_roles.is_test_kind(owner.kind) and isinstance(request.settings, models_registry.LaunchSettings):
                     raise ValueError("producer start expectation names another conversation")
                 request = ProducerLaunchFromStaff.CURRENT
             _publish_producer(path, launch, owner, membership, sources, request)
@@ -874,7 +875,7 @@ def _publish_producer(path: Path, launch: PaneLaunch, owner: staff.StaffRow,
             return
         if (newest["pane_id"] != launch["pane_id"] and launch["written_at"] == newest["written_at"]):
             raise ValueError("producer publication is older than its current binding")
-    test_role = development_roles.is_test_role(owner.name)
+    test_role = development_roles.is_test_kind(owner.kind)
     pid, generation = launch.get("pid"), launch.get("proc_start", "")
     if not isinstance(pid, int) or isinstance(pid, bool) or not generation:
         if test_role and isinstance(request, ProducerLaunchRequest) and isinstance(request.settings, models_registry.LaunchSettings):

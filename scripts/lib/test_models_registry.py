@@ -25,6 +25,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from scripts.lib import land_main, live_settings, main_push_lock, models_registry, names, registry_rows, waiting_rows
+from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.checkout_test_support import write_python_tool
 from scripts.lib.conf_fixture import APPROVED_CLI_CHOICES
@@ -281,7 +282,7 @@ merge_branch.claude.model=opus:high
             {"slug": slug, "visibility": "list"} for slug in installed["codex.agents"]]}))
         environment = self.migration_claude_environment("fable", "opus", "sonnet")
         environment["CODEX_MODELS_CACHE_FILE"] = str(cache)
-        _ = self.write(self.home / ".local/state/accounts/groups.json", '{"units":"claude1"}')
+        _ = self.write(checked_groups_file(self.home / ".local/state/accounts/groups.json"), '{"units":"claude1"}')
         self.seed()
 
         def listed_worker_pairs() -> list[tuple[str, str, str, str]]:
@@ -379,7 +380,7 @@ merge_branch.claude.model=opus:high
             "design_roles.claude": {"designer": "opus:high", "reviewer": "opus:high"},
         })
         _ = self.claude_account_fixture("claude1")
-        _ = self.write(self.home / ".local/state/accounts/groups.json", '{"showrunners":"claude1"}')
+        _ = self.write(checked_groups_file(self.home / ".local/state/accounts/groups.json"), '{"showrunners":"claude1"}')
         self.seed()
         with (patch.dict(os.environ, self.environment, clear=True),
               patch.object(models_registry, "_migration_worker_hold_account", return_value="fixture-account")):
@@ -432,7 +433,7 @@ merge_branch.claude.model=opus:high
         notes = self.root / "notes"
         _ = self.write(notes / "claude1.md", f"---\nlogin: {login}\n---\n")
         _ = self.write(self.home / ".claude1/.claude.json", json.dumps({"oauthAccount": {"emailAddress": login}}))
-        _ = self.write(self.home / ".local/state/accounts/groups.json", '{"producers":"claude1"}')
+        _ = self.write(checked_groups_file(self.home / ".local/state/accounts/groups.json"), '{"producers":"claude1"}')
         self.seed()
         with (patch.dict(os.environ, {**self.environment, "AGENT_NOTES_DIR": str(notes)}, clear=True),
               patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
@@ -458,7 +459,7 @@ hand_made.claude.model=opus:high
 hand_made.claude.role=units
 """)
         _ = self.claude_account_fixture("claude1")
-        _ = self.write(self.home / ".local/state/accounts/groups.json", '{"units":"claude1"}')
+        _ = self.write(checked_groups_file(self.home / ".local/state/accounts/groups.json"), '{"units":"claude1"}')
         self.seed()
         before = registry.read_text()
         baseline = models_registry._role_migration_candidate(  # pyright: ignore[reportPrivateUsage]
@@ -540,7 +541,7 @@ hand_made.claude.role=units
         login = "cli@example.invalid"
         _ = self.write(account_home / ".claude.json", json.dumps({"oauthAccount": {"emailAddress": login}}))
         _ = self.write(notes / "claude1.md", f"---\nlogin: {login}\n---\n")
-        _ = self.write(self.home / ".local/state/accounts/groups.json", '{"showrunners":"claude1"}')
+        _ = self.write(checked_groups_file(self.home / ".local/state/accounts/groups.json"), '{"showrunners":"claude1"}')
         self.seed()
         environment = {**self.environment, "PATH": catalog["PATH"], "AGENT_NOTES_DIR": str(notes)}
         _ = environment.pop("CLAUDE_CONFIG_DIR", None)
@@ -575,7 +576,7 @@ hand_made.claude.role=units
             _ = self.write(notes / f"{label}.md", f"---\nlogin: {login}\n---\n")
         _ = claude_catalog_environment(held, {"opus": "opus"})
         catalog = claude_catalog_environment(caller, {"opus": "sonnet"})
-        _ = self.write(self.home / ".local/state/accounts/groups.json", '{"showrunners":"claude2"}')
+        _ = self.write(checked_groups_file(self.home / ".local/state/accounts/groups.json"), '{"showrunners":"claude2"}')
         self.seed()
         environment = {**self.environment, **catalog, "AGENT_NOTES_DIR": str(notes)}
         with (patch.dict(os.environ, environment, clear=True),
@@ -594,7 +595,7 @@ hand_made.claude.role=units
                           self.assertRaisesRegex(ValueError, rf"effective migration settings changed: {role}")):
                         _ = models_registry.preview_role_migration(self.repo)
 
-    def test_role_migration_uses_pinned_design_worker_accounts_for_claude_aliases(self) -> None:
+    def test_role_migration_uses_live_design_pins_and_omits_test_design_pins(self) -> None:
         from scripts.accounts import moves, role_map
 
         _ = write_registry(self.repo / "config/models.conf", {
@@ -607,14 +608,21 @@ hand_made.claude.role=units
         pinned = self.claude_account_fixture("claude2")
         catalog = claude_catalog_environment(group, {"opus": "sonnet"})
         _ = claude_catalog_environment(pinned, {"opus": "opus"})
-        _ = self.write(self.home / ".local/state/accounts/groups.json", '{"showrunners":"claude1"}')
+        _ = self.write(checked_groups_file(self.home / ".local/state/accounts/groups.json"),
+                       '{"showrunners":"claude1","test":{"claude":"claude2"}}')
         self.seed()
         designer = staff.StaffId("i1716-pinned-designer")
         reviewer = staff.StaffId("i1716-pinned-reviewer")
+        live_designer = staff.StaffId("fixture-pinned-designer")
+        live_reviewer = staff.StaffId("fixture-pinned-reviewer")
         record = staff.StaffSnapshot((
-            staff.StaffRow(designer, "worker", designer, staff.StaffRoot(), current_session=designer,
+            staff.StaffRow(designer, "test_worker", designer, staff.StaffRoot(), current_session=designer,
                            role=staff.KnownWorkerRole("astra-designer")),
-            staff.StaffRow(reviewer, "worker", reviewer, staff.StaffRoot(), current_session=reviewer,
+            staff.StaffRow(reviewer, "test_worker", reviewer, staff.StaffRoot(), current_session=reviewer,
+                           role=staff.KnownWorkerRole("astra-reviewer")),
+            staff.StaffRow(live_designer, "worker", live_designer, staff.StaffRoot(), current_session=live_designer,
+                           role=staff.KnownWorkerRole("astra-designer")),
+            staff.StaffRow(live_reviewer, "worker", live_reviewer, staff.StaffRoot(), current_session=live_reviewer,
                            role=staff.KnownWorkerRole("astra-reviewer")),
         ))
         with (patch.dict(os.environ, {**self.environment, **catalog}, clear=True),
@@ -624,15 +632,19 @@ hand_made.claude.role=units
               patch.object(models_registry, "_migration_worker_hold_account", return_value="fixture-account")):
             for identity in (designer, reviewer):
                 self.assertTrue(moves.pin_member(identity, "showrunners", "claude2", test_pin=True))
+            for identity in (live_designer, live_reviewer):
+                self.assertTrue(moves.pin_member(identity, "showrunners", "claude2", test_pin=False))
             preview = models_registry.preview_role_migration(self.repo)
-            for role, identity in (("designer", designer), ("reviewer", reviewer)):
+            for role, identity, live in (("designer", designer, live_designer), ("reviewer", reviewer, live_reviewer)):
                 with self.subTest(role=role):
                     self.assertEqual(preview.selections[role].profile.value(), "claude:sonnet:high")
-                    label = f"{role}@{identity}"
+                    self.assertNotIn(f"{role}@{identity}", preview.selections)
+                    label = f"{role}@{live}"
                     self.assertEqual(preview.selections[label].profile.value(), "claude:opus:high")
                     key = f"{role}.model"
                     edit = registry_rows.RowChange("roles", key, f"{key}=claude:sonnet:high")
-                    after = preview.after._replace(models=registry_rows.replay(preview.after.models, registry_rows.approved_role_edits([edit]), False))
+                    after = preview.after._replace(models=registry_rows.replay(
+                        preview.after.models, registry_rows.approved_role_edits([edit]), False))
                     with (patch.object(models_registry, "_role_migration_candidate", return_value=after),
                           self.assertRaisesRegex(ValueError, rf"effective migration settings changed: {label}$")):
                         _ = models_registry.preview_role_migration(self.repo)
@@ -651,10 +663,10 @@ hand_made.claude.role=units
         pinned = self.claude_account_fixture("claude2")
         catalog = claude_catalog_environment(group, {"unit-opus": "opus", "worker-opus": "opus"})
         _ = claude_catalog_environment(pinned, {"unit-opus": "sonnet", "worker-opus": "sonnet"})
-        _ = self.write(self.home / ".local/state/accounts/groups.json", '{"units":"claude1","showrunners":"claude1"}')
+        _ = self.write(checked_groups_file(self.home / ".local/state/accounts/groups.json"), '{"units":"claude1","showrunners":"claude1"}')
         self.seed()
-        unit = staff.StaffId("i1716-pinned-unit")
-        worker = staff.StaffId("i1716-pinned-worker")
+        unit = staff.StaffId("fixture-pinned-unit")
+        worker = staff.StaffId("fixture-pinned-worker")
         record = staff.StaffSnapshot((
             staff.StaffRow(unit, "unit", unit, staff.StaffRoot(), current_session=unit),
             staff.StaffRow(worker, "worker", worker, staff.ReportsTo(unit), current_session=worker,
@@ -665,8 +677,8 @@ hand_made.claude.role=units
               patch.object(role_map, "ssh_role_map", side_effect=AssertionError("preview attempted SSH")),
               patch.object(staff, "local_snapshot", return_value=record),
               patch.object(models_registry, "_migration_worker_hold_account", return_value="fixture-account")):
-            self.assertTrue(moves.pin_member(unit, "units", "claude2", test_pin=True))
-            self.assertTrue(moves.pin_member(worker, "showrunners", "claude2", test_pin=True))
+            self.assertTrue(moves.pin_member(unit, "units", "claude2", test_pin=False))
+            self.assertTrue(moves.pin_member(worker, "showrunners", "claude2", test_pin=False))
             preview = models_registry.preview_role_migration(self.repo)
             cases = (
                 ("unit", unit, registry_rows.RowChange("roles", "unit.model", "unit.model=claude:opus:xhigh")),
@@ -701,7 +713,7 @@ hand_made.claude.role.west=producers
         check = self.claude_account_fixture("claude2")
         catalog = claude_catalog_environment(caller, {"check-model": "sonnet"})
         _ = claude_catalog_environment(check, {"opus": "opus"})
-        _ = self.write(self.home / ".local/state/accounts/groups.json",
+        _ = self.write(checked_groups_file(self.home / ".local/state/accounts/groups.json"),
                        '{"units":"claude2","showrunners":"claude2","producers":"claude1"}')
         self.seed()
         with (patch.dict(os.environ, {**self.environment, **catalog}, clear=True),
@@ -1001,25 +1013,34 @@ mac.hosts=mac-fixture.local
                                   current_session=director_id, home=staff.SessionHome(claude2))
         worker = staff.StaffRow(worker_id, "worker", worker_id, staff.ReportsTo(director_id),
                                 current_session=worker_id, role=staff.KnownWorkerRole("impl"))
-        _ = self.write(self.home / ".local/state/accounts/groups.json", '{"showrunners":"claude2"}')
+        _ = self.write(checked_groups_file(self.home / ".local/state/accounts/groups.json"), '{"showrunners":"claude2"}')
         environment = {**self.environment, "CLAUDE_CONFIG_DIR": str(claude2), "AGENT_NOTES_DIR": str(notes)}
 
         before = registry.read_bytes()
         with (patch.dict(os.environ, environment, clear=True),
               patch.object(role_map, "is_role_map_host", return_value=True),
               patch.object(role_map, "ssh_role_map", side_effect=AssertionError("preview attempted SSH")),
-              patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((director, worker))) as record):
-            _ = models_registry.preview_role_migration(self.repo)
+              patch.object(staff, "local_snapshot") as record):
+            record.return_value = staff.StaffSnapshot((director, replace(worker, name="fixture-live-worker")))
+            expected = models_registry.preview_role_migration(self.repo)
+            record.return_value = staff.StaffSnapshot((director, worker))
+            self.assertEqual(models_registry.preview_role_migration(self.repo), expected)
             moved_director = replace(director, home=staff.SessionHome(claude1))
             record.return_value = staff.StaffSnapshot((moved_director, worker))
             with self.assertRaisesRegex(ValueError,
                                         rf"worker hold settings changed: unit\.{director_id}\.worker\.implement"):
                 _ = models_registry.preview_role_migration(self.repo)
             pinned_worker = replace(worker, home=staff.SessionHome(claude1))
-            record.return_value = staff.StaffSnapshot((director, pinned_worker))
+            _ = self.write(checked_groups_file(self.home / ".local/state/accounts/groups.json"),
+                           '{"showrunners":"claude2","test":{"claude":"claude1"}}')
+            record.return_value = staff.StaffSnapshot((director,))
+            without_worker = models_registry.preview_role_migration(self.repo)
+            record.return_value = staff.StaffSnapshot((director, replace(pinned_worker, kind="test_worker")))
             self.assertTrue(moves.pin_member(worker_id, "showrunners", "claude1", test_pin=True))
-            with self.assertRaisesRegex(ValueError,
-                                        rf"worker hold settings changed: worker\.{worker_id}\.implement"):
+            self.assertEqual(models_registry.preview_role_migration(self.repo), without_worker)
+            record.return_value = staff.StaffSnapshot((director, pinned_worker))
+            self.assertTrue(moves.pin_member(worker_id, "showrunners", "claude1", test_pin=False))
+            with self.assertRaisesRegex(ValueError, rf"worker hold settings changed: worker\.{worker_id}\.implement"):
                 _ = models_registry.preview_role_migration(self.repo)
         self.assertEqual(registry.read_bytes(), before)
 
@@ -1047,7 +1068,7 @@ mac.hosts=mac-fixture.local
             "id": "fixture", "scope": "account:claude2", "quote": "Hold the fixture account", "source": "fixture",
             "verified_date": "2026-01-01", "start": "2026-01-01T00:00:00Z", "end": "2099-01-01T00:00:00Z",
         }]))
-        _ = self.write(self.home / ".local/state/accounts/groups.json", '{"showrunners":"claude1"}')
+        _ = self.write(checked_groups_file(self.home / ".local/state/accounts/groups.json"), '{"showrunners":"claude1"}')
         environment = {**self.environment, "CLAUDE_CONFIG_DIR": str(self.home / ".claude2"),
                        "AGENT_NOTES_DIR": str(notes), "XDG_STATE_HOME": str(state)}
         with (patch.dict(os.environ, environment, clear=True),
@@ -1081,7 +1102,7 @@ mac.hosts=mac-fixture.local
         routes = role_map.RoleMap({}, "codex1")
         _ = self.write(accounts.with_name("role_map_cache.json"),
                        json.dumps({"at": "2026-12-07T00:00:00Z", "map": json.loads(role_map.encode_role_map(routes))}))
-        row = staff.StaffRow(worker_id, "worker", worker_id, staff.StaffRoot(), current_session=worker_id,
+        row = staff.StaffRow(worker_id, "worker", "fixture-live-worker", staff.StaffRoot(), current_session=worker_id,
                              home=staff.SessionHome(saved_home), role=staff.KnownWorkerRole("impl"))
         environment = {**self.environment, "AGENT_NOTES_DIR": str(notes)}
         with (patch.dict(os.environ, environment, clear=True),
@@ -1111,7 +1132,7 @@ mac.hosts=mac-fixture.local
     def test_pilot_commit_keeps_pending_rows_and_checks_the_retirement_revision(self) -> None:
         name = f"i1716-{uuid4().hex}-9-pilot"
         parent_id, control_id = staff.StaffId(str(uuid4())), staff.StaffId(str(uuid4()))
-        parent = staff.StaffRow(parent_id, "showrunner", name + "-parent", staff.STAFF_ROOT,
+        parent = staff.StaffRow(parent_id, "test_showrunner", name + "-parent", staff.STAFF_ROOT,
                                 current_session=parent_id)
         control = staff.StaffRow(control_id, "unit", "fixture-control", staff.ReportsTo(parent_id),
                                  current_session=control_id)
@@ -1162,7 +1183,7 @@ mac.hosts=mac-fixture.local
             self.assertEqual(self.git("--git-dir", str(self.remote), "rev-parse", "main").stdout.strip(), tip)
 
             pilot_id = staff.StaffId(str(uuid4()))
-            enrolled = staff.StaffRow(pilot_id, "unit", name, staff.ReportsTo(parent_id), current_session=pilot_id)
+            enrolled = staff.StaffRow(pilot_id, "test_unit", name, staff.ReportsTo(parent_id), current_session=pilot_id)
             enrolled_owner = models_registry.resolve_profile_owner("unit", pilot_id, staff.StaffSnapshot((*record.rows, enrolled)))
             retire = models_registry.prepare_profile_edit(
                 "unit", enrolled_owner, "", models_registry.preview_snapshot(), models_registry.RemoveProfileOverride(owner.key))
@@ -1921,10 +1942,12 @@ class LaunchSettingsTests(unittest.TestCase):
 
     @staticmethod
     def namesake_units(name: str, *, phase: int = 1) -> staff.StaffSnapshot:
-        parents = tuple(staff.StaffRow(staff.StaffId(f"i1716-registry-{phase}-{side}"), "showrunner", side, staff.StaffRoot(),
+        parents = tuple(staff.StaffRow(staff.StaffId(f"i1716-registry-{phase}-{side}"),
+                                       "test_showrunner" if name.startswith("i1716-") else "showrunner",
+                                       side, staff.StaffRoot(),
                                       current_session=staff.StaffId(f"i1716-registry-{phase}-session-{side}"))
                         for side in ("east#1", "west%231"))
-        units = tuple(staff.StaffRow(staff.StaffId(f"i1716-registry-{phase}-unit-{index}"), "unit", name,
+        units = tuple(staff.StaffRow(staff.StaffId(f"i1716-registry-{phase}-unit-{index}"), staff.admission_kind("unit", name), name,
                                     staff.ReportsTo(parent.id),
                                     current_session=staff.StaffId(f"i1716-registry-{phase}-session-unit-{index}"))
                       for index, parent in enumerate(parents))

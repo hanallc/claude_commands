@@ -29,6 +29,7 @@ from scripts.agents.test_catch_up import claude_record, codex_item, codex_messag
 from scripts.herdr import herdr, pane_launch, worker_panes
 from scripts.herdr.herdr_types import HerdrFailure
 from scripts.lib import conf, conf_fixture, models_registry, session_folder
+from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.test_models_registry import write_registry
 from scripts.production import staff
 from scripts.production.cli_fixture import invoke_cli
@@ -48,9 +49,9 @@ class RoleFamilyPilotTests(unittest.TestCase):
 
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
-        self.parent: staff.StaffRow = staff.StaffRow(staff.StaffId(str(uuid4())), "showrunner", "i1716-pilot-parent",
+        self.parent: staff.StaffRow = staff.StaffRow(staff.StaffId(str(uuid4())), "test_showrunner", "i1716-pilot-parent",
             staff.StaffRoot(), current_session=staff.StaffId(str(uuid4())))
-        self.unit: staff.StaffRow = staff.StaffRow(staff.StaffId(str(uuid4())), "unit", "i1716-pilot-unit",
+        self.unit: staff.StaffRow = staff.StaffRow(staff.StaffId(str(uuid4())), "test_unit", "i1716-pilot-unit",
             staff.ReportsTo(self.parent.id), current_session=staff.StaffId(str(uuid4())), unit_type=staff.UnitDetails("direct"))
 
     @override
@@ -72,10 +73,11 @@ class RoleFamilyPilotTests(unittest.TestCase):
         self.staff_file = self.root / "staff.json"
         self.registry = config / "models.conf"
         routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1", showrunners="claude1", producers="claude1"),
-                                  "codex2")
+                                  "codex2", test=role_map.TestAccounts(claude="claude1", codex="codex2"))
         account_state = self.root / ".local/state/accounts"
         account_state.mkdir(parents=True)
-        _ = (account_state / "groups.json").write_text(json.dumps(routes.groups), encoding="utf-8")
+        groups = checked_groups_file(account_state / "groups.json")
+        _ = groups.write_text(json.dumps({**routes.groups, "test": {"claude": "claude1", "codex": "codex2"}}), encoding="utf-8")
         _ = (account_state / "accounts.json").write_text(json.dumps({"workers": routes.workers}), encoding="utf-8")
         _ = write_registry(self.registry, {"roles": {
             "design_reviewer": "claude:sonnet:medium", "worker.review": "codex:sol:high",
@@ -233,25 +235,27 @@ status.accounts.age_limit_seconds=45
         page = self.accounts_page(
             (designer, "workers", accounts.ObservedSessionModel(design.settings.model, design.settings.effort)),
             (reviewer, "workers", accounts.ObservedSessionModel("claude-sonnet-fixture", review.settings.effort)),
-            (ordinary, "workers", accounts.ObservedSessionModel("gpt-6.2-sol", "high")),
+            (ordinary, "test_worker", accounts.ObservedSessionModel("gpt-6.2-sol", "high")),
             move_form=True,
         )
-        self.assert_model(page, designer, design.settings.model, design.settings.effort, "designer")
-        self.assert_model(page, reviewer, "claude-sonnet-fixture", review.settings.effort, "reviewer")
-        self.assert_model(page, ordinary, "gpt-6.2-sol", "high", "workers")
-        self.assertNotIn('id="model-count-gpt-6.2-astra-xhigh-workers"', page)
-        self.assertNotIn('id="model-count-claude-sonnet-fixture-medium-workers"', page)
         after = self.accounts_page(
             (reviewer, "workers", accounts.ObservedSessionModel("claude-sonnet-fixture", review.settings.effort)),
-            (ordinary, "workers", accounts.ObservedSessionModel("gpt-6.2-sol", "high")),
+            (ordinary, "test_worker", accounts.ObservedSessionModel("gpt-6.2-sol", "high")),
             move_form=True,
         )
-        self.assertNotIn('data-model-sort="designer"', after)
-        self.assert_model(after, reviewer, "claude-sonnet-fixture", review.settings.effort, "reviewer")
-        self.assert_model(after, ordinary, "gpt-6.2-sol", "high", "workers")
+        for markup, codex_busy in ((page, 2), (after, 1)):
+            _, label, rest = markup.partition('aria-label="test_worker busy sessions, last 24 hours"')
+            self.assertTrue(label)
+            details = "</tr>".join(rest.split("</tr>", 3)[1:3])
+            for account, busy in (("codex2", codex_busy), ("claude1", 1)):
+                self.assertRegex(details, rf'>{account}</span></td><td[^>]*>[^\n]*?</td><td class="right">{busy}</td>')
+            self.assertNotIn('data-model-sort="designer"', markup)
+            self.assertNotIn('data-model-sort="reviewer"', markup)
+            for model in ("gpt-6.2-astra-xhigh", "claude-sonnet-fixture-medium", "gpt-6.2-sol-high"):
+                self.assertNotIn(f'id="model-count-{model}-workers"', markup)
 
     def document_worker(self, name: str, role: staff.WorkerRole, family: staff.NativeFamily, home: Path) -> staff.StaffRow:
-        return staff.StaffRow(staff.StaffId(str(uuid4())), "worker", f"i1716-pilot-{name}", staff.ReportsTo(self.unit.id),
+        return staff.StaffRow(staff.StaffId(str(uuid4())), "test_worker", f"i1716-pilot-{name}", staff.ReportsTo(self.unit.id),
                               current_session=staff.StaffId(str(uuid4())), role=staff.KnownWorkerRole(role),
                               home=staff.SessionHome(home), ownership=staff.RecordedOwnership(1, family, remote.local_machine()))
 
@@ -595,7 +599,7 @@ status.accounts.age_limit_seconds=45
             + "import json, os, sys\nprint(json.dumps([sys.argv[1:], dict(os.environ)]))\n", encoding="utf-8")
         claude_binary.chmod(0o700)
         os.environ["CLAUDE_BIN"] = str(claude_binary)
-        producer = replace(self.parent, id=staff.StaffId(str(uuid4())), kind="producer",
+        producer = replace(self.parent, id=staff.StaffId(str(uuid4())), kind="test_producer",
                            name="i1716-pilot-producer", current_session=staff.StaffId(str(uuid4())))
         showrunner = replace(self.parent, doc=staff.LiveDoc(remote.local_machine(), self.root / "production.md"))
         worker = self.document_worker("worker", "review", "claude", self.root / ".claude1")

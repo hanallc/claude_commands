@@ -35,7 +35,7 @@ from scripts.herdr import herdr
 from scripts.herdr import herdr_types
 from scripts.message import sessions, codex_daemon, session_records
 from scripts.production import staff, session_staff, worker_admission
-from scripts.production.development_roles import base_kind, is_test_role
+from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.accounts import accounts, moves
 from scripts.lib import conf, limit_stops, models_registry, nix_env, operation_deadline, session_folder, session_footer, unit_runs, resume_message
 from scripts.lib.atomic_file import create_text_atomic
@@ -249,7 +249,7 @@ _PROFILE_RECOVERY_EXTENSIONS: dict[staff.Kind, ProfileRecoveryExtension] = {
 def export_profile_work(launch: ProfileSwitchLaunch) -> ProfileWorkState:
     """Keep the role's run and work receipts alongside its switch claim."""
     member = launch.member
-    run, dispatch = _PROFILE_RECOVERY_EXTENSIONS[member.kind](launch)
+    run, dispatch = _PROFILE_RECOVERY_EXTENSIONS[base_kind(member.kind)](launch)
     return ProfileWorkState(run=run, dispatch_id=dispatch.assignment_id, dispatch_state=dispatch.state.value,
                             accepted_messages=sorted(member.delivery_receipts), pending_messages=sorted(member.pending_deliveries),
                             restart_held=member.id in shutdown_record.read())
@@ -261,7 +261,7 @@ def restore_profile_work(launch: ProfileSwitchLaunch, source: staff.StaffRow, pu
     if (published.id, published.kind, published.parent, published.role, published.worktree, published.run, published.paused) != (
             source.id, source.kind, source.parent, source.role, source.worktree, source.run, source.paused):
         raise ValueError("the destination did not retain the source role state")
-    run, dispatch = _PROFILE_RECOVERY_EXTENSIONS[source.kind](launch)
+    run, dispatch = _PROFILE_RECOVERY_EXTENSIONS[base_kind(source.kind)](launch)
     if run != state["run"] or state["dispatch_id"] and state["dispatch_id"] != dispatch.assignment_id:
         raise ValueError("the destination did not retain the saved dispatch")
     if not set(state["accepted_messages"]).issubset(published.delivery_receipts):
@@ -284,7 +284,7 @@ def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,
     from scripts.herdr import worker_panes
 
     role = base_kind(row.kind)
-    if not is_test_role(row.name) or role == "session":
+    if not is_test_kind(row.kind) or role == "session":
         raise ValueError("profile switches require a continuing test role")
     if isinstance(row.design_claim, staff.DesignWorkerClaim):
         raise ValueError("document jobs keep their launch profile")
@@ -305,7 +305,7 @@ def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,
         configuration = models_registry.current_launch_snapshot()
     admission: worker_admission.WorkerStartAllowed | DirectorSwitchAdmission = DirectorSwitchAdmission()
     identity = str(row.current_session) if resume_source else ""
-    if row.kind == "worker":
+    if base_kind(row.kind) == "worker":
         admission = worker_admission.admit_switch_worker(row, worker_panes.worker_run(row, record=record))
         checked = worker_panes.checked_role_policy(
             worker_panes.dispatch_role(row), settings.kind, configuration=configuration, member=row)
@@ -326,7 +326,7 @@ def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,
             environment, arguments = command.environment, command.arguments
         else:
             environment = code_mode.launch_environment(row.code_mode, named_account_environment(home))
-            if row.kind == "producer":
+            if base_kind(row.kind) == "producer":
                 arguments = producer_arguments(row.name, settings, configuration, mode=row.code_mode)
             else:
                 environment["ENABLE_TOOL_SEARCH"] = "true"
@@ -412,7 +412,7 @@ def verify_live_pane_profile(client: herdr.Herdr, pane: str, identity: str,
         home = process_account_home(process.environment, "CODEX_HOME", "codex")
         footer = client.command_footer(pane, terminal, target=identity, codex=True)
         wanted = settings.model
-        visible = accounts.codex_pane_models(client, pane, terminal, identity, home, footer)
+        visible = accounts.codex_pane_models(client, pane, terminal, identity, home, footer, retry_rollout=True)
     if not any(current.model == wanted and (not settings.effort or current.effort == settings.effort)
                for current in visible):
         raise ValueError(f"{pane}: the live profile does not match {settings.model}:{settings.effort or 'native effort'}")
@@ -571,11 +571,11 @@ def resume_profile_work(launch: ProfileSwitchLaunch, published: staff.StaffRow, 
                    "If the source transcript is missing, continue with the saved work.\n")
     work = export_profile_work(launch)
     command = ""
-    if published.kind == "unit":
+    if base_kind(published.kind) == "unit":
         command = f"Resume the unit with {staff.unit_command(published)}."
-    elif published.kind == "showrunner" and isinstance(published.doc, staff.LiveDoc):
+    elif base_kind(published.kind) == "showrunner" and isinstance(published.doc, staff.LiveDoc):
         command = f"Resume the production with /showrunner:produce {published.doc.path} resume."
-    elif published.kind == "producer":
+    elif base_kind(published.kind) == "producer":
         command = "Resume the producer with /producer:produce."
     elif work["dispatch_id"]:
         command = f"Continue the saved dispatch {work['dispatch_id']}."
@@ -857,10 +857,10 @@ class BulkReport:
     _progress_lock: Lock = field(default_factory=Lock, init=False, repr=False, compare=False)
 
     def track(self, row: staff.StaffRow, record: staff.StaffSnapshot) -> None:
-        owner = record.parent_of(row) if row.kind == "worker" else row
+        owner = record.parent_of(row) if base_kind(row.kind) == "worker" else row
         with self._progress_lock:
-            self.targets[row.id] = f"{owner.name} / {row.name}" if row.kind == "worker" and owner is not None else row.name
-            if owner is not None and owner.kind in ("unit", "showrunner"):
+            self.targets[row.id] = f"{owner.name} / {row.name}" if base_kind(row.kind) == "worker" and owner is not None else row.name
+            if owner is not None and base_kind(owner.kind) in ("unit", "showrunner"):
                 self.units[row.id] = owner.name
 
     def failure(self, key: str, name: str, reason: str) -> None:
@@ -1563,7 +1563,7 @@ def _observations(record: staff.StaffSnapshot, client: herdr.Herdr) -> RestartOb
 def leaves_record(row: staff.StaffRow, record: staff.StaffSnapshot, *,
                   runs: dict[str, list[str]] | None = None) -> str | None:
     """Name why this row never restarts, so its id leaves the restart record; None when it can restart."""
-    if row.kind != "worker":
+    if base_kind(row.kind) != "worker":
         return None
     worker = cast(WorkerRestore, cast(object, import_module("scripts.production.worker")))
     skip = worker.not_restored(row, record, runs=runs)
@@ -1598,17 +1598,17 @@ def _restore_workers(row: staff.StaffRow, record: staff.StaffSnapshot, *,
 
     started_panes: dict[staff.StaffId, str] = {}
     only: frozenset[staff.StaffId] | Literal["all"] = "all"
-    if row.kind == "worker":
+    if base_kind(row.kind) == "worker":
         parent = record.parent_of(row)
         if parent is None:
             raise OSError("worker parent is unavailable")
         members = [row]
         only = frozenset({row.id})
-    elif row.kind in ("unit", "showrunner"):
+    elif base_kind(row.kind) in ("unit", "showrunner"):
         if (bulk := _BULK_REPORT.get()) is not None:
             bulk.finish(row.id)
         parent = row
-        members = record.find(kind="worker", parent=parent.id)
+        members = record.children(parent.id, "worker")
         if not members:
             return ""
     else:
@@ -1654,11 +1654,11 @@ def restore_profile_move_workers(director: staff.StaffId) -> None:
 
     record = staff.initial_snapshot()
     row = record.by_id(director)
-    if row is None or not is_test_role(row.name):
+    if row is None or not is_test_kind(row.kind):
         raise ValueError("the moved test director is unavailable")
-    children = record.find(kind="worker", parent=row.id)
+    children = record.find(kind="test_worker", parent=row.id)
     for child in children:
-        if not is_test_role(child.name):
+        if not is_test_kind(child.kind):
             continue
         configured = member_launch.configured_launch(child.id)
         selected = accounts.configured_launch_account(configured)
@@ -1667,7 +1667,7 @@ def restore_profile_move_workers(director: staff.StaffId) -> None:
             restored = worker.restore(row.id, record=record, only=frozenset({child.id}), account=selected)
         if restored != worker.ExitCode.OK:
             raise OSError(f"{child.name}: worker restore is unconfirmed")
-    live_children = frozenset(child.id for child in children if not is_test_role(child.name))
+    live_children = frozenset(child.id for child in children if not is_test_kind(child.kind))
     if live_children and worker.restore(row.id, record=record, only=live_children) != worker.ExitCode.OK:
         raise OSError(f"{row.name}: worker restore is unconfirmed")
 
@@ -1813,16 +1813,16 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
         if isinstance(live, herdr.LiveConversation):
             if live.pids:
                 member_account.repair_home(row, live.kind, live.pids[0])
-            if row.kind == "worker" and live_worker_recovery is LiveWorkerRecovery.RESTORE_BEFORE_REMOVAL:
+            if base_kind(row.kind) == "worker" and live_worker_recovery is LiveWorkerRecovery.RESTORE_BEFORE_REMOVAL:
                 return restore_workers(row, record, observed=observed, target_account=target_account)
-            if row.kind != "worker" and worker_scope is WorkerRestartScope.FOLLOW_OWNER:
+            if base_kind(row.kind) != "worker" and worker_scope is WorkerRestartScope.FOLLOW_OWNER:
                 _ = (restore_workers(row, record) if observed is None else
                      restore_workers(row, record, observed=observed))
             print(f"{row.name}: unchanged")
             return ""
         if isinstance(live, herdr.UnknownConversation):
             herdr.conversation_note(live)
-        if row.kind == "worker":
+        if base_kind(row.kind) == "worker":
             return restore_workers(row, record, observed=observed, target_account=target_account)
         machine, folder = shutdown_record.launch_folder(row, record, resolver=resolver)
         from scripts.agents import remote
@@ -1841,8 +1841,8 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
             if isinstance(reading, code_mode.TranscriptUnavailable):
                 raise OSError(" ".join(reading.reason.splitlines()))
             switch = reading
-        test_role = is_test_role(row.name)
-        if row.kind == "producer":
+        test_role = is_test_kind(row.kind)
+        if base_kind(row.kind) == "producer":
             if test_role and configuration is None:
                 configuration = models_registry.launch_snapshot()
             kind, environment, arguments = (producer_resume(row, original, configuration=configuration)
@@ -1906,7 +1906,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
         reuse_deadline = time.monotonic() + operation_deadline.remaining(start_seconds)
         workspace = herdr.row_workspace(row, record, row.name)
         caller_pane = os.environ.get("HERDR_PANE_ID", "") if isinstance(switch, code_mode.CodeModeSwitch) else ""
-        if row.kind == "producer":
+        if base_kind(row.kind) == "producer":
             destination = client.producer_row_tab(str(row.id), row.name, workspace, record=record)
         elif caller_pane and original is not None and original["pane_id"] == caller_pane:
             destination = herdr.NewTab(workspace, row.name)
@@ -1928,7 +1928,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
         elif isinstance(opening, PausedRestartNotice):
             opening = opening.for_backend(kind)
         expectation = None
-        if row.kind == "producer":
+        if base_kind(row.kind) == "producer":
             if configuration is not None and models_registry.producer_profile_is_bound(row.name, configuration):
                 profile = models_registry.producer_launch_settings(name=row.name, configuration=configuration)
                 expectation = pane_record.producer_launch_request(
@@ -1977,7 +1977,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                     source_pane = pane_launch.ResumeSourcePane(original["pane_id"])
                     if state is RetainedPaneState.SHELL:
                         panes = [retained]
-                        if row.kind == "producer" and source_client.session == client.session:
+                        if base_kind(row.kind) == "producer" and source_client.session == client.session:
                             target = client.producer_row_tab(str(row.id), row.name, workspace, record=record)
                     elif state is RetainedPaneState.FOREIGN:
                         source_pane = pane_launch.ResumeSourceAbsent.OTHER_OWNER
@@ -1986,7 +1986,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
             elif panes:
                 pane = panes[0]
                 source_pane = pane_launch.ResumeSourcePane(str(pane["pane_id"]))
-                if (row.kind != "producer" and source_client.session == client.session
+                if (base_kind(row.kind) != "producer" and source_client.session == client.session
                         and str(pane["pane_id"]) != caller_pane
                         and pane.get("terminal_id")
                         and (pane in evidence.scan.found.get(row.id, ())
@@ -2030,7 +2030,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
             since = datetime.now(timezone.utc)
             if kind == "claude":
                 opening = opening.prepare_for_launch(since)
-            if (not paused_restart and row.kind in ("unit", "showrunner")
+            if (not paused_restart and base_kind(row.kind) in ("unit", "showrunner")
                     and isinstance(resume_checks, DirectorResumeChecks)):
                 reader = (cast(herdr.TranscriptCursor, opening.cursor) if kind == "claude" else
                           CodexResumeTranscript(transcript, since))
@@ -2118,7 +2118,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                         "The director checks the continuation message.", row.name, director_check=True)
                 else:
                     _anomaly(row, f"continuation message was not sent: {error}")
-        if row.kind == "producer":
+        if base_kind(row.kind) == "producer":
             home = selected.dir if isinstance(selected, accounts.NamedAccount) else selected.home
             try:
                 _ = staff.set_home(row.id, staff.SessionHome(home.absolute()))
@@ -2241,7 +2241,7 @@ def _read_live_members(rows: Iterable[staff.StaffRow], record: staff.StaffSnapsh
                         and (home := hosted.get(str(row.current_session))) is not None
                         and home.resolve() == account.home.resolve()):
                     selected.append(row)
-                elif row.kind == "worker" and not observed.pids and (
+                elif base_kind(row.kind) == "worker" and not observed.pids and (
                         observed.kind == "claude" or str(row.current_session) not in hosted):
                     print(f"{row.name}: left alone; account unknown")
             elif isinstance(observed, herdr.UnknownConversation):
@@ -2383,7 +2383,7 @@ def live_rows(record: staff.StaffSnapshot, client: herdr.Herdr, *, save_tabs: bo
             owners = [row for row in record.rows if row.id in observed.pane_owners]
             observations = worker_panes.observe_parents(owners, record) if owners else {}
         else:
-            parents = {parent.id for row in rows if row.kind == "worker"
+            parents = {parent.id for row in rows if base_kind(row.kind) == "worker"
                        and (parent := record.parent_of(row)) is not None}
             owners = [row for row in record.rows if row.id in parents]
             observations = worker_panes.observe_parents(
@@ -2445,7 +2445,7 @@ def prune_live_rows(reading: CompleteLiveRows | PartialLiveRows, *,
         return
     saved = set(shutdown_record.read())
     for row in reading.rows:
-        if row.kind == "worker" or str(row.id) not in saved:
+        if base_kind(row.kind) == "worker" or str(row.id) not in saved:
             continue
         try:
             with staff.row_operation(str(row.id)):
@@ -2744,7 +2744,7 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
     members_by_holder: dict[staff.StaffId, list[str]] = {}
     selected_ids = {row.id for row in selected}
     for row in selected:
-        parent = record.parent_of(row) if row.kind == "worker" else None
+        parent = record.parent_of(row) if base_kind(row.kind) == "worker" else None
         holder = (parent if worker_scope is WorkerRestartScope.FOLLOW_OWNER
                   and parent is not None and parent.id in selected_ids else row)
         holders[holder.id] = holder
@@ -2793,7 +2793,7 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
 
     if stop_all and after_stop is AfterStop.RESTART:
         for row in selected:
-            if row.kind != "worker":
+            if base_kind(row.kind) != "worker":
                 continue
             policy = checked_role_policy(dispatch_role(row), member=row)
             if isinstance(policy, StartRefused):
@@ -2827,7 +2827,7 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
             current_record = staff.initial_snapshot()
             for identity, policy in checked.items():
                 row = current_record.by_id(identity)
-                if row is None or row.kind != "worker" or row.role != staff.KnownWorkerRole(policy.role):
+                if row is None or base_kind(row.kind) != "worker" or row.role != staff.KnownWorkerRole(policy.role):
                     changed.add(identity)
                     role = row.role.value if row is not None and isinstance(row.role, staff.KnownWorkerRole) else "unavailable"
                     _anomaly(row or record.rows_by_id[identity],
@@ -2855,12 +2855,12 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
                                         if staff.StaffId(member) not in changed])
                 recorded.set()
                 previous_hold: staff.Paused | staff.Active | None = None
-                if after_stop is AfterStop.KEEP_STOPPED and holder.kind == "producer":
+                if after_stop is AfterStop.KEEP_STOPPED and base_kind(holder.kind) == "producer":
                     try:
                         current = staff.initial_snapshot().rows_by_id.get(holder.id)
                         if current is None:
                             raise staff.StaffNotFound(holder.id)
-                        if (current.kind != "producer" or current.current_session != holder.current_session
+                        if (base_kind(current.kind) != "producer" or current.current_session != holder.current_session
                                 or current.worktree != holder.worktree):
                             raise ValueError("the producer changed before the stop")
                         if not isinstance(current.exited, staff.Exited):
@@ -2872,12 +2872,12 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
                             shutdown_record.remove_started([str(holder.id)])
                         return False, ()
                 workers: tuple[staff.StaffId, ...] = ()
-                if worker_scope is WorkerRestartScope.FOLLOW_OWNER and holder.kind in ("unit", "showrunner"):
+                if worker_scope is WorkerRestartScope.FOLLOW_OWNER and base_kind(holder.kind) in ("unit", "showrunner"):
                     failures: dict[staff.StaffId, str] = {}
                     unresolved = stop_resume.stop_unit_workers(holder.id, record, codex=observed.codex,
                                                               keep_running=keep_running.union(changed), failures=failures)
                     if unresolved and holder.id in observed.pane_owners:
-                        workers = tuple(child.id for child in record.find(kind="worker", parent=holder.id)
+                        workers = tuple(child.id for child in record.children(holder.id, "worker")
                                         if child.id in selected_ids and (not failures or child.id in failures))
                         if report is not None and after_stop is AfterStop.KEEP_STOPPED:
                             for identity in workers:
@@ -2888,7 +2888,7 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
                 if stopped and operation is not None and after_stop is AfterStop.RESTART:
                     operation.claim_rows([member for member in saved_by_holder[holder.id]
                                           if staff.StaffId(member) not in changed and staff.StaffId(member) not in workers])
-                if not stopped and holder.kind != "worker":
+                if not stopped and base_kind(holder.kind) != "worker":
                     if previous_hold is not None:
                         _ = staff.set_hold(str(holder.id), previous_hold)
                     if holder.id not in saved_before:
@@ -2938,7 +2938,7 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
             except errors as error:
                 unconfirmed.add(identity)
                 if identity in observed.pane_owners:
-                    unconfirmed_workers.update(child.id for child in record.find(kind="worker", parent=identity)
+                    unconfirmed_workers.update(child.id for child in record.children(identity, "worker")
                                                if child.id in selected_ids)
                 _anomaly(holder, error)
             except BaseException as error:
@@ -3009,11 +3009,11 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
                 replace(issue, reason=f"{issue.reason.rstrip('.')}. {reason}", step=f"{issue.step} {step}", operator=True))
 
     def remove_started(holder: staff.StaffRow) -> None:
-        if (holder.kind == "producer"
+        if (base_kind(holder.kind) == "producer"
                 and (isinstance(holder.exited, staff.Exited) or isinstance(holder.paused, staff.Paused))):
             _ = staff.resume(str(holder.id))
         resolved = resume_checks.worker_restores.resolved(holder.id)
-        if report is not None and holder.kind in ("unit", "showrunner") and isinstance(holder.paused, staff.Paused):
+        if report is not None and base_kind(holder.kind) in ("unit", "showrunner") and isinstance(holder.paused, staff.Paused):
             for member in members_by_holder[holder.id]:
                 identity = staff.StaffId(member)
                 if identity != holder.id and identity not in blocked_workers:
@@ -3021,7 +3021,7 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
                                                      "The director resumes the session when ready.")
         done = [member for member in members_by_holder[holder.id]
                 if (member_id := staff.StaffId(member)) not in blocked_workers
-                and (member_id in resolved or record.rows_by_id[member_id].kind != "worker")]
+                and (member_id in resolved or base_kind(record.rows_by_id[member_id].kind) != "worker")]
         if done:
             try:
                 shutdown_record.remove_started(done)
@@ -3073,14 +3073,14 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
                 print(f"{name}: restart anomaly: {reason}; removed from the restart record", file=sys.stderr)
                 return RestartDisposition.REMOVED
             current_record = replace(current_record, rows=tuple(row for row in current_record.rows if row.id not in blocked_workers))
-            if current.kind in ("unit", "showrunner") and isinstance(current.exited, staff.Exited):
+            if base_kind(current.kind) in ("unit", "showrunner") and isinstance(current.exited, staff.Exited):
                 if report is not None:
                     step = "The director resumes the session when ready." if report.reboot else "The session stays stopped."
                     for member in members_by_holder[holder.id]:
                         report.issues[member] = FollowUp(report.targets[member], f"{current.name} is exited", step)
                 print(f"{current.name}: exited")
                 return RestartDisposition.HELD
-            director = current.kind in ("unit", "showrunner")
+            director = base_kind(current.kind) in ("unit", "showrunner")
             paused = director and isinstance(current.paused, staff.Paused)
             scope = WorkerRestartScope.SELECTED_ROWS if paused else worker_scope
             if holder.id in unconfirmed:
@@ -3088,10 +3088,10 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
                 if isinstance(fresh, herdr.UnknownConversation):
                     raise OSError(fresh.reason)
                 if isinstance(fresh, herdr.LiveConversation):
-                    if report is not None and current.kind != "worker":
+                    if report is not None and base_kind(current.kind) != "worker":
                         report.finish(current.id)
                     try:
-                        if current.kind == "worker" or scope is WorkerRestartScope.FOLLOW_OWNER:
+                        if base_kind(current.kind) == "worker" or scope is WorkerRestartScope.FOLLOW_OWNER:
                             _ = _restore_workers(current, current_record, observed=observed,
                                                  reports=resume_checks.worker_restores)
                     except WorkerRestoreIncomplete:
@@ -3108,7 +3108,7 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
                 opening = herdr.OpeningPrompt(resume_message.resume_message(why, workers=resume_message.worker_mode()))
             launch_row = (start_row if success_report is RestartSuccessReport.START_ROW else
                           partial(start_row, success_report=success_report))
-            if current.kind == "worker":
+            if base_kind(current.kind) == "worker":
                 launch_row = partial(launch_row, live_worker_recovery=LiveWorkerRecovery.RESTORE_BEFORE_REMOVAL)
             try:
                 if scope is WorkerRestartScope.FOLLOW_OWNER:
@@ -3130,7 +3130,7 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
         members = members_by_holder[holder.id]
         if disposition in (RestartDisposition.HELD, RestartDisposition.REMOVED):
             return
-        if report is not None and holder.kind != "worker":
+        if report is not None and base_kind(holder.kind) != "worker":
             report.finish(holder.id)
         started.extend(member for member in members if staff.StaffId(member) not in blocked_workers)
         if disposition is RestartDisposition.STARTED and isinstance(holder.worktree, staff.PresentWorktree):
@@ -3179,7 +3179,7 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
         holder = failed.holder
         fresh: herdr.LiveConversation | herdr.StoppedConversation | herdr.UnknownConversation
         fresh = herdr.UnknownConversation(str(failed.error))
-        if not stop_requested() and holder.kind in ("unit", "showrunner"):
+        if not stop_requested() and base_kind(holder.kind) in ("unit", "showrunner"):
             try:
                 fresh = herdr.read_conversation(str(holder.current_session))
             except errors:

@@ -16,6 +16,8 @@ from enum import Enum, auto
 from pathlib import Path
 from typing import TYPE_CHECKING, Generic, TypeVar, cast
 
+from scripts.production.development_roles import is_test_kind
+
 if TYPE_CHECKING:
     from scripts.production import staff
 
@@ -66,6 +68,8 @@ def assignment(record: staff.StaffSnapshot, session_id: str) -> tuple[str, str]:
     row = record.by_current_session(session_id)
     if row is None:
         return "unassigned", "unassigned"
+    if is_test_kind(row.kind):
+        return f"{row.name} {row.kind}", row.kind
     if row.kind == "showrunner":
         return f"{row.name} showrunner", "showrunner"
     if row.kind == "worker":
@@ -109,7 +113,7 @@ def read_staff(path: Path) -> RenderRead[staff.StaffSnapshot]:
 
 def read_branch(payload: dict[str, object], pwd: str, role: str) -> RenderRead[str]:
     sources = RenderSources()
-    return RenderRead(current_branch(payload, pwd, sources) if role == "unit-director" else "", sources)
+    return RenderRead(current_branch(payload, pwd, sources) if role in ("unit-director", "test_unit") else "", sources)
 
 
 def read_adhoc(session_id: str, members: staff.StaffSnapshot) -> RenderRead[str]:

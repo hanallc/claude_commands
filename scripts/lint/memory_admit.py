@@ -2298,9 +2298,9 @@ def head_policy(inputs: QueueInputs, now: float, policy: AdmissionPolicy, next_s
         held_owners = {records.waiter_owner(entry.waiter)
                        for entry in admissions
                        if entry.decision.reused_slot and isinstance(entry.decision.order_hold, HeldBehindHead)}
+        # A held owner cannot use its claim, so the claim returns to the line, planned or timed (List 2856).
         returned = {slot.slot.reservation for slot in inputs.slots
-                    if isinstance(slot, ContinuationSlot) and slot.owner in held_owners
-                    and isinstance(slot.slot.lifetime, records.TimedHold)}
+                    if isinstance(slot, ContinuationSlot) and slot.owner in held_owners}
         if not returned and isinstance(room, MemoryRoom):
             returned = planned_holds_to_release(inputs, ordered, admissions, now, policy, next_start)
         if not returned:
@@ -2340,6 +2340,30 @@ def repository_run_owner(row: Reservation | Waiter) -> str:
     if isinstance(run, LiveBuildRun):
         return records.run_owner(run.pid, run.start_time)
     return records.run_owner(row["pid"], row["start_time"])
+
+
+def holder_name(row: Waiter) -> str:
+    """Name a step by session and step, the words a wait line shows for what holds it (List 2862)."""
+    return f"{row.get('session_name') or row.get('unit') or 'run ' + str(row['pid'])} {row.get('step', '')}"
+
+
+def reservation_holder_name(row: Reservation) -> str:
+    """Name an admitted step by the session of its queue row and its own step."""
+    waiter = row.get("queue_waiter")
+    name = waiter.get("session_name") or waiter.get("unit") if waiter is not None else ""
+    return f"{row.get('session_name') or name or 'run ' + str(row['pid'])} {row['step']}"
+
+
+def run_holder_names(inputs: QueueInputs) -> dict[str, str]:
+    """Name each run owner by its running step; a run between steps keeps the "between steps" name."""
+    names = {records.run_owner(step.run.pid, step.run.start_time): f"{step.session_name or step.unit} {step.step}"
+             for step in inputs.running if isinstance(step.run, LiveBuildRun) and (step.session_name or step.unit)}
+    names.update((repository_run_owner(row), reservation_holder_name(row)) for row in inputs.reservations)
+    return names
+
+
+def folder_holder_names(holders: Mapping[str, Sequence[str]], folder: placement.CargoFolder | None) -> tuple[str, ...]:
+    return tuple(holders.get(str(folder.path), ())) if folder is not None else ()
 
 
 def reserved_repository_runs(inputs: QueueInputs, limits: records.RepositoryRunLimits) -> dict[str, set[str]]:
@@ -2403,13 +2427,20 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
     # The reservation is the slot: it ends at release or when its owner exits.
     gpu_used = Counter(gpu.count_key(gpu_test_repository(row))
                        for row in inputs.reservations if gpu_test_reservation(row, gpu))
+    gpu_holders: dict[str, list[str]] = {}
+    for reserved in inputs.reservations:
+        if gpu_test_reservation(reserved, gpu):
+            gpu_holders.setdefault(gpu.count_key(gpu_test_repository(reserved)), []).append(
+                reservation_holder_name(reserved))
     limits = policy.repository_runs
     repository_runs = reserved_repository_runs(inputs, limits)
+    run_names = run_holder_names(inputs)
     run_limit_waiters: dict[str, str] = {}
     first_held_by_run_limit: dict[str, RankedWaiter] = {}
     first_for_folder: dict[placement.CargoFolder, Waiter] = {}
     started_folders: set[placement.CargoFolder] = set()
     gpu_folders: set[placement.CargoFolder] = set()
+    folder_holders = {path: list(names) for path, names in inputs.cargo_folder_holders.items()}
     folder_slot_bytes: dict[placement.CargoFolder, int] = {}
     for owner, claim in claims.items():
         folder = inputs.cargo_folders.get(owner)
@@ -2448,11 +2479,13 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
             decision = AdmissionDecision("admit" if can_start else "hold",
                 need + safety, 0, safety, used, charged=used + kept, free_passes=fits, reused_slot=reused,
                 room=RoomCheck(need, floor_room, fits, basis=Fits() if fits else DoesNotFit()))
-            cargo_folder = placement.CargoFolderWait() if folder_busy else placement.CargoFolderFree()
+            cargo_folder = (placement.CargoFolderWait(folder_holder_names(folder_holders, folder)) if folder_busy
+                            else placement.CargoFolderFree())
             decisions.append(WaiterAdmission(row, decision, state, cargo_folder))
             if can_start:
                 if folder is not None:
                     gpu_folders.add(folder)
+                    folder_holders.setdefault(str(folder.path), []).append(holder_name(row))
                 memory_head_seen = True
                 remaining += held - need
                 available_for_floor -= need
@@ -2474,7 +2507,8 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
         run_wait: records.RunLimitFree | records.RunLimitWait = records.RunLimitFree()
         if (isinstance(limit, records.RepositoryRunLimit) and runs is not None
                 and (limit.maximum == 0 or follows_run_limit and len(runs) >= limit.maximum)):
-            run_wait = records.RunLimitWait(len(runs), limit.maximum, repository, inputs.local_machine)
+            run_wait = records.RunLimitWait(len(runs), limit.maximum, repository, inputs.local_machine,
+                                            tuple(sorted(run_names.get(held, "run " + held) for held in runs)))
         earlier = first_for_folder.get(folder, NoWaiter()) if folder is not None else NoWaiter()
         if not isinstance(earlier, NoWaiter):
             earlier_limit = run_limit_waiters.get(records.waiter_owner(earlier))
@@ -2499,7 +2533,7 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
                  and (within or readable and clear and room_passes) and (reused or not spacing))
         gpu_step = gpu.holds(row.get("repository_name", ""), row.get("step", ""))
         gpu_key, gpu_limit = gpu.count_key(repository), gpu.limit(repository)
-        gpu_wait = (GpuSlotWait(gpu_used[gpu_key], gpu_limit)
+        gpu_wait = (GpuSlotWait(gpu_used[gpu_key], gpu_limit, tuple(gpu_holders.get(gpu_key, ())))
                     if gpu_step and gpu_used[gpu_key] >= gpu_limit
                     else GpuSlotFree())
         order_hold: NoOrderHold | HeldBehindHead = NoOrderHold()
@@ -2526,7 +2560,8 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
             room_passes, order_hold, 0.0 if reused else spacing,
             reused_slot=reused, room=RoomCheck(extra, checked_room, room_passes, basis=basis),
             gpu=gpu_wait, run_limit=run_wait)
-        cargo_folder = placement.CargoFolderWait() if folder_busy else placement.CargoFolderFree()
+        cargo_folder = (placement.CargoFolderWait(folder_holder_names(folder_holders, folder)) if folder_busy
+                        else placement.CargoFolderFree())
         # A row that waits for its own repository limit, or behind such a row, holds back no
         # other repository, also when it is not ready or does not fit in memory. Its place as
         # memory head starts only when its limit no longer holds it (rule 8).
@@ -2538,12 +2573,16 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
         if can_start:
             if folder is not None:
                 started_folders.add(folder)
+                folder_holders.setdefault(str(folder.path), []).append(holder_name(row))
             memory_head_seen = True
             remaining += held + released - need
             available_for_floor -= need
             gpu_used[gpu_key] += gpu_step
+            if gpu_step:
+                gpu_holders.setdefault(gpu_key, []).append(holder_name(row))
             if runs is not None:
                 runs.add(run_owner)
+                run_names[run_owner] = holder_name(row)
             if not reused:
                 new_started = True
         elif remote_start_pending and local and not folder_busy and isinstance(order_hold, NoOrderHold):

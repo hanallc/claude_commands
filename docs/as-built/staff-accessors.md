@@ -43,6 +43,7 @@ The first line names the missing duty and gives the `agents duty move` command.
 | `backup-alerts` | `production_backup.conf` `failure_alert_recipient` |
 | `prompt-ledger-alerts` | `prompt_ledger.conf` `alert_to` |
 | `unrouted-alerts` | `review_links.conf` `unrouted_alert_recipient` |
+| `change-record-alerts` | `change_review.conf` `change_record_alert_recipient` |
 | `unit-anomalies` | `production.conf` `unit_anomalies_to` |
 | `showrunner-faults` | `showrunners.conf` `faults_to` |
 | `settings-key-notices` | `settings.conf` `local_key_notice_to` |
@@ -113,7 +114,7 @@ Live rows use the legacy route.
 | `scripts/message/notifier.sh` | `cmd_new`, `instance_tick`, `cmd_tick` | Store the test role and read its recorded owner at fire time. Launch notice recovery when a test document job is pending. |
 | `scripts/production/broadcast.py` | `_recorded_test_recipient`, `_broadcast`, `_orchestrate`, `_remote_broadcast`, `_retry_delivery_id`, `main` | Use a delivery ID for recorded test recipients. Share it with the peer for a selected test recipient or a retry. |
 | `scripts/accounts/unit_watchdog.py` | `_sources`, `_restart` | Use the recorded owner to recover a test unit. |
-| `scripts/production/stall_watch.py` | `watched_staff_unit`, `_showrunner_route`, `showrunner_prompt_work`, `watch_showrunner_prompt`, `watch_pass` | Track test stalls by the recorded owner generation. Skip live Codex panes before unit lookup. |
+| `scripts/production/stall_watch.py` | `watched_staff_unit`, `_showrunner_route`, `showrunner_prompt_work`, `watch_showrunner_prompt`, `_watch_pass` | Track test stalls by the recorded owner generation. Skip live Codex panes before unit lookup. |
 | `scripts/herdr/turn_end.py` | `_native_sender`, `_document_job_turn` | Check recorded sender evidence and the native owner of a test document job. |
 
 `publish_owner` writes the proved owner and generation.
@@ -424,6 +425,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/bind_staff_test_support.py` | write | operation; LiveDoc and PresentWorktree; fixture_member calls ensure |
 | `scripts/production/broadcast.py` | read | initial_snapshot supplies producer membership. StaffUnreadable reports a failure to read it. |
 | `scripts/production/census.py` | read | StaffId |
+| `scripts/production/change_record_alert.py` | read | snapshot gives the name of the duty holder for the Studio line. |
 | `scripts/production/change_review.py` | read | snapshot |
 | `scripts/production/change_review_test_support.py` | write | fixture_member calls ensure for the List keeper |
 | `scripts/production/change_routing.py` | read | duty_holder and resolve_member_reference select the document fallback. authority_snapshot checks if an alert is necessary. |
@@ -490,8 +492,9 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/staff_move.py` | write | cli_result, main, move, operation, snapshot |
 | `scripts/production/staff_sources.py` | write | active, apply_seed, cli_result, ensure, initial_snapshot, native_id, operation, set_doc, snapshot |
 | `scripts/production/staff_test_support.py` | write | ensure, ensure_worker, initial_snapshot, local_snapshot, move, native_id, operation, set_doc, set_run, set_worktree, snapshot, update_current_session |
-| `scripts/production/stall_watch.py` | read | snapshot |
+| `scripts/production/stall_watch.py` | read | The snapshot shows the unit's showrunner and the destinations in the merge line. |
 | `scripts/production/store_owner.py` | read | snapshot |
+| `scripts/production/stranded_checkpoints.py` | read | active, StaffRow, StaffSnapshot; finds the active showrunner of a checkpoint's unit |
 | `scripts/production/style_units.py` | read | snapshot |
 | `scripts/production/the_list.py` | write | `snapshot` and `by_current_session` identify the caller. `by_id` checks owners and Go teams and targets. `make_top_priority` writes `set_producer_top_item`. |
 | `scripts/production/tidy_wrapped.py` | read | initial_snapshot |

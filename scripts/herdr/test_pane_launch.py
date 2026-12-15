@@ -176,8 +176,8 @@ class LaunchEnvironmentTests(unittest.TestCase):
                     live_transfer = case in ("live transfer", "wrong live transfer profile")
                     bound = live_transfer or case in (
                         "bound profile", "wrong model", "wrong effort", "changed owner", "fork", "changed fork source")
-                    name = "i1716-00e4a339-5-owner" if bound else "TEST-owner"
-                    owner = staff.StaffRow(staff.StaffId("fixed-producer"), "producer", name, staff.STAFF_ROOT,
+                    staff_kind = "test_producer" if bound else "producer"
+                    owner = staff.StaffRow(staff.StaffId("fixed-producer"), staff_kind, "TEST-owner", staff.STAFF_ROOT,
                         current_session=staff.StaffId("native-producer"), home=staff.SessionHome(root / "account"),
                         worktree=staff.PresentWorktree("fixture", root))
                     other = replace(owner, id=staff.StaffId("other-producer"), name="TEST-other",
@@ -403,10 +403,12 @@ class LaunchEnvironmentTests(unittest.TestCase):
         member = staff.StaffRow(staff.StaffId("fixture-unit"), "unit", "fixture-unit", staff.STAFF_ROOT,
                                 current_session=staff.StaffId("fixture-native"),
                                 ownership=staff.RecordedOwnership(1, "codex", "fixture", fenced=True))
-        for name, assigned in ((member.name, {**expected, "CLAUDE_CODE_SESSION_ID": member.current_session}),
-                               ("i1716-00e4a339-5-unit", {"PATH": "/bin"})):
-            with self.subTest(name=name):
-                labels = session_labels.StaffLabels.for_record(staff.StaffSnapshot((replace(member, name=name),)))
+        live_environment = {**expected, "CLAUDE_CODE_SESSION_ID": member.current_session}
+        for row, assigned in ((member, live_environment),
+                              (replace(member, name="i1716-00e4a339-5-unit"), live_environment),
+                              (replace(member, kind="test_unit"), {"PATH": "/bin"})):
+            with self.subTest(kind=row.kind, name=row.name):
+                labels = session_labels.StaffLabels.for_record(staff.StaffSnapshot((row,)))
                 self.assertEqual(labels.environment(environment, member.current_session), assigned)
 
 

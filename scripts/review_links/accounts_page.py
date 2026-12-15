@@ -19,7 +19,7 @@ import sys
 import time
 from typing import TYPE_CHECKING, Literal, TypedDict, cast
 
-from scripts.accounts import account_faults, accounts, login_sittings, moves, next_moves, refusals, role_activity, session_state
+from scripts.accounts import account_faults, accounts, login_sittings, moves, next_moves, refusals, role_activity, role_map, session_state
 from scripts.accounts.accounts import InvalidQuotaThresholds as InvalidQuotaThresholds
 from scripts.hooks import context_usage
 from scripts.lib import atomic_file, autocompact, conf, file_lock, models_registry, registry_rows
@@ -751,8 +751,11 @@ def _forecast_dash(reason: str) -> str:
 
 
 def _shown_lines(lines: list[accounts.BoardRow]) -> list[accounts.BoardRow]:
-    """The role lines of one account; an account with no role but spare keeps its first line."""
-    return [line for line in lines if line["cells"]["roles"][0]["text"] != "spare"] or lines[:1]
+    """Keep the spare line when the account has no live role."""
+    roles = [line["cells"]["roles"][0]["text"] for line in lines]
+    if all(role == "spare" or role in development_roles.TEST_KINDS for role in roles):
+        return lines
+    return [line for line, role in zip(lines, roles, strict=True) if role != "spare"]
 
 
 def _shown_moves(reading: accounts.StatusReading, rows_by_account: dict[str, list[accounts.BoardRow]],
@@ -1461,6 +1464,8 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
     placements: list[list[accounts.AccountRowPlacement]] = []
     facts = {row.label: row for row in reading.rows}
     role_names = sorted(set(groups) | set(accounts.CLAUDE_GROUPS) | {accounts.CODEX_ROLE})
+    test_accounts = {role_map.reserved_test_label(reading.test_routes, "claude"),
+                     role_map.reserved_test_label(reading.test_routes, "codex")}
     # With no worker capacity, show zero counts for the worker and document roles.
     no_capacity: set[str] = {accounts.CODEX_ROLE, *DOCUMENT_ROLES} if worker_quota_state.no_worker_mode() else set()
     counted = {role: [] if role in no_capacity else groups.get(role, []) for role in role_names}
@@ -1495,7 +1500,11 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
         move = (_line_next_move(selected_assignment[1], facts[selected_assignment[0]], reading.first_next_moves)
                 if selected_assignment else "unselected")
         next_text = DASH if move == "unselected" else _next_text(move, labels, reading.zone)
-        if selected_assignment is None:
+        if role in development_roles.TEST_KINDS:
+            routed = sorted(label for label, _ in assignments if label in test_accounts)
+            name = ", ".join(_spans([labels[label]]) for label in routed) if routed else '<span class="inactive">no account</span>'
+            account_value = ", ".join(routed).casefold() if routed else None
+        elif selected_assignment is None:
             name = '<span class="inactive">no account</span>'
             account_value = None
         else:
@@ -1582,21 +1591,21 @@ def _move_form_document_jobs(reading: accounts.StatusReading, record: staff.Staf
     jobs = observed.document_workers.copy()
     for row in reading.rows:
         folder = Path(row.folder).expanduser()
+        observed_workers = observed.counts.get((folder, "workers"), {})
         worker_states: dict[str, session_state.SessionState] = {
-            identity: state for identity, state in observed.counts.get((folder, "workers"), {}).items()
-            if identity in jobs or development_roles.is_test_role(names.get((folder, identity), ""))
+            identity: state for identity, state in observed_workers.items() if identity in jobs
         }
+        test_states = observed.counts.get((folder, "test_worker"), {}).copy()
         live_states: dict[str, session_state.SessionState] = {
             session["session"]: session["state"] for session in row.sessions
         }
-        for identity, state in (observed.counts.get((folder, "workers"), {}) | live_states).items():
+        for identity, state in (observed_workers | test_states | live_states).items():
             member = record.by_current_session(identity)
-            if member is None or member.kind != "worker":
+            if member is None or member.kind not in ("worker", "test_worker"):
                 continue
-            test_worker = development_roles.is_test_role(member.name)
+            test_worker = member.kind == "test_worker"
             if not test_worker and identity not in live_states:
                 continue
-            worker_states[identity] = state
             names[folder, identity] = member.name
             if not test_worker:
                 _ = models.pop((folder, identity), None)
@@ -1608,7 +1617,15 @@ def _move_form_document_jobs(reading: accounts.StatusReading, record: staff.Staf
                 role = member.role.value.removeprefix("astra-")
                 if role == "designer" or role == "reviewer":
                     jobs[identity] = accounts.DocumentJobSession(role, member.name)
+            if test_worker:
+                test_states[identity] = state
+                _ = worker_states.pop(identity, None)
+            else:
+                worker_states[identity] = state
+                _ = test_states.pop(identity, None)
         counts[folder, "workers"] = worker_states
+        if test_states or (folder, "test_worker") in counts:
+            counts[folder, "test_worker"] = test_states
     return replace(observed, counts=counts, models=models, model_session_names=names, document_workers=jobs)
 
 
@@ -1625,11 +1642,14 @@ def _document_role_row(row: accounts.StatusRow, observed: accounts.LocalRoleSess
               for index in range(len(roles))]
     folder = Path(row.folder).expanduser()
     ordinary = observed.counts.get((folder, "workers"), {}).copy()
-    separated: dict[str, dict[str, session_state.SessionState]] = {}
+    separate_roles = (*DOCUMENT_ROLES, *development_roles.TEST_KINDS)
+    separated = {role: observed.counts[folder, role].copy() for role in separate_roles
+                 if (folder, role) in observed.counts}
     for identity, job in observed.document_workers.items():
         if identity in ordinary:
             separated.setdefault(job.role, {})[identity] = ordinary.pop(identity)
-    if separated and "workers" in roles:
+    if "workers" in roles and (any(role in separated for role in DOCUMENT_ROLES)
+                               or (folder, "workers") in observed.counts and "test_worker" in separated):
         separated["workers"] = ordinary
     for role in DOCUMENT_ROLES:
         legacy = f"astra-{role}"
@@ -1641,7 +1661,7 @@ def _document_role_row(row: accounts.StatusRow, observed: accounts.LocalRoleSess
         if role in separated:
             separated[role] = (observed.counts.get((folder, legacy), {})
                                | observed.counts.get((folder, role), {}) | separated[role])
-    for role in (*DOCUMENT_ROLES, "workers"):
+    for role in (*separate_roles, "workers"):
         if role not in separated:
             continue
         members = separated[role]
@@ -2388,9 +2408,10 @@ def _pilot_next_groups(record: staff.StaffSnapshot, snapshot: models_registry.Re
     profile_snapshot = models_registry.ReadOnlyProfileSnapshot(
         snapshot.path, snapshot.text, registry_rows.configuration_rows(snapshot.text), frozen_catalog=True)
 
-    def pilot_group(kind: staff.Kind) -> bool:
-        members = staff.active(record, kind)
-        return bool(members) and all(moves.is_test_profile_member(row, kind) for row in members)
+    def pilot_group(kind: development_roles.BaseKind) -> bool:
+        members = staff.active(record, development_roles.staff_kind(kind, test=True))
+        return (bool(members) and not staff.active(record, kind)
+                and all(moves.is_test_profile_member(row, kind) for row in members))
 
     ready: list[str] = []
     for role, group, _, _ in moves.PROFILE_ROLES:

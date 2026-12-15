@@ -486,7 +486,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
             owner = request.staff_record.by_id(request.unit.staff_id)
             assert owner is not None
             earlier, current = self.root / "earlier", self.root / "current"
-            owner = replace(owner, name="i1716-test-release", run=staff.OpenRun(current),
+            owner = replace(owner, kind="test_unit", name="i1716-test-release", run=staff.OpenRun(current),
                             ownership=staff.RecordedOwnership(2, "claude", "natedev"))
             request = request._replace(unit=request.unit._replace(name=owner.name),
                                        staff_record=staff.StaffSnapshot((owner,)))

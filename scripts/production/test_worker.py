@@ -31,6 +31,7 @@ import unittest
 from unittest.mock import ANY, Mock, call, patch
 from uuid import UUID, uuid4
 
+from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.agents import detached_run_process, detached_runs, restart_support, stop_resume, worker_lifecycle
 from scripts.agents import pane_record
@@ -590,12 +591,12 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual(after["status"], "completed")
 
     def finish(self, name: str = "impl", kind: turn_end.EventKind = turn_end.EventKind.TURN_END) -> turn_end.TurnOutcome:
-        row = next(row for row in staff.snapshot().find(kind="worker", parent=self.fixture.parent.id) if row.name == name)
+        row = next(row for row in staff.snapshot().children(self.fixture.parent.id, "worker") if row.name == name)
         return turn_end.handle(turn_end.WorkerEvent(str(row.current_session), kind,
             self.agent.last_replies.get(str(row.current_session), "") if kind == turn_end.EventKind.TURN_END else ""))
 
     def receipt(self, name: str = "impl") -> worker.DispatchReceipt:
-        row = next(row for row in staff.snapshot().find(kind="worker", parent=self.fixture.parent.id) if row.name == name)
+        row = next(row for row in staff.snapshot().children(self.fixture.parent.id, "worker") if row.name == name)
         delivery = pass_recorder.dispatch_delivery(worker_panes.worker_pass(row, self.run_dir))
         return worker.dispatch_receipt(row, delivery.line, delivery.completion_id, run=self.run_dir)
 
@@ -2801,7 +2802,8 @@ class WorkerCommandTests(unittest.TestCase):
                     send_keys(pane, *keys, target=target, expected_text=expected_text)
                     self.agent.compact_inputs[pane] = ""
 
-                def compact_composer(pane: str) -> herdr.ComposerInput:
+                def compact_composer(pane: str, *, codex: bool = False) -> herdr.ComposerInput:
+                    del codex
                     return herdr.ComposerInput(self.agent.compact_inputs.get(pane, ""))
 
                 with (patch.object(self.fixture.world, "composer", side_effect=compact_composer),
@@ -2935,7 +2937,8 @@ class WorkerCommandTests(unittest.TestCase):
                     send_keys(pane, *keys, target=target, expected_text=expected_text)
                     self.agent.compact_inputs[pane] = ""
 
-                def compact_composer(pane: str) -> herdr.ComposerInput:
+                def compact_composer(pane: str, *, codex: bool = False) -> herdr.ComposerInput:
+                    del codex
                     return herdr.ComposerInput(self.agent.compact_inputs.get(pane, ""))
 
                 with (ExitStack() as live_runs, patch.object(worker, "_spawn_compaction", side_effect=queue),
@@ -4064,7 +4067,7 @@ class WorkerCommandTests(unittest.TestCase):
 
     def test_renamed_live_worker_uses_base_dispatch_for_an_unconfirmed_stage(self) -> None:
         suffix = uuid4().hex[:8]
-        opened = self.opened(f"i1716-{suffix}-3-worker")
+        opened = self.opened(f"before-{suffix}")
         live = replace(opened, row=staff.rename(opened.row.id, f"live-{suffix}"))
         instance = str(uuid4())
         completion = f"{instance}-2"
@@ -8678,7 +8681,7 @@ class WorkerCommandTests(unittest.TestCase):
             paths.append(path)
             _ = staff.set_worker_role(row.id, staff.KnownWorkerRole("review"))
             _ = staff.set_home(row.id, staff.SessionHome(Path.home() / (".codex2" if family == "codex" else ".claude2")))
-        atomic_file.write_text_atomic(accounts.groups_file(), json.dumps({"units": "claude2"}))
+        atomic_file.write_text_atomic(checked_groups_file(accounts.groups_file()), json.dumps({"units": "claude2"}))
         atomic_file.write_text_atomic(accounts.accounts_config_file(), json.dumps({"workers": "codex2"}))
         return first, second, paths
 
@@ -9733,7 +9736,10 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual(self.agent.submitted, [])
 
     def test_named_worker_holds_use_the_member_family_and_account(self) -> None:
-        claude = self.fixture.worker("impl2")
+        from scripts.production.staff_test_support import use_test_tree
+
+        _ = use_test_tree(self.fixture.parent)
+        claude = self.fixture.worker("i1716-00e4a339-6-claude")
         codex = self.fixture.worker("i1716-00e4a339-6-codex")
         _ = staff.set_worker_role(claude.id, staff.KnownWorkerRole("impl"))
         _ = staff.set_worker_role(codex.id, staff.KnownWorkerRole("test"))
@@ -9785,6 +9791,9 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual(self.agent.submitted, [])
 
     def test_assign_binds_and_records_explicit_worker_model_and_effort(self) -> None:
+        from scripts.production.staff_test_support import use_test_tree
+
+        _ = use_test_tree(self.fixture.parent)
         name = "i1716-00e4a339-6-explicit-model"
         row = self.fixture.worker(name, family="codex")
         current = staff.set_worker_role(row.id, staff.KnownWorkerRole("impl"))
@@ -9839,7 +9848,7 @@ class WorkerCommandTests(unittest.TestCase):
 
     def test_list_all_resolves_the_legacy_unit_account_once_from_stored_history(self) -> None:
         _first, second, _paths = self.recorded_list_fixture()
-        atomic_file.write_text_atomic(accounts.groups_file(), json.dumps({"units": "default"}))
+        atomic_file.write_text_atomic(checked_groups_file(accounts.groups_file()), json.dumps({"units": "default"}))
         atomic_file.write_text_atomic(accounts.roles_history_file(), json.dumps({
             "role": "unit", "label": "default", "account_label": "claude2", "at": "2026-10-08T00:00:00Z"}) + "\n")
         with patch.object(accounts, "resolve_history_label", wraps=accounts.resolve_history_label) as resolved:
@@ -9852,7 +9861,7 @@ class WorkerCommandTests(unittest.TestCase):
 
     def test_list_all_reads_only_the_needed_default_account_history_once(self) -> None:
         _first, second, _paths = self.recorded_list_fixture()
-        atomic_file.write_text_atomic(accounts.groups_file(), json.dumps({"units": "default", "showrunners": "default"}))
+        atomic_file.write_text_atomic(checked_groups_file(accounts.groups_file()), json.dumps({"units": "default", "showrunners": "default"}))
         history = accounts.roles_history_file()
         atomic_file.write_text_atomic(history, "".join(json.dumps(row) + "\n" for row in (
             {"role": "unit", "label": "default", "account_label": "claude2", "at": "2026-10-08T00:00:00Z"},

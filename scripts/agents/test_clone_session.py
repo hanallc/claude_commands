@@ -306,11 +306,14 @@ class CloneCommandTests(StaffTestCase):
 
     def check_named_producer_fork(self, family: Literal["claude", "codex"], origin: str, destination: str,
                                   default: str, override: str, options: tuple[str, ...]) -> None:
+        from scripts.agents.test_set_model import set_fixture_test_route
+
+        set_fixture_test_route(self.root / "home", claude="claude4", codex="codex1")
         source_name = f"i1716-fork-5-source-{family}"
         clone_name = f"i1716-fork-5-clone-{family}"
         self.folder = self.clone_scratch / source_name
         self.folder.mkdir()
-        producer = staff.ensure("producer", name=source_name, runtime_id=origin,
+        producer = staff.ensure("test_producer", name=source_name, runtime_id=origin,
                                 worktree=staff.PresentWorktree("natedev", self.folder))
         registry = self.root / "models.conf"
         profiles = {f"producer.{source_name}.model": override}

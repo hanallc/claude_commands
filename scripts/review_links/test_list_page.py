@@ -38,9 +38,9 @@ from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import send_result
 from scripts.review_links.test_page_question import FakeQuestionTransport, question_outcome
-from scripts.production import (change_review, change_routing, delivery_state, delivery_store, investigation, list_exchange,
-                                merge_records, record_store, repeat_rule, session_pane, session_staff, showrunners, staff,
-                                the_list, unrouted_alert, update_registration, waiting_why)
+from scripts.production import (change_record_alert, change_review, change_routing, delivery_state, delivery_store, investigation,
+                                list_exchange, merge_records, record_store, repeat_rule, session_pane, session_staff, showrunners,
+                                staff, the_list, unrouted_alert, update_registration, waiting_why)
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.change_review_test_support import registered_fixture_image
 from scripts.production.update_registration import QuestionStaff
@@ -1003,6 +1003,16 @@ if(example.filterOn){
         tab = studio.split(f'data-filter-value="staff:{DWIGHT.id}"', 1)[1].split('</button>', 1)[0]
         self.assertIn(f'src="{studio_page.AVATAR_PATH}/{DWIGHT.id}/01-128.webp"', tab)
         self.assertIn('<span class="studio-name">dwight</span> <b>2</b>', tab)
+
+    def test_the_change_record_warning_box_shows_only_while_the_alert_is_active(self) -> None:
+        _ = self.fixture_items()
+        quiet = self.render_card_fixture(self.root / "reviews").decode()
+        self.assertNotIn('data-page-warning', quiet)
+        words = "2 finished changes are missing from their List items (2608, 2610), so you cannot check them there. morty is fixing this."
+        with patch.object(change_record_alert, "studio_line", return_value=words):
+            active = self.render_card_fixture(self.root / "reviews").decode()
+        self.assertLess(active.index('data-page-warning'), active.index('<h1 class="page-title">'))
+        self.assertIn(f'<b>Warning</b><span>{html.escape(words)}</span></div>', active)
 
     @unittest.skipUnless(shutil.which("google-chrome") or shutil.which("firefox"),
                          "Chrome or Firefox is required to check the Studio view.")
@@ -15606,6 +15616,19 @@ document.body.append(result);
  check(!row.hidden,'The saved question stays in Working.');
  check(parent.document.activeElement===nav,'The response preserves the console focus');
 """, add_item=False, reduced_motion=True, in_frame=True)
+
+    def test_list_go_box_uses_the_test_kind_for_a_test_unit(self) -> None:
+        parent = replace(OWNER, kind="test_showrunner")
+        unit = replace(OTHER, kind="test_unit", parent=staff.ReportsTo(parent.id), unit_type=staff.UnitDetails("merge"))
+        members = staff.StaffSnapshot((MORTY, parent, unit))
+        _ = (self.root / "staff.json").write_text(members.encode(), encoding="utf-8")
+        item = self.add("Check the test go", number=1)
+        _ = the_list.add_ask(MORTY.id, item.id, kind=the_list.AskKind.GO, target=unit.id, what="Check the test.",
+                             why="The test needs a go.", config=False, requester=MORTY.id, source="morty")
+        with patch.object(list_page, "counts_strip", return_value=""):
+            markup = self.render_card_fixture(self.root / "reviews").decode()
+        self.assertIn(f"{unit.name}, a test_unit of {parent.name}", without_role_colors(markup))
+        self.assertNotIn("the merge director of", markup)
 
     def test_go_box_role_text_log_line_and_hidden_boxes(self) -> None:
         merge = staff.StaffRow(staff.StaffId("6c0c0a8e-3c1f-4d8e-9e43-0d51f0a7c2b1"), "unit", "natemerge",

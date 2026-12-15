@@ -282,7 +282,9 @@ def _run(launch: ClaudeLaunch) -> int:
     prepared: claude_worker.PreparedClaudeLaunch | claude_worker.NotDelivered | claude_worker.ClaudeLaunchPreparation
     prepared = claude_worker.ClaudeLaunchPreparation.AT_START
     if isinstance(worker, NewClaudeWorker):
-        prepared = claude_worker.prepare_launch(turn)
+        member = (slot.row if isinstance(slot, worker_admission.ExistingWorkerSlot)
+                  and slot.row.kind == "test_worker" else None)
+        prepared = claude_worker.prepare_launch(turn, member=member)
         if isinstance(prepared, claude_worker.PreparedClaudeLaunch):
             launch = replace(launch, model=prepared.model)
             env.clear()

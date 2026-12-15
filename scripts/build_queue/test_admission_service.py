@@ -10015,6 +10015,34 @@ class CloudAdmissionTests(unittest.TestCase):
 
 class RoomAndSlotTests(unittest.TestCase):
 
+    def test_a_planned_hold_returns_to_the_line_while_its_successor_waits_behind_an_earlier_row(self) -> None:
+        """List 2856: the held successor cannot use the hold, so the hold goes back and the line continues."""
+        with AdmissionFixture() as fixture:
+            run = fixture.run_owner()
+            first = replace(fixture.request(run=run, need=6 * GIB), plan=records.StepPlan(1, 2))
+            grant = only_admitted(fixture.server.handle_request(first))
+            fixture.release(grant)
+            self.assertIn(grant.reservation, fixture.server.planned_slots)
+            fixture.allow_next_start()
+            fixture.free(2 * GIB)
+            head = fixture.request(need=8 * GIB, since=fixture.clock.now() - 120)
+            self.assertIsInstance(fixture.server.handle_request(head)[0], wire.Wait)
+            successor = replace(fixture.request(run=run, need=6 * GIB), plan=records.StepPlan(2, 2))
+            self.assertIsInstance(fixture.server.handle_request(successor)[0], wire.Wait)
+
+            result = fixture.server.last_result
+            assert isinstance(result, gate.PassResult)
+            self.assertEqual(result.policy.returned_claims, {grant.reservation})
+            self.assertFalse(fixture.server.slots)
+            self.assertFalse(fixture.server.reservations)
+            self.assertEqual(fixture.queue_pids(), [head.owner.pid, successor.owner.pid])
+
+            fixture.free(20 * GIB)
+            fixture.allow_next_start()
+            _ = fixture.run_pass()
+            self.assertIn(head.episode, fixture.server.reservations)
+            self.assertIn(successor.episode, fixture.server.waiters)
+
     def test_an_earlier_waiter_uses_memory_from_a_planned_hold(self) -> None:
         with AdmissionFixture() as fixture:
             run = fixture.run_owner()
@@ -10986,7 +11014,7 @@ class RoomAndSlotTests(unittest.TestCase):
             waiting, = peer.replies()
             assert isinstance(waiting, wire.PlacementWait), waiting
             assert isinstance(waiting.wait, wire.Wait), waiting.wait
-            self.assertEqual(waiting.wait.text, placement.CARGO_FOLDER_WAIT_REASON)
+            self.assertEqual(waiting.wait.text, placement.CARGO_FOLDER_WAIT_REASON + ": fixture nextest")
             self.assertEqual(fixture.server.reservations[direct.episode].cargo_folder, placement.CargoFolder(folder))
 
             fixture.release(granted)

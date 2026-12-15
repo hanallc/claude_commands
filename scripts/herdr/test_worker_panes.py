@@ -37,11 +37,13 @@ from scripts.herdr import herdr_types
 from scripts.agents import member_launch, pane_record, remote, restart, stop_resume
 from scripts.agents.stop_results import SourceReleased
 from scripts.production.staff_test_support import (
-    StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_runtime_id, fixture_session, fixture_worker,
+    FixtureMachine, StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_runtime_id,
+    fixture_session, fixture_worker,
 )
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib import models_registry, process_start, unit_runs
 from scripts.lib.conf_fixture import write_session_retries_fixture
+from scripts.lib.groups_file_test_support import checked_groups_file, fixture_groups_file
 from scripts.message import sessions
 from scripts.message.codex_test_support import write_codex_account
 from scripts.whoami import quota_state
@@ -630,12 +632,35 @@ class WorkerPaneTests(StaffTestCase):
                                         worktree=staff.PresentWorktree("natedev", self.root)).id
         self.world = PaneWorld()
         self.world.setup(self)
+        self.write_test_route(self.root / "home")
         _ = self.enterContext(patch.object(staff, "local_snapshot", side_effect=staff.snapshot))
         self.world.add(self.parent, "w1:p0")
         _ = self.enterContext(patch.object(unit_runs, "RUN_ROOT", self.root / "unit-runs"))
         _ = self.enterContext(patch.object(unit_runs, "FORMER_RUN_ROOT", self.root / "former-runs"))
         _ = self.enterContext(patch.object(herdr, "launch_prepared_agent", side_effect=self.world.launch))
         _ = self.enterContext(patch.object(restart, "stop_row", side_effect=self.world.stop))
+
+    @staticmethod
+    def write_test_route(home: Path, *, codex: str = "codex1") -> None:
+        groups = fixture_groups_file(home)
+        selections = cast(dict[str, object], json.loads(groups.read_text()))
+        selections["test"] = {"claude": "claude2", "codex": codex}
+        _ = groups.write_text(json.dumps(selections))
+
+    @override
+    @contextmanager
+    def machine(self, machine: FixtureMachine) -> Generator[None]:
+        with super().machine(machine):
+            if machine == "mac":
+                self.write_test_route(self.root / "mac")
+            yield
+
+    def use_test_parent(self) -> None:
+        self.forget_rows(self.parent_id)
+        runner = fixture_member("test_showrunner", name="i1716-fixture-12-showrunner")
+        self.parent_id = fixture_member("test_unit", name="i1716-fixture-12-director", parent=runner.id,
+                                        worktree=staff.PresentWorktree("natedev", self.root)).id
+        self.world.add(self.parent, "w1:p0")
 
     def worker(self, name: str = "impl2", *, family: Literal["claude", "codex"] = "claude") -> staff.StaffRow:
         backend = staff.ClaudeBackend() if family == "claude" else staff.CodexBackend(Path(os.environ["CODEX_HOME"]))
@@ -673,6 +698,7 @@ class WorkerPaneTests(StaffTestCase):
                     self.assertTrue(all("model_reasoning_effort" not in argument for argument in native))
 
     def test_worker_admission_checks_the_resolved_profile_in_the_launch_receipt(self) -> None:
+        self.use_test_parent()
         row = self.worker("i1716-00e4a339-6-receipt", family="codex")
         row = staff.set_worker_role(row.id, staff.KnownWorkerRole("impl"))
         registry = self.root / "conf/models.conf"
@@ -702,6 +728,24 @@ class WorkerPaneTests(StaffTestCase):
         self.assertIsInstance(started, worker_panes.OpenWorker)
         self.assertEqual(len(self.world.launches), launches + 1)
         self.assertIn('service_tier="flex"', self.world.requests[-1][1])
+
+    def test_new_test_worker_binds_only_the_test_account(self) -> None:
+        self.use_test_parent()
+        _ = write_registry(self.root / "conf/models.conf", {"roles": {"worker.implement.model": "codex:gpt-test:high"}}, update=True)
+        configuration = models_registry.launch_snapshot()
+        name = staff.WorkerName.parse("i1716-fixture-new-worker")
+        groups = checked_groups_file(self.root / "groups.json")
+        with (patch.object(role_map, "groups_file", return_value=groups),
+              patch.object(role_map, "is_role_map_host", return_value=True),
+              patch.object(role_map, "read_role_map", side_effect=AssertionError("read the live route"))):
+            refused = self.start(name.value)
+            assert isinstance(refused, worker_panes.StartRefused), refused
+            self.assertIn("missing codex test account", refused.detail)
+            self.assertEqual(self.world.launches, [])
+            _ = groups.write_text('{"test":{"codex":"codex9"}}')
+            binding = worker_panes.bind_worker_launch(staff.snapshot(), self.parent, name, "impl", configuration=configuration)
+        assert isinstance(binding, worker_panes.WorkerLaunchBinding), binding
+        self.assertEqual(binding.configured.account.label, "codex9")
 
     def observation(self, row: staff.StaffRow) -> worker_panes.WorkerPane:
         return next(item for item in worker_panes.observe(self.parent.id, staff.snapshot()) if item.row.id == row.id)
@@ -919,6 +963,7 @@ class WorkerPaneTests(StaffTestCase):
         self.assertEqual(self.world.launches, [])
 
     def test_caller_policy_without_configuration_starts_without_a_registry_read(self) -> None:
+        self.use_test_parent()
         policy = worker_panes.worker_policy(models_registry.LaunchSettings("codex", "gpt-fixture", "high", ""))
         name = staff.WorkerName.parse("i1716-00e4a339-6-caller-policy")
         with patch.object(models_registry, "launch_snapshot", side_effect=OSError("cannot read models.conf")) as read:
@@ -3121,6 +3166,7 @@ worker.{row.id}=320000
                 self.assertEqual((self.staff_state(), self.world.foreground, len(self.world.launches), self.world.stops), before)
 
     def test_restored_family_change_launches_with_catch_up_and_keeps_the_receipt(self) -> None:
+        self.use_test_parent()
         _ = write_config_fixture(self.root / "conf/machines.conf")
         row = self.worker("i1716-00e4a339-3b-review", family="claude")
         row = staff.publish_owner(row, row.current_session, "claude", remote.local_machine(),
@@ -3526,6 +3572,47 @@ worker.{row.id}=320000
             result = self.start("unreadable-reviewer", "review")
         self.assertIsInstance(result, worker_panes.ProcessUnknownWorker)
         self.assertEqual(len(self.world.launches), 1)
+
+    def test_interrupted_test_start_requires_the_test_account_to_adopt(self) -> None:
+        self.use_test_parent()
+        _ = write_registry(self.root / "conf/models.conf", {"assignments": {"direct.review": "claude"}})
+        self.world.interrupt = "agent"
+        name = "i1716-fixture-interrupted-reviewer"
+        _ = self.start(name, "review")
+        self.assertEqual(len(self.world.launches), 1)
+        pane = "w1:p1"
+        pid, _, arguments = self.world.foreground[pane]
+        process = self.world.processes[pid]
+        entry = pane_launch.launch(pane, process.current_identity, str(self.root), process.environment,
+                                   [*arguments, "--name", name])
+        pane_launch.write(pane_launch.record_directory() / f"{self.world.session}.json", entry)
+        environment_file = self.world.process_root / str(pid) / "environ"
+        original_environment = environment_file.read_text()
+        registered = process.environment["CLAUDE_CONFIG_DIR"]
+        custom = self.root / "custom" / Path(registered).name
+        custom.mkdir(parents=True)
+        process.environment["CLAUDE_CONFIG_DIR"] = str(custom)
+        write_text_atomic(environment_file, original_environment.replace(
+            f"CLAUDE_CONFIG_DIR={registered}\0", f"CLAUDE_CONFIG_DIR={custom}\0"))
+        with patch.object(worker_admission, "publish", wraps=worker_admission.publish) as publish:
+            wrong_home = self.start(name, "review")
+            publish.assert_not_called()
+        assert isinstance(wrong_home, worker_panes.StartRefused), wrong_home
+        self.assertIn("uses another home", wrong_home.detail)
+        process.environment["CLAUDE_CONFIG_DIR"] = registered
+        write_text_atomic(environment_file, original_environment)
+        groups = fixture_groups_file(self.root / "home")
+        selections = cast(dict[str, object], json.loads(groups.read_text()))
+        _ = selections.pop("test")
+        _ = groups.write_text(json.dumps(selections))
+        with patch.object(worker_admission, "publish", wraps=worker_admission.publish) as publish:
+            result = self.start(name, "review")
+            publish.assert_not_called()
+        assert isinstance(result, worker_panes.StartRefused), result
+        self.assertIn("missing", result.detail)
+        self.assertIn("test account", result.detail)
+        self.assertEqual(len(self.world.launches), 1)
+        self.assertEqual(staff.snapshot().find(kind="test_worker", parent=self.parent.id), [])
 
     def test_start_rerun_after_row_write_retains_the_published_native_row(self) -> None:
         publish = staff.ensure_worker
@@ -4164,6 +4251,7 @@ worker.{row.id}=320000
         from scripts.accounts import pane_moves, moves
         from scripts.agents import stop_results
 
+        self.write_test_route(self.root / "home", codex="codex9")
         run = self.run_state()
         for family in ("codex", "claude"):
             _ = write_registry(self.root / "conf/models.conf", {"assignments": {"direct": family}})
@@ -4246,6 +4334,7 @@ worker.{row.id}=320000
         from scripts.accounts import pane_moves, moves
         from scripts.agents import stop_results
 
+        self.write_test_route(self.root / "home", codex="codex9")
         run = self.run_state()
         cases: tuple[tuple[Literal["claude", "codex"], Literal["claude", "codex"], bool], ...] = (
             ("codex", "claude", False), ("claude", "codex", False), ("claude", "codex", True))

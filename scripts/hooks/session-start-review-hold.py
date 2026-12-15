@@ -11,6 +11,7 @@ import os
 import sys
 from typing import cast
 
+from scripts.production.development_roles import base_kind
 from scripts.hooks import review_hold_delivery
 from scripts.message import review_hold
 from scripts.production import staff
@@ -48,7 +49,7 @@ def main() -> None:
     except staff.StaffAbsent:
         record = staff.StaffSnapshot(())
     row = record.by_current_session(session)
-    if payload.get("source") != "compact" and row is not None and row.kind in ("unit", "showrunner"):
+    if payload.get("source") != "compact" and row is not None and base_kind(row.kind) in ("unit", "showrunner"):
         scan = review_hold.scan_director_batches()
         try:
             if scan.unreadable or scan.directory_error is not None or scan.conversations_for(row.id, session):

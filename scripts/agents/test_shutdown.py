@@ -30,6 +30,7 @@ from scripts.herdr.test_herdr import codex_foreground_cases
 from scripts.herdr.test_worker_panes import PaneWorld
 from scripts.lib import atomic_file, build_folders, conf, finished_output, git_exclude, module_budget, waiting_rows, waits
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
+from scripts.lib.groups_file_test_support import checked_groups_file, fixture_groups_file
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import roster, send as message_send, send_budget, sessions
@@ -804,7 +805,7 @@ class ProfileResumeTests(StaffTestCase):
         self.assert_resume_publishes_the_staged_profile(legacy_group=False, remote_receipt=True)
 
     def test_resume_reports_profile_publication_failures_on_one_line(self) -> None:
-        director = local_unit("i1716-fixture-publication", fixture_member("showrunner", name="production").id)
+        director = local_unit("i1716-fixture-publication", fixture_member("test_showrunner", name="i1716-fixture-12-production").id)
         pause = staff.Paused("2026-11-24T08:31:00-08:00", "director", "review")
         _ = staff.set_hold(director.id, pause)
         for error, reason in (
@@ -826,6 +827,7 @@ class ProfileResumeTests(StaffTestCase):
 
         from scripts.accounts import accounts, moves, role_map
         from scripts.accounts.test_moves import ProfileWorkerGroupTests
+        from scripts.agents.test_set_model import set_fixture_test_route
         from scripts.agents import member_launch
         from scripts.lib import models_registry
 
@@ -835,8 +837,10 @@ class ProfileResumeTests(StaffTestCase):
         registry = ProfileWorkerGroupTests.profile_registry(fixture, "claude")
         at = datetime.now(timezone.utc).isoformat()
         member_with_pause = staff.set_hold(member.id, staff.Paused(at, "", "Fixture pause."))
+        _ = checked_groups_file(role_map.groups_file())
         role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude2", "Fixture account.", at))
-        self.assertTrue(moves.pin_member(member.id, "showrunners", "claude1", test_pin=True))
+        set_fixture_test_route(fixture.root / "home", claude="claude2")
+        self.assertTrue(moves.pin_member(member.id, "showrunners", "claude2", test_pin=True))
         scope = (moves.ProfileMoveScope("impl") if legacy_group else
                  moves.ProfileMoveScope("worker", member.name if alternate_registry else member.id))
         if legacy_group or alternate_registry:
@@ -872,7 +876,7 @@ class ProfileResumeTests(StaffTestCase):
         other_registry = self.root / "other-models.conf"
         _ = other_registry.write_bytes(before)
         if remote_receipt:
-            groups = role_map.groups_file()
+            groups = fixture_groups_file(fixture.root / "home")
             data = cast(dict[str, object], json.loads(groups.read_text()))
             pins = cast(dict[str, dict[str, object]], data["paused_profile_pins"])
             pins[member.id]["registry_host"] = "registry-fixture"
@@ -921,6 +925,7 @@ class ProfileResumeTests(StaffTestCase):
 
         from scripts.accounts import accounts, moves, next_moves, role_map
         from scripts.accounts.test_moves import ProfileWorkerGroupTests
+        from scripts.agents.test_set_model import set_fixture_test_route
 
         fixture = self.private_pane_move()
         worker = fixture.worker("i1716-fixture-queued-launch-check")
@@ -932,7 +937,9 @@ class ProfileResumeTests(StaffTestCase):
         choice = accounts.PickReason("claude2", accounts.NoWindow(), accounts.NoWindow(), "ready", has_room=True)
         entry = next_moves.ProfileNextMove("queued-quota-fixture", registry, moves.ProfileMoveScope("worker", worker.id),
             moves.ProfileMoveTarget("opus", "medium", "claude2"), "claude", next_moves.TargetReset(now), now)
-        routes = role_map.RoleMap(role_map.StoredGroupSelections(showrunners="claude2"), "codex2")
+        set_fixture_test_route(fixture.root / "home", claude="claude2")
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(showrunners="claude2"), "codex2",
+                                  test=role_map.TestAccounts(claude="claude2"))
         refusal = accounts.MoveRefused("claude2 is out of usage", quota=True)
 
         def run_local(request: next_moves.ProfileNextMove) -> subprocess.CompletedProcess[str]:

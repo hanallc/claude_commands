@@ -18,6 +18,7 @@ from typing import Callable, TextIO, cast, final, override
 import unittest
 from unittest import mock
 
+from scripts.lib import process_stop
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import review_hold
 from scripts.production import staff
@@ -380,7 +381,7 @@ class ProducerBatchTests(unittest.TestCase):
                     expected = ["release-producer-batch", str(STAFF_ID)]
                     if has_clear_proof:
                         expected.extend(("--previous-session", before.current_session))
-                    self.assertEqual(command[2:], expected)
+                    self.assertEqual(command[-len(expected):], expected)
                 else:
                     launch.assert_not_called()
 
@@ -503,6 +504,35 @@ class ClearReviewHoldTests(StaffTestCase):
         command = cast(list[str], launch.call_args.args[0])
         self.assertEqual(command[2:], ["release-producer-batch", row.id])
         self.assertEqual(hold.state_path.read_bytes(), saved)
+
+
+class ReleaseScopeTests(unittest.TestCase):
+    """A release starts outside the caller's cgroup (rca 261215-1)."""
+
+    def test_a_kept_delivery_starts_in_its_own_user_scope(self) -> None:
+        with (mock.patch.object(process_stop, "user_scope_available", return_value=True),
+              mock.patch.object(subprocess, "Popen") as launch):
+            review_hold.start_kept_delivery(STAFF_ID)
+        command = cast(list[str], launch.call_args.args[0])
+        self.assertEqual(command[:4], ["systemd-run", "--user", "--scope", "--quiet"])
+        self.assertEqual(command[command.index("--") + 1:][-2:], ["deliver-kept", STAFF_ID])
+
+    def test_a_kept_delivery_starts_directly_without_a_user_scope(self) -> None:
+        with (mock.patch.object(process_stop, "user_scope_available", return_value=False),
+              mock.patch.object(subprocess, "Popen") as launch):
+            review_hold.start_kept_delivery(STAFF_ID)
+        command = cast(list[str], launch.call_args.args[0])
+        self.assertEqual(command[0], sys.executable)
+        self.assertEqual(command[-2:], ["deliver-kept", STAFF_ID])
+
+    @unittest.skipUnless(process_stop.user_scope_available(), "the user manager cannot start a scope here")
+    def test_the_scope_prefix_gives_a_cgroup_apart_from_the_caller(self) -> None:
+        program = "print(open('/proc/self/cgroup').read().strip())"
+        started = subprocess.run([*process_stop.own_scope_prefix(), sys.executable, "-c", program],
+                                 capture_output=True, text=True, check=True, timeout=30)
+        own = Path("/proc/self/cgroup").read_text().strip()
+        self.assertTrue(started.stdout.strip().endswith(".scope"), started.stdout)
+        self.assertNotEqual(started.stdout.strip(), own)
 
 
 class DirectorBatchNoticeSizeTests(unittest.TestCase):

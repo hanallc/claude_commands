@@ -89,7 +89,7 @@ from scripts.accounts import outage_alerts
 
 if TYPE_CHECKING:
     from scripts.aws_target import gate_dispatch
-    from scripts.build_targets.build_targets import MacDiskRecoveryRequest, MacDiskRecoveryState
+    from scripts.build_targets.build_targets import MacDiskRecoveryRequest, MacDiskRecoveryState, RepositoryReaders
     from scripts.build_targets.mac_linux import EndProofSaved, GuestCleanupAlert, GuestSshIdentity, SavedGuestAttempt
     from scripts.mac_test import claim_state, eligibility, offload
     from scripts.mac_test.claim_state import ClaimScope, HeldClaim, RemoteJobClaim
@@ -3561,10 +3561,12 @@ type StepCandidates = Callable[[wire.PlacementRequest, str], tuple[placement.Pla
 type GateRequestMaker = Callable[[wire.PlacementRequest], wire.PlacementRequest | str]
 
 
-def _configured_candidates(request: wire.PlacementRequest, pin: str) -> tuple[placement.PlacementCandidate, ...] | str:
+def _configured_candidates(request: wire.PlacementRequest, pin: str, readers: RepositoryReaders | None = None
+                           ) -> tuple[placement.PlacementCandidate, ...] | str:
     """The step's candidates from the queue's own configuration, or why the queue cannot read them (List 2760).
 
     pin names the one machine that the step is pinned to, or is empty. A local route keeps the step's local reason.
+    The service passes its saved repository identities, so a request starts no Git process.
     """
     from scripts.build_targets import build_targets
     from scripts.direct import step_selection
@@ -3580,7 +3582,8 @@ def _configured_candidates(request: wire.PlacementRequest, pin: str) -> tuple[pl
         built = build_targets.fixed_placement_constraints(Path(constraints.repository), constraints.package, kind,
             constraints.command, constraints.session, constraints.source_key, routing,
             step_selection.Pinned(pin) if pin else step_selection.ROUTED,
-            writes_tree=named_machines.writes_tree(request), gpu_test_targets=gpu)
+            writes_tree=named_machines.writes_tree(request), gpu_test_targets=gpu,
+            readers=readers if readers is not None else build_targets.GIT_REPOSITORY_READERS)
     except (OSError, conf.Unusable, target_config.ConfigError, ValueError) as error:
         return str(error)
     if gpu and not built.candidates:
@@ -3710,7 +3713,10 @@ class AdmissionServer:
         self.member_producer: Callable[[str], staff.StaffRow | None] = (member_producer if member_producer is not None
             else _member_producer)
         # List 2760: the queue builds each step's candidates and each gate's targets from its own configuration.
-        self.step_candidates: StepCandidates = step_candidates if step_candidates is not None else _configured_candidates
+        # Placement reads each checkout's repository identities through this map, not from Git at each pass.
+        self.repository_identities: RepositoryIdentities = RepositoryIdentities()
+        self.step_candidates: StepCandidates = (step_candidates if step_candidates is not None
+                                                else partial(_configured_candidates, readers=self.repository_identities))
         self.gate_request: GateRequestMaker = gate_request if gate_request is not None else _configured_gate_request
         # List 2602: the queue's own natedev-coverage check, which proves a Linux-only step after a Mac step.
         self.linux_only_after_mac: Callable[[str, placement.PlacementConstraints], bool] = (
@@ -3864,7 +3870,6 @@ class AdmissionServer:
         # Placement requests read in the loop drain wait until every ready query has its answer.
         self.drained_placements: list[ParkedPlacement] = []
         self.park_placements: bool = False
-        self.repository_identities: RepositoryIdentities = RepositoryIdentities()
         self.last_pass_started: float = float("-inf")
         self.receiving_requests: bool = False
         self.connections: dict[int, Connection] = {}
@@ -4093,7 +4098,8 @@ class AdmissionServer:
                 if isinstance(slot, records.ContinuationSlot) and folders.get(slot.owner) in occupied:
                     self._return_slot(key)
         return replace(remaining, slots=tuple(self.slots.values()), cargo_folders=folders,
-                       occupied_cargo_folders=occupied, verify_run_owners=self._verify_run_owners(),
+                       occupied_cargo_folders=occupied, cargo_folder_holders=self._cargo_folder_holders(),
+                       verify_run_owners=self._verify_run_owners(),
                        planned_hold_order=self._planned_hold_order(ordered))
 
     def _planned_hold_order(self, ordered: list[tuple[Path, records.RankedWaiter]]) -> records.PlannedHoldOrder:
@@ -5951,7 +5957,8 @@ class AdmissionServer:
                     and records.waiter_owner(order.waiter) not in waiting_owners):
                 decision = replace(row.decision, order_hold=records.NoOrderHold())
                 folder = inputs.cargo_folders.get(row.owner)
-                cause = placement.CargoFolderWait() if folder in occupied_folders else records.ReadyForAdmission()
+                cause = (placement.CargoFolderWait(inputs.cargo_folder_holders.get(str(folder.path), ()))
+                         if folder is not None and folder in occupied_folders else records.ReadyForAdmission())
                 reason = (replace(reason, cause=cause, decision=decision)
                           if isinstance(reason, records.HeadAdmissionStatus) else cause)
                 row = replace(row, decision=decision, reason=reason, holder=records.NoHolder())
@@ -8643,8 +8650,7 @@ done
             result.append(placement.CandidateEligibility(destination, permitted))
         return self._aws_first(request, tuple(result)), local_holder, provider_holders
 
-    @staticmethod
-    def _current_fixed_eligibility(request: wire.PlacementRequest
+    def _current_fixed_eligibility(self, request: wire.PlacementRequest
                                    ) -> dict[str, placement.AllowedHost | placement.FixedExclusion]:
         """Read each target's fixed eligibility from the live configuration once per pass (List 2602)."""
         if request.identity.gate_targets is not None:
@@ -8654,7 +8660,8 @@ done
         if (current := cache.get(request.episode)) is None:
             from scripts.build_targets.build_targets import current_fixed_eligibility
 
-            current = cache[request.episode] = current_fixed_eligibility(request.constraints, request.route)
+            current = cache[request.episode] = current_fixed_eligibility(request.constraints, request.route,
+                                                                         self.repository_identities)
         return current
 
     @staticmethod
@@ -9295,6 +9302,15 @@ done
                 reading, wait, diagnostics, disk_exclusions, retry_notices)
         return wire.PlacementWait(request.episode, request.since, position, reading,
             provider_diagnostics=diagnostics, mac_disk_exclusions=disk_exclusions, retry_notices=retry_notices)
+
+    def _cargo_folder_holders(self) -> dict[str, tuple[str, ...]]:
+        """Name the session and step of each local step that holds a Cargo folder (List 2862)."""
+        holders: dict[str, tuple[str, ...]] = {}
+        for record in self.reservations.values():
+            if isinstance(record.place, wire.LocalPlace) and isinstance(record.cargo_folder, placement.CargoFolder):
+                path = str(record.cargo_folder.path)
+                holders[path] = (*holders.get(path, ()), gate.reservation_holder_name(reservation_row(record)))
+        return holders
 
     def _occupied_local_cargo_folders(self) -> frozenset[placement.CargoFolder]:
         """Keep each local folder occupied until its reservation ends."""

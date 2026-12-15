@@ -27,7 +27,7 @@ from scripts.lib import conf, models_registry, process_start
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import process_table, session_records, sessions
 from scripts.message.codex_test_support import write_codex_account
-from scripts.production import session_staff, staff
+from scripts.production import development_roles, session_staff, staff
 from scripts.whoami import account, agent_accounts
 
 NOW = datetime(2026, 10, 16, 18, tzinfo=timezone.utc)
@@ -217,6 +217,30 @@ class StatusBoardTests(unittest.TestCase):
         board = accounts.status_board(accounts.StatusReading((stale,), (), (), ZONE, NOW))
         self.assertEqual(board["rows"][0]["cells"]["dot"][0]["tone"], "error")
 
+    def test_board_omits_a_test_unit_found_through_a_saved_launch(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        home = root / ".claude1"
+        test = staff.StaffRow(staff.StaffId(str(uuid4())), "test_unit", "fixture-test-owner", staff.STAFF_ROOT,
+                              current_session=staff.StaffId(str(uuid4())))
+        old = str(uuid4())
+        session = sessions.SessionRecord(pid=42, sessionId=old, name=test.name, messagingSocketPath="",
+                                         updatedAt=1, tmux="", formerNames=[])
+        (root / "launch.json").touch()
+        read = accounts._read_local_role_sessions  # pyright: ignore[reportPrivateUsage]
+        with (patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((test,))),
+              patch.object(sessions, "sessions_dir", return_value=root / "registry"),
+              patch.object(sessions, "read_registry", return_value=session_records.RegistryRead((), ())),
+              patch.object(sessions, "running_sessions", return_value=[session]),
+              patch.object(accounts, "_session_counts_machine", return_value="natedev"),
+              patch.object(pane_launch, "record_directory", return_value=root),
+              patch.object(pane_launch, "read_valid_entries", return_value={
+                  old: {"session_id": old, "staff_id": test.id, "written_at": 1}}),
+              patch.object(accounts, "_session_config_dir", return_value=account.ConfiguredClaudeFolder(home)),
+              patch.object(session_state, "running_detached_work", return_value=session_state.NO_DETACHED_WORK)):
+            observed = read(accounts.GroupAccounts(units="claude1"), include_workers=False)
+        self.assertEqual(observed.counts, {})
+        self.assertEqual(observed.members["units"], [])
+
     def test_local_model_counts_use_the_live_footer_of_each_staff_kind(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         claude_home, codex_home, second_codex_home = root / ".claude1", root / ".codex1", root / ".codex2"
@@ -229,17 +253,18 @@ class StatusBoardTests(unittest.TestCase):
                        ownership=staff.RecordedOwnership(2, "claude", workspace.machine, fenced=True))
         parent = staff.ReportsTo(unit.id)
         claude_roles = (unit, make_member("showrunner", "fixture-showrunner"),
-                        make_member("producer", "i1716-fixture-claude-producer"), make_member("worker", "fixture-claude-worker", parent))
+                        make_member("test_producer", "i1716-fixture-claude-producer"), make_member("worker", "fixture-claude-worker", parent),
+                        make_member("test_worker", "fixture-test-worker", parent))
         millisecond = int(NOW.timestamp() * 1000)
         thread_prefix = (millisecond << 80) | (7 << 76) | (2 << 62)
         codex_roles = tuple(replace(member, current_session=staff.StaffId(str(UUID(int=thread_prefix + index))))
                             for index, member in enumerate((
-                                make_member("producer", "i1716-fixture-codex-producer"),
+                                make_member("test_producer", "i1716-fixture-codex-producer"),
                                 make_member("worker", "fixture-codex-worker", parent),
                                 make_member("worker", "fixture-designer", parent),
                                 make_member("worker", "fixture-reviewer", parent),
-                                make_member("unit", "i1716-00e4a339-5-unit"),
-                                make_member("showrunner", "i1716-00e4a339-5-showrunner"))))
+                                make_member("test_unit", "i1716-00e4a339-5-unit"),
+                                make_member("test_showrunner", "i1716-00e4a339-5-showrunner"))))
         codex_roles = (codex_roles[0], codex_roles[1],
                        replace(codex_roles[2], role=staff.KnownWorkerRole("astra-designer")),
                        replace(codex_roles[3], role=staff.KnownWorkerRole("astra-reviewer")),
@@ -250,14 +275,15 @@ class StatusBoardTests(unittest.TestCase):
                               current_session=staff.StaffId(str(UUID(int=thread_prefix + len(codex_roles)))))
         claude_roles = (*claude_roles[:2], replace(claude_roles[2],
             ownership=staff.RecordedOwnership(1, "claude", workspace.machine)), replace(claude_roles[3],
-            ownership=staff.RecordedOwnership(1, "claude", workspace.machine), role=staff.KnownWorkerRole("review")))
+            ownership=staff.RecordedOwnership(1, "claude", workspace.machine), role=staff.KnownWorkerRole("review")),
+            replace(claude_roles[4], ownership=staff.RecordedOwnership(1, "claude", workspace.machine)))
         codex_roles = (replace(codex_roles[0], ownership=staff.RecordedOwnership(1, "codex", workspace.machine)),
                        replace(codex_roles[1], role=staff.KnownWorkerRole("review")),
                        *(replace(member, ownership=staff.RecordedOwnership(1, "codex", workspace.machine))
                          for member in codex_roles[2:4]), *codex_roles[4:])
         members = (*claude_roles, *codex_roles, open_worker)
-        claude_models = ("claude-opus-5-5", "claude-opus-5-5", "claude-fable-5-1", "claude-opus-5-5")
-        claude_labels = ("Opus 5.5", "Opus 5.5", "Fable 5.1", "Opus 5.5")
+        claude_models = ("claude-opus-5-5", "claude-opus-5-5", "claude-fable-5-1", "claude-opus-5-5", "claude-opus-5-5")
+        claude_labels = ("Opus 5.5", "Opus 5.5", "Fable 5.1", "Opus 5.5", "Opus 5.5")
         efforts = ("xhigh", "max", "high", "medium")
         codex_models = ("gpt-6.2-sol", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-astra")
         codex_labels = ("GPT-6.2-Sol", "GPT-6.2-Sol", "GPT-6.2-Astra", "GPT-6.2-Astra", "GPT-6.2-Sol", "GPT-6.2-Astra")
@@ -273,7 +299,7 @@ class StatusBoardTests(unittest.TestCase):
         codex_efforts = (*efforts, "low", "high")
         footers: dict[str, tuple[bool, tuple[str, ...]]] = {
             **{member.current_session: (False, (f"  fixture | {label} {effort} | 1,000 | weekly 80% left",))
-               for member, label, effort in zip(claude_roles, claude_labels, efforts)},
+               for member, label, effort in zip(claude_roles, claude_labels, (*efforts, "medium"))},
             **{member.current_session: (True, (f"  {label} {effort} · fixture/worktree",))
                for member, label, effort in zip(codex_roles, codex_labels, codex_efforts)},
             open_worker.current_session: (True, ("  gpt-6.2-sol low fast · fixture/worktree",)),
@@ -363,9 +389,11 @@ class StatusBoardTests(unittest.TestCase):
                 after = observed
                 if not unreadable:
                     live_staff = staff.StaffSnapshot(tuple(
-                        replace(member, name=member.name.removeprefix("i1716-"),
-                                ownership=staff.RecordedOwnership(2, "claude", "other-host", fenced=True))
-                        if member.kind == "producer" else member for member in membership.rows))
+                        replace(member, kind=development_roles.base_kind(member.kind),
+                                name=member.name.removeprefix("i1716-"),
+                                ownership=staff.RecordedOwnership(2, "claude", "other-host", fenced=True)
+                                if member.kind == "test_producer" else member.ownership)
+                        if development_roles.is_test_kind(member.kind) else member for member in membership.rows))
                     missing = make_member("producer", "fixture-producer-without-home")
                     if family == "codex":
                         live_staff = replace(live_staff, rows=(*live_staff.rows, missing))
@@ -398,29 +426,29 @@ class StatusBoardTests(unittest.TestCase):
             expected = {
                 (home, member.current_session): accounts.ObservedSessionModel(model, effort)
                 for home, members, models, model_efforts in (
-                    (claude_home, claude_roles, claude_models, efforts),
+                    (claude_home, claude_roles, claude_models, (*efforts, "medium")),
                     (codex_home, codex_roles[:-1], codex_models[:-1], codex_efforts[:-1]),
                     (second_codex_home, codex_roles[-1:], codex_models[-1:], codex_efforts[-1:]),
                 )
                 for member, model, effort in zip(members, models, model_efforts)
+                if not unreadable or member.current_session != codex_threads[unreadable_pid]
             }
             expected[codex_home, open_worker.current_session] = accounts.ObservedSessionModel("gpt-6.2-sol", "low")
-            unit_identity = codex_roles[-2].current_session
-            if unreadable:
-                del expected[codex_home, unit_identity]
-                self.assertTrue(any(unit_identity in line and "unknown: Codex reach is unavailable" in line
-                                    for line in observed.session_lines))
             fixture_names = {member.current_session: member.name for member in membership.rows}
             self.assertEqual(set(observed.models), set(expected),
                              [fixture_names[identity] for _, identity in set(expected) - set(observed.models)])
             self.assertEqual(observed.models, expected)
             self.assertEqual({(address[0], identity) for address, members in observed.counts.items()
                               for identity in members}, set(expected))
-            self.assertEqual(observed.counts.get((codex_home, "units"), {}), {} if unreadable else {unit_identity: "idle"})
-            self.assertEqual(observed.counts[second_codex_home, "showrunners"], {codex_roles[-1].current_session: "idle"})
-            self.assertEqual(set(observed.counts[claude_home, "producers"]), {claude_roles[2].current_session})
-            self.assertEqual(set(observed.counts[codex_home, "producers"]), {codex_roles[0].current_session})
+            self.assertNotIn((codex_home, "units"), observed.counts)
+            self.assertNotIn((second_codex_home, "showrunners"), observed.counts)
+            self.assertNotIn((claude_home, "producers"), observed.counts)
+            self.assertNotIn((codex_home, "producers"), observed.counts)
             self.assertIn(codex_roles[1].current_session, observed.counts[codex_home, "workers"])
+            self.assertEqual(set(observed.counts[claude_home, "test_worker"]), {claude_roles[4].current_session})
+            self.assertEqual(set(observed.counts[claude_home, "test_producer"]), {claude_roles[2].current_session})
+            self.assertEqual(set(observed.counts[codex_home, "test_producer"]), {codex_roles[0].current_session})
+            self.assertEqual(set(observed.counts[second_codex_home, "test_showrunner"]), {codex_roles[-1].current_session})
             if unreadable:
                 continue
             closed_identity = closed_worker.current_session

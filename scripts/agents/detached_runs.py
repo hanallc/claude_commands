@@ -30,7 +30,6 @@ import re
 import secrets
 import select
 import shlex
-import shutil
 import signal
 import stat
 import subprocess
@@ -46,6 +45,7 @@ from itertools import islice
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, BinaryIO, Final, Literal, Protocol, TypedDict, TypeGuard, cast, override
 
+from scripts.production.development_roles import base_kind
 from scripts.agents import detached_run_process, worker_lifecycle
 from scripts.agents.detached_run_record import (
     CONFIRMED_STOP_SUFFIX, RunRecord as CommandRunRecord,
@@ -328,10 +328,10 @@ def caller_from_environment(environment: dict[str, str]) -> Caller:
     """Find the worker, unit director, or showrunner through its current session."""
     membership = staff.local_snapshot()
     member = membership.by_current_session(staff.runtime_id())
-    if member is None or member.kind != "worker":
+    if member is None or base_kind(member.kind) != "worker":
         identity = environment.get("CODEX_THREAD_ID") or environment.get("CLAUDE_CODE_SESSION_ID", "")
         member = membership.by_current_session(identity) or member
-    if member is not None and member.kind == "worker":
+    if member is not None and base_kind(member.kind) == "worker":
         from scripts.herdr import worker_panes
 
         if isinstance(member.role, staff.KnownWorkerRole) and member.role.value in worker_panes.REVIEW_ROLES:
@@ -339,7 +339,7 @@ def caller_from_environment(environment: dict[str, str]) -> Caller:
         parent = membership.parent_of(member)
         if parent is not None:
             return PaneCaller(str(worker_panes.worker_run(member, record=membership)), member.name, member.id)
-    if member is not None and member.kind in ("unit", "showrunner"):
+    if member is not None and base_kind(member.kind) in ("unit", "showrunner"):
         return DirectorCaller(member.name, member.id)
     return NotDetachedWorker()
 
@@ -365,7 +365,7 @@ def director_run_folder(staff_id: staff.StaffId) -> Path:
 def _run_owner(record: RunRecord, membership: staff.StaffSnapshot) -> staff.StaffRow | RunOwnerUnavailable:
     """The worker, unit director, or showrunner that owns the run."""
     member = membership.by_id(staff.StaffId(record.get("staff_id", "")))
-    if member is None or member.kind not in ("worker", "unit", "showrunner"):
+    if member is None or base_kind(member.kind) not in ("worker", "unit", "showrunner"):
         reason = f"{record['worker']}: detached run has no worker or director staff row"
         return RunOwnerUnavailable(reason)
     return member
@@ -889,10 +889,23 @@ def _resume_slice_stop(path: Path, run_slice: process_stop.RunSliceIdentity, *, 
             return
         if record.get("scope_error") == BUILDS_SLICE_STOP_REFUSAL:
             return
+        if allow_cleanup and _waiter_left_an_empty_slice(record, run_slice):
+            # A restart killed the waiter before its finish step. Run the controller cleanup of that step.
+            process_stop.stop_gate_controllers(run_slice)
+            if process_stop.slice_has_ended(run_slice):
+                _confirm_slice_end(path, run_slice)
+            return
         cleanup = allow_cleanup and bool(record.get("slice_cleanup_pending")) and not record.get("stop_pass_requested")
         if record.get("stop_pass_requested") or cleanup:
             grace, kill_grace = _scope_stop_graces()
             _finish_slice_stop(path, run_slice, ended=False, grace=grace, kill_grace=kill_grace, cleanup=cleanup)
+
+
+def _waiter_left_an_empty_slice(record: RunRecord, run_slice: process_stop.RunSliceIdentity) -> bool:
+    """A shell waiter that died with no stop and no cleanup request leaves only its gate controllers."""
+    return (record.get("shell_waiter") is True and not record.get("stop_pass_requested")
+            and not record.get("slice_cleanup_pending")
+            and process_stop.slice_processes_end_by(run_slice, time.monotonic()))
 
 
 def _read_slice_end(run_slice: process_stop.RunSliceIdentity, *, retry_seconds: float) -> bool:
@@ -988,7 +1001,7 @@ def _stop_caller_is_owner(owner: object, environment: Mapping[str, str]) -> bool
         member = staff.local_snapshot().by_current_session(current)
     except (OSError, ValueError, IndexError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError):
         return False
-    return member is not None and member.kind == "worker" and member.id == owner
+    return member is not None and base_kind(member.kind) == "worker" and member.id == owner
 
 
 def stop_command(
@@ -1096,7 +1109,7 @@ def _run_seat(session_dir: str, name: str) -> PaneRunSeat | UnregisteredRunSeat:
         if dispatch.get("status") == "active":
             name = str(dispatch.get("worker_name", "")) or name
             member = membership.by_id(staff.StaffId(str(dispatch.get("worker_id", ""))))
-    if member is None or member.kind != "worker" or not member.reports_to(owner.id):
+    if member is None or base_kind(member.kind) != "worker" or not member.reports_to(owner.id):
         member = worker_admission.find_worker(membership, owner.id, name)
     if member is not None:
         return PaneRunSeat(member.name, member.id)
@@ -1380,7 +1393,7 @@ def _reap_orphans_locked(runs: Path, worker: str = "", *, only: Path | None = No
         if (run_slice := raw.get("command_slice")) and (
                 raw.get("stop_pass_requested") or raw.get("pending_hold_stop_requests")
                 or raw.get("scope_error") == BUILDS_SLICE_STOP_REFUSAL
-                or (raw.get("slice_cleanup_pending") and not supervisor_alive)):
+                or (not supervisor_alive and (raw.get("slice_cleanup_pending") or raw.get("shell_waiter") is True))):
             try:
                 _resume_slice_stop(path, run_slice, allow_cleanup=not supervisor_alive)
             except OSError as error:
@@ -1704,7 +1717,7 @@ def _result_pass_changed(record: RunRecord) -> bool:
         return False
     membership = staff.local_snapshot()
     member = _run_owner(record, membership)
-    if not isinstance(member, staff.StaffRow) or member.kind != "worker":
+    if not isinstance(member, staff.StaffRow) or base_kind(member.kind) != "worker":
         return False
     run = worker_panes.worker_run(member, record=membership)
     passed = worker_panes.worker_pass(member, run, record=membership)
@@ -1716,7 +1729,7 @@ def _complete_worker_dispatch(record: RunRecord, pane_wait: CompletionPaneWait) 
     if not record["staff_id"] or _result_pass_changed(record):
         return CompletionReplay.HANDLED
     member = _run_owner(record, staff.local_snapshot())
-    if isinstance(member, staff.StaffRow) and member.kind == "worker":
+    if isinstance(member, staff.StaffRow) and base_kind(member.kind) == "worker":
         module = import_module("scripts.herdr.turn_end")
         link = record.get("pane_dispatch_id", "")
         if pane_wait == CompletionPaneWait.READY_NOW:
@@ -1742,6 +1755,20 @@ def prune_finished(runs: Path) -> list[str]:
     with (runs / ".start.lock").open("a") as admission:
         fcntl.flock(admission, fcntl.LOCK_EX)
         return _prune_finished_locked(runs)
+
+
+def _finish_start_cleanup(runs: Path, reaped: OrphanReapResult, *, prune: bool) -> None:
+    from scripts.direct import recorder_state
+
+    try:
+        reaped.complete(pane_wait=CompletionPaneWait.READY_NOW)
+    except OSError as error:
+        print(f"detached_runs: could not finish old run results in {runs}: {error}", file=sys.stderr)
+    if prune:
+        try:
+            _ = prune_finished(runs)
+        except (OSError, ValueError, recorder_state.OldRecorderState) as error:
+            print(f"detached_runs: could not prune finished runs in {runs}: {error}", file=sys.stderr)
 
 
 def _keeps_finished_result(record: Mapping[str, object], *, owner_gone: bool) -> bool:
@@ -1876,7 +1903,7 @@ def _prune_finished_locked(runs: Path) -> list[str]:
         owner_gone = bool(staff_id) and member is None
         if _keeps_finished_result(raw, owner_gone=owner_gone):
             continue
-        if member is not None and member.kind == "worker":
+        if member is not None and base_kind(member.kind) == "worker":
             from scripts.direct import progress_history
             from scripts.herdr import worker_panes
 
@@ -2334,7 +2361,7 @@ def _result_send_not_started(record: RunRecord, detail: str) -> str:
         return WORKER_READINESS_PENDING
     with contextlib.suppress(staff.StaffUnreadable):
         member = _run_owner(record, staff.local_snapshot())
-        if isinstance(member, staff.StaffRow) and member.kind == "worker":
+        if isinstance(member, staff.StaffRow) and base_kind(member.kind) == "worker":
             return WORKER_READINESS_PENDING
     return FAILED_RESULT_PUSH + detail
 
@@ -3096,6 +3123,30 @@ def _launch_pinned_supervisor(record: Path, log: IO[bytes], cwd: str, retry_dela
         os.close(read_fd)
 
 
+def _launch_start_cleanup(runs: Path, reaped: OrphanReapResult, log: Path | None, source: Path) -> None:
+    """Release the launcher before old results take locks or contact a pane."""
+    from threading import Thread
+
+    script = source / "scripts/agents/detached_runs.py"
+    command = [str(script.parents[1] / "lib/py"), str(script), "reap", "--session-dir", str(runs.parent),
+               "--start-cleanup", "prune" if log is not None else "complete"]
+    try:
+        if not reaped.pending_completions:
+            if log is None or not any(path.stem != log.stem for path in runs.glob("*.json")):
+                return
+        output = log if log is not None else reaped.pending_completions[0].with_suffix(".log")
+        for path in reaped.pending_completions:
+            command.extend(("--completion", path.stem))
+        environment = {key: value for key, value in os.environ.items()
+                       if key not in verify_script_pin.PIN_ENV and key != "VERIFY_PY_ENTRY"}
+        with output.open("ab") as stream:
+            cleanup = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
+                                       start_new_session=True, env=environment)
+        Thread(target=cleanup.wait, daemon=True).start()
+    except OSError as error:
+        print(f"detached_runs: could not launch old run cleanup in {runs}: {error}", file=sys.stderr)
+
+
 def _build_item(value: str | None, command: list[str], kind: DetachedRunKind, run: Path) -> ItemRecord | None:
     from scripts.lib.build_steps import (
         OtherCommand, StepJob, VerifyCommand, build_call_arguments, command_job, parse_command_program, verify_command,
@@ -3183,8 +3234,6 @@ def command_start(args: argparse.Namespace) -> int:
     label = str(getattr(args, "label", "") or "") or " ".join(command)
     kind = cast(DetachedRunKind, args.kind)
     from scripts.build_queue.admission_records import CopyError
-    from scripts.direct import recorder_state
-
     try:
         item = _build_item(cast(str | None, getattr(args, "item", None)), command, kind, Path(session_dir))
     except CopyError as error:
@@ -3197,6 +3246,8 @@ def command_start(args: argparse.Namespace) -> int:
     cwd = os.getcwd()
     tree_key = treekey.tree_key(cwd) or ""
     reaped = OrphanReapResult()
+    cleanup_log: Path | None = None
+    finish_source = Path(__file__).resolve().parents[2]
     try:
         with contextlib.ExitStack() as locks:
             if isinstance(target, PaneRunSeat):
@@ -3217,7 +3268,7 @@ def command_start(args: argparse.Namespace) -> int:
                         print(f"detached_runs: {error}; started nothing", file=sys.stderr)
                         return 2
                     member = membership.by_id(identity)
-                    unchanged = member is not None and member.kind == "worker" and member.reports_to(owner.id)
+                    unchanged = member is not None and base_kind(member.kind) == "worker" and member.reports_to(owner.id)
                 if not unchanged:
                     print(f"detached_runs: {name}: worker changed before admission; started nothing", file=sys.stderr)
                     return 2
@@ -3260,8 +3311,8 @@ def command_start(args: argparse.Namespace) -> int:
             record_path = runs / f"{run_id}.json"
             log_path = runs / f"{run_id}.log"
             pin = _verify_command_pin(command)
-            finish_source = (pin.repository if isinstance(pin, verify_script_pin.VerifyScriptPin)
-                             else Path(__file__).resolve().parents[2])
+            if isinstance(pin, verify_script_pin.VerifyScriptPin):
+                finish_source = pin.repository
             record: RunRecord = {
                 "run_id": run_id, "status": "running", "session_dir": session_dir, "worker": name,
                 "staff_id": identity, "label": label, "command": command,
@@ -3314,16 +3365,9 @@ def command_start(args: argparse.Namespace) -> int:
                 return PINNED_SUPERVISOR_PID_WRITE_FAILED
         print(f"run {run_id} started detached for {name} (pid {supervisor.pid}, log {log_path}); "
               + "its result arrives as your next message", flush=True)
+        cleanup_log = log_path
     finally:
-        # List 433: old run results are cleanup; their error must not turn a started run into a failed start.
-        try:
-            reaped.complete(pane_wait=CompletionPaneWait.READY_NOW)
-        except OSError as error:
-            print(f"detached_runs: could not finish old run results in {runs}: {error}", file=sys.stderr)
-    try:
-        _ = prune_finished(runs)
-    except (OSError, ValueError, recorder_state.OldRecorderState) as error:
-        print(f"detached_runs: could not prune finished runs in {runs}: {error}", file=sys.stderr)
+        _launch_start_cleanup(runs, reaped, cleanup_log, finish_source)
     return 0
 
 
@@ -3483,7 +3527,7 @@ def _unconfirmed_result_received(record: RunRecord, membership: staff.StaffSnaps
     with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
         if _result_received(member, membership, marker):
             return True
-    if member.kind == "worker" and delivery.startswith(UNCONFIRMED_RESULT_PUSH):
+    if base_kind(member.kind) == "worker" and delivery.startswith(UNCONFIRMED_RESULT_PUSH):
         holder = membership.parent_of(member)
         with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
             return holder is not None and _result_received(holder, membership, marker)
@@ -3697,7 +3741,7 @@ def _prepare_result_delivery(record: RunRecord, result: CommandResult, *,
                 return saved
             return _save_delivery(path, _result_send_not_started(record, str(error)))
         member = _run_owner(record, membership)
-        if (unconfirmed and (isinstance(member, RunOwnerUnavailable) or member.kind != "worker")
+        if (unconfirmed and (isinstance(member, RunOwnerUnavailable) or base_kind(member.kind) != "worker")
                 and _unconfirmed_result_received(record, membership, saved)):
             return _save_delivery(path, f"already delivered: {record['run_id']}")
         if isinstance(member, RunOwnerUnavailable) and (
@@ -3717,7 +3761,7 @@ def _prepare_result_delivery(record: RunRecord, result: CommandResult, *,
         checkpoint = UNCONFIRMED_RESULT_PUSH + "the send did not record an outcome"
         if _result_push_failed(saved):
             checkpoint += f" after {saved}"
-        if isinstance(member, RunOwnerUnavailable) or member.kind != "worker":
+        if isinstance(member, RunOwnerUnavailable) or base_kind(member.kind) != "worker":
             if unconfirmed or (saved and not _worker_result_pending(saved)):
                 return saved
             if isinstance(member, RunOwnerUnavailable):
@@ -3827,7 +3871,7 @@ def _prepare_result_delivery(record: RunRecord, result: CommandResult, *,
             except staff.StaffUnreadable as error:
                 raise _WorkerPassDeliveryBlocked(DEFERRED_WORKER_RESULT + str(error)) from error
             current = current_membership.by_id(worker.id)
-            if (current is None or current.kind != "worker" or current.current_session != worker.current_session
+            if (current is None or base_kind(current.kind) != "worker" or current.current_session != worker.current_session
                     or current.parent != worker.parent or current.name != worker.name):
                 raise _WorkerPassDeliveryBlocked(DEFERRED_WORKER_RESULT + "the worker session changed")
             holder = membership.parent_of(worker)
@@ -3894,7 +3938,7 @@ def _prepare_result_delivery(record: RunRecord, result: CommandResult, *,
                           else ResultWithoutPass.OUTSIDE)
             review_refusal = ""
             holder = membership.parent_of(worker)
-            if not unconfirmed and holder is not None and holder.kind == "showrunner":
+            if not unconfirmed and holder is not None and base_kind(holder.kind) == "showrunner":
                 try:
                     if isinstance(worker_panes.enrolled_worker_owner(holder), EnrolledPaths):
                         require_review_delivery = cast(Callable[[staff.StaffRow, staff.StaffRow, Path,
@@ -4411,7 +4455,7 @@ def _result_director(record: RunRecord, membership: staff.StaffSnapshot
     if isinstance(owner, unit_runs.RunOwnerRetired):
         return RunOwnerUnavailable(f"run owner {owner.owner}: unit staff row is unavailable")
     director = owner if isinstance(owner, staff.StaffRow) else membership.owner_of(record["staff_id"])
-    if director is None or director.kind not in ("unit", "showrunner"):
+    if director is None or base_kind(director.kind) not in ("unit", "showrunner"):
         if lookup_error:
             return ResultDirectorUnconfirmed(lookup_error)
         return RunOwnerUnavailable(f"{state_path}: no director staff row")
@@ -4442,7 +4486,7 @@ def _send_failed_push_alert(path: Path, record: RunRecord, *, check_receipt: boo
         if check_receipt and current_delivery.startswith(UNCONFIRMED_WORKER_RESULT):
             member = _run_owner(record, membership)
             with contextlib.ExitStack() as lock:
-                if isinstance(member, staff.StaffRow) and member.kind == "worker":
+                if isinstance(member, staff.StaffRow) and base_kind(member.kind) == "worker":
                     try:
                         _ = lock.enter_context(worker_panes.worker_id_lock(member.id))
                     except BlockingIOError:
@@ -4550,7 +4594,7 @@ def _check_pane_attempt(path: Path, record: RunRecord, membership: staff.StaffSn
             raise
         except (OSError, ValueError, subprocess.SubprocessError):
             receipt_readable = False
-    if isinstance(member, RunOwnerUnavailable) or member.kind != "worker" or _result_pass_changed(record):
+    if isinstance(member, RunOwnerUnavailable) or base_kind(member.kind) != "worker" or _result_pass_changed(record):
         state = worker_panes.WorkerNotObserved.CURRENT
         worker_gone = True
     else:
@@ -4804,9 +4848,7 @@ def _command_scope_unit(kind: str, run_id: str) -> process_stop.ScopeUnit:
 def scope_prefix(log: Path, environment: dict[str, str], *,
                  kind: DetachedRunKind = DetachedRunKind.DETECT) -> list[str]:
     """Start the command in its own slice when a scope is available."""
-    runtime = environment.get("XDG_RUNTIME_DIR", "")
-    if (not process_stop.supported() or environment.get("BUILDLOG_SCOPE", "1") == "0" or not runtime
-            or not Path(runtime, "systemd", "private").is_socket() or shutil.which("systemd-run") is None):
+    if not process_stop.user_scope_available(environment):
         return []
     scope = _command_scope_unit(kind, log.stem)
     return ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--expand-environment=no",
@@ -5233,7 +5275,18 @@ def command_stop(args: argparse.Namespace) -> int:
 
 
 def command_reap(args: argparse.Namespace) -> int:
-    for run_id in reap_orphans(str(getattr(args, "session_dir", "")), str(getattr(args, "worker", "") or "")):
+    session_dir = str(getattr(args, "session_dir", ""))
+    cleanup = str(getattr(args, "start_cleanup", ""))
+    if cleanup:
+        runs = _runs_dir(session_dir)
+        ids = cast(list[str], args.completion)
+        if any(not run_id or Path(run_id).name != run_id for run_id in ids):
+            print("detached_runs: cleanup needs run IDs", file=sys.stderr)
+            return 2
+        reaped = OrphanReapResult(pending_completions=[runs / f"{run_id}.json" for run_id in ids])
+        _finish_start_cleanup(runs, reaped, prune=cleanup == "prune")
+        return 0
+    for run_id in reap_orphans(session_dir, str(getattr(args, "worker", "") or "")):
         print(f"run {run_id} ended: its supervisor is gone")
     return 0
 
@@ -5287,6 +5340,8 @@ def main(argv: list[str] | None = None) -> int:
     reap = verbs.add_parser("reap", help="end the running records whose supervisor is gone")
     _ = reap.add_argument("--session-dir", required=True)
     _ = reap.add_argument("--worker", default="")
+    _ = reap.add_argument("--start-cleanup", choices=("complete", "prune"), default="", help=argparse.SUPPRESS)
+    _ = reap.add_argument("--completion", action="append", default=[], help=argparse.SUPPRESS)
     reap.set_defaults(handler=command_reap)
     args = parser.parse_args(argv)
     handler = cast("Callable[[argparse.Namespace], int]", getattr(args, "handler"))

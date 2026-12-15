@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple, Protocol, TypedDict, cast, final
 
 from scripts.lib import autocompact, conf, conf_reads, machines, registry_rows
-from scripts.production.development_roles import is_test_role
+from scripts.production.development_roles import base_kind, is_test_kind, is_test_role
 from scripts.lib.registry_rows import COMPACT_ROLES as COMPACT_ROLES, CompactRole as CompactRole
 from scripts.lib.registry_rows import parse_registry as parse_registry
 from scripts.lib.registry_rows import registry_path as registry_path
@@ -480,6 +480,7 @@ class EnrolledProfileOwner(NamedTuple):
     task: str
     enrollment_revision: str
     unique_name: bool
+    kind: staff.Kind
 
 
 class ProspectiveUnitOwner(NamedTuple):
@@ -491,6 +492,7 @@ class ProspectiveUnitOwner(NamedTuple):
     launch_intent: str
     existing_unit_keys: tuple[str, ...]
     competing_units: tuple[str, ...]
+    parent_kind: staff.Kind = "showrunner"
 
 
 ProfileOwner = RoleDefaultOwner | AdHocProfileOwner | EnrolledProfileOwner | ProspectiveUnitOwner
@@ -533,7 +535,7 @@ def _profile_keys(role: str, name: str, parent: str, staff_id: str, task: str,
 
 def _unit_parent(record: staff.StaffSnapshot, row: staff.StaffRow) -> staff.StaffRow:
     parent = record.parent_of(row)
-    if parent is None or parent.kind != "showrunner":
+    if parent is None or base_kind(parent.kind) != "showrunner":
         raise ValueError(f"unit {row.name!r} ({row.id}) has no verified showrunner")
     return parent
 
@@ -544,7 +546,7 @@ def _unit_address(record: staff.StaffSnapshot, row: staff.StaffRow) -> str:
 
 def _unit_namesakes(record: staff.StaffSnapshot, row: staff.StaffRow,
                     members: Sequence[staff.StaffRow]) -> tuple[staff.StaffRow, ...]:
-    namesakes = tuple(other for other in members if other.kind == "unit" and other.name == row.name)
+    namesakes = tuple(other for other in members if other.kind == row.kind and other.name == row.name)
     if any(other.id != row.id and other.parent == row.parent for other in namesakes):
         raise ValueError(f"unit address {_unit_address(record, row)!r} has multiple owners")
     return namesakes
@@ -553,21 +555,22 @@ def _unit_namesakes(record: staff.StaffSnapshot, row: staff.StaffRow,
 def _unit_profile_namesakes(record: staff.StaffSnapshot, row: staff.StaffRow) -> tuple[staff.StaffRow, ...]:
     from scripts.production import staff
 
-    members = record.rows if is_test_role(row.name) else staff.active(record, "unit")
+    members = record.rows if is_test_kind(row.kind) else staff.active(record, "unit")
     return _unit_namesakes(record, row, members)
 
 
 def member_profile_keys(record: staff.StaffSnapshot, row: staff.StaffRow) -> tuple[str, ...]:
     """Return the named keys a staff row can own in this snapshot."""
-    if row.kind == "unit":
+    if base_kind(row.kind) == "unit":
         parent = _unit_parent(record, row)
         unique = len(_unit_namesakes(record, row, record.rows)) == 1
         return _profile_keys("unit", row.name, parent.name, row.id, "", unique)[:-1]
-    return _profile_keys(row.kind, row.name, "", row.id, "", True)[:-1]
+    return _profile_keys(base_kind(row.kind), row.name, "", row.id, "", True)[:-1]
 
 
 def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
-                               test_pins: frozenset[staff.StaffId]) -> None:
+                               test_pins: frozenset[staff.StaffId], *,
+                               pilot_reserved: Callable[[registry_rows.RoleKey, str, staff.StaffSnapshot], bool]) -> None:
     """Publish the removal of model rows whose test owners are absent."""
     from scripts.production import staff
 
@@ -577,15 +580,17 @@ def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
     except FileNotFoundError:
         return
 
-    def candidates(text: str) -> dict[tuple[str, str], str]:
-        record = staff.authority_snapshot()
+    def candidates(text: str, record: staff.StaffSnapshot, *,
+                   check_pilot: bool) -> dict[tuple[str, str], str]:
         if record.completeness is not staff.StaffCompleteness.COMPLETE:
             raise ValueError("the staff record is incomplete")
         enrolled = record.all_rows
         enrolled_ids = {row.id for row in enrolled} | {row.current_session for row in enrolled}
-        retired = () if members is None else tuple(row for row in members if row.id not in enrolled_ids)
-        retired_names = {(row.kind, name) for row in retired for name in row.current_and_former_names}
-        worker_ids = (test_pins if members is None else {row.id for row in retired if row.kind == "worker"}) - enrolled_ids
+        enrolled_ids.update(record.design_workers.values())
+        retired = () if members is None else tuple(
+            row for row in members if is_test_kind(row.kind) and row.id not in enrolled_ids)
+        retired_names = {(base_kind(row.kind), name) for row in retired for name in row.current_and_former_names}
+        worker_ids = (test_pins if members is None else {row.id for row in retired if row.kind == "test_worker"}) - enrolled_ids
         approved = registry_rows.approved_role_form(text)
         stale: dict[tuple[str, str], str] = {}
         for location, row in registry_rows.rows(text).items():
@@ -598,25 +603,28 @@ def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
             if address.role == "worker":
                 if staff.StaffId(name) in worker_ids:
                     stale[location] = row.value
-            elif (address.role in ("producer", "showrunner", "unit") and is_test_role(name)
-                  and (members is None or (address.role, name) in retired_names)):
+            elif (address.role in ("producer", "showrunner", "unit")
+                  and ((address.role, name) in retired_names or (members is None and is_test_role(name)))):
                 namesakes = (owner for owner in enrolled
-                             if owner.kind == address.role and name in owner.current_and_former_names)
+                             if base_kind(owner.kind) == address.role and name in owner.current_and_former_names)
                 if len(address.components) == 2:
                     parent_name = address.components[0]
                     namesakes = (owner for owner in namesakes if (parent := record.parent_of(owner)) is None
                                  or parent_name in parent.current_and_former_names)
                     if members is not None and not any(
-                            member.kind == "unit" and name in member.current_and_former_names
+                            member.kind == "test_unit" and name in member.current_and_former_names
                             and (parent := record.parent_of(member)) is not None
                             and parent_name in parent.current_and_former_names
                             for member in retired):
                         continue
-                if not any(namesakes):
+                if not any(namesakes) and not (check_pilot and members is None and address.role == "unit"
+                                               and pilot_reserved(address, row.value, record)):
                     stale[location] = row.value
         return stale
 
-    selected = candidates(before)
+    authority = staff.authority_snapshot()
+    local_authority = staff.is_owner()
+    selected = candidates(before, authority, check_pilot=True)
     if not selected:
         return
 
@@ -625,7 +633,8 @@ def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
         return registry_rows.replay(text, changes, False)
 
     def edit_latest(latest: str) -> str:
-        confirmed = candidates(latest)
+        record = staff.local_snapshot() if local_authority else authority
+        confirmed = candidates(latest, record, check_pilot=False)
         targets = selected.keys() & confirmed.keys()
         if any(confirmed[location] != selected[location] for location in targets):
             raise ValueError("a retired test model row changed before cleanup")
@@ -674,13 +683,19 @@ def resolve_profile_owner(role: str, selector: str,
         return AdHocProfileOwner(key, selector)
     if kind not in ("producer", "showrunner", "unit", "worker"):
         raise ValueError(f"unknown profile role {role!r}")
-    members = staff.active(record, kind)
-    selected = record.by_id(staff.StaffId(selector))
+    selected = record.by_member_reference(selector)
+    if selected is None:
+        named = record.resolve_member_reference(selector)
+        if isinstance(named, staff.StaffRow):
+            selected = named
     name = selector.rpartition("/")[2] if kind == "unit" else selector
-    test_member = is_test_role(selected.name if selected is not None else name)
+    member_kind = (selected.kind if selected is not None and base_kind(selected.kind) == kind
+                   else staff.admission_kind(kind, name))
+    members = staff.active(record, member_kind)
+    test_member = is_test_kind(member_kind)
     if test_member:
         _require_available_profile((), selected.id if selected is not None else "", test_member=True, selector=selector)
-        if selected is not None and selected.kind == kind and selected not in members:
+        if selected is not None and selected.kind == member_kind and selected not in members:
             members = (*members, selected)
     owner = next((row for row in members if row.id == selector), None)
     if owner is None:
@@ -699,7 +714,7 @@ def resolve_profile_owner(role: str, selector: str,
         _ = _unit_parent(record, owner)
         namesakes = _unit_profile_namesakes(record, owner)
     else:
-        namesakes = tuple(row for row in members if row.kind == kind and row.name == owner.name)
+        namesakes = tuple(row for row in members if row.kind == member_kind and row.name == owner.name)
     unique_name = len(namesakes) == 1
     if kind == "worker":
         if not isinstance(owner.role, staff.KnownWorkerRole):
@@ -714,7 +729,7 @@ def resolve_profile_owner(role: str, selector: str,
     key = keys[-2] if kind == "unit" and unique_name else keys[0]
     revision = _revision(kind, str(owner.id), owner.name, parent_name,
                          str(parent.id) if parent else "", task, *(sorted(str(row.id) for row in namesakes)))
-    return EnrolledProfileOwner(key, owner.name, parent_name, str(owner.id), task, revision, unique_name)
+    return EnrolledProfileOwner(key, owner.name, parent_name, str(owner.id), task, revision, unique_name, owner.kind)
 
 
 def prospective_unit_owner(name: str, parent_id: str, launch_intent: str,
@@ -724,10 +739,10 @@ def prospective_unit_owner(name: str, parent_id: str, launch_intent: str,
 
     if not launch_intent:
         raise ValueError("a prospective unit requires a launch intent")
-    parent = next((row for row in staff.active(record, "showrunner") if row.id == parent_id), None)
-    if parent is None:
+    parent = record.by_id(staff.StaffId(parent_id))
+    if parent is None or parent not in staff.active(record, staff.admission_kind("showrunner", name)):
         raise ValueError(f"no showrunner owns {parent_id!r}")
-    namesakes = [row for row in staff.active(record, "unit") if row.name == name]
+    namesakes = [row for row in staff.active(record, staff.admission_kind("unit", name)) if row.name == name]
     if any(record.parent_of(row) == parent for row in namesakes):
         raise ValueError(f"unit address {parent.name}/{name} is already claimed")
     keys = _profile_keys("unit", name, parent.name, "", "", not namesakes)
@@ -737,7 +752,7 @@ def prospective_unit_owner(name: str, parent_id: str, launch_intent: str,
     revision = _revision(parent_id, parent.name, name, launch_intent,
                          *(sorted(f"{row.id}:{address}" for address, row in addresses)))
     return ProspectiveUnitOwner(keys[-2], name, parent.name, revision, not namesakes, launch_intent,
-                                existing_keys, tuple(f"{address} ({row.id})" for address, row in addresses))
+                                existing_keys, tuple(f"{address} ({row.id})" for address, row in addresses), parent.kind)
 
 
 def _owner_profile_keys(role: str, task: str, owner: ProfileOwner) -> tuple[str, ...]:
@@ -961,7 +976,7 @@ def _owner_for_role_key(key: registry_rows.RoleKey) -> ProfileOwner:
     else:
         raise ValueError(f"{encoded}: expected a default or named profile")
     owner = resolve_profile_owner(key.role, selector, record)
-    if isinstance(owner, EnrolledProfileOwner) and not is_test_role(owner.name):
+    if isinstance(owner, EnrolledProfileOwner) and not is_test_kind(owner.kind):
         raise ValueError(f"{encoded}: named {key.role} profiles require a test role")
     return owner
 
@@ -1154,7 +1169,7 @@ def publish_pilot_profile(registry: Path, owner: ProspectiveUnitOwner, triple: R
                           expected: PilotWritePreconditions,
                           current_owner: Callable[[], ProspectiveUnitOwner]) -> SavedRegistry:
     """Apply a pilot intent with the preconditions saved before its first write."""
-    if not (is_test_role(owner.name) and is_test_role(owner.parent)):
+    if not (is_test_role(owner.name) and is_test_kind(owner.parent_kind)):
         raise ValueError("pilot publication requires a prospective test unit and test parent")
     pilot = PilotProfilePublication(owner.key, triple, owner.launch_intent)
     path, target = _pilot_repository(registry)
@@ -1184,7 +1199,7 @@ def prepare_pilot_profile_edit(owner: ProspectiveUnitOwner, snapshot: RegistryEd
 def _pilot_profile_edit(edit: ConditionalProfileEdit) -> tuple[ProspectiveUnitOwner, PilotProfilePublication]:
     owner = edit.owner
     if (not isinstance(owner, ProspectiveUnitOwner)
-            or not (is_test_role(owner.name) and is_test_role(owner.parent))):
+            or not (is_test_role(owner.name) and is_test_kind(owner.parent_kind))):
         raise ValueError("pilot publication requires a prospective test unit and test parent")
     pilot = PilotProfilePublication(owner.key, edit.result.triple, owner.launch_intent)
     values = registry_rows.role_values(edit.rows.snapshot.text)
@@ -1532,10 +1547,10 @@ def compact_window_arguments(role: registry_rows.RoleKind, *, session_id: str = 
     if approved:
         if profile_owner is not None:
             keys = _owner_profile_keys(role, worker_kind, profile_owner)
-        elif member is not None and member.kind != "worker":
-            if member.kind == "unit" and record is None:
+        elif member is not None and base_kind(member.kind) != "worker":
+            if base_kind(member.kind) == "unit" and record is None:
                 record = staff.initial_snapshot()
-            if record is not None and member.kind == "unit" and isinstance(member.parent, staff.ReportsTo):
+            if record is not None and base_kind(member.kind) == "unit" and isinstance(member.parent, staff.ReportsTo):
                 parent = _unit_parent(record, member)
                 unique = len(_unit_profile_namesakes(record, member)) == 1
                 keys = _profile_keys(role, member.name, parent.name, "", "", unique)

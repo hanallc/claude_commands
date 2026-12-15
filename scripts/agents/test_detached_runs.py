@@ -5,6 +5,7 @@ from __future__ import annotations
 from scripts.berth import work_name
 from scripts.direct import pass_record as pass_recorder
 from scripts.lib.fixture_test_support import set_up_fixture
+from scripts.lib.groups_file_test_support import checked_groups_file, fixture_groups_file
 
 from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
 
@@ -130,6 +131,12 @@ def stub_fixture_deferred_delivery() -> Generator[None]:
         yield
 
 
+def finish_fixture_start_cleanup(runs: Path, reaped: detached_runs.OrphanReapResult, log: Path | None,
+                                 _source: Path) -> None:
+    """Run cleanup with the fixture's sender and pane mocks."""
+    detached_runs._finish_start_cleanup(runs, reaped, prune=log is not None)  # pyright: ignore[reportPrivateUsage]
+
+
 def append_transcript_message(path: Path, role: str, content: str, *, sidechain: bool = False) -> None:
     entry: dict[str, object] = {"type": role, "message": {"role": role, "content": content}}
     if sidechain:
@@ -202,6 +209,8 @@ class DetachedRunsTests(unittest.TestCase):
         _ = self.stack.enter_context(patch.object(detached_runs, "deliver_in_fresh_process",
                                                  side_effect=deliver_in_fixture))
         self.stack.enter_context(stub_fixture_deferred_delivery())
+        _ = self.stack.enter_context(patch.object(detached_runs, "_launch_start_cleanup",
+                                                 side_effect=finish_fixture_start_cleanup))
 
     def record_worker(self, name: str, thread_id: str) -> staff.StaffRow:
         codex_home = self.root / "codex-home"
@@ -2763,6 +2772,52 @@ sys.exit(1)
         supervisor.assert_called_once()
         self.assertEqual(cast(object, json.loads(index.read_text())), [new_entry])
 
+    @unittest.skipUnless(process_stop.supported(), "pidfd stop needs Linux")
+    def test_reap_finishes_a_run_whose_waiter_died_before_its_finish_step(self) -> None:
+        # The agents restart killed the shell waiter after the cloud gate wrote its cleanup receipt.
+        invocation = "a" * 32
+        for populated in ("0", "1"):
+            with (self.subTest(populated=populated), tempfile.TemporaryDirectory(dir=self.root) as runtime,
+                  tempfile.TemporaryDirectory(dir=self.root) as gate_folder,
+                  patch.dict(os.environ, {"XDG_RUNTIME_DIR": runtime})):
+                shutil.rmtree(self.root / "cgroups", ignore_errors=True)
+                path, cgroups, events = self.record_populated_slice()
+                _ = events.write_text(f"populated {populated}\n")
+                record = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
+                del record["exit_code"]
+                record.update(pid=DEAD_PID, shell_waiter=True, completion_after_slice_cleanup=True)
+                _ = path.write_text(json.dumps(record), encoding="utf-8")
+                controller = Path(gate_folder) / ("c" * 32 + ".controller")
+                _ = controller.write_text(json.dumps({"unit": "cloud-gate-" + "b" * 32, "timeout": 10,
+                                                      "folder": gate_folder, "slice": events.parent.name}))
+                for suffix in (".started", ".clean"):
+                    _ = controller.with_suffix(suffix).write_text(invocation + "\n")
+                registry = Path(runtime) / "claude-gate-controllers" / events.parent.name
+                registry.mkdir(parents=True)
+                (registry / controller.name).symlink_to(controller)
+                gone = process_stop.UserUnitReading(process_stop.UserUnitState.GONE, "", "")
+                with (patch.object(process_stop, "CGROUP_ROOT", cgroups),
+                      patch.object(process_stop, "read_user_unit", return_value=gone) as unit_read,
+                      (path.parent / ".start.lock").open("a") as admission,
+                      contextlib.redirect_stderr(io.StringIO())):
+                    fcntl.flock(admission, fcntl.LOCK_EX)
+                    reaped = detached_runs._reap_orphans_locked(path.parent)  # pyright: ignore[reportPrivateUsage]
+                saved = worker_lifecycle.read_json_object(path)
+                if populated == "1":
+                    # A command that still runs keeps its run and its controller.
+                    self.assertEqual(reaped.run_ids, [])
+                    self.assertEqual(saved["status"], "running")
+                    self.assertTrue((registry / controller.name).is_symlink())
+                    unit_read.assert_not_called()
+                else:
+                    self.assertEqual(reaped.run_ids, [path.stem])
+                    self.assertEqual(reaped.pending_completions, [path])
+                    self.assertEqual(saved["status"], "finished")
+                    self.assertEqual(saved["ended"], "supervisor gone")
+                    self.assertNotIn("slice_leftovers", saved)
+                    self.assertEqual(list(registry.glob("*.controller")), [])
+                    self.assertFalse(controller.exists())
+
     def record_populated_slice(self) -> tuple[Path, Path, Path]:
         path = self.record(["fixture command"])
         cgroups = self.root / "cgroups"
@@ -4021,6 +4076,8 @@ class PaneRunDeliveryTests(unittest.TestCase):
     def setUp(self) -> None:
         self.fixture = set_up_fixture(self.addCleanup, pane_support.WorkerPaneTests())
         self.enterContext(stub_fixture_deferred_delivery())
+        _ = self.enterContext(patch.object(detached_runs, "_launch_start_cleanup",
+                                           side_effect=finish_fixture_start_cleanup))
         self.inputs = []
         self.notices = []
         self.defer_transcript = False
@@ -7728,10 +7785,11 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
         path = Path(record["log"]).with_suffix(".json")
         notes = self.fixture.root / "notes"
         notes.mkdir()
-        _ = write_registry(Path.home() / ".claude/config/models.conf")
-        write_text_atomic(Path.home() / ".claude.json", "{}")
+        home = self.fixture.root / "home"
+        _ = write_registry(home / ".claude/config/models.conf")
+        write_text_atomic(home / ".claude.json", "{}")
         _ = write_config_fixture(self.fixture.root / "conf/accounts.conf", "claude_credit_accounts=none")
-        groups = accounts.groups_file()
+        groups = fixture_groups_file(home)
         groups.parent.mkdir(parents=True, exist_ok=True)
         write_text_atomic(groups, json.dumps({"units": "claude1"}))
         previous_home = accounts.account_dir("claude1")
@@ -7743,7 +7801,7 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
         def finish_command(command: list[str], environment: dict[str, str], log: Path) -> int:
             del command, environment, log
             _ = staff.update_current_session(old_session, new_session)
-            write_text_atomic(groups, json.dumps({"units": "claude3"}))
+            write_text_atomic(checked_groups_file(groups), json.dumps({"units": "claude3"}))
             return 0
 
         def relay_result(options: send.Options, *, membership: staff.StaffSnapshot) -> send.Result:
@@ -10191,10 +10249,16 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
         with (patch.dict(os.environ, {"CODEX_THREAD_ID": row.current_session}),
               patch.object(treekey, "tree_key", return_value="private-tree"),
               patch.object(subprocess, "Popen", return_value=SimpleNamespace(pid=0, wait=lambda: 0)),
+              patch.object(detached_runs, "_launch_start_cleanup") as launch_cleanup,
               patch.object(self.fixture.world, "readiness", side_effect=readiness),
               patch.object(self.fixture.world, "wait_for_prompt_input", return_value=herdr.PromptInputTimedOut()) as wait,
               contextlib.redirect_stdout(output)):
             self.assertEqual(detached_runs.main(["start", "--", "new-check"]), 0)
+            self.assertEqual(published, [])
+            launch_cleanup.assert_called_once()
+            cleanup_args = cast(tuple[Path, detached_runs.OrphanReapResult, Path | None, Path],
+                                launch_cleanup.call_args.args)
+            finish_fixture_start_cleanup(*cleanup_args)
         wait.assert_not_called()
         self.assertEqual(published, [True])
         self.assertEqual(self.inputs, [])

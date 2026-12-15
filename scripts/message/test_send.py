@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from scripts.herdr import foreground_test_support
 from scripts.lib.fixture_test_support import set_up_fixture
+from scripts.lib.groups_file_test_support import checked_groups_file, fixture_groups_file
 from scripts.message.test_send_budget import write_configs
 from scripts.lint.memory_test_support import commit_config_fixture, write_config_fixture
 
@@ -1038,7 +1039,7 @@ send._bound_relay(message, 2, [], {}, attempt)
                         "provider_alias_targets": {"sonnet": {"default": f"claude-sonnet-{label}"}},
                         "models": [{"id": f"claude-sonnet-{label}", "min_claude_code_version": "2.1.319"}],
                     }}}))
-                groups = accounts.groups_file()
+                groups = fixture_groups_file(home)
                 groups.parent.mkdir(parents=True, exist_ok=True)
                 selections = {"showrunners": "claude3", "units": "claude2", "producers": "claude2"}
                 worker_routes = accounts.accounts_config_file()
@@ -1069,8 +1070,9 @@ send._bound_relay(message, 2, [], {}, attempt)
                 for caller, kind, expected, omitted_groups, claude_worker_route_active in cases:
                     with self.subTest(caller=caller, kind=kind, omitted_groups=omitted_groups,
                                       claude_worker_route_active=claude_worker_route_active):
-                        _ = groups.write_text(json.dumps({group: label for group, label in selections.items()
-                                                          if group not in omitted_groups}))
+                        _ = checked_groups_file(groups).write_text(json.dumps({
+                            group: label for group, label in selections.items() if group not in omitted_groups
+                        }))
                         routes: dict[str, object] = {"workers": "codex1"}
                         if claude_worker_route_active:
                             routes["workers_claude"] = worker_route
@@ -2137,7 +2139,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                     write_text_atomic(self.root / ".claude.json", "{}")
                     self.assertEqual(accounts.setup("claude3"), [])
                     write_text_atomic(current_home / ".claude.json", '{"oauthAccount":{"emailAddress":"fixture@example.invalid"}}')
-                    write_text_atomic(accounts.groups_file(), json.dumps({"units": "claude3"}))
+                    write_text_atomic(fixture_groups_file(self.root), json.dumps({"units": "claude3"}))
                     _ = fixture.enter_context(mock.patch.object(send, "relay", REAL_RELAY))
                     _ = fixture.enter_context(mock.patch.object(send, "claude_binary", return_value="/fixture/claude"))
                     _ = fixture.enter_context(mock.patch.object(models_registry, "claude_model", return_value="sonnet"))
@@ -7992,7 +7994,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                     native = staff.native_id(fixture_runtime_id(name))
                     self.session(native, name)
                     identity = staff.StaffId(fixture_runtime_id(f"{name}-staff"))
-                    producer = staff.StaffRow(identity, "producer", name, staff.StaffRoot(), current_session=native)
+                    producer = staff.StaffRow(identity, "test_producer", name, staff.StaffRoot(), current_session=native)
                     write_text_atomic(staff_path, json.dumps({"schema": 2, "rows": [producer.to_json()]}))
                     _ = staff.publish_owner(producer, native, "claude", send.machine(), started_at=at)
                     report = f"Report for {name}."
@@ -11861,7 +11863,7 @@ with open(sys.argv[1], "a") as lock:
         native = staff.native_id(fixture_runtime_id(name))
         identity = staff.StaffId(fixture_runtime_id(f"{name}-staff"))
         self.session(native, name)
-        row = staff.StaffRow(identity, "producer", name, staff.StaffRoot(), current_session=native)
+        row = staff.StaffRow(identity, "test_producer", name, staff.StaffRoot(), current_session=native)
         write_text_atomic(staff_path, json.dumps({"schema": 2, "rows": [row.to_json()]}))
         key = "review:peer-picture"
         args = ["--to", f"staff:{identity}", "--from", "images", "--text", "Keep the border.",
@@ -13804,7 +13806,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                     name = f"{prefix}-showrunner" if test_role else f"legacy-{prefix}"
                     thread = staff.native_id(fixture_runtime_id(f"{prefix}-thread"))
                     identity = staff.StaffId(fixture_runtime_id(f"{prefix}-staff"))
-                    row = staff.StaffRow(identity, "showrunner", name, staff.StaffRoot(), current_session=thread)
+                    row = staff.StaffRow(identity, "test_showrunner", name, staff.StaffRoot(), current_session=thread)
                     write_text_atomic(staff_path, json.dumps({"schema": 2, "rows": [row.to_json()]}))
                     if test_role:
                         _ = staff.publish_owner(row, thread, "codex", send.machine(), started_at=at)
@@ -13865,7 +13867,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         identity = staff.native_id(fixture_runtime_id(f"{prefix}-staff"))
         first = staff.native_id(fixture_runtime_id(f"{prefix}-first"))
         second = staff.native_id(fixture_runtime_id(f"{prefix}-second"))
-        row = staff.StaffRow(identity, "showrunner", f"{prefix}-showrunner", staff.StaffRoot(), current_session=first)
+        row = staff.StaffRow(identity, "test_showrunner", f"{prefix}-showrunner", staff.StaffRoot(), current_session=first)
         key = f"{prefix}-notice"
         options = local_options(["--to", f"staff:{identity}", "--from", "fixture", "--text", "A job stopped.",
                                  "--key", key, "--once-per-key", "--delivery-id", key])
@@ -16331,7 +16333,7 @@ class AccountDaemonRoutingTests(unittest.TestCase):
         self.assertEqual(accounts.setup(label), [])
         claude_home = accounts.account_dir(label)
         write_text_atomic(claude_home / ".claude.json", json.dumps({"oauthAccount": {"emailAddress": login}}))
-        write_text_atomic(accounts.groups_file(), json.dumps({"units": label}))
+        write_text_atomic(fixture_groups_file(self.root), json.dumps({"units": label}))
         executable = self.root / ".local/bin/claude"
         executable.parent.mkdir(parents=True)
         _ = executable.write_text(python_tool_source(

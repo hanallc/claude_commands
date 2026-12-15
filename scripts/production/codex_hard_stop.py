@@ -33,6 +33,7 @@ from scripts.lib.mac_process_executable import MacProcessExecutable
 from scripts.lib.process_stop import ProcessLifetime, pin_process, supported
 from scripts.whoami import usage_store
 from scripts.whoami.agent_accounts import ClaudeConfigHome, ClaudeConfigLayout
+from scripts.production.development_roles import base_kind
 
 
 CLEANUP_HOME_ENV = "CODEX_HARD_STOP_HOME"
@@ -551,7 +552,7 @@ def _owner_stop_signal(home: Path | ClaudeConfigHome, agent: AgentKind,
             continue
         if isinstance(owner, (staff.StaffOwner, staff.OwnerFenced, staff.OwnerStopped)):
             recorded = owner if isinstance(owner, staff.StaffOwner) else owner.owner
-            if recorded.family != agent or recorded.row.kind not in ("producer", "unit", "showrunner", "worker"):
+            if recorded.family != agent or base_kind(recorded.row.kind) not in ("producer", "unit", "showrunner", "worker"):
                 continue
             owners[leader] = owner
             if (recovery and isinstance(owner, staff.StaffOwner)

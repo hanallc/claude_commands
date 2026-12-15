@@ -1518,6 +1518,16 @@ class RoleTests(ConfiguredShellTests):
                 self.assertEqual(self.first_line(unit.current_session, shell=shell),
                                  "trunk unit for production | ~ | feature/roles")
 
+    def test_status_line_names_each_test_kind(self) -> None:
+        runner = replace(OWNER, kind="test_showrunner")
+        unit = replace(UNIT, kind="test_unit")
+        worker = replace(WORKER, kind="test_worker")
+        producer = replace(PRODUCER, kind="test_producer")
+        _ = self.write_staff(runner, unit, worker, producer)
+        for row in (runner, unit, worker, producer):
+            with self.subTest(kind=row.kind):
+                self.assertEqual(self.first_line(row.current_session), f"{row.name} {row.kind} | ~")
+
     def test_unit_branch_follows_the_repository_files(self) -> None:
         _ = self.write_staff(OWNER, UNIT)
         cases = (

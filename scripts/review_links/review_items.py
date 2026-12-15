@@ -47,6 +47,7 @@ from scripts.review_links.review_events import ReviewLog as ReviewLog, ReviewMar
 from scripts.review_links.validation_log import (
     LegacyValidationLog as LegacyValidationLog, ValidationLogStart as ValidationLogStart,
 )
+from scripts.production.development_roles import base_kind
 
 
 def source_stamp(path: Path) -> record_store.FileStamp:
@@ -1138,6 +1139,10 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
             isinstance(member.doc, (staff.LiveDoc, staff.WrappedDoc)) and member.doc.path in documents))
     if isinstance(selection, ExactReviewRecord):
         selected = tuple(member for member in selected if member.id == selection.owner)
+        if not owners and not selected:
+            member = members.by_id(selection.owner)
+            if member is not None and member.kind in ('test_producer', 'test_showrunner'):
+                selected = (member,)
     found: list[ReviewItem] = []
     identities_found: set[staff.StaffId] = set()
     statuses = tuple(status for status in ('open', 'closed')
@@ -1226,7 +1231,7 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
     else:
         for owner in selected:
             doc = record_store.local_document(owner)
-            if (owner.kind == 'showrunner' and doc is None and isinstance(owner.doc, (staff.LiveDoc, staff.WrappedDoc))
+            if (base_kind(owner.kind) == 'showrunner' and doc is None and isinstance(owner.doc, (staff.LiveDoc, staff.WrappedDoc))
                     and not include_unowned):
                 print(f'questions: {owner.name}: ownership evidence is unavailable', file=sys.stderr)
                 continue
@@ -1236,7 +1241,7 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                 registered = record_store.store_owners(record_store.RecordKind.QUESTION, members,
                                                        strict=sources is not None, sources=sources)
                 for identity, member in registered.items():
-                    if member is None or member.kind not in ('showrunner', 'producer'):
+                    if member is None or base_kind(member.kind) not in ('showrunner', 'producer'):
                         unowned_ids.add(identity)
                         index_owner(identity, None)
         paths = index_paths(set())
@@ -1806,7 +1811,7 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
             member = members.by_id(owner)
             doc = scope if isinstance(scope, Path) else record_store.local_document(member)
             current: tuple[Path, ...] = ()
-            if member is not None and member.kind == 'producer' and isinstance(member.doc, staff.LiveDoc):
+            if member is not None and base_kind(member.kind) == 'producer' and isinstance(member.doc, staff.LiveDoc):
                 producer_doc = member.doc.path
                 with guard_source(producer_doc, sources, skip=(OSError,)):
                     if producer_doc.is_file():
