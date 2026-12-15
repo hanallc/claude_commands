@@ -10,7 +10,7 @@ except FileNotFoundError:
     pass
 
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import json
 import os
 from pathlib import Path
@@ -72,6 +72,26 @@ class Holder:
 
 
 @dataclass(frozen=True)
+class AgentScope:
+    """One agent session scope: its largest process and the scope's working set plus swap."""
+    pid: int
+    program: str
+    bytes: int
+
+
+@dataclass(frozen=True)
+class OutsideShortfall:
+    """The head needs more than natedev has with zero build use, so no queue event ends the wait (List 2856)."""
+    room: int
+    agents: int | None = None
+    largest: tuple[AgentScope, ...] = ()
+
+
+# The alert names this many agent sessions, largest first.
+LARGEST_AGENT_SCOPES = 3
+
+
+@dataclass(frozen=True)
 class HeadStall:
     """The head waited at least the limit, steps hold memory, and no step started in that time."""
     last_start: float
@@ -86,6 +106,7 @@ class HeadStall:
     build_space: records.BuildSpaceHold | records.NoBuildSpaceHold = records.NoBuildSpaceHold()
     # With no step of ours running, the memory that agent sessions hold, working set plus swap (List 2671).
     agents: int | None = None
+    shortfall: OutsideShortfall | None = None
 
 
 @dataclass(frozen=True)
@@ -283,8 +304,66 @@ def find_stall(snapshot: QueueSnapshot, admitted: float, now: float, limit: floa
     outside = (agents.bytes + agents.swap_bytes
                if not running and isinstance(agents, records.MeasuredMemory) and not isinstance(disk_hold, records.BuildSpaceHold)
                else None)
+    shortfall = None if isinstance(disk_hold, records.BuildSpaceHold) else _outside_shortfall(snapshot, head["need"])
     return HeadStall(last_start, head.get("step", "step"), head.get("folder", ""),
-                     head["pid"], head["need"], waited, quiet, holders, _compiler_scan(inputs.running), disk_hold, outside)
+                     head["pid"], head["need"], waited, quiet, holders, _compiler_scan(inputs.running), disk_hold, outside,
+                     shortfall)
+
+
+def _outside_shortfall(snapshot: QueueSnapshot, need: int) -> OutsideShortfall | None:
+    """The room with zero build use: build use and holds return, the reserve and the agents' swap share stay."""
+    room = gate.inputs_room(snapshot.inputs, snapshot.policy)
+    if not isinstance(room, records.MemoryRoom):
+        return None
+    without_builds = room.available + room.used - room.safety - room.agent_swap_demand
+    return OutsideShortfall(without_builds) if need > without_builds else None
+
+
+def _largest_process(scope: Path, proc: Path) -> tuple[int, str] | None:
+    """The process in the scope with the most resident plus swapped memory, and its program name."""
+    sized: list[tuple[int, int]] = []
+    try:
+        pids = [int(pid) for pid in (scope / "cgroup.procs").read_text().split()]
+    except (OSError, ValueError):
+        return None
+    for pid in pids:
+        try:
+            fields = dict(line.split(":", 1) for line in (proc / str(pid) / "status").read_text().splitlines()
+                          if ":" in line)
+            kib = sum(int(fields.get(name, "0 kB").split()[0]) for name in ("VmRSS", "VmSwap"))
+        except (OSError, ValueError, IndexError):
+            continue
+        sized.append((kib, pid))
+    for _, pid in sorted(sized, reverse=True):
+        try:
+            return pid, (proc / str(pid) / "comm").read_text().strip()
+        except OSError:
+            continue
+    return None
+
+
+def largest_agent_scopes(proc: Path) -> tuple[AgentScope, ...]:
+    """The agent session scopes that hold the most working set plus swap, largest first."""
+    directory = gate.user_manager_cgroup() / "app.slice" / "app-agents.slice"
+    sized: list[tuple[int, Path]] = []
+    try:
+        scopes = sorted(directory.glob("*.scope"))
+    except OSError:
+        return ()
+    for scope in scopes:
+        try:
+            memory = gate.slice_working_set(scope)
+        except (OSError, UnicodeError, ValueError):
+            continue
+        sized.append((memory.bytes + memory.swap_bytes, scope))
+    found: list[AgentScope] = []
+    for total, scope in sorted(sized, key=lambda item: -item[0]):
+        process = _largest_process(scope, proc)
+        if process is not None:
+            found.append(AgentScope(*process, total))
+        if len(found) == LARGEST_AGENT_SCOPES:
+            break
+    return tuple(found)
 
 
 def find_space_hold(snapshot: QueueSnapshot) -> SpaceHold | NoSpaceHold:
@@ -314,7 +393,12 @@ def stall_in(paths: StallPaths, snapshot: QueueSnapshot | None, now: float, sett
         return NoStall()
     admitted = last_admission(paths.admission / "queue_times.jsonl", settings, _times_scan_path(paths))
     agents = gate.agents_memory() if not any(step.promise > 0 for step in snapshot.inputs.running) else None
-    return find_stall(snapshot, admitted, now, settings.number("head_stall_alert_minutes") * 60, agents)
+    stall = find_stall(snapshot, admitted, now, settings.number("head_stall_alert_minutes") * 60, agents)
+    if isinstance(stall, HeadStall) and stall.shortfall is not None:
+        measured = agents if agents is not None else gate.agents_memory()
+        total = measured.bytes + measured.swap_bytes if isinstance(measured, records.MeasuredMemory) else None
+        stall = replace(stall, shortfall=replace(stall.shortfall, agents=total, largest=largest_agent_scopes(PROC)))
+    return stall
 
 
 def current_stall(paths: StallPaths, now: float) -> HeadStall | NoStall:
@@ -331,6 +415,9 @@ def builds_text(stall: HeadStall) -> str:
              f"Head: {stall.step} in {_folder_name(stall.folder)} (pid {stall.pid}) needs {gib(stall.need)}."]
     if isinstance(stall.build_space, records.BuildSpaceHold):
         lines.append(records.build_space_text(stall.build_space) + ".")
+        return "\n".join(lines)
+    if stall.shortfall is not None:
+        lines.extend(_shortfall_lines(stall.need, stall.shortfall))
         return "\n".join(lines)
     if stall.agents is not None:
         lines.append(f"natedev memory is held outside the build queue: {gib(stall.agents)} in agent sessions.")
@@ -351,6 +438,18 @@ def builds_text(stall: HeadStall) -> str:
                      + f"promise {gib(holder.promise)}, uses {used}, held for {duration}")
     lines.append("The head starts only when a holder ends. Check each holder that uses much less than its promise.")
     return "\n".join(lines)
+
+
+def _shortfall_lines(need: int, shortfall: OutsideShortfall) -> list[str]:
+    lines = [f"The head cannot start with zero build use: natedev then has {gib(max(0, shortfall.room))} of room, "
+             + f"{gib(need - shortfall.room)} short."]
+    if shortfall.agents is not None:
+        lines.append(f"Agent sessions hold {gib(shortfall.agents)}, working set plus swap.")
+    if shortfall.largest:
+        lines.append("Largest agent sessions:")
+        lines.extend(f"- {scope.program} (pid {scope.pid}): {gib(scope.bytes)}" for scope in shortfall.largest)
+    lines.append("No queue event ends this wait. The head starts only when memory outside the build queue is freed.")
+    return lines
 
 
 def space_alert_text(hold: SpaceHold) -> str:

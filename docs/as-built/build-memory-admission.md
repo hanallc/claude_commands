@@ -3832,6 +3832,10 @@ The page omits waits with no name source.
 Placement, memory admission, and continuation claims use the eligible rows in this order.
 The head-stall check uses the first waiter that can run on natedev.
 When no step of ours runs, the head-stall notice reads `app-agents.slice` and says "natedev memory is held outside the build queue: <GiB> in agent sessions." (List 2671).
+The check also finds a head that cannot start with zero build use: its need is above available plus build use, less the reserve and the agents' swap share.
+Then no queue event ends the wait, and the notice gives the room with zero build use and the amount short (List 2856).
+It also gives the agent sessions' memory and the 3 largest agent scopes, each by the program of its largest process and that pid.
+The notice still goes once per stall.
 The grant pass shows a newly granted row in Waiting without a move handle.
 The first pass that counts its reservation shows the row in Running and includes the memory charge.
 When run times tie, the earlier step arrival comes first. PID breaks a tie in step arrival.
