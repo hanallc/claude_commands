@@ -195,6 +195,26 @@ class ProfileSwitchPaneTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "the live profile does not match"):
                 restart.verify_live_pane_profile(client, "w1:p1", identity, settings)
 
+            footer.return_value = ("  long assignment | long folder…",)
+            _ = path.write_text(path.read_text() + '{"type":')
+            with (patch.object(time, "sleep", side_effect=AssertionError("a live Codex profile waited")),
+                  self.assertRaisesRegex(ValueError, "the live profile does not match")):
+                restart.verify_live_pane_profile(client, "w1:p1", identity, settings, owner_kind="unit")
+
+    def test_real_codex_profile_reads_the_footer_without_listing_panes(self) -> None:
+        client = herdr.Herdr("fixture")
+        pane, identity = "w1:p1", fixture_runtime_id("live-profile")
+        home = self.enterContext(tempfile.TemporaryDirectory())
+        process = herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), "fixture", {"CODEX_HOME": home})
+        with (patch.object(client, "native_pane_process", return_value=process),
+              patch.object(client, "command_terminal", return_value="terminal"),
+              patch.object(client, "native_session", return_value=identity),
+              patch.object(client, "run", return_value="› \n\n   gpt-6.2-sol high") as read,
+              patch.object(client, "pane_row", side_effect=AssertionError("The footer listed the panes."))):
+            restart.verify_live_pane_profile(client, pane, identity,
+                models_registry.LaunchSettings("codex", "gpt-6.2-sol", "high", ""), owner_kind="unit")
+        read.assert_called_once_with("pane", "read", pane, "--source", "detection")
+
     def test_profile_switch_checks_saved_session_and_terminal_before_launch(self) -> None:
         client = herdr.Herdr("fixture")
         for session, terminal, reason in (("other", "terminal-1", "Herdr session"),

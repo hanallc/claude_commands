@@ -8,21 +8,20 @@ them: on 2026-10-25 the two held 122 GiB and 86 GiB. The nightly job runs
 which runs this sweep when its last run started RUN_INTERVAL_SECONDS (one hour) or more ago.
 `sweep.py --floor-only` calls run_if_due too. No timer runs the sweep on the Mac.
 It also lists idle hand folders that agents leave in the memory root (MEMORY_ROOT).
-A list with rows from the nightly call goes to the staff row that holds the
-scratch-folder-cleaner duty, at most once in NOTICE_INTERVAL_SECONDS (20 hours). That unit removes the folders of ended sessions by
-docs/as-built/removal-by-hand.md. Folders of a running session stay.
+The published list goes into nate's approval of each kind (List 2858). sweep.row_kind gives
+its rows the kind `scratch`, and the dataclass code rows the kind `dataclass-code`.
+The sweep sends no notice and asks nobody. Nobody removes a listed entry by hand.
 `tmp_sweep.py [--dry-run]` runs it at once and sends no notice.
 For hand cleanup use `tmp_sweep.py --plan <new-plan.json>` first; it lists every
 candidate with keep/remove and a reason, writes the plan, and removes nothing.
 This diagnostic plan requires evidence that the work ended.
-Review the removal_guard.py list before manual removal.
 The timed sweep keeps top-level /tmp/claude entries and direct unit/delegate run
 folders without that end evidence until nothing in them changed for 7 days.
 Files and links at the top level also wait 7 days. Tempfile-named entries and
 invoke/verify logs keep their existing rules. Every process and ownership check
 still applies; the log distinguishes an ended owner from the 7-day fallback.
 The timed sweep checks the startup hook's dataclass code cache (scripts/lib/python_startup/sitecustomize.py).
-It lists an entry for vetted manual removal after lint.conf `dataclass_code_days` days without a change.
+It lists an entry after lint.conf `dataclass_code_days` days without a change.
 
 An entry is one top-level file, folder or link under a root: /tmp/claude,
 /tmp/claude/delegate, /tmp/claude/unit, or a -<project>/ folder of each /tmp/claude-<uid>
@@ -134,10 +133,6 @@ GIB = 1 << 30
 HOUR_SECONDS = 3600
 IDLE_SECONDS = 4 * HOUR_SECONDS
 RUN_INTERVAL_SECONDS = HOUR_SECONDS
-# Daily cleaner notice (List 749). A daily timer can start a little early, so the wait is less than a full day.
-NOTICE_INTERVAL_SECONDS = 20 * HOUR_SECONDS
-SCRATCH_CLEANER = "scratch-folder-cleaner"
-CLEANER_SENDER = "scratch sweep"
 LOG_KEEP_SECONDS = 7 * 24 * HOUR_SECONDS
 TMP_ROOT = "/tmp/claude"
 SYSTEM_TEMP_ROOT = "/tmp"
@@ -212,7 +207,6 @@ DELETED_SUFFIX = " (deleted)"
 STATE_ENV = SWEEP_STATE_ENV
 LOG_NAME = "tmp-sweep.jsonl"
 STAMP_NAME = "tmp-sweep.stamp"
-NOTICE_STAMP_NAME = "tmp-sweep-notice.stamp"
 TARGET_DELETES_NAME = "target-deletes.json"
 DRY_RUN_FLAG = "--dry-run"
 
@@ -2244,48 +2238,11 @@ def remove_expired_nextest_logs(root: Path, now: float, dry_run: bool, result: S
         os.close(folder)
 
 
-def scratch_cleaners() -> tuple[tuple[str, ...], list[FailedEntry]]:
-    """Name the staff row that holds the scratch-folder-cleaner duty."""
-    from scripts.production import staff
-
-    try:
-        holder = staff.duty_holder(staff.local_snapshot(), staff.Duty.SCRATCH_FOLDER_CLEANER)
-    except staff.StaffRefused as error:
-        return (), [FailedEntry(path=f"{SCRATCH_CLEANER} holder", error=str(error))]
-    if isinstance(holder, staff.NoDutyHolder):
-        return (), [FailedEntry(path=f"{SCRATCH_CLEANER} holder", error="no staff row holds the duty")]
-    return (holder.name,), []
-
-
-def notify_scratch_cleaners(listing: Path, count: int, lint_settings: conf.ConfigRead) -> list[FailedEntry]:
-    """Send the daily removal list to each scratch-folder-cleaner holder (List 749)."""
-    from scripts.message import send_budget, session_send
-
-    try:
-        holders, failed = scratch_cleaners()
-    except OSError as error:
-        return [FailedEntry(path=f"{SCRATCH_CLEANER} holders", error=str(error))]
-    text = (f"The daily scratch sweep listed {count} entries for review: {listing}. "
-            "Remove the folders of ended sessions by docs/as-built/removal-by-hand.md. "
-            "Folders of a running session stay.")
-    for name in holders:
-        try:
-            _ = subprocess.run(session_send.session_send_argv(name, sender=CLEANER_SENDER, lint_settings=lint_settings, urgent=False),
-                               input=text, check=True, capture_output=True, text=True, timeout=send_budget.seconds())
-        except (OSError, subprocess.SubprocessError) as error:
-            failed.append(FailedEntry(path=f"{SCRATCH_CLEANER} notice to {name}", error=" ".join(str(error).splitlines())))
-    return failed
-
-
 def run(dry_run: bool, now: float | None = None, roots: Roots | None = None, proc: str = PROC_DIR, *,
     lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
     scratch_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
-    notify_cleaners: bool = False,
 ) -> int:
-    """Print the assessment and publish the removal list.
-
-    With notify_cleaners, a list with rows goes to each scratch-folder-cleaner holder.
-    """
+    """Print the assessment and publish the removal list. Send no notice."""
     if isinstance(lint_settings, UseConfiguredValue):
         lint_settings = conf.read("lint")
     moment = time.time() if now is None else now
@@ -2307,8 +2264,6 @@ def run(dry_run: bool, now: float | None = None, roots: Roots | None = None, pro
         try:
             listing = plan.publish()
             print(f"removal list: {listing}")
-            if notify_cleaners and plan.rows:
-                result.failed.extend(notify_scratch_cleaners(listing, len(plan.rows), lint_settings))
         except OSError as error:
             result.failed.append(FailedEntry(path="removal list", error=str(error)))
     for entry in result.deleted:
@@ -2341,26 +2296,17 @@ SweepAssessment = CompletedSweepAssessment | SkippedSweepAssessment
 def run_if_due(dry_run: bool, now: float | None = None, *,
     lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
     scratch_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
-    notify_cleaners: bool = False,
 ) -> SweepAssessment:
-    """Assess only a due sweep. Move the stamps before the attempt.
-
-    The sweep is due each RUN_INTERVAL_SECONDS. A cleaner notice is due each NOTICE_INTERVAL_SECONDS,
-    and a due notice runs the sweep even when the sweep stamp is new.
-    """
+    """Assess only a due sweep: one each RUN_INTERVAL_SECONDS. Move the stamp before the attempt."""
     moment = time.time() if now is None else now
     stamp = state_dir() / STAMP_NAME
-    notice_stamp = state_dir() / NOTICE_STAMP_NAME
-    notify = notify_cleaners and not stamp_is_recent(notice_stamp, moment, NOTICE_INTERVAL_SECONDS)
-    if not notify and stamp_is_recent(stamp, moment, RUN_INTERVAL_SECONDS):
+    if stamp_is_recent(stamp, moment, RUN_INTERVAL_SECONDS):
         return SkippedSweepAssessment()
     if not dry_run:
-        for path in (stamp, notice_stamp) if notify else (stamp,):
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.touch()
-            os.utime(path, (moment, moment))
-    return CompletedSweepAssessment(run(dry_run, moment, lint_settings=lint_settings, scratch_settings=scratch_settings,
-                                        notify_cleaners=notify))
+        stamp.parent.mkdir(parents=True, exist_ok=True)
+        stamp.touch()
+        os.utime(stamp, (moment, moment))
+    return CompletedSweepAssessment(run(dry_run, moment, lint_settings=lint_settings, scratch_settings=scratch_settings))
 
 
 def stamp_is_recent(stamp: Path, moment: float, interval: float) -> bool:

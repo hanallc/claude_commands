@@ -3295,8 +3295,10 @@ def _record_transaction(
 
 
 def _transaction(edit: Callable[[list[StaffRow]], _Result], *,
-                 publication: StaffPublication | OrdinaryStaffWrite = ORDINARY_STAFF_WRITE) -> _Result:
-    return _staff_transaction(lambda rows, pending, cleanup, proofs: edit(rows), publication=publication)
+                 publication: StaffPublication | OrdinaryStaffWrite = ORDINARY_STAFF_WRITE,
+                 before_replace: Callable[[], None] | None = None) -> _Result:
+    return _staff_transaction(lambda rows, pending, cleanup, proofs: edit(rows), publication=publication,
+                              before_replace=before_replace)
 
 
 @dataclass(frozen=True)
@@ -3505,6 +3507,7 @@ def _publish_staff_location(command: list[str], destination: PresentWorktree | R
                             prepare: Callable[[], object] | None = None,
                             recover: Callable[[StaffSnapshot], StaffRow | None] | None = None,
                             lock_row: StaffId | None = None, wait: bool = True,
+                            before_replace: Callable[[], None] | None = None,
                             remote_write: Callable[[list[str]], StaffRow] = _remote_row,
                             local_write: Callable[[StaffPublication | OrdinaryStaffWrite], StaffRow] | None = None
                             ) -> StaffRow:
@@ -3515,7 +3518,7 @@ def _publish_staff_location(command: list[str], destination: PresentWorktree | R
         with row_operation(lock_row) if lock_row is not None else nullcontext():
             if local_write is not None:
                 return local_write(publication)
-            return _transaction(edit, publication=publication)
+            return _transaction(edit, publication=publication, before_replace=before_replace)
 
     purpose = _publication_purpose(command)
     peer = _peer_staff_publication.get()
@@ -3593,7 +3596,7 @@ def _publish_staff_location(command: list[str], destination: PresentWorktree | R
         return result
 
 
-def _required(rows: list[StaffRow], staff_id: StaffId) -> StaffRow:
+def _required(rows: Sequence[StaffRow], staff_id: StaffId) -> StaffRow:
     row = _row_by_id(rows, staff_id)
     if row is None:
         raise StaffNotFound(staff_id)
@@ -3754,6 +3757,73 @@ def _ensure_row(rows: list[StaffRow], kind: Kind, name: str, parent: ReportsTo |
     return row
 
 
+@dataclass(frozen=True)
+class UnitProcess:
+    pid: int
+    generation: int
+    local_probe: Callable[[], bool] | None = field(default=None, repr=False, compare=False)
+
+    def encode(self) -> str:
+        return f"{self.pid}:{self.generation}"
+
+    @classmethod
+    def decode(cls, value: object) -> UnitProcess | None:
+        if value == "":
+            return None
+        if not isinstance(value, str):
+            raise StaffRefused("invalid unit process generation")
+        pid, _, generation = value.partition(":")
+        if not pid.isascii() or not pid.isdecimal() or not generation.isascii() or not generation.isdecimal():
+            raise StaffRefused("invalid unit process generation")
+        try:
+            process = cls(int(pid), int(generation))
+        except ValueError as error:
+            raise StaffRefused("invalid unit process generation") from error
+        if process.pid <= 1 or process.generation <= 0:
+            raise StaffRefused("invalid unit process generation")
+        return process
+
+    def publication_check(self, machine: str) -> Callable[[], None] | None:
+        from scripts.agents import remote
+
+        if same_worktree_host(remote.local_machine(), machine):
+            return self.require_here
+        if _remote(["unit-process-proof", machine, self.encode()], machine=worktree_host(machine)) is not True:
+            raise StaffRefused("the Codex process generation changed before publication")
+        return None
+
+    def require_here(self) -> None:
+        probe = self.local_probe if self.local_probe is not None else self.matches_here
+        if not probe():
+            raise StaffRefused("the Codex process generation changed before publication")
+
+    def matches_here(self) -> bool:
+        """Compare one native process generation without reading the pane."""
+        try:
+            if os.environ.get("HERDR_PLATFORM", sys.platform) == "darwin":
+                return self._matches_darwin()
+            from scripts.lib import process_stat
+
+            fields = process_stat.process_fields(self.pid, Path(os.environ.get("HERDR_PROC", "/proc")))
+            return fields[0] != "Z" and int(fields[19]) == self.generation
+        except (OSError, ValueError, IndexError, AttributeError):
+            return False
+
+    def _matches_darwin(self) -> bool:
+        import ctypes
+        import struct
+
+        # PROC_PIDTBSDINFO contains the status, PID and start time.
+        layout = struct.Struct("=4xI4xI104xQQ")
+        buffer = ctypes.create_string_buffer(layout.size)
+        library = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+        read = cast(Callable[[int, int, ctypes.c_uint64, object, int], int], library.proc_pidinfo)
+        if read(self.pid, 3, ctypes.c_uint64(0), buffer, layout.size) != layout.size:
+            return False
+        status, pid, seconds, micros = cast(tuple[int, int, int, int], layout.unpack(buffer))
+        return pid == self.pid and status != 5 and micros < 1_000_000 and seconds * 1_000_000 + micros == self.generation
+
+
 def ensure(kind: Kind, *, name: str, parent: ReportsTo | StaffRoot = STAFF_ROOT,
            worktree: PresentWorktree | RemovedWorktree | WorktreeUnfilled = WORKTREE_UNFILLED,
            doc: LiveDoc | WrappedDoc | DocUnfilled = DOC_UNFILLED,
@@ -3761,7 +3831,7 @@ def ensure(kind: Kind, *, name: str, parent: ReportsTo | StaffRoot = STAFF_ROOT,
            runtime_id: str = "", unit_type: UnitType | None = None,
            producer_start: NativeOwnerStart | UnprovedNativeStart | Literal["probe"] = "probe",
            expected_owner: StaffRow | None = None, recover_committed: bool = False,
-           check_process: Callable[[], None] | None = None) -> StaffRow:
+           unit_process: UnitProcess | None = None) -> StaffRow:
     """Admit the identity and its location in the same owner transaction."""
     if kind == "session":
         raise StaffRefused("use create-session to admit a session")
@@ -3775,6 +3845,13 @@ def ensure(kind: Kind, *, name: str, parent: ReportsTo | StaffRoot = STAFF_ROOT,
     if not isinstance(worktree, WorktreeUnfilled):
         arguments.extend(("--worktree", worktree.machine, str(worktree.path),
                           "present" if isinstance(worktree, PresentWorktree) else "removed"))
+    before_replace = None
+    if unit_process is not None:
+        if kind != "test_unit" or not isinstance(worktree, PresentWorktree):
+            raise StaffRefused("unit process proof requires a test unit with a present worktree")
+        arguments.extend(("--unit-process", unit_process.encode()))
+        if is_owner():
+            before_replace = unit_process.publication_check(worktree.machine)
     if not isinstance(doc, DocUnfilled):
         arguments.extend(("--doc", doc.machine, str(doc.path), "live" if isinstance(doc, LiveDoc) else "wrapped"))
     if isinstance(showrunner_log, ShowrunnerLog):
@@ -3798,14 +3875,13 @@ def ensure(kind: Kind, *, name: str, parent: ReportsTo | StaffRoot = STAFF_ROOT,
                                expected_owner)
 
     def edit(rows: list[StaffRow]) -> StaffRow:
-        if check_process is not None:
-            check_process()
         return _ensure_row(rows, kind, name, parent, worktree=worktree, doc=doc, runtime_id=runtime_id,
                            unit_type=unit_type, showrunner_log=showrunner_log, expected_owner=expected_owner,
                            owner_start=producer_start, recover_committed=recover_committed)
 
     if not isinstance(worktree, WorktreeUnfilled):
-        return _publish_staff_location(arguments, worktree, edit, remote_write=remote_write)
+        return _publish_staff_location(arguments, worktree, edit, remote_write=remote_write,
+                                       before_replace=before_replace)
     return _transaction(edit) if is_owner() else remote_write(arguments)
 
 
@@ -4776,16 +4852,25 @@ def _changed_native_session(row: StaffRow, native_session: StaffId,
 
 
 def publish_owner(expected: StaffRow, native_session: StaffId, family: NativeFamily, host: str, *,
-                  started_at: datetime) -> StaffRow:
+                  started_at: datetime, unit_process: UnitProcess | None = None) -> StaffRow:
     """Publish the proved native owner only if the expected version still holds."""
     if not is_test_kind(expected.kind):
         return expected
     _ = native_id(native_session)
     if not host or host != host.strip() or started_at.utcoffset() is None:
         raise StaffRefused(f"{expected.id}: incomplete native owner proof")
+    before_replace = None
+    if unit_process is not None:
+        if expected.kind != "test_unit" or family != "codex" or not isinstance(expected.worktree, PresentWorktree):
+            raise StaffRefused("unit process proof requires a Codex test unit with a present worktree")
+        if not same_worktree_host(host, expected.worktree.machine):
+            raise StaffRefused("the Codex owner host differs from the worktree host")
     if not is_owner():
         return StaffRow.from_json(_remote_owner_write("publish", expected, {
-            "native_session": native_session, "family": family, "host": host, "started_at": started_at.isoformat()}))
+            "native_session": native_session, "family": family, "host": host, "started_at": started_at.isoformat(),
+            **({"unit_process": unit_process.encode()} if unit_process is not None else {})}))
+    if unit_process is not None:
+        before_replace = unit_process.publication_check(host)
 
     def edit(rows: list[StaffRow]) -> StaffRow:
         row = _required(rows, expected.id)
@@ -4815,7 +4900,8 @@ def publish_owner(expected: StaffRow, native_session: StaffId, family: NativeFam
         rows[rows.index(row)] = changed
         return changed
 
-    return _record_transaction(lambda rows, pending, cleanup: edit(rows), report_unchanged=False)
+    return _record_transaction(lambda rows, pending, cleanup: edit(rows), report_unchanged=False,
+                               before_replace=before_replace)
 
 
 def update_current_session(old_session: StaffId, new_session: StaffId, *,
@@ -6341,7 +6427,7 @@ def _write_finish_resume(identity: StaffId, key: str, *, restore_pause: bool) ->
 
 def set_worktree(unit: StaffId, worktree: PresentWorktree | RemovedWorktree, *,
                  expected: PresentWorktree | RemovedWorktree | WorktreeUnfilled,
-                 check_process: Callable[[], None] | None = None) -> StaffRow:
+                 unit_process: UnitProcess | None = None) -> StaffRow:
     """Set one unit's worktree through the existing owner transaction."""
     previous = (["--expected-state", "unfilled"] if isinstance(expected, WorktreeUnfilled) else
                 ["--expected-state", "present" if isinstance(expected, PresentWorktree) else "removed",
@@ -6352,6 +6438,15 @@ def set_worktree(unit: StaffId, worktree: PresentWorktree | RemovedWorktree, *,
         previous.extend(("--expected-branch", expected.branch.value))
     command = ["set-worktree", unit, "--machine", worktree.machine, "--path", str(worktree.path),
                "--state", "present" if isinstance(worktree, PresentWorktree) else "removed", *branch, *previous]
+    before_replace = None
+    if unit_process is not None:
+        if not isinstance(worktree, PresentWorktree):
+            raise StaffRefused("unit process proof requires a present worktree")
+        command.extend(("--unit-process", unit_process.encode()))
+        if is_owner():
+            if _required(local_snapshot().all_rows, unit).kind != "test_unit":
+                raise StaffRefused("unit process proof requires a test unit")
+            before_replace = unit_process.publication_check(worktree.machine)
 
     def edit(rows: list[StaffRow]) -> StaffRow:
         row = _required(rows, unit)
@@ -6361,13 +6456,13 @@ def set_worktree(unit: StaffId, worktree: PresentWorktree | RemovedWorktree, *,
             return row
         if row.worktree != expected:
             raise StaffRefused(f"{unit}: worktree differs from the expected value {expected!r}; found {row.worktree!r}")
-        if check_process is not None:
-            check_process()
+        if unit_process is not None and row.kind != "test_unit":
+            raise StaffRefused("unit process proof requires a test unit")
         changed = replace(row, worktree=_keep_location_fields(worktree, row.worktree))
         rows[rows.index(row)] = changed
         return changed
 
-    return _publish_staff_location(command, worktree, edit, previous=expected)
+    return _publish_staff_location(command, worktree, edit, previous=expected, before_replace=before_replace)
 
 
 def set_code_mode(identity: StaffId) -> StaffRow:
@@ -7396,6 +7491,7 @@ class _Arguments:
     verb: str = ""
     kind: Kind | None = None
     unit_type: UnitType | None = None
+    unit_process: str = ""
     under: str | None = None
     target: str = ""
     destination: str | None = None
@@ -7436,6 +7532,10 @@ def _parser() -> argparse.ArgumentParser:
         _ = action.add_argument("publication_request")
         _ = action.add_argument("publication_purpose")
         _ = action.add_argument("--json", action="store_true")
+    process_proof = verbs.add_parser("unit-process-proof", help=argparse.SUPPRESS)
+    _ = process_proof.add_argument("machine")
+    _ = process_proof.add_argument("unit_process")
+    _ = process_proof.add_argument("--json", action="store_true")
     profiles = verbs.add_parser("profile-operation", help=argparse.SUPPRESS)
     _ = profiles.add_argument("profile_action", choices=("read-fence", "pending-rename", "recover-rename",
                                                          "recover-transfer", "transfer-delivery", "restore-directors"))
@@ -7501,6 +7601,7 @@ def _parser() -> argparse.ArgumentParser:
     _ = add.add_argument("--parent")
     _ = add.add_argument("--unit-type", choices=UNIT_TYPES)
     _ = add.add_argument("--worktree", nargs=3, metavar=("MACHINE", "PATH", "STATE"))
+    _ = add.add_argument("--unit-process", default="", help=argparse.SUPPRESS)
     _ = add.add_argument("--doc", nargs=3, metavar=("MACHINE", "PATH", "STATE"))
     _ = add.add_argument("--showrunner-log", default="")
     _ = add.add_argument("--row-write", action="store_true", help=argparse.SUPPRESS)
@@ -7623,6 +7724,7 @@ def _parser() -> argparse.ArgumentParser:
         _ = location_parser.add_argument("--path", required=command != "verify-doc-change", default="")
         _ = location_parser.add_argument("--state", required=True, choices=states)
         if command == "set-worktree":
+            _ = location_parser.add_argument("--unit-process", default="", help=argparse.SUPPRESS)
             _ = location_parser.add_argument("--expected-state", required=True, choices=("unfilled", "present", "removed"))
             _ = location_parser.add_argument("--expected-machine", default="")
             _ = location_parser.add_argument("--expected-path", default="")
@@ -7753,7 +7855,8 @@ def _mutate(arguments: _Arguments, seed_text: str) -> StaffRow | StaffSnapshot |
                     if arguments.expected_state == "present" else
                     RemovedWorktree(arguments.expected_machine, Path(arguments.expected_path),
                                     ParkedBranch(arguments.expected_branch) if arguments.expected_branch else BranchUnrecorded()))
-        return set_worktree(StaffId(arguments.target), worktree, expected=expected)
+        return set_worktree(StaffId(arguments.target), worktree, expected=expected,
+                            unit_process=UnitProcess.decode(arguments.unit_process))
     if arguments.verb == "set-doc":
         doc = (LiveDoc(arguments.machine, Path(arguments.path)) if arguments.state == "live"
                else WrappedDoc(arguments.machine, Path(arguments.path)))
@@ -7791,7 +7894,7 @@ def _mutate(arguments: _Arguments, seed_text: str) -> StaffRow | StaffSnapshot |
                       showrunner_log=arguments.log_binding(),
                       producer_start=_producer_start_argument(arguments.producer_start),
                       expected_owner=StaffRow.from_json(_decode(seed_text)) if arguments.expected_owner_stdin else None,
-                      recover_committed=arguments.recover_committed)
+                      recover_committed=arguments.recover_committed, unit_process=UnitProcess.decode(arguments.unit_process))
     if arguments.verb == "promote-unit":
         assert arguments.parent is not None
         return change_director(StaffId(arguments.target),
@@ -7907,7 +8010,8 @@ def _owner_write(action: str, value: object) -> StaffRow | bool | str | dict[str
         if (not isinstance(family, str) or family not in ("claude", "codex") or not isinstance(host, str)
                 or not isinstance(session, str) or not isinstance(started_at, str)):
             raise StaffRefused("incomplete native owner proof")
-        return publish_owner(expected, native_id(session), family, host, started_at=datetime.fromisoformat(started_at))
+        return publish_owner(expected, native_id(session), family, host, started_at=datetime.fromisoformat(started_at),
+                             unit_process=UnitProcess.decode(fields.get("unit_process", "")))
     owner = _resolve_owner(expected, expected.id)
     if not isinstance(owner, StaffOwner):
         raise StaffRefused(f"{expected.id}: no active owner proof")
@@ -7949,6 +8053,15 @@ def _profile_owner_command(action: str, request: object) -> object:
 
 
 def _main(arguments: _Arguments) -> int:
+    if arguments.verb == "unit-process-proof":
+        from scripts.agents import remote
+
+        process = UnitProcess.decode(arguments.unit_process)
+        if process is None or not same_worktree_host(remote.local_machine(), arguments.machine):
+            raise StaffRefused("the unit process proof requires its local host")
+        process.require_here()
+        print(json.dumps(True))
+        return 0
     if arguments.verb == "profile-operation":
         print(json.dumps(_profile_owner_command(arguments.profile_action, _decode(sys.stdin.read()))))
         return 0

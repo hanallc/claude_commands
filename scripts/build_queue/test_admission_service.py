@@ -1925,7 +1925,7 @@ class PlacementStatusTests(unittest.TestCase):
                 release.set()
 
     def test_a_probe_does_not_replace_a_reading_published_after_it_started(self) -> None:
-        """A slow probe answers busy after a newer reading arrived; the newer reading stays."""
+        """A slow probe answers busy after a newer reading arrived, at a later or the same clock time; the newer reading stays."""
         from scripts.build_queue.placement_test_support import PlacementFixture, placement_request, local_candidate
 
         class PublishedDue(dict[placement.HostEvidenceKey, float]):
@@ -1938,40 +1938,42 @@ class PlacementStatusTests(unittest.TestCase):
                 super().__setitem__(key, value)
                 self.published.set()
 
-        with PlacementFixture() as fixture:
-            entered, release, published, done = threading.Event(), threading.Event(), threading.Event(), threading.Event()
-            fixture.server.background_local_evidence = True
-            calls: list[float] = []
+        # Step 0 gives the reading the same clock time as the probe start (List 2881).
+        for step in (1, 0):
+            with self.subTest(clock_step=step), PlacementFixture() as fixture:
+                entered, release, published, done = threading.Event(), threading.Event(), threading.Event(), threading.Event()
+                fixture.server.background_local_evidence = True
+                calls: list[float] = []
 
-            def probe(key: placement.HostEvidenceKey) -> placement.HostEvidence:
-                calls.append(fixture.clock.now())
-                if len(calls) > 1:
-                    _ = done.wait(test_hang_guard.TEST_HANG_GUARD_SECS)
-                entered.set()
-                if not release.wait(test_hang_guard.TEST_HANG_GUARD_SECS):
-                    raise AssertionError("the test did not release the probe")
-                return placement.FreshHostEvidence(key, calls[0], "", placement.TemporaryExclusion("busy"))
+                def probe(key: placement.HostEvidenceKey) -> placement.HostEvidence:
+                    calls.append(fixture.clock.now())
+                    if len(calls) > 1:
+                        _ = done.wait(test_hang_guard.TEST_HANG_GUARD_SECS)
+                    entered.set()
+                    if not release.wait(test_hang_guard.TEST_HANG_GUARD_SECS):
+                        raise AssertionError("the test did not release the probe")
+                    return placement.FreshHostEvidence(key, calls[0], "", placement.TemporaryExclusion("busy"))
 
-            fixture.server.host_probe = probe
-            request = placement_request(fixture)
-            request = replace(request, constraints=replace(request.constraints, candidates=(local_candidate(fixture),)))
-            try:
-                waiting, = fixture.server.handle_request(request)
-                self.assertIsInstance(waiting, wire.PlacementWait)
-                self.assertTrue(entered.wait(test_hang_guard.TEST_HANG_GUARD_SECS))
-                key, = fixture.server.host_readers
-                worker = fixture.server.host_readers[key].worker
-                with worker.lock:
-                    worker.due = PublishedDue(worker.due, published)
-                fixture.clock.advance(1)
-                newer = placement.FreshHostEvidence(key, fixture.clock.now(), "", placement.AllowedHost())
-                fixture.server.publish_host_evidence(newer)
-                release.set()
-                self.assertTrue(published.wait(test_hang_guard.TEST_HANG_GUARD_SECS))
-                self.assertEqual(worker.evidence(key), newer)
-            finally:
-                release.set()
-                done.set()
+                fixture.server.host_probe = probe
+                request = placement_request(fixture)
+                request = replace(request, constraints=replace(request.constraints, candidates=(local_candidate(fixture),)))
+                try:
+                    waiting, = fixture.server.handle_request(request)
+                    self.assertIsInstance(waiting, wire.PlacementWait)
+                    self.assertTrue(entered.wait(test_hang_guard.TEST_HANG_GUARD_SECS))
+                    key, = fixture.server.host_readers
+                    worker = fixture.server.host_readers[key].worker
+                    with worker.lock:
+                        worker.due = PublishedDue(worker.due, published)
+                    fixture.clock.advance(step)
+                    newer = placement.FreshHostEvidence(key, fixture.clock.now(), "", placement.AllowedHost())
+                    fixture.server.publish_host_evidence(newer)
+                    release.set()
+                    self.assertTrue(published.wait(test_hang_guard.TEST_HANG_GUARD_SECS))
+                    self.assertEqual(worker.evidence(key), newer)
+                finally:
+                    release.set()
+                    done.set()
 
     def test_saved_attempt_status_is_read_only_for_current_closed_and_unknown(self) -> None:
         from scripts.build_queue import admission_wire as status_wire, placement
