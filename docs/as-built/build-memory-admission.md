@@ -3205,6 +3205,8 @@ Each new start sets the next start time through `start_spacing_after`.
 The interval is `recovery_start_seconds`, currently 5 seconds, for launches and build steps alike.
 A completed step leaves a slot when the run has more planned steps.
 The queue releases a planned hold when its memory lets an earlier local step start.
+The queue also returns a planned hold at once when the line holds its successor behind an earlier row.
+The successor cannot use the hold while it is held. It then waits as a normal row for its full need (List 2856).
 When the successor waits in the queue, the queue uses its current place, including queue moves.
 The queue releases the smallest single hold that lets the step start.
 If one hold is insufficient, the queue tests holds from largest to smallest until the step can start.
