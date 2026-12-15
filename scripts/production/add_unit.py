@@ -996,10 +996,9 @@ def verify_unit_profile(request: UnitLaunchConfiguration, intent: member_launch.
         raise Refusal(f"{request.unit_id}: the staff authority is unverified")
     owner = unit_profile_owner(request, record, intent.intent_id)
     if owner.enrollment_revision != intent.enrollment_revision:
-        opening = opening_record(request.production, request.unit_id)
-        if not (isinstance(owner, models_registry.EnrolledProfileOwner) and opening.exists()
+        if not (isinstance(owner, models_registry.EnrolledProfileOwner)
                 and (row := record.by_id(staff.StaffId(owner.staff_id))) is not None
-                and pending_opening(request.production, request.unit_id, row.current_session)):
+                and pending_owner_opening(request, row, intent.account.tool)):
             raise Refusal(f"{request.unit_id}: enrollment changed after the launch intent")
     snapshot = unit_profile_snapshot()
     if not isinstance(pilot, NoPilotLaunch):
@@ -1080,7 +1079,7 @@ def save_director_intent(request: RequestedUnitLaunch, registry: Path,
         if isinstance(prepared.owner, models_registry.EnrolledProfileOwner):
             record = staff.authority_snapshot()
             row = record.by_id(staff.StaffId(prepared.owner.staff_id))
-            if row is not None and pending_opening(request.production, request.unit_id, row.current_session):
+            if row is not None and pending_owner_opening(request, row, family):
                 intent = replace(intent, enrollment_revision=previous.enrollment_revision)
     accounts.validate_unit_launch_account(intent)
     if isinstance(previous, member_launch.UnitLaunchIntent) and previous != intent:
@@ -1799,6 +1798,13 @@ def pending_opening(production: Production, unit: str, session_id: str) -> bool:
     return (fields.get("session_id") or fields.get("resume")) == session_id
 
 
+def pending_owner_opening(request: UnitLaunchConfiguration, row: staff.StaffRow, family: str) -> bool:
+    """Match a pending opening to its admitted owner after a Codex session handoff."""
+    fields = read_opening(opening_record(request.production, request.unit_id))
+    identity = fields.get("session_id") or fields.get("resume")
+    return identity == row.current_session or (family == "codex" and identity == row.id)
+
+
 def read_opening(path: Path) -> dict[str, str]:
     try:
         return cast(dict[str, str], json.loads(path.read_text(encoding="utf-8")))
@@ -1814,12 +1820,82 @@ class EnrolledCodexConversationRunning(Refusal):
     """The enrolled unit must stop before recovery can continue."""
 
 
+def require_stopped_codex_unit(unit: str, enrolled: staff.StaffRow) -> None:
+    identity = enrolled.current_session
+    observed = herdr.read_conversation(identity, "codex")
+    if isinstance(observed, herdr.UnknownConversation):
+        raise Refusal(f"{identity}: {observed.reason}")
+    if isinstance(observed, herdr.StoppedConversation):
+        return
+    detail = f"{unit}: the enrolled Codex conversation still runs as {identity}."
+    if len(observed.pids) == 1:
+        command = shlex.join(["agents", "stop", enrolled.id])
+        raise EnrolledCodexConversationRunning(f"{detail} Run {command} to stop the enrolled unit. Then repeat Add Unit.")
+    if observed.pids:
+        raise EnrolledCodexConversationRunning(f"{detail} More than one process hosts this conversation.")
+
+    from scripts.message import codex_daemon
+
+    homes: list[Path] = []
+    other_sessions: set[str] = set()
+    for read in codex_daemon.read_daemons(os.environ):
+        loaded = read.sessions
+        if not isinstance(loaded, list) or not any(session.thread_id == identity for session in loaded):
+            continue
+        if len(loaded) == 1:
+            homes.append(read.owner.home)
+        else:
+            other_sessions.update(session.thread_id for session in loaded if session.thread_id != identity)
+    if other_sessions:
+        others = ", ".join(sorted(other_sessions))
+        raise EnrolledCodexConversationRunning(f"{detail} Stopping the daemon would also stop sessions {others}.")
+    if not homes:
+        raise EnrolledCodexConversationRunning(f"{detail} The daemon home is unproved. Repeat Add Unit to check the owner.")
+    actions = " ".join(f"Run {shlex.join(['env', f'CODEX_HOME={home}', 'codex', 'app-server', 'daemon', 'stop'])} "
+                       + "to stop the account daemon and its loaded sessions." for home in homes)
+    raise EnrolledCodexConversationRunning(f"{detail} {actions} Then repeat Add Unit.")
+
+
+def reopen_stopped_codex_claim(request: UnitLaunch, intent: member_launch.UnitLaunchIntent, pending: Path,
+                              fields: dict[str, str], retained: str) -> herdr.PromptSubmitOutcome | NoPendingOpening:
+    """Keep the saved opening and resume the stopped Staff session in a new pane."""
+    claimed = fields.get("session_id") or fields.get("resume")
+    if claimed and claimed != retained:
+        observed = herdr.read_conversation(claimed, "codex")
+        if isinstance(observed, herdr.UnknownConversation):
+            raise Refusal(f"{claimed}: {observed.reason}")
+        if isinstance(observed, herdr.LiveConversation):
+            raise Refusal(f"{claimed}: the earlier claimed Codex conversation still runs")
+    if fields.get("prompt_attempted") == "yes" and "prompt_confirmed_at" not in fields:
+        transcript = herdr.SessionTranscript(intent.home, claimed or retained)
+        receipt = codex_opening_receipt(transcript, fields["prompt"], datetime.fromisoformat(fields["launched_at"]))
+        if not isinstance(receipt, herdr.PromptSubmitted):
+            return receipt
+        fields["prompt_confirmed_at"] = receipt.at.isoformat()
+    _ = fields.setdefault("unit_type", request.unit_type)
+    _ = fields.setdefault("launched_at", datetime.now(UTC).isoformat())
+    if "prompt" not in fields:
+        fields["prompt"] = prompt_for(request)
+    if not claimed and fields.get("prompt_attempted") != "yes":
+        fields["prompt"] = codex_unit_opening_prompt(fields)
+    for key in ("pane", "terminal", "original_pane", "first_turn_pid", "first_turn_start", "launch_marker", "first_turn_prompt"):
+        _ = fields.pop(key, None)
+    fields.update(session_id=retained, resume=retained)
+    write_text_atomic(pending, json.dumps(fields) + "\n")
+    return NoPendingOpening()
+
+
 def saved_unit_type(fields: Mapping[str, object]) -> staff.UnitType:
     """Read the saved operation type; older records used the direct command."""
     value = fields.get("unit_type", "direct")
     if value not in staff.UNIT_TYPES:
         raise Refusal("pending admission has invalid unit_type")
     return value
+
+
+def codex_unit_opening_prompt(fields: Mapping[str, str]) -> str:
+    command_file = staff.unit_command(saved_unit_type(fields)).removeprefix("/").replace(":", "/")
+    return f"Read ~/.claude/commands/{command_file}.md in full.\n\n{fields['prompt']}"
 
 
 def finish_opening(request: UnitLaunch, marked: LabeledSessionFound, *,
@@ -1869,7 +1945,10 @@ def recover_codex_unit(request: UnitLaunch, intent: member_launch.UnitLaunchInte
     owner = unit_profile_owner(request, record, intent.intent_id)
     enrolled = record.by_id(staff.StaffId(owner.staff_id)) if isinstance(owner, models_registry.EnrolledProfileOwner) else None
     identity = fields.get("session_id", "")
-    missing_pane_owner = None
+    if (enrolled is not None and not fields.get("pane")
+            and identity == fields.get("resume") == enrolled.current_session):
+        require_stopped_codex_unit(request.unit_id, enrolled)
+        return NoPendingOpening()
     if fields.get("herdr_session") and fields.get("pane"):
         place = herdr.HerdrPlace(fields["herdr_session"], fields["pane"])
         client = herdr.Herdr(place.session)
@@ -1898,6 +1977,9 @@ def recover_codex_unit(request: UnitLaunch, intent: member_launch.UnitLaunchInte
         if not isinstance(row, herdr.NoPane) and terminal:
             if not isinstance(client.pane_activity(place.pane), herdr.PaneAtShell):
                 return complete_claimed_codex_unit(request, intent, client, pending, fields)
+        missing_pane_owner = enrolled if isinstance(row, herdr.NoPane) else None
+        if missing_pane_owner is not None:
+            require_stopped_codex_unit(request.unit_id, missing_pane_owner)
         if marker:
             processes = herdr.codex_processes_for_launch(marker)
             if processes:
@@ -1913,12 +1995,10 @@ def recover_codex_unit(request: UnitLaunch, intent: member_launch.UnitLaunchInte
                         raise Refusal(f"pid {saved.pid}: the saved launch marker is unproved. "
                                       + f"Run ps -p {saved.pid} -o pid,lstart,args to inspect the process.")
                     raise Refusal(stop_first_turn(saved, "the Codex process still runs outside the claimed terminal"))
-        if isinstance(row, herdr.NoPane) and not identity:
-            if enrolled is not None:
-                missing_pane_owner = enrolled
-                identity = enrolled.current_session
-            elif saved is None and not marker:
-                identity = fields.get("resume", "")
+        if missing_pane_owner is not None:
+            return reopen_stopped_codex_claim(request, intent, pending, fields, missing_pane_owner.current_session)
+        if isinstance(row, herdr.NoPane) and not identity and saved is None and not marker:
+            identity = fields.get("resume", "")
         if not identity:
             if not terminal and not isinstance(row, herdr.NoPane) and not isinstance(client.pane_activity(place.pane), herdr.PaneAtShell):
                 inspect = inspect_codex_pane(client, place.pane, "the claimed terminal is unknown")
@@ -1937,10 +2017,6 @@ def recover_codex_unit(request: UnitLaunch, intent: member_launch.UnitLaunchInte
     observed = herdr.read_conversation(identity, "codex")
     if isinstance(observed, herdr.UnknownConversation):
         raise Refusal(f"{identity}: {observed.reason}")
-    if missing_pane_owner is not None and isinstance(observed, herdr.LiveConversation):
-        detail = f"{request.unit_id}: the enrolled Codex conversation still runs as {identity}."
-        command = shlex.join(["agents", "stop", missing_pane_owner.id])
-        raise EnrolledCodexConversationRunning(f"{detail} Run {command} to stop the enrolled unit.")
     if isinstance(observed, herdr.StoppedConversation):
         receipt = None
         if fields.get("prompt_attempted") == "yes":
@@ -2121,8 +2197,7 @@ def finish_codex_unit_opening(request: UnitLaunch, intent: member_launch.UnitLau
     if expected and pane.transcript.session_id != expected:
         raise Refusal(f"{expected}: the Codex pane has another session")
     if not expected:
-        command_file = staff.unit_command(saved_unit_type(fields)).removeprefix("/").replace(":", "/")
-        fields["prompt"] = f"Read ~/.claude/commands/{command_file}.md in full.\n\n{fields['prompt']}"
+        fields["prompt"] = codex_unit_opening_prompt(fields)
     fields["session_id"] = pane.transcript.session_id
     fields["pane"] = pane.place.pane
     fields["terminal"] = terminal
@@ -2134,6 +2209,9 @@ def finish_codex_unit_opening(request: UnitLaunch, intent: member_launch.UnitLau
                                      local_probe=lambda: herdr.local_process_generation_matches(process))
     publish_unit_director(request, pane.transcript, saved_unit_type(fields), at, intent,
                           check_process=check_process, unit_process=unit_process)
+    if confirmed := fields.get("prompt_confirmed_at"):
+        pending.unlink(missing_ok=True)
+        return herdr.PromptSubmitted(datetime.fromisoformat(confirmed))
 
     def remember_attempt() -> None:
         fields["prompt_attempted"] = "yes"
