@@ -582,6 +582,7 @@ class WorktreeAttributionTests(unittest.TestCase):
     def test_checkpoint_commands_use_each_name_in_a_shared_checkout(self) -> None:
         first, second = self.phases({"1": self.first, "2": self.first})
         names = (work_name.legacy_work_name("fixture-session", "1"), "reservation.2026-12-05.12:13:07")
+        checkpoint = phase_reservation.commit_id(self.first, "HEAD")
         original = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
         seen: list[tuple[str, str, str]] = []
 
@@ -597,6 +598,10 @@ class WorktreeAttributionTests(unittest.TestCase):
         with mock.patch.object(subprocess, "run", side_effect=run):
             for phase, name in zip((first, second), names, strict=True):
                 _ = (phase.directory / work_name.WORK_NAME_FILE).write_text(name + "\n")
+                _ = phase_reservation.enroll(phase.directory, phase.phase, "board_ready")
+                acquisition = phase_reservation.Acquisition(phase.phase, "run", checkpoint)
+                self.assertTrue(phase_reservation.record_active(phase.directory, acquisition))
+                phase_reservation.committed(phase.directory, checkpoint)
                 for verb in ("drift", "release"):
                     with self.subTest(phase=phase.phase, verb=verb):
                         self.assertEqual(phase_reservation.main([verb, "--session-dir", str(self.session),
@@ -604,7 +609,7 @@ class WorktreeAttributionTests(unittest.TestCase):
         self.assertEqual(seen, [(verb, phase, name) for phase, name in zip(("1", "2"), names, strict=True)
                                 for verb in ("drift", "release")])
 
-    def test_checkpoint_uses_the_saved_name_with_a_bare_mapping_in_the_home_checkout(self) -> None:
+    def test_release_records_the_checkpoint_and_uses_the_saved_work_name(self) -> None:
         base = "cd13aad7-3e85-4039-9651-d439feab53a9"
         name = work_name.legacy_work_name(base, "114")
         home_pair = ("01a22d3a-1036-75c3-8b6c-de3f68272e63", "01a22d3a-1036-75c3-8b6c-de227b498d00")
@@ -615,6 +620,20 @@ class WorktreeAttributionTests(unittest.TestCase):
         _ = (directory / work_name.WORK_NAME_FILE).write_text(name + "\n")
         head = phase_reservation.commit_id(self.second, "HEAD")
         self.assertTrue(phase_reservation.record_active(directory, phase_reservation.Acquisition(*phase_pair, head)))
+        history = self.session / "history"
+        _ = self.enterContext(cast(contextlib.AbstractContextManager[object],
+                                   mock.patch.dict(os.environ, {"UNIT_HISTORY_DIR": str(history)})))
+        recorder = self.session / plan_history.STATE_FILENAME
+        state = cast(dict[str, object], json.loads(recorder.read_text()))
+        fields = {"phase_id": "114", "phase_instance_id": "instance-114"}
+        state["open_phases"] = [{"id": "114", "instance_id": "instance-114", "status": "active"}]
+        _ = recorder.write_text(json.dumps(state))
+        events = plan_history.run_events_path(self.session)
+        events.parent.mkdir(parents=True)
+        _ = events.write_text("".join(json.dumps(event) + "\n" for event in (
+            {"event_type": "run_started"}, {"event_type": "phase_started", **fields},
+            {"event_type": "checkpoint", "checkpoint_commit": head, **fields},
+        )))
         ledger = self.main / ".git" / phase_reservation.LEDGER_DIRECTORY
         ledger.mkdir()
         _ = (ledger / phase_reservation.SESSION_MAP_FILE).write_text(json.dumps({"identities": {
@@ -634,6 +653,11 @@ class WorktreeAttributionTests(unittest.TestCase):
             self.assertEqual(root, self.second)
             self.assertEqual(env[work_name.SESSION_ENVIRONMENT], name)
             self.assertEqual(phase_reservation.session_reservation(root, env[work_name.SESSION_ENVIRONMENT]), phase_pair)
+            if command[1] == "release":
+                state = phase_reservation.read_state(directory)
+                self.assertEqual(state["kind"], phase_reservation.PENDING)
+                pending = cast(dict[str, object], state[phase_reservation.PENDING_FIELD])
+                self.assertEqual(pending["checkpoint_commit"], head)
             return subprocess.CompletedProcess(command, 0, "", "")
 
         args = ["--session-dir", str(self.session), "--phase", "114", "--repo", str(self.second),
@@ -646,6 +670,67 @@ class WorktreeAttributionTests(unittest.TestCase):
             ["cargo-berth", "drift", "--full", "--reservation", phase_pair[0], "--json"],
             ["cargo-berth", "release", phase_pair[0], "--json"],
         ])
+        self.assertEqual(phase_reservation.read_state(directory)["kind"], phase_reservation.PENDING)
+
+    def test_acquisition_skips_a_gone_sibling_checkout(self) -> None:
+        _, _ = self.gone_checkout_phase()
+        directory = phase_reservation.phase_directory(self.session, "1")
+        name = work_name.legacy_work_name(DIRECTOR_SESSION, "1")
+        _ = phase_reservation.enroll(directory, "1", "board_ready")
+        _ = (directory / work_name.WORK_NAME_FILE).write_text(name + "\n")
+        checkout = self.first
+        baseline = phase_reservation.commit_id(checkout, "HEAD")
+        acquisition = phase_reservation.Acquisition("wanted", "wanted-run", baseline)
+        ledger = self.main / ".git" / phase_reservation.LEDGER_DIRECTORY
+        ledger.mkdir()
+        _ = (ledger / phase_reservation.SESSION_MAP_FILE).write_text(json.dumps({"identities": {
+            name: {"reservation_id": acquisition.reservation_id, "coordination_run_id": acquisition.coordination_run_id},
+        }}))
+        phase = phase_reservation.OpenPhase("1", directory, phase_reservation.KnownPhaseWorktree(checkout))
+        phases = phase_reservation.open_phases(self.session)
+        self.assertEqual([item.phase for item in phases], ["1", "2"])
+        answer = phase_reservation.CheckAnswer(phase_reservation.CLEAR, "", acquisition, phase_reservation.LEFT_UNMAPPED)
+        self.assertEqual(phase_reservation.record_own_acquisition(answer, checkout, phases, DIRECTOR_SESSION, phase),
+                         acquisition)
+
+    def gone_checkout_phase(self) -> tuple[Path, Path]:
+        _ = self.phases({"1": self.first, "2": self.second})
+        directory = phase_reservation.phase_directory(self.session, "2")
+        (directory / work_name.WORK_NAME_FILE).unlink()
+        missing = self.second / "gone"
+        _ = (directory / phase_reservation.WORKTREE_FILE).write_text(str(missing) + "\n")
+        _ = phase_reservation.enroll(directory, "2", "board_ready")
+        acquisition = phase_reservation.Acquisition("stale", "stale-run", phase_reservation.commit_id(self.first, "HEAD"))
+        self.assertTrue(phase_reservation.record_active(directory, acquisition))
+        return directory, missing
+
+    def test_needed_gone_checkout_names_the_phase_and_clear_command(self) -> None:
+        directory, missing = self.gone_checkout_phase()
+        command = shlex.join(["python3", phase_reservation.__file__, "clear", "--session-dir", str(self.session),
+                              "--phase", "2", "--repo", str(self.first)])
+        with self.assertRaises(phase_reservation.StateRefused) as refused:
+            _ = phase_reservation.read_phase_work_name(directory, DIRECTOR_SESSION)
+        self.assertIn(f"Phase 2 cannot read its checkout because {missing} is missing.", str(refused.exception))
+        self.assertIn(f"run `{command}`.", str(refused.exception))
+
+    def test_start_with_a_released_active_record_names_the_committed_command(self) -> None:
+        directory = phase_reservation.phase_directory(self.session, "1")
+        _ = phase_reservation.enroll(directory, "1", "board_ready")
+        checkpoint = phase_reservation.commit_id(self.first, "HEAD")
+        self.assertTrue(phase_reservation.record_active(directory, phase_reservation.Acquisition("r1", "c1", checkpoint)))
+        board = {"reservation_id": "r1", "lifecycle": {"status": "outstanding", "protected_tip": checkpoint}}
+        with (mock.patch.object(phase_reservation, "_reservation_board_data", return_value=board),
+              self.assertRaises(phase_reservation.StateRefused) as refused):
+            phase_reservation.reset_for_start(directory, "1")
+        command = ["committed", "--session-dir", str(self.session), "--phase", "1", "--repo", str(self.first),
+                   "--commit", checkpoint]
+        self.assertIn("Phase 1 still records Active. Berth reports outstanding for reservation r1.",
+                      str(refused.exception))
+        self.assertIn(shlex.join(["python3", phase_reservation.__file__, *command]), str(refused.exception))
+        self.assertEqual(phase_reservation.read_state(directory)["kind"], phase_reservation.ACTIVE)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(phase_reservation.main(command), 0)
+        self.assertEqual(phase_reservation.read_state(directory)["kind"], phase_reservation.PENDING)
 
     def test_clear_matches_the_closed_phase_checkpoint_to_the_merge_tip(self) -> None:
         phase = "berth-2562"
