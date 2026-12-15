@@ -1412,7 +1412,7 @@ class Options(NamedTuple):
     human: bool = False
     no_accounting: bool = False
     report_recipient: bool = False
-    sender_origin: RuntimeSender | ForwardedSender = RuntimeSender()
+    sender_origin: RuntimeSender | ForwardedSender | UnavailableSender = RuntimeSender()
     due: str = ""
     reference: push_reference.PushReference = push_reference.NO_REFERENCE
 
@@ -8821,7 +8821,8 @@ def deliver_director_batch(mailbox: ConversationRecipient, receipt: str, text: s
     timeout = operation_deadline.remaining(delivery_timeout())
     options = Options(RosterLookup(mailbox.address), "send.py", "Grouped messages", receipt, None,
                       LocalOnly(), timeout, "note", NoUserRecipient(), text,
-                      None, once_per_key=True, review_delivery=True, director_release=target)
+                      None, once_per_key=True, review_delivery=True, director_release=target,
+                      sender_origin=UnavailableSender())
     with operation_deadline.within(time.monotonic() + timeout):
         return send(options)
 
@@ -9633,6 +9634,7 @@ def release_reserved_batch(key: review_hold.BatchRecipientKey, selection: Recipi
     try:
         options = Options(selection, "send.py", summary, batch.receipt, None, LocalOnly(), delivery_timeout(),
                           "note", NoUserRecipient(), body, None, once_per_key=True, review_delivery=True,
+                          sender_origin=UnavailableSender(),
                           producer_release=LegacyReviewDelivery(batch, key) if legacy else batch)
         result = send(options)
         confirmed = result.outcome in ("sent", "kept", "queued") or (
@@ -9855,7 +9857,11 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
     if reads_registry:
         membership = replace(membership, running_sessions=frozenset(record["sessionId"] for record in running))
     records = [record for record in running if sessions.messaging_socket_exists(record)]
-    stamp = (options.sender_origin.stamp if isinstance(options.sender_origin, ForwardedSender) else sender_stamp())
+    origin = options.sender_origin
+    if isinstance(origin, RuntimeSender):
+        stamp = sender_stamp()
+    else:
+        stamp = origin.stamp if isinstance(origin, ForwardedSender) else origin
     fixed = isinstance(options.selection, FixedStaffLookup)
     native = isinstance(owner, UnqualifiedStaffLookup) and not fixed and target.startswith("session:")
     local_recipient = ""

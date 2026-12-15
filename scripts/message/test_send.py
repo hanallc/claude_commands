@@ -6701,6 +6701,36 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(delivered.text.count("First report."), 1)
         self.assertEqual(delivered.text.count("Second report."), 1)
 
+    def test_inline_batch_release_uses_send_py_and_keeps_each_author(self) -> None:
+        at = self.director_batch()
+        self.session("producer", "Producer")
+        self.staff_rows["producer"] = replace(self.staff_rows["producer"], kind="producer", unit_type=staff.NotUnit())
+        people = [replace(self.claude_row(f"{name}-session", name), registry_name=roster.RegistryName(name))
+                  for name in ("linus", "brain", "bob")]
+        observed = self.recipient_roster(people, [])
+
+        for recipient in ("recipient", "producer"):
+            with self.subTest(recipient=recipient), mock.patch.object(roster, "roster", return_value=observed):
+                before = len(self.relayed)
+                for author in ("linus", "brain"):
+                    with mock.patch.object(staff, "runtime_id", return_value=f"{author}-session"):
+                        saved = self.send_director(f"Report from {author}.", "--from", author, recipient=recipient)
+                    self.assertEqual(saved.outcome, "kept", saved.detail)
+                self.assertEqual(len(self.relayed), before)
+
+                with (mock.patch.object(staff, "runtime_id", return_value="bob-session"),
+                      mock.patch.object(send, "now", return_value=at + timedelta(minutes=15))):
+                    saved = self.send_director("Report from bob.", "--from", "bob", recipient=recipient)
+                self.assertEqual(saved.outcome, "kept", saved.detail)
+
+                group, = self.relayed[before:]
+                self.assertEqual(group.shown_sender, "send.py")
+                self.assertIsInstance(group.stamp, send.UnavailableSender)
+                text = self.batch_text(group)
+                for number, author in enumerate(("linus", "brain"), start=1):
+                    self.assertRegex(text, rf"(?m)^{number}\. {author}\n   Sent: [^\n]+\n"
+                                           rf"   Sender native id: session:{author}-session\n   Report from {author}\.$")
+
     def test_showrunner_messages_wait_only_while_nate_types(self) -> None:
         at = self.producer_batch()
         row = self.staff_rows["recipient"]
