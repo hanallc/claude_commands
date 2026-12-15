@@ -49,6 +49,30 @@ from scripts.build_queue.placement import (
 CONFIGURED_PROVIDER_SETTINGS = ConfiguredProviderSettings()
 
 
+class RepositoryReaders(Protocol):
+    """How placement reads the repository identities of a checkout. The queue service passes its saved map."""
+
+    def identity(self, worktree: str) -> eligibility.RepositoryIdentity: ...
+
+    def mac_identity(self, worktree: str) -> claim_state.ResolvedMacMirror | claim_state.WholeMacScope: ...
+
+
+@final
+class GitRepositoryReaders:
+    """Read each identity from Git at each call."""
+
+    def identity(self, worktree: str) -> eligibility.RepositoryIdentity:
+        from scripts.mac_test import eligibility
+
+        return eligibility.repository_identity(Path(worktree))
+
+    def mac_identity(self, worktree: str) -> claim_state.ResolvedMacMirror | claim_state.WholeMacScope:
+        return claim_state.mac_repository_identity(worktree)
+
+
+GIT_REPOSITORY_READERS = GitRepositoryReaders()
+
+
 if TYPE_CHECKING:
     from scripts.build_targets import mac_linux
     from scripts.mac_test import offload
@@ -476,17 +500,16 @@ def fixed_placement_constraints(
     session: SubmittingSession, source_key: str | execution_identity.SourceIdentity, routing: Routing = ANY_ELIGIBLE_TARGET,
     selection: TargetSelection = ROUTED, *, writes_tree: bool = False,
     provider_settings: ProviderSettings = CONFIGURED_PROVIDER_SETTINGS,
-    gpu_test_targets: tuple[str, ...] = (),
+    gpu_test_targets: tuple[str, ...] = (), readers: RepositoryReaders = GIT_REPOSITORY_READERS,
 ) -> placement.PlacementConstraints:
     """Keep dynamic host conditions out of the submitted candidate set."""
     from scripts.build_queue import placement
     from scripts.buildlog import store
-    from scripts.mac_test import eligibility
 
     rule = step_routing_rule(kind, routing, selection, writes_tree=writes_tree)
     if writes_tree:
         selection = ROUTED
-    repository = eligibility.repository_identity(repo_root)
+    repository = readers.identity(str(repo_root))
     candidates: list[placement.PlacementCandidate] = []
     selected = selection.target if isinstance(selection, Pinned) and isinstance(rule, AnyTarget) else ""
     with conf.report_key_changes():
@@ -502,14 +525,15 @@ def fixed_placement_constraints(
                 target = replace(target, settings=provider_settings.path)
                 settings = provider_settings
             candidates.extend(fixed_remote_candidates(
-                target, settings, repository, repo_root, package, kind, command, rule, selection=selection))
+                target, settings, repository, repo_root, package, kind, command, rule, selection=selection, readers=readers))
     source = execution_identity.SourceKeyKnown(source_key) if isinstance(source_key, str) else source_key
     return placement.PlacementConstraints(source, command, str(repo_root), package, session, tuple(candidates),
         placement.PinnedHost(selection.target) if isinstance(selection, Pinned) else placement.ConfiguredOrder(),
         command_kind=kind)
 
 
-def current_fixed_eligibility(constraints: placement.PlacementConstraints, route: StepRoute
+def current_fixed_eligibility(constraints: placement.PlacementConstraints, route: StepRoute,
+                              readers: RepositoryReaders = GIT_REPOSITORY_READERS
                               ) -> dict[str, placement.AllowedHost | placement.FixedExclusion]:
     """Read the fixed eligibility of each target again from the live configuration (List 2602).
 
@@ -532,7 +556,7 @@ def current_fixed_eligibility(constraints: placement.PlacementConstraints, route
                   if isinstance(selection, placement.MacOnlyHost) else "")
         fresh = fixed_placement_constraints(repo_root, constraints.package, kind,
             constraints.command, constraints.session, constraints.source_key, routing,
-            Pinned(pinned) if pinned else ROUTED, writes_tree=route == WRITES_TREE)
+            Pinned(pinned) if pinned else ROUTED, writes_tree=route == WRITES_TREE, readers=readers)
         # A Hana GPU candidate comes from the caller's command, repository and region at the ask; it keeps that reading.
         from scripts.aws_target import hana_placement
         hana_gpu = {target.name for target in read_targets(selected=pinned, purpose=RegistryRead.PLACEMENT)
@@ -547,7 +571,7 @@ def current_fixed_eligibility(constraints: placement.PlacementConstraints, route
 def fixed_remote_candidates(
     target: SshTarget, settings: ProviderSettings, repository: eligibility.RepositoryIdentity,
     repo_root: Path, package: str, kind: CommandKind, command: tuple[str, ...], rule: AnyTarget | NatedevOnly,
-    *, selection: TargetSelection,
+    *, selection: TargetSelection, readers: RepositoryReaders = GIT_REPOSITORY_READERS,
 ) -> tuple[placement.PlacementCandidate, ...]:
     """Read the remote keys that determine the fixed candidate set."""
     from scripts.build_queue import placement
@@ -580,7 +604,7 @@ def fixed_remote_candidates(
 
         paths = claim_state.state_paths(target.name)
         if paths.platform == "macos":
-            identity = claim_state.mac_repository_identity(str(repo_root))
+            identity = readers.mac_identity(str(repo_root))
             if isinstance(identity, claim_state.MacMirrorIdentity):
                 scope = claim_state.RepositoryScope(identity.mirror_name, identity.key)
                 repository = eligibility.KnownRepository(identity.mirror_name, identity.key)

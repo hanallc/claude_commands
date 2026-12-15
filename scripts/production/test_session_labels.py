@@ -51,7 +51,7 @@ class NativeSessionLabelTests(StaffTestCase):
         for row, owner_type in ((stopped, staff.OwnerStopped), (unproved, staff.OwnerUnproved)):
             with self.subTest(owner_type=owner_type.__name__):
                 live = staff.StaffSnapshot((runner, row))
-                test_row = replace(row, name="i1716-00e4a339-5-labels")
+                test_row = replace(row, kind="test_unit", name="i1716-00e4a339-5-labels")
                 test = staff.StaffSnapshot((runner, test_row))
                 self.assertIsInstance(staff.resolve_owner(test, row.id), owner_type)
                 self.assertEqual(session_labels.StaffLabels.for_record(live).environment(environment, row.current_session),

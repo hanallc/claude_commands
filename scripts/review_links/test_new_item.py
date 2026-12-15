@@ -811,7 +811,7 @@ class NewItemTests(ServerFixture):
 
     def test_mac_codex_caller_without_pane_metadata_forwards_the_recorded_owner(self) -> None:
         identity, thread = (staff.StaffId(str(uuid4())) for _ in range(2))
-        member = staff.StaffRow(identity, "producer", f"i1716-{uuid4().hex[:8]}-4-caller", staff.StaffRoot(),
+        member = staff.StaffRow(identity, "test_producer", f"i1716-{uuid4().hex[:8]}-4-caller", staff.StaffRoot(),
                                 current_session=thread, ownership=staff.RecordedOwnership(7, "codex", "mac"))
         staff_file = self.folder / "staff.json"
         _ = staff_file.write_text(json.dumps({"schema": 2, "rows": [member.to_json()]}), encoding="utf-8")
@@ -831,7 +831,7 @@ class NewItemTests(ServerFixture):
 
     def test_mac_codex_caller_keeps_the_thread_and_rejects_stale_proof(self) -> None:
         caller_id, thread = (staff.StaffId(str(uuid4())) for _ in range(2))
-        caller = staff.StaffRow(caller_id, "producer", f"i1716-{uuid4().hex[:8]}-4-caller", staff.StaffRoot(),
+        caller = staff.StaffRow(caller_id, "test_producer", f"i1716-{uuid4().hex[:8]}-4-caller", staff.StaffRoot(),
                                 current_session=thread, ownership=staff.RecordedOwnership(7, "codex", "mac"))
         record = staff.StaffSnapshot((*MEMBERS.rows, caller))
         self.map_row(MODELS, BOB)
@@ -865,7 +865,7 @@ class NewItemTests(ServerFixture):
 
     def test_a_conflict_keeps_the_test_caller_draft_for_a_new_owner(self) -> None:
         thread = staff.StaffId(str(uuid4()))
-        caller = staff.StaffRow(staff.StaffId(str(uuid4())), "producer", f"i1716-{uuid4().hex[:8]}-4-caller",
+        caller = staff.StaffRow(staff.StaffId(str(uuid4())), "test_producer", f"i1716-{uuid4().hex[:8]}-4-caller",
                                 staff.StaffRoot(), current_session=thread,
                                 ownership=staff.RecordedOwnership(1, "codex", "mac"))
         filer_id = caller.id

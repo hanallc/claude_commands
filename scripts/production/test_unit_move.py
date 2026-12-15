@@ -82,8 +82,8 @@ class BoundDirectorLifecycleTests(unittest.TestCase):
         source = staff.change_director(child.id, staff.UnitRole(name, case.parent.id, location, "direct"))
         profile = "codex:sol:high" if family == "codex" else "claude:opus:high"
         other_profile = "claude:sonnet:medium"
-        other = fixture_member("showrunner", name=f"{prefix}-other")
-        namesake = fixture_member("unit", name=name, parent=other.id)
+        other = fixture_member("test_showrunner", name=f"{prefix}-other")
+        namesake = fixture_member("test_unit", name=name, parent=other.id)
         model_path = case.root / "models.conf"
         text = conf_fixture.TEST_CONFIG_DEFAULTS["models.conf"]
         write_text_atomic(model_path, text + conf_fixture.APPROVED_MODEL_PROFILES
@@ -101,7 +101,7 @@ class BoundDirectorLifecycleTests(unittest.TestCase):
                 current = record.by_id(owner.id)
                 assert current is not None
                 self.assertEqual((current.kind, current.current_session, current.ownership, current.run),
-                                 (role, owner.current_session, owner.ownership, owner.run))
+                                 (f"test_{role}", owner.current_session, owner.ownership, owner.run))
                 assert isinstance(current.run, staff.OpenRun)
                 for phase in ("1", "2"):
                     directory = phase_reservation.phase_directory(current.run.path, phase)
@@ -245,7 +245,7 @@ class BoundDirectorLifecycleTests(unittest.TestCase):
             with mock.patch.object(demote_showrunner, "live_session", side_effect=[live, unit_lookup.ProvedAbsentUnit()]):
                 status, _, errors = case.run_command()
             self.assertEqual(status, 0, errors)
-            receiving = fixture_member("showrunner", name=f"{prefix}-receiving",
+            receiving = fixture_member("test_showrunner", name=f"{prefix}-receiving",
                                        doc=staff.LiveDoc(host, case.checkout / "receiving.md"))
             assert isinstance(receiving.doc, staff.LiveDoc)
             write_text_atomic(receiving.doc.path, case.document())

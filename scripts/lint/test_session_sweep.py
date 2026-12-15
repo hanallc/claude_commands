@@ -118,6 +118,15 @@ clone("norecord")
 git(home, "init", "-q", "--bare", str(root / "bare/store.git"))
 record("bare")
 (root / "building/clone/target/debug/.cargo-lock").touch()
+# A worker folder whose staff publication failed keeps its launch id as owner; the staff row has it as current session.
+launched = "55555555-5555-4555-8555-555555555555"
+clone("launched")
+(holds / "launched.json").write_text(json.dumps({"owner": launched, "session_id": launched}))
+os.utime(holds / "launched.json", (old, old))
+staff_path = home / "staff.json"
+rows = json.loads(staff_path.read_text())
+next(row for row in rows["rows"] if row["id"] == member)["current_session"] = launched
+staff_path.write_text(json.dumps(rows))
 holders = []
 for script, path in ((lock, holds / "live.lock"), (hold, root / "busy/clone"),
                      (lock, root / "building/clone/target/debug/.cargo-lock")):
@@ -159,9 +168,10 @@ raise SystemExit(result.returncode)
 REASON = session_sweep.SessionKeepReason
 KEPT_FOLDERS = (("live", REASON.FOLDER_HELD.value), ("busy", REASON.IN_USE.value), ("unpushed", REASON.GIT_WORK.value),
                 ("recent", REASON.RECENT_RECORD.value), ("member", REASON.STAFF_OWNER.value),
-                ("norecord", REASON.NO_RECORD.value), ("bare", REASON.GIT_WORK.value))
+                ("launched", REASON.STAFF_OWNER.value), ("norecord", REASON.NO_RECORD.value),
+                ("bare", REASON.GIT_WORK.value))
 KEPT_TARGETS = (("busy", REASON.IN_USE.value), ("new", session_sweep.RECENT), ("building", REASON.IN_USE.value))
-LISTED_TARGETS = ("live", "unpushed", "recent", "member", "norecord")
+LISTED_TARGETS = ("live", "unpushed", "recent", "member", "norecord", "launched")
 ENDED = Path("/session/ended")
 
 

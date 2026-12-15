@@ -97,7 +97,15 @@ def write_pilot_account(environment: dict[str, str]) -> tuple[Path, Path, Path]:
     workers = worker_names.migrated_accounts_state(home).file
     workers.parent.mkdir(parents=True, exist_ok=True)
     _ = workers.write_text('{"workers":"codex2"}')
+    write_test_codex_route(workers, "codex2")
     return codex, note, workers
+
+
+def write_test_codex_route(workers: Path, label: str) -> None:
+    groups = workers.with_name("groups.json")
+    stored = cast(dict[str, object], json.loads(groups.read_text())) if groups.exists() else {}
+    stored["test"] = {"codex": label}
+    _ = groups.write_text(json.dumps(stored))
 
 
 def write_pilot_account_catalog(home: Path, model: str, effort: str) -> None:
@@ -525,7 +533,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
         unsupported = "does not support gpt-6-astra at xhigh"
         for label, login, model, effort, full, other_support, problem in (
             ("claude2", "pilot@example.invalid", "gpt-6-astra", "xhigh", False, False, "not a numbered codex account"),
-            ("codex3", "pilot@example.invalid", "gpt-6-astra", "xhigh", False, False, "selected codex account is codex2"),
+            ("codex3", "pilot@example.invalid", "gpt-6-astra", "xhigh", False, False, "the codex test account is codex2"),
             ("codex2", "wrong@example.invalid", "gpt-6-astra", "xhigh", False, False, "logged in as pilot@example.invalid, not codex2"),
             ("codex2", "pilot@example.invalid", "gpt-6-sol", "xhigh", False, False, unsupported),
             ("codex2", "pilot@example.invalid", "gpt-6-astra", "high", False, False, unsupported),
@@ -560,11 +568,13 @@ class AddUnitAccountsTests(AddUnitTestCase):
                 self.assertFalse(self.unit_tree(pilot.name).exists())
                 self.assertFalse(production.log.exists())
 
+        self.production_name = "build-followups"
         _ = self.successful("fixture-claude-control", "--standby")
         self.assert_director_flags("opus", "high")
         self.assertEqual(Path(self.pane_environment()["CLAUDE_CONFIG_DIR"]), pilot.account_home.with_name(".claude2"))
 
     def test_named_codex_unit_reuses_its_pending_account_after_authority_returns(self) -> None:
+        self.use_test_production()
         name = "i1716-00e4a339-5-codex-director"
         identity = fixture_runtime_id(name)
         _ = write_registry(self.agent_config, {
@@ -579,6 +589,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
         workers = worker_names.migrated_accounts_state(home).file
         workers.parent.mkdir(parents=True, exist_ok=True)
         _ = workers.write_text('{"workers":"codex2"}')
+        write_test_codex_route(workers, "codex2")
         attempts: list[list[str]] = []
         prompts: list[bool] = []
         native_arguments: list[str] = []
@@ -667,13 +678,13 @@ class AddUnitAccountsTests(AddUnitTestCase):
             with (patch.object(role_map, "is_role_map_host", return_value=False),
                   patch.object(role_map, "ssh_role_map", side_effect=OSError("fixture authority is offline"))):
                 self.assertIn("fixture authority is offline", self.cli(*command).stderr)
-            _ = workers.write_text('{"workers":"codex3"}')
+            write_test_codex_route(workers, "codex3")
             changed = self.cli(*command)
             self.assertNotEqual(changed.returncode, 0)
             self.assertEqual(intent_file.read_bytes(), saved)
             self.assertEqual(self.staff.staff_file.read_bytes(), roster)
             self.assertEqual(len(attempts), 1)
-            _ = workers.write_text('{"workers":"codex2"}')
+            write_test_codex_route(workers, "codex2")
             failure = self.cli(*command)
             self.assertIn("destination never became ready", failure.stderr)
             recovered = self.cli(*command)

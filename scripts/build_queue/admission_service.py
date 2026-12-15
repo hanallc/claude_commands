@@ -89,9 +89,9 @@ from scripts.accounts import outage_alerts
 
 if TYPE_CHECKING:
     from scripts.aws_target import gate_dispatch
-    from scripts.build_targets.build_targets import MacDiskRecoveryRequest, MacDiskRecoveryState
+    from scripts.build_targets.build_targets import MacDiskRecoveryRequest, MacDiskRecoveryState, RepositoryReaders
     from scripts.build_targets.mac_linux import EndProofSaved, GuestCleanupAlert, GuestSshIdentity, SavedGuestAttempt
-    from scripts.mac_test import eligibility, offload
+    from scripts.mac_test import claim_state, eligibility, offload
     from scripts.mac_test.claim_state import ClaimScope, HeldClaim, RemoteJobClaim
     from scripts.production.gate_routes import SuiteMode
 
@@ -2120,6 +2120,168 @@ _MAC_HOST_PROBE_CYCLE: ContextVar[_MacHostProbeCycle | _ReadProviderPerKey] = Co
     "mac_host_probe_cycle", default=_ReadProviderPerKey())
 
 
+_FileStamp = tuple[int, int, int] | None
+
+
+def _file_stamp(path: Path) -> _FileStamp:
+    try:
+        status = path.stat()
+    except OSError:
+        return None
+    return status.st_ino, status.st_mtime_ns, status.st_size
+
+
+def _global_git_configs() -> tuple[Path, ...]:
+    home = Path.home()
+    xdg = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
+    named = tuple(Path(os.environ[name]) for name in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM") if os.environ.get(name))
+    return home / ".gitconfig", xdg / "git" / "config", Path("/etc/gitconfig"), *named
+
+
+@dataclass
+class _GitConfigFacts:
+    """The facts of the Git config files that a repository identity read depends on."""
+    includes: list[Path] = field(default_factory=list)
+    origins: list[str] = field(default_factory=list)
+    rewrites: list[tuple[str, str]] = field(default_factory=list)
+
+
+_SECTION = re.compile(r'^\[\s*([A-Za-z0-9.-]+)(?:\s+"((?:[^"\\]|\\.)*)")?\s*\]')
+
+
+def _config_value(text: str) -> str:
+    value = text.strip()
+    if value.startswith('"'):
+        return value[1:].split('"', 1)[0]
+    return re.split(r"\s[#;]", value, maxsplit=1)[0].strip()
+
+
+def _read_git_config(path: Path, facts: _GitConfigFacts) -> None:
+    """Add the include paths, the origin URLs and the URL rewrites of one config file.
+
+    Every conditional include counts, so the files are a superset of what Git reads.
+    """
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return
+    section, subsection = "", ""
+    for line in lines:
+        text = line.strip()
+        match = _SECTION.match(text)
+        if match is not None:
+            name = match.group(1).lower()
+            section, _, dotted = name.partition(".")
+            subsection = match.group(2) if match.group(2) is not None else dotted
+            text = text[match.end():].strip()
+        key, equals, value = text.partition("=")
+        key = key.strip().lower()
+        if not equals or not key:
+            continue
+        value = _config_value(value)
+        if section in ("include", "includeif") and key == "path" and value:
+            included = Path(value).expanduser()
+            facts.includes.append(included if included.is_absolute() else path.parent / included)
+        elif section == "remote" and subsection == "origin" and key == "url":
+            facts.origins.append(value)
+        elif section == "url" and key == "insteadof" and subsection:
+            facts.rewrites.append((value, subsection))
+
+
+def _read_git_configs(paths: Iterable[Path], files: set[Path], facts: _GitConfigFacts) -> None:
+    pending = list(paths)
+    while pending:
+        path = pending.pop()
+        if path in files:
+            continue
+        files.add(path)
+        start = len(facts.includes)
+        _read_git_config(path, facts)
+        pending.extend(facts.includes[start:])
+
+
+def _identity_files(worktree: str) -> set[Path]:
+    """Name every file that a repository identity read of this worktree depends on, without a Git process.
+
+    The files are the checkout link, each repository config with its includes, the alternates file,
+    and the same files of each lender and each local origin.
+    """
+    files: set[Path] = {Path(worktree) / ".git"}
+    global_facts = _GitConfigFacts()
+    _read_git_configs(_global_git_configs(), files, global_facts)
+    common = repository.git_common_dir(worktree)
+    pending: list[tuple[str, str]] = [] if common is None else [(common, worktree)]
+    seen: set[str] = set()
+    while pending:
+        common, directory = pending.pop()
+        if common in seen:
+            continue
+        seen.add(common)
+        shared = Path(common)
+        files.add(shared / repository.ALTERNATES_FILE)
+        facts = _GitConfigFacts(rewrites=list(global_facts.rewrites))
+        _read_git_configs((shared / "config", shared / "config.worktree"), files, facts)
+        lender = repository.borrowed_git_dir(common)
+        if lender is not None:
+            pending.append((lender, str(Path(lender).parent)))
+        origins = set(facts.origins)
+        origins.update(base + origin.removeprefix(prefix) for origin in facts.origins
+                       for prefix, base in facts.rewrites if prefix and origin.startswith(prefix))
+        for origin in origins:
+            for base in {directory, str(shared.parent)}:
+                source = repository.local_origin_git_dir(origin, base)
+                if source is not None:
+                    pending.append((source, str(Path(source).parent)))
+    return files
+
+
+@dataclass(frozen=True)
+class _SavedIdentity[T]:
+    paths: tuple[Path, ...]
+    stamps: tuple[_FileStamp, ...]
+    identity: T
+
+
+class RepositoryIdentities:
+    """Keep the repository identity of each worktree for the service life.
+
+    Each read starts Git processes. A change in any file the read depends on reads it again.
+    """
+
+    def __init__(self) -> None:
+        self.lock: threading.Lock = threading.Lock()
+        self.mac_identities: dict[str, _SavedIdentity[claim_state.ResolvedMacMirror | claim_state.WholeMacScope]] = {}
+        self.identities: dict[str, _SavedIdentity[eligibility.RepositoryIdentity]] = {}
+
+    @staticmethod
+    def _paths(worktree: str) -> tuple[Path, ...]:
+        return tuple(sorted(_identity_files(worktree)))
+
+    def _read[T](self, saved: dict[str, _SavedIdentity[T]], worktree: str, read: Callable[[], T]) -> T:
+        with self.lock:
+            entry = saved.get(worktree)
+        if entry is not None and tuple(_file_stamp(path) for path in entry.paths) == entry.stamps:
+            return entry.identity
+        paths = self._paths(worktree)
+        stamps = tuple(_file_stamp(path) for path in paths)
+        identity = read()
+        with self.lock:
+            saved[worktree] = _SavedIdentity(paths, stamps, identity)
+        return identity
+
+    def mac_identity(self, worktree: str) -> claim_state.ResolvedMacMirror | claim_state.WholeMacScope:
+        """Read the Mac mirror identity of a worktree."""
+        from scripts.mac_test import claim_state
+
+        return self._read(self.mac_identities, worktree, partial(claim_state.mac_repository_identity, worktree))
+
+    def identity(self, worktree: str) -> eligibility.RepositoryIdentity:
+        """Read the repository identity of a worktree."""
+        from scripts.mac_test import eligibility
+
+        return self._read(self.identities, worktree, partial(eligibility.repository_identity, Path(worktree)))
+
+
 class GuestProbeResult(Enum):
     """The result of the last completed placement probe for a guest."""
 
@@ -3399,10 +3561,12 @@ type StepCandidates = Callable[[wire.PlacementRequest, str], tuple[placement.Pla
 type GateRequestMaker = Callable[[wire.PlacementRequest], wire.PlacementRequest | str]
 
 
-def _configured_candidates(request: wire.PlacementRequest, pin: str) -> tuple[placement.PlacementCandidate, ...] | str:
+def _configured_candidates(request: wire.PlacementRequest, pin: str, readers: RepositoryReaders | None = None
+                           ) -> tuple[placement.PlacementCandidate, ...] | str:
     """The step's candidates from the queue's own configuration, or why the queue cannot read them (List 2760).
 
     pin names the one machine that the step is pinned to, or is empty. A local route keeps the step's local reason.
+    The service passes its saved repository identities, so a request starts no Git process.
     """
     from scripts.build_targets import build_targets
     from scripts.direct import step_selection
@@ -3418,7 +3582,8 @@ def _configured_candidates(request: wire.PlacementRequest, pin: str) -> tuple[pl
         built = build_targets.fixed_placement_constraints(Path(constraints.repository), constraints.package, kind,
             constraints.command, constraints.session, constraints.source_key, routing,
             step_selection.Pinned(pin) if pin else step_selection.ROUTED,
-            writes_tree=named_machines.writes_tree(request), gpu_test_targets=gpu)
+            writes_tree=named_machines.writes_tree(request), gpu_test_targets=gpu,
+            readers=readers if readers is not None else build_targets.GIT_REPOSITORY_READERS)
     except (OSError, conf.Unusable, target_config.ConfigError, ValueError) as error:
         return str(error)
     if gpu and not built.candidates:
@@ -3548,7 +3713,10 @@ class AdmissionServer:
         self.member_producer: Callable[[str], staff.StaffRow | None] = (member_producer if member_producer is not None
             else _member_producer)
         # List 2760: the queue builds each step's candidates and each gate's targets from its own configuration.
-        self.step_candidates: StepCandidates = step_candidates if step_candidates is not None else _configured_candidates
+        # Placement reads each checkout's repository identities through this map, not from Git at each pass.
+        self.repository_identities: RepositoryIdentities = RepositoryIdentities()
+        self.step_candidates: StepCandidates = (step_candidates if step_candidates is not None
+                                                else partial(_configured_candidates, readers=self.repository_identities))
         self.gate_request: GateRequestMaker = gate_request if gate_request is not None else _configured_gate_request
         # List 2602: the queue's own natedev-coverage check, which proves a Linux-only step after a Mac step.
         self.linux_only_after_mac: Callable[[str, placement.PlacementConstraints], bool] = (
@@ -7371,7 +7539,8 @@ class AdmissionServer:
                     for step in eligibility.remote_step_kinds(kind):
                         result = eligibility.mac_step_eligibility(configuration, Path(key.repository), key.package,
                             build_targets.remote_verb(cast(placement.StepCommandKind, step)), name,
-                            kind=step, backoff=eligibility.NO_BACKOFF, switch_check=key.mac_switch_check)
+                            kind=step, backoff=eligibility.NO_BACKOFF, switch_check=key.mac_switch_check,
+                            mac_repository=self.repository_identities.mac_identity(key.repository))
                         if isinstance(result, eligibility.IneligibleMacStep):
                             policies[key] = target_config.ExcludedTarget(target, result.reason)
                             break
@@ -7818,7 +7987,7 @@ class AdmissionServer:
                 return execution_identity.ExecutionEvidenceUnavailable("the claim has no saved Mac mirror", self.clock.now())
             repository = eligibility.KnownRepository(saved.mirror_name, saved.key)
         else:
-            repository = eligibility.repository_identity(Path(request.constraints.repository))
+            repository = self.repository_identities.identity(request.constraints.repository)
             if not isinstance(repository, eligibility.KnownRepository):
                 return execution_identity.ExecutionEvidenceUnavailable("repository execution scope is unavailable", self.clock.now())
         slot = claim_state.legacy_linux_claim_name(claim_path)[1] if platform == "linux" else 1
@@ -8479,8 +8648,7 @@ done
             result.append(placement.CandidateEligibility(destination, permitted))
         return self._aws_first(request, tuple(result)), local_holder, provider_holders
 
-    @staticmethod
-    def _current_fixed_eligibility(request: wire.PlacementRequest
+    def _current_fixed_eligibility(self, request: wire.PlacementRequest
                                    ) -> dict[str, placement.AllowedHost | placement.FixedExclusion]:
         """Read each target's fixed eligibility from the live configuration once per pass (List 2602)."""
         if request.identity.gate_targets is not None:
@@ -8490,7 +8658,8 @@ done
         if (current := cache.get(request.episode)) is None:
             from scripts.build_targets.build_targets import current_fixed_eligibility
 
-            current = cache[request.episode] = current_fixed_eligibility(request.constraints, request.route)
+            current = cache[request.episode] = current_fixed_eligibility(request.constraints, request.route,
+                                                                         self.repository_identities)
         return current
 
     @staticmethod

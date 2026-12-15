@@ -5709,7 +5709,7 @@ function refreshImages() {
 
         for name in ("staff", "send", "machines"):
             _ = write_config_fixture(conf.path(name))
-        member = fixture_member("producer", name="i1716-7dc8cd8f-4-producer")
+        member = fixture_member("test_producer", name="i1716-7dc8cd8f-4-producer")
         owner = staff.publish_owner(member, member.current_session, "claude", "natedev", started_at=datetime.now(UTC))
         state = review_hold.message_state_directory()
 

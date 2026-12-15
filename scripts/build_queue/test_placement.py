@@ -5660,6 +5660,42 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
             command_kind="check", candidates=(placement.PlacementCandidate(destination),)))
         return settings, request, destination
 
+    def test_placement_reads_the_repository_identities_once_for_each_checkout(self) -> None:
+        # natedev 10:20 HKT Dec 15: each placement request and each pass started Git processes for every waiting step,
+        # so the loop answered no query for 0.5 s at a time (builds fault).
+        with PlacementFixture() as fixture:
+            _ = write_config_fixture(fixture.root / "build_targets.conf",
+                "targets=fixture\nkind.fixture=ssh\nplatform.fixture=macos\nsettings.fixture=target.conf\n"
+                + "enabled.fixture=on\nlanes.fixture.hana=1\n" + UNREACHABLE_WAIT_FIXTURE)
+            _ = write_config_fixture(fixture.root / "target.conf", "host=fixture\nexecution_transport=ssh\n"
+                                     + "probe_timeout_s=10\nkinds=check\n", template="mac_test")
+            repository = fixture.root / "hana"
+            _ = subprocess.run(["git", "init", "-q", str(repository)], check=True)
+            request = placement_request(fixture)
+            request = replace(request, constraints=replace(request.constraints, repository=str(repository),
+                                                           command_kind="check"))
+            current = cast(Callable[[wire.PlacementRequest], dict[str, placement.AllowedHost | placement.FixedExclusion]],
+                           getattr(fixture.server, "_current_fixed_eligibility"))
+            configured = cast(Callable[[wire.PlacementRequest, str, service.RepositoryIdentities],
+                                       tuple[placement.PlacementCandidate, ...] | str],
+                              getattr(service, "_configured_candidates"))
+            with (mock.patch.object(eligibility, "repository_identity", wraps=eligibility.repository_identity) as identity,
+                  mock.patch.object(claim_state, "mac_repository_identity",
+                                    wraps=claim_state.mac_repository_identity) as mac_identity):
+                # Each pass reads the live eligibility of each waiting step.
+                passes: list[dict[str, placement.AllowedHost | placement.FixedExclusion]] = []
+                for _ in range(2):
+                    _ = fixture.run_pass()
+                    passes.append(current(request))
+                self.assertEqual((identity.call_count, mac_identity.call_count), (1, 1))
+                # Each placement ask builds the step's candidates with the service's map.
+                asked = [configured(request, "", fixture.server.repository_identities) for _ in range(2)]
+            self.assertEqual((identity.call_count, mac_identity.call_count), (1, 1))
+            self.assertEqual(asked[0], asked[1])
+            self.assertIsInstance(asked[0], tuple)
+            self.assertEqual(passes[0], passes[1])
+            self.assertIn("fixture", passes[0])
+
     def commit_settings(self, settings: Path) -> None:
         git = ("git", "-C", str(settings.parent))
         _ = subprocess.run((*git, "init", "-q"), check=True)
@@ -8713,6 +8749,69 @@ class NatedevOnlyHoldTests(unittest.TestCase):
 
             self.assertIsInstance(self.mac_takes_the_run_after_a_natedev_wait(fixture, same_folder),
                                   placement.CargoFolderWait)
+
+
+class RepositoryIdentityTests(unittest.TestCase):
+    """The service reads the repository identity of a worktree once and again only after a Git config change."""
+
+    def test_two_passes_read_git_once_and_a_changed_config_reads_it_again(self) -> None:
+        with TemporaryDirectory() as folder:
+            worktree = Path(folder) / "repo"
+            _ = subprocess.run(["git", "init", "-q", str(worktree)], check=True)
+            _ = subprocess.run(["git", "-C", str(worktree), "remote", "add", "origin",
+                                "git@github.com:example/repo.git"], check=True)
+            identities = service.RepositoryIdentities()
+            with mock.patch.object(claim_state, "mac_repository_identity",
+                                   wraps=claim_state.mac_repository_identity) as read:
+                first = identities.mac_identity(str(worktree))
+                second = identities.mac_identity(str(worktree))
+                self.assertEqual(read.call_count, 1)
+                self.assertEqual(first, second)
+                _ = subprocess.run(["git", "-C", str(worktree), "remote", "set-url", "origin",
+                                    "git@github.com:example/renamed.git"], check=True)
+                third = identities.mac_identity(str(worktree))
+            self.assertEqual(read.call_count, 2)
+            self.assertIsInstance(third, claim_state.MacMirrorIdentity)
+            self.assertNotEqual(first, third)
+
+    def test_a_changed_lender_config_reads_the_identity_again(self) -> None:
+        with TemporaryDirectory() as folder:
+            lender = Path(folder) / "repo"
+            borrower = Path(folder) / "copy"
+            _ = subprocess.run(["git", "init", "-q", str(lender)], check=True)
+            _ = subprocess.run(["git", "-C", str(lender), "remote", "add", "origin",
+                                "git@github.com:example/repo.git"], check=True)
+            _ = subprocess.run(["git", "-C", str(lender), "commit", "-q", "--allow-empty", "-m", "start"], check=True,
+                               env={**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+                                    "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"})
+            _ = subprocess.run(["git", "clone", "-q", "--shared", str(lender), str(borrower)], check=True)
+            identities = service.RepositoryIdentities()
+            with mock.patch.object(claim_state, "mac_repository_identity",
+                                   wraps=claim_state.mac_repository_identity) as read:
+                first = identities.mac_identity(str(borrower))
+                _ = subprocess.run(["git", "-C", str(lender), "remote", "set-url", "origin",
+                                    "git@github.com:example/renamed.git"], check=True)
+                second = identities.mac_identity(str(borrower))
+            self.assertEqual(read.call_count, 2)
+            self.assertNotEqual(first, second)
+
+    def test_a_changed_included_config_reads_the_identity_again(self) -> None:
+        with TemporaryDirectory() as folder:
+            worktree = Path(folder) / "repo"
+            _ = subprocess.run(["git", "init", "-q", str(worktree)], check=True)
+            included = Path(folder) / "origin.config"
+            _ = included.write_text('[remote "origin"]\n\turl = git@github.com:example/repo.git\n', encoding="utf-8")
+            _ = subprocess.run(["git", "-C", str(worktree), "config", "include.path", str(included)], check=True)
+            identities = service.RepositoryIdentities()
+            with mock.patch.object(claim_state, "mac_repository_identity",
+                                   wraps=claim_state.mac_repository_identity) as read:
+                first = identities.mac_identity(str(worktree))
+                self.assertEqual(identities.mac_identity(str(worktree)), first)
+                _ = included.write_text('[remote "origin"]\n\turl = git@github.com:example/other-name.git\n',
+                                        encoding="utf-8")
+                second = identities.mac_identity(str(worktree))
+            self.assertEqual(read.call_count, 2)
+            self.assertNotEqual(first, second)
 
 
 class PassGapTests(unittest.TestCase):

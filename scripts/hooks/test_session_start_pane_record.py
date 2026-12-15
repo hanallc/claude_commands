@@ -42,7 +42,7 @@ class PrivateClaudeCompactionTests(unittest.TestCase):
         heartbeat = run / "heartbeat.log"
         heartbeat.touch()
         identity = staff.native_id(fixture_runtime_id("private-compaction"))
-        row = staff.StaffRow(identity, "unit", "i1716-unit", staff.StaffRoot(), current_session=identity,
+        row = staff.StaffRow(identity, "test_unit", "i1716-unit", staff.StaffRoot(), current_session=identity,
                              unit_type=staff.UnitDetails("direct"), run=staff.OpenRun(run))
         saved = json.dumps({"schema": 2, "rows": [row.to_json()]})
         _ = staff_file.write_text(saved)

@@ -55,9 +55,11 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
             "stopped-after-opening": ("pilot-terminal", False),
             "replacement-foreground": ("", True),
         }
+        from scripts.production.staff_test_support import use_test_tree
+
         parent = staff.by_path("top")
         assert parent is not None
-        _ = staff.rename(parent.id, prefix + "-parent")
+        _ = staff.rename(use_test_tree(parent).id, prefix + "-parent")
         home, _, _ = write_pilot_account(self.env)
 
         def pilot_login(directory: Path | None = None) -> str | None:
@@ -837,11 +839,11 @@ class AddUnitRerunTests(AddUnitTestCase):
             for problem in ("changed selection", "offline"):
                 with self.subTest(problem=problem, published=saved_intent is not None), \
                         patch.object(role_map, "is_role_map_host", return_value=False):
-                    changed = role_map.encode_role_map(replace(authority, workers="codex3"))
+                    changed = role_map.encode_role_map(replace(authority, test=role_map.TestAccounts(codex="codex3")))
                     with patch.object(role_map, "ssh_role_map", return_value=changed,
                                       side_effect=OSError("fixture authority is offline") if problem == "offline" else None):
                         refused = pilot_cli(self, pilot.name, *options)
-                    expected = ("selected codex account is codex3" if problem == "changed selection"
+                    expected = ("the codex test account is codex3" if problem == "changed selection"
                                 else "fixture authority is offline")
                     self.assertIn(expected, refused.stderr)
                     self.assertEqual(intent.read_bytes() if intent.is_file() else None, saved_intent)
@@ -1008,7 +1010,7 @@ class AddUnitRerunTests(AddUnitTestCase):
         assert owner is not None
         self.assertEqual((owner.current_session, owner.home, owner.ownership),
                          (identity, staff.SessionHome(pilot.account_home), staff.RecordedOwnership(1, "codex", "natedev")))
-        self.assertEqual([row for row in staff.find(kind="unit") if row.name == pilot.name], [owner])
+        self.assertEqual([row for row in staff.find(kind="test_unit") if row.name == pilot.name], [owner])
         self.assertEqual(self.git("--git-dir", str(pilot.remote), "rev-parse", "main"), commit)
         self.assertFalse(opening.exists())
         self.assertFalse(intent.exists())
@@ -1051,7 +1053,9 @@ class AddUnitRerunTests(AddUnitTestCase):
     def assert_pilot_acknowledgment(self, pilot_name: str) -> None:
         with ExitStack() as scope:
             fixture = set_up_fixture(scope.callback, AssignLauncherFixture())
-            unit = fixture.native.fixture.parent
+            from scripts.production.staff_test_support import use_test_tree
+
+            unit = use_test_tree(fixture.native.fixture.parent)
             prior_parent = staff.local_snapshot().parent_of(unit)
             assert prior_parent is not None
             parent = staff.rename(prior_parent.id, pilot_name + "-parent")
