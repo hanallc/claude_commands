@@ -70,19 +70,20 @@ from scripts.production.session_staff import (
     retained_session_labels,
     session_staff_and_directors as session_staff_and_directors,
 )
+from scripts.production.development_roles import base_kind
 
 
 def doc_owner(doc: Path, record: staff.StaffSnapshot) -> staff.StaffRow:
     """The showrunner row whose staff `doc` is this local production document."""
     owner = record.by_doc(remote.local_machine(), doc.resolve())
-    if owner is None or owner.kind != "showrunner":
+    if owner is None or base_kind(owner.kind) != "showrunner":
         raise staff.StaffUnreadable(f"{doc}: no showrunner staff row")
     return owner
 
 
 def doc_units(doc: Path, record: staff.StaffSnapshot) -> tuple[staff.StaffRow, ...]:
     """The production's unit rows in staff.json row order; a retired row has a RemovedWorktree."""
-    return tuple(record.find(kind="unit", parent=doc_owner(doc, record).id))
+    return tuple(record.children(doc_owner(doc, record).id, "unit"))
 
 
 def local_worktree(selected: MemberFound | NoSuchMember) -> staff.PresentWorktree | staff.RemovedWorktree:
@@ -183,7 +184,7 @@ def unit_row(unit: str, record: staff.StaffSnapshot, *,
 def row_production(row: staff.StaffRow, record: staff.StaffSnapshot) -> UnitProduction:
     """Resolve a unit's current parent from the caller's owner snapshot."""
     parent = record.parent_of(row)
-    if parent is not None and parent.kind == "showrunner" and isinstance(parent.doc, (staff.LiveDoc, staff.WrappedDoc)):
+    if parent is not None and base_kind(parent.kind) == "showrunner" and isinstance(parent.doc, (staff.LiveDoc, staff.WrappedDoc)):
         return UnitProduction(parent.name, str(parent.doc.path))
     raise staff.StaffUnreadable(f"{row.name}: no showrunner parent document")
 
@@ -204,7 +205,7 @@ def session_showrunner(session_id: str, *, record: staff.StaffSnapshot,
     if not launches:
         return NoSessionShowrunner()
     while row is not None:
-        if row.kind == "showrunner":
+        if base_kind(row.kind) == "showrunner":
             return MemberFound(row)
         row = record.by_id(row.parent.id) if isinstance(row.parent, staff.ReportsTo) else None
     return NoSessionShowrunner()
@@ -918,9 +919,15 @@ def every_labeled_session(*, record: staff.StaffSnapshot | None = None,
 
 
 def labeled_sessions(production_name: str, *, record: staff.StaffSnapshot | None = None,
-                 sources: MemberSources | None = None) -> dict[str, LabeledSession]:
+                 sources: MemberSources | None = None,
+                 test_showrunner: staff.StaffRow | None = None) -> dict[str, LabeledSession]:
     """Return the selected process state for each unit."""
-    found = every_labeled_session(record=record, sources=sources)
+    if test_showrunner is None:
+        found = every_labeled_session(record=record, sources=sources)
+    else:
+        record = record if record is not None else staff.snapshot()
+        found = group_labeled_sessions(observed_session_labels(record=record), record=record, sources=sources,
+                                       test_showrunner=test_showrunner)
     panes = found.status_units(production_name)
     for name in panes.keys() | set(found.members.get(production_name, ())):
         owner = found.checked_unit(production_name, name)

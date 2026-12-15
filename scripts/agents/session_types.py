@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import sys
 from typing import Literal, NotRequired, TypedDict, cast
+from scripts.agents import staff_record
+from scripts.production.development_roles import base_kind
 from scripts.production import staff
 
 
@@ -174,25 +176,25 @@ class SessionFields(TypedDict):
 
 
 class ShowrunnerSession(SessionFields):
-    kind: Literal["showrunner"]
+    kind: Literal["showrunner", "test_showrunner"]
     host: SessionHost
     production: str
     doc: str
 
 
 class UnitSession(SessionFields):
-    kind: Literal["unit"]
+    kind: Literal["unit", "test_unit"]
     host: Host
 
 
 class WorkerSession(SessionFields):
-    kind: Literal["worker"]
+    kind: Literal["worker", "test_worker"]
     host: SessionHost
     owner: WorkerOwner
 
 
 class ProducerSession(SessionFields):
-    kind: Literal["producer"]
+    kind: Literal["producer", "test_producer"]
     host: SessionHost
 
 
@@ -453,7 +455,7 @@ def unit_worktree(session_id: str) -> staff.PresentWorktree | staff.RemovedWorkt
     except staff.StaffUnreadable:
         return staff.WORKTREE_UNFILLED
     row = record.owner_of(session_id)
-    if row is None or row.kind != "unit":
+    if row is None or base_kind(row.kind) != "unit":
         return staff.WORKTREE_UNFILLED
     return row.worktree
 
@@ -462,9 +464,10 @@ def parse_session(value: object, place: str) -> Session:
     """Validate and return one session from an inventory or shutdown record."""
     data = wire_object(value, place)
     kind = wire_kind(data, place)
-    if kind not in {"showrunner", "unit", "worker", "producer", "top-level"}:
+    if kind != "top-level" and (kind not in staff_record.STAFF_KINDS or kind == "session"):
         raise InvalidInventory(f"{place}.kind is invalid")
-    if kind in {"unit", "worker"}:
+    role = "top-level" if kind == "top-level" else base_kind(kind)
+    if role in {"unit", "worker"}:
         identity = wire_string(wire_required(data, "session_id", place), f"{place}.session_id")
         location = unit_worktree(identity)
         if isinstance(location, staff.WorktreeUnfilled):
@@ -486,7 +489,7 @@ def parse_session(value: object, place: str) -> Session:
         "name": wire_string(
             wire_required(data, "name", place), f"{place}.name"
         ),
-        "cwd": data["cwd"] if isinstance(data.get("cwd"), dict) and kind in {"unit", "worker"}
+        "cwd": data["cwd"] if isinstance(data.get("cwd"), dict) and role in {"unit", "worker"}
                else wire_string(wire_required(data, "cwd", place), f"{place}.cwd"),
         "status": wire_string(data.get("status", ""), f"{place}.status"),
         "updated_at": wire_integer(data.get("updated_at", 0), f"{place}.updated_at"),
@@ -501,17 +504,17 @@ def parse_session(value: object, place: str) -> Session:
             data["config_dir"], f"{place}.config_dir"
         )
     host = _parse_host(
-        wire_required(data, "host", place), f"{place}.host", kind == "unit"
+        wire_required(data, "host", place), f"{place}.host", role == "unit"
     )
     parsed["host"] = host
-    if kind == "showrunner":
+    if role == "showrunner":
         parsed["production"] = wire_string(
             wire_required(data, "production", place), f"{place}.production"
         )
         parsed["doc"] = wire_string(
             wire_required(data, "doc", place), f"{place}.doc"
         )
-    elif kind == "worker":
+    elif role == "worker":
         parsed["owner"] = _parse_owner(
             wire_required(data, "owner", place), f"{place}.owner"
         )

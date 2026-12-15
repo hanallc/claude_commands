@@ -50,7 +50,7 @@ from scripts.lib.user_zone import user_zone
 
 from scripts.production import showrunners, staff, session_staff
 from scripts.production import unit_lookup
-from scripts.production.development_roles import is_test_role
+from scripts.production.development_roles import is_test_kind, is_test_role
 from scripts.production.session_pane import HerdrFailure, agent_status, read_place
 from scripts.production.stall_watch_config import PROMPT_ALERT_SOURCE, finite_timestamp, stall_watch_state_dir
 from scripts.production.stall_watch_config import watch_config as watch_config
@@ -707,7 +707,7 @@ def prompt_key(member: staff.StaffId) -> str:
 def watched_staff_unit(production_name: str, unit: str, row: staff.StaffRow) -> WatchedUnit:
     prompt = STATE_DIR / f"{row.id}.prompt.json"
     stretch = STATE_DIR / f"{row.id}.json"
-    if is_test_role(row.name) and isinstance(row.ownership, staff.RecordedOwnership):
+    if is_test_kind(row.kind) and isinstance(row.ownership, staff.RecordedOwnership):
         stretch = STATE_DIR / f"{row.id}.{row.ownership.generation}.json"
     return WatchedUnit(production_name, unit, stretch, prompt, prompt_key(row.id))
 
@@ -1348,7 +1348,7 @@ def delivery(path: Path, kind: str, socket: str, key: str, text: str, *, generat
 def _showrunner_route(configured: showrunners.Showrunner, record: staff.StaffSnapshot) -> str:
     if not is_test_role(configured["name"]):
         return configured["socket"]
-    for row in record.find(kind="showrunner"):
+    for row in record.find(kind="test_showrunner"):
         if row.name == configured["name"]:
             match staff.resolve_owner(record, row.id):
                 case staff.StaffOwner():
@@ -1470,8 +1470,10 @@ def watched_showrunner(row: staff.StaffRow, record: staff.StaffSnapshot) -> Watc
 def showrunner_prompt_work(record: staff.StaffSnapshot, observed: session_staff.SessionLabelObservations,
                            pending: list[Delivery], deadline: float) -> list[ShowrunnerPromptInspection]:
     work: list[ShowrunnerPromptInspection] = []
-    for row in record.find(kind="showrunner"):
-        if is_test_role(row.name) and isinstance(row.ownership, staff.RecordedOwnership):
+    for row in record.rows:
+        if row.kind not in ("showrunner", "test_showrunner") or row.awaits_legacy_removal:
+            continue
+        if is_test_kind(row.kind) and isinstance(row.ownership, staff.RecordedOwnership):
             ownership = staff.resolve_owner(record, row.id)
             if isinstance(ownership, (staff.OwnerFenced, staff.OwnerUnproved)):
                 continue
@@ -1513,7 +1515,7 @@ def watch_showrunner_prompt(inspection: ShowrunnerPromptInspection, watch: Watch
     except (OSError, HerdrFailure) as error:
         print(f"stall-watch: {row.name}: {error}", file=sys.stderr)
         return
-    claude = (not is_test_role(row.name) or not isinstance(row.ownership, staff.RecordedOwnership)
+    claude = (not is_test_kind(row.kind) or not isinstance(row.ownership, staff.RecordedOwnership)
               or row.ownership.family == "claude")
     blocked = prompt_waits_offscreen(state, row.current_session, inspection.pid, claude=claude)
     if not pane_budget_left(row.name, deadline):
@@ -1532,7 +1534,7 @@ def watch_showrunner_prompt(inspection: ShowrunnerPromptInspection, watch: Watch
     parent = record.parent_of(row)
     recipient: PromptRecipient | NoPromptRecipient = NoPromptRecipient()
     if parent is not None and parent.kind == "showrunner":
-        if not is_test_role(parent.name) or isinstance(parent.ownership, staff.LegacyOwnership):
+        if not is_test_kind(parent.kind) or isinstance(parent.ownership, staff.LegacyOwnership):
             recipient = PromptRecipient(f"session:{parent.current_session}")
         elif isinstance(staff.resolve_owner(record, parent.id), staff.StaffOwner):
             recipient = PromptRecipient(f"staff:{parent.id}")
@@ -1569,9 +1571,7 @@ def watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list[
     work: list[PaneInspection | ShowrunnerPromptInspection] = []
     try:
         record = staff.snapshot()
-        for row in record.find(kind="unit"):
-            if not is_test_role(row.name):
-                continue
+        for row in record.find(kind="test_unit"):
             owner = staff.resolve_owner(record, row.id)
             if isinstance(owner, staff.OwnerStopped):
                 watch = watched_staff_unit("", row.name, row)
@@ -1613,7 +1613,8 @@ def watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list[
                                 identity=session_staff.LiveSession(id=thread),
                                 process=session_staff.ProvedCodexPaneProcess(pid=pid)) as unit):
                             codex_row = record.by_current_session(thread)
-                            if not is_test_role(codex_row.name if codex_row is not None else name):
+                            test_role = is_test_kind(codex_row.kind) if codex_row is not None else is_test_role(name)
+                            if not test_role:
                                 continue
                             agent = LiveCodexInspection(name, thread, pid)
                         case unit_lookup.ProvedAbsentUnit(pane=unit_lookup.LabeledSession(
@@ -1625,7 +1626,7 @@ def watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list[
                     if isinstance(unit.identity, session_staff.NoSession):
                         raise staff.StaffUnreadable(f"{name}: native runtime identity is unavailable")
                     row = unit_lookup.unit_row(name, record, reference=unit.identity)
-                    ownership = staff.resolve_owner(record, row.id) if is_test_role(row.name) else staff.LegacyOwner(row)
+                    ownership = staff.resolve_owner(record, row.id) if is_test_kind(row.kind) else staff.LegacyOwner(row)
                     if isinstance(ownership, staff.StaffOwner):
                         if staff.worktree_host(ownership.host) != staff.worktree_host(machine_name()):
                             continue
@@ -1725,7 +1726,7 @@ def watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list[
                 continue
             pid, session_id = agent.pid, agent.session_id
             claude = isinstance(agent, unit_lookup.LiveClaude)
-            ownership = staff.resolve_owner(record, row.id) if is_test_role(row.name) else staff.LegacyOwner(row)
+            ownership = staff.resolve_owner(record, row.id) if is_test_kind(row.kind) else staff.LegacyOwner(row)
             generation = ownership.generation if isinstance(ownership, staff.StaffOwner) else 0
             socket = f"staff:{row.id}" if generation else agent.socket if isinstance(agent, unit_lookup.LiveClaude) else ""
             if not pane_budget_left(name, inspection_deadline):

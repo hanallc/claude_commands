@@ -40,7 +40,7 @@ from scripts.lib.script_envelope import SCRIPT_ENVELOPE_START
 from scripts.lib.test_models_registry import write_registry
 from scripts.production import hold_registry, staff, test_holds, test_worker as worker_fixture, worker, worker_admission
 from scripts.production.cli_fixture import invoke_cli
-from scripts.production.staff_test_support import fixture_session, fixture_runtime_id, fixture_unit_saved_name, fixture_worker, transcript_fixture
+from scripts.production.staff_test_support import fixture_session, fixture_runtime_id, fixture_unit_saved_name, fixture_worker, transcript_fixture, use_test_tree, fixture_member
 from scripts.message import send, sessions
 from scripts.agents import stop_resume
 from scripts.usage import agents_log
@@ -845,7 +845,7 @@ with ExitStack() as cleanup:
 
     def test_restored_review_assign_applies_no_worker_mode_and_start_hold(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-3"
-        director = fixture_unit_saved_name(self.fixture.fixture.parent, f"{prefix}-director")
+        director = fixture_unit_saved_name(use_test_tree(self.fixture.fixture.parent), f"{prefix}-director")
         row = fixture_worker(f"{prefix}-review", director.id)
         run = self.fixture.run_dir
         instance = str(uuid4())
@@ -882,7 +882,7 @@ with ExitStack() as cleanup:
 
     def assert_restored_review_resumes_once(self, family: staff.NativeFamily) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-3"
-        director = fixture_unit_saved_name(self.fixture.fixture.parent, f"{prefix}-director")
+        director = fixture_unit_saved_name(use_test_tree(self.fixture.fixture.parent), f"{prefix}-director")
         reviewer = f"{prefix}-review"
         _ = write_registry(self.fixture.fixture.root / "conf/models.conf", {"assignments": {"direct": family}}, update=True)
         source = self.fixture.run_dir
@@ -1123,7 +1123,7 @@ with ExitStack() as cleanup:
     def assert_restored_launch_uses_saved_settings(self, role: Literal["impl", "fix"], *,
                                                   use_subdirectory: bool = False) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-3"
-        _ = fixture_unit_saved_name(self.fixture.fixture.parent, f"{prefix}-director")
+        _ = fixture_unit_saved_name(use_test_tree(self.fixture.fixture.parent), f"{prefix}-director")
         name = f"{prefix}-{role}"
         row = fixture_worker(name, self.fixture.fixture.parent.id)
         run = self.fixture.run_dir
@@ -1214,7 +1214,8 @@ with ExitStack() as cleanup:
 
     def assert_live_pass_omits_recovery_fields(self, run: Path, prompt: Path, role: Literal["impl", "fix"],
                                                cause: str, called: progress_history.CalledAgent) -> None:
-        live = fixture_worker(f"live-{uuid4().hex[:8]}", self.fixture.fixture.parent.id)
+        live_owner = fixture_member("showrunner", name="fixture-live-owner")
+        live = fixture_worker(f"live-{uuid4().hex[:8]}", live_owner.id)
         _ = progress_history.begin_dispatch(run, slot=live.name, phase="9", role=role, worker_name=live.name,
             worker_id=live.id, launcher_command=["assign.sh"], prompt=prompt, kind="assign", lens="",
             fix_cause=cause, called=called)
@@ -1566,7 +1567,7 @@ class AssignLauncherTests(HookAssignmentFixture):
 
     def test_legacy_worker_start_reads_the_registry_as_on_main(self) -> None:
         with patch.object(models_registry, "registry_text", wraps=models_registry.registry_text) as read:
-            _ = self.successful("implement", "--new-worker", "i1716-00e4a339-6-read-count")
+            _ = self.successful("implement", "--new-worker", "fixture-live-read-count")
         # The base reads the launch policy, the member account settings, and the pass digest.
         self.assertEqual([call.args for call in read.call_args_list], [(self.registry,), (self.registry,), ()])
 
@@ -1586,6 +1587,7 @@ class AssignLauncherTests(HookAssignmentFixture):
             self.assertEqual(path, self.registry)
             _ = write_registry(path, {"codex.agents": {"gpt-refreshed-sol": "high"}}, update=True)
 
+        _ = use_test_tree(self.native.fixture.parent)
         with (patch.object(models_registry, "_sync_catalog", side_effect=refresh) as sync,
               patch.object(worker, "assign", wraps=worker.assign) as dispatch):
             _ = self.successful("implement", "--new-worker", "i1716-00e4a339-6-refresh-model",

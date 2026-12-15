@@ -91,6 +91,7 @@ from threading import Thread, get_ident
 from typing import Literal, Protocol, TypedDict, cast
 from urllib.parse import unquote, unquote_to_bytes, urlsplit
 
+from scripts.production.development_roles import base_kind
 from scripts.lib import build_folder_lock, build_folders, cargo_output, conf, copy_record, git_files, removal_guard, session_folder, time_limit  # noqa: E402
 from scripts.lib import recorder_snapshot  # noqa: E402
 from scripts.lib.cargo_output import CACHE_TAG as CACHE_TAG, CARGO_TAG_LINE as CARGO_TAG_LINE, STYLE_TARGET_NAME as STYLE_TARGET_NAME
@@ -1160,10 +1161,10 @@ def new_worker(word: str = "", *,
         scratch_settings = conf.read("scratch")
     record = staff.snapshot()
     worker = record.by_current_session(staff.runtime_id())
-    if worker is None or worker.kind != "worker" or not isinstance(worker.parent, staff.ReportsTo):
+    if worker is None or base_kind(worker.kind) != "worker" or not isinstance(worker.parent, staff.ReportsTo):
         raise ScratchError("--worker requires the caller's worker staff row")
     unit = record.by_id(worker.parent.id)
-    if unit is None or unit.kind != "unit" or not isinstance(unit.parent, staff.ReportsTo):
+    if unit is None or base_kind(unit.kind) != "unit" or not isinstance(unit.parent, staff.ReportsTo):
         raise ScratchError("--worker requires the worker's unit staff row")
     showrunner = record.by_id(unit.parent.id)
     if showrunner is None or showrunner.kind != "showrunner":

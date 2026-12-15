@@ -107,7 +107,7 @@ class StaffSessionIdentityTests(StaffTestCase):
         with self.subTest(owner="recorded showrunner"):
             prefix = f"i1716-{uuid4().hex[:8]}-1"
             host = remote.local_machine()
-            row = fixture_member("showrunner", name=f"{prefix}-showrunner")
+            row = fixture_member("test_showrunner", name=f"{prefix}-showrunner")
             row = staff.set_home(row.id, staff.SessionHome(Path(self.fixture.environment["CLAUDE_CONFIG_DIR"])))
             owner = staff.publish_owner(row, row.current_session, "claude", host, started_at=datetime.now(timezone.utc))
             native = staff.native_id(fixture_runtime_id(f"{prefix}-clear"))

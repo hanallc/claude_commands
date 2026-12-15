@@ -622,7 +622,7 @@ def pilot_intent_text(intent: member_launch.UnitLaunchIntent, publication: Saved
 def unit_profile_owner(request: UnitLaunchConfiguration, record: staff.StaffSnapshot,
                        intent_id: str) -> models_registry.EnrolledProfileOwner | models_registry.ProspectiveUnitOwner:
     parent_id = request.production.owner.id
-    member = next((row for row in staff.active(record, "unit")
+    member = next((row for row in staff.active(record, staff.admission_kind("unit", request.unit_id))
                    if row.name == request.unit_id and row.parent == staff.ReportsTo(parent_id)), None)
     if member is not None:
         owner = models_registry.resolve_profile_owner("unit", member.id, record)
@@ -639,7 +639,7 @@ def prepare_unit_profile(request: UnitLaunchConfiguration, record: staff.StaffSn
     if not isinstance(pilot, NoPilotLaunch):
         if (not isinstance(request.session, NewSession)
                 or not (development_roles.is_test_role(request.unit_id)
-                        and development_roles.is_test_role(owner.parent))):
+                        and development_roles.is_test_kind(request.production.owner.kind))):
             raise Refusal("--profile requires a new test unit and test parent")
         if isinstance(pilot, (PendingPilotPublication, ConfirmedPilotPublication)):
             if not isinstance(prior, member_launch.UnitLaunchIntent):
@@ -711,15 +711,15 @@ class PilotAssignmentStaff(NamedTuple):
 
 def _pilot_assignment_staff(assignment: PilotAssignment, *, parent_call: bool) -> PilotAssignmentStaff:
     record = staff.local_snapshot()
-    parents = [row for row in staff.active(record, "showrunner") if row.name == assignment.parent]
+    parents = [row for row in staff.active(record, "test_showrunner") if row.name == assignment.parent]
     if len(parents) != 1:
         raise Refusal("the pilot assignment requires one test parent")
     parent = parents[0]
-    units = [row for row in record.find(kind="unit", parent=parent.id) if row.name == assignment.unit]
+    units = [row for row in record.find(kind="test_unit", parent=parent.id) if row.name == assignment.unit]
     if len(units) != 1 or not isinstance(units[0].worktree, staff.PresentWorktree):
         raise Refusal("the pilot assignment requires one test unit with a checkout")
     unit = units[0]
-    workers = [row for row in record.find(kind="worker", parent=unit.id) if row.name == assignment.worker]
+    workers = [row for row in record.find(kind="test_worker", parent=unit.id) if row.name == assignment.worker]
     if len(workers) != 1:
         raise Refusal("the pilot assignment requires one test worker under the test unit")
     caller = parent if parent_call else unit
@@ -839,7 +839,7 @@ def has_unit_launch_profile(production: Production, unit: str, record: staff.Sta
     role_keys = {row.key for row in snapshot.rows if row.section == "roles"}
     if f"unit.{parent}/{name}.model" in role_keys:
         return True
-    namesakes = [row for row in staff.active(record, "unit") if row.name == unit]
+    namesakes = [row for row in staff.active(record, "test_unit") if row.name == unit]
     own = any(row.parent == staff.ReportsTo(production.owner.id) for row in namesakes)
     if own and len(namesakes) > 1:
         return True
@@ -877,7 +877,7 @@ def verify_unit_profile(request: UnitLaunchConfiguration, intent: member_launch.
     snapshot = unit_profile_snapshot()
     if not isinstance(pilot, NoPilotLaunch):
         if (intent.parent_id != request.production.owner.id or intent.name != request.unit_id
-                or not (development_roles.is_test_role(intent.name) and development_roles.is_test_role(owner.parent))):
+                or not (development_roles.is_test_role(intent.name) and development_roles.is_test_kind(request.production.owner.kind))):
             raise Refusal(f"{request.unit_id}: the pilot name or parent changed")
         if (not isinstance(pilot, ConfirmedPilotPublication)
                 or installed_pilot_commit(snapshot.path, intent) != pilot.receipt):
@@ -1554,7 +1554,7 @@ def launch_session(
     if owner is None:
         owner = staff.initial_snapshot().by_id(staff.StaffId(request.unit_id))
     configured = (intent.launch() if isinstance(intent, member_launch.UnitLaunchIntent) else
-                  member_launch.configured_launch(owner.id) if owner is not None and owner.kind == "unit"
+                  member_launch.configured_launch(owner.id) if owner is not None and development_roles.base_kind(owner.kind) == "unit"
                   else member_launch.director_launch("unit"))
     if model and model != configured.model:
         print(f"{request.identity.unit}: configured {configured.account.label}, {configured.model}, {configured.effort}. "
@@ -1973,7 +1973,7 @@ def record(request: UnitLaunch) -> None:
 
 
 def account_for_launch(request: RequestedUnitLaunch, target: str = "", config_dir: str = "",
-                       *, source_fallback: bool = False) -> ClaudeLaunchAccount:
+                       *, source_fallback: bool = False, test_role: bool | None = None) -> ClaudeLaunchAccount:
     """Use the units account unless rollback requires the proved source account."""
     from scripts.accounts import accounts
     try:
@@ -1992,6 +1992,11 @@ def account_for_launch(request: RequestedUnitLaunch, target: str = "", config_di
             return accounts.NamedAccount(conversation.account, accounts.claude_account_dir(conversation.account))
         elif source_fallback:
             raise Refusal("--source-fallback requires a resumed session and its pane launch account")
+        if test_role is None:
+            test_role = development_roles.is_test_role(request.unit_id)
+        if test_role:
+            return accounts.account_for_group_launch("unit", resume=isinstance(request.session, ResumedSession),
+                                                     target=target, config_dir=config_dir, test_role=True)
         return accounts.account_for_group_launch("unit", resume=isinstance(request.session, ResumedSession),
                                                  target=target, config_dir=config_dir, source_fallback=source_fallback)
     except accounts.AccountsError as error:
@@ -2205,7 +2210,7 @@ def checked_unit_member(production: Production, unit: str,
         found = staff_sources.member(staff_sources.ObservedUnit(unit, identity), record)
     else:
         # A new admission checks reserved names in staff, without observing a process.
-        rows = record.find(kind="unit")
+        rows = record.find(kind=staff.admission_kind("unit", unit))
         for row in rows:
             if (row.parent == staff.ReportsTo(production.owner.id) and row.name != unit
                     and unit_names.stem(row.name) == unit_names.stem(unit)):
@@ -2220,7 +2225,7 @@ def checked_unit_member(production: Production, unit: str,
         if (isinstance(identity, session_staff.LiveSession)
                 and any(row.name == unit_names.name(unit)
                         and (not allow_namesakes or row.parent == staff.ReportsTo(production.owner.id))
-                        for row in record.find(kind="unit"))):
+                        for row in record.find(kind=staff.admission_kind("unit", unit)))):
             raise Refusal(f"{unit}: native session conflicts with retained staff identity")
         try:
             staff.require_available_name(unit_names.name(unit), record.all_rows)
@@ -2231,7 +2236,7 @@ def checked_unit_member(production: Production, unit: str,
             raise Refusal(f"unit {unit} has a removed worktree. Use agents retire {found.row.id} to free the name.")
         if found.row.parent != staff.ReportsTo(production.owner.id):
             owner = record.by_id(found.row.parent.id) if isinstance(found.row.parent, staff.ReportsTo) else None
-            if owner is None or owner.kind != "showrunner":
+            if owner is None or development_roles.base_kind(owner.kind) != "showrunner":
                 raise staff.StaffUnreadable(f"{found.row.name}: no showrunner staff row")
             raise Refusal(f"{found.row.name} is under {owner.name}; to move it, run: "
                           + f"staff.py move {owner.name}/{found.row.name} {production.name}")
@@ -2341,6 +2346,9 @@ def _main(argv: list[str]) -> int:
                                staff.authority_snapshot() if named_launch else staff.initial_snapshot())
             request = (launch_request(args, record=identity_record, allow_namesakes=True) if named_launch else
                        launch_request(args, record=identity_record))
+            if isinstance(request.session, ResumedSession):
+                if (owner := identity_record.by_current_session(request.session.session_id)) is not None:
+                    test_role = development_roles.is_test_kind(owner.kind)
             explicit_autocompact = cast(str, args.autocompact)
             if (explicit_autocompact and isinstance(request.session, ResumedSession)
                     and isinstance(request.session.handoff, ResumeStoppedSession)
@@ -2381,7 +2389,8 @@ def _main(argv: list[str]) -> int:
                     raise Refusal("a Codex unit uses the numbered workers account")
                 if isinstance(request.session, ResumedSession) and isinstance(request.session.handoff, AttachRunningSession):
                     raise Refusal("a Codex unit uses --resume")
-                codex_account = accounts.select_unit_codex_account(target_account)
+                codex_account = (accounts.select_unit_codex_account(target_account, test_role=True) if test_role
+                                 else accounts.select_unit_codex_account(target_account))
                 if not isinstance(pilot, NoPilotLaunch):
                     check_pilot_codex_account(codex_account, preparation.profile.settings)
                 unit_account = accounts.CodexWorkersAccount(codex_account.label, codex_account.home)
@@ -2390,14 +2399,15 @@ def _main(argv: list[str]) -> int:
                 if target_dir or source_fallback:
                     raise Refusal("a pilot uses its numbered account")
                 label = accounts.profile_preview_account(accounts.read_authoritative_role_map(), "claude", "units",
-                                                         requested=target_account)
+                                                         requested=target_account, test_role=True)
                 unit_account = accounts.NamedAccount(label.label, accounts.claude_account_dir(label.label))
                 problems = accounts.check(unit_account.label)
                 if problems:
                     raise Refusal(f"unit account {unit_account.label}: {problems[0]}; see Hana console, Accounts")
                 login = accounts.claude_login(unit_account.dir)
             else:
-                unit_account = account_for_launch(request, target_account, target_dir, source_fallback=source_fallback)
+                unit_account = account_for_launch(request, target_account, target_dir,
+                                                  source_fallback=source_fallback, test_role=test_role)
                 problems = accounts.check(unit_account.label)
                 if problems:
                     raise Refusal(f"unit account {unit_account.label}: {problems[0]}; see Hana console, Accounts")
@@ -2430,7 +2440,7 @@ def _main(argv: list[str]) -> int:
             resume_options: UnitResumeOptions = {}
             if test_role and isinstance(request.session, ResumedSession):
                 owner = identity_record.by_current_session(request.session.session_id)
-                if (owner is not None and owner.kind == "unit" and owner.name == request.unit_id
+                if (owner is not None and development_roles.base_kind(owner.kind) == "unit" and owner.name == request.unit_id
                         and owner.parent == staff.ReportsTo(request.production.owner.id)
                         and isinstance(owner.run, staff.OpenRun)):
                     resume_options["retained_owner"] = owner
