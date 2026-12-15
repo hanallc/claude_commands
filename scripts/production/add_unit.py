@@ -1861,7 +1861,7 @@ def require_stopped_codex_unit(unit: str, enrolled: staff.StaffRow) -> None:
     if not observed.pids:
         raise EnrolledCodexConversationRunning(
             f"{unit}: the Codex account daemon still holds conversation {identity}. "
-            "Repeat Add Unit after the daemon releases it.")
+            + "Repeat Add Unit after the daemon releases it.")
     command = shlex.join(["agents", "stop", enrolled.id])
     raise EnrolledCodexConversationRunning(f"{detail} Run {command} to stop the enrolled unit. Then repeat Add Unit.")
 
@@ -2756,7 +2756,7 @@ def _main(argv: list[str]) -> int:
                 if not development_roles.is_test_kind(_unit_admission_kind(production, unit, locked_record, native)):
                     retry = _retry_drop_intent(cast(str, args.production))
                     raise Refusal(f"The staff record classifies {unit} as a live unit. "
-                                  f"Substitute a test unit name for TEST_UNIT and run {retry}.")
+                                  + f"Substitute a test unit name for TEST_UNIT and run {retry}.")
                 path = unit_intent_path(production, unit)
                 if isinstance(read_pilot_approval(path), ConfirmedPilotPublication):
                     raise Refusal(f"{unit}: cannot drop a launch intent with a confirmed pilot publication")
@@ -2786,7 +2786,7 @@ def _main(argv: list[str]) -> int:
                 _unit_admission_kind(request.production, request.unit_id, identity_record, native))
             if candidate and not test_role:
                 raise Refusal(f"The staff record classifies {request.unit_id} as a live unit. "
-                              f"Run {_retry_without_profile(argv)}.")
+                              + f"Run {_retry_without_profile(argv)}.")
             named_launch = named_launch and test_role
             if named_launch:
                 _clear_retired_pilot_intent(request.production, request.unit_id, identity_record)

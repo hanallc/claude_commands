@@ -1092,7 +1092,7 @@ class AddUnitRerunTests(AddUnitTestCase):
                     peer.return_value = reply
                     models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
                     peer.assert_called_once_with(["_pilot-intent-active", key])
-                    expected = frozenset((key,)) if reply == (0, "absent") else frozenset()
+                    expected: frozenset[str] = frozenset((key,)) if reply == (0, "absent") else frozenset()
                     clear.assert_called_once_with(expected)
 
     def test_prune_reports_an_unreachable_mac_and_removes_local_rows(self) -> None:
