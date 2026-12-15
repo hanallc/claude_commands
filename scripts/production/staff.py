@@ -321,9 +321,16 @@ class RetirementCheckoutClaim:
 class ShowrunnerRetirementReceipt:
     token: str
     machine: str
+    test_names: tuple[str, ...] = ()
 
-    def to_json(self) -> dict[str, str]:
-        return {"token": self.token, "showrunner_machine": self.machine}
+    def to_json(self) -> dict[str, object]:
+        fields: dict[str, object] = {"token": self.token, "showrunner_machine": self.machine}
+        if self.test_names:
+            fields["test_names"] = list(self.test_names)
+        return fields
+
+    def matches(self, token: str, machine: str) -> bool:
+        return self.token == token and self.machine == machine
 
 
 @dataclass(frozen=True)
@@ -2687,8 +2694,10 @@ def _retirement_receipt(value: object) -> RetirementCleanupReceipt:
                     and Path(path).is_absolute() and Path(recorded).is_absolute()):
                 return RetirementCheckoutClaim(token, machine, Path(path), Path(recorded))
         case {"token": str(token), "showrunner_machine": str(machine)}:
-            if re.fullmatch(r"[0-9a-f]{32}", token) and machine and machine == machine.strip():
-                return ShowrunnerRetirementReceipt(token, machine)
+            names = fields.get("test_names", [])
+            if (re.fullmatch(r"[0-9a-f]{32}", token) and machine and machine == machine.strip()
+                    and isinstance(names, list) and all(isinstance(name, str) and name for name in cast(list[object], names))):
+                return ShowrunnerRetirementReceipt(token, machine, tuple(cast(list[str], names)))
         case _:
             pass
     raise StaffUnreadable("invalid retirement cleanup receipt")
@@ -3773,9 +3782,14 @@ def ensure(kind: Kind, *, name: str, parent: ReportsTo | StaffRoot = STAFF_ROOT,
     def remote_write(command: list[str]) -> StaffRow:
         start = producer_start
         test_producer = kind == "test_producer" or (expected_owner is not None and expected_owner.kind == "test_producer")
-        # The authority selects the kind. Collect the local proof for a possible new test row.
-        if (test_producer or kind == "producer" and is_test_role(name)) and runtime_id and start == "probe":
-            start = _producer_start(runtime_id)
+        if base_kind(kind) == "producer" and runtime_id and start == "probe":
+            if kind == "producer":
+                existing = None
+                with suppress(StaffAbsent):
+                    existing = _admission_member(authority_snapshot().all_rows, kind, name, parent)
+                test_producer = (existing.kind if existing is not None else admission_kind(kind, name)) == "test_producer"
+            if test_producer:
+                start = _producer_start(runtime_id)
         proof = start.encode() if isinstance(start, NativeOwnerStart) else ""
         send_proof = base_kind(kind) == "producer" and (test_producer or isinstance(start, NativeOwnerStart))
         return _remote_handoff([*command, *([f"--producer-start={proof}"] if send_proof else []),
@@ -6734,7 +6748,8 @@ def remove_showrunner_for_retirement(showrunner: StaffRow, workers: Sequence[Sta
         raise StaffRefused("invalid showrunner retirement receipt")
     if isinstance(showrunner.doc, DocUnfilled):
         raise StaffRefused(f"{showrunner.name}: the showrunner's session machine is unknown")
-    receipt = ShowrunnerRetirementReceipt(token, showrunner.doc.machine)
+    test_names = showrunner.current_and_former_names if showrunner.kind == "test_showrunner" else ()
+    receipt = ShowrunnerRetirementReceipt(token, showrunner.doc.machine, test_names)
     if not is_owner():
         _ = _remote(["retirement-cleanup", showrunner.id, "remove-showrunner", token], input_text=json.dumps({
             "showrunner": showrunner.to_json(), "workers": [worker.to_json() for worker in workers],

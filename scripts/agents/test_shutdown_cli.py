@@ -1012,6 +1012,41 @@ class RetiredTestStateTests(StaffTestCase):
                          name="i1716-absent-producer")
         self.check_cleanup(member, ["prune-test-state"], keep_profile=True)
 
+    def test_prune_uses_test_showrunner_retirement_receipts_and_keeps_live_namesakes(self) -> None:
+        registry = self.root / "models.conf"
+        profile = "claude:opus:high"
+        removed = fixture_member("test_showrunner", name="retired-showrunner",
+                                 doc=staff.LiveDoc("natedev", self.root / "retired.md"))
+        shared = fixture_member("test_showrunner", name="shared-showrunner",
+                                doc=staff.LiveDoc("natedev", self.root / "shared.md"))
+        enrolled = fixture_member("test_showrunner", name="enrolled-showrunner")
+        unit = fixture_member("test_unit", name="enrolled-unit", parent=enrolled.id)
+        absent_unit = fixture_runtime_id("absent-test-unit")
+        preserved = (f"showrunner.{shared.name}", f"unit.%00/{unit.id}", f"unit.%00{enrolled.id}/prospective")
+        stale = (f"showrunner.{removed.name}", f"unit.%00/{absent_unit}", f"unit.%00{removed.id}/prospective")
+        _ = registry.write_text("[roles]\n" + "".join(f"{key}={profile}\n" for key in (*preserved, *stale)))
+        groups = self.root / "groups.json"
+        _ = groups.write_text("{}")
+        with (mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"}),
+              mock.patch.object(role_map, "groups_file", return_value=groups),
+              mock.patch.object(role_map, "is_role_map_host", return_value=True),
+              mock.patch.object(shutdown, "release_retirement_groups", return_value=True),
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
+            for row in (removed, shared):
+                token = "a" * 32
+                original = staff.authority_snapshot()
+                staff.remove_showrunner_for_retirement(row, (), token)
+                members = shutdown.ShowrunnerCleanupMembers(row, token, ())
+                with (mock.patch.object(models_registry, "remove_retired_test_models", side_effect=OSError("registry unavailable")),
+                      self.assertRaisesRegex(staff.StaffRefused, "Run agents prune-test-state")):
+                    _ = shutdown.finish_showrunner_retirement(shutdown.CompletedShowrunnerCleanup(members), original)
+            live = fixture_member("showrunner", name=shared.name)
+            self.assertEqual(shutdown.main(["prune-test-state"]), 0, errors.getvalue())
+            self.assertEqual(shutdown.main(["prune-test-state"]), 0, errors.getvalue())
+        self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"],
+                         dict.fromkeys(preserved, profile))
+        self.assertEqual(staff.authority_snapshot().by_id(live.id), live)
+
     def test_prune_removes_only_worker_rows_with_test_pin_evidence(self) -> None:
         _ = fixture_member("producer", name="live-producer")
         test_id = staff.native_id(fixture_runtime_id("retired-test-worker"))
@@ -5878,7 +5913,7 @@ print(json.dumps(profiles))
         live_parent = fixture_member("showrunner", name="control-parent")
         live = fixture_member("unit", name="control-live", parent=live_parent.id)
         test = fixture_member("test_unit", name="gate-test-source", parent=runner.id)
-        live_target, test_target = self.prefix + "from-live", self.prefix + "from-test"
+        live_target, test_target = self.prefix + "from-live", "renamed-test-member"
         _ = write_registry(self.registry, {"roles": {
             f"unit.{live.name}.model": "claude:haiku:high", f"unit.{test.name}.model": "claude:opus:high",
         }})
@@ -5976,7 +6011,7 @@ print(json.dumps(profiles))
         document, log = checkout / "plan.md", checkout / "existing.log"
         write_text_atomic(document, "# Test plan\n")
         write_text_atomic(log, "Keep the log entry.\n")
-        old, new = "test-log-source", self.prefix + "log-target"
+        old, new = "test-log-source", "test-log-target"
         owner = fixture_member("test_showrunner", name=old, doc=staff.LiveDoc("natedev", document),
                                showrunner_log=staff.ShowrunnerLog(Path(log.name)))
         owner = staff.publish_owner(owner, owner.current_session, "claude", "natedev",

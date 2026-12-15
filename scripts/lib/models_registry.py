@@ -617,6 +617,10 @@ def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
         retired = () if members is None else tuple(
             row for row in members if is_test_kind(row.kind) and row.id not in enrolled_ids)
         retired_names = {(base_kind(row.kind), name) for row in retired for name in row.current_and_former_names}
+        if members is None:
+            retired_names.update(("showrunner", name) for identity, receipt in record.retirement_cleanup.items()
+                                 if identity not in enrolled_ids and isinstance(receipt, staff.ShowrunnerRetirementReceipt)
+                                 for name in receipt.test_names)
         retired_unit_keys = {_test_unit_profile_key(row.id) for row in retired if row.kind == "test_unit"}
         retired_unit_keys.update(_test_unit_prospective_key(row.parent.id, name) for row in retired
                                  if row.kind == "test_unit" and isinstance(row.parent, staff.ReportsTo)
@@ -632,7 +636,14 @@ def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
                 continue
             name = address.components[-1]
             if address.role == "unit" and address.components[0].startswith(TEST_UNIT_PROFILE_SCOPE):
-                if address.encoded() in retired_unit_keys and _named_profile_member(address, record) is None:
+                if len(address.components) != 2:
+                    continue
+                if members is None:
+                    scope = address.components[0].removeprefix(TEST_UNIT_PROFILE_SCOPE)
+                    remove_scoped = staff.StaffId(scope or name) not in enrolled_ids
+                else:
+                    remove_scoped = address.encoded() in retired_unit_keys and _named_profile_member(address, record) is None
+                if remove_scoped:
                     stale[location] = row.value
             elif address.role == "worker":
                 if staff.StaffId(name) in worker_ids:

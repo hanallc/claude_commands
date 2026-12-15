@@ -2341,26 +2341,32 @@ class StaffTests(StaffCommandTestCase):
         self.assertEqual(admitted, replace(row, current_session=staff.native_id(successor),
                                           worktree=location, doc=document))
         self.assertEqual(self.ssh_commands(), [
+            ["show", "--snapshot", "--gzip", "--json"],
             ["ensure", "producer", f"--name={row.name}", f"--runtime-id={successor}",
              "--worktree", "mac", str(location.path), "present", "--doc", "mac", str(document.path), "live", "--json"],
         ])
 
-    def test_generic_mac_producer_admission_sends_local_proof_for_the_test_row(self) -> None:
+    def test_generic_mac_producer_admission_probes_only_for_the_test_kind(self) -> None:
         live = staff.rename(fixture_member("producer", name="fixture-live").id, "i1716-fixture-live")
-        for name, kind in (("i1716-fixture-new", "test_producer"), (live.name, "producer")):
+        test = fixture_member("test_producer", name="unprefixed-test-producer")
+        for name, kind in (("i1716-fixture-new", "test_producer"), (test.name, "test_producer"), (live.name, "producer")):
             with self.subTest(kind=kind):
                 runtime = staff.native_id(fixture_runtime_id(name))
-                with self.machine("mac"), mock.patch.dict(os.environ, {"CODEX_THREAD_ID": runtime}):
+                with (self.machine("mac"), mock.patch.dict(os.environ, {"CODEX_THREAD_ID": runtime}),
+                      mock.patch.object(staff, "_producer_start", wraps=staff._producer_start) as probe):
                     admitted = staff.ensure("producer", name=name, runtime_id=runtime)
                 self.assertEqual((admitted.kind, admitted.current_session), (kind, runtime))
                 if kind == "test_producer":
+                    probe.assert_called_once_with(runtime)
                     [receipt] = admitted.owner_receipts
                     self.assertEqual((receipt.native_session, receipt.family, receipt.host), (runtime, "codex", "mac"))
                 else:
+                    probe.assert_not_called()
                     self.assertEqual(admitted.id, live.id)
                     self.assertEqual(admitted.owner_receipts, ())
-        for command in self.ssh_commands():
-            self.assertEqual(command[:2], ["ensure", "producer"])
+        commands = self.ssh_commands()
+        self.assertEqual([command[:2] for command in commands], [["show", "--snapshot"], ["ensure", "producer"]] * 3)
+        self.assertFalse(any(argument.startswith("--producer-start=") for argument in commands[-1]))
 
     def test_peer_admission_sends_the_recovery_flag_only_with_the_source_owner(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-1"
