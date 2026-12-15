@@ -458,6 +458,7 @@ class RelayTranscriptReceipt(TypedDict):
 class RelayTranscriptCursor(TypedDict):
     file: str
     offset: int
+    done: NotRequired[Literal[True]]
 
 
 class NoRelayTranscriptReceipt(Enum):
@@ -2688,23 +2689,36 @@ def scan_fallback_transcripts(receipt: RelayTranscriptReceipt, offsets: dict[str
         try:
             operation_deadline.check()
             path = transcripts.transcript_source(source)
-            file = file_lock.device_key(path)
+            compressed = path.suffix == ".zst"
+            if compressed:
+                status = path.stat()
+                file = f"{status.st_dev}:{status.st_ino}:{status.st_size}:{status.st_mtime_ns}"
+            else:
+                file = file_lock.device_key(path)
+            address = str(source)
+            cursor = offsets.get(address)
+            if cursor is not None and cursor["file"] != file:
+                cursor = None
+            if compressed and cursor is not None and cursor.get("done"):
+                continue
             timeout = operation_deadline.remaining()
             with transcripts.open_transcript(path, decode_timeout=None if timeout == math.inf else timeout) as stream:
-                cursor = offsets.get(str(source))
                 size = os.fstat(stream.fileno()).st_size
-                offset = cursor["offset"] if cursor is not None and cursor["file"] == file else 0
+                offset = cursor["offset"] if cursor is not None else 0
                 offset = offset if 0 <= offset <= size else 0
 
                 def checkpoint(position: int) -> None:
-                    offsets[str(source)] = RelayTranscriptCursor(file=file, offset=position)
-                    operation_deadline.check()
+                    offsets[address] = RelayTranscriptCursor(file=file, offset=position)
+                    if not compressed or position < size:
+                        operation_deadline.check()
 
                 for record in worker_admission.transcript_stream_records(stream, offset=offset, checkpoint=checkpoint):
                     if isinstance(record, dict):
                         entry = worker_admission.transcript_entry(record, set(), include_meta_user=True)
                         if entry.startswith("user:\n") and receipt["text"] in entry.splitlines():
                             return True
+            if compressed:
+                offsets[address] = RelayTranscriptCursor(file=file, offset=size, done=True)
         except TimeoutError:
             break
         except (OSError, ValueError, subprocess.SubprocessError):
@@ -9262,7 +9276,10 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
                         remove_undeliverable_director_queue(session, owner, batch.receipt, relay_limit_reached=True)
                         review_hold.settle_producer_batch(key, batch, now().timestamp(),
                             review_hold.BatchSettlement.UNDELIVERABLE, schedule=schedule)
-                        return DirectorLimitUndeliverable("failed", report if new_archive else "the archived group is settled")
+                        if not isinstance(blocked, DirectorLimitUndeliverable):
+                            blocked = DirectorLimitUndeliverable(
+                                "failed", report if new_archive else "the archived group is settled")
+                        continue
                     if notice_complete:
                         review_hold.settle_producer_batch(key, batch, now().timestamp(),
                             review_hold.BatchSettlement.UNDELIVERABLE, schedule=schedule)

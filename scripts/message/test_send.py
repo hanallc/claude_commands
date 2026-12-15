@@ -6553,6 +6553,29 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertIn("Next report.", delivered.text)
         self.assertFalse(review_hold.has_producer_batch(key))
 
+    def test_newer_group_timer_sends_after_archiving_the_older_group(self) -> None:
+        at = self.director_batch()
+        key, batch, _ = self.pending_director_group(at, owner_alive=True, ready=True)
+        due = at + timedelta(minutes=15)
+        with send.key_states() as states:
+            send.pending_deliveries(states[batch.receipt])["session:recipient"]["limit_seconds"] = 15 * 60
+        result = self.send_director("Newer report due at the old relay limit.")
+        self.assertEqual(result.outcome, "kept")
+        timer, = (callback for callback in FakeProducerTimers(self.root).active_callbacks()
+                  if any(arg.startswith("--on-calendar=") for arg in callback.arguments))
+
+        with (mock.patch.object(send, "now", return_value=due),
+              redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO())):
+            self.assertEqual(send.main(timer.callback), send.EXIT["failed"])
+            self.assertIn(f"Group {batch.id} is undeliverable.", output.getvalue())
+            self.assertEqual(send.main(timer.callback), send.EXIT["skipped"])
+        archive = key.state_path.with_suffix(".undeliverable") / send.file_name(batch.receipt)
+        self.assertTrue(archive.is_file())
+        notice, delivered = self.relayed
+        self.assertIn("Your grouped message is undeliverable.", notice.text)
+        self.assertIn("Newer report due at the old relay limit.", delivered.text)
+        self.assertFalse(review_hold.has_producer_batch(key))
+
     def test_director_group_settles_when_the_message_log_is_unwritable(self) -> None:
         error = PermissionError(errno.EACCES, "Permission denied", str(send.STATE / "log.jsonl"))
         append = mock.Mock(side_effect=error)
@@ -6932,6 +6955,65 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertIn(first, group.text)
         self.assertNotIn(fallback, group.text)
         self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "skipped")
+        self.assertFalse(review_hold.has_producer_batch(key))
+
+    def test_director_fallback_skips_finished_compressed_transcripts_on_retry(self) -> None:
+        at = self.director_batch()
+        fallback = "Report already sent by fallback."
+        self.assertEqual(self.send_director("Report waiting in the group.").outcome, "kept")
+        self.assertEqual(self.send_director(fallback).outcome, "kept")
+        key = review_hold.BatchRecipientKey.director("recipient")
+        batch = review_hold.reserve_producer_batch(key, at.timestamp(), force=True)
+        assert isinstance(batch, review_hold.ReservedMessageBatch)
+        saved, = (message for message in batch.messages if message.text == fallback)
+        receipt_key = send.director_fallback_receipt(saved)
+        entry = "0123456789abcdef0123456789abcdef"
+        receipt = f"Batch receipt: {entry}"
+        owner = process_start.process_start(os.getpid())
+        assert isinstance(owner, process_start.Started)
+        with send.key_states() as states:
+            states[receipt_key] = {"last": {}, "pending": {"session:recipient": {
+                "started": at.isoformat(), "limit_seconds": 40, "once_per_key": True,
+                "postmaster": {"stage": "relay-unconfirmed", "entry_id": entry,
+                               "owner_pid": os.getpid(), "owner_start": owner.start,
+                               "transcript_receipt": {"session": "recipient", "text": receipt}},
+            }}}
+        first = self.root / "first.jsonl.zst"
+        second = self.root / "second.jsonl.zst"
+        _ = first.write_bytes(b"first")
+        _ = second.write_bytes(b"second")
+        decoded: list[bytes] = []
+        elapsed = 0.0
+        monotonic = time.monotonic
+
+        def decode(source: Path | BinaryIO, output: BinaryIO, *, timeout: float | None = None) -> None:
+            nonlocal elapsed
+            name = source.read_bytes() if isinstance(source, Path) else source.read()
+            decoded.append(name)
+            seconds = 25 if name == b"first" else 20
+            assert timeout is not None
+            if timeout < seconds:
+                elapsed += timeout
+                raise subprocess.TimeoutExpired("zstd", timeout)
+            elapsed += seconds
+            text = "Earlier message." if name == b"first" else receipt
+            record = {"type": "user", "message": {"role": "user", "content": text}}
+            _ = output.write((json.dumps(record) + "\n").encode())
+
+        with (mock.patch.object(send, "delivery_timeout", return_value=40),
+              mock.patch.object(time, "monotonic", side_effect=lambda: monotonic() + elapsed),
+              mock.patch.object(sessions, "transcript_locations", return_value=[first, second]),
+              mock.patch.object(transcripts, "decompress_transcript", side_effect=decode)):
+            first_try = send.release_director_batch("recipient", force=True)
+            self.assertEqual(first_try.outcome, "pending", first_try.detail)
+            self.assertEqual(decoded, [b"first", b"second"])
+            self.assertEqual(self.relayed, [])
+            second_try = send.release_director_batch("recipient", force=True)
+            self.assertEqual(second_try.outcome, "sent", second_try.detail)
+        self.assertEqual(decoded, [b"first", b"second", b"second"])
+        delivered, = self.relayed
+        self.assertIn("Report waiting in the group.", delivered.text)
+        self.assertNotIn(fallback, delivered.text)
         self.assertFalse(review_hold.has_producer_batch(key))
 
     def test_director_group_releases_after_the_fallback_stops_before_publication(self) -> None:
