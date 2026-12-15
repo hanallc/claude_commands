@@ -1429,9 +1429,14 @@ def run_gate_controller(command: Sequence[str], unit: str, folder: Path, stop_ti
     def start(controller: process_stop.GateController) -> int:
         registration = [f'--setenv={process_stop.GATE_CONTROLLER_ENV}={controller.record}',
                         f'--description={controller.description}']
+        if '--paired-worker' in command:
+            return service([*command[:2], *registration, *command[2:]])
+        log = controller.log_path
+        output = [f'--property=StandardOutput=append:{log}', f'--property=StandardError=append:{log}']
+        launch = [*command[:2], *registration, *output, *(part for part in command[2:] if part != '--pipe')]
         if resume_after_wait and service is run_user_service and '--wait' in command:
-            return wait_in_shell(controller, [*command[:2], *registration, *command[2:]], dispatch)
-        return service([*command[:2], *registration, *command[2:]])
+            return wait_in_shell(controller, launch, dispatch)
+        return service(launch)
 
     return process_stop.GateController.submit(unit, stop_timeout, folder, start, registration=registration())
 
@@ -1450,10 +1455,9 @@ def wait_in_shell(controller: process_stop.GateController, command: Sequence[str
     the claim and the journal still name a live holder. The held lock descriptors stay open. At the end,
     wait.sh runs this gate command again, and run_cloud_request finishes the submission from its saved files.
     """
-    log = controller.record.with_suffix('.log')
-    output = [f'--property=StandardOutput=append:{log}', f'--property=StandardError=append:{log}']
-    launch = ['--no-block' if part == '--wait' else part for part in command[2:] if part != '--pipe']
-    status = run_user_service([*command[:2], *output, *launch])
+    log = controller.log_path
+    launch = ['--no-block' if part == '--wait' else part for part in command]
+    status = run_user_service(launch)
     if status:
         return status
     environment = {**os.environ, 'XDG_RUNTIME_DIR': process_stop.user_systemd_environment()['XDG_RUNTIME_DIR'],
