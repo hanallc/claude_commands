@@ -551,13 +551,13 @@ def source_mismatch(assignment: placement.PlacementAssignment, source: Path) -> 
 
     A mismatch gives both keys and the read result, so the refusal saves them; a match gives None.
     """
-    key = treekey.tree_key(str(source))
-    if key is not None and assignment.source_key == execution_identity.SourceKeyKnown(key):
+    key = treekey.tree_key_read(str(source))
+    if isinstance(key, str) and assignment.source_key == execution_identity.SourceKeyKnown(key):
         return None
     placed = assignment.source_key
     placed_text = (f'placement key {placed.key}' if isinstance(placed, execution_identity.SourceKeyKnown)
                    else f'placement key unavailable ({placed.reason})')
-    read_text = f'checkout key {key}' if key is not None else 'checkout key read failed'
+    read_text = f'checkout key {key}' if isinstance(key, str) else f'checkout key read failed: {key.reason}'
     return f'{placed_text}, {read_text}'
 
 

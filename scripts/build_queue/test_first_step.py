@@ -981,10 +981,11 @@ class FirstStepTests(unittest.TestCase):
         placed = assignment(execution_identity.SourceKeyKnown("placed"))
         for read, expected in (("placed", None),
                                ("changed", "placement key placed, checkout key changed"),
-                               (None, "placement key placed, checkout key read failed")):
-            with self.subTest(read=read), mock.patch.object(treekey, "tree_key", return_value=read):
+                               (treekey.KeyUnread("git status exit 128: fatal: bad object HEAD"),
+                                "placement key placed, checkout key read failed: git status exit 128: fatal: bad object HEAD")):
+            with self.subTest(read=read), mock.patch.object(treekey, "tree_key_read", return_value=read):
                 self.assertEqual(first_step.source_mismatch(placed, Path("/fixture")), expected)
-        with mock.patch.object(treekey, "tree_key", return_value="placed"):
+        with mock.patch.object(treekey, "tree_key_read", return_value="placed"):
             self.assertEqual(first_step.source_mismatch(
                 assignment(execution_identity.SourceKeyUnavailable("git failed")), Path("/fixture")),
                 "placement key unavailable (git failed), checkout key placed")

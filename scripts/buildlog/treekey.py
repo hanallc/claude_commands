@@ -18,7 +18,7 @@ with the flag (git 2.54, 2026-10-02), and plumbing diff-index lists a
 stat-dirty file as changed, so the key would move whenever another session's
 git refreshed the index. No git objects are written either. Both git calls
 run at once; any failure (not a repository, an unborn HEAD, a timeout) gives
-None.
+None, and tree_key_read gives the reason.
 
 A checkout that is not trusted can name programs in its git config: an
 fsmonitor hook, or a clean filter that git status runs on a changed file.
@@ -35,6 +35,7 @@ import hashlib
 import os
 import subprocess
 import time
+from dataclasses import dataclass
 
 GIT_TIMEOUT_S = 10
 
@@ -49,7 +50,7 @@ def git(directory: str, *args: str, environment: Mapping[str, str] | None = None
         ["git", "--no-optional-locks", "-C", directory, *args],
         stdin=stdin,
         stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
         env=environment,
     )
 
@@ -79,32 +80,56 @@ def no_program_git_environment(directory: str) -> dict[str, str] | None:
     return no_program_environment(directory, {**os.environ, **NO_FETCH_ENVIRONMENT})
 
 
-def finish(processes: list[subprocess.Popen[bytes]], *, missing_ok: bool = False,
-           stdin_bytes: bytes = b"") -> list[bytes] | None:
-    """Each process's stdout, or None when any fails or the shared deadline passes.
+@dataclass(frozen=True)
+class KeyUnread:
+    """Why the tree key could not be read: the git call and its last error line, the deadline, or the OSError."""
+
+    reason: str
+
+
+def _git_words(process: subprocess.Popen[bytes]) -> str:
+    """The git subcommand of the process, as "git status"."""
+    words = [str(word) for word in process.args] if isinstance(process.args, list) else [str(process.args)]
+    return " ".join(words[:1] + words[4:5])
+
+
+def finished(processes: list[subprocess.Popen[bytes]], *, missing_ok: bool = False,
+             stdin_bytes: bytes = b"") -> list[bytes] | KeyUnread:
+    """Each process's stdout, or the reason when any fails or the shared deadline passes.
 
     With missing_ok, exit 1 is no failure: git config and git check-ignore give it when they find no name.
     A process started with a stdin pipe gets stdin_bytes.
     """
     deadline = time.monotonic() + GIT_TIMEOUT_S
     outputs: list[bytes] = []
+    waited = ""
     try:
         for process in processes:
-            stdout, _ = process.communicate(stdin_bytes or None, timeout=max(0.0, deadline - time.monotonic()))
+            waited = _git_words(process)
+            stdout, stderr = process.communicate(stdin_bytes or None, timeout=max(0.0, deadline - time.monotonic()))
             if process.returncode not in ((0, 1) if missing_ok else (0,)):
-                return None
+                lines = (stderr or b"").decode(errors="replace").strip().splitlines()
+                last = f": {lines[-1]}" if lines else ""
+                return KeyUnread(f"{waited} exit {process.returncode}{last}")
             outputs.append(stdout)
     except subprocess.TimeoutExpired:
-        return None
+        return KeyUnread(f"{waited} passed the {GIT_TIMEOUT_S} s deadline")
     finally:
         for process in processes:
             if process.poll() is None:
                 process.kill()
                 _ = process.wait()
-            for pipe in (process.stdin, process.stdout):
+            for pipe in (process.stdin, process.stdout, process.stderr):
                 if pipe is not None:
                     pipe.close()
     return outputs
+
+
+def finish(processes: list[subprocess.Popen[bytes]], *, missing_ok: bool = False,
+           stdin_bytes: bytes = b"") -> list[bytes] | None:
+    """Each process's stdout, or None when any fails or the shared deadline passes."""
+    outputs = finished(processes, missing_ok=missing_ok, stdin_bytes=stdin_bytes)
+    return None if isinstance(outputs, KeyUnread) else outputs
 
 
 def ignored_paths(directory: str, paths: Sequence[str]) -> set[str] | None:
@@ -137,13 +162,19 @@ def committed_tree_key(tree_id: bytes) -> str:
 
 def tree_key(directory: str, *, checkout_programs: bool = True) -> str | None:
     """The key of the worktree; with checkout_programs=False, git runs no program that the checkout names."""
+    read = tree_key_read(directory, checkout_programs=checkout_programs)
+    return None if isinstance(read, KeyUnread) else read
+
+
+def tree_key_read(directory: str, *, checkout_programs: bool = True) -> str | KeyUnread:
+    """The key of the worktree, or why git or a file read failed (List 2903)."""
     submodules: list[str] = []
     environment = None
     try:
         if not checkout_programs:
             environment = no_program_git_environment(directory)
             if environment is None:
-                return None
+                return KeyUnread("git config of the checkout failed")
             submodules = ["--ignore-submodules=dirty"]
         processes = [
             git(directory, "rev-parse", "--show-toplevel", "HEAD^{tree}", environment=environment),
@@ -152,25 +183,25 @@ def tree_key(directory: str, *, checkout_programs: bool = True) -> str | None:
             git(directory, "status", "--porcelain", "-z", "--untracked-files=all", "--no-renames", *submodules,
                 environment=environment),
         ]
-    except OSError:
-        return None
-    outputs = finish(processes)
-    if outputs is None:
-        return None
+    except OSError as error:
+        return KeyUnread(f"git did not start: {error.strerror}")
+    outputs = finished(processes)
+    if isinstance(outputs, KeyUnread):
+        return outputs
     heads, status = outputs
     lines = heads.splitlines()
     if len(lines) != 2:
-        return None
+        return KeyUnread(f"git rev-parse gave {len(lines)} lines, not 2")
     top, tree = lines
     if not status:
         return committed_tree_key(tree)
     key = hashlib.sha256(tree + b"\n")
     # Each entry is "XY PATH"; a path both staged and untracked (git rm --cached) comes twice.
-    try:
-        for path in sorted({entry[3:] for entry in status.split(b"\0") if len(entry) > 3}):
+    for path in sorted({entry[3:] for entry in status.split(b"\0") if len(entry) > 3}):
+        try:
             key.update(path + b"\0" + content(os.path.join(top, path)))
-    except OSError:
-        return None
+        except OSError as error:
+            return KeyUnread(f"{os.fsdecode(path)}: {error.strerror}")
     return key.hexdigest()
 
 

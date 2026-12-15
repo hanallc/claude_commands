@@ -77,6 +77,22 @@ class TreeKeyTests(unittest.TestCase):
         self.assertEqual(key(self.clone), self.clean)
         self.assertEqual(key(self.repo / "src"), self.clean)
 
+    def test_a_failed_read_names_the_git_call_and_its_last_error_line(self) -> None:
+        # List 2903: a refusal that says only "read failed" cannot prove why git failed.
+        outside = self.base / "outside"
+        outside.mkdir()
+        read = treekey.tree_key_read(str(outside))
+        self.assertIsInstance(read, treekey.KeyUnread)
+        assert isinstance(read, treekey.KeyUnread)
+        # The last line of git's error text follows the exit status.
+        self.assertRegex(read.reason, r"^git rev-parse exit 128: \S")
+        self.assertIsNone(treekey.tree_key(str(outside)))
+
+    def test_a_read_past_the_deadline_names_the_git_call(self) -> None:
+        with patch.object(treekey, "GIT_TIMEOUT_S", 0):
+            read = treekey.tree_key_read(str(self.repo))
+        self.assertEqual(read, treekey.KeyUnread("git rev-parse passed the 0 s deadline"))
+
     def test_modified_file(self) -> None:
         source = self.repo / "src" / "lib.rs"
         _ = source.write_text("pub fn two() {}\n")
