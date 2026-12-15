@@ -508,9 +508,9 @@ def mark_delivered_seen(root: Path, shown: frozenset[str]) -> None:
 
 
 def delivered_seen(root: Path) -> frozenset[str]:
-    """Read the saved Delivered keys. The first read saves the current deliveries as seen."""
+    """Save the first delivery baseline after a complete List scan."""
     def current() -> frozenset[str]:
-        scanned = the_list.display_list_records(include_closed=False)
+        scanned = the_list.scan_list_records()
         return _delivered_item_keys(ListRecord(row.keeper, row.item) for row in scanned)
 
     return console.seen_items(root, DELIVERED_NEWS_SCOPE, current, recover_invalid=True)

@@ -7552,10 +7552,12 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 sources.clear()
                 errors = io.StringIO()
                 with redirect_stderr(errors):
-                    self.assertEqual(the_list.records(MORTY.id, sources=sources), [item])
+                    self.assertEqual(the_list.records(MORTY.id, sources=sources, tolerate_read_errors=True), [item])
                 self.assertEqual(set(sources), {path.parent, path, path.parent / "L1.md"})
                 self.assertEqual(len(errors.getvalue().splitlines()), 1)
                 self.assertIn(str(path), errors.getvalue())
+                with self.assertRaisesRegex(the_list.ListError, "L2"):
+                    _ = the_list.records(MORTY.id)
                 with self.assertRaises(the_list.ListError):
                     _ = the_list.load(MORTY.id, "L2")
                 self.assertEqual(self.add().number, next_number)
