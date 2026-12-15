@@ -240,7 +240,7 @@ TASK_REREAD_SECONDS = 0.01
 DESCRIPTOR_READS = 3
 
 
-class DeletedEntry(TypedDict):
+class ReviewEntry(TypedDict):
     path: str
     gib: float
     last_change: str
@@ -255,8 +255,8 @@ class FailedEntry(TypedDict):
 class RunRecord(TypedDict):
     at: str
     dry_run: bool
-    freed_gib: float
-    deleted: list[DeletedEntry]
+    review_gib: float
+    review: list[ReviewEntry]
     failed: list[FailedEntry]
     kept: dict[str, int]
     kept_paths: dict[str, list[str]]
@@ -399,11 +399,10 @@ class Roots:
 
 @dataclass
 class Sweep:
-    deleted: list[DeletedEntry] = field(default_factory=list)
+    review: list[ReviewEntry] = field(default_factory=list)
     failed: list[FailedEntry] = field(default_factory=list)
     kept: dict[str, list[str]] = field(default_factory=dict)
-    freed: int = 0
-    dataclass_code_removed: int = 0
+    review_bytes: int = 0
 
     def keep(self, path: str, reason: str) -> None:
         self.kept.setdefault(reason, []).append(path)
@@ -1878,8 +1877,8 @@ def sweep(dry_run: bool, roots: Roots, now: float, proc: str = PROC_DIR, *,
         except OSError as error:
             result.failed.append(FailedEntry(path=entry.path, error=str(error)))
             continue
-        result.freed += entry.size
-        result.deleted.append(DeletedEntry(path=entry.path, gib=round(entry.size / GIB, 3),
+        result.review_bytes += entry.size
+        result.review.append(ReviewEntry(path=entry.path, gib=round(entry.size / GIB, 3),
                                            last_change=when(entry.newest), reason=entry.reason))
     return result
 
@@ -2103,8 +2102,8 @@ def record(result: Sweep, dry_run: bool, now: float, *,
     return RunRecord(
         at=datetime.fromtimestamp(now, user_zone()).isoformat(timespec="seconds"),
         dry_run=dry_run,
-        freed_gib=round(result.freed / GIB, 3),
-        deleted=result.deleted,
+        review_gib=round(result.review_bytes / GIB, 3),
+        review=result.review,
         failed=result.failed,
         kept={reason: len(paths) for reason, paths in sorted(result.kept.items())},
         kept_paths={reason: sorted(paths)[:sample] for reason, paths in sorted(result.kept.items())
@@ -2161,10 +2160,10 @@ def logged_at(line: str) -> float:
         return 0.0
 
 
-def summary(result: Sweep, dry_run: bool) -> str:
-    verb = "review" if dry_run else "deleted"
+def summary(result: Sweep) -> str:
+    """The sweep removes nothing. It lists entries for review."""
     kept = "; ".join(f"{reason} {len(paths)}" for reason, paths in sorted(result.kept.items()))
-    return (f"tmp sweep: {verb} {len(result.deleted)} entries ({result.freed / GIB:.1f} GiB),"
+    return (f"tmp sweep: review {len(result.review)} entries ({result.review_bytes / GIB:.1f} GiB),"
             + f" kept {sum(len(paths) for paths in result.kept.values())}: {kept or 'none'}")
 
 
@@ -2229,8 +2228,8 @@ def remove_expired_nextest_logs(root: Path, now: float, dry_run: bool, result: S
                 result.failed.append(FailedEntry(path=path, error=str(error)))
                 continue
             size = info.st_blocks * 512
-            result.freed += size
-            result.deleted.append(DeletedEntry(path=path, gib=round(size / GIB, 3),
+            result.review_bytes += size
+            result.review.append(ReviewEntry(path=path, gib=round(size / GIB, 3),
                 last_change=when(info.st_mtime), reason="expired Mac nextest log"))
     except (OSError, conf.Unusable) as error:
         result.failed.append(FailedEntry(path=str(root), error=str(error)))
@@ -2266,11 +2265,11 @@ def run(dry_run: bool, now: float | None = None, roots: Roots | None = None, pro
             print(f"removal list: {listing}")
         except OSError as error:
             result.failed.append(FailedEntry(path="removal list", error=str(error)))
-    for entry in result.deleted:
+    for entry in result.review:
         print(f"tmp sweep: review {entry['path']} ({entry['gib']:.1f} GiB), last changed {entry['last_change']}")
     for failure in result.failed:
         print(f"tmp sweep: could not assess {failure['path']}: {failure['error']}", file=sys.stderr)
-    print(summary(result, True))
+    print(summary(result))
     return int(bool(result.failed))
 
 
