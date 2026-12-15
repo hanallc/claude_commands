@@ -816,6 +816,8 @@ A live waiter retains control of retries and alerts.
 A deferred replay keeps a saved push failure.
 `finish` uses the retry count in `detached_runs.conf` and requests another attempt if necessary.
 The waiter uses `result_push_retry_seconds` between attempts.
+A delivered result can wait only on the next worker reply. If that worker has no open pane, `finish` ends the waiter and keeps `completion_pending`.
+The next worker turn end or a reap then completes the pass. A stopped worker takes no turn, so a retry loop cannot end.
 `finish` sends again only when the previous attempt sent nothing.
 If a pane or relay does not confirm delivery, `finish` checks for a receipt.
 After the last retry, `finish` sends the delivery state to the director.
