@@ -322,7 +322,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
         drop.assert_not_called()
 
     def test_live_production_profile_and_drop_refusals_give_retry_commands(self) -> None:
-        name = "i1716-live-unit"
+        name = "i1716-live-fixture"
         launch_args = ["--production", self.production_name, name, "--standby", "--profile=claude:opus:high"]
         drop_args = ["--production", self.production_name, name, "--drop-launch-intent"]
         launch = invoke_cli(add_unit, lambda: add_unit.main(launch_args), launch_args, self.env, self.checkout,
