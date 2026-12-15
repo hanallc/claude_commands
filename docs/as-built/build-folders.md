@@ -11,6 +11,11 @@ The output follows the existing sweep rule for expired output.
 Verify sets both the target directory and Cargo's intermediate build directory to paths under the configured build root.
 If it cannot prepare the output, it prints the checkout and reason on stderr and exits 2.
 
+AWS uses `<build root>/claude/.aws` for large image work and GPU trial inputs.
+The `cpu-gate-image` tool folder lasts for the upload scope.
+Each `trial-<id>` target folder lasts until the trial removes its inputs.
+The shared `closure-cache` target folder follows the existing unused-folder sweep rule.
+
 ## Paths and names
 
 The build root is `/build` on natedev and `~/build` on the Mac and the Hana AWS guest. The table uses `/build` for the build root.
