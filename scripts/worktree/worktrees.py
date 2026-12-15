@@ -2033,6 +2033,64 @@ def unit_rename_destination(folder: Path, old_unit: str, new_unit: str) -> Path 
     return _move_destination(rename.repo, new_unit, folder.name) if rename is not None else None
 
 
+def prune_retired_test_unit_worktree(identity: staff.StaffId, location: staff.PresentWorktree) -> Kept | None:
+    """Remove the saved checkout, its output and the empty unit folders."""
+    from scripts.lib import removal_guard
+    from scripts.production import staff
+    from scripts.worktree import finished_worktrees
+
+    checkout = location.path
+    current_path = checkout
+    try:
+        if checkout.resolve() != checkout:
+            return Kept(checkout, "the worktree path contains a symbolic link")
+        layout = _worktree_path_names(checkout, copy_record.worktree_root())
+        source, output = (checkout.parent, build_folders.output_path(layout.repo, layout.unit, layout.short_name)
+                          ) if isinstance(layout, WorktreePathNames) else (checkout, None)
+        folders = (source, output.parent) if output is not None else (source,)
+        names = build_folders.publication_names(folders)
+        with build_folders.hold_publication_names(names, extend=True):
+            record = staff.authority_snapshot()
+            if record.completeness is staff.StaffCompleteness.INCOMPLETE:
+                return Kept(checkout, "the staff authority snapshot is incomplete")
+            if record.retired_test_unit_worktrees.get(identity) != location:
+                return None
+            if identity in record.retirement_cleanup:
+                return Kept(checkout, "unit retirement is incomplete")
+            for assigned in record.published_folders(location.machine):
+                if any(_paths_overlap(assigned.resolve(), folder.resolve()) for folder in folders):
+                    return Kept(checkout, f"staff still holds {assigned}")
+            if reason := build_folders.publication_removal_use(names):
+                return Kept(checkout, reason)
+            if os.path.lexists(checkout):
+                saved = checkout_record(checkout)
+                if saved is None or Path(saved.path) != checkout:
+                    return Kept(checkout, "the checkout has no matching worktree record")
+                if isinstance(saved.layout, RecordedWorktreeOutput) and checked_output(saved.layout) != output:
+                    return Kept(checkout, "the worktree record names a different build output")
+                if (kept := finished_worktrees.check_finish(checkout, saved)) is not None:
+                    return Kept(kept.path, kept.reason)
+                if (kept := finished_worktrees.remove_checkout(checkout, saved)) is not None:
+                    return kept
+                release_worktree_pair(checkout)
+                record_file(checkout).unlink(missing_ok=True)
+            if output is not None and os.path.lexists(output):
+                current_path = output
+                if reason := finished_worktrees.remove_output(output):
+                    return Kept(output, reason)
+            if source != checkout and os.path.lexists(source):
+                current_path = source
+                with build_folders.authorized_removal_parent(source) as parent:
+                    parent.recheck(source)
+                    os.rmdir(source.name, dir_fd=parent.directory)
+            if output is not None and os.path.lexists(output.parent):
+                current_path = output.parent
+                build_folders.prune_build_unit(build_folders.BuildUnitParent(current_path, current_path.name))
+    except (OSError, ValueError, Refused, staff.StaffRefused, removal_guard.Refused, subprocess.SubprocessError) as error:
+        return Kept(current_path, " ".join(str(error).splitlines()))
+    return None
+
+
 class MigrationInUse(Exception):
     """The migration must keep a source until its use ends."""
 

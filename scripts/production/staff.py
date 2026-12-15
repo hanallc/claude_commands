@@ -1373,6 +1373,7 @@ class StaffRecord(StaffDesignFields, total=False):
     inputs: list[str]
     retirement_cleanup: dict[StaffId, object]
     retired_test_model_keys: list[str]
+    retired_test_unit_worktrees: dict[StaffId, dict[str, str]]
     priority_request_proofs: dict[str, PriorityRequestOutcome]
     completeness: StaffCompleteness
     publication_receipts: dict[str, list[str]]
@@ -1392,6 +1393,8 @@ class StaffSnapshot:
     retirement_cleanup: Mapping[StaffId, RetirementCleanupReceipt] = field(
         default_factory=lambda: dict[StaffId, RetirementCleanupReceipt](), kw_only=True)
     retired_test_model_keys: frozenset[str] = field(default=frozenset(), kw_only=True)
+    retired_test_unit_worktrees: Mapping[StaffId, PresentWorktree] = field(
+        default_factory=dict[StaffId, PresentWorktree], kw_only=True)
 
     retired_producers: tuple[StaffRow, ...] = field(default=(), kw_only=True)
     priority_request_proofs: Mapping[PriorityRequestKey, PriorityRequestOutcome] = field(
@@ -1435,6 +1438,8 @@ class StaffSnapshot:
             fields["retirement_cleanup"] = _retirement_receipts_json(self.retirement_cleanup)
         if self.retired_test_model_keys:
             fields["retired_test_model_keys"] = sorted(self.retired_test_model_keys)
+        if self.retired_test_unit_worktrees:
+            fields["retired_test_unit_worktrees"] = _test_unit_worktrees_json(self.retired_test_unit_worktrees)
         if self.publication_receipts:
             fields["publication_receipts"] = _publication_receipts_json(self.publication_receipts)
         return json.dumps(fields, sort_keys=True)
@@ -2635,6 +2640,11 @@ def _snapshot_value(fields: dict[str, object]) -> StaffSnapshot:
     model_keys = fields.get("retired_test_model_keys", [])
     if not isinstance(model_keys, list) or any(not isinstance(key, str) for key in cast(list[object], model_keys)):
         raise StaffUnreadable("invalid retired test model keys")
+    raw_worktrees = fields.get("retired_test_unit_worktrees", {})
+    if not isinstance(raw_worktrees, dict):
+        raise StaffUnreadable("invalid retired test unit worktrees")
+    test_worktrees = dict(_read_test_unit_worktree(identity, value)
+                          for identity, value in cast(dict[str, object], raw_worktrees).items())
     proofs = fields.get("priority_request_proofs", {})
     if not isinstance(proofs, dict):
         raise StaffUnreadable("invalid priority request proofs")
@@ -2654,6 +2664,7 @@ def _snapshot_value(fields: dict[str, object]) -> StaffSnapshot:
                          priority_request_proofs=priority_request_proofs,
                          retirement_cleanup=cleanup,
                          retired_test_model_keys=frozenset(cast(list[str], model_keys)),
+                         retired_test_unit_worktrees=test_worktrees,
                          design_workers=_design_workers(fields, rows), sealed_design_starts=starts,
                          completeness=completeness,
                          publication_receipts=_decode_publication_receipts(fields.get("publication_receipts", {})))
@@ -3078,6 +3089,33 @@ def _retired_test_model_keys(previous: StaffSnapshot, rows: Sequence[StaffRow]) 
     return (previous.retired_test_model_keys | test_keys) - live_keys
 
 
+def _read_test_unit_worktree(identity: object, value: object) -> tuple[StaffId, PresentWorktree]:
+    match identity, value:
+        case str() as key, {"machine": str() as machine, "path": str() as path} if _valid_id(key):
+            if machine and Path(path).is_absolute():
+                return StaffId(key), PresentWorktree(machine, Path(path))
+    raise StaffUnreadable("invalid retired test unit worktree")
+
+
+def _test_unit_worktrees_json(worktrees: Mapping[StaffId, PresentWorktree]) -> dict[StaffId, dict[str, str]]:
+    return {identity: {"machine": location.machine, "path": str(location.path)}
+            for identity, location in worktrees.items()}
+
+
+def _retired_test_unit_worktrees(previous: StaffSnapshot, rows: Sequence[StaffRow]) -> dict[StaffId, PresentWorktree]:
+    if not previous.retired_test_unit_worktrees and not any(row.kind == "test_unit" for row in previous.rows):
+        return {}
+    enrolled = {row.id for row in rows}
+    new = {row.id: PresentWorktree(row.worktree.machine, row.worktree.path)
+           for row in previous.rows if row.kind == "test_unit" and row.id not in enrolled
+           and not isinstance(row.worktree, WorktreeUnfilled)}
+    held = {(worktree_host(location.machine), location.path)
+            for row in rows for location in (row.worktree, row.launch_folder)
+            if isinstance(location, (PresentWorktree, RemovedWorktree, SessionLaunchFolder))}
+    return {identity: location for identity, location in {**previous.retired_test_unit_worktrees, **new}.items()
+            if identity not in enrolled and (worktree_host(location.machine), location.path) not in held}
+
+
 def _store(rows: list[StaffRow], pending: set[StaffId], previous: StaffSnapshot, *,
            before_replace: Callable[[], None] | None = None) -> None:
     from scripts.lib import atomic_file
@@ -3098,6 +3136,8 @@ def _store(rows: list[StaffRow], pending: set[StaffId], previous: StaffSnapshot,
         document["retirement_cleanup"] = _retirement_receipts_json(previous.retirement_cleanup)
     if model_keys := _retired_test_model_keys(previous, rows):
         document["retired_test_model_keys"] = sorted(model_keys)
+    if test_worktrees := _retired_test_unit_worktrees(previous, rows):
+        document["retired_test_unit_worktrees"] = _test_unit_worktrees_json(test_worktrees)
     if previous.priority_request_proofs:
         document["priority_request_proofs"] = {key.value: outcome
                                                for key, outcome in previous.priority_request_proofs.items()}
@@ -3239,7 +3279,8 @@ def _staff_transaction(
         before_replace: Callable[[], None] | None = None, report_unchanged: bool = True,
         profile_operation: str = "", check_profile_fence: Callable[[], bool] | None = None,
         publication_ready: Callable[[_Result], bool] | None = None,
-        cleared_test_model_keys: frozenset[str] = frozenset()) -> _Result:
+        cleared_test_model_keys: frozenset[str] = frozenset(),
+        cleared_test_unit_worktree: tuple[StaffId, PresentWorktree] | None = None) -> _Result:
     from scripts.lib import atomic_file
     from scripts.agents import worker_lifecycle
 
@@ -3285,6 +3326,12 @@ def _staff_transaction(
             updated = _seal_design_start(original, seal_design_start)
             if updated.retired_test_model_keys & cleared_test_model_keys:
                 updated = replace(updated, retired_test_model_keys=updated.retired_test_model_keys - cleared_test_model_keys)
+            if cleared_test_unit_worktree is not None:
+                identity, location = cleared_test_unit_worktree
+                if updated.retired_test_unit_worktrees.get(identity) == location:
+                    remaining = dict(updated.retired_test_unit_worktrees)
+                    del remaining[identity]
+                    updated = replace(updated, retired_test_unit_worktrees=remaining)
             if path.resolve() == _default_file().resolve():
                 previous = {row.id: row for row in original.all_rows}
                 for row in proposed:
@@ -3322,6 +3369,16 @@ def clear_retired_test_model_keys(keys: frozenset[str]) -> None:
     if keys:
         _staff_transaction(lambda _rows, _pending, _cleanup, _proofs: None, report_unchanged=False,
                            cleared_test_model_keys=keys)
+
+
+def clear_retired_test_unit_worktree(identity: StaffId, location: PresentWorktree) -> None:
+    """Clear the saved location after folder cleanup completes."""
+    if not is_owner():
+        fields = {"id": identity, "location": _test_unit_worktrees_json({identity: location})[identity]}
+        _ = _remote(["owner-write", "clear-retired-test-unit-worktree"], input_text=json.dumps(fields))
+        return
+    _staff_transaction(lambda _rows, _pending, _cleanup, _proofs: None, report_unchanged=False,
+                       cleared_test_unit_worktree=(identity, location))
 
 
 def _record_transaction(
@@ -7514,7 +7571,7 @@ def _parser() -> argparse.ArgumentParser:
                                                    "start-delivery", "prove-delivery", "confirm-delivery",
                                                    "release-delivery", "import-assignment-delivery", "publish-job",
                                                    "bind-job", "retire-job", "reserve-job", "publish-job-reply",
-                                                   "read-job-reply", "read-job-host"))
+                                                   "read-job-reply", "read-job-host", "clear-retired-test-unit-worktree"))
     _ = owner_write.add_argument("--json", action="store_true")
     start = verbs.add_parser("record-start", help=argparse.SUPPRESS)
     _ = start.add_argument("target")
@@ -7879,6 +7936,10 @@ def _owner_write(action: str, value: object) -> StaffRow | bool | str | dict[str
     if not is_owner() or not isinstance(value, dict):
         raise StaffRefused("the staff authority must write the owner evidence")
     fields = cast(dict[str, object], value)
+    if action == "clear-retired-test-unit-worktree":
+        identity, location = _read_test_unit_worktree(fields.get("id"), fields.get("location"))
+        clear_retired_test_unit_worktree(identity, location)
+        return True
     if action == "import-assignment-delivery":
         identity, delivery = fields.get("staff_id"), fields.get("delivery_id")
         if not isinstance(identity, str) or not isinstance(delivery, str):

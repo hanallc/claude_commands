@@ -996,6 +996,51 @@ class NamedModelCommandTests(StaffTestCase):
 
 
 class RetiredTestStateTests(StaffTestCase):
+    def test_prune_removes_folders_of_absent_test_units(self) -> None:
+        with (mock.patch.dict(os.environ, {"HOME": str(self.root)}),
+              mock.patch.object(shutdown, "cleanup_retired_test_state"),
+              mock.patch.object(staff, "_require_stopped")):
+            test_parent = fixture_member("test_showrunner", name="fixture-test-parent")
+            live_parent = fixture_member("showrunner", name="fixture-live-parent")
+            for kind, name, parent in (("test_unit", "fixture-absent", test_parent),
+                                       ("unit", "fixture-live", live_parent)):
+                checkout = build_folders.worktree_path("claude", name, "worktree")
+                output = build_folders.unit_folder("claude", name)
+                checkout.parent.mkdir(parents=True)
+                output.mkdir(parents=True)
+                unit = fixture_member(kind, name=name, parent=parent.id,
+                                      worktree=staff.PresentWorktree(remote.local_machine(), checkout))
+                staff.retire_unit(unit)
+                self.assertEqual(shutdown.main(["prune-test-state"]), 0)
+                self.assertEqual(checkout.parent.exists(), kind == "unit")
+                self.assertEqual(output.exists(), kind == "unit")
+                self.assertNotIn(unit.id, staff.authority_snapshot().retired_test_unit_worktrees)
+
+    def test_prune_keeps_a_worktree_with_uncommitted_work(self) -> None:
+        with (mock.patch.dict(os.environ, {"HOME": str(self.root)}),
+              mock.patch.object(shutdown, "cleanup_retired_test_state"),
+              mock.patch.object(staff, "_require_stopped"), redirect_stdout(io.StringIO()) as output):
+            repo = self.root / "repo"
+            _ = git(self.root, "init", "-q", "-b", "main", str(repo))
+            _ = git(repo, "commit", "--allow-empty", "-qm", "main")
+            checkout = build_folders.worktree_path("claude", "fixture-dirty", "worktree")
+            build = build_folders.unit_folder("claude", "fixture-dirty")
+            checkout.parent.mkdir(parents=True)
+            build.mkdir(parents=True)
+            _ = git(repo, "worktree", "add", "-qb", "dirty", str(checkout))
+            _ = (checkout / "draft").write_text("keep this work\n")
+            worktrees.write_record(worktrees.new_record(checkout, "dirty", repo, git(repo, "rev-parse", "HEAD"),
+                                                        "fixture-dirty", "main"))
+            parent = fixture_member("test_showrunner", name="fixture-dirty-parent")
+            unit = fixture_member("test_unit", name="fixture-dirty", parent=parent.id,
+                                  worktree=staff.PresentWorktree(remote.local_machine(), checkout))
+            staff.retire_unit(unit)
+            self.assertEqual(shutdown.main(["prune-test-state"]), 0)
+            self.assertIn(f"Kept {checkout} because dirty worktree", output.getvalue())
+            self.assertEqual((checkout / "draft").read_text(), "keep this work\n")
+            self.assertTrue(build.is_dir())
+            self.assertIn(unit.id, staff.authority_snapshot().retired_test_unit_worktrees)
+
     def test_retiring_a_test_producer_removes_its_override_and_pins(self) -> None:
         _ = fixture_member("producer", name="morty")
         folder = self.root / "retiring-producer"
@@ -1289,6 +1334,60 @@ class ShutdownRepositoryFixture(unittest.TestCase):
 
 
 class RetireUnitTests(ShutdownRepositoryFixture):
+    def use_managed_retirement_folders(self, *, test: bool) -> Path:
+        checkout = build_folders.worktree_path("claude", "alpha", "worktree")
+        build = build_folders.unit_folder("claude", "alpha")
+        checkout.parent.mkdir(parents=True)
+        build.mkdir(parents=True)
+        _ = git(self.checkout, "worktree", "move", str(self.worktree), str(checkout))
+        self.worktree = checkout
+        self.transcript(checkout)
+        record = staff.authority_snapshot()
+        owner = record.by_id(self.unit_staff_id)
+        assert owner is not None
+        unit = replace(owner, kind="test_unit" if test else "unit",
+                       worktree=staff.PresentWorktree(remote.local_machine(), checkout))
+        members = {unit.id: unit}
+        if test:
+            parent = record.parent_of(owner)
+            assert parent is not None
+            production = shutdown.retirement_production_of(parent.name, record=record)
+            test_parent = replace(parent, kind="test_showrunner")
+            members[test_parent.id] = test_parent
+            members.update({worker.id: replace(worker, kind="test_worker") for worker in record.children(owner.id, "worker")})
+            _ = self.enterContext(mock.patch.object(shutdown, "retirement_production_of",
+                                                    return_value=production.for_owner(test_parent)))
+        rows = tuple(members.get(row.id, row) for row in record.rows)
+        _ = self.staff.staff_file.write_text(replace(record, rows=rows).encode())
+        return build
+
+    def test_retirement_removes_the_empty_folders_of_a_test_unit(self) -> None:
+        build = self.use_managed_retirement_folders(test=True)
+        with mock.patch.object(shutdown, "cleanup_retired_test_state"):
+            code, output = self.retire()
+        self.assertEqual(code, 0, output)
+        self.assertFalse(self.worktree.parent.exists(), output)
+        self.assertFalse(build.exists(), output)
+        self.assertNotIn(self.unit_staff_id, staff.authority_snapshot().retired_test_unit_worktrees)
+
+    def test_retirement_keeps_the_empty_folders_of_a_live_unit(self) -> None:
+        build = self.use_managed_retirement_folders(test=False)
+        code, output = self.retire()
+        self.assertEqual(code, 0, output)
+        self.assertFalse(self.worktree.exists(), output)
+        self.assertTrue(self.worktree.parent.is_dir(), output)
+        self.assertTrue(build.is_dir(), output)
+
+    def test_retirement_keeps_a_test_unit_with_uncommitted_work(self) -> None:
+        build = self.use_managed_retirement_folders(test=True)
+        _ = (self.worktree / "work.txt").write_text("uncommitted work\n")
+        code, output = self.retire()
+        self.assertEqual(code, 1, output)
+        self.assertIn(f"Kept {self.worktree} because uncommitted work", output)
+        self.assertEqual((self.worktree / "work.txt").read_text(), "uncommitted work\n")
+        self.assertTrue(build.is_dir())
+        self.assertIsNotNone(staff.authority_snapshot().by_id(self.unit_staff_id))
+
     def test_unit_retirement_hands_over_its_duty_before_cleanup_and_retries(self) -> None:
         record = staff.snapshot()
         unit = record.by_id(self.unit_staff_id)

@@ -1104,7 +1104,7 @@ class StaffTests(StaffCommandTestCase):
         self.assertFalse(relevant & unrelated)
         self.assertEqual(relevant | unrelated, frozenset(staff.StaffRecord.__annotations__))
 
-    def test_guard_skips_priority_proofs_and_design_workers(self) -> None:
+    def test_guard_skips_fields_that_do_not_affect_enrollment(self) -> None:
         runner, _, worker = self.tree()
         record = staff.snapshot()
         claim = f"{runner.id}/designer"
@@ -1117,6 +1117,7 @@ class StaffTests(StaffCommandTestCase):
             "rows": rows,
             "priority_request_proofs": {"review:" + "0" * 64: "saved"},
             "design_workers": {claim: worker.id},
+            "retired_test_unit_worktrees": {str(uuid4()): {"machine": "natedev", "path": str(self.root / "old")}},
             "publication_receipts": {str(uuid4()): ["unit location change", "committed"]},
         }
         _ = self.write_document(saved)

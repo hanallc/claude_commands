@@ -1032,6 +1032,40 @@ def _save_held_sessions(options: CommandLine) -> int:
     return 0
 
 
+def prune_retired_test_unit_folders(identity: staff.StaffId | None = None, *, here: bool = False) -> None:
+    """Prune saved test unit locations on the hosts that hold them."""
+    record = staff.authority_snapshot()
+    peer_paths: list[Path] = []
+    for owner, location in record.retired_test_unit_worktrees.items():
+        if (identity is not None and identity != owner) or owner in record.retirement_cleanup:
+            continue
+        if unit_machine_is_local(location.machine):
+            kept = worktrees.prune_retired_test_unit_worktree(owner, location)
+            if kept is not None:
+                print(f"Kept {kept.path} because {kept.reason}")
+            else:
+                try:
+                    staff.clear_retired_test_unit_worktree(owner, location)
+                except (OSError, staff.StaffRefused) as error:
+                    print(f"Cannot clear the test unit location for {location.path}. {error}", file=sys.stderr)
+        elif not here:
+            if staff.worktree_host(location.machine) == other_machine():
+                peer_paths.append(location.path)
+            else:
+                print(f"Kept {location.path} because its host {location.machine} is unavailable")
+    if peer_paths:
+        args = ["_prune-retired-test-unit-folders"]
+        if identity is not None:
+            args.append(identity)
+        status, output = run_remote(args)
+        if status:
+            reason = " ".join(output.splitlines()) or "its worktree host is unavailable"
+            for path in peer_paths:
+                print(f"Kept {path} because {reason}")
+        elif output:
+            print(output.rstrip())
+
+
 def cleanup_retired_test_state(members: Sequence[staff.StaffRow] | None = None, *,
                                on_authority: bool = False) -> None:
     """Clean the selected test members, or prune absent test members."""
@@ -1219,6 +1253,13 @@ def main(argv: list[str] | None = None) -> int:
         except (ValueError, staff.StaffRefused, staff.StaffUnreadable) as error:
             print(error)
             return 1
+    if arguments[:1] == ["_prune-retired-test-unit-folders"] and len(arguments) <= 2:
+        try:
+            prune_retired_test_unit_folders(staff.native_id(arguments[1]) if len(arguments) == 2 else None, here=True)
+            return 0
+        except (OSError, ValueError, staff.StaffRefused) as error:
+            print(error)
+            return 1
     if len(arguments) == 3 and arguments[0] == "_keep-workers-check":
         return _remote_keep_workers_check(arguments[1], arguments[2])
     options = _parse_command(arguments)
@@ -1292,6 +1333,7 @@ def main(argv: list[str] | None = None) -> int:
         if options.command == "retire":
             return _retire_member(options)
         if options.command == "prune-test-state":
+            prune_retired_test_unit_folders()
             cleanup_retired_test_state()
             print("Removed unused test model overrides and pins.")
             return 0
@@ -3354,7 +3396,11 @@ def retire_local_unit(unit: RetiringUnit, *, settings: conf.ConfigRead,
         try:
             checked = retirement_check(unit, settings=settings)
             if checked.refusals:
-                print("\n".join(f"refused: {reason}" for reason in checked.refusals))
+                for reason in checked.refusals:
+                    if row.kind == "test_unit" and reason.startswith("uncommitted work in "):
+                        print(f"Kept {unit.worktree} because {reason}")
+                    else:
+                        print(f"refused: {reason}")
                 return RetirementResult.REFUSED
             kept_work = checked.kept_work
             unit = replace(unit, origin_check=checked.origin_protection or checked.branch.origin)
@@ -3753,7 +3799,10 @@ def cleanup_journal(row: staff.StaffRow) -> dict[str, object]:
 
 def finish_retirement_on_worktree_host(row: staff.StaffRow) -> RetirementResult:
     try:
-        return finish_retirement_from_journal(row)
+        result = finish_retirement_from_journal(row)
+        if row.kind == "test_unit" and result is RetirementResult.COMPLETE:
+            prune_retired_test_unit_folders(row.id, here=True)
+        return result
     except (RetirementDeferred, *RETIREMENT_IO_ERRORS) as error:
         report_retirement_cleanup(row, "Cleanup is incomplete", str(error))
         return RetirementResult.PENDING
@@ -3816,7 +3865,10 @@ def finish_retirement_from_journal(row: staff.StaffRow) -> RetirementResult:
             return RetirementResult.PENDING
         if isinstance(reason := saved.get("kept_work"), str) and reason:
             detail = " ".join(reason.splitlines()).rstrip(".")
-            print(f"Retirement kept {location.path} and its branch refs: {detail}.")
+            if row.kind == "test_unit":
+                print(f"Kept {location.path} because {detail}")
+            else:
+                print(f"Retirement kept {location.path} and its branch refs: {detail}.")
             return RetirementResult.KEPT
     return RetirementResult.COMPLETE
 
@@ -4288,6 +4340,8 @@ def remove_retired_record(unit: RetiringUnit, location: staff.RemovedWorktree, r
     if isinstance(removal, staff.RetiredUnitRemoved):
         print(f"{unit.name}: retired record removed")
         result = resume_retired_copy_cleanup(row.id, removal.cleanup)
+        if row.kind == "test_unit" and result is RetirementResult.COMPLETE:
+            prune_retired_test_unit_folders(row.id)
         cleanup_retired_test_state((row, *record.children(row.id, "worker")))
         return result
     print(f"{unit.name}: staff record is absent")
@@ -4326,6 +4380,8 @@ def retirement_completion_for_reference(name: str, record: staff.StaffSnapshot) 
     if isinstance(receipt, staff.RetiredUnitCopyCleanup):
         result = resume_retired_copy_cleanup(identity, receipt)
         if result is RetirementResult.COMPLETE:
+            if identity in record.retired_test_unit_worktrees:
+                prune_retired_test_unit_folders(identity)
             print(f"{identity}: copy cleanup complete. The staff record is absent.")
         return result.code
     if isinstance(receipt, staff.ShowrunnerRetirementReceipt):
