@@ -228,6 +228,7 @@ HEAD_STALL = "scripts/build_queue/head_stall.py"
 LEDGER = "scripts/aws_target/ledger.py"
 STALL_WATCH = "scripts/production/stall_watch.py"
 SEND = "scripts/message/send.py"
+DOOR_WATCH = "scripts/natedev_door/door.py"
 NONE: tuple[Part, ...] = ()
 
 
@@ -274,6 +275,10 @@ SECTIONS: tuple[Section, ...] = (
               "/etc/nixos/modules/linux/gpu-watch.nix"),
         Alert(8, "Setup check", "A setup step nix cannot declare fails", _fixed("Every 24 h · Mac 8 h"), "Desktop",
               _fixed("When the list changes"), "Check passes", "/etc/nixos/modules/common/setup-check.nix"),
+        Alert(75, "Tailscale down", "natedev is off the tailnet", (_seconds("natedev_door", "alert.wait_seconds"),),
+              "Phone", _fixed("Once per crossing"), "natedev on the tailnet", DOOR_WATCH),
+        Alert(76, "Second door down", "The relay tunnel of natedev is down", (_seconds("natedev_door", "alert.wait_seconds"),),
+              "Phone", _fixed("Once per crossing"), "Tunnel up", DOOR_WATCH),
         Alert(71, "Mac leftovers", "A Mac cleanup leaves processes that did not end", NONE,
               "unrouted-alerts duty", _fixed("Once per set of processes"), "A person ends them",
               "scripts/mac_test/leftover_alert.py"),
