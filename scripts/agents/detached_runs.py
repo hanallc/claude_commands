@@ -3257,13 +3257,22 @@ def _launch_supervisor(record: Path, log: IO[bytes], cwd: str, retry_delay: floa
     launch_args = [str(script.with_name("detached_wait.sh")), str(record), str(retry_delay)]
     wake = _finish_launch_arguments(source, record)
     environment["DETACHED_WAIT_SIGNAL"] = str(_finish_queue() / f"{record.stem}.signaled")
+    # The waiter and the admission stub load no locale. Each gives the caller's LC_ALL back before its exec.
+    environment[WAIT_LOCALE] = f"set:{environment['LC_ALL']}" if "LC_ALL" in environment else "unset"
+    environment["LC_ALL"] = "C"
     # The workload waits for admission before it can exec the requested command.
     return _start_waiter(record, log, cwd, environment, launch_args, wake, prefix, plain, scoped, scope, pin)
 
 
+WAIT_LOCALE = "DETACHED_WAIT_LOCALE"
 WAIT_COMMAND = """printf '%s %s\\n' "$1" "$$"
 IFS= read -r ready && [ "$ready" = go ] || exit 125
 if [ "$1" = scope ]; then export DETACHED_RUN_SLICE=$2; fi
+case $DETACHED_WAIT_LOCALE in
+    unset) unset LC_ALL ;;
+    set:*) LC_ALL=${DETACHED_WAIT_LOCALE#set:} ;;
+esac
+unset DETACHED_WAIT_LOCALE
 log=$3
 shift 3
 exec "$@" </dev/null >>"$log"
