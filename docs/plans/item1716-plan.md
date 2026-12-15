@@ -522,20 +522,11 @@ Phase 5 connects the endpoint and its recovery. This phase changes the live page
 
 **Joint tip (Phases 12–14):** `bc8f4d0b5d`, affected gate PASS (866 modules). Three repair rounds. Decisions: no read-time conversion of `i1716-` rows (the live record holds none, and a live rename to an `i1716-` name keeps its live kind); Claude worker launch takes the admitted kind as a required argument. Open minor findings (rare or operator-only): test pane discovery runs under the watchdog lock; a manual move of one worker can pin a live worker to the reserved test account; a live showrunner renamed to `i1716-` cannot refresh its document binding.
 
-### Phase 16 — Remove the i1716- name rule  · status: todo
+### Phase 16 — Remove the i1716- name rule  · status: done
 
-**Depends on:** the Phase 12–14 merge.
+Built, merged to main as 4916dd1ed6 (tip 497b913854). The stored staff kind decides test status. `is_test_role` decides only for a new name with no row. `shutdown.py prune-test-state` removes model rows and unit profiles of absent test roles. The Roles row shows the saved test route.
 
-#### Work Order
-
-**Goal:** One model: the staff kind decides test status. The `i1716-` name start decides nothing where a row exists (brain, Dec 15 03:43 HKT).
-
-**Spec:**
-
-1. Replace the name rule with the kind at `staff.py:3648`, `:1028`, `:1116`, `:1203`, `:1238`; `broadcast.py:376`, `:480`; `quota_alert.py:103`; `stall_watch.py:1349`.
-2. Keep `is_test_role` only for a new name with no row (creation).
-
-**Acceptance gate:** One test per site, and the affected gate.
+Pilot repairs on morticia-tproute: test unit and showrunner starts take the test route (`member_launch.py:418`); prune removes absent test producer rows and selects unit rows by stored kind (`models_registry.py:654`); a clone takes its source's kind (`staff.py:3916`).
 
 ### Phase 15 — Update the tests to test kinds  · status: merged into Phase 12
 
