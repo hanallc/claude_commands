@@ -9,17 +9,20 @@ A failed write raises, and the caller stops before the push.
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import subprocess
 import sys
 import tempfile
 from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import cast
+from typing import TypedDict, cast
 
-from scripts.lib import conf
+from scripts.lib import conf, unit_runs
+from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import change_review
 from scripts.production.delivery_store import NO_VISIBLE_CHANGE as NO_VISIBLE_CHANGE
 from scripts.production.delivery_store import DeliveryKind as DeliveryKind
@@ -285,12 +288,86 @@ class _Found:
     tools: int
 
 
-def _writes_only(repo: Path, sha: str, allowed: Callable[[str], bool]) -> bool:
+# The facts of a commit never change, so the count keeps them and a push reads git only for new commits (List 2607).
+WALK_FILE = "delivery_walk.json"
+
+
+class _SavedWalk(TypedDict):
+    brought: dict[str, list[str]]
+    files: dict[str, list[str]]
+    items: dict[str, dict[str, list[str]]]
+
+
+class _Walk:
+    """What each unit merge brought, the files of each commit and the items of each delivery, kept between counts."""
+
+    def __init__(self, saved: _SavedWalk) -> None:
+        self.saved: _SavedWalk = saved
+        self.changed: bool = False
+
+    @staticmethod
+    def path() -> Path:
+        return unit_runs.history_root() / WALK_FILE
+
+    @classmethod
+    def read(cls) -> _Walk:
+        """One read for each change of the file; a missing or bad file starts empty, and git answers again."""
+        path = cls.path()
+        try:
+            stamp = path.stat().st_mtime_ns
+        except OSError:
+            stamp = 0
+        return _walk_at(path, stamp)
+
+    def save(self) -> None:
+        """A failed write loses only time: the next count asks git again."""
+        if not self.changed:
+            return
+        try:
+            self.path().parent.mkdir(parents=True, exist_ok=True)
+            write_text_atomic(self.path(), json.dumps(self.saved) + "\n")
+        except OSError as error:
+            print(f"merge_records: {self.path()}: not saved ({error})", file=sys.stderr)
+
+    def brought(self, repo: Path, merge: str, parents: Sequence[str]) -> list[str]:
+        if (found := self.saved["brought"].get(merge)) is None:
+            found = self.saved["brought"][merge] = _git(repo, "rev-list", parents[1], f"^{parents[0]}", "--").split()
+            self.changed = True
+        return found
+
+    def items(self, repo: Path, commit: str, subject: str, kind: DeliveryKind) -> dict[str, list[str]]:
+        if (found := self.saved["items"].get(commit)) is None:
+            found = self.saved["items"][commit] = _visible_items(repo, commit, subject, kind)
+            self.changed = True
+        return found
+
+    def files(self, repo: Path, sha: str) -> list[str]:
+        if (found := self.saved["files"].get(sha)) is None:
+            found = self.saved["files"][sha] = _git(repo, "show", "--no-renames", "--name-only", "--format=", sha,
+                                                    "--").split()
+            self.changed = True
+        return found
+
+
+@lru_cache(maxsize=1)
+def _walk_at(path: Path, _stamp: int) -> _Walk:
+    saved: _SavedWalk = {"brought": {}, "files": {}, "items": {}}
+    try:
+        loaded = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        return _Walk(saved)
+    for key in saved:
+        if isinstance(value := loaded.get(key), dict):
+            saved[key] = cast(dict[str, list[str]], value)
+    return _Walk(saved)
+
+
+def _writes_only(repo: Path, sha: str, allowed: Callable[[str], bool], walk: _Walk | None = None) -> bool:
     """A tune or tool commit changes only the files its tool writes; the subject alone does not make a commit one.
 
     With no rename detection, a rename names both paths, so a file moved into config/ is no config-only change.
     """
-    changed = _git(repo, "show", "--no-renames", "--name-only", "--format=", sha, "--").split()
+    changed = (walk or _Walk.read()).files(repo, sha)
     return bool(changed) and all(allowed(path) for path in changed)
 
 
@@ -302,11 +379,11 @@ def _production_document(path: str) -> bool:
     return path.endswith(MARKDOWN)
 
 
-def _tool_commit(repo: Path, sha: str, subject: str) -> bool:
+def _tool_commit(repo: Path, sha: str, subject: str, walk: _Walk | None = None) -> bool:
     """The tool class follows what the tool writes, not config/ alone (review finding 1)."""
     if _CONFIG_TOOL.match(subject):
-        return _writes_only(repo, sha, _config_file)
-    return bool(_PRODUCTION_TOOL.match(subject)) and _writes_only(repo, sha, _production_document)
+        return _writes_only(repo, sha, _config_file, walk)
+    return bool(_PRODUCTION_TOOL.match(subject)) and _writes_only(repo, sha, _production_document, walk)
 
 
 def _deliveries(repo: Path, revisions: Sequence[str]) -> _Found:
@@ -319,25 +396,27 @@ def _deliveries(repo: Path, revisions: Sequence[str]) -> _Found:
     rows = [line.split("\x1f", 2) for line in log.splitlines()]
     found: dict[str, Delivery] = {}
     brought: set[str] = set()
+    walk = _Walk.read()
     for sha, parents, subject in rows:
         parent = parents.split()
         if len(parent) > 1 and _UNIT_MERGE.match(subject):
             found[sha] = Delivery(sha, parent[1], DeliveryKind.MERGE, subject)
-            brought.update(_git(repo, "rev-list", parent[1], f"^{parent[0]}", "--").split())
+            brought.update(walk.brought(repo, sha, parent))
     # A unit branch that merged a newer main brings fast tracks and tunes that main got on its own.
     brought -= {sha for sha, _, subject in rows if _FAST_TRACK.match(subject) or _TUNE.match(subject)}
     tunes = tools = 0
     for sha, parents, subject in rows:
         if len(parents.split()) > 1 or sha in brought:
             continue
-        if _TUNE.match(subject) and _writes_only(repo, sha, _config_file):
+        if _TUNE.match(subject) and _writes_only(repo, sha, _config_file, walk):
             tunes += 1
-        elif _tool_commit(repo, sha, subject):
+        elif _tool_commit(repo, sha, subject, walk):
             tools += 1
         else:
             kind = (DeliveryKind.REVERT if _REVERT.match(subject) else DeliveryKind.FAST_TRACK
                     if _FAST_TRACK.match(subject) else DeliveryKind.DIRECT)
             found[sha] = Delivery(sha, sha, kind, subject)
+    walk.save()
     return _Found(list(found.values()), tunes, tools)
 
 
@@ -457,9 +536,23 @@ def unchecked(repo: Path, delivery: Delivery, published: Collection[tuple[str, s
     A delivery that names no List item, or whose commits have no visible change, needs no entry.
     A commit that reached main inside another merge is covered by the entry of that merge.
     """
-    parents = _git(repo, "rev-list", "--parents", "-n", "1", delivery.commit, "--").split()
-    span = [f"{parents[1]}..{parents[2]}"] if len(parents) > 2 else ["-1", delivery.commit]
-    phase = _MERGE_PHASE.match(delivery.subject) if delivery.kind is DeliveryKind.MERGE else None
+    walk = _Walk.read()
+    changes = walk.items(repo, delivery.commit, delivery.subject, delivery.kind)
+    walk.save()
+    return tuple(sorted(item for item, shas in changes.items()
+                        if not change_review.entry_added(published, item, delivery.commit)
+                        and not all(any(key == item and _contains(repo, merge, sha) for key, merge in published)
+                                    for sha in shas)))
+
+
+def _visible_items(repo: Path, commit: str, subject: str, kind: DeliveryKind) -> dict[str, list[str]]:
+    """Each List item of a delivery with the commits whose visible change it names, newest first.
+
+    A commit names its item in its item line, or the merge phase names it (l123).
+    """
+    parents = _git(repo, "rev-list", "--parents", "-n", "1", commit, "--").split()
+    span = [f"{parents[1]}..{parents[2]}"] if len(parents) > 2 else ["-1", commit]
+    phase = _MERGE_PHASE.match(subject) if kind is DeliveryKind.MERGE else None
     from_phase = phase_item(phase[1]) if phase else ""
     changes: dict[str, list[str]] = {}
     for row in _git(repo, "log", "--format=%H%x1f%B%x1e", *span, "--").split("\x1e"):
@@ -469,10 +562,22 @@ def unchecked(repo: Path, delivery: Delivery, published: Collection[tuple[str, s
         named = {item.identity for item in explicit_work_items([message])} or ({from_phase} if from_phase else set())
         for item in named:
             changes.setdefault(item, []).append(sha)
-    return tuple(sorted(item for item, shas in changes.items()
-                        if not change_review.entry_added(published, item, delivery.commit)
-                        and not all(any(key == item and _contains(repo, merge, sha) for key, merge in published)
-                                    for sha in shas)))
+    return changes
+
+
+def _fills(repo: Path, wanted: Sequence[DeliveryRecord]) -> tuple[tuple[str, str, str], ...]:
+    """(merge, item, commit) for each record on main whose entry takes the unit line of a commit (List 2607).
+
+    The entry of a change with no checkpoint takes the title and steps of the Change-Review line of its commit.
+    """
+    found: list[tuple[str, str, str]] = []
+    for record in wanted:
+        if record.no_visible_change is not None:
+            continue
+        subject = _git(repo, "log", "-1", "--format=%s", record.merge, "--").strip()
+        shas = _visible_items(repo, record.merge, subject, record.kind).get(record.item, [])
+        found.extend((record.merge, record.item, sha) for sha in shas)
+    return tuple(found)
 
 
 def _contains(repo: Path, merge: str, commit: str) -> bool:
@@ -618,12 +723,20 @@ def add_entries(repo: Path, production: Path, since: str, *, write: bool,
         for record in planned:
             save(record)
     pending = entries_to_add(repo, since, branch=branch, saved=None if write else [*records(), *planned])
-    merges = tuple(dict.fromkeys(row.record.merge for row in pending))
-    on_main = set(_main_since(repo, since, branch))
+    main_order = _main_since(repo, since, branch)
+    on_main = set(main_order)
+    # An entry with no check steps takes them from the unit line of its commit: new entries and entries already added.
+    unfilled = change_review.unfilled_entries()
+    blank = [record for record in (records() if write else [*records(), *planned]) if record.merge in on_main
+             and (record.item, record.merge[:change_review.SHORT]) in unfilled]
+    fills = _fills(repo, [*(row.record for row in pending), *blank])
+    place = {sha: index for index, sha in enumerate(main_order)}
+    merges = tuple(sorted(dict.fromkeys([*(row.record.merge for row in pending), *(merge for merge, _, _ in fills)]),
+                          key=lambda merge: place.get(merge, -1)))
     backfilled = {(record.item, record.merge[:change_review.SHORT]) for record in records()
                   if record.backfilled and record.merge in on_main and not record.review_lines}
     day = change_review.now().date()
-    selection = change_review.AddBeforePush(merges)
+    selection = change_review.AddBeforePush(merges, fills)
     if not write:
         with tempfile.TemporaryDirectory() as folder:
             rehearsal = change_review.ListRehearsal.of(Path(folder))
