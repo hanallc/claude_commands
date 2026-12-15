@@ -1148,8 +1148,26 @@ class TypeCheckVerbTests(unittest.TestCase):
             return copies.main(["basedpyright", "--repo", str(self.source), "--production", "sdlc", *extra])
 
     def test_scheduled_type_check_fetches_the_branch_and_enables_nightly_reporting(self) -> None:
-        with mock.patch.object(copies, "run_copy", return_value=0) as run:
+        git = nightly_run.git
+        _ = git(self.source.parent / "origin", "tag", "fixture-tag")
+        _ = git(self.source, "config", "fetch.prune", "true")
+        _ = git(self.source, "update-ref", "refs/remotes/origin/stale", "HEAD")
+        refs = git(self.source, "show-ref")
+        fetch_head = self.source / ".git/FETCH_HEAD"
+        _ = fetch_head.write_text("fixture fetch head\n", encoding="utf-8")
+        with (mock.patch.object(copies, "run_copy", return_value=0) as run,
+              mock.patch.object(nightly_run, "git", wraps=git) as calls):
             self.assertEqual(self.type_check(), 0)
+        source_repo = self.source.resolve()
+        self.assertEqual(calls.call_args_list, [
+            mock.call(source_repo, "check-ref-format", "refs/heads/main"),
+            mock.call(source_repo, "ls-remote", "origin", "refs/heads/main", strip_output=False),
+            mock.call(source_repo, "fetch", "--no-write-fetch-head", "--no-tags", "--no-prune", "--refmap=",
+                      "--no-recurse-submodules", "origin", self.commit),
+        ])
+        self.assertEqual(git(self.source, "cat-file", "-t", self.commit), "commit")
+        self.assertEqual(git(self.source, "show-ref"), refs)
+        self.assertEqual(fetch_head.read_text(encoding="utf-8"), "fixture fetch head\n")
         args, command, source, merge = cast(
             tuple[copies.CopyArguments, list[str], copies.CommittedSource, copies.NoMerge], run.call_args.args)
         self.assertEqual(command, ["./scripts/lib/py", "scripts/production/gate.py", "--types-only", "--nightly-report",
@@ -1158,6 +1176,46 @@ class TypeCheckVerbTests(unittest.TestCase):
         self.assertIs(merge, copies.NO_MERGE)
         self.assertEqual(args.owner, copies.fallback_owner("nightly"))
         self.notice().assert_not_called()
+
+    def test_a_moved_tracking_ref_does_not_change_the_type_check_commit(self) -> None:
+        tracking_tip = "a" * 40
+        moved_tip = "b" * 40
+
+        def git(_repo: Path, command: str, *_words: str, strip_output: bool = True) -> str:
+            nonlocal tracking_tip
+            match command:
+                case "check-ref-format":
+                    return ""
+                case "ls-remote":
+                    reply = f"{self.commit}\trefs/heads/main\n"
+                    return reply.strip() if strip_output else reply
+                case "fetch":
+                    tracking_tip = moved_tip
+                    return ""
+                case "rev-parse":
+                    return tracking_tip
+                case _:
+                    raise AssertionError(command)
+
+        with (mock.patch.object(nightly_run, "git", side_effect=git),
+              mock.patch.object(copies, "run_copy", return_value=0) as run):
+            self.assertEqual(self.type_check(), 0)
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[2], copies.CommittedSource(self.commit))
+        self.assertEqual(tracking_tip, moved_tip)
+
+    def test_invalid_remote_branch_answers_tell_the_owner_without_fetching(self) -> None:
+        row = f"{self.commit}\trefs/heads/main\n"
+        for reply in ("", "abcd\trefs/heads/main\n", row + row, row + "\n", row.replace("main", "other")):
+            self.notice().reset_mock()
+            with (self.subTest(reply=reply),
+                  mock.patch.object(nightly_run, "git", side_effect=["", reply]) as git,
+                  mock.patch.object(copies, "run_copy") as run):
+                self.assertEqual(self.type_check(), 2)
+            self.notice().assert_called_once_with(
+                "main", "sdlc", "nightly git ls-remote: expected one full commit ID for origin refs/heads/main")
+            run.assert_not_called()
+            self.assertEqual(git.call_count, 2)
 
     def test_the_queue_steps_name_the_nightly_owner(self) -> None:
         # A timer job sets no owner variable; the queue refuses a step that does not say who started it.
@@ -1182,17 +1240,17 @@ class TypeCheckVerbTests(unittest.TestCase):
 
     def test_a_run_with_no_result_tells_the_owner(self) -> None:
         for name, effect, status, reason in (
-                ("fetch", None, 2, "nightly git fetch origin +refs/heads/absent:refs/remotes/origin/absent"),
+                ("absent branch", None, 2, "nightly git ls-remote: expected one full commit ID for origin refs/heads/absent"),
                 ("refusal", first_step.FirstStepRefused("the queue refused the run"), 2, "the queue refused the run"),
                 ("placement exit", GATE_RESULT_UNKNOWN_STATUS, GATE_RESULT_UNKNOWN_STATUS,
                  f"The type check ended with exit {GATE_RESULT_UNKNOWN_STATUS}")):
             self.notice().reset_mock()
-            branch = "absent" if name == "fetch" else "main"
+            branch = "absent" if name == "absent branch" else "main"
             with (self.subTest(name=name),
                   mock.patch.object(copies, "run_copy", side_effect=effect if isinstance(effect, Exception) else None,
                                     return_value=effect) as run):
                 self.assertEqual(self.type_check("--branch", branch), status)
-                self.assertEqual(run.call_count, int(name != "fetch"))
+                self.assertEqual(run.call_count, int(name != "absent branch"))
                 branch_word, production, told = cast(tuple[str, str, str], self.notice().call_args.args)
                 self.assertEqual((branch_word, production), (branch, "sdlc"))
                 self.assertTrue(told.startswith(reason), told)
