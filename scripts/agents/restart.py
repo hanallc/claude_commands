@@ -3281,7 +3281,7 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
         if report is not None:
             report.record_time(targets_by_session.get(identity, identity), step, elapsed)
 
-    startup_batch = (herdr.RestartStartupBatch(conf.read("shutdown").whole("worker.stop_parallel"), record_startup)
+    startup_batch = (herdr.RestartStartupBatch(conf.read("shutdown").whole("restart.start_parallel"), record_startup)
                      if holders and after_stop is AfterStop.RESTART else None)
     blocked_by_holder: dict[staff.StaffId, set[staff.StaffId]] = {}
     record_save_failures: dict[str, OSError | ValueError] = {}
