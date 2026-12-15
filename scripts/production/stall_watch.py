@@ -1596,10 +1596,7 @@ def checkpoint_gate_observation(record: checkpoint_store.Checkpoint, gate: detac
     if gate.live:
         return record._replace(gate_seen=max(since, now), gate_active=True, seen_tick=None)
     finish = gate.finished_at
-    # A gate can end without a saved finish time.
-    if gate.unstamped_start is not None and (record.gate_seen is None or gate.unstamped_start > since):
-        finish = max(now, gate.unstamped_start)
-    elif record.gate_active and (finish is None or finish < since):
+    if record.gate_active and (finish is None or finish < now):
         finish = now
     if finish is not None and finish > since:
         return record._replace(gate_seen=finish, gate_active=False, seen_tick=None)

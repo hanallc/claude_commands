@@ -925,6 +925,24 @@ runpy.run_path(str(script), run_name='__main__')
         result = self.tick(now)
         self.assertEqual((result.returncode, result.stderr), (0, ""))
 
+    def save_checkpoint_gate(self, folder: Path, unit_id: str, name: str, started: float, end: float,
+                             *, stamped: bool = False) -> None:
+        runs = folder / detached_runs.DETACHED_RUNS_DIR
+        runs.mkdir(parents=True, exist_ok=True)
+        run_id = f"{name}@{unit_id}"
+        log = runs / f"{run_id}.log"
+        _ = log.write_text("Gate output\n")
+        os.utime(log, (end, end))
+        gate: detached_run_record.RunRecord = {
+            "run_id": run_id, "status": "running", "session_dir": str(folder), "worker": "director",
+            "staff_id": unit_id, "label": "gate", "command": ["scripts/lib/py", "scripts/production/gate.py"],
+            "log": str(log), "started_at": started, "pid": 0, "director_dir": str(folder), "done_message_file": "",
+        }
+        if stamped:
+            gate["status"] = "finished"
+            gate["finished_at"] = datetime.fromtimestamp(end, ZoneInfo("UTC")).isoformat(timespec="microseconds")
+        _ = (runs / f"{run_id}.json").write_text(json.dumps(gate))
+
     def checkpoint_send_settings(self, *, batch_bytes: int = 32768, timeout: int = 40) -> None:
         _ = (self.root / "send.conf").write_text(
             f"# whole: 1..1048576\ndirector_batch_bytes={batch_bytes}\n"
@@ -948,16 +966,12 @@ runpy.run_path(str(script), run_name='__main__')
         record = self.open_checkpoint(START)
         stall = self.checkpoint_stall_seconds()
         interval = CHECKPOINT_TICK_SECONDS
-        last_live = START + stall + interval
-        finished = last_live + interval / 2
-        with mock.patch.object(detached_runs, "unit_gate_activity") as activity:
-            activity.return_value = detached_runs.GateActivity(live=True)
-            self.check_checkpoint_tick(last_live)
-            activity.return_value = detached_runs.GateActivity(finished_at=finished)
-            self.check_checkpoint_tick(last_live + 2 * interval)
-            self.assertEqual(self.checkpoint_records(), [record._replace(gate_seen=finished)])
-            first_due = last_live + stall + interval
+        finished = START + 3 * interval / 2
+        first_due = START + stall + 2 * interval
+        with mock.patch.object(detached_runs, "unit_gate_activity",
+                               return_value=detached_runs.GateActivity(finished_at=finished)):
             self.check_checkpoint_tick(first_due - interval)
+            self.assertEqual(self.checkpoint_records(), [record._replace(gate_seen=finished)])
             self.check_checkpoint_tick(first_due)
             self.assertEqual(self.checkpoint_notices(), [])
             self.check_checkpoint_tick(first_due + interval)
@@ -966,19 +980,20 @@ runpy.run_path(str(script), run_name='__main__')
         self.assertIn("from 2026-10-06 12:00 PDT", notices[0]["text"])
         self.assertEqual(self.checkpoint_records()[0].reported, first_due + interval)
 
-    def test_checkpoint_notice_waits_from_detection_of_a_dead_gate(self) -> None:
+    def test_checkpoint_notice_waits_until_overlapping_gates_end(self) -> None:
         record = self.open_checkpoint(START)
         stall = self.checkpoint_stall_seconds()
         interval = CHECKPOINT_TICK_SECONDS
         detected = START + stall + 3 * interval
         ended = record._replace(gate_seen=detected)
-        with mock.patch.object(detached_runs, "unit_gate_activity") as activity:
-            activity.return_value = detached_runs.GateActivity(live=True)
+        folder = self.root / "gate-runs"
+        self.save_checkpoint_gate(folder, record.unit_id, "stamped", START, detected - 3 * interval / 2, stamped=True)
+        self.save_checkpoint_gate(folder, record.unit_id, "unstamped", START + interval, detected - interval / 2)
+        with mock.patch.object(detached_runs, "unit_gate_activity", return_value=detached_runs.GateActivity(live=True)):
             self.check_checkpoint_tick(detected - 2 * interval)
-            live, = self.checkpoint_records()
-            self.assertEqual(stall_watch.checkpoint_gate_observation(live, detached_runs.GateActivity(), detected),
-                             ended)
-            activity.return_value = detached_runs.GateActivity(unstamped_start=START + interval)
+        live, = self.checkpoint_records()
+        self.assertEqual(stall_watch.checkpoint_gate_observation(live, detached_runs.GateActivity(), detected), ended)
+        with mock.patch.object(detached_runs, "director_run_folder", return_value=folder):
             self.check_checkpoint_tick(detected)
             self.assertEqual(self.checkpoint_records(), [ended])
             self.check_checkpoint_tick(detected + stall)
@@ -988,33 +1003,35 @@ runpy.run_path(str(script), run_name='__main__')
         self.assertEqual(len(self.checkpoint_notices()), 1)
         self.assertEqual(self.checkpoint_records()[0].reported, detected + stall + 2 * interval)
 
-    def test_first_gate_check_times_an_unstamped_end_when_the_gate_started_earlier(self) -> None:
+    def test_first_gate_check_uses_the_log_time_of_a_dead_gate(self) -> None:
         record = self.open_checkpoint(START)
         stall = self.checkpoint_stall_seconds()
         interval = CHECKPOINT_TICK_SECONDS
-        detected = START + stall + interval
-        dead = detached_runs.GateActivity(unstamped_start=START - interval)
-        with mock.patch.object(detached_runs, "unit_gate_activity", return_value=dead):
-            self.check_checkpoint_tick(detected)
-            self.assertEqual(self.checkpoint_records(), [record._replace(gate_seen=detected)])
-            self.check_checkpoint_tick(detected + stall)
-            self.check_checkpoint_tick(detected + stall + interval)
+        finished = START + 3 * interval / 2
+        first_due = START + stall + 2 * interval
+        folder = self.root / "gate-runs"
+        self.save_checkpoint_gate(folder, record.unit_id, "unstamped", START - interval, finished)
+        with mock.patch.object(detached_runs, "director_run_folder", return_value=folder):
+            self.check_checkpoint_tick(first_due - interval)
+            self.assertEqual(self.checkpoint_records(), [record._replace(gate_seen=finished)])
+            self.check_checkpoint_tick(first_due)
             self.assertEqual(self.checkpoint_notices(), [])
-            reported = detected + stall + 2 * interval
+            reported = first_due + interval
             self.check_checkpoint_tick(reported)
         self.assertEqual(len(self.checkpoint_notices()), 1)
         saved, = self.checkpoint_records()
-        self.assertEqual((saved.gate_seen, saved.reported), (detected, reported))
+        self.assertEqual((saved.gate_seen, saved.reported), (finished, reported))
 
-    def test_checkpoint_notice_keeps_its_time_after_an_earlier_gate(self) -> None:
+    def test_checkpoint_notice_keeps_its_time_after_an_earlier_dead_gate(self) -> None:
         interval = CHECKPOINT_TICK_SECONDS
         first = self.open_checkpoint(START)
         later = first._replace(phase="later", event_id="later-event", time=START + 2 * interval)
         self.assertTrue(checkpoint_store.save(self.state, later))
         finished = START + interval
         due = finished + self.checkpoint_stall_seconds() + interval
-        with mock.patch.object(detached_runs, "unit_gate_activity",
-                               return_value=detached_runs.GateActivity(finished_at=finished)):
+        folder = self.root / "gate-runs"
+        self.save_checkpoint_gate(folder, first.unit_id, "unstamped", START - interval, finished)
+        with mock.patch.object(detached_runs, "director_run_folder", return_value=folder):
             self.check_checkpoint_tick(due - interval)
             self.assertCountEqual(self.checkpoint_records(), [first._replace(gate_seen=finished), later])
             self.check_checkpoint_tick(due)

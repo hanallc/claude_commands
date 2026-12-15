@@ -495,10 +495,35 @@ def record_lock(path: Path) -> Generator[None]:
         yield
 
 
+_SYSTEMD_RUN_VALUE_OPTIONS = frozenset({
+    "--host", "--machine", "--unit", "--property", "--description", "--slice", "--expand-environment",
+    "--service-type", "--uid", "--gid", "--nice", "--working-directory", "--root-directory", "--setenv",
+    "--json", "--job-mode", "--background", "--path-property", "--socket-property", "--on-active", "--on-boot",
+    "--on-startup", "--on-unit-active", "--on-unit-inactive", "--on-calendar", "--timer-property",
+})
+
+
 def _scope_command_tail(command: Sequence[str]) -> list[str] | None:
     """Read the command after a systemd-run scope wrapper."""
-    if command and Path(command[0]).name == "systemd-run" and "--scope" in command and "--" in command:
-        return list(command[command.index("--") + 1:])
+    if not command or Path(command[0]).name != "systemd-run":
+        return None
+    scope = False
+    options = iter(enumerate(command[1:], start=1))
+    for index, option in options:
+        if option in ("-", "--") or not option.startswith("-"):
+            start = index + 1 if option == "--" else index
+            return list(command[start:]) if scope else None
+        if option.startswith("--"):
+            name, equals, _ = option.partition("=")
+            scope |= option == "--scope"
+            if not equals and name in _SYSTEMD_RUN_VALUE_OPTIONS:
+                _ = next(options, None)
+        else:
+            for position, flag in enumerate(option[1:], start=2):
+                if flag in "HMupE":
+                    if position == len(option):
+                        _ = next(options, None)
+                    break
     return None
 
 
@@ -2289,7 +2314,6 @@ def run_finish_time(record: RunRecord) -> float | RunFinishedBefore | RunFinishT
 class GateActivity:
     live: bool = False
     finished_at: float | None = None
-    unstamped_start: float | None = None
 
 
 def _unit_gate_run_folders(identity: staff.StaffId) -> dict[Path, set[staff.StaffId]]:
@@ -2311,8 +2335,8 @@ def unit_gate_activity(identity: staff.StaffId) -> GateActivity:
     """Read live gates and the latest gate end evidence for the unit."""
     from scripts.lib.build_steps import CopiesRunCommand, command_program, copies_run_command
 
+    live = False
     finished: list[float] = []
-    unstamped: list[float] = []
     for folder, owners in _unit_gate_run_folders(identity).items():
         for path, raw in _staff_run_objects(folder / DETACHED_RUNS_DIR, owners):
             if not _is_run_record(raw) or staff.StaffId(raw["staff_id"]) not in owners:
@@ -2326,16 +2350,21 @@ def unit_gate_activity(identity: staff.StaffId) -> GateActivity:
             end = run_finish_time(raw)
             if raw["status"] == "running" and isinstance(end, RunFinishTimeUnknown):
                 if raw.get("command_pid") or raw.get("command_group") or _has_saved_cgroup(raw):
-                    live = not _command_has_ended(raw, raw["pid"])
+                    running = not _command_has_ended(raw, raw["pid"])
                 else:
-                    live = _command_can_still_run(path, dict(raw))
-                if live:
-                    return GateActivity(live=True)
+                    running = _command_can_still_run(path, dict(raw))
+                if running:
+                    live = True
+                    continue
             if isinstance(end, RunFinishTimeUnknown):
-                unstamped.append(raw["started_at"])
+                try:
+                    finished.append(Path(raw["log"]).stat().st_mtime)
+                except FileNotFoundError:
+                    with contextlib.suppress(FileNotFoundError):
+                        finished.append(path.stat().st_mtime)
             else:
                 finished.append(end.exclusive_bound if isinstance(end, RunFinishedBefore) else end)
-    return GateActivity(finished_at=max(finished, default=None), unstamped_start=max(unstamped, default=None))
+    return GateActivity(live=live, finished_at=max(finished, default=None))
 
 
 @dataclass(frozen=True)
