@@ -100,8 +100,6 @@ STATE_IN_FLIGHT = "repair_in_flight"
 STATE_PENDING = "fixed_pending_review"
 STATE_ACCEPTED = "accepted"
 STATE_ROUTED = "routed"
-STATE_HELD = "held_for_decision"
-STATE_DECIDED = "decided"
 KEEP_CATEGORIES = ("regression", "broken", "gate", "ruling")
 
 
@@ -364,7 +362,7 @@ def _read_state(
     """Load the phase's ledger: the live file, a parked one, or a fresh one."""
     instance_id, phase_id = _phase_identity(session_dir, phase, closed_phase_ok=closed_phase_ok,
                                             late_finding=late_finding)
-    state = read_phase_ledger(session_dir, instance_id, phase_id, now)
+    state = _read_saved_ledger(session_dir, instance_id, phase_id, now)
     if not (closed_phase_ok or late_finding) and not instance_id and _string(state.get("phase_instance_id")):
         ledger_phase = _string(state.get("phase_id"))
         raise SystemExit(f"Phase {ledger_phase} is not open (open phases: none)")
@@ -374,7 +372,20 @@ def _read_state(
 def read_phase_ledger(
     session_dir: Path, instance_id: str, phase_id: str, now: float,
 ) -> dict[str, object]:
-    """Read the selected instance's ledger without changing the current phase."""
+    """Read the selected ledger with the current finding states and lenses."""
+    state = _read_saved_ledger(session_dir, instance_id, phase_id, now)
+    current: dict[str, object] = {}
+    for finding_id, value in _findings(state).items():
+        entry = _object_dict(value)
+        if entry is not None and not _retired_finding(entry):
+            current[finding_id] = {**entry, "lens": _current_lenses(entry)}
+    return {**state, "findings": current}
+
+
+def _read_saved_ledger(
+    session_dir: Path, instance_id: str, phase_id: str, now: float,
+) -> dict[str, object]:
+    """Read the saved ledger without changing the current phase."""
     path = _state_path(session_dir)
     parked = _parked_path(session_dir, instance_id)
     if not path.exists() and instance_id and parked.exists():
@@ -407,9 +418,18 @@ def _findings(state: dict[str, object]) -> dict[str, object]:
     return findings
 
 
+def _retired_finding(entry: object) -> bool:
+    saved = _object_dict(entry)
+    return saved is not None and saved.get("state") in ("held_for_decision", "decided")
+
+
+def _finding_ids(state: dict[str, object]) -> list[str]:
+    return sorted(key for key, entry in _findings(state).items() if not _retired_finding(entry))
+
+
 def _finding(state: dict[str, object], finding_id: str) -> dict[str, object]:
     entry = _object_dict(_findings(state).get(finding_id))
-    if entry is None:
+    if entry is None or _retired_finding(entry):
         raise SystemExit(f"Unknown finding id: {finding_id}")
     return entry
 
@@ -625,6 +645,13 @@ def _gating_severities(state: dict[str, object]) -> tuple[str, ...]:
     return FIRST_ROUND_GATING if not _live_rounds(state) else LATER_ROUND_GATING
 
 
+def _current_lenses(entry: dict[str, object]) -> str:
+    lens = _string(entry.get("lens"))
+    if lens == LEGACY_BOTH_LENS:
+        return lens
+    return ",".join(part for part in lens.split(",") if part in REVIEW_LENSES)
+
+
 def _summarize(entry: dict[str, object]) -> dict[str, object]:
     summary: dict[str, object] = {
         "id": _string(entry.get("id")),
@@ -633,7 +660,7 @@ def _summarize(entry: dict[str, object]) -> dict[str, object]:
         "file": _string(entry.get("file")),
         "title": _string(entry.get("title")),
         "caught_by": _string(entry.get("caught_by")),
-        "lens": _string(entry.get("lens")),
+        "lens": _current_lenses(entry),
         "fix_attempts": _integer(entry.get("fix_attempts")),
         "reopen_count": _integer(entry.get("reopen_count")),
     }
@@ -651,7 +678,7 @@ def _summarize(entry: dict[str, object]) -> dict[str, object]:
 
 def _open_entries(state: dict[str, object], severities: tuple[str, ...]) -> list[dict[str, object]]:
     selected: list[dict[str, object]] = []
-    for finding_id in sorted(_findings(state)):
+    for finding_id in _finding_ids(state):
         entry = _finding(state, finding_id)
         if _string(entry.get("state")) != STATE_OPEN:
             continue
@@ -671,14 +698,14 @@ def _in_flight_ids(state: dict[str, object]) -> list[str]:
 def _ids_in_state(state: dict[str, object], wanted: str) -> list[str]:
     return [
         finding_id
-        for finding_id in sorted(_findings(state))
+        for finding_id in _finding_ids(state)
         if _string(_finding(state, finding_id).get("state")) == wanted
     ]
 
 
 def _open_counts(state: dict[str, object]) -> dict[str, int]:
     counts = {severity: 0 for severity in SEVERITIES}
-    for finding_id in sorted(_findings(state)):
+    for finding_id in _finding_ids(state):
         entry = _finding(state, finding_id)
         if _string(entry.get("state")) == STATE_OPEN:
             severity = _string(entry.get("severity"))
@@ -704,13 +731,13 @@ def _advisory_reason(
     # Reopens are checked first: a finding that was accepted and then invalidated
     # again says more about the repair than its raw dispatch count does, and the
     # two thresholds are reached on the same round in the ordinary flow.
-    for finding_id in sorted(_findings(state)):
+    for finding_id in _finding_ids(state):
         entry = _finding(state, finding_id)
         if _string(entry.get("state")) != STATE_OPEN:
             continue
         if _integer(entry.get("reopen_count")) >= settings_read.whole("max_reopens"):
             return f"{finding_id} reopened {_integer(entry.get('reopen_count'))} times after being accepted"
-    for finding_id in sorted(_findings(state)):
+    for finding_id in _finding_ids(state):
         entry = _finding(state, finding_id)
         if _string(entry.get("state")) != STATE_OPEN:
             continue
@@ -751,17 +778,9 @@ def _open(args: argparse.Namespace) -> None:
     phase = _arg_string(args, "phase")
     state = _read_state(session_dir, now, phase, late_finding=bool(phase))
     severity = _arg_string(args, "severity")
-    held = bool(getattr(args, "held_for_decision", False))
     accepted = bool(getattr(args, "accepted", False))
     if accepted and (not phase or _string(state.get("phase_instance_id")) in _open_instances(session_dir)):
         raise SystemExit("--accepted records a late finding in a closed phase; an open phase accepts a finding after review")
-    if accepted and held:
-        raise SystemExit("--accepted and --held-for-decision exclude each other")
-    lenses = _arg_string(args, "lens").split(",")
-    if held and "simplify" not in lenses:
-        raise SystemExit("--held-for-decision requires --lens simplify")
-    if "simplify" in lenses and severity != "minor":
-        raise SystemExit("simplify findings require --severity minor")
     ordinal = _integer(state.get("next_ordinal"), 1)
     finding_id = f"F{ordinal:03d}"
     entry: dict[str, object] = {
@@ -773,7 +792,7 @@ def _open(args: argparse.Namespace) -> None:
         "detail": _arg_string(args, "detail"),
         "caught_by": _caught_by(args),
         "lens": _arg_string(args, "lens"),
-        "state": STATE_HELD if held else STATE_ACCEPTED if accepted else STATE_OPEN,
+        "state": STATE_ACCEPTED if accepted else STATE_OPEN,
         "opened_at": now,
         "opened_round": len(_rounds(state)),
         "fix_attempts": 0,
@@ -830,11 +849,6 @@ def _verdict(args: argparse.Namespace) -> None:
     entry = _finding(state, finding_id)
     outcome = _arg_string(args, "state")
     current = _string(entry.get("state"))
-    answer = _string((_object_dict(entry.get("decision")) or {}).get("answer"))
-    if current == STATE_DECIDED and answer == "declined":
-        raise SystemExit(f"{finding_id} is closed by the declined decision; no closure verdict can change it")
-    if current == STATE_HELD or (current == STATE_DECIDED and answer != "approved"):
-        raise SystemExit(f"{finding_id} requires the user's decision; no closure verdict can change it")
     # A verdict judges a repair that exists. While one is in flight nothing has
     # confirmed any edit landed, so there is nothing a reviewer could have read.
     if current == STATE_IN_FLIGHT:
@@ -1087,7 +1101,7 @@ def _dispatch(args: argparse.Namespace) -> None:
     gating = _gating_severities(state)
     expected = {_string(entry.get("id")) for entry in _open_entries(state, gating)}
     covered = {value.strip() for value in _arg_string(args, "covers").split(",") if value.strip()}
-    unknown = sorted(covered - set(_findings(state)))
+    unknown = sorted(covered - set(_finding_ids(state)))
     if unknown:
         raise SystemExit("Unknown finding ids in --covers: " + ", ".join(unknown))
     missing = sorted(expected - covered)
@@ -1233,28 +1247,23 @@ def _record_decision_event(session_dir: Path, state: dict[str, object], entry: d
 
 
 def _decision(args: argparse.Namespace) -> None:
-    """Record the user's answer without applying the proposed change.
-
-    An accepted finding keeps its state: a reviewer already accepted its repair, so the answer
-    reopens nothing. A ruling is the saved `decision`, whatever state the finding is in.
-    """
+    """Record the user's answer and keep the accepted finding's state."""
     session_dir = _session_dir(args)
     now = _now_epoch()
     state = _read_state(session_dir, now, _arg_string(args, "phase"), closed_phase_ok=True)
     entry = _finding(state, _arg_string(args, "id"))
-    current = _string(entry.get("state"))
     withdrawing = hasattr(args, "withdraw")
-    if current not in (STATE_HELD, STATE_DECIDED, STATE_ACCEPTED):
-        raise SystemExit("Only a held, decided or accepted finding can receive an answer")
+    if entry.get("state") != STATE_ACCEPTED:
+        raise SystemExit("Only an accepted finding can receive an answer")
     previous = _object_dict(entry.get("decision"))
     if previous is None and withdrawing:
-        raise SystemExit("--withdraw requires a decided finding; this finding has no ruling to withdraw")
+        raise SystemExit("--withdraw requires an existing ruling")
     answer = _arg_string(args, "answer")
     words = _arg_string(args, "user_words").strip()
     repeated = (previous is not None and previous.get("answer") == answer
                 and previous.get("user_words") == words)
     if previous is not None and not withdrawing and not repeated:
-        raise SystemExit("This finding is decided; use --withdraw to replace its current ruling")
+        raise SystemExit("The finding has a ruling. To replace it, use --withdraw.")
     decision: dict[str, object] = {
         "answer": answer,
         "user_words": _required_text(args, "user_words"),
@@ -1264,8 +1273,6 @@ def _decision(args: argparse.Namespace) -> None:
         if previous is not None:
             withdrew = {**previous, "withdrawn_epoch": now, "withdraw_reason": _required_text(args, "withdraw")}
             entry["decision_history"] = [*_object_list(entry.get("decision_history")), withdrew]
-        if current != STATE_ACCEPTED:
-            entry["state"] = STATE_DECIDED
         entry["decision"] = decision
         _write_state(session_dir, state)
     _record_decision_event(session_dir, state, entry)
@@ -1276,7 +1283,7 @@ def _status(args: argparse.Namespace) -> None:
     session_dir = _session_dir(args)
     now = _now_epoch()
     state = _read_state(session_dir, now, _arg_string(args, "phase"), closed_phase_ok=True)
-    findings = [_summarize(_finding(state, key)) for key in sorted(_findings(state))]
+    findings = [_summarize(_finding(state, key)) for key in _finding_ids(state)]
     payload: dict[str, object] = {
         "phase_id": _string(state.get("phase_id")),
         "rounds_completed": len(_live_rounds(state)),
@@ -1284,7 +1291,6 @@ def _status(args: argparse.Namespace) -> None:
         "in_flight": _in_flight_ids(state),
         "repair_round": _repair_round(state, session_dir),
         "routed": [_summarize(_finding(state, key)) for key in _ids_in_state(state, STATE_ROUTED)],
-        "held_for_decision": [_summarize(_finding(state, key)) for key in _ids_in_state(state, STATE_HELD)],
         "gating_severities": list(_gating_severities(state)),
         "open_counts": _open_counts(state),
         "findings": findings,
@@ -1337,12 +1343,11 @@ def _build_parser() -> argparse.ArgumentParser:
     # quality, and `ux` is the UX screenshot reviewer's. Empty for a closure
     # review or the main review alone.
     _ = opened.add_argument("--lens", type=_lens_list, default="")
-    _ = opened.add_argument("--held-for-decision", action="store_true")
     _ = opened.add_argument("--accepted", action="store_true",
                             help="record a late finding in a closed phase as already fixed")
     opened.set_defaults(handler=_open)
 
-    decision = subparsers.add_parser("decision", help="record the user's answer to a held or decided finding")
+    decision = subparsers.add_parser("decision", help="record the user's answer to an accepted finding")
     _ = decision.add_argument("--session-dir", required=True)
     _ = decision.add_argument("--phase", default="", help=PHASE_HELP)
     _ = decision.add_argument("--id", required=True)

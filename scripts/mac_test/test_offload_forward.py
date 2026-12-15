@@ -8,6 +8,7 @@ import json
 import os
 import shlex
 import signal
+import sys
 import time
 from pathlib import Path
 from typing import cast
@@ -78,7 +79,8 @@ class OffloadForwardTests(OffloadCommandFixture):
         words = shlex.split(remote)
         forwarded_start = words.index(f"SHOT_OUTPUT={value}")
         self.assertEqual(words[forwarded_start:forwarded_start + 3], [f"SHOT_OUTPUT={value}", f"PATH={self.environment['PATH']}", f"SHOT_OUTPUT={value}"])
-        self.assertEqual(words[forwarded_start + 3], "PATH=$HOME/.claude/scripts/mac_test/cargo_gate/bin:$HOME/.cargo/bin:$PATH")
+        self.assertEqual(words[forwarded_start + 3], "PATH=$HOME/.claude/scripts/mac_test/cargo_gate/bin:"
+                         + "$HOME/.claude/scripts/mac_test/run_token_bin:$HOME/.cargo/bin:$PATH")
         self.assertIn("MACOSX_DEPLOYMENT_TARGET=14.0", words)
         self.assertNotIn("UNNAMED_PRIVATE_VALUE", remote)
         self.assertNotIn("never sent", remote)
@@ -144,20 +146,9 @@ sys.exit(sweep.sweep_workspace(sys.argv[1], config, False, recent_minutes,
         )
         command = offload.remote_test_command(config, request, HANA)
         self.assertEqual(command, expected)
-        fetch = offload.remote_test_command(config, replace(request, fetch=offload.FetchFolder("target/shots")), HANA)
-        guarded_fetch = (
-            '"$HOME/.claude/scripts/lib/py" -c '
-            + shlex.quote(
-                "import sys\n"
-                + "from scripts.copies.copies import CopyError, clear_mirror_fetch_folder\n"
-                + "try:\n"
-                + "    clear_mirror_fetch_folder(sys.argv[1])\n"
-                + "except (CopyError, OSError, ValueError) as error:\n"
-                + '    sys.exit(f"mac_test: {error}")'
-            )
-            + " target/shots && "
-        )
-        self.assertTrue(fetch.startswith(setup + guarded_fetch + "run_nextest_logged() "))
+        fetch = offload.remote_test_command(config, replace(request, fetch=offload.FetchFolder("target/shots")), HANA,
+                                            fetch_prepared_by_mirror=True)
+        self.assertTrue(fetch.startswith(setup + "run_nextest_logged() "))
         self.assertTrue(fetch.endswith("; echo mac_cleanup=kept"))
         self.assertNotIn(free_space.IMPORTANT_USAGE_KEY, fetch)
         self.assertNotIn("rm -rf -- target/shots", command)
@@ -274,7 +265,10 @@ sys.exit(sweep.sweep_workspace(sys.argv[1], config, False, recent_minutes,
         self.assertTrue(checkout.is_relative_to(self.root))
         self.assertEqual(pull[-2], f"mac:{shlex.quote(str(checkout / 'target/shots'))}/")
         self.assertTrue(any(arg.startswith("--rsync-path=") and "run_after_mac_floor_group" in arg for arg in pull))
-        self.assertTrue(pull[-1].endswith("/fetched/call-forward.partial/target/shots/"))
+        if sys.platform == "darwin":
+            self.assertEqual(pull[-1], "./")
+        else:
+            self.assertRegex(pull[-1], r"^/proc/self/fd/[0-9]+/$")
         rows = [cast(dict[str, object], json.loads(line))
                 for path in (self.root / "buildlog").glob("*/*.jsonl")
                 for line in path.read_text().splitlines()]
@@ -449,7 +443,8 @@ fi
         def rmdir_with_sigterm(
             path: str | bytes | os.PathLike[str] | os.PathLike[bytes], *, dir_fd: int | None = None,
         ) -> None:
-            if os.fsdecode(path) == str(expired):
+            if (os.fsdecode(path) == expired.name and dir_fd is not None
+                    and os.path.samestat(os.fstat(dir_fd), fetched.stat())):
                 signal.raise_signal(signal.SIGTERM)
             rmdir(path, dir_fd=dir_fd)
 

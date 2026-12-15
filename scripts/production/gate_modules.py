@@ -3,10 +3,32 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import cast
+
+
+FAST_TRACK_IMPORTS = "BUILDLOG_FAST_TRACK_IMPORTS"
 
 
 class GateRefused(Exception):
     """A gate precondition or operation failed; no later step may run."""
+
+
+def read_import_paths(value: object) -> tuple[str, ...]:
+    """Read the repository paths for the Python import checks."""
+    if not isinstance(value, list):
+        raise ValueError("The import list must be a list of paths")
+    paths: list[str] = []
+    for name in cast(list[object], value):
+        if not isinstance(name, str):
+            raise ValueError("The import list must contain strings")
+        path = Path(name)
+        if (path.is_absolute() or path.as_posix() != name or path.suffix != ".py"
+                or not all(part.isidentifier() for part in path.with_suffix("").parts)):
+            raise ValueError(f"Not a Python package module: {name}")
+        paths.append(name)
+    if len(paths) != len(set(paths)):
+        raise ValueError("The import list contains duplicate paths")
+    return tuple(paths)
 
 
 def test_module_name(repo: Path, suite: str, path: Path) -> str:

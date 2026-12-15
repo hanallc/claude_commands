@@ -5,7 +5,7 @@ from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr
 from dataclasses import replace
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from io import StringIO
 import fcntl
@@ -16,7 +16,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-from typing import cast, override
+from typing import ClassVar, cast, override
 import unittest
 from unittest import mock
 
@@ -25,13 +25,15 @@ from scripts.aws_target import admin_secrets, aws_page, aws_target, deploy, ledg
 from scripts.aws_target import config as aws_config
 from scripts.aws_target import plan_identity, quota_requests
 from scripts.aws_target.control_test_support import TestClock
-from scripts.aws_target.ledger_test_support import CostFixture, git_only, text_setting, write_settled_bill
+from scripts.aws_target.ledger_test_support import CostFixture, git_only, write_settled_bill
 from scripts.buildlog import aws_report
 from scripts.for_you import action
 from scripts.lib import atomic_file, conf
 from scripts.message import send_budget
 from scripts.notify import push_texts
 from scripts.notify.user_action import ActionRequired
+from scripts.production import staff
+from scripts.production.staff_test_support import duty_holder_fixture
 from scripts.review_links import console_theme, review_link
 
 
@@ -220,7 +222,8 @@ region_transfer_usd={"us-west-1":0.00015}
         self.assertEqual(len(ledger.rows(document, 'regions')), len(self.regions))
         self.assertEqual(aws_target.snapshot_failures(document), ())
         self.assertEqual(self.notices, [])
-        first, second = spot_table.spot_tables(self.state, int(self.clock.now), settings_path=self.settings).quota_requests
+        first, second = spot_table.spot_tables(self.state, int(self.clock.now), conf.read_or_repository('cloud_gate'),
+            settings_path=self.settings).quota_requests
         self.assertEqual(first.standard, quota_requests.QuotaRequest(quota_requests.QuotaRequestStatus.CASE_OPENED,
             Decimal(32), datetime(2026, 1, 2, 3, tzinfo=UTC), datetime(2026, 1, 3, 4, tzinfo=UTC)))
         self.assertEqual(first.gpu, quota_requests.NoQuotaRequest())
@@ -302,9 +305,10 @@ region_transfer_usd={"us-west-1":0.00015}
                 self.assertEqual(len(ledger.rows(document, 'regions')), len(self.regions))
                 self.assertTrue(all(row.read_at == self.clock.now for row in ledger.read_spot_prices(self.state)))
                 self.assertEqual(aws_target.snapshot_failures(document), ())
+                reason = 'timeout' if isinstance(failure, subprocess.TimeoutExpired) else 'QuotaHistoryUnavailable'
                 self.assertEqual(ledger.rows(document, 'quota_requests'), tuple(
-                    {'region': region, 'standard': {'state': 'read_failed', 'reason': 'QuotaHistoryUnavailable'},
-                     'gpu': {'state': 'read_failed', 'reason': 'QuotaHistoryUnavailable'}} for region in self.regions))
+                    {'region': region, 'standard': {'state': 'read_failed', 'reason': reason},
+                     'gpu': {'state': 'read_failed', 'reason': reason}} for region in self.regions))
 
     def test_snapshot_history_shares_one_deadline_across_quota_calls(self) -> None:
         credential = mock.Mock(spec=plan_identity.PlanCredentials, environment=mock.Mock(return_value={}))
@@ -339,7 +343,7 @@ region_transfer_usd={"us-west-1":0.00015}
                 document = aws_target.read_snapshot(self.state)
                 self.assertEqual(len(ledger.rows(document, 'regions')), len(self.regions))
                 missing = quota_requests.QuotaRequestsNotMeasured(str(error))
-                self.assertEqual(spot_table.spot_tables(self.state, int(self.clock.now),
+                self.assertEqual(spot_table.spot_tables(self.state, int(self.clock.now), conf.read_or_repository('cloud_gate'),
                     settings_path=self.settings).quota_requests, tuple(
                         quota_requests.RegionalQuotaRequests(region, missing, missing) for region in self.regions))
 
@@ -348,7 +352,8 @@ region_transfer_usd={"us-west-1":0.00015}
         document = aws_target.read_snapshot(self.state)
         del document['quota_requests']
         _ = (self.state / 'spot-prices.json').write_text(json.dumps(document))
-        tables = spot_table.spot_tables(self.state, int(self.clock.now), settings_path=self.settings)
+        tables = spot_table.spot_tables(self.state, int(self.clock.now), conf.read_or_repository('cloud_gate'),
+            settings_path=self.settings)
         missing = quota_requests.QuotaRequestsNotMeasured('The snapshot has no quota request history for this region.')
         self.assertEqual(tables.quota_requests, tuple(
             quota_requests.RegionalQuotaRequests(region, missing, missing) for region in self.regions))
@@ -356,10 +361,10 @@ region_transfer_usd={"us-west-1":0.00015}
 
     def test_snapshot_writes_prices_and_quotas_with_one_atomic_write_and_limits_repeats(self) -> None:
         self.assertFalse((self.state / 'gate-deployment.json').exists())
-        with mock.patch.object(aws_target, 'write_text_atomic', wraps=atomic_file.write_text_atomic) as write:
+        with mock.patch.object(ledger, 'publish_spot_snapshot', wraps=ledger.publish_spot_snapshot) as write:
             self.assertEqual(self.snapshot(), 0)
         write.assert_called_once()
-        self.assertEqual(write.call_args.args[0], self.state / 'spot-prices.json')
+        self.assertEqual(write.call_args.args[0], self.state)
         prices = ledger.read_spot_prices(self.state)
         self.assertEqual(len(prices), len(self.regions) * len(self.sizes) * 2)
         self.assertTrue(all(row.read_at == self.clock.now for row in prices))
@@ -533,7 +538,7 @@ region_transfer_usd={"us-west-1":0.00015}
         before = {path: path.read_bytes() for path in self.state.iterdir()}
         with (mock.patch.object(subprocess, 'run', side_effect=AssertionError('No external command')),
               mock.patch.object(admin_secrets.AdminSecretSession, 'get', side_effect=AssertionError('No administrator key'))):
-            tables = spot_table.spot_tables(self.state, int(self.clock.now))
+            tables = spot_table.spot_tables(self.state, int(self.clock.now), conf.read_or_repository('cloud_gate'))
         cells = {cell for table in tables.prices for row in table.rows for cell in row[1:]}
         self.assertTrue(any(cell.startswith('0.2500 [old ') for cell in cells))
         self.assertFalse(any('0.3000' in cell for cell in cells))
@@ -563,13 +568,15 @@ region_transfer_usd={"us-west-1":0.00015}
         home, other = self.regions
         events: list[dict[str, object]] = []
         for attempt, size, region, box_s in (('fast', fast, home, 360), ('slow', slow, home, 720)):
-            row: dict[str, object] = {'attempt': attempt, 'instance_type': size, 'mode': 'gate', 'region': region}
+            row: dict[str, object] = {'attempt': attempt, 'instance_type': size, 'mode': 'gate', 'region': region,
+                                      'gate_job': {'step': 'test-all'}}
             events.extend(({**row, 'time': self.clock.now - 3600 - box_s, 'result': 'launched'},
                            {**row, 'time': self.clock.now - 3600, 'result': 'finished', 'gate_s': box_s - 60}))
         events.append({'attempt': 'fast', 'instance_type': fast, 'mode': 'gate', 'region': home, 'result': 'refused',
                        'time': self.clock.now - 3600 - 400, 'error_code': 'InsufficientInstanceCapacity'})
         _ = (self.state / 'cloud-gate-launches.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in events))
-        gate_runs = spot_table.spot_tables(self.state, int(self.clock.now), settings_path=self.settings).runs[0]
+        gate_runs = spot_table.spot_tables(self.state, int(self.clock.now), conf.read_or_repository('cloud_gate'),
+            settings_path=self.settings).runs[0]
         tables = {table.title: table for table in gate_runs.tables}
 
         # At 0.25 USD/h, 6 minutes cost 0.0250 USD and 12 minutes cost 0.0500 USD.
@@ -609,10 +616,17 @@ region_transfer_usd={"us-west-1":0.00015}
         book.record_inventory(ledger.ResourceInventory(now - 900,
             (ledger.PricedResource('fixture-fixed', Decimal(0)),), 'fixture'))
         gate_job = {'kind': 'StepJob', 'step': 'test-all', 'unit': '', 'branch': '', 'modules': 0}
-        job_fields: tuple[dict[str, object], ...] = ({}, {'gate_job': gate_job},
-            {'gate_job': {'kind': 'GateJobNotRecorded'}}, {'gate_job': {'kind': 'FutureGateJob'}},
-            {'gate_job': {**gate_job, 'modules': []}})
-        for job_field in job_fields:
+        # List 1254 excludes rows without a recorded step from full-run timing evidence.
+        no_measurement = [region, '—', '0']
+        measured = [region, '6.0', '1']
+        cases: tuple[tuple[dict[str, object], list[str]], ...] = (
+            ({}, no_measurement),
+            ({'gate_job': gate_job}, measured),
+            ({'gate_job': {'kind': 'GateJobNotRecorded'}}, no_measurement),
+            ({'gate_job': {'kind': 'FutureGateJob'}}, no_measurement),
+            ({'gate_job': {**gate_job, 'modules': []}}, measured),
+        )
+        for job_field, expected in cases:
             with self.subTest(job_field=job_field):
                 rows = ({**launched, **job_field}, {**finished, **job_field})
                 _ = book.launch_history_path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
@@ -628,7 +642,7 @@ region_transfer_usd={"us-west-1":0.00015}
                 payload = page.read_text().split('<script id="aws-prices-data" type="application/json">', 1)[1]
                 data = cast(aws_page.PageData, json.loads(payload.split('</script>', 1)[0]))
                 table = next(table for table in data['runs'][0]['tables'] if table.get('title') == size)
-                self.assertEqual(table['rows'][0][:3], [region, '6.0', '1'])
+                self.assertEqual(table['rows'][0][:3], expected)
 
     def test_paid_run_cell_counts_the_runs_whose_bill_is_still_due(self) -> None:
         self.assertEqual(self.snapshot(), 0)
@@ -651,7 +665,8 @@ region_transfer_usd={"us-west-1":0.00015}
                                      ledger.REGION_USAGE_PREFIXES[home][-1] + '-SpotUsage:' + billed_size,
                                      Decimal('0.05'), Decimal('0.1'), 'Hrs'),))
         write_settled_bill(self.state, bill, self.settings)
-        tables = spot_table.spot_tables(self.state, self.clock.now, settings_path=self.settings)
+        tables = spot_table.spot_tables(self.state, self.clock.now, conf.read_or_repository('cloud_gate'),
+            settings_path=self.settings)
         cells = {table.title: table.rows[0][6] for table in tables.runs[0].tables}
         self.assertEqual(cells[billed_size], '0.0500 (1 bill due)')
         self.assertEqual(cells[due_size], '1 bill due')
@@ -664,6 +679,8 @@ region_transfer_usd={"us-west-1":0.00015}
         events: list[dict[str, object]] = []
         for attempt, mode, box_s in (('gate', 'gate', 360), ('targeted', 'test-affected', 120)):
             row: dict[str, object] = {'attempt': attempt, 'instance_type': size, 'mode': mode, 'region': home}
+            if mode == 'gate':
+                row['gate_job'] = {'step': 'test-all'}
             events.extend(({**row, 'time': self.clock.now - 3600 - box_s, 'result': 'launched'},
                            {**row, 'time': self.clock.now - 3600, 'result': 'finished', 'gate_s': box_s - 60}))
         refusal: dict[str, object] = {'instance_type': size, 'region': home, 'result': 'refused',
@@ -673,7 +690,8 @@ region_transfer_usd={"us-west-1":0.00015}
                        # A request from before launch rows recorded a mode counts only when every kind counts.
                        {**refusal, 'attempt': 'old'}, {**refusal, 'attempt': 'old', 'result': 'launched'}))
         _ = (self.state / 'cloud-gate-launches.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in events))
-        tables = spot_table.spot_tables(self.state, int(self.clock.now), settings_path=self.settings)
+        tables = spot_table.spot_tables(self.state, int(self.clock.now), conf.read_or_repository('cloud_gate'),
+            settings_path=self.settings)
         self.assertEqual([costs.scope.name for costs in tables.runs], ['gate', 'test-affected', 'both'])
         self.assertEqual([(costs.refused.rows[0][:2], costs.launched.rows[0][:2]) for costs in tables.runs],
                          [((size, count), (size, launched)) for count, launched in (('1', '1'), ('2', '1'), ('4', '3'))])
@@ -728,8 +746,10 @@ region_transfer_usd={"us-west-1":0.00015}
         self.assertIn(console_theme.CSS, source)
         payload = source.split('<script id="aws-prices-data" type="application/json">', 1)[1].split('</script>', 1)[0]
         data = cast(aws_page.PageData, json.loads(payload))
-        tables = spot_table.spot_tables(self.state, int(self.clock.now), settings_path=self.settings)
-        expected = aws_page.page_data(tables, data["spend"], int(self.clock.now))
+        values = conf.read_or_repository('cloud_gate')
+        tables = spot_table.spot_tables(self.state, int(self.clock.now), values, settings_path=self.settings)
+        expected = aws_page.page_data(tables, data["spend"], int(self.clock.now),
+                                      configured_regions=frozenset(values.words('spot_candidate_regions')))
         self.assertGreater(data["render_seconds"], 0)
         self.assertEqual(data, {**expected, "render_seconds": data["render_seconds"]})
         self.assertEqual([(entry['scope'], entry['label']) for entry in data['runs']],
@@ -788,13 +808,13 @@ region_transfer_usd={"us-west-1":0.00015}
         self.assertEqual(data['unavailable'], '')
         self.assertEqual([(tile['label'], tile['usd']) for tile in data['tiles']],
                          [('Today', '$2.00'), ('Yesterday', '$4.00'), ('Month to date', '$8.00')])
-        self.assertEqual(data['tiles'][0]['note'], 'UTC 2026-01-15, estimate of the $35.00 daily limit. 5 gate runs.')
+        self.assertEqual(data['tiles'][0]['note'], 'UTC 2026-01-15, estimate of the $35.00 daily limit. 5 runs.')
         self.assertEqual(data['tiles'][1]['note'], 'UTC 2026-01-14, AWS bill so far (it can still change), of the $35.00'
-                         + ' daily limit (the highest limit that day). 7 gate runs.')
+                         + ' daily limit (the highest limit that day). 7 runs.')
         self.assertEqual(data['tiles'][2]['note'], 'UTC 2026-01, of the $400.00 monthly limit. The monthly limit counts both amounts.')
         # The page and the buildlog report share one month calculation.
-        self.assertEqual(data['forecast'], 'Month forecast: $57.00 at $3.00 a day, the average of the last 2 billed days. '
-                         + '32-CPU gate compute is 67% of the spend on those days.')
+        self.assertEqual(data['forecast'], 'Month forecast: $57.00 at $3.00 a day, the average of the last 2 days with a bill. '
+                         + '32-CPU gate compute is 67% of the spend on the last 2 days with a bill.')
         no_bill = aws_page.spend_data(spend.Spend(read.days[:1], Decimal(35), Decimal(400)), now, 2)
         self.assertEqual([tile['usd'] for tile in no_bill['tiles']], ['$2.00', '—', '—'])
         self.assertEqual(no_bill['forecast'], '')
@@ -804,7 +824,8 @@ region_transfer_usd={"us-west-1":0.00015}
     def test_page_data_cannot_end_its_script_element(self) -> None:
         folder = self.root / 'page'
         cell = 'a</script><b>'
-        tables = spot_table.spot_tables(self.state, int(self.clock.now), settings_path=self.settings)
+        tables = spot_table.spot_tables(self.state, int(self.clock.now), conf.read_or_repository('cloud_gate'),
+            settings_path=self.settings)
         standard, *other_prices = tables.prices
         first, *other_rows = standard.rows
         prices = (replace(standard, rows=((first[0], cell, *first[2:]), *other_rows)), *other_prices)
@@ -825,10 +846,13 @@ region_transfer_usd={"us-west-1":0.00015}
         # The ledger contains a short targeted run of a type outside the deployment.
         for attempt, kind, mode, box_s in (('a', self.standard[0], 'gate', 360), ('b', size, 'test-affected', 60)):
             row: dict[str, object] = {'attempt': attempt, 'instance_type': kind, 'mode': mode, 'region': home}
+            if mode == 'gate':
+                row['gate_job'] = {'step': 'test-all'}
             events.extend(({**row, 'time': self.clock.now - 3600 - box_s, 'result': 'launched'},
                            {**row, 'time': self.clock.now - 3600, 'result': 'finished', 'gate_s': box_s - 60}))
         _ = (self.state / 'cloud-gate-launches.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in events))
-        tables = spot_table.spot_tables(self.state, int(self.clock.now), settings_path=self.settings)
+        tables = spot_table.spot_tables(self.state, int(self.clock.now), conf.read_or_repository('cloud_gate'),
+            settings_path=self.settings)
         paid = {costs.scope.name: next(table for table in costs.tables if table.title == size).rows[0][5:] for costs in tables.runs}
         self.assertEqual(paid, {'gate': ('bill due', 'no runs', '0'),
                                 'test-affected': ('bill due', '1 bill due', '0'),
@@ -845,7 +869,8 @@ region_transfer_usd={"us-west-1":0.00015}
             if (row['region'], row['instance_type']) == cheap:
                 row['usd_per_hour'] = '0.2000'
         _ = path.write_text(json.dumps(document))
-        standard, gpu = spot_table.spot_tables(self.state, int(self.clock.now), settings_path=self.settings).prices
+        standard, gpu = spot_table.spot_tables(self.state, int(self.clock.now), conf.read_or_repository('cloud_gate'),
+            settings_path=self.settings).prices
         self.assertEqual((standard.headers[1:], gpu.headers[1:]), ((*self.standard, *self.compare), self.gpu))
         self.assertEqual([row[0] for row in standard.rows], list(self.regions))
         self.assertEqual([row[1] for row in standard.values], [*(Decimal('0.25') for _ in self.regions[:-1]), Decimal('0.2000')])
@@ -853,14 +878,15 @@ region_transfer_usd={"us-west-1":0.00015}
 
     def test_snapshot_line_is_one_line_only_when_every_region_agrees(self) -> None:
         reads = tuple(spot_table.RegionRead(region, 3364, False, None, 0) for region in ('a', 'b'))
-        tables = spot_table.spot_tables(self.state, int(self.clock.now), settings_path=self.settings)
+        tables = spot_table.spot_tables(self.state, int(self.clock.now), conf.read_or_repository('cloud_gate'),
+            settings_path=self.settings)
         self.assertEqual(replace(tables, regions=reads).snapshot_rows, (('', 'Snapshot read 56 min ago'),))
         differ = (reads[0], spot_table.RegionRead('b', 7200, True, None, 0))
         self.assertEqual(replace(tables, regions=differ).snapshot_rows,
                          (('a', 'a: read 56 min ago'), ('b', 'b: read 120 min ago (stale)')))
 
     def test_absent_snapshot_prints_unknown_values_without_creating_files(self) -> None:
-        texts = table_texts(spot_table.spot_tables(self.state, int(self.clock.now)))
+        texts = table_texts(spot_table.spot_tables(self.state, int(self.clock.now), conf.read_or_repository('cloud_gate')))
         self.assertIn('Snapshot no snapshot was ever taken', texts)
         self.assertIn('no snapshot', texts)
         self.assertNotIn('-', texts)
@@ -918,7 +944,8 @@ region_transfer_usd={"us-west-1":0.00015}
         self.assertEqual((failure.region, failure.at, failure.read, failure.reason),
                          (self.regions[0], int(self.clock.now), 'price', self.failure_reason))
         before = {path: path.read_bytes() for path in self.state.iterdir()}
-        texts = table_texts(spot_table.spot_tables(self.state, int(self.clock.now), settings_path=self.settings))
+        texts = table_texts(spot_table.spot_tables(self.state, int(self.clock.now), conf.read_or_repository('cloud_gate'),
+            settings_path=self.settings))
         self.assertIn('read failed', texts)
         self.assertIn(datetime.fromtimestamp(self.clock.now, UTC).isoformat(), '\n'.join(texts))
         self.assertIn(self.failure_reason, '\n'.join(texts))
@@ -933,7 +960,8 @@ region_transfer_usd={"us-west-1":0.00015}
         failures = aws_target.snapshot_failures(aws_target.read_snapshot(self.state))
         self.assertEqual(tuple(row.region for row in failures), self.regions)
         self.assertEqual(len(self.notices), 1)
-        texts = table_texts(spot_table.spot_tables(self.state, int(self.clock.now), settings_path=self.settings))
+        texts = table_texts(spot_table.spot_tables(self.state, int(self.clock.now), conf.read_or_repository('cloud_gate'),
+            settings_path=self.settings))
         for region in self.regions:
             self.assertIn('\n' + region + ': last read failed at', '\n' + '\n'.join(texts))
             self.assertIn(region, self.notices[0][1].body)
@@ -946,7 +974,8 @@ region_transfer_usd={"us-west-1":0.00015}
         self.failure = 'get-service-quota'
         with redirect_stderr(StringIO()):
             self.assertEqual(self.snapshot(), 1)
-        texts = table_texts(spot_table.spot_tables(self.state, int(self.clock.now), settings_path=self.settings))
+        texts = table_texts(spot_table.spot_tables(self.state, int(self.clock.now), conf.read_or_repository('cloud_gate'),
+            settings_path=self.settings))
         self.assertIn('0.2500 [read failed]', texts)
         self.assertIn(f'last good read {interval // 60} min ago', '\n'.join(texts))
         self.assertIn('Standard quota: AwsUnavailable:', '\n'.join(texts))
@@ -1192,15 +1221,16 @@ region_transfer_usd={"us-west-1":0.00015}
     def test_saved_price_read_action_key_survives_a_stop_before_the_success_save(self) -> None:
         self.failure = 'describe-spot-price-history'
         actions = action.ActionStore()
+        publish = ledger.publish_spot_snapshot
 
-        def stop_before_success(path: Path, text: str) -> None:
+        def stop_before_success(directory: Path, text: str) -> None:
             output = ledger.mapping(cast(object, json.loads(text)))
             if ledger.mapping(output['failure_streak']).get('action_created') is True:
                 raise RuntimeError('Fixture stop before the success save.')
-            atomic_file.write_text_atomic(path, text)
+            publish(directory, text)
 
         interval = conf.read(self.settings).whole('price_refresh_seconds')
-        with (mock.patch.object(aws_target, 'write_text_atomic', side_effect=stop_before_success),
+        with (mock.patch.object(ledger, 'publish_spot_snapshot', side_effect=stop_before_success),
               redirect_stderr(StringIO()),
               self.assertRaisesRegex(RuntimeError, 'Fixture stop before the success save')):
             _ = self.snapshot()
@@ -1342,8 +1372,8 @@ region_transfer_usd={"us-west-1":0.00015}
                 self.assertEqual(saved['failure_streak'], {'since': since, 'notice_claimed': False})
                 self.assertTrue(aws_target.snapshot_failures(saved))
                 self.assertEqual(self.notices, [])
-                self.assertIn('read failed', table_texts(spot_table.spot_tables(self.state, int(self.clock.now),
-                                                                               settings_path=self.settings)))
+                self.assertIn('read failed', table_texts(spot_table.spot_tables(
+                    self.state, int(self.clock.now), conf.read_or_repository('cloud_gate'), settings_path=self.settings)))
                 self.clock.advance(interval)
         self.failure_reason = 'AccessDenied: fixture read denied'
         with redirect_stderr(StringIO()):
@@ -1446,53 +1476,12 @@ region_transfer_usd={"us-west-1":0.00015}
     def test_fresh_reply_without_an_offer_names_the_missing_price(self) -> None:
         self.omitted = self.gpu[-1]
         self.assertEqual(self.snapshot(), 0)
-        gpu = spot_table.spot_tables(self.state, int(self.clock.now), settings_path=self.settings).prices[1]
+        gpu = spot_table.spot_tables(self.state, int(self.clock.now), conf.read_or_repository('cloud_gate'),
+            settings_path=self.settings).prices[1]
         column = gpu.headers.index(self.omitted)
         self.assertEqual({row[column] for row in gpu.rows}, {spot_table.NOT_SOLD})
         self.assertEqual(gpu.not_sold, frozenset((row, column) for row in range(len(gpu.rows))))
 
-
-
-class HanaBilledHoursTests(CostFixture):
-    def test_hana_billed_hours_reads_only_the_day_and_configured_spot_types(self) -> None:
-        configuration = self.root / 'hana_aws.conf'
-        text_setting(configuration, 'instance_type', 'm7a.4xlarge')
-        text_setting(configuration, 'fallback_instance_types', 'c7a.4xlarge')
-        text_setting(configuration, 'region', 'us-east-2')
-        day = date(2026, 1, 15)
-        start = int(datetime(day.year, day.month, day.day, tzinfo=UTC).timestamp())
-        directory = self.state / 'charges'
-        directory.mkdir()
-        path = directory / (day.isoformat() + '.json')
-        self.assertIsNone(run_cost.hana_billed_hours(self.state, day))
-
-        ignored = (
-            ledger.UsageTypeCost('USE1-SpotUsage:m7a.4xlarge', Decimal(0), Decimal(4), 'Hrs'),
-            ledger.UsageTypeCost('USE2-SpotUsage:m7a.8xlarge', Decimal(0), Decimal(2), 'Hrs'),
-            ledger.UsageTypeCost('USE2-BoxUsage:m7a.4xlarge', Decimal(0), Decimal(3), 'Hrs'),
-        )
-        primary = ledger.UsageTypeCost('USE2-SpotUsage:m7a.4xlarge', Decimal(0), Decimal('0.490279'), 'Hrs')
-        fallback = ledger.UsageTypeCost('USE2-SpotUsage:c7a.4xlarge', Decimal(0), Decimal('0.25'), 'Hrs')
-        bill = ledger.ChargeRead(day.isoformat(), start + 86400, start, start + 86400,
-                                 Decimal(0), Decimal(0), Decimal(0))
-        for usage, expected in (
-            ((*ignored, primary), Decimal('0.490279')),
-            ((*ignored, primary, fallback), Decimal('0.740279')),
-            (ignored, Decimal('0.0')),
-        ):
-            with self.subTest(hours=expected):
-                _ = path.write_text(json.dumps(ledger.charge_record(replace(bill, usage_types=usage))))
-                self.assertEqual(run_cost.hana_billed_hours(self.state, day), expected)
-
-        next_day = replace(bill, at=start + 2 * 86400, period_start=start + 86400,
-                           period_end=start + 2 * 86400, usage_types=(primary,))
-        _ = path.write_text(json.dumps(ledger.charge_record(next_day)))
-        self.assertIsNone(run_cost.hana_billed_hours(self.state, day))
-
-        damaged = ledger.charge_record(bill)
-        damaged['at'] = 'invalid'
-        _ = path.write_text(json.dumps(damaged))
-        self.assertIsNone(run_cost.hana_billed_hours(self.state, day))
 
 
 class HoursCheckTests(CostFixture):
@@ -1505,8 +1494,8 @@ class HoursCheckTests(CostFixture):
     limit: Decimal = Decimal(0)
     observations: list[ledger.InstanceObservation] = []
     reservations: list[ledger.GateReservation] = []
-    exposures: list[ledger.HanaComputeExposure] = []
     notice_commands: list[tuple[str, ...]] = []
+    notice_holder: ClassVar[staff.StaffRow] = duty_holder_fixture(staff.Duty.AWS_COST_CHANGES)
 
     @override
     def setUp(self) -> None:
@@ -1527,19 +1516,14 @@ class HoursCheckTests(CostFixture):
         self.home = configuration.text('region')
         self.other = 'us-east-2'
         self.size = machines.listed('cpu')[0]
-        workload = self.root / 'hana_aws.conf'
-        text_setting(workload, 'region', self.other)
-        text_setting(workload, 'instance_type', 'm7a.2xlarge')
-        text_setting(workload, 'fallback_instance_types', f'{self.size},m6a.4xlarge')
         self.builder = configuration.text('instance_type')
         self.observations = []
         self.limit = conf.decimal(configuration.text('billed_hours_gap_max_ratio'))
         self.reservations, self.notice_commands = [], []
-        self.exposures = []
+        _ = self.enterContext(staff.supplied_snapshot(staff.StaffSnapshot((self.notice_holder,))))
 
         def evidence(_book: ledger.CostLedger) -> ledger.LedgerEvidence:
-            return ledger.LedgerEvidence(observations=list(self.observations), gate_reservations=list(self.reservations),
-                                         hana_compute=list(self.exposures))
+            return ledger.LedgerEvidence(observations=list(self.observations), gate_reservations=list(self.reservations))
 
         _ = self.enterContext(mock.patch.object(ledger.CostLedger, 'read_snapshot', evidence))
 
@@ -1622,7 +1606,7 @@ class HoursCheckTests(CostFixture):
         self.assertNotIn((self.size, self.home, self.day(0).date().isoformat()), checks)
         end = datetime.fromtimestamp(self.clock.now, UTC)
         window = run_cost.hours_checks(ledger.CostLedger(self.state), end - timedelta(days=3), end, self.home,
-                                       self.builder, run_cost.SpotHoursScope((self.size,), {}), self.limit,
+                                       self.builder, run_cost.SpotHoursScope((self.size,)), self.limit,
                                        settlement=aws_config.read_settings(self.settings))
         self.assertEqual(window[self.size, self.home],
                          run_cost.hours_check(within + above, Decimal(2), self.limit))
@@ -1656,25 +1640,6 @@ class HoursCheckTests(CostFixture):
         self.assertEqual(checks[self.size, self.other, self.day(2).date().isoformat()],
                          run_cost.HoursCheck(None, Decimal(1), None, False))
 
-    def test_hana_exposure_sets_the_upper_bound(self) -> None:
-        day = self.day(1)
-        at = int(day.timestamp())
-        stop = at + 11232
-        self.exposures.append(ledger.HanaComputeExposure(at, stop, 1, Decimal('.25'),
-            ledger.HanaExposureClosed(stop), self.size, region=self.other))
-        for billed, over in (('0.49', False), ('0', False), ('3.588', False), ('4.0', True)):
-            with self.subTest(billed=billed):
-                self.bill(day, {(self.size, self.other): Decimal(billed)} if billed != '0' else {})
-                check = self.checks()[self.size, self.other, day.date().isoformat()]
-                self.assertEqual((check.billed_hours, check.box_hours, check.hana_reserved_hours, check.hours_gap_over),
-                                 (Decimal(billed), Decimal(0), Decimal('3.12'), over))
-
-        self.gate(self.size, self.other, day, 3600)
-        self.bill(day, {(self.size, self.other): Decimal('.84')})
-        check = self.checks()[self.size, self.other, day.date().isoformat()]
-        self.assertTrue(check.hours_gap_over)
-        self.assertEqual(check.hours_gap_ratio, Decimal('.16'))
-
     def test_gate_only_hours_keep_both_limits(self) -> None:
         day = self.day(1)
         self.gate(self.size, self.home, day, 3600)
@@ -1692,76 +1657,6 @@ class HoursCheckTests(CostFixture):
         check = self.checks()[self.size, self.home, day.date().isoformat()]
         self.assertTrue(check.hours_gap_over)
 
-    def test_hana_midnight_split_and_open_exposure_past_its_permit(self) -> None:
-        two, one = self.day(2), self.day(1)
-        midnight = int(one.timestamp())
-        self.exposures.extend((
-            ledger.HanaComputeExposure(midnight - 900, midnight + 900, 1, Decimal('.25'),
-                ledger.HanaExposureClosed(midnight + 900), self.size, region=self.other),
-            ledger.HanaComputeExposure(midnight + 22 * 3600, midnight + 22 * 3600 + 60, 2, Decimal('.25'),
-                instance_type=self.size, region=self.other),
-        ))
-        checks = self.checks()
-        self.assertEqual(checks[self.size, self.other, two.date().isoformat()].hana_reserved_hours, Decimal('.25'))
-        self.assertEqual(checks[self.size, self.other, one.date().isoformat()].hana_reserved_hours, Decimal('2.25'))
-
-    def test_hana_types_share_regional_hours_and_count_the_first_row_per_generation(self) -> None:
-        day = self.day(1)
-        at = int(day.timestamp())
-        primary, fallback, gate_only = 'm7a.2xlarge', 'm6a.4xlarge', 'm7a.8xlarge'
-        first = ledger.HanaComputeExposure(at, at + 3600, 1, Decimal('.25'),
-            ledger.HanaExposureClosed(at + 3600), primary, region=self.other)
-        self.exposures.extend((first, replace(first, state=ledger.HanaExposureClosed(at + 7200)),
-                               replace(first, generation=2, region=self.home),
-                               replace(first, generation=3, instance_type='')))
-        self.bill(day, {(primary, self.other): Decimal(1), (fallback, self.other): Decimal(1),
-                        (fallback, self.home): Decimal(1), (gate_only, self.other): Decimal(1)})
-        checks = self.checks()
-        for size in (primary, fallback, self.size):
-            check = checks[size, self.other, day.date().isoformat()]
-            self.assertEqual(check.hana_reserved_hours, Decimal(2))
-            self.assertFalse(check.hours_gap_over)
-        self.assertTrue(checks[fallback, self.home, day.date().isoformat()].hours_gap_over)
-        self.assertTrue(checks[gate_only, self.other, day.date().isoformat()].hours_gap_over)
-
-    def test_fallback_hana_type_outside_the_gate_list_sends_a_notice_with_reserved_hours(self) -> None:
-        fallback = 'm6a.4xlarge'
-        text_setting(self.root / 'hana_aws.conf', 'mount_timeout_seconds', 'invalid')
-        self.assertNotIn(fallback, aws_target.gate_sizes(conf.read(self.root / 'cloud_gate.conf')))
-        day = self.day(1)
-        at = int(day.timestamp())
-        self.exposures.append(ledger.HanaComputeExposure(at, at + 3600, 1, Decimal('.25'),
-            ledger.HanaExposureClosed(at + 3600), fallback, region=self.other))
-        self.bill(day, {(fallback, self.other): Decimal(2)})
-        self.assertEqual(self.notice_run(), 0)
-        command, = self.notice_commands
-        self.assertIn('The ledger also reserves 1.00 h of Hana box time in that region for that day.', command[-1])
-        claims = ledger.mapping(cast(object, json.loads((self.state / 'hours-gap-notices.json').read_text())))
-        self.assertEqual(claims['claimed'], [f'aws-hours-gap:{fallback}:{self.other}:{day.date().isoformat()}'])
-        table = spot_table.spot_tables(self.state, self.clock.now, settings_path=self.settings).hours
-        assert isinstance(table, spot_table.HoursComparison)
-        row = next(row for row in table.rows if row.size == fallback)
-        self.assertTrue(row.check.hours_gap_over)
-        self.assertEqual(aws_page.hours_row_data(row)['cells'], [fallback, self.other, '2.0', '0.0', '+2.0', '1.0'])
-
-    def test_unusable_hana_size_setting_preserves_gate_notices_and_table(self) -> None:
-        text_setting(self.root / 'hana_aws.conf', 'fallback_instance_types', 'm6a.4xlarge,')
-        day = self.day(1)
-        at = int(day.timestamp())
-        self.gate(self.size, self.other, day, 3600)
-        self.exposures.append(ledger.HanaComputeExposure(at, at + 3600, 1, Decimal('.25'),
-            ledger.HanaExposureClosed(at + 3600), self.size, region=self.other))
-        self.bill(day, {(self.size, self.other): Decimal(2)})
-        self.assertEqual(self.notice_run(), 0)
-        command, = self.notice_commands
-        self.assertIn('The gap is 100%.', command[-1])
-        self.assertNotIn('Hana box time', command[-1])
-        table = spot_table.spot_tables(self.state, self.clock.now, settings_path=self.settings).hours
-        assert isinstance(table, spot_table.HoursComparison)
-        row, = table.rows
-        self.assertTrue(row.check.hours_gap_over)
-        self.assertEqual(aws_page.hours_row_data(row)['cells'], [self.size, self.other, '2.0', '1.0', '+1.0', '—'])
-
     def test_gap_sends_one_staff_message_and_no_user_push(self) -> None:
         one = self.day(1)
         self.gate(self.size, self.home, one, 3600)
@@ -1771,7 +1666,7 @@ class HoursCheckTests(CostFixture):
         day = one.date().isoformat()
         self.assertEqual(len(self.notice_commands), 1)
         self.assertEqual(self.notice_commands[0][2:], (
-            '--to', 'staff:a898cb38-dbac-4751-b72b-d0b14ab9c38d', '--from', 'AWS hours check',
+            '--to', f'staff:{self.notice_holder.id}', '--from', 'AWS hours check',
             '--timeout', '5', '--text',
             'AWS Spot hours differ from the cost ledger.\n'
             + f'On {day} UTC, AWS billed 1.30 h of {self.size} Spot in {self.home}.\n'
@@ -1790,12 +1685,13 @@ class HoursCheckTests(CostFixture):
         self.gate(self.size, self.other, one, 1800)
         self.gate(gpu, self.home, two, 3600)
         self.bill(one, {(self.size, self.home): Decimal(1) + self.limit * 2})
-        hours = spot_table.spot_tables(self.state, int(self.clock.now), settings_path=self.settings).hours
+        hours = spot_table.spot_tables(self.state, int(self.clock.now), conf.read_or_repository('cloud_gate'),
+            settings_path=self.settings).hours
         assert isinstance(hours, spot_table.HoursComparison)
         self.assertEqual([aws_page.hours_row_data(row)['cells'] for row in hours.rows], [
-            [self.size, self.home, '1.3', '1.0', '+0.3', '—'],
-            [self.size, self.other, '0.0', '0.5', '-0.5', '—'],
-            [gpu, self.home, '—', '1.0', '—', '—'],
+            [self.size, self.home, '1.3', '1.0', '+0.3'],
+            [self.size, self.other, '0.0', '0.5', '-0.5'],
+            [gpu, self.home, '—', '1.0', '—'],
         ])
         self.assertEqual([row.check.hours_gap_over for row in hours.rows], [True, True, False])
 
@@ -1806,7 +1702,8 @@ class HoursCheckTests(CostFixture):
         for ratio, mark in (('0.155', False), ('0.150', True), ('0.0000123', True)):
             with self.subTest(ratio=ratio):
                 self.replace('billed_hours_gap_max_ratio', ratio)
-                hours = spot_table.spot_tables(self.state, self.clock.now, settings_path=self.settings).hours
+                hours = spot_table.spot_tables(self.state, self.clock.now, conf.read_or_repository('cloud_gate'),
+                    settings_path=self.settings).hours
                 assert isinstance(hours, spot_table.HoursComparison)
                 row, = hours.rows
                 self.assertEqual(aws_page.hours_row_data(row)['cells'][4], '+0.2')
@@ -1825,35 +1722,20 @@ class HoursCheckTests(CostFixture):
 
     def test_billed_hours_empty_states_distinguish_a_missing_bill_from_no_hours(self) -> None:
         def check(note: str) -> None:
-            hours = spot_table.spot_tables(self.state, self.clock.now, settings_path=self.settings).hours
+            hours = spot_table.spot_tables(self.state, self.clock.now, conf.read_or_repository('cloud_gate'),
+                settings_path=self.settings).hours
             self.assertEqual(hours, spot_table.HoursComparisonUnavailable(note))
 
         check('No AWS bill is available yet for the last 7 days.')
         self.bill(self.day(2), {})
         check('There are no machine hours to compare.')
         self.gate(self.size, self.home, self.day(1), 3600)
-        hours = spot_table.spot_tables(self.state, self.clock.now, settings_path=self.settings).hours
+        hours = spot_table.spot_tables(self.state, self.clock.now, conf.read_or_repository('cloud_gate'),
+            settings_path=self.settings).hours
         assert isinstance(hours, spot_table.HoursComparison)
         row, = hours.rows
-        self.assertEqual(aws_page.hours_row_data(row)['cells'], [self.size, self.home, '—', '1.0', '—', '—'])
+        self.assertEqual(aws_page.hours_row_data(row)['cells'], [self.size, self.home, '—', '1.0', '—'])
         self.assertFalse(row.check.hours_gap_over)
-
-    def test_spot_table_keeps_gate_hours_and_shows_the_hana_allowance(self) -> None:
-        day = self.day(1)
-        at = int(day.timestamp())
-        self.gate(self.size, self.other, day, 3600)
-        self.exposures.append(ledger.HanaComputeExposure(at, at + 7200, 1, Decimal('.25'),
-            ledger.HanaExposureClosed(at + 7200), self.size, region=self.other))
-        fallback = 'm6a.4xlarge'
-        self.bill(day, {(self.size, self.other): Decimal(3), (fallback, self.other): Decimal('0.9')})
-        table = spot_table.spot_tables(self.state, self.clock.now, settings_path=self.settings).hours
-        assert isinstance(table, spot_table.HoursComparison)
-        cells = {row.size: aws_page.hours_row_data(row)['cells'][1:] for row in table.rows}
-        self.assertEqual(cells, {
-            self.size: [self.other, '3.0', '1.0', '+2.0', '2.0'],
-            fallback: [self.other, '0.9', '0.0', '+0.9', '2.0'],
-        })
-        self.assertFalse(any(row.check.hours_gap_over for row in table.rows))
 
     def test_failed_notice_stays_pending_and_old_days_leave_the_claims(self) -> None:
         one = self.day(1)

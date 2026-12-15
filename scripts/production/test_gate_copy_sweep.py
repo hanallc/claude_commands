@@ -1,21 +1,19 @@
 """Keep nightly results when the build folder sweep fails."""
 from __future__ import annotations
 
-from collections.abc import Generator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 import io
 import os
 from pathlib import Path
-import select
 import signal
 import subprocess
-import sys
 import tempfile
-from typing import NoReturn, override
+from typing import NoReturn, cast, override
 import unittest
 from unittest import mock
 
-from scripts.build_queue import admission_records
+from scripts.build_queue import admission_records, placement
 from scripts.copies import copies
 from scripts.lib import scratch
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
@@ -27,7 +25,6 @@ from scripts.production.gate_routes import GatePlacementIncomplete
 from scripts.production.gate_test_support import (
     nightly_child_checkout, nightly_child_process, run_nightly_child_fixture, write_nightly_child_fixture,
 )
-from scripts.worktree import worktree_records
 
 
 class SweepFixtureRefused(GatePlacementIncomplete):
@@ -80,13 +77,13 @@ class NightlyCopySweepTests(unittest.TestCase):
                       mock.patch.object(gate, "gate_suite_target", return_value=nullcontext("natedev")),
                       mock.patch.object(gate, "run_gate_suites", return_value=gate.GateRun((), 0, 0, tests_reused=True)),
                       mock.patch.object(gate, "gate_state_dir", return_value=Path(checkout)),
-                      mock.patch.object(gate, "push_nightly_result"),
+                      mock.patch.object(nightly_run, "send_push"),
                       mock.patch.object(gate, "_sweep_nightly_build_folders") as sweep,
                       redirect_stderr(io.StringIO()) as output):
                     self.assertEqual(gate.main(arguments), expected_status)
                     if expected_status == 0:
                         take.assert_called_once_with(expected_unit, Path(checkout).resolve(),
-                            copies.CommittedSource("fixture-commit"), step="test-nightly")
+                            copies.CommittedSource("fixture-commit"), step="test-nightly", hold_command=True)
                     else:
                         git.assert_not_called()
                         take.assert_not_called()
@@ -125,7 +122,7 @@ class NightlyCopySweepTests(unittest.TestCase):
                   mock.patch.object(gate, "gate_suite_target", side_effect=place),
                   mock.patch.object(gate, "run_gate_suites", return_value=gate.GateRun((), 0, 0, tests_reused=True)),
                   mock.patch.object(gate, "gate_state_dir", return_value=repo),
-                  mock.patch.object(gate, "push_nightly_result"),
+                  mock.patch.object(nightly_run, "send_push"),
                   mock.patch.object(gate, "_sweep_nightly_build_folders") as sweep,
                   nightly_child_process(child)):
                 self.assertEqual(gate.main(["--nightly", "--merge-branch", "fixture", "--unit", str(merge),
@@ -145,7 +142,7 @@ class NightlyCopySweepTests(unittest.TestCase):
               mock.patch.object(gate, "nightly_owner", return_value="fixture"),
               mock.patch.object(gate, "checked_gate_target", return_value="natedev"),
               mock.patch.object(gate, "gate_state_dir", return_value=root / "state"),
-              mock.patch.object(gate, "push_nightly_result"),
+              mock.patch.object(nightly_run, "send_push"),
               mock.patch.object(gate, "report_nightly_red"),
               mock.patch.object(nightly_run, "tell_not_run"),
               mock.patch.object(gate, "run_gate_suites", return_value=result,
@@ -153,84 +150,79 @@ class NightlyCopySweepTests(unittest.TestCase):
             yield ["--nightly", "--merge-branch", "fixture", "--unit", "fixture-merge",
                    "--nightly-copy-commit", commit]
 
+    @contextmanager
+    def forbid_mac_queue(self) -> Generator[None]:
+        start_other = cast(Callable[..., object], subprocess.Popen)
+        mac = mock.Mock(side_effect=AssertionError("The nightly sweep must not start a Mac job."))
+
+        def start(argv: Sequence[str], *arguments: object, **options: object) -> object:
+            if any(arg.endswith("mac_queue_run.py") for arg in argv):
+                return cast(object, mac(argv))
+            return start_other(argv, *arguments, **options)
+
+        with mock.patch.object(subprocess, "Popen", side_effect=start):
+            yield
+        mac.assert_not_called()
+
+    @contextmanager
+    def sweep_alerts(self) -> Generator[list[str]]:
+        from scripts.production.staff_test_support import duty_holder_fixture
+
+        holder = duty_holder_fixture(staff.Duty.BUILD_FOLDER_SWEEP_ALERTS)
+        notices: list[str] = []
+
+        def send(argv: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            self.assertTrue(argv[1].endswith("send.py"))
+            self.assertEqual(list(argv[2:]), ["--to", f"staff:{holder.id}", "--from", "nightly"])
+            self.assertIs(options["check"], True)
+            detail = options["input"]
+            assert isinstance(detail, str)
+            notices.append(detail)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with (mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((holder,))),
+              mock.patch.object(subprocess, "run", side_effect=send)):
+            yield notices
+
     def test_local_sweep_failure_reports_once_and_keeps_the_nightly_result(self) -> None:
         for status in (0, 1, 75):
             with self.subTest(status=status), tempfile.TemporaryDirectory() as temporary:
                 config = private_copy_config(Path(temporary))
                 events: list[str] = []
-                notices: list[str] = []
 
                 def sweep(arguments: list[str]) -> int:
                     self.assertEqual(arguments, ["--unused-folders"])
                     events.append("local")
                     raise ValueError("local cleanup failed")
 
-                def run(argv: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
-                    self.assertTrue(options["check"])
-                    if argv[1].endswith("nix_env.py"):
-                        self.assertEqual(list(argv[2:4]), ["exec", sys.executable])
-                        self.assertEqual(Path(argv[4]), worktree_records.main_checkout_path("claude")
-                                         / "scripts/mac_test/mac_queue_run.py")
-                        events.append("Mac")
-                        self.assertEqual(list(argv[5:13]),
-                                         ["--kind", "run", "--what", "Sweep unused Mac build folders", "--package", "claude",
-                                          "--worktree", str(Path(gate.__file__).resolve().parents[2])])
-                        # The nightly runs from $HOME; the Mac queue refuses a worktree that is not a repository.
-                        self.assertTrue((Path(argv[12]) / ".git").exists())
-                        self.assertEqual(argv[13], "--caller-fd")
-                        caller = int(argv[14])
-                        self.assertEqual(list(argv[15:17]), ["--", "/bin/zsh"])
-                        self.assertEqual(options["pass_fds"], (caller,))
-                        self.assertIs(options["start_new_session"], True)
-                        self.assertEqual(select.select([caller], [], [], 0)[0], [])
-                    else:
-                        self.assertTrue(argv[1].endswith("send.py"))
-                        self.assertEqual(list(argv[2:6]), ["--to", "builds", "--from", "nightly"])
-                        notices.append(argv[-1])
-                    return subprocess.CompletedProcess(argv, 0, "", "")
-
                 with (mock.patch.dict(os.environ, config.environment),
                       self.sweep_child(Path(temporary), status) as arguments,
                       mock.patch.object(folder_sweep, "main", side_effect=sweep),
-                      mock.patch.object(subprocess, "run", side_effect=run),
+                      self.forbid_mac_queue(),
+                      self.sweep_alerts() as notices,
                       redirect_stdout(io.StringIO()) as output):
                     self.assertEqual(gate.main(arguments), status)
-                self.assertEqual(events, ["local", "Mac"])
+                self.assertEqual(events, ["local"])
                 self.assertEqual(len(notices), 1)
                 self.assertIn("natedev failed: local cleanup failed", notices[0])
                 self.assertEqual(output.getvalue().strip(), notices[0])
 
-    def test_mac_sweep_failure_reports_once_and_keeps_the_nightly_result(self) -> None:
+    def test_natedev_sweep_keeps_the_nightly_result_without_a_mac_job(self) -> None:
         for status in (0, 1, 75):
             with self.subTest(status=status), tempfile.TemporaryDirectory() as temporary:
                 config = private_copy_config(Path(temporary))
-                notices: list[str] = []
-
-                def run(argv: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
-                    self.assertTrue(options["check"])
-                    if argv[1].endswith("nix_env.py"):
-                        self.assertEqual(list(argv[2:4]), ["exec", sys.executable])
-                        self.assertEqual(Path(argv[4]), worktree_records.main_checkout_path("claude")
-                                         / "scripts/mac_test/mac_queue_run.py")
-                        raise subprocess.CalledProcessError(2, argv, output="refused\trepo\n",
-                                                            stderr="Mac queue: Sweep unused Mac build folders\n")
-                    self.assertTrue(argv[1].endswith("send.py"))
-                    notices.append(argv[-1])
-                    return subprocess.CompletedProcess(argv, 0, "", "")
-
                 with (mock.patch.dict(os.environ, config.environment),
                       self.sweep_child(Path(temporary), status) as arguments,
                       mock.patch.object(folder_sweep, "main", return_value=0) as local,
-                      mock.patch.object(subprocess, "run", side_effect=run),
+                      self.forbid_mac_queue(),
+                      self.sweep_alerts() as notices,
                       redirect_stdout(io.StringIO()) as output):
                     self.assertEqual(gate.main(arguments), status)
                 local.assert_called_once_with(["--unused-folders"])
-                self.assertEqual(len(notices), 1)
-                self.assertIn("on Mac failed:", notices[0])
-                self.assertIn("Mac queue: Sweep unused Mac build folders refused\trepo", notices[0])
-                self.assertEqual(output.getvalue().strip(), notices[0])
+                self.assertEqual(notices, [])
+                self.assertEqual(output.getvalue(), "")
 
-    def test_gate_failure_still_sweeps_both_pools(self) -> None:
+    def test_gate_failure_still_sweeps_natedev(self) -> None:
         cases = (("fetch", 1), ("copy", 1), ("start", 1), ("placement", 75), ("shim-sigint", 128 + signal.SIGINT))
         for stage, expected_status in cases:
             with self.subTest(stage=stage), tempfile.TemporaryDirectory() as temporary:
@@ -238,7 +230,6 @@ class NightlyCopySweepTests(unittest.TestCase):
                 config = private_copy_config(repo)
                 write_nightly_child_fixture(repo)
                 events: list[str] = []
-                notices: list[str] = []
                 if stage == "shim-sigint":
                     shim = repo / "scripts/lib/py"
                     _ = shim.write_text("#!/bin/sh\nexit 127\n")
@@ -271,14 +262,6 @@ class NightlyCopySweepTests(unittest.TestCase):
                     self.assertIsInstance(target, gate.NoGateAssignment)
                     raise SweepFixtureRefused("gate failed")
 
-                def run(argv: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
-                    self.assertTrue(options["check"])
-                    if list(argv[2:6]) == ["--to", "builds", "--from", "nightly"]:
-                        notices.append(argv[-1])
-                    else:
-                        events.append("Mac")
-                    return subprocess.CompletedProcess(argv, 0, "", "")
-
                 def local(arguments: list[str]) -> int:
                     self.assertEqual(arguments, ["--unused-folders"])
                     events.append("local")
@@ -294,10 +277,12 @@ class NightlyCopySweepTests(unittest.TestCase):
                                         side_effect=GateRefused("gate failed") if stage == "copy" else None),
                       start_child,
                       mock.patch.object(gate, "nightly_owner", return_value="fixture"),
+                      mock.patch.object(gate, "gate_placement_targets", return_value=placement.GateTargets((), ())),
                       mock.patch.object(gate, "gate_suite_target", side_effect=place),
                       mock.patch.object(nightly_run, "tell_not_run", side_effect=notice) as sent,
                       mock.patch.object(folder_sweep, "main", side_effect=local),
-                      mock.patch.object(subprocess, "run", side_effect=run),
+                      self.forbid_mac_queue(),
+                      self.sweep_alerts() as notices,
                       redirect_stderr(io.StringIO()) as errors,
                       redirect_stdout(io.StringIO()) as output, ExitStack() as handling):
                     if stage == "shim-sigint":
@@ -306,13 +291,13 @@ class NightlyCopySweepTests(unittest.TestCase):
                     status = gate.main(["--nightly", "--merge-branch", "fixture", "--unit", "fixture-merge",
                                         "--repo", temporary])
                 sent.assert_called_once()
+                self.assertEqual(events, ["nightly:fixture", "local"])
                 if stage == "shim-sigint":
                     self.assertEqual(status, expected_status, str(events))
-                    self.assertEqual(events, ["nightly:fixture", "local"])
                     self.assertEqual(len(notices), 1)
                     self.assertEqual(notices[0], "Nightly build folder sweep on natedev failed: interrupted by SIGINT")
                     self.assertEqual(output.getvalue().strip(), notices[0])
                 else:
                     self.assertEqual(status, expected_status)
-                    self.assertEqual(events, ["nightly:fixture", "local", "Mac"])
+                    self.assertEqual(notices, [])
                     self.assertIn("gate failed", errors.getvalue())

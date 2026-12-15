@@ -46,8 +46,8 @@ P = ParamSpec('P')
 
 # Reuse fake calls. The source check identifies uncovered call sites.
 SCENARIOS = {
-    'test_aws_target.HanaDiskCheckTests': (
-        'test_an_absent_disk_closes_the_open_storage_row',),
+    'test_aws_target.CpuGateImageAlertTests': (
+        'test_missing_image_alert_waits_for_configured_check_and_repeat_intervals',),
     'test_aws_target.SpotPlacementTests': (
         'test_refusals_pause_growth_until_the_next_hour_and_keep_partial_scores',),
     'test_measurement.MeasurementTests': (
@@ -58,8 +58,11 @@ SCENARIOS = {
     ),
     'test_deploy.DeploymentTests': (
         'test_regional_gate_stack_reuses_home_resources_and_copies_missing_image',
+        'test_gate_up_prices_replacement_images_before_copy_and_removes_old_images_after_publication',
+        'test_cpu_gate_image_recovers_or_removes_an_interrupted_upload_and_registration',
         'test_regional_stack_whose_first_create_failed_is_removed_before_the_new_deploy',
         'test_gate_setup_proves_each_saved_gpu_type_and_the_result_transfer',
+        'test_gate_trial_commands_change_only_the_home_stack_type_parameter',
         'test_quota_request_uses_admin_credentials_and_continues_after_regional_failures',
         'test_down_removes_regional_stack_and_copied_image_before_snapshot',
         'test_down_removes_only_the_deployments_lazy_gpu_buckets',
@@ -76,32 +79,14 @@ SCENARIOS = {
         'test_scaler_key_cleans_stale_and_unconfirmed_keys',
         'test_remove_gate_image_switches_to_the_official_image_before_deleting_the_gate_image',
         'test_remove_gate_image_reads_events_when_the_update_wait_fails',
+        'test_remove_hana_snapshots_checks_both_before_deletion',
     ),
-    'test_deploy.HanaSetupFailureTests': (
-        'test_hana_setup_updates_only_iam_policies_and_saves_the_template_hash',
-        'test_hana_down_resolves_a_pending_launch_before_teardown',
-        'test_hana_down_waits_for_a_disk_hidden_after_aws_accepts_creation',
-        'test_hana_down_recovers_the_request_and_disk_from_a_saved_instance',
-    ),
-    'test_hana_setup.HanaSetupTests': (
-        'test_root_replacement_installs_the_scaler_policy_before_starting',
-        'test_root_replacement_replays_the_token_and_polls_the_returned_task_id',
-        'test_setup_reserves_costs_before_creating_resources_and_registers_only_after_stop',
-        'test_existing_data_attachment_only_waits_for_the_volume',
-        'test_image_upload_registers_imds_v2_root_disk_and_saves_the_zone_subnet',
-    ),
-    'test_hana_provider.HanaProviderTests': (
-        'test_bootstrap_start_observe_publish_stop_and_policy_cover_the_same_calls',
-        'test_execution_objects_use_the_exact_boot_and_scoped_policy',
-        'test_bootstrap_recovery_reads_the_saved_user_data',
-    ),
-    'test_hana_transport.HanaTransportPolicyTests': (
-        'test_source_upload_signing_and_policy_use_scoped_provider_operations',),
     'test_cloud_gate.CloudGateTests': (
         'test_expired_pending_sweep_searches_both_regions',
         'test_expired_uncertain_launch_keeps_reservation_until_reconciliation',
         'test_stopped_instance_reports_a_confirmed_spot_interruption',
         'test_reconcile_closes_the_missing_box_in_a_batch',
+        'test_worker_confirms_termination_after_the_request_times_out',
         'test_current_files_upload_once_and_use_a_signed_home_get_in_the_fallback_region',
     ),
     'test_gate_instances.GateInstancesTests': (
@@ -123,11 +108,6 @@ SCENARIOS = {
         'test_archive_run_books_the_get_and_reports_the_archive_cost',
         'test_archive_reports_the_result_after_the_worker_offers_multipart_links',
     ),
-    'test_spot_end.SpotEndTests': (
-        'test_a_failed_create_leaves_no_request_box_disk_bucket_or_stack',
-        'test_end_boxes_finds_an_untagged_request_from_the_box',
-    ),
-    'test_retained.RetainedTests': ('test_deleted_since_combines_every_matching_stack_by_id',),
     'test_plan_identity.PlanIdentityTests': (
         'test_create_encrypts_one_key_and_repeat_keeps_the_matching_key',
         'test_encryption_failure_revokes_the_key_and_keeps_output_private',
@@ -137,8 +117,6 @@ SCENARIOS = {
     ),
     'test_test_identity.TestIdentityTests': (
         'test_install_check_and_replace_key_for_same_account',),
-    'test_plan_run.PlanSetupTests': (
-        'test_stack_owned_plan_passes_with_the_current_allow_list',),
     'test_plan_run.GatePlanTests': (
         'test_existing_stacks_pass_in_configured_order',
         'test_plan_reuses_saved_regional_image_by_id',

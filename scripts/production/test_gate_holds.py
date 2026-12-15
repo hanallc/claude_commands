@@ -22,7 +22,9 @@ from scripts.lib.release_waiter import IntervalReleasePolling
 from scripts.build_hold.test_hold_applies import TemporaryHoldTest
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production.gate_test_support import MergeGateFixture, gate_suites, suites_for_case, wait_for_file
+from scripts.production.gate_test_support import (
+    MergeGateFixture, gate_suites, prepared_gate_main, suites_for_case, wait_for_file,
+)
 
 
 @final
@@ -54,7 +56,7 @@ class MergeGateHoldTests(TemporaryHoldTest):
         # Keep the hold helper's roots and owner, and the gate helper's tools and repos.
         targets = Path(self.gate.environment["CONF_DIR"]) / "build_targets.conf"
         _ = targets.write_bytes((self.root / "build_targets.conf").read_bytes())
-        _ = write_config_fixture(targets, "lanes.natedev.origin=unlimited\nlanes.natedev.other=unlimited\n")
+        _ = write_config_fixture(targets, "lanes.natedev.origin=99\nlanes.natedev.other=99\n")
         # The fake process root also identifies the real process that owns this gate.
         process = Path(os.environ["VERIFY_PROC_ROOT"]) / str(os.getpid())
         process.mkdir(parents=True, exist_ok=True)
@@ -75,7 +77,7 @@ class MergeGateHoldTests(TemporaryHoldTest):
         arguments = ["--repo", str(self.gate.checkout), "--merge-branch", "integration",
                      "--unit-branch", "unit-phase", "--checkpoint", self.gate.checkpoint,
                      "--previous-checkpoint", self.gate.base, "--unit", "fixture",
-                     "--phase", "hold",
+                     "--phase", "l3",
                      "--production", "quiet",
                           "--main-repo", str(self.gate.main), "--ssh", str(self.gate.bin / "ssh")]
         for mode in ([], ["--tests-only"], ["--promote-only"]):
@@ -103,7 +105,7 @@ class MergeGateHoldTests(TemporaryHoldTest):
                 with mock.patch.object(gate, "local_release_waiter", return_value=events), \
                         mock.patch.object(events, "wait", side_effect=release), \
                         redirect_stdout(output):
-                    code = gate.main([*arguments, *mode])
+                    code = prepared_gate_main([*arguments, *mode])
                 self.assertEqual(code, 0, output.getvalue())
                 self.assertEqual(output.getvalue().count("natedev is held by builder; waiting"), 1)
                 self.assertEqual(output.getvalue().count("Gate hold: released after"), 1)
@@ -190,7 +192,7 @@ class MergeGateHoldTests(TemporaryHoldTest):
             code = gate.main([
                 "--repo", str(self.gate.checkout), "--merge-branch", "integration",
                 "--unit-branch", "unit-phase", "--checkpoint", self.gate.checkpoint,
-                "--previous-checkpoint", self.gate.base, "--unit", "fixture", "--phase", "hold",
+                "--previous-checkpoint", self.gate.base, "--unit", "fixture", "--phase", "l3",
                 "--production", "quiet",
             ])
         self.assertNotEqual(code, 0, output.getvalue())

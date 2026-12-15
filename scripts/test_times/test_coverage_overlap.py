@@ -267,7 +267,7 @@ sys.platform = 'darwin'
                 return
             admission_root = root / "admission"
             _ = write_config_fixture(admission_root / "build_targets.conf",
-                                     f"lanes.natedev.{root.name.lower()}=unlimited\n")
+                                     f"lanes.natedev.{root.name.lower()}=99\n")
             with AdmissionFixture(root=admission_root) as admission, admission.serving():
                 admitted_env = {**env, **{key: value for key, value in os.environ.items()
                                         if not key.startswith(("GIT_", "NATEST_COVERAGE_"))},

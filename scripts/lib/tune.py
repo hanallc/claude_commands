@@ -57,11 +57,6 @@ def change(args: RequestedValueChange) -> int:
         print(f"already {display_key}={value}")
     else:
         print(f"live now: {args.key}={value}")
-        if args.file in ("hana_aws", "build_targets", "build_folders"):
-            from scripts.aws_target import hana_render
-
-            if hana_render.affects_guest_config(args.key, source):
-                print("The Hana image is now stale. Build and register a current Hana image.")
         for line in live_settings.start_readers(args.file):
             print(line)
         print(live_settings.write_mac(args.file, args.key, value, order=saved.order))

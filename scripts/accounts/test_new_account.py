@@ -233,6 +233,19 @@ class NewAccountTests(unittest.TestCase):
         assert isinstance(note, note_file.Note)
         self.assertEqual(note.get("login"), "four@example.invalid")
 
+    def test_wizard_writes_the_numbered_note_when_only_a_spaced_file_exists(self) -> None:
+        account = new_account.parse_account("claude", "claude 4")
+        spaced = self.notes / "claude 4.md"
+        old_text = "---\nlogin: old@example.invalid\n---\n"
+        _ = spaced.write_text(old_text, encoding="utf-8")
+        self.assertIsNone(new_account.note_login(account))
+
+        step = new_account.note_step(account, new_account.HomeLogin("four@example.invalid"))
+
+        self.assertTrue(step.done, step.text)
+        self.assertEqual(new_account.note_login(account), "four@example.invalid")
+        self.assertEqual(spaced.read_text(encoding="utf-8"), old_text)
+
     def test_a_login_another_note_holds_is_refused(self) -> None:
         _ = (self.notes / "claude1.md").write_text("---\nlogin: same@example.invalid\n---\n", encoding="utf-8")
         step = new_account.note_step(new_account.parse_account("claude", "claude4"),

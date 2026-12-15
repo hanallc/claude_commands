@@ -28,7 +28,7 @@ def place_rules(fixture: AdmissionFixture, *, max_times: int = 1, minutes: int =
     lines = [f"# whole: 0..\nreplace_after_fail.max_times={max_times}",
              f"# whole: 1..\nreplace_after_fail.time_limit_minutes={minutes}"]
     registry = fixture.root / "build_targets.conf"
-    lanes = "\nlanes.natedev.other=unlimited\n"
+    lanes = "\nlanes.natedev.other=99\n"
     if exempt:
         lanes += f"lanes.natedev.fixture=9\nlanes.exempt_unit={exempt}\n"
     _ = registry.write_text(registry.read_text() + lanes)
@@ -761,6 +761,17 @@ class JobKeyTests(unittest.TestCase):
             wait_in_line(fixture, unit_request(fixture, test_run, job="test-all"))
             self.assertEqual(run_since(fixture, test_run), request.since)
             self.assertFalse(held(fixture))
+
+    def test_a_pre_merge_test_and_a_test_run_take_each_other_held_place(self) -> None:
+        for old_job, new_job in (("test-all", "pre-merge-test"), ("pre-merge-test", "test-affected")):
+            with self.subTest(old=old_job, new=new_job), AdmissionFixture() as fixture:
+                place_rules(fixture)
+                _, request = failed_run(fixture, job=old_job)
+                fixture.clock.advance(60)
+                run = fixture.run_owner()
+                wait_in_line(fixture, unit_request(fixture, run, job=new_job))
+                self.assertEqual(run_since(fixture, run), request.since)
+                self.assertFalse(held(fixture))
 
     def test_the_job_name_reads_the_step_job_then_the_verify_call(self) -> None:
         cases = {(StepJob("test-all"), NotVerifyCall()): "test-all",

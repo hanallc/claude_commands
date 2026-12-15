@@ -46,7 +46,9 @@ class CopyGateRetryTests(unittest.TestCase):
         self.tree = self.root / "copy"
         self.tree.mkdir()
         self.runs = self.root / "runs"
-        self.enterContext(mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": ""}))
+        self.enterContext(mock.patch.dict(os.environ, {
+            "BUILDLOG_GATE_TARGETS": "", "BUILDLOG_ITEM": "L2467", "BUILDLOG_ITEM_SOURCE": "SUBMITTED",
+        }))
         _ = self.enterContext(mock.patch.object(copies, "caller_owner", return_value="fixture"))
         _ = self.enterContext(mock.patch.object(copies, "requested_source", return_value=nullcontext(self.root)))
         _ = self.enterContext(mock.patch.object(copies, "commit_at", return_value="fixture-commit"))
@@ -105,7 +107,8 @@ class CopyGateRetryTests(unittest.TestCase):
         command = (sys.executable, gate_path, str(repository), "{tree}", str(self.runs),
                    "report" if report_failure else "no-report")
 
-        remote = placement.PlacementDestination("ssh", "mac-linux", "fixture-guest", claim_state.WHOLE_MAC, 1)
+        remote = placement.PlacementDestination("ssh", "mac-linux", "fixture-guest",
+                                                claim_state.RepositoryScope("claude"), 1)
         local = placement.PlacementDestination("local", "natedev", "fixture-local", claim_state.WHOLE_MAC)
         owner = placement.SubmittingOwner("fixture-local", os.getpid(), "123")
         source_key = execution_identity.SourceKeyKnown("fixture-source")

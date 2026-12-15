@@ -31,17 +31,6 @@ The detached run records this release before it waits for admission or starts th
 The rename keeps the run ID, the queue place, and the numbered copy paths.
 A remote Verify step finds the current checkout through the linked Git admin directory.
 It checks that directory against the identity saved with the snapshot.
-The AWS gate takes its assigned numbered copy under `~/build/hana/aws-hana`.
-
-The Hana AWS guest uses its main checkout at `~/rust/hana` for bundle fetches.
-The sender accepts the main checkout or a model worktree linked to it.
-The sender stages the capture index, Git bundle, and archive in the main checkout's Git directory.
-The guest downloads the archive inside the main checkout.
-The guest stages the runtime in a per-command mount at `~/rust/hana/.git/hana-payload`.
-The guest stages the verified bundle inside the main checkout's Git directory.
-The runner takes the assigned copy number under `~/build/hana/aws-hana`.
-The receiver probes that numbered copy's lock before it reports lease release.
-The shell cache lives at `~/build/hana/main/shells`.
 
 The caller holds the copy lease through preparation and execution.
 The lease records the source checkout, commit, Git directory identities, and holder.
@@ -164,13 +153,15 @@ It checks the numbered copy lock before it looks for a holder.
 A free copy can appear as idle with an unprepared source record.
 `copies.py remove` removes owned legacy editable copies and remote mirrors.
 It also releases the caller unit's idle numbered copies in each repository, or only in the `--repo` repository (List 1091).
+The command prints `selected <path>` for each copy it selects and `removed <path>` for each copy it removes.
+For a remote mirror, the command uses `<host>:<path>`.
+An empty selection exits with status 0 and prints `No copies selected. Use copies.py remove --copy PATH to request a specific copy.`
 Each copy is checked under its claim lock with `build_copies.claim_unused_build_folder`.
 A held copy, a copy with a keep file, or a copy with a live borrower stays, and the command prints `kept <path>: <reason>`.
 A released copy loses its folder, its `.lease.json` and `.lock` files, and its `.git/worktrees` entry.
 The lease records the removal before the delete, so a later `remove` finishes an interrupted release.
 The remover saves the registration stage and the identity of its `worktrees` directory before unlink.
 Recovery uses the held common Git directory to verify the stage and the absence of the original registration.
-Each release prints `removed <path>`.
 Each completed release writes a `sweep_trim` row with the `copy release` cause and the `whole` extent.
 
 `copies.py remove --copy <path>` removes one numbered copy of the caller's unit, or of a unit that the caller runs as showrunner.

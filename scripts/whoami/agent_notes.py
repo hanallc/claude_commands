@@ -57,11 +57,12 @@ from scripts.whoami.agent_accounts import (ClaudeAccountsInUse, ClaudeCreditUsag
                             claude_on_disk, codex_email_on_disk, codex_home_display, codex_homes,
                             codex_report_in_use, live_reports, observe_workers_home as resolve_workers_home, NoWorkersHome)
 from scripts.whoami.quota_alert import (AgentNote, alert, blocked, current_session, refresh, CodexAlertPassReadings,
-                         codex_alert_pass, RefusedAt, RefusalTimeUnknown,
+                         codex_alert_pass, quota_test_role, RefusedAt, RefusalTimeUnknown,
                          StoppedWorker, StoppedWorkerUnknown)
 from scripts.whoami.run_out import (READINGS_LOG, ClaudeCreditSpend, NoClaudeCreditSpend,
-                                    claude_credit_spend, decode_claude_spend)
+                                    claude_credit_spend, decode_claude_spend, publish_page_history)
 from scripts.whoami import usage_store
+from scripts.lib import conf, file_lock
 from scripts.maintenance.schedule import ScheduleBusy, locked_history, schedule_directory
 from scripts.maintenance.settings import InvalidPartSchedule, Part, part_cadence, positive, usage_only_intervals
 from scripts.lib.user_zone import user_zone
@@ -131,25 +132,6 @@ class QuotaUpdates:
 
 
 NO_REMOVED_FIELDS: frozenset[str] = frozenset()
-
-
-def rename_legacy_notes(directory: Path) -> list[str]:
-    messages: list[str] = []
-    for old in sorted(directory.glob("*.md")):
-        parsed = note_file.parse_account_label(old.stem)
-        if not isinstance(parsed, note_file.NumberedAccountLabel) or old.stem != f"{parsed.tool} {parsed.number}":
-            continue
-        new = directory / note_file.note_name(parsed.label)
-        try:
-            os.link(old, new)
-            os.unlink(old)
-        except FileExistsError:
-            messages.append(f"agents: {old.name} and {new.name} both exist; reading {new.name}")
-        except OSError as error:
-            messages.append(f"agents: could not rename {old.name}: {error}")
-        else:
-            messages.append(f"agents: renamed {old.name} to {new.name}")
-    return messages
 
 
 def local_reset(value: datetime) -> str:
@@ -234,8 +216,13 @@ def still_ahead(value: str | None) -> bool:
 
 
 def append_readings(readings: list[StoredReading], checked_at: datetime) -> None:
-    """Keep the recent readings and replace the log in one write."""
+    """Publish the log and its page snapshot under one writer lock."""
     READINGS_LOG.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock.exclusive(READINGS_LOG.with_suffix(".lock")):
+        _write_readings(readings, checked_at)
+
+
+def _write_readings(readings: list[StoredReading], checked_at: datetime) -> None:
     cutoff = checked_at.astimezone(timezone.utc) - timedelta(days=8)
     kept: list[StoredReading] = []
     try:
@@ -282,6 +269,8 @@ def append_readings(readings: list[StoredReading], checked_at: datetime) -> None
             for entry in kept:
                 _ = output.write(json.dumps(entry, separators=(",", ":")) + "\n")
         os.replace(temporary, READINGS_LOG)
+        publish_page_history(READINGS_LOG, READINGS_LOG.stat(), kept, checked_at,
+                             account_config=conf.read("accounts"))
     finally:
         if temporary is not None and os.path.exists(temporary):
             os.unlink(temporary)
@@ -326,8 +315,13 @@ def apply(
             if fresh is not None:
                 updates["resets"] = local_reset(fresh)
             if remaining is not None:
-                updates["weekly_usage_checked_at"] = checked_at.isoformat(timespec="seconds")
-        elif note.get("weekly_remaining_usage") is None or not still_ahead(note.get("resets")):
+                updates["weekly_usage_checked_at"] = checked_at.isoformat()
+            if note.tool == "claude" and fresh is not None and remaining is not None:
+                updates["weekly_usage_resets_at"] = fresh.astimezone(timezone.utc).isoformat()
+            elif note.tool == "claude" and note.get("weekly_usage_resets_at") not in (None, "null"):
+                updates["weekly_usage_resets_at"] = "null"
+        elif note.get("weekly_remaining_usage") is None or not still_ahead(
+                note.get("weekly_usage_resets_at") or note.get("resets")):
             updates["weekly_remaining_usage"] = "null"
         if note.get("weekly_usage_checked_at") is None and "weekly_usage_checked_at" not in updates:
             updates["weekly_usage_checked_at"] = "null"
@@ -476,15 +470,7 @@ def urgent_usage_read(notes: list[Note], selection: ClaudeAccountsInUse, workers
                     return True
             except ValueError:
                 pass
-    # A fallback can restore workers as soon as its reset passes.
-    from scripts.whoami import quota_alert
-    try:
-        saved = cast(object, json.loads(quota_alert.STATE.read_text(encoding="utf-8")))
-        return isinstance(saved, dict) and bool(cast(dict[str, object], saved).get("switch"))
-    except FileNotFoundError:
-        return False
-    except (OSError, ValueError):
-        return True
+    return False
 
 
 def claude_note_logins(notes: Iterable[AgentNote]) -> dict[str, str]:
@@ -499,8 +485,7 @@ def update_alert_pass(selection: ClaudeAccountsInUse, workers_home: Path | NoWor
     from scripts.accounts import accounts
 
     accounts.sweep_claude_temp_files(datetime.now(timezone.utc))
-    messages = rename_legacy_notes(note_file.notes_dir())
-    messages.extend(_publish_mac_token())
+    messages = _publish_mac_token()
     if isinstance(workers_home, NoWorkersHome):
         messages.append(workers_home.reason)
     notes = note_file.read_notes()
@@ -582,7 +567,7 @@ def update_alert_pass(selection: ClaudeAccountsInUse, workers_home: Path | NoWor
     if readings:
         try:
             append_readings(readings, checked_at)
-        except (OSError, UnicodeError) as error:
+        except (OSError, UnicodeError, conf.Unusable, OverflowError) as error:
             messages.append(f"readings log: {error}")
     if include_warnings:
         messages += watch_usage(reports, selection, workers_home, codex_readings)
@@ -748,7 +733,8 @@ def main() -> None:
                   refusals.KnownWindow("five_hour") if parsed.window == "five_hour" else refusals.UnknownWindow())
         stopped = (StoppedWorker(*parsed.stopped) if parsed.stopped is not None
                    else StoppedWorkerUnknown())
-        for line in blocked(list(note_file.read_notes()), identity, window=window, refused_at=refused_at, stopped=stopped):
+        result = blocked(list(note_file.read_notes()), identity, window=window, refused_at=refused_at, stopped=stopped)
+        for line in result.lines:
             print(line)
         return
     if sys.argv[1:2] == ["usage-only"]:
@@ -771,12 +757,18 @@ def main() -> None:
     with refusal_watch.session_observation(), herdr.process_snapshot():
         selection = accounts.claude_account_selection()
         workers_home = resolve_workers_home()
-        updated = update_alert_pass(selection, workers_home, force_usage=bool(sys.argv[1:]))
+        manual = bool(quota_test_role())
+        if manual and sys.argv[1:]:
+            updated = update_alert_pass(selection, workers_home, force_usage=True, include_warnings=False)
+        else:
+            updated = update_alert_pass(selection, workers_home, force_usage=bool(sys.argv[1:]))
         for line in updated.messages:
             print(line)
         notes: list[AgentNote] = list(note_file.read_notes())
-        for line in (refresh(notes, current_session(), selection=selection, codex_readings=updated.codex_readings) if sys.argv[1:]
-                     else alert(notes, selection=selection, codex_readings=updated.codex_readings)):
+        lines = (refresh(notes, None if manual else current_session(), selection=selection,
+                         codex_readings=updated.codex_readings) if sys.argv[1:]
+                 else alert(notes, selection=selection, codex_readings=updated.codex_readings))
+        for line in lines:
             print(line)
         try:
             mark_tier(codex_pacer.tick(notes))
@@ -784,7 +776,7 @@ def main() -> None:
             # The pacer must never cost the notes or the alerts; launches fall back to
             # default once its decision is ten minutes old.
             print(f"codex pacer did not run: {error!r}")
-        if not sys.argv[1:]:
+        if not sys.argv[1:] and not manual:
             try:
                 from scripts.accounts import refusal_watch
                 def refresh_refusal_usage() -> None:

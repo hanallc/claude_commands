@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from scripts.style.ledger_test_support import ticket_owner_id
+from scripts.style.ledger_test_support import assert_finding_proof_source, merged_not_built, ticket_owner_id
 
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import unittest
@@ -25,6 +26,54 @@ from scripts.style.ledger_test_support import (remove_generation_schema, LedgerT
 
 @final
 class StyleLedgerFindingsTests(LedgerTestCase):
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_held_built_proofs_match_at_checkpoint_after_revert(self) -> None:
+        original = "fn run(old: usize, other: usize) { take(old); take(other); }\n"
+        ledger, issue, _ = self.binding_ticket(original, ((1, "old", "first"), (1, "other", "second")))
+        self.write(self.sources[0], original.replace("old", "first").replace("other", "second"))
+        checkpoint = self.commit("Apply both ticket renames")
+        self.write(self.sources[0], original)
+        tip = self.commit("Revert both ticket renames")
+        ledger.set_tip(tip, "main")
+        with closing(sqlite3.connect(ledger.database)) as connection, connection:
+            _ = connection.execute("UPDATE tickets SET state='merged',checkpoint=? WHERE id='1'", (checkpoint,))
+        ids = tuple(finding.finding_id for finding in ledger.proposal_findings(issue))
+        self.assertEqual(len(ids), 2)
+
+        fixed_time = "2026-10-27T10:00:00+00:00"
+        for at_merge in (False, True):
+            with self.subTest(at_merge=at_merge):
+                readings: list[tuple[style_ledger.HeldFinding, ...]] = []
+                for source in ("python", "rust"):
+                    copy = self.root / f"held-built-{at_merge}-{source}.sqlite"
+                    style_ledger.backup_ledger(ledger.database, copy)
+                    with (assert_finding_proof_source(source, "_built_check"),
+                          mock.patch.object(style_ledger, "_now", return_value=fixed_time),
+                          style_ledger.Ledger(self.repo, copy) as reading):
+                        if at_merge:
+                            _ = reading.mark_built_at_merge(ids, checkpoint, style_ledger.NotReadByPerson())
+                        else:
+                            for identity in ids:
+                                reading.mark_built(identity)
+                        readings.append(reading.proposal_findings(issue))
+                self.assertEqual(readings[1], readings[0])
+                self.assertTrue(all(isinstance(finding.state, style_ledger.Built) for finding in readings[0]))
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_held_built_proofs_match_before_a_first_sync(self) -> None:
+        ledger, identity, _, _ = self.checkpointed_type_findings()
+        with closing(sqlite3.connect(ledger.database)) as connection, connection:
+            _ = connection.execute("DELETE FROM sync")
+        for source in ("python", "rust"):
+            with self.subTest(source=source):
+                copy = self.root / f"first-sync-{source}.sqlite"
+                style_ledger.backup_ledger(ledger.database, copy)
+                with (assert_finding_proof_source(source, "_built_check"),
+                      style_ledger.Ledger(self.repo, copy) as reading):
+                    reading.mark_built(identity)
+                    finding, = reading.named_held((identity,))
+                    self.assertIsInstance(finding.state, style_ledger.Built)
+
     def release_ticket(self) -> tuple[style_ledger.Ledger, str, str]:
         source = "fn run() {\n    let old = 1;\n    let missing = old + 1;\n}\n"
         ledger, issue, _ = self.binding_ticket(source, ((2, "old", "number"), (3, "missing", "replacement")))
@@ -119,7 +168,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
                             ledger = case.ledger()
                             def build() -> None:
                                 if boundary == "ticket_merge":
-                                    refused = ledger.ticket_merge("1")
+                                    refused = merged_not_built(ledger.ticket_merge("1"))
                                     if blocked:
                                         self.assertEqual(len(refused), 1)
                                         self.assertIsInstance(refused[0].cause, style_ledger.OuterBindingBlocked)
@@ -214,7 +263,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
                     checkpoint = case.commit("Rename the item with an unread body")
                     ledger.set_tip(checkpoint, "main")
                     ledger.ticket_checkpoint("1", checkpoint)
-                    refused = ledger.ticket_merge("1")
+                    refused = merged_not_built(ledger.ticket_merge("1"))
                     self.assertFalse(any(isinstance(row.cause, style_ledger.OuterBindingBlocked | style_ledger.OuterBindingUnproved)
                                          for row in refused), refused)
                     # Exercise each person-marked boundary even if merge's applied
@@ -260,7 +309,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
                     ledger = case.ledger()
                     ledger.set_tip(base, "main")
                     ledger.ticket_checkpoint("1", base)
-                    refused = ledger.ticket_merge("1")
+                    refused = merged_not_built(ledger.ticket_merge("1"))
                     self.assertEqual(len(refused), 1)
                     self.assertIsInstance(refused[0].cause, style_ledger.OuterBindingBlocked | style_ledger.OuterBindingUnproved)
                     assert isinstance(refused[0].cause, style_ledger.OuterBindingBlocked | style_ledger.OuterBindingUnproved)
@@ -363,7 +412,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
                         ledger = case.ledger()
                         ledger.ticket_checkpoint("1", checkpoint)
                         if boundary == "ticket_merge":
-                            refused = ledger.ticket_merge("1")
+                            refused = merged_not_built(ledger.ticket_merge("1"))
                             self.assertEqual(len(refused), 1)
                             self.assertIsInstance(refused[0].cause, style_ledger.OuterBindingBlocked | style_ledger.OuterBindingUnproved)
                         else:
@@ -614,7 +663,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
         elif stale:
             self.assertIsInstance(ledger.applied_check(finding, base),
                                   style_ledger.OuterBindingBlocked | style_ledger.OuterBindingUnproved)
-        not_built = ledger.ticket_merge("1")
+        not_built = merged_not_built(ledger.ticket_merge("1"))
         self.assertEqual(len(not_built), 1)
         current, = ledger.proposal_findings(issue)
         self.assertEqual(current.state, style_ledger.Filed(issue))
@@ -663,7 +712,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
         checkpoint = self.commit("Apply only the unblocked binding")
         ledger.set_tip(checkpoint, "main")
         ledger.ticket_checkpoint("1", checkpoint)
-        not_built = ledger.ticket_merge("1")
+        not_built = merged_not_built(ledger.ticket_merge("1"))
         blocked = next(f for f in ledger.proposal_findings(issue) if f.before == "g")
         built = next(f for f in ledger.proposal_findings(issue) if f.before == "other")
         self.assertIsInstance(blocked.rename_disposition, style_ledger.OuterBindingBlocked)
@@ -1180,7 +1229,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
         self.assertEqual(by_old, {"old": NoAppliedCheck("rename"), "second": RenameNotApplied(self.sources[0])})
         ledger.set_tip(checkpoint, "main")
         ledger.ticket_checkpoint("1", checkpoint)
-        not_built = ledger.ticket_merge("1")
+        not_built = merged_not_built(ledger.ticket_merge("1"))
         self.assertTrue(all(isinstance(f.state, style_ledger.Filed) for f in ledger.proposal_findings(issue)))
         with closing(sqlite3.connect(ledger.database)) as connection, connection:
             _ = connection.execute("UPDATE held_findings SET build_ticket='1' WHERE proposal=?", (str(issue),))
@@ -2113,7 +2162,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
                           [rule], proposal=str(issue), finding_ids=pending_ids)
         ledger.ticket_assign("1", "main")
         ledger.ticket_checkpoint("1", self.initial_tip)
-        self.assertEqual(len(ledger.ticket_merge("1")), 2)
+        self.assertEqual(len(merged_not_built(ledger.ticket_merge("1"))), 2)
         before = self.held_rows(ledger.database)
         result = self.cli("held", "unbuilt", "--id", pending_ids[0], "--id", finding.finding_id,
                           "--by", "ana", success=False)
@@ -3115,6 +3164,14 @@ class StyleLedgerFindingsTests(LedgerTestCase):
             self.assertEqual(row.text, "fresh request")
 
     def test_live_outside_rename_examples_follow_only_the_two_retained_children(self) -> None:
+        self._assert_live_outside_rename_examples()
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_rust_follows_the_same_live_outside_rename_examples(self) -> None:
+        with assert_finding_proof_source("rust", "_declaration_reading"):
+            self._assert_live_outside_rename_examples()
+
+    def _assert_live_outside_rename_examples(self) -> None:
         ledger = self.ledger()
         old_body = ["    let rows = collect();", "    serve(move |answers| publish(answers));"]
         old_body.extend(f"    step_{index}();" for index in range(50))

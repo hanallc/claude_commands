@@ -1,4 +1,4 @@
-"""Save the Mac idle reading, message builds about its outage and repair known waits.
+"""Save the Mac idle reading, report its outage and repair known waits.
 
 The machine watch reads the saved reading and sends the phone push.
 """
@@ -10,7 +10,6 @@ except FileNotFoundError:
     pass
 
 from collections.abc import Iterable, Mapping
-import fcntl
 import hashlib
 import json
 import math
@@ -26,6 +25,7 @@ from typing import TYPE_CHECKING, Literal, cast
 from scripts.alerts import switch
 from scripts.buildlog import store
 from scripts.lib.display_text import display_field
+from scripts.production import hold_words
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 
@@ -164,7 +164,9 @@ def _waiting_evidence(call: VerifyCall, live: dict[int, LiveProcess],
         if (child.environment.get("BUILDLOG_CALL_ID") == call.call_id
                 and "wait-local" in child.argv and any(Path(word).name == "build_targets.py" for word in child.argv)):
             return "build_hold"
-        if (call.call_id in child.argv and any(Path(word).name == "local_release_wait.py" for word in child.argv)):
+        # verify.sh runs one check, then sleeps with BUILDLOG_ROUTING_WAIT until a watched path changes.
+        if (child.environment.get("BUILDLOG_ROUTING_WAIT") == call.call_id
+                or (call.call_id in child.argv and any(Path(word).name == "local_release_wait.py" for word in child.argv))):
             return "routing"
     return call.wait_state.value
 
@@ -233,35 +235,28 @@ def outage_repeat_minutes(since: float, now: float, settings: mac_idle_alert.Mac
     return max(settings.repeat_minutes, (now - since + settings.alert_seconds) / 60)
 
 
-def notify_showrunner(text: str, *, identity: OutageMessage | RepairMessage = REPAIR_MESSAGE) -> bool:
-    if TYPE_CHECKING:
-        from scripts.message import send_budget, session_send
-        from scripts.notify import push_texts
-        from scripts.lib.process_failure import failure_detail
-    else:
-        from scripts.message import send_budget
-        from scripts.message import session_send
-        from scripts.notify import push_texts
-        from scripts.lib.process_failure import failure_detail
+def notify_build_queue(text: str, *, identity: OutageMessage | RepairMessage = REPAIR_MESSAGE) -> bool:
+    from scripts.lib.process_failure import failure_detail
+    from scripts.message import send_budget, session_send
+    from scripts.notify import push_texts
+    from scripts.production import duty_alert, staff
 
     try:
-        result = subprocess.run([str(SCRIPTS / "lib/py"), str(SCRIPTS / "production/showrunners.py"), "address", "builds"],
-                                capture_output=True, text=True, timeout=send_budget.seconds(), check=False)
-        address = result.stdout.strip()
-        if result.returncode != 0 or not address:
-            raise ValueError("builds showrunner has no address")
-        command = session_send.send_argv("--to", address, "--from", "Mac idle watch", "--text", text)
+        duty = staff.Duty.BUILD_QUEUE_ALERTS
+        recipient = duty_alert.recipient(duty)
+        command = session_send.send_argv("--to", recipient.address, "--from", "Mac idle watch",
+                                         "--text", recipient.message(text), urgent=False)
         if isinstance(identity, OutageMessage):
             window = outage_repeat_minutes(identity.since, identity.now, mac_idle_alert.read_idle_config())
             command.extend(["--key", identity.key, "--repeat-minutes", str(window),
-                            "--recipient-key", "showrunner:builds"])
+                            "--recipient-key", f"duty:{duty}"])
         sent = subprocess.run(command, capture_output=True, text=True, timeout=send_budget.seconds(), check=False)
         if sent.returncode != push_texts.SEND_RETRY_EXIT and sent.returncode in (0, 1):
             return True
         reason = failure_detail(sent)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         reason = str(error)
-    print(f"Mac idle watch: showrunner message failed: {display_field(reason)}", file=sys.stderr)
+    print(f"Mac idle watch: build queue message failed: {display_field(reason)}", file=sys.stderr)
     return False
 
 
@@ -270,8 +265,8 @@ MAC_IDLE_ALERT = 3
 
 
 def notify_repair(call: VerifyCall, cause: str) -> bool:
-    """Send builds the repair message of one waiting call. A switched-off alert counts as sent."""
-    return not switch.allowed(MAC_IDLE_ALERT) or notify_showrunner(repair_message(call, cause))
+    """Report a repair for one waiting call. A switched-off alert counts as sent."""
+    return not switch.allowed(MAC_IDLE_ALERT) or notify_build_queue(repair_message(call, cause))
 
 
 def repair_message(call: VerifyCall, cause: str) -> str:
@@ -300,6 +295,7 @@ class IdleReservation:
     detail: str
     delivery: mac_test.MessageDelivery
     claims: tuple[mac_test.HeldClaim, ...] = ()
+    words: hold_words.HoldWords | hold_words.WordsNotRecorded = hold_words.WordsNotRecorded()
 
 
 IdleMac = FreeMac | IdleReservation
@@ -385,7 +381,7 @@ def mac_work(paths: MacIdlePaths, now: float, *, waiting_for_mac: bool = False
             return MacUnreachable(until)
         if failed_at is None:
             if not isinstance(block, mac_test.NoMacBlock):
-                return IdleReservation("blocked", block.holder, block.reason, block.delivery, live)
+                return IdleReservation("blocked", block.holder, block.reason, block.delivery, live, words=block.words)
             if live:
                 claim = live[0].record
                 holder = claim.get("holder_session", "")
@@ -403,7 +399,7 @@ def mac_work(paths: MacIdlePaths, now: float, *, waiting_for_mac: bool = False
 
 
 def live_state_agrees(saved: mac_idle_alert.SavedAlert, now: float) -> bool:
-    """Compare the saved state and cause with the live Mac state.
+    """Compare the saved state, cause, and block words with the live Mac state.
 
     The saved reading can be one sample old. In that time a block can end or a claim can start work.
     The live read uses only local files and never contacts the Mac.
@@ -418,7 +414,9 @@ def live_state_agrees(saved: mac_idle_alert.SavedAlert, now: float) -> bool:
     if saved["state"] == "unreachable":
         return isinstance(live, MacUnreachable)
     if saved["cause"] in ("blocked", "claim_idle"):
-        return isinstance(live, IdleReservation) and live.cause == saved["cause"]
+        if not isinstance(live, IdleReservation) or live.cause != saved["cause"]:
+            return False
+        return live.cause != "blocked" or live.words == hold_words.read_words(saved)
     return isinstance(live, FreeMac)
 
 
@@ -451,7 +449,7 @@ def notify_outage(paths: MacIdlePaths, saved: mac_idle_alert.SavedAlert, now: fl
         f"\nRepo {display_field(call.repo)}; {call.kind} "
         + f"{display_field(call.package)}; pid {call.pid}; "
         + f"wait {call.local_reason or _waiting_evidence(call, live, waiters)}" for call in calls)
-    return notify_showrunner(text, identity=OutageMessage(int(saved["since"]), now, outage_key(saved)))
+    return notify_build_queue(text, identity=OutageMessage(int(saved["since"]), now, outage_key(saved)))
 
 
 def push_outage(saved: mac_idle_alert.SavedAlert, now: float) -> bool:
@@ -472,17 +470,10 @@ def push_outage(saved: mac_idle_alert.SavedAlert, now: float) -> bool:
         options=("--repeat-minutes", f"{window:g}"))
 
 
-def mac_off_on_purpose() -> bool:
-    """Tell whether the user turned the Mac off: a Mac block or enabled.mac=off."""
-    from scripts.mac_test import mac_test
-
-    return isinstance(mac_test.machine_off_on_purpose("mac"), mac_test.OffOnPurpose)
-
-
 def push_retired(saved: mac_idle_alert.SavedAlert, off: bool) -> bool:
     """Tell whether a sent unreachable push is over. The clear check uses this rule.
 
-    The push is over when the user turned the Mac off, when the Mac is not unreachable, or when no step waits.
+    The push is over when the Mac switch is off, when the Mac is not unreachable, or when no step waits.
     """
     return off or saved["state"] != "unreachable" or saved["waiting"] == 0
 
@@ -527,11 +518,8 @@ def watch_once(paths: MacIdlePaths, now: float) -> None:
     """Save the one idle reading, notify its outage and repair free-Mac waits."""
     from scripts.mac_test import eligibility, mac_test
 
-    paths.state.mkdir(parents=True, exist_ok=True)
-    with (paths.state / "watch.lock").open("a+") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+    with mac_test.lock_if_available(paths.state / "watch.lock") as acquired:
+        if not acquired:
             return
         idle_file = paths.state / "idle.json"
         has_steps = any(step_record.record_directory().glob("*.json"))
@@ -584,6 +572,8 @@ def watch_once(paths: MacIdlePaths, now: float) -> None:
                 write_record(idle_file, {"since": since})
             else:
                 saved["cause"], saved["detail"] = reading.cause, reading.detail
+                if isinstance(reading.words, hold_words.HoldWords):
+                    saved["words"] = hold_words.words_record(reading.words)
                 owner = {"holder": reading.holder,
                          "session": reading.delivery.name if isinstance(reading.delivery, mac_test.RecordedSession) else None}
                 if kept is not None and kept["cause"] == reading.cause and idle.get("owner") == owner:
@@ -606,6 +596,9 @@ def watch_once(paths: MacIdlePaths, now: float) -> None:
             if outage_key(kept) == outage_key(saved):
                 saved["messaged"] = kept["messaged"]
         write_record(paths.state / "alert.json", saved)
+        # The machine switch is the one switch: a Mac that is off gets no message (List 2531).
+        if mac_test.machine_switched_off("mac"):
+            return
         if (saved["state"] not in ("idle", "unreachable")
                 or now - saved["since"] < settings.alert_seconds or not calls):
             return
@@ -651,7 +644,10 @@ def watch_once(paths: MacIdlePaths, now: float) -> None:
             cases[cause] = action
             write_record(case_file, cases)
 
+
 def main(args: list[str]) -> int:
+    from scripts.mac_test import mac_test
+
     paths = watch_paths()
     if args[:2] == ["cleared", "--since"] and len(args) == 3:
         try:
@@ -660,8 +656,8 @@ def main(args: list[str]) -> int:
             return 1
         if not math.isfinite(since):
             return 1
-        # With no fresh saved alert, only a Mac that the user turned off ends the push.
-        off = mac_off_on_purpose()
+        # With no fresh saved alert, only the Mac switch off ends the push.
+        off = mac_test.machine_switched_off("mac")
         saved = mac_idle_alert.read_alert(paths.state / "alert.json")
         try:
             freshness = mac_idle_alert.read_idle_config().stale_seconds

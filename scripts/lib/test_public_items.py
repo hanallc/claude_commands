@@ -1,6 +1,7 @@
 """Check Hana promotions against private Git and Studio records."""
 from __future__ import annotations
 
+from contextlib import chdir
 from dataclasses import dataclass, field
 from enum import StrEnum
 import os
@@ -212,6 +213,33 @@ class PublicItemsTests(ScriptRepositoryTestCase):
                         self.assertIn(case.stop_text, result.message())
                 else:
                     self.assertIsInstance(result, public_items.ApprovedPromotion)
+
+    def test_reads_studio_approvals_from_the_promotion_code_checkout(self) -> None:
+        # The other checkout has a Python shim but lacks the Studio approval module.
+        _ = self.write(self.repo / "scripts/lib/py", "")
+        base = self.commit({f"{_CRATE}/Cargo.toml": '[package]\nname = "sample"\n', _LIB: ""})
+        tip = self.commit({_LIB: "pub fn approved() {}\n"})
+        _ = self.ask(Approval.STUDIO, "Approve `sample fn approved`.")
+
+        with chdir(self.repo), patch.dict(os.environ, {"VERIFY_PY_ENTRY": "", "VERIFY_SCRIPT_PIN": ""}):
+            self.assertIsInstance(self.check(base, tip), public_items.ApprovedPromotion)
+
+    def test_resolves_relative_review_root_from_caller_directory(self) -> None:
+        base = self.commit({f"{_CRATE}/Cargo.toml": '[package]\nname = "sample"\n', _LIB: ""})
+        tip = self.commit({_LIB: "pub fn approved() {}\n"})
+        _ = self.ask(Approval.STUDIO, "Approve `sample fn approved`.")
+
+        with chdir(self.root), patch.dict(os.environ, {"REVIEW_LINKS_ROOT": "reviews"}):
+            self.assertIsInstance(self.check(base, tip), public_items.ApprovedPromotion)
+
+    def test_resolves_configured_review_directory_from_caller_directory(self) -> None:
+        _ = write_config_fixture(self.root / "config/change_review.conf", "review_links_directory=reviews\n")
+        base = self.commit({f"{_CRATE}/Cargo.toml": '[package]\nname = "sample"\n', _LIB: ""})
+        tip = self.commit({_LIB: "pub fn approved() {}\n"})
+        _ = self.ask(Approval.STUDIO, "Approve `sample fn approved`.")
+
+        with chdir(self.root), patch.dict(os.environ, {"REVIEW_LINKS_ROOT": ""}):
+            self.assertIsInstance(self.check(base, tip), public_items.ApprovedPromotion)
 
     def test_reads_edited_start_approvals_and_checks_origin_push_urls_for_hana_main(self) -> None:
         base = self.commit({f"{_CRATE}/Cargo.toml": '[package]\nname = "sample"\n', _LIB: ""})

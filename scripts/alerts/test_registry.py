@@ -9,14 +9,15 @@ from typing import cast, override
 from unittest.mock import patch
 
 from scripts.alerts import registry
-from scripts.lint.memory_test_support import copy_config_file_fixture
+from scripts.aws_target.aws_target import CPU_GATE_IMAGE_ALERT
+from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 
 
 def setting_files() -> set[str]:
-    return {part.file for alert in registry.alerts() for part in (*alert.threshold, *alert.repeats)
-            if isinstance(part, registry.Setting)}
+    return {part.file for alert in registry.alerts() for part in (*alert.threshold, *alert.repeats, alert.goes_to)
+            if isinstance(part, (registry.Setting, registry.ConfigText))}
 
 
 class RegistryTests(unittest.TestCase):
@@ -37,10 +38,41 @@ class RegistryTests(unittest.TestCase):
                     with self.subTest(alert=alert.number, key=f"{part.file}.conf {part.key}"):
                         self.assertNotEqual(registry.setting_text(part, configs), "—")
 
+    def test_cpu_gate_image_alert_shows_live_intervals_and_has_a_switch(self) -> None:
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "aws_target.conf",
+            "cpu_gate_image_check_interval_s=420\ncpu_gate_image_alert_repeat_s=1200\n")
+        aws = next(section for section in registry.SECTIONS if section.title == "AWS")
+        alert = next(alert for alert in aws.alerts if alert.number == CPU_GATE_IMAGE_ALERT)
+        configs = registry.Configs()
+        self.assertEqual(alert.name, "CPU gate images unavailable")
+        self.assertEqual(alert.starts, "A gate region has no current CPU gate image, or an AWS read fails")
+        self.assertEqual(alert.goes_to, "aws-gate-faults duty")
+        self.assertEqual(alert.clears, "All gate regions have current images")
+        self.assertIs(alert.switch, registry.Switch.ON)
+        self.assertEqual(registry.parts_source(alert.threshold), "aws_target.conf cpu_gate_image_check_interval_s")
+        self.assertEqual(registry.parts_source(alert.repeats), "aws_target.conf cpu_gate_image_alert_repeat_s")
+        self.assertEqual(registry.parts_text(alert.threshold, configs), "Check every 7 min")
+        self.assertEqual(registry.parts_text(alert.repeats, configs), "Every 20 min")
+
     def test_an_unreadable_key_or_file_shows_a_dash(self) -> None:
         configs = registry.Configs()
         self.assertEqual(registry.setting_text(registry.Setting("holds", "absent_key", registry.Unit.COUNT), configs), "—")
         self.assertEqual(registry.setting_text(registry.Setting("absent_file", "key", registry.Unit.COUNT), configs), "—")
+
+    def test_cost_read_rows_show_their_threshold_and_repeat(self) -> None:
+        config = Path(os.environ["CONF_DIR"])
+        _ = write_config_fixture(config / "aws_target.conf",
+                                 "cost_explorer_interval_seconds=60\naccount_refresh_interval_seconds=45\n")
+        configs = registry.Configs()
+        cases = ((74, "1 min + 90 s", "aws_target.conf cost_explorer_interval_seconds + 2 × aws_target.conf account_refresh_interval_seconds"),
+                 (73, "—", ""))
+        for number, threshold, source in cases:
+            with self.subTest(alert=number):
+                alert = next(alert for alert in registry.alerts() if alert.number == number)
+                self.assertEqual(registry.parts_text(alert.threshold, configs), threshold)
+                self.assertEqual(registry.parts_source(alert.threshold), source)
+                self.assertEqual(registry.parts_text(alert.repeats, configs), "Per streak")
+                self.assertEqual(alert.goes_to, registry.DutyRoute("aws_target", "notification_recipient"))
 
     def test_a_value_shows_in_its_largest_whole_unit(self) -> None:
         cases = ((registry.Unit.SECONDS, 90, "90 s"), (registry.Unit.SECONDS, 600, "10 min"),
@@ -50,6 +82,26 @@ class RegistryTests(unittest.TestCase):
         for unit, value, shown in cases:
             with self.subTest(unit=unit, value=value):
                 self.assertEqual(registry.shown_value(unit, value), shown)
+
+    def test_aws_launch_problem_uses_the_configured_duty_route(self) -> None:
+        aws = next(section for section in registry.SECTIONS if section.title == "AWS")
+        launch_problem = next(alert for alert in aws.alerts if alert.number == 70)
+        configs = registry.Configs()
+        self.assertEqual(launch_problem.name, "AWS launch problem")
+        self.assertEqual(registry.row_text(launch_problem.starts, configs),
+                         "AWS refuses a test run for a cause other than no capacity")
+        self.assertEqual(registry.parts_text(launch_problem.threshold, configs), "—")
+        self.assertEqual(launch_problem.goes_to, registry.DutyRoute("aws_target", "notification_recipient"))
+        self.assertEqual(registry.parts_text(launch_problem.repeats, configs), "Once per open cause")
+        self.assertEqual(launch_problem.clears, "bob clears the line")
+        self.assertEqual(launch_problem.program, "scripts/aws_target/launch_watch.py")
+        self.assertIsInstance(launch_problem.sender, registry.Built)
+        self.assertIs(launch_problem.switch, registry.Switch.ON)
+
+    def test_the_memory_stop_repeats_each_stop(self) -> None:
+        # memory_stop.py keys each message by its journal entry, so every stop sends one.
+        memory_stop, = (alert for alert in registry.alerts() if alert.number == 60)
+        self.assertEqual(memory_stop.repeats, (registry.Fixed("Each stop"),))
 
     def test_rows_are_numbered_once_and_name_programs_that_exist(self) -> None:
         # A number stays with its alert: the Alerts switch setting stores numbers, so a removed row leaves a gap.

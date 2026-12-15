@@ -147,6 +147,14 @@ This example applies the source worktree's uncommitted changes before the merge.
 Every `{tree}` occurrence in an argument becomes the checkout's absolute path.
 The command's exit status is returned, and its output passes through.
 
+`copies.live_worktree_capture()` leases one numbered folder for a worktree capture.
+The capture keeps the original paths of linked worktrees and their Git directories.
+It saves refs, indexes, tracked files, and untracked files that Git does not ignore.
+It also saves the requested plan files and leaves out the live staff record.
+Each trial gets writable files and Git metadata from that capture.
+Trials share the captured Git objects through read-only mounts.
+When the capture ends, it releases the lease and removes the folder.
+
 `--publish PATH` copies a built file out of the checkout after the command returns.
 The option can repeat. Each PATH is relative to the checkout.
 The copy occurs while `standing()` still holds the lease, so it follows the `target` symlink into the cache root.
@@ -157,7 +165,7 @@ Stdout prints `published: <absolute path> <full commit>` for each file.
 A path that does not exist prints `copies: publish: <path> not built` on stderr.
 A copy failure ends the scratch folder and prints `copies: publish: <error>` on stderr.
 Publication never changes the exit status of `run`.
-After the scratch deadline, the hourly sweep lists the eligible folder for vetted manual removal.
+After the scratch deadline, the daily scratch sweep lists the eligible folder for vetted manual removal.
 The default scratch task has a random suffix.
 `scratch.end()` records task completion and keeps the folder for vetted manual removal.
 The folder is outside the cache root, so a unit reads it with no permission prompt.
@@ -307,7 +315,7 @@ An unset source or Git path inside interpreter text can also pass when its top-l
 
 | Allowed creator | Reason |
 | --- | --- |
-| `scripts/copies/copies.py` | Creates temporary gate checkouts, standing caches, remote mirrors, and registered test clones. |
+| `scripts/copies/copies.py` | Creates temporary gate checkouts, standing caches, remote mirrors, test clones, and live worktree captures. |
 | `scripts/production/add_unit.py` | Creates original unit worktrees. |
 | `scripts/agents/shutdown.py` | Restores original unit worktrees. |
 | `scripts/style/add_style.py` | Creates a unit's original checkout, like `add_unit.py`. |
@@ -384,7 +392,8 @@ An unmarked probe keeps the existing path check and metadata creation.
 ## Original worktrees and landing
 
 `make_worktree.sh <repo-word> <unit> <short-name>` creates a worktree from the main checkout for the repo word.
-It refuses a new checkout if the same unit has a finished linked worktree.
+It checks the caller's staff name before it scans that unit for finished linked worktrees.
+It refuses a new checkout when the scan finds a finished worktree.
 A finished worktree has a HEAD on the local `origin/main` history, a clean Git status, and no untracked files.
 The guard checks the current user's processes for working directories in the worktree.
 On Linux, it treats a thread with `EACCES` or `EPERM` on its working directory as a privileged daemon.
@@ -393,13 +402,8 @@ The guard counts these processes as outside every worktree.
 Other scan failures let worktree creation proceed.
 It skips the main checkout, staff home worktrees, other units' checkouts, and checkouts with unreadable ownership records.
 A retry for a registered checkout can proceed.
-The refusal lists the finished paths and the manual removal steps.
-
-1. Get the showrunner's approval for each exact path.
-2. Write each removal record in `~/.local/state/removal-lists/by-hand.log`.
-3. Run the printed `git worktree remove` command for each path.
-
-The [removal procedure](removal-by-hand.md) supplies a separate process check.
+The refusal prints `worktrees.py finish <path>` for each finished path.
+`worktrees.py make` runs the same check. [Worktrees](worktrees.md) describes finish.
 Record its result before you remove the worktree.
 
 `config/copies.conf` permits both original-worktree helpers.
@@ -409,9 +413,13 @@ The path hash uses SHA-256.
 `WorktreeRecord` holds version, path, branch, repository, base, merge branch, owner, and creation time.
 A failed record write removes the new tree and branch.
 
-The caller's staff row supplies its owner and merge branch.
-Without a staff row, the helper uses `origin/HEAD` and an empty owner.
-Without `origin/HEAD`, it records an empty merge branch, so a production merge does not end that tree.
+Both commands read the local staff record once.
+They use the working directory's staff row first.
+If the directory has no row, they use the session's staff owner.
+They refuse if neither lookup finds a row or the supplied unit differs from the owner's current name.
+The owner's row supplies the recorded owner and selects its production's merge branch.
+If that branch is unavailable, the commands use `origin/HEAD`.
+If `origin/HEAD` is also unavailable, the record has an empty merge branch.
 
 `landed(record)` returns `Landed` or `NotLanded(commits, paths)`.
 It accepts patch-equivalent commits, merge commits, and commits that change only `docs/plans/`.

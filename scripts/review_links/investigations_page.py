@@ -111,7 +111,7 @@ def render(root: Path) -> bytes:
                + '</select></div><div data-cards>' + ''.join(card(item, root, members, names) for item in items)
                + '</div><p data-empty hidden>No investigations in this view.</p></div>'
                + '<script>' + SCRIPT + '</script>')
-    return page_frame.rendered(change_page.document(content, "Investigations"), started, read_at)
+    return page_frame.complete_detail(page_frame.rendered(change_page.document(content, "Investigations"), started, read_at))
 
 
 def submit(root: Path, body: str) -> None:
@@ -135,7 +135,7 @@ STYLE = '''<style>[hidden]{display:none!important}
 [data-read-form]{display:flex;align-items:center;gap:8px}[data-read-form] button{margin:0}
 </style>'''
 
-SCRIPT = page_frame.REFRESH_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + r'''(() => {
+SCRIPT = page_frame.DETAIL_END_SCRIPT + page_frame.REFRESH_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + r'''(() => {
 let content=document.querySelector('[data-investigations]'), sending=0, active=false, generation=0;
 const start=new URLSearchParams(location.hash.slice(1));
 let owner=start.get('owner') || '', show=start.get('show') || 'not-read';
@@ -179,7 +179,7 @@ async function refresh(supersede=false,current=()=>true,pauseForTyping=()=>{}){
  try{
   const response=await fetch(location.pathname,{cache:'no-store'});
   if(!response.ok) throw new Error('HTTP '+response.status);
-  const markup=await response.text();
+  const markup=await readCompleteDetail(response,'The page has no investigation list.');
   const pause=pauseForTyping();
   if(pause) await pause;
   if(!current()) return;

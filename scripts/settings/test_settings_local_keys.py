@@ -14,13 +14,17 @@ from pathlib import Path
 from typing import cast, final, override
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.lib.checkout_test_support import copy_startup
+from scripts.lib.checkout_test_support import copy_runtime, copy_startup
+from scripts.production import staff
+from scripts.production.staff_test_support import duty_holder_fixture
 
 KEYS = Path(__file__).with_name("settings_local_keys.sh")
 BASH = shutil.which("bash") or "/bin/bash"
 GIT_ENV = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
            "GIT_AUTHOR_NAME": "Fixture", "GIT_AUTHOR_EMAIL": "fixture@invalid",
            "GIT_COMMITTER_NAME": "Fixture", "GIT_COMMITTER_EMAIL": "fixture@invalid"}
+NOTICE_HOLDER = duty_holder_fixture(staff.Duty.SETTINGS_KEY_NOTICES)
+OTHER_HOLDER = duty_holder_fixture(staff.Duty.BACKUP_ALERTS, "other-notice-holder")
 NATEDEV = {
     "enabledPlugins": {"rust-analyzer-lsp@claude-plugins-official": False, "unit-board@nate-local": True},
     "extraKnownMarketplaces": {"nate-local": {"source": {"source": "directory", "path": "/home/natepiano/.claude/mods"}}},
@@ -85,12 +89,14 @@ class SettingsFilterTests(unittest.TestCase):
         self.root = Path(temporary) / "repository with spaces"
         self.home = Path(temporary) / "home"
         self.env = {**os.environ, **GIT_ENV, "HOME": str(self.home), "CONF_DIR": str(self.root / "config"),
-                    "XDG_STATE_HOME": str(self.home / "state"), "XDG_CACHE_HOME": str(self.home / "cache")}
+                    "XDG_STATE_HOME": str(self.home / "state"), "XDG_CACHE_HOME": str(self.home / "cache"),
+                    "STAFF_FILE": str(self.home / "staff.json")}
         self.settings = self.root / "settings.json"
         self.sidecar = self.root / "settings.local-keys.json"
         self.history = self.root / "settings.local-key-notices.json"
         self.root.mkdir()
         self.home.mkdir()
+        _ = (self.home / "staff.json").write_text(staff.StaffSnapshot((NOTICE_HOLDER, OTHER_HOLDER)).encode())
         self.env.update(interpreter_cache_environment(self.home / "cache"))
         for folder in ("scripts/settings", "scripts/lib", "scripts/message", "scripts/alerts", "config"):
             (self.root / folder).mkdir(parents=True)
@@ -101,7 +107,7 @@ class SettingsFilterTests(unittest.TestCase):
             _ = shutil.copy2(KEYS.parents[1] / "lib" / name, self.root / "scripts/lib" / name)
         for name in ("send", "postmaster", "codex_daemon"):
             _ = write_config_fixture(self.root / "config" / f"{name}.conf")
-        _ = write_config_fixture(self.root / "config/settings.conf", "local_key_notice_to=fixture-owner\n")
+        _ = write_config_fixture(self.root / "config/settings.conf", "local_key_notice_to=settings-key-notices\n")
         _ = shutil.copy2(KEYS.with_name("local_key_notices.py"), self.root / "scripts/settings/local_key_notices.py")
         for name in ("__init__.py", "switch.py"):
             _ = shutil.copy2(KEYS.parents[1] / "alerts" / name, self.root / "scripts/alerts" / name)
@@ -121,6 +127,7 @@ if (root / "queue-send").exists():
     raise SystemExit(1)
 print("SENT: fixture")
 ''')
+        copy_runtime(self.root, configuration=False)
         self.write_settings({"shared": 1})
         _ = (self.root / ".gitattributes").write_text("settings.json filter=claude-settings\n")
         _ = self.git("init", "-qb", "baseline")
@@ -211,6 +218,14 @@ print("SENT: fixture")
         self.assertEqual(cleaned.stdout, json.dumps(expected, indent=2) + "\n")
         self.assertEqual(self.settings.read_bytes(), before)
 
+    def test_smudge_applies_saved_values_only_for_listed_keys(self) -> None:
+        saved = {"precomputeCompactionEnabled": False, "model": "opus"}
+        _ = self.sidecar.write_text(json.dumps(saved))
+        incoming = {"shared": 1, "model": "sonnet"}
+        smudge = self.run_command(BASH, "scripts/settings/smudge_settings_json.sh", contents=json.dumps(incoming))
+        self.assertEqual(json.loads(smudge.stdout), {"shared": 1, "model": "opus"})
+        self.assertEqual(self.read_json(self.sidecar), saved)
+
     def test_unknown_key_is_saved_before_checkout_and_does_not_change_diff_or_status(self) -> None:
         local = {"shared": 1, "newSetting": {"enabled": True}, "voice": {"enabled": True}}
         self.write_settings(local)
@@ -226,11 +241,15 @@ print("SENT: fixture")
         self.assertEqual(self.read_json(self.settings), local)
         self.settings.unlink()
         _ = self.git("checkout", "--", "settings.json")
-        self.assertEqual(self.read_json(self.settings), local)
+        expected = {"shared": 1, "voice": {"enabled": True}}
+        self.assertEqual(self.read_json(self.settings), expected)
         self.write_settings({"shared": 1})
         restored = self.run_command(BASH, "-c", 'source scripts/settings/settings_local_keys.sh; settings_local_keys_restore')
         self.assertIn("restored", restored.stdout)
-        self.assertEqual(self.read_json(self.settings), local)
+        self.assertEqual(self.read_json(self.settings), expected)
+        unchanged = self.run_command(BASH, "-c", 'source scripts/settings/settings_local_keys.sh; settings_local_keys_restore')
+        self.assertEqual(unchanged.stdout, "")
+        self.assertEqual(self.read_json(self.settings), expected)
         self.assertEqual(len(self.sends()), 1)
 
     def test_incoming_commit_promotes_an_unlisted_key_before_head_advances(self) -> None:
@@ -259,7 +278,7 @@ print("SENT: fixture")
         clean = self.run_command(BASH, "scripts/settings/clean_settings_json.sh", contents=self.settings.read_text())
         self.assertEqual(json.loads(clean.stdout), {"shared": 1, "newSetting": "edited"})
 
-    def test_merge_abort_preserves_local_settings(self) -> None:
+    def test_merge_abort_preserves_listed_local_settings(self) -> None:
         conflict = self.root / "conflict.txt"
         _ = conflict.write_text("base\n")
         _ = self.git("add", "-f", "conflict.txt")
@@ -283,15 +302,14 @@ print("SENT: fixture")
         merge = self.run_command("git", "merge", "--no-edit", "incoming", check=False)
         self.assertEqual(merge.returncode, 1, merge.stdout + merge.stderr)
         self.assertEqual(self.git("diff", "--name-only", "--diff-filter=U"), "conflict.txt\n")
-        self.assertEqual(self.read_json(self.settings), {**local, **incoming})
+        self.assertEqual(self.read_json(self.settings), {**incoming, "voice": local["voice"]})
         self.assertEqual(self.git("show", ":settings.json"), json.dumps(incoming, indent=2) + "\n")
         self.assertEqual(self.git("show", "HEAD:settings.json"), json.dumps({"shared": 1}, indent=2) + "\n")
         self.assertEqual(self.git("hash-object", "--path=settings.json", "settings.json").strip(), blob)
 
         abort = self.run_command("git", "merge", "--abort", check=False)
         self.assertEqual(abort.returncode, 0, abort.stdout + abort.stderr)
-        restored = cast(dict[str, object], self.read_json(self.settings))
-        self.assertEqual({key: restored.get(key) for key in ("shared", *local)}, {"shared": 1, **local})
+        self.assertEqual(self.read_json(self.settings), {"shared": 1, "voice": local["voice"]})
         self.assertEqual(self.git("status", "--porcelain", "--untracked-files=no"), "")
 
     def test_clean_keeps_keys_from_each_index_stage(self) -> None:
@@ -318,7 +336,7 @@ print("SENT: fixture")
         self.assertIn("settings.json", self.git("status", "--porcelain", "--untracked-files=no"))
         self.assertEqual(self.sends(), [])
 
-    def test_missing_head_keeps_live_order_and_preserves_live_and_saved_values(self) -> None:
+    def test_missing_head_keeps_live_order_and_ignores_unlisted_saved_values(self) -> None:
         self.write_settings({"shared": 1, "newSetting": "local"})
         _ = self.refresh()
         before = self.settings.read_bytes(), self.sidecar.read_bytes(), self.history.read_bytes()
@@ -329,7 +347,7 @@ print("SENT: fixture")
         self.assertEqual(clean.stderr, "")
         self.assertFalse((self.root / "settings.local-keys.errors.log").exists())
         smudge = self.run_command(BASH, "scripts/settings/smudge_settings_json.sh", contents='{"shared": 1}\n')
-        self.assertEqual(json.loads(smudge.stdout), {"shared": 1, "newSetting": "local"})
+        self.assertEqual(json.loads(smudge.stdout), {"shared": 1})
         self.assertEqual(smudge.stderr, "")
         self.assertEqual((self.settings.read_bytes(), self.sidecar.read_bytes(), self.history.read_bytes()), before)
 
@@ -383,8 +401,8 @@ print("SENT: fixture")
         _ = self.refresh()
         _ = self.refresh()
         self.assertEqual(len(self.sends()), 1)
-        self.assertEqual(self.sends()[0][1], "fixture-owner")
-        _ = (self.root / "config/settings.conf").write_text("local_key_notice_to=fixture-destination\n")
+        self.assertEqual(self.sends()[0][1], f"staff:{NOTICE_HOLDER.id}")
+        _ = (self.root / "config/settings.conf").write_text("local_key_notice_to=backup-alerts\n")
         self.write_settings({"shared": 1, "theme": "dark"})
         _ = self.refresh()
         self.sidecar.unlink()
@@ -392,7 +410,7 @@ print("SENT: fixture")
         _ = self.refresh()
         sends = self.sends()
         self.assertEqual(len(sends), 2)
-        self.assertEqual(sends[1][1], "fixture-destination")
+        self.assertEqual(sends[1][1], f"staff:{OTHER_HOLDER.id}")
         self.assertEqual(sends[1][-1], f"Settings key secondKey is local on {socket.gethostname().split(".")[0]}.")
 
     def test_notices_deliver_without_the_source_checkout_on_the_import_path(self) -> None:

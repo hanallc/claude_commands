@@ -22,7 +22,7 @@ setUpModule = support.setUpModule
 
 
 class QuotaAlertTests(support.SeededQuotaReminderFixture):
-    def test_a_stopped_switch_leaves_the_registry_alone(self) -> None:
+    def test_a_stopped_operator_move_leaves_the_registry_alone(self) -> None:
         _ = write_config_fixture(conf.path("accounts"), f"quota_edit_timeout_seconds={INJECTED_EDIT_TIMEOUT_SECS}\n")
         _ = self.alert([self.note("codex1.md", "active", "0")], self.now)
         # A live descendant holds this pipe until the editor's whole group dies.
@@ -32,9 +32,9 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
         reader, writer = os.pipe()
         editor = self.root / "held editor.sh"
         _ = editor.write_text(
-            "agents_set_all_assignments() {\n"
+            "agents_set_assignment() {\n"
             + f"  (printf 'ready\\n' >&{writer}; read -r release < {shlex.quote(str(gate))}; "
-            + f"source {shlex.quote(str(quota_alert.AGENTS))}; agents_set_all_assignments \"$@\") &\n"
+            + f"source {shlex.quote(str(quota_alert.AGENTS))}; agents_set_assignment \"$@\") &\n"
             + "  wait \"$!\"\n}\n")
         real_popen = subprocess.Popen
         with os.fdopen(reader, "rb", buffering=0) as ready, os.fdopen(writer, "wb", buffering=0) as held:
@@ -71,9 +71,8 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
 
             with (mock.patch.object(quota_alert, "AGENTS", editor),
                   mock.patch.object(subprocess, "Popen", side_effect=start_editor)):
-                line = self.refuse()
-            self.assertEqual(line, "switch to claude for codex1 failed: agents_set_all_assignments took longer "
-                             + f"than {INJECTED_EDIT_TIMEOUT_SECS} s and was stopped")
+                with self.assertRaisesRegex(ValueError, f"agents_set_assignment took longer than {INJECTED_EDIT_TIMEOUT_SECS} s"):
+                    quota_alert.move_workers_now("claude", "nate")
             self.assertTrue(select.select([ready], [], [], TEST_HANG_GUARD_SECS)[0])
             self.assertEqual(ready.read(), b"", "an editor descendant can still change the registry")
         self.assertEqual(self.assignments()["direct"], "codex")

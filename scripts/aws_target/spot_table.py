@@ -1,6 +1,7 @@
 """Read the local Spot snapshot and the run ledger into tables for the AWS page."""
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -154,14 +155,15 @@ class SpotTables:
         return tuple((read.region, f'{read.region}: {read.detail}') for read in self.regions)
 
 
-def spot_tables(directory: Path, now: int, *, settings_path: Path | None = None,
-                gate_pricing: run_cost.GatePricingInputs | None = None) -> SpotTables:
+def spot_tables(directory: Path, now: int, gate_configuration: conf.ConfigRead, *,
+                configured_regions: tuple[str, ...] | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT,
+                settings_path: Path | None = None, gate_pricing: run_cost.GatePricingInputs | None = None) -> SpotTables:
     """Read prices, quotas, run costs, billed hours, and the reason for each unavailable value."""
-    values = conf.read_or_repository('cloud_gate')
     configuration = conf.read(settings_path) if settings_path else conf.read_or_repository('aws_target')
-    regions = tuple(dict.fromkeys(values.words('spot_candidate_regions')))
-    standard = machines.listed('cpu', values)
-    gpu = tuple(size for size in gpu_price_sizes(values) if size not in standard)
+    regions = (tuple(dict.fromkeys(gate_configuration.words('spot_candidate_regions')))
+               if isinstance(configured_regions, conf.UseConfiguredValue) else configured_regions)
+    standard = machines.listed('cpu', gate_configuration)
+    gpu = tuple(size for size in gpu_price_sizes(gate_configuration) if size not in standard)
     document = read_snapshot(directory)
     readings = {ledger.text(row, 'region'): row for row in ledger.rows(document, 'regions')} if 'regions' in document else {}
     failures = {row.region: row for row in snapshot_failures(document)}
@@ -185,8 +187,8 @@ def spot_tables(directory: Path, now: int, *, settings_path: Path | None = None,
     home = configuration.text('region')
     settlement = run_cost.read_bill_settlement_policy(configuration)
     inputs = gate_pricing if gate_pricing is not None else run_cost.read_gate_pricing_inputs(
-        directory, now, values, configuration)
-    hours = billed_hours(directory, now, hours_check_scope(values), days, home,
+        directory, now, gate_configuration, configuration)
+    hours = billed_hours(directory, now, hours_check_scope(gate_configuration), days, home,
                          configuration.text('instance_type'), conf.decimal(configuration.text('billed_hours_gap_max_ratio')),
                          settlement=settlement)
     return SpotTables(
@@ -194,8 +196,8 @@ def spot_tables(directory: Path, now: int, *, settings_path: Path | None = None,
         (price_table(standard, regions, minimum, notes, not_sold), price_table(gpu, regions, minimum, notes, not_sold)),
         (quota_table('Standard quota', 'standard_vcpus', standard, regions, readings, notes),
          quota_table('G and VT quota', 'gpu_vcpus', gpu, regions, readings, notes)),
-        run_costs(directory, now, standard, regions, minimum, values, configuration, inputs, settlement=settlement),
-        hours, values.whole('gpu_spot_quota_request_vcpus'), snapshot_quota_requests(document, regions))
+        run_costs(directory, now, standard, regions, minimum, gate_configuration, configuration, inputs, settlement=settlement),
+        hours, gate_configuration.whole('gpu_spot_quota_request_vcpus'), snapshot_quota_requests(document, regions))
 
 
 def requested_price_types(reading: Mapping[str, object]) -> tuple[str, ...]:
@@ -258,6 +260,9 @@ def run_costs(directory: Path, now: int, sizes: tuple[str, ...], regions: tuple[
     history = gate_pricing.history
     evidence = history.evidence
     runs = history.report.runs
+    runs_by_machine: dict[tuple[str, str], list[run_cost.FinishedGateRun]] = defaultdict(list)
+    for run in runs:
+        runs_by_machine[run.instance_type, run.region].append(run)
     bills = run_cost.spot_bills(book, start, end, now=now, settlement=settlement,
                                invalid_files=ledger.InvalidChargeFilePolicy.SKIP)
     paid_hourly = run_cost.paid_per_hour(bills)
@@ -301,7 +306,7 @@ def run_costs(directory: Path, now: int, sizes: tuple[str, ...], regions: tuple[
                 estimate = grid.get((region, size))
                 if estimate is not None:
                     estimates.append(Cheapest(estimate, size, region))
-                here = [run for run in runs if (run.instance_type, run.region) == (size, region)]
+                here = runs_by_machine[size, region]
                 scoped = [run for run in here if run.mode in scope.modes]
                 # Allocations split each bill between both kinds, so only the share of the scope's kinds counts here.
                 billed = run_cost.billed_runs(scoped, allocations)

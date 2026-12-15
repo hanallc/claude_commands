@@ -261,7 +261,7 @@ class ConfigurationTests(IsolatedTargetTest):
         _ = self.write_config("targets=mac,home\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
                               + "kind.home=local\nplatform.home=linux\n")
         with mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)}):
-            self.assertEqual(build_targets.local_target(), targets.LocalTarget("home", "linux"))
+            self.assertEqual(target_config.local_target(), targets.LocalTarget("home", "linux"))
         for content, count in (("targets=mac\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n", 0),
                                ("targets=one,two\nkind.one=local\nplatform.one=linux\n"
                                 + "kind.two=local\nplatform.two=linux\n", 2)):
@@ -269,7 +269,7 @@ class ConfigurationTests(IsolatedTargetTest):
                 _ = self.write_config(content)
                 with mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)}):
                     with self.assertRaisesRegex(targets.ConfigError, f"expected one local target, found {count}"):
-                        _ = build_targets.local_target()
+                        _ = target_config.local_target()
 
     def test_explicit_path_wins_over_environment(self) -> None:
         config = self.write_config("targets=fixture\nkind.fixture=local\nplatform.fixture=linux\n")
@@ -329,7 +329,7 @@ class EligibilityTests(IsolatedTargetTest):
         config = self.write_config(
             "targets=mac,natedev\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
             + "kind.natedev=local\nplatform.natedev=linux\n"
-            + "enabled.mac=on\nlanes.mac.hana=1\nenabled.natedev=on\nlanes.natedev.hana=unlimited\n"
+            + "enabled.mac=on\nlanes.mac.hana=1\nenabled.natedev=on\nlanes.natedev.hana=99\n"
         )
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(Path(config).parent)})))
         _ = self.enterContext(mock.patch.object(eligibility, "repository_identity", return_value=eligibility.KnownRepository("hana")))
@@ -340,7 +340,7 @@ class EligibilityTests(IsolatedTargetTest):
         excluded = targets.ExcludedTarget(local, "off")
         for configured in ((local,), (mac, local)):
             with (self.subTest(configured=configured), mock.patch.object(targets, "read_targets", return_value=configured),
-                  mock.patch.object(build_targets, "local_command_eligibility", return_value=excluded) as decide):
+                  mock.patch.object(eligibility, "local_command_eligibility", return_value=excluded) as decide):
                 result = targets.target_eligibility(self.root, "hana", targets.LocalRequired("fixture local route"))
                 self.assertEqual(result[-1], excluded)
                 decide.assert_called_once_with(local, self.root)
@@ -426,7 +426,7 @@ class EligibilityTests(IsolatedTargetTest):
         config = self.write_config(
             "targets=natedev,mac\nkind.natedev=local\nplatform.natedev=linux\n"
             + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=alternate.conf\n"
-            + "enabled.mac=on\nlanes.mac.hana=1\nenabled.natedev=on\nlanes.natedev.hana=unlimited\n"
+            + "enabled.mac=on\nlanes.mac.hana=1\nenabled.natedev=on\nlanes.natedev.hana=99\n"
         )
         with mock.patch.dict(os.environ, {"CONF_DIR": str(Path(config).parent)}):
             results = targets.target_eligibility(self.root, "hana", targets.AnyEligibleTarget())

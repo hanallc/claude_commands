@@ -437,11 +437,12 @@ cmd_release() {
   local agent="${2:?release needs <agent>}"
   local resource="${3:?release needs <resource>}"
   shift 3
-  local release_pid=""
+  local release_pid="" stopped=0
   if (( $# > 0 )); then
-    [[ $# -eq 2 && "$1" == --pid && "$2" =~ ^[1-9][0-9]*$ ]] \
-      || die "release accepts only --pid followed by a positive integer"
+    [[ $# -eq 2 && ( "$1" == --pid || "$1" == --stopped-pid ) && "$2" =~ ^[1-9][0-9]*$ ]] \
+      || die "release needs a positive integer after --pid or --stopped-pid"
     release_pid="$2"
+    if [[ "$1" == --stopped-pid ]]; then stopped=1; fi
   fi
   local dir; dir="$(lock_dir "$session_dir" "$resource")"
   local guard="${session_dir}/locks/${resource}.guard"
@@ -461,6 +462,10 @@ cmd_release() {
   local holder holder_pid
   holder="$(lock_holder "$dir")"
   holder_pid="$(cat "$dir/holder_pid" 2>/dev/null || true)"
+  if (( stopped )) && { [[ "$holder_pid" != "$release_pid" ]] || ! pid_is_gone "$release_pid"; }; then
+    exec 9>&-
+    return 0
+  fi
   # A release that names no pid cannot tell its own hold from a live process's
   # under the same agent name: two phases' workers share role names, and a
   # launcher's closing release once removed a peer phase's token mid-build. A
@@ -511,7 +516,11 @@ cmd_release() {
   fi
   rm -rf "$dir"
   (( guarded == 0 )) || exec 9>&-
-  cmd_post "$session_dir" "$agent" release "token ${resource} released"
+  if (( stopped )); then
+    cmd_post "$session_dir" "$agent" release "token ${resource} reclaimed from ${holder}: holder pid ${holder_pid} is gone"
+  else
+    cmd_post "$session_dir" "$agent" release "token ${resource} released"
+  fi
   printf 'released %s\n' "$resource"
 }
 

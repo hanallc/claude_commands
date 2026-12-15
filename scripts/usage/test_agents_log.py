@@ -61,6 +61,25 @@ class AgentsLogTests(unittest.TestCase):
                 code = exit_status.code if isinstance(exit_status.code, int) else 1
         return subprocess.CompletedProcess([str(SCRIPT), *arguments], code, output.getvalue(), errors.getvalue())
 
+    def test_document_and_producer_roles_keep_the_ordinary_review_lens_states(self) -> None:
+        self.state.mkdir()
+        roles = {"ordinary": ("review", "contract"), "missing": ("review", ""),
+                 "historical": ("review", "simplify"), "designer": ("designer", ""),
+                 "reviewer": ("reviewer", ""), "producer": ("producer", "")}
+        _ = self.log_path.write_text("".join(json.dumps({"id": identity, "role": role, "at": AT.isoformat(),
+                                                        **({"lens": lens} if lens else {})}) + "\n"
+                                            for identity, (role, lens) in roles.items()))
+        log = agents_log.assignments(self.log_path)
+        self.assertEqual(log.problems, ())
+        self.assertEqual(log.assignments["ordinary"][0].review_lens, agents_log.KnownReviewLens("contract"))
+        self.assertEqual(log.assignments["missing"][0].review_lens, agents_log.ReviewLensUnrecorded())
+        self.assertEqual(log.assignments["historical"][0].review_lens, agents_log.HistoricalSimplifyLens())
+        self.assertNotEqual(log.assignments["missing"][0], log.assignments["historical"][0])
+        for identity in ("designer", "reviewer", "producer"):
+            entry = log.assignments[identity][0]
+            self.assertEqual(entry.role, identity)
+            self.assertEqual(entry.review_lens, agents_log.LensNotApplicable())
+
     def cli_line(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         # One test keeps the real start, so the script entry and the lib/py start stay tested.
         return subprocess.run(
@@ -179,22 +198,21 @@ class AgentsLogTests(unittest.TestCase):
         ))
 
     def test_cli_append_accepts_every_role_and_lens(self) -> None:
-        for role in ("showrunner", "director", "impl", "test", "fix", "review", "worker",
-                     "interactive", "subagent"):
+        roles = ("showrunner", "director", "impl", "test", "fix", "review", "worker",
+                 "interactive", "subagent", "producer", "designer", "reviewer")
+        lenses = ("adversary", "contract", "craft", "ux", "rerun")
+        for role in roles:
             with self.subTest(role=role):
                 result = self.cli("append", "--id", role, "--role", role)
                 self.assertEqual((result.returncode, result.stderr), (0, ""))
-        for lens in ("adversary", "contract", "craft", "ux"):
+        for lens in lenses:
             with self.subTest(lens=lens):
                 result = self.cli("append", "--id", lens, "--role", "review", "--lens", lens)
                 self.assertEqual((result.returncode, result.stderr), (0, ""))
         records = self.records()
-        self.assertEqual(len(records), 13)
-        self.assertEqual({record["role"] for record in records[:9]},
-                         {"showrunner", "director", "impl", "test", "fix", "review", "worker",
-                          "interactive", "subagent"})
-        self.assertEqual({record["lens"] for record in records[9:]},
-                         {"adversary", "contract", "craft", "ux"})
+        self.assertEqual(len(records), len(roles) + len(lenses))
+        self.assertEqual({record["role"] for record in records[:len(roles)]}, set(roles))
+        self.assertEqual({record["lens"] for record in records[len(roles):]}, set(lenses))
         for record in records:
             recorded_at = datetime.fromisoformat(cast("str", record["at"]))
             self.assertEqual(recorded_at.microsecond, 0)
@@ -472,20 +490,28 @@ class AgentsLogTests(unittest.TestCase):
     def test_role_at_selects_before_between_exactly_and_after_assignments(self) -> None:
         agents_log.append("thread-1", "review", "adversary", AT + timedelta(hours=1), approximate=True)
         agents_log.append("thread-1", "impl", None, AT)
+        retired_at = AT + timedelta(minutes=45)
+        with self.log_path.open("a", encoding="utf-8") as handle:
+            _ = handle.write(json.dumps({"id": "thread-1", "role": "review", "lens": "simplify",
+                                         "at": retired_at.isoformat()}) + "\n")
         log = agents_log.assignments(self.log_path)
 
+        self.assertEqual(log.problems, ())
         self.assertEqual(agents_log.role_at(log, "thread-1", AT - timedelta(seconds=1)),
                          agents_log.Unassigned())
         self.assertEqual(agents_log.role_at(log, "absent", AT + timedelta(days=1)),
                          agents_log.Unassigned())
-        for query in (AT, AT + timedelta(minutes=30)):
+        implement = agents_log.Assignment(AT, "impl", None, False)
+        review = agents_log.Assignment(AT + timedelta(hours=1), "review", "adversary", True)
+        for query, expected in (
+            (AT, implement),
+            (AT + timedelta(minutes=30), implement),
+            (retired_at, agents_log.Assignment(retired_at, "review", agents_log.HistoricalSimplifyLens())),
+            (review.at, review),
+            (AT + timedelta(days=1), review),
+        ):
             with self.subTest(query=query):
-                self.assertEqual(agents_log.role_at(log, "thread-1", query),
-                                 agents_log.Assignment(AT, "impl", None, False))
-        for query in (AT + timedelta(hours=1), AT + timedelta(days=1)):
-            with self.subTest(query=query):
-                self.assertEqual(agents_log.role_at(log, "thread-1", query),
-                                 agents_log.Assignment(AT + timedelta(hours=1), "review", "adversary", True))
+                self.assertEqual(agents_log.role_at(log, "thread-1", query), expected)
 
     def test_role_at_merges_full_and_prefix_histories_by_time_and_keeps_prefix_lookup(self) -> None:
         prefix = "a1b2c3d4"
@@ -717,6 +743,28 @@ exec(compile(sys.stdin.read(), module.__file__, 'exec'), module.__dict__)
         self.assertIsNone(log.assignments[ARCHIVED_THREAD][-1].lens)
         review_rows = [row for row in self.records() if row["role"] == "review"]
         self.assertTrue(all("lens" not in row for row in review_rows))
+
+    def test_live_backfill_treats_historical_simplify_as_an_absent_lens(self) -> None:
+        archive, live = self.backfill_fixture()
+        _ = (archive / "archived-run/review_agent_adversary.log").unlink()
+        existing = {"id": ARCHIVED_THREAD, "role": "review", "at": AT.isoformat(),
+                    "lens": "simplify", "approximate": True}
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        _ = self.log_path.write_text(json.dumps(existing) + "\n")
+
+        result = self.cli("backfill", "--archive", str(archive), "--live", str(live))
+
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual([row for row in self.records() if row["id"] == ARCHIVED_THREAD], [existing])
+
+    def test_backfill_omits_simplify_when_it_writes_an_assignment(self) -> None:
+        archive, _ = self.backfill_fixture()
+        retired = agents_log.Assignment(AT, "review", agents_log.HistoricalSimplifyLens(), approximate=True)
+        with patch.object(agents_log, "_run_assignments", return_value=[(ARCHIVED_THREAD, retired)]):
+            result = self.cli("backfill", "--archive", str(archive))
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(self.records(), [{"id": ARCHIVED_THREAD, "role": "review", "at": AT.isoformat(),
+                                          "approximate": True}])
 
     def test_backfill_separates_a_truncated_tail_and_remains_idempotent(self) -> None:
         archive, live = self.backfill_fixture()

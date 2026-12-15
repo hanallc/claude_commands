@@ -23,7 +23,7 @@ class VerifyLintScopeTests(VerifyLintJudgmentFixture):
         cache = self.dirty_cache()
         self.name_fixture_repository("sample")
         config = self.root / "build_targets.conf"
-        _ = write_config_fixture(config, "lanes.natedev.sample=unlimited\n")
+        _ = write_config_fixture(config, "lanes.natedev.sample=99\n")
         fixture = caller_admission(self, self.root, self.environment)
         requests: list[wire.AdmitRequest | wire.PlacementRequest | wire.VerifyRunSlotRequest] = []
         first_release: list[tuple[wire.ReleaseRequest, tuple[service.VerifyRunSlot, ...]]] = []

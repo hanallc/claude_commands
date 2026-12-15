@@ -40,7 +40,13 @@ def restore_output(source: Path) -> bool:
     output = worktrees.checked_output(layout)
     if target.readlink() != output:
         return False
-    worktrees.ensure_target_link(source, output)
+    names = build_folders.checkout_publication_names(source, output)
+    with build_folders.hold_publication_names(names):
+        if worktrees.worktree_output(source) != layout:
+            raise ValueError(f"{source}: the Verify assignment changed during publication lock acquisition")
+        if not target.is_symlink() or target.readlink() != output or target.exists():
+            return False
+        worktrees.ensure_target_link(source, output)
     return True
 
 

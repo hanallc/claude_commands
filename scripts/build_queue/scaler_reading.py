@@ -8,7 +8,6 @@ from __future__ import annotations
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
-from functools import partial
 from importlib import import_module
 import os
 from pathlib import Path
@@ -16,6 +15,7 @@ import pickle
 import subprocess
 import sys
 import threading
+import time
 from typing import IO, TYPE_CHECKING, Protocol, cast
 
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope
@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from scripts.aws_target.gate_dispatch import GateDispatchBinding
     from scripts.aws_target.ledger import GateSpendingReader
 
-PROVIDER_MODULE = "scripts.aws_target.cloud_gate"
+PROVIDER_MODULE = "scripts.aws_target.gate_availability"
 UNAVAILABLE_PROVIDER = "AWS availability is unavailable"
 SPENDING_UNAVAILABLE = "AWS spending evidence is unavailable."
 _PYTHON = Path(__file__).resolve().parents[1] / "lib" / "py"
@@ -84,34 +84,44 @@ def aws_gate_spending(bindings: tuple[GateDispatchBinding, ...], now: int, *,
     from scripts.lib import conf
 
     try:
-        if spending_reader is None:
-            book = aws_ledger.CostLedger(target_config.ssh_target_state_directory("aws").resolve())
-            evidence = book.read_snapshot()
-            decide = partial(book.gate_booking_refusal, evidence)
-        else:
-            snapshot = spending_reader.read_snapshot()
+        reader = spending_reader or aws_ledger.GateSpendingReader(target_config.ssh_target_state_directory("aws").resolve())
+        with reader.locked_snapshot() as snapshot:
             evidence = snapshot.evidence
-            decide = partial(spending_reader.gate_booking_refusal, snapshot)
-        booked = {row.attempt for row in evidence.gate_reservations if aws_ledger.gate_is_open(row)}
-        values = conf.read_or_repository("cloud_gate")
-        granted = aws_ledger.gate_booking(values, "placement-preview", now, now + values.whole("lifetime_minutes") * 60)
-        for binding in bindings:
-            try:
-                record = gate_dispatch.GateDispatchJournal(binding.journal).read()
-            except FileNotFoundError:
-                pass
-            else:
-                if record.binding != binding:
-                    raise ValueError("The AWS journal names a different binding")
-                if record.state != "prelaunch" or any(folder.name in booked for folder in record.folders):
-                    continue
-            evidence.gate_reservations.append(replace(granted, attempt=binding.claim.claim_id))
-        reason = decide(account_settings_path(), replace(granted, daily_limit=daily_limit))
+            booked = {row.attempt for row in evidence.gate_reservations if aws_ledger.gate_is_open(row)}
+            values = conf.read_or_repository("cloud_gate")
+            granted = aws_ledger.gate_booking(values, "placement-preview", now, now + values.whole("lifetime_minutes") * 60)
+            for binding in bindings:
+                try:
+                    record = gate_dispatch.GateDispatchJournal(binding.journal).read()
+                except FileNotFoundError:
+                    pass
+                else:
+                    if record.binding != binding:
+                        raise ValueError("The AWS journal names a different binding")
+                    if record.state != "prelaunch" or any(folder.name in booked for folder in record.folders):
+                        continue
+                evidence.gate_reservations.append(replace(granted, attempt=binding.claim.claim_id))
+            reason = reader.gate_booking_refusal(snapshot, account_settings_path(),
+                                                replace(granted, daily_limit=daily_limit), ledger_locked=True)
     except aws_ledger.SpendingInputsChanged as error:
         return placement.EvidenceNeeded(str(error))
     except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
         return placement.TemporaryExclusion(f"{SPENDING_UNAVAILABLE} {error}")
     return placement.TemporaryExclusion(reason) if reason else placement.AllowedHost()
+
+
+def start_limit_notice_delivery(answer: Eligibility, now: float) -> None:
+    """Start delivery for a saved refusal after the spending check returns."""
+    if not isinstance(answer, placement.TemporaryExclusion):
+        return
+    from scripts.aws_target.ledger import LIMIT_REASONS, CostLedger
+
+    if answer.reason in LIMIT_REASONS:
+        from scripts.aws_target.config import account_settings_path
+        from scripts.build_targets import target_config
+
+        book = CostLedger(target_config.ssh_target_state_directory("aws"))
+        book.start_limit_notice_delivery(account_settings_path(), now)
 
 
 class _Child:
@@ -186,13 +196,22 @@ class ScalerChild:
     def read(self, mode: SuiteMode, daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT,
              pin: GatePin = NO_PIN) -> Eligibility:
         """Read AWS availability on the calling evidence worker."""
-        return self.availability.ask(_AvailabilityRequest(mode, daily_limit, pin))
+        answer = self.availability.ask(_AvailabilityRequest(mode, daily_limit, pin))
+        start_limit_notice_delivery(answer, time.time())
+        return answer
 
     def spending(self, bindings: tuple[GateDispatchBinding, ...], now: int,
                  wake: Callable[[], None], daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> Future[Eligibility]:
         """Start one spending check and return at once; wake runs when the answer is ready."""
+        started = time.monotonic()
+
+        def answer_ready(done: Future[Eligibility]) -> None:
+            wake()
+            if not done.cancelled():
+                start_limit_notice_delivery(done.result(), now + (time.monotonic() - started))
+
         future = self.spending_thread.submit(self._spending, bindings, now, daily_limit)
-        future.add_done_callback(lambda _done: wake())
+        future.add_done_callback(answer_ready)
         return future
 
     def _spending(self, bindings: tuple[GateDispatchBinding, ...], now: int, daily_limit: DailyLimitScope) -> Eligibility:

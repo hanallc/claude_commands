@@ -1,0 +1,527 @@
+"""Test Claude edit attribution against a fixture cargo-berth."""
+from __future__ import annotations
+
+import io
+import json
+import os
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from collections.abc import Callable
+from contextlib import chdir, redirect_stderr
+from dataclasses import replace
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Protocol, cast, final, override
+from unittest import mock
+
+from scripts.berth import work_name
+from scripts.direct import phase_reservation
+from scripts.direct.test_phase_reservation import isolate_fixture_git
+from scripts.hooks import berth_edit_check
+from scripts.lib import unit_runs
+from scripts.production import staff
+
+
+class _Decide(Protocol):
+    def __call__(self, raw: str, *, claude: bool) -> int: ...
+
+
+@final
+class ClaudeBerthTests(unittest.TestCase):
+    folder: Path = Path()
+    repo: Path = Path()
+    session_dir: Path = Path()
+    calls: list[tuple[list[str], str, object]] = []
+    head = ""
+    record = staff.StaffSnapshot(())
+    protected_tip = ""
+    native_status = 0
+
+    @override
+    def setUp(self) -> None:
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        isolate_fixture_git(self, self.folder)
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"HOME": str(self.folder)})))
+        self.repo = self.folder / "repo"
+        self.session_dir = self.folder / "run"
+        self.session_dir.mkdir()
+        _ = subprocess.run(["git", "init", "-qb", "main", str(self.repo)], check=True, capture_output=True)
+        _ = subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=Fixture",
+                            "-c", "user.email=fixture@example.test", "commit", "--allow-empty", "-qm", "Base"],
+                           check=True, capture_output=True)
+        self.head = phase_reservation.commit_id(self.repo, "HEAD")
+        owner = staff.StaffRow(staff.StaffId("owner"), "unit", "fixture.unit with space", staff.StaffRoot(),
+                               current_session=staff.StaffId("fixture-session"), run=staff.OpenRun(self.session_dir),
+                               worktree=staff.PresentWorktree("natedev", self.repo))
+        self.record = staff.StaffSnapshot(rows=(owner,))
+        self.protected_tip = ""
+        _ = self.enterContext(mock.patch.object(staff, "local_snapshot", return_value=self.record))
+        _ = self.enterContext(mock.patch.object(staff, "snapshot", return_value=self.record))
+        _ = self.enterContext(mock.patch.object(staff, "record_path", return_value=self.folder / "staff.json"))
+        self.calls = []
+        original = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
+
+        def run(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if command[0] != "cargo-berth":
+                return original(command, **options)
+            environment = cast(dict[str, str], options.get("env") or os.environ)
+            self.calls.append((command[1:], environment.get(work_name.SESSION_ENVIRONMENT, ""), options.get("input")))
+            if command[1] == "hook":
+                return subprocess.CompletedProcess(command, self.native_status, "", "")
+            acquired = {"reservation_id": "r1", "coordination_run_id": "c1", "phase_start_head": self.head,
+                        "session_mapping_publication": {"status": "published"}}
+            if command[1] == "claim":
+                status, data = "claimed", acquired
+            elif command[1] == "board":
+                status = "outstanding" if self.protected_tip else "active"
+                data = {"reservation_id": "r1", "lifecycle": {
+                    "status": status, "protected_tip": self.protected_tip}}
+            elif command[1] == "release":
+                self.protected_tip = phase_reservation.commit_id(cast(Path, options["cwd"]), "HEAD")
+                status, data = "outstanding", {"reservation_id": "r1", "protected_tip": self.protected_tip}
+            else:
+                status, data = "clear", {"acquisition": acquired}
+            result = {"status": status, "payload": {"kind": command[1], "data": data}}
+            return subprocess.CompletedProcess(command, 0, json.dumps(result), "")
+
+        _ = self.enterContext(mock.patch.object(subprocess, "run", side_effect=run))
+
+    def decide(self, raw: str, *, claude: bool) -> int:
+        hook = Path(__file__).with_name("pre-tool-use-berth.py")
+        decide = cast(_Decide, runpy.run_path(str(hook))["decide"])
+        return decide(raw, claude=claude)
+
+    def payload(self, session: str = "fixture-session", *, cwd: Path | None = None, path: Path | None = None) -> str:
+        return json.dumps({"session_id": session, "cwd": str(cwd or self.repo), "tool_name": "Edit",
+                           "tool_input": {"file_path": str(path or self.repo / "example.txt")}})
+
+    def test_the_edit_uses_the_open_work_in_its_folder(self) -> None:
+        other = self.folder / "other"
+        _ = subprocess.run(["git", "init", "-qb", "main", str(other)], check=True, capture_output=True)
+        for phase, root in (("1", other), ("2", self.repo)):
+            directory = phase_reservation.phase_directory(self.session_dir, phase)
+            _ = phase_reservation.enroll(directory, phase, "board_ready")
+            _ = (directory / phase_reservation.WORKTREE_FILE).write_text(str(root) + "\n")
+            _ = (directory / phase_reservation.BASELINE_FILE).write_text(self.head + "\n")
+            start = datetime(2026, 12, 5, 12, 13, int(phase), tzinfo=timezone.utc)
+            _ = (directory / work_name.WORK_NAME_FILE).write_text(work_name.make_work_name(self.record.rows[0].name, start, ()))
+        self.assertEqual(self.decide(self.payload(cwd=other), claude=True), 0)
+        self.assertEqual(self.calls,
+                         [
+                             (["claim", "--head", self.head, "--path", "file:example.txt", "--json"],
+                              "fixture.unit with space.2026-12-05.12:13:02", None),
+                             (["check", "--path", "file:example.txt", "--json"],
+                              "fixture.unit with space.2026-12-05.12:13:02", None),
+                         ])
+        self.assertEqual(phase_reservation.read_state(phase_reservation.phase_directory(self.session_dir, "2"))["kind"],
+                         phase_reservation.ACTIVE)
+
+    def test_a_first_edit_in_a_folder_starts_adhoc_work(self) -> None:
+        self.assertEqual(self.decide(self.payload(), claude=True), 0)
+        phase, = phase_reservation.open_phases(self.session_dir)
+        name = work_name.read_work_name(phase.directory)
+        self.assertEqual(phase.worktree.root, self.repo)
+        self.assertTrue(work_name.has_start_time(name))
+        self.assertEqual([call[0][0] for call in self.calls], ["claim", "check"])
+        self.assertEqual([call[1] for call in self.calls], [name, name])
+        self.assertEqual(phase_reservation.read_state(phase.directory)["kind"], phase_reservation.ACTIVE)
+        self.assertEqual(self.decide(self.payload(), claude=True), 0)
+        self.assertEqual([call[0][0] for call in self.calls], ["claim", "check", "check"])
+
+    def test_a_non_unit_session_passes_its_native_session_to_the_engine_hook(self) -> None:
+        payload = self.payload("producer-session")
+        with mock.patch.dict(os.environ):
+            _ = os.environ.pop(work_name.SESSION_ENVIRONMENT, None)
+            self.assertEqual(self.decide(payload, claude=True), 0)
+        self.assertEqual(self.calls, [(["hook", "pre-tool-use"], "", payload)])
+
+    def test_a_claude_unit_edit_without_a_scope_runs_the_native_hook(self) -> None:
+        outside = self.folder / "outside.txt"
+        payload = self.payload(path=outside)
+        self.assertEqual(self.decide(payload, claude=True), 0)
+        self.assertEqual([(args, raw) for args, _, raw in self.calls], [(["hook", "pre-tool-use"], payload)])
+
+    def test_a_codex_worker_uses_the_director_to_find_a_lost_legacy_record(self) -> None:
+        unit = self.record.rows[0]
+        worker = staff.StaffRow(staff.StaffId("worker"), "worker", "impl", staff.ReportsTo(unit.id),
+                                current_session=staff.StaffId("codex-worker"))
+        _ = (self.session_dir / "progress_history_state.json").write_text(json.dumps({
+            "owner_staff_id": unit.id, "open_phases": [{"id": "3", "status": "active"}],
+        }))
+        self.map_reservation(work_name.legacy_work_name(unit.current_session, "3"))
+        payload = json.dumps({"session_id": worker.current_session, "cwd": str(self.repo), "tool_name": "apply_patch",
+                              "tool_input": {"command": "*** Add File: example.txt\n+example\n"}})
+        with (mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((unit, worker))),
+              mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": unit.current_session,
+                                           "UNIT_RUN_DIR": "", phase_reservation.BOUND_PHASE_ENVIRONMENT: "0"}),
+              mock.patch.object(unit_runs, "open_run", return_value=self.session_dir) as open_run,
+              mock.patch("sys.stdout", new_callable=io.StringIO) as output):
+            self.assertEqual(self.decide(payload, claude=False), 0)
+        open_run.assert_called_once_with(unit.current_session)
+        self.assertIn("phase reservation record missing", output.getvalue())
+        self.assertEqual(self.calls, [])
+
+    def test_an_error_in_the_claude_edit_check_exits_two(self) -> None:
+        hook = Path(__file__).with_name("pre-tool-use-berth.py")
+        main = cast(Callable[[], int], runpy.run_path(str(hook))["main"])
+        with (mock.patch("sys.argv", [str(hook), "--claude"]),
+              mock.patch("sys.stdin", io.StringIO(self.payload())),
+              mock.patch.dict(os.environ, {phase_reservation.BOUND_PHASE_ENVIRONMENT: "1"}),
+              mock.patch.object(berth_edit_check, "check_edit", side_effect=RuntimeError("fixture error")),
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(main(), 2)
+        self.assertIn("fixture error", errors.getvalue())
+        self.assertEqual(self.calls, [])
+
+    def test_a_producer_uses_the_native_hook_after_an_import_or_staff_error(self) -> None:
+        self.native_status = 7
+        payload = self.payload("producer-session")
+        with mock.patch.dict(os.environ, {phase_reservation.BOUND_PHASE_ENVIRONMENT: "0"}):
+            with mock.patch.dict(sys.modules, {"scripts.hooks": None}):
+                self.assertEqual(self.decide(payload, claude=True), 7)
+            with mock.patch.object(staff, "local_snapshot", side_effect=RuntimeError("fixture staff error")):
+                self.assertEqual(self.decide(payload, claude=True), 7)
+        self.assertEqual([(argv, raw) for argv, _, raw in self.calls], [(["hook", "pre-tool-use"], payload)] * 2)
+
+    def test_a_berth_bound_import_error_uses_the_hook_failure_rules(self) -> None:
+        self.native_status = 7
+        payload = self.payload()
+        with mock.patch.dict(sys.modules, {"scripts.lib.berth_bound": None}):
+            with mock.patch.dict(os.environ, {phase_reservation.BOUND_PHASE_ENVIRONMENT: "0"}):
+                self.assertEqual(self.decide(payload, claude=True), 7)
+            with (mock.patch.dict(os.environ, {phase_reservation.BOUND_PHASE_ENVIRONMENT: "1"}),
+                  redirect_stderr(io.StringIO()) as errors):
+                self.assertEqual(self.decide(payload, claude=True), 2)
+            with mock.patch("sys.stdout", new_callable=io.StringIO) as output:
+                self.assertEqual(self.decide(payload, claude=False), 0)
+        self.assertIn("scripts.lib.berth_bound", errors.getvalue())
+        self.assertIn('"permissionDecision": "deny"', output.getvalue())
+        self.assertEqual([(argv, raw) for argv, _, raw in self.calls], [(["hook", "pre-tool-use"], payload)])
+
+    def test_the_claude_wrapper_passes_the_python_exit_status(self) -> None:
+        source = Path(__file__).resolve().parents[1] / "berth" / "install" / "hooks" / "berth_pre_edit.sh"
+        scripts = self.folder / "scripts"
+        wrapper = scripts / "berth" / "install" / "hooks" / source.name
+        wrapper.parent.mkdir(parents=True)
+        _ = shutil.copyfile(source, wrapper)
+        shim = scripts / "lib" / "py"
+        engine = self.folder / "bin" / "cargo-berth"
+        for script in (shim, engine):
+            script.parent.mkdir()
+            _ = script.write_text("#!/bin/sh\nexit 7\n")
+            script.chmod(0o700)
+        result = subprocess.run(["bash", str(wrapper)], capture_output=True,
+                                env={**os.environ, "PATH": f"{engine.parent}:{os.environ['PATH']}",
+                                     "CARGO_BERTH_BYPASS": "0"}, check=False)
+        self.assertEqual(result.returncode, 7, result.stderr)
+
+    def map_reservation(self, *names: str) -> None:
+        ledger = self.repo / ".git" / phase_reservation.LEDGER_DIRECTORY
+        ledger.mkdir(exist_ok=True)
+        _ = (ledger / phase_reservation.SESSION_MAP_FILE).write_text(json.dumps({"identities": {
+            name: {"reservation_id": "r1", "coordination_run_id": "c1"} for name in names
+        }}))
+
+    def test_legacy_work_without_a_saved_name_uses_its_original_key(self) -> None:
+        directory = phase_reservation.phase_directory(self.session_dir, "3")
+        _ = phase_reservation.enroll(directory, "3", "board_ready")
+        _ = (directory / phase_reservation.WORKTREE_FILE).write_text(str(self.repo) + "\n")
+        _ = (directory / phase_reservation.BASELINE_FILE).write_text(self.head + "\n")
+        current = work_name.legacy_work_name("fixture-session", "3")
+        original = work_name.legacy_work_name("former-session", "3")
+        for state, expected in ((phase_reservation.AWAITING_FIRST_TOUCH, current),
+                                (phase_reservation.ACTIVE, original), (phase_reservation.PENDING, original)):
+            with self.subTest(state=state):
+                if state == phase_reservation.ACTIVE:
+                    self.map_reservation(original)
+                if state == phase_reservation.PENDING:
+                    phase_reservation.committed(directory, self.head)
+                self.assertEqual(phase_reservation.read_state(directory)["kind"], state)
+                with mock.patch.dict(os.environ, {work_name.SESSION_ENVIRONMENT: current}):
+                    self.assertEqual(self.decide(self.payload(), claude=True), 0)
+                self.assertEqual(self.calls[-1], (["check", "--path", "file:example.txt", "--json"], expected, None))
+                self.assertFalse((directory / work_name.WORK_NAME_FILE).exists())
+
+    def test_a_pending_legacy_phase_uses_the_bare_session_among_aliases(self) -> None:
+        directory = phase_reservation.phase_directory(self.session_dir, "37")
+        _ = phase_reservation.enroll(directory, "37", "board_ready")
+        _ = (directory / phase_reservation.WORKTREE_FILE).write_text(str(self.repo) + "\n")
+        _ = phase_reservation.record_active(directory, phase_reservation.Acquisition("r1", "c1", self.head))
+        phase_reservation.committed(directory, self.head)
+        base = self.record.rows[0].current_session
+        former = ("former-session", work_name.legacy_work_name("former-session", "37"))
+        self.map_reservation(*former, base)
+        args = ["release", "--session-dir", str(self.session_dir), "--repo", str(self.repo),
+                "--phase", "37", "--reservation", "r1"]
+        with mock.patch.object(staff, "caller_identity", return_value=base):
+            self.assertEqual(phase_reservation.main(args), 0)
+        self.assertEqual(self.calls, [(["release", "r1", "--json"], base, None)])
+        self.map_reservation(*former)
+        self.assertEqual(phase_reservation.read_phase_work_name(directory, base), former[1])
+        self.map_reservation(former[1], work_name.legacy_work_name("other-session", "37"))
+        with self.assertRaisesRegex(phase_reservation.StateRefused, "several keys name reservation r1"):
+            _ = phase_reservation.read_phase_work_name(directory, base)
+
+    def test_a_claude_worker_checks_open_legacy_work_under_the_directors_name(self) -> None:
+        unit = self.record.rows[0]
+        worker = staff.StaffRow(staff.StaffId("worker"), "worker", "impl", staff.ReportsTo(unit.id),
+                                current_session=staff.StaffId("claude-worker"))
+        directory = phase_reservation.phase_directory(self.session_dir, "108")
+        _ = phase_reservation.enroll(directory, "108", "board_ready")
+        _ = (directory / phase_reservation.WORKTREE_FILE).write_text(str(self.repo) + "\n")
+        key = work_name.legacy_work_name(unit.current_session, "108")
+        with (mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((unit, worker))),
+              mock.patch.dict(os.environ, {"UNIT_RUN_DIR": str(self.session_dir),
+                                           phase_reservation.BOUND_PHASE_ENVIRONMENT: "0",
+                                           work_name.SESSION_ENVIRONMENT: key})):
+            self.assertEqual(self.decide(self.payload(worker.current_session), claude=True), 0)
+        self.assertEqual(self.calls, [(["check", "--path", "file:example.txt", "--json"], key, None)])
+        self.assertFalse((directory / work_name.WORK_NAME_FILE).exists())
+
+    def test_the_first_edit_after_enroll_saves_a_new_name_and_claims_the_production_target(self) -> None:
+        directory = phase_reservation.phase_directory(self.session_dir, "8")
+        _ = phase_reservation.enroll(directory, "8", "board_ready")
+        _ = (directory / phase_reservation.WORKTREE_FILE).write_text(str(self.repo) + "\n")
+        _ = (directory / phase_reservation.BASELINE_FILE).write_text(self.head + "\n")
+        document = self.repo / "production.md"
+        _ = document.write_text("# Production fixture\n")
+        production = staff.StaffRow(staff.StaffId("production"), "showrunner", "production", staff.StaffRoot(),
+                                    current_session=staff.StaffId("production-session"),
+                                    doc=staff.LiveDoc("natedev", document))
+        unit = replace(self.record.rows[0], parent=staff.ReportsTo(production.id))
+        record = staff.StaffSnapshot((unit, production))
+        with (mock.patch.object(staff, "local_snapshot", return_value=record),
+              mock.patch.object(staff, "snapshot", return_value=record),
+              mock.patch.dict(os.environ, {work_name.SESSION_ENVIRONMENT: "",
+                                           phase_reservation.BOUND_PHASE_ENVIRONMENT: "0"})):
+            self.assertEqual(self.decide(self.payload(), claude=True), 0)
+        key = work_name.read_work_name(directory)
+        self.assertTrue(work_name.has_start_time(key))
+        self.assertEqual(self.calls, [
+            (["claim", "--target", "main", "--head", self.head, "--path", "file:example.txt", "--json"], key, None),
+            (["check", "--path", "file:example.txt", "--json"], key, None),
+        ])
+
+    def test_the_checkpoint_recovers_the_legacy_key_when_the_saved_name_is_empty(self) -> None:
+        directory = phase_reservation.phase_directory(self.session_dir, "9")
+        _ = phase_reservation.enroll(directory, "9", "board_ready")
+        _ = (directory / phase_reservation.WORKTREE_FILE).write_text(str(self.repo) + "\n")
+        _ = (directory / work_name.WORK_NAME_FILE).write_text("\n")
+        self.assertTrue(phase_reservation.record_active(directory, phase_reservation.Acquisition("r1", "c1", self.head)))
+        legacy = work_name.legacy_work_name("former-session", "9")
+        self.map_reservation(legacy)
+        args = ["drift", "--session-dir", str(self.session_dir), "--repo", str(self.repo),
+                "--phase", "9", "--reservation", "r1"]
+        with mock.patch.object(staff, "caller_identity", return_value="fixture-session"):
+            self.assertEqual(phase_reservation.main(args), 0)
+        self.assertEqual(self.calls, [(["drift", "--full", "--reservation", "r1", "--json"], legacy, None)])
+
+    def record_legacy_work(self, phase: str, name: str) -> Path:
+        directory = phase_reservation.phase_directory(self.session_dir, phase)
+        _ = phase_reservation.enroll(directory, phase, "board_ready")
+        _ = (directory / phase_reservation.WORKTREE_FILE).write_text(str(self.repo) + "\n")
+        if name:
+            _ = (directory / work_name.WORK_NAME_FILE).write_text(name)
+        self.assertTrue(phase_reservation.record_active(directory, phase_reservation.Acquisition("old", "old-run", self.head)))
+        return directory
+
+    def assert_adhoc_uses_legacy_group(self, directory: Path, session: str) -> None:
+        answer = phase_reservation.check_adhoc_edit(self.session_dir, self.repo, ["example.txt"], "fixture-session",
+                                                   owner=self.record.rows[0])
+        self.assertEqual(answer.status, phase_reservation.CLEAR)
+        phase = next(phase for phase in phase_reservation.open_phases(self.session_dir) if phase.directory != directory)
+        key = work_name.legacy_work_name(session, phase.phase)
+        self.assertEqual(work_name.read_work_name(phase.directory), key)
+        self.assertEqual([(call[0][0], call[1]) for call in self.calls], [("claim", key), ("check", key)])
+
+    def test_the_adhoc_start_uses_the_open_legacy_group_in_its_checkout(self) -> None:
+        directory = self.record_legacy_work("37", work_name.legacy_work_name("former-session", "37"))
+        self.assert_adhoc_uses_legacy_group(directory, "former-session")
+
+    def test_the_adhoc_start_uses_a_saved_bare_session_key(self) -> None:
+        directory = self.record_legacy_work("37", "former-session")
+        phase_reservation.committed(directory, self.head, repo=self.repo)
+        self.assert_adhoc_uses_legacy_group(directory, "former-session")
+
+    def test_the_adhoc_start_uses_active_legacy_work_without_a_saved_name(self) -> None:
+        directory = self.record_legacy_work("22", "")
+        self.assert_adhoc_uses_legacy_group(directory, self.record.rows[0].current_session)
+
+    def test_the_checkpoint_releases_adhoc_edits_and_removes_the_name_from_history(self) -> None:
+        self.assertEqual(self.decide(self.payload(), claude=True), 0)
+        phase, = phase_reservation.open_phases(self.session_dir)
+        name = work_name.read_work_name(phase.directory)
+        self.map_reservation(name)
+        history_dir = self.folder / "staff.json-berth-work"
+        history, = history_dir.glob("*.json")
+        allocated = cast(list[str], json.loads(history.read_text()))
+        self.assertEqual(allocated, [name])
+        other = work_name.make_work_name("other work", datetime(2026, 12, 5, tzinfo=timezone.utc), ())
+        _ = history.write_text(json.dumps([name, other]))
+        _ = (self.repo / "unrelated.txt").write_text("Keep this edit.\n")
+        args = ["release-adhoc-edit", "--session-dir", str(self.session_dir), "--repo", str(self.repo),
+                "--commit", self.head]
+        with mock.patch.object(staff, "caller_identity", return_value="fixture-session"):
+            self.assertEqual(phase_reservation.main(args), 0)
+            self.assertEqual(phase_reservation.main(args), 0)
+        self.assertEqual([key for argv, key, _ in self.calls if argv[0] == "release"], [name])
+        self.assertEqual(phase_reservation.open_phases(self.session_dir), [])
+        self.assertEqual((phase.directory / phase_reservation.RELEASED_FILE).read_text().strip(), self.head)
+        self.assertEqual(json.loads(history.read_text()), [other])
+
+    def test_a_checkpoint_in_another_checkout_keeps_the_invoking_checkouts_adhoc_record(self) -> None:
+        self.assertEqual(self.decide(self.payload(), claude=True), 0)
+        phase, = phase_reservation.open_phases(self.session_dir)
+        other = self.folder / "checkpoint"
+        _ = subprocess.run(["git", "-C", str(self.repo), "worktree", "add", "-qb", "checkpoint", str(other)],
+                           capture_output=True, check=True)
+        _ = subprocess.run(["git", "-C", str(other), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+                            "commit", "--allow-empty", "-qm", "Checkpoint"], check=True, capture_output=True)
+        args = ["release-adhoc-edit", "--session-dir", str(self.session_dir), "--repo", str(other),
+                "--commit", phase_reservation.commit_id(other, "HEAD")]
+        with chdir(self.repo):
+            self.assertEqual(phase_reservation.main(args), 0)
+        self.assertEqual(phase_reservation.read_state(phase.directory)["kind"], phase_reservation.ACTIVE)
+        self.assertEqual([argv[0] for argv, _, _ in self.calls], ["claim", "check"])
+
+    def test_uncommitted_adhoc_files_keep_the_reservation(self) -> None:
+        self.assertEqual(self.decide(self.payload(), claude=True), 0)
+        phase, = phase_reservation.open_phases(self.session_dir)
+        self.map_reservation(work_name.read_work_name(phase.directory))
+        _ = (self.repo / "example.txt").write_text("Keep this work.\n")
+        args = ["release-adhoc-edit", "--session-dir", str(self.session_dir), "--repo", str(self.repo),
+                "--commit", self.head]
+        for kind in (phase_reservation.ACTIVE, phase_reservation.PENDING):
+            with self.subTest(kind=kind):
+                if kind == phase_reservation.PENDING:
+                    phase_reservation.committed(phase.directory, self.head)
+                    _ = subprocess.run(["git", "-C", str(self.repo), "add", "example.txt"], check=True)
+                with (mock.patch.object(staff, "caller_identity", return_value="fixture-session"),
+                      redirect_stderr(io.StringIO()) as errors):
+                    self.assertEqual(phase_reservation.main(args), 0)
+                self.assertIn("ad hoc files have uncommitted changes: 'example.txt'", errors.getvalue())
+                self.assertEqual(phase_reservation.read_state(phase.directory)["kind"], kind)
+        self.assertNotIn("release", [argv[0] for argv, _, _ in self.calls])
+
+    def test_ignored_adhoc_files_allow_checkpoint_release(self) -> None:
+        self.assertEqual(self.decide(self.payload(), claude=True), 0)
+        phase, = phase_reservation.open_phases(self.session_dir)
+        name = work_name.read_work_name(phase.directory)
+        self.map_reservation(name)
+        _ = (self.repo / ".git" / "info" / "exclude").write_text("example.txt\n")
+        _ = (self.repo / "example.txt").write_text("Ignored work.\n")
+        args = ["release-adhoc-edit", "--session-dir", str(self.session_dir), "--repo", str(self.repo),
+                "--commit", self.head]
+        with mock.patch.object(staff, "caller_identity", return_value="fixture-session"):
+            self.assertEqual(phase_reservation.main(args), 0)
+        self.assertEqual([key for argv, key, _ in self.calls if argv[0] == "release"], [name])
+        self.assertEqual(phase_reservation.open_phases(self.session_dir), [])
+
+    def test_a_standalone_repository_uses_its_own_integration_target(self) -> None:
+        other = self.folder / "production"
+        _ = subprocess.run(["git", "init", "-qb", "production-integration", str(other)], check=True, capture_output=True)
+        document = other / "production.md"
+        _ = document.write_text("# Production fixture\n")
+        production = staff.StaffRow(staff.StaffId("production"), "showrunner", "production", staff.StaffRoot(),
+                                    current_session=staff.StaffId("production-session"), doc=staff.LiveDoc("natedev", document))
+        unit = replace(self.record.rows[0], parent=staff.ReportsTo(production.id))
+        record = staff.StaffSnapshot((unit, production))
+        with (mock.patch.object(staff, "local_snapshot", return_value=record),
+              mock.patch.object(staff, "snapshot", return_value=record)):
+            self.assertEqual(self.decide(self.payload(), claude=True), 0)
+        self.assertEqual(self.calls[0][0], ["claim", "--head", self.head, "--path", "file:example.txt", "--json"])
+
+    def test_an_edit_in_a_nested_checkout_uses_that_checkouts_phase(self) -> None:
+        nested = self.repo / "nested"
+        _ = subprocess.run(["git", "init", "-qb", "nested", str(nested)], check=True, capture_output=True)
+        names = [work_name.legacy_work_name("fixture-session", phase) for phase in ("1", "2")]
+        for phase, root, name in zip(("1", "2"), (self.repo, nested), names, strict=True):
+            directory = phase_reservation.phase_directory(self.session_dir, phase)
+            _ = phase_reservation.enroll(directory, phase, "board_ready")
+            _ = (directory / phase_reservation.WORKTREE_FILE).write_text(str(root) + "\n")
+            _ = (directory / work_name.WORK_NAME_FILE).write_text(name)
+        self.assertEqual(self.decide(self.payload(path=nested / "new.txt"), claude=True), 0)
+        self.assertEqual(self.calls, [(["check", "--path", "file:new.txt", "--json"], names[1], None)])
+
+    def test_a_bound_director_starts_named_adhoc_work(self) -> None:
+        native = staff.native_id("00000000-0000-4000-8000-000000000010")
+        owner = replace(self.record.rows[0], kind="test_unit", name="i1716-fixture", current_session=native,
+                        ownership=staff.RecordedOwnership(2, "claude", "natedev"))
+        record = staff.StaffSnapshot(rows=(owner,))
+        paths = self.session_dir / phase_reservation.PHASE_BINDINGS
+        paths.mkdir()
+        _ = (paths / f"{native}.2.json").write_text(json.dumps({
+            "member": owner.id, "native_session": owner.current_session, "generation": 2,
+            "work": {"run": str(self.session_dir), "home": str(self.repo), "base_key": "old-session", "phases": {}},
+        }))
+        with (mock.patch.object(staff, "local_snapshot", return_value=record),
+              mock.patch.dict(os.environ, {phase_reservation.BOUND_PHASE_ENVIRONMENT: "1"})):
+            self.assertEqual(self.decide(self.payload(native), claude=True), 0)
+        phase, = phase_reservation.open_phases(self.session_dir)
+        name = work_name.read_work_name(phase.directory)
+        self.assertTrue(work_name.has_start_time(name))
+        self.assertEqual(phase_reservation.read_state(phase.directory)["kind"], phase_reservation.ACTIVE)
+        self.assertEqual([call[0][0] for call in self.calls], ["claim", "check"])
+        self.assertEqual([call[1] for call in self.calls], [name, name])
+
+    def test_relative_claude_edit_checks_the_bound_phase_from_the_payload_cwd(self) -> None:
+        native = staff.native_id("00000000-0000-4000-8000-000000000011")
+        owner = replace(self.record.rows[0], kind="test_unit", name="i1716-fixture", current_session=native,
+                        ownership=staff.RecordedOwnership(2, "claude", "natedev"))
+        directory = phase_reservation.phase_directory(self.session_dir, "3")
+        _ = phase_reservation.enroll(directory, "3", "board_ready")
+        name = work_name.legacy_work_name("former-session", "3")
+        _ = (directory / work_name.WORK_NAME_FILE).write_text(name)
+        bindings = self.session_dir / phase_reservation.PHASE_BINDINGS
+        bindings.mkdir()
+        _ = (bindings / f"{native}.2.json").write_text(json.dumps({
+            "member": owner.id, "native_session": native, "generation": 2,
+            "work": {"run": str(self.session_dir), "home": str(self.repo), "base_key": "former-session",
+                     "phases": {"instance-3": {"directory": "3", "key": name}}},
+        }))
+        subfolder = self.repo / "subfolder"
+        subfolder.mkdir()
+        with (mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((owner,))),
+              mock.patch.dict(os.environ, {phase_reservation.BOUND_PHASE_ENVIRONMENT: "1"})):
+            self.assertEqual(self.decide(self.payload(native, cwd=subfolder, path=Path("new.txt")), claude=True), 0)
+        self.assertEqual(self.calls, [(["check", "subfolder/new.txt", "--json"], name, None)])
+
+    def test_claude_worker_uses_its_dispatch_run_after_the_director_changes_runs(self) -> None:
+        owner = self.record.rows[0]
+        worker = staff.StaffRow(staff.StaffId("worker"), "worker", "impl", staff.ReportsTo(owner.id),
+                                current_session=staff.StaffId("worker-session"))
+        earlier = self.folder / "dispatch-run"
+        names = [work_name.legacy_work_name(session, "7") for session in ("dispatch-session", "current-session")]
+        for run, name in zip((earlier, self.session_dir), names, strict=True):
+            directory = phase_reservation.phase_directory(run, "7")
+            _ = phase_reservation.enroll(directory, "7", "board_ready")
+            _ = (directory / phase_reservation.WORKTREE_FILE).write_text(str(self.repo) + "\n")
+            _ = (directory / work_name.WORK_NAME_FILE).write_text(name)
+        with (mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((owner, worker))),
+              mock.patch.dict(os.environ, {"UNIT_RUN_DIR": str(earlier), "CLAUDE_CODE_SESSION_ID": "worker-session"})):
+            self.assertEqual(self.decide(self.payload("worker-session"), claude=True), 0)
+        self.assertEqual(self.calls, [(["check", "--path", "file:example.txt", "--json"], names[0], None)])
+
+    def test_unbound_codex_unit_starts_named_adhoc_work(self) -> None:
+        payload = json.dumps({"session_id": "fixture-session", "cwd": str(self.repo), "tool_name": "apply_patch",
+                              "tool_input": {"command": "*** Add File: example.txt\n+example\n"}})
+        with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-session", "UNIT_RUN_DIR": str(self.session_dir),
+                                         phase_reservation.BOUND_PHASE_ENVIRONMENT: "0"}):
+            self.assertEqual(self.decide(payload, claude=False), 0)
+        phase, = phase_reservation.open_phases(self.session_dir)
+        key = work_name.read_work_name(phase.directory)
+        self.assertTrue(work_name.has_start_time(key))
+        self.assertEqual([(call[0][0], call[1]) for call in self.calls], [("claim", key), ("check", key)])
+
+    def test_open_legacy_work_uses_its_saved_name(self) -> None:
+        directory = phase_reservation.phase_directory(self.session_dir, "3")
+        _ = phase_reservation.enroll(directory, "3", "board_ready")
+        _ = (directory / phase_reservation.WORKTREE_FILE).write_text(str(self.repo) + "\n")
+        name = work_name.legacy_work_name("former-session", "3")
+        _ = (directory / work_name.WORK_NAME_FILE).write_text(name)
+        self.assertEqual(self.decide(self.payload(), claude=True), 0)
+        self.assertEqual(self.calls, [(["check", "--path", "file:example.txt", "--json"], name, None)])

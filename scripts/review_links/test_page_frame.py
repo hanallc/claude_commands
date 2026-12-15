@@ -1,6 +1,7 @@
 """The shared page status keeps state, age and request timing together."""
 from __future__ import annotations
 
+import gzip
 import html
 import json
 import os
@@ -23,7 +24,7 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff
 from scripts.review_links import accounts_page, change_page, list_page, page_frame, record_table, review_items, review_page, review_submissions, serve, staff_names
 from scripts.review_links.browser_test_support import (STATUS_PAGES, chrome_page_dom, firefox_probe_results,
-                                                       firefox_until_complete, shared_firefox, status_configuration)
+                                                       firefox_until_complete, status_configuration)
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 PAGE_OWNER = staff.StaffRow(staff.StaffId("owner"), "showrunner", "Page owner", staff.STAFF_ROOT,
@@ -31,6 +32,16 @@ PAGE_OWNER = staff.StaffRow(staff.StaffId("owner"), "showrunner", "Page owner", 
 
 
 class CodeBlockTests(unittest.TestCase):
+    def test_long_fence_closes_only_at_a_line_of_the_same_length(self) -> None:
+        for length in (4, 6):
+            for line_end in ("\n", "\r\n"):
+                with self.subTest(length=length, line_end=line_end):
+                    fence = "`" * length
+                    code = line_end.join(("```", "#222", fence + "`", "Answers"))
+                    text = line_end.join((fence + "sh", code, fence))
+                    self.assertEqual(page_frame.render_code_blocks(text, lambda prose: prose),
+                                     page_frame.copy_code_block(code))
+
     def test_fenced_code_ends_at_its_first_closing_line(self) -> None:
         for line_end in ("\n", "\r\n"):
             with self.subTest(line_end=line_end):
@@ -178,6 +189,10 @@ class PageStatusTests(unittest.TestCase):
   frameElement.style.height='800px';
   await painted();
   const frozen=document.querySelector('.page-top');
+  // Under load the resize observer can measure the new frame width a few frames late.
+  const measured=()=>Math.abs(parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop)-
+   frozen.getBoundingClientRect().height)<1;
+  for(const end=performance.now()+5000;!measured() && performance.now()<end;) await painted();
   const parts=[frozen,...frozen.querySelectorAll('h1,.page-owner,[data-page-status]')];
   const boxes=()=>parts.map(element=>element.getBoundingClientRect());
   const content=document.querySelector('#jump-link');
@@ -847,46 +862,6 @@ class PageStatusTests(unittest.TestCase):
 })();</script>'''
         self.assertEqual(firefox_probe_results(page.replace(b'</body>', probe + b'</body>')), [[]])
 
-    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required to check the Builds paused badge.")
-    def test_builds_paused_badge_matches_main_and_stays_visible(self) -> None:
-        markup = builds_page()
-        paused = (b'<script>document.addEventListener("DOMContentLoaded",()=>setPaused(true));</script>'
-                  + b'<style>*,*::before,*::after{animation:none!important;transition:none!important}</style></head>')
-        markup = markup.replace(b'</head>', paused, 1)
-        still = markup.replace(b'<head>', b'<head><script>window.fetch=()=>new Promise(()=>{});</script>', 1)
-        for width in (1440, 320):
-            with self.subTest(width=width):
-                self.assertTrue(firefox_screenshot(still, width, 800) == firefox_screenshot(without_frozen_top(still), width, 800),
-                                "At scroll zero the paused page must match the page without the frozen top.")
-        probe = b'''<script>
-(async()=>{
- const failures=[];
- try{
-  frameElement.style.height='800px';
-  document.querySelector('main').insertAdjacentHTML('beforeend','<div style="height:4000px"></div>');
-  const painted=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
-  const badge=document.querySelector('#paused');
-  // The badge takes no clicks; a hit test with clicks on shows what is drawn on top.
-  badge.style.pointerEvents='auto';
-  for(const width of [1440,320]){
-   frameElement.style.width=width+'px';
-   scrollTo({top:0,behavior:'instant'});
-   await painted();
-   const start=badge.getBoundingClientRect();
-   scrollTo({top:1200,behavior:'instant'});
-   await painted();
-   const box=badge.getBoundingClientRect(), inset=box.height/2;
-   const shown=[box.left+inset,(box.left+box.right)/2,box.right-inset].every(x=>[box.top+2,(box.top+box.bottom)/2,box.bottom-2]
-    .every(y=>badge.contains(document.elementFromPoint(x,y))));
-   if(badge.hidden || scrollY!==1200 || box.top!==start.top || box.height===0 || !shown){
-    failures.push(width+' px: the paused badge must stay in place and in view when the page scrolls.');
-   }
-  }
- }catch(error){failures.push(String(error));}
- await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
-})();</script>'''
-        self.assertEqual(firefox_probe_results(markup.replace(b'</body>', probe + b'</body>')), [[]])
-
     def test_accounts_shows_the_configured_owner_and_names_the_route(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         config = root / "console.conf"
@@ -1139,35 +1114,6 @@ def without_frozen_top(page: bytes) -> bytes:
     return page.replace(b'</head>', style + b'</head>', 1)
 
 
-def firefox_screenshot(page: bytes, width: int, height: int) -> bytes:
-    """Load one page in a clean tab of the shared Firefox and return its PNG at the load event."""
-    class Page(BaseHTTPRequestHandler):
-        def do_GET(self) -> None:
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.end_headers()
-            _ = self.wfile.write(page)
-
-        @override
-        def log_message(self, format: str, *args: object) -> None:
-            pass
-
-    with tempfile.TemporaryDirectory(prefix="page-frame-shot-") as temporary, \
-            ThreadingHTTPServer(("127.0.0.1", 0), Page) as server:
-        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
-        thread.start()
-        try:
-            destination = f"http://127.0.0.1:{server.server_port}/"
-            browser = shared_firefox()
-            with browser.page(destination, width, height):
-                browser.wait_for_load(destination)
-                browser.screenshot(Path(temporary) / "page.png")
-        finally:
-            server.shutdown()
-            thread.join(TEST_HANG_GUARD_SECS)
-        return (Path(temporary) / "page.png").read_bytes()
-
-
 def assert_component_states(case: unittest.TestCase, markup: str) -> None:
     """Check the states with the settings from a page's rendered header."""
     node = shutil.which('node') or str(next(Path('/nix/store').glob('*nodejs*/bin/node')))
@@ -1310,7 +1256,8 @@ async function report(){await realFetch('/results',{method:'POST',body:JSON.stri
 '''
 
 
-def window_probe_results(documents: dict[str, bytes], start: str, browser: str) -> list[list[str]]:
+def window_probe_results(documents: dict[str, bytes], start: str, browser: str, *,
+                         wire_headers: dict[str, dict[str, str]] | None = None) -> list[list[str]]:
     """Serve the documents, show the start path in a 1100 x 700 frame and return the failure lists of the probe."""
     results: list[list[str]] = []
     complete = threading.Event()
@@ -1334,7 +1281,9 @@ def window_probe_results(documents: dict[str, bytes], start: str, browser: str) 
                 return
             self.send_response(200)
             self.send_header('Content-Type', kind)
-            self.send_header('Content-Length', str(len(body)))
+            headers = {'Content-Length': str(len(body)), **(wire_headers or {}).get(path, {})}
+            for name, value in headers.items():
+                self.send_header(name, value)
             self.end_headers()
             _ = self.wfile.write(body)
 
@@ -1374,6 +1323,49 @@ def window_probe_results(documents: dict[str, bytes], start: str, browser: str) 
 PICTURE = (b'<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300">'
            + b'<rect width="400" height="300" fill="#c33"/></svg>')
 WINDOW_BROWSERS = tuple(name for name in ('chrome', 'firefox') if shutil.which('google-chrome' if name == 'chrome' else name))
+
+
+class DetailResponseTests(unittest.TestCase):
+    @unittest.skipUnless(WINDOW_BROWSERS, "Firefox or Chrome is required for browser checks")
+    def test_browsers_reject_short_detail_responses(self) -> None:
+        body = b'<p>A complete detail.</p>'
+        complete = page_frame.complete_detail(body)
+        compressed = gzip.compress(complete)
+        wire_headers = {
+            '/short-plain': {'Content-Length': str(len(complete))},
+            '/short-gzip': {'Content-Length': str(len(compressed)), 'Content-Encoding': 'gzip'},
+            '/short-text': {'Content-Encoding': 'gzip'},
+            '/complete-text': {'Content-Encoding': 'gzip'},
+        }
+        probe = ('<script>' + page_frame.DETAIL_END_SCRIPT + r'''
+(async()=>{
+ const failures=[];
+ for(const [path,expected] of [['/short-plain',SHORT_WIRE],['/short-gzip',SHORT_WIRE],['/short-text','text']]){
+  let result;
+  try{
+   const text=await (await fetch(path)).text();
+   result=hasDetailEnd(text) ? 'complete' : 'text';
+  }catch(_){result='reject';}
+  if(result!==expected) failures.push(path+' returned '+result+' instead of '+expected+'.');
+  try{
+   await readCompleteDetail(await fetch(path),'The item is unavailable.');
+   failures.push(path+' passed the detail check.');
+  }catch(_){}
+ }
+ try{
+  const text=await readCompleteDetail(await fetch('/complete-text'),'The item is unavailable.');
+  if(text!=='<p>A complete detail.</p>') failures.push('The complete gzip response lost its detail.');
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>''').encode()
+        for browser in WINDOW_BROWSERS:
+            with self.subTest(browser=browser):
+                short_wire = json.dumps('text' if browser == 'firefox' else 'reject').encode()
+                documents = {'/probe': probe.replace(b'SHORT_WIRE', short_wire), '/short-plain': body,
+                             '/short-gzip': compressed[:len(compressed) // 2], '/short-text': gzip.compress(body),
+                             '/complete-text': compressed}
+                self.assertEqual(window_probe_results(documents, '/probe', browser, wire_headers=wire_headers), [[]])
 
 
 def window_page(probe: str, actions: tuple[str, ...] = (), before_title: str = '', after_title: str = '') -> bytes:

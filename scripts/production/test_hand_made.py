@@ -1319,7 +1319,7 @@ class BuildsPageTests(unittest.TestCase):
         with AdmissionFixture() as fixture:
             _ = (fixture.root / "build_targets.conf").write_text(
                 "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
-                + "enabled.natedev=on\nlanes.natedev.fixture=unlimited\n"
+                + "enabled.natedev=on\nlanes.natedev.fixture=99\n"
                 + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
             fixture.server.host_probe = fixture.server.read_provider_evidence
             local = fixture.request(episode="hand-made-held")

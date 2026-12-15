@@ -245,6 +245,18 @@ class GateRecordTests(unittest.TestCase):
         # A list that is not of paths stays in the row.
         self.assertEqual(gate_record.kept_read_sets({"used_reads": [1]}, self.root), {"used_reads": [1]})
 
+    def test_nested_read_set_is_absent_with_or_without_a_matching_digest(self) -> None:
+        depth = 100_000
+        text = "[" * depth + "]" * depth
+        for digest, decode_calls in ((gate_record.read_set_digest("[]"), 0), (gate_record.read_set_digest(text), 1)):
+            with self.subTest(decode_calls=decode_calls):
+                path = gate_record.read_set_path(self.root, digest)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                _ = path.write_text(text, encoding="utf-8")
+                with mock.patch.object(json, "loads", wraps=json.loads) as decode:
+                    self.assertIsNone(gate_record.kept_read_set_text(self.root, "used_reads", digest))
+                    self.assertEqual(decode.call_count, decode_calls)
+
     def write_json(self, value: object) -> None:
         _ = self.timing_path.write_text(json.dumps(value), encoding="utf-8")
 

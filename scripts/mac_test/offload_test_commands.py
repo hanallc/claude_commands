@@ -18,23 +18,33 @@ json_string() {
     value=${value//$'\t'/\\t}
     value=${value//$'\b'/\\b}
     value=${value//$'\f'/\\f}
-    printf '"%s"' "$value"
+    printf -v "$2" '"%s"' "$value"
 }
-json_args() {
-    local separator='' argument
-    printf '['
+format_json_args() {
+    local separator='' argument quoted
+    arguments_json='['
     for argument in "$@"; do
-        printf '%s' "$separator"
-        json_string "$argument"
+        json_string "$argument" quoted
+        arguments_json+=$separator$quoted
         separator=,
     done
-    printf ']'
+    arguments_json+=']'
+}
+json_args() {
+    local arguments_json
+    format_json_args "$@"
+    printf '%s' "$arguments_json"
+}
+format_command() {
+    local command_json arguments_json
+    json_string "${0##*/}" command_json
+    format_json_args "$@"
+    printf -v event '{"command":%s,"args":%s' "$command_json" "$arguments_json"
 }
 record_command() {
-    printf '{"command":'
-    json_string "${0##*/}"
-    printf ',"args":'
-    json_args "$@"
+    local event
+    format_command "$@"
+    printf '%s' "$event"
 }
 '''
 
@@ -129,7 +139,12 @@ def install_saved_folder_recovery(home: Path) -> None:
     shim = home / ".claude/scripts/lib/py"
     shim.parent.mkdir(parents=True, exist_ok=True)
     runtime = shlex.quote(str(SOURCE / "scripts/lib/py"))
-    _ = shim.write_text(f'#!/bin/sh\nexec {runtime} "$@"\n')
+    # The fixture has no Mac process table, so the run token kill finds no process.
+    # A test can put a response in run-token.sh.
+    token_kill = ('if [ "$1" = -c ]; then case "$2" in *scripts.mac_test.run_token*)\n'
+                  '    if [ -f "${MAC_TEST_STUB_DIR:-}/run-token.sh" ]; then . "$MAC_TEST_STUB_DIR/run-token.sh"; fi\n'
+                  '    exit 0 ;;\nesac; fi\n')
+    _ = shim.write_text(f'#!/bin/sh\n{token_kill}exec {runtime} "$@"\n')
     shim.chmod(0o755)
 
 
@@ -151,26 +166,29 @@ for saved in "$MAC_TEST_STATE_DIR/run.json" "$MAC_TEST_STATE_DIR"/claims/*.json;
     fi
     claim_file=$saved
 done
+if [[ -n $claim_file ]]; then
+    IFS= read -r -d '' claim_json < "$claim_file" || :
+fi
 {
-    record_command "$@"
+    flock -x 1 || exit $?
+    format_command "$@"
     if [[ -n $claim_file ]]; then
-        IFS= read -r -d '' claim < "$claim_file" || :
-        printf ',"claimed":true,"claim":%s' "${claim//$'\n'/}"
+        event+=',"claimed":true,"claim":'${claim_json//$'\n'/}
     else
-        printf ',"claimed":false'
+        event+=',"claimed":false'
     fi
     if [[ $command == rsync ]]; then
         for argument in "$@"; do
             if [[ $argument == --exclude-from=* ]]; then
-                IFS= read -r -d '' exclude < "${argument#*=}" || :
-                printf ',"exclude":'
-                json_string "$exclude"
+                IFS= read -r -d '' exclude_contents < "${argument#*=}" || :
+                json_string "$exclude_contents" exclude_json
+                event+=',"exclude":'$exclude_json
                 break
             fi
         done
     fi
-    printf '}\n'
-} >> "$root/events.jsonl"
+    printf '%s}\n' "$event"
+} >> "$root/events.jsonl" || exit $?
 
 await_release() {
     # Open both ends so timeout covers the read, including a missing writer.

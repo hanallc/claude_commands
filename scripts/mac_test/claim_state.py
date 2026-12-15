@@ -35,6 +35,7 @@ from scripts.lib.atomic_file import sync_folder, write_text_atomic
 from scripts.mac_test.mirror_root import (
     MacMirrorRoot, RESOLVE_MAC_REPOSITORY as RESOLVE_MAC_REPOSITORY, ResolveMacRepository as ResolveMacRepository,
 )
+from scripts.production.hold_words import HoldWords, WordsNotRecorded
 
 if TYPE_CHECKING:
     from scripts.buildlog.repository import MacSourceRepository
@@ -143,6 +144,7 @@ class PendingMacBlock:
     showrunner: Showrunner
     ci: CiSwitch
     waiting_on: WaitingOn
+    words: HoldWords | WordsNotRecorded = WordsNotRecorded()
 
 
 @dataclass(frozen=True)
@@ -157,6 +159,7 @@ class ActiveMacBlock:
     showrunner: Showrunner
     ci: CiSwitch
     free_message: FreeMessage
+    words: HoldWords | WordsNotRecorded = WordsNotRecorded()
 
 
 MacBlockState = NoMacBlock | PendingMacBlock | ActiveMacBlock

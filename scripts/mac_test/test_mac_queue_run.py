@@ -23,7 +23,7 @@ from unittest import mock
 from uuid import uuid4
 
 from scripts.direct.wait_for_test_state import wait_until
-from scripts.lib import build_copies, build_folders, conf, removal_guard, scratch
+from scripts.lib import build_copies, build_folders, conf, removal_guard, scratch, folder_publication
 from scripts.lib.build_copies_test_support import (FixedRegistrationKillPoint, fixed_registration_snapshot,
                                                    kill_fixed_registration, private_copy_config)
 from scripts.lib.checkout_test_support import write_stdlib_tool
@@ -224,6 +224,60 @@ def end_queue_fixture(process: ManagedProcess[str] | ManagedProcess[bytes] | sub
 
 
 class QueueRunTests(unittest.TestCase):
+    def test_run_directory_holds_the_start_and_final_names_before_the_run_lock(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        env = queue_fixture(root)
+        state = root / ".local/state/mac-queue"
+        _ = write_config_fixture(root / "config/build_folders.conf",
+                                 f"roots.build={state}\nroots.build.natedev={state}\n")
+        names = tuple(build_folders.PublicationName(state, root / mac_queue_run.RUNS / name)
+                      for name in ("episode", "episode.new"))
+        open_file = os.open
+        observed: list[Path] = []
+
+        def check_open(path: str | Path, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+            if path == names[1].path / "lock":
+                observed.append(Path(path))
+                for name in names:
+                    with self.assertRaises(build_folders.PublicationNameHeld), build_folders.hold_publication_names(
+                            (name,), borrow=False):
+                        self.fail(f"{name.path} was available")
+            return open_file(path, flags, mode, dir_fd=dir_fd)
+
+        with (mock.patch.dict(os.environ, env, clear=True),
+              mock.patch.object(os, "open", check_open),
+              mac_queue_run.run_directory("episode") as folder):
+            self.assertEqual(folder, names[0].path)
+            self.assertTrue(folder.is_dir())
+        self.assertEqual(observed, [names[1].path / "lock"])
+        self.assertFalse(names[0].path.exists())
+
+    def test_smoke_status_holds_its_stage_before_publishing(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        environment = queue_fixture(root)
+        scratch_root = root / "scratch"
+        environment.update(SCRATCH_ROOT=str(scratch_root), TMPDIR=str(root))
+        episode = uuid4().hex
+        folder = scratch_root / f"mac-smoke-{episode}"
+        folder.mkdir(parents=True)
+        _ = (folder / "status").write_text("0\n")
+        stage = scratch_root / ".removing-1-0123456789abcdef"
+        with (mock.patch.dict(os.environ, environment, clear=True),
+              mock.patch.object(build_folders, "removal_stage_path", return_value=stage),
+              mock.patch.object(mac_queue_worker, "_publish_smoke_status") as publish):
+            def checked_publish(status: bytes) -> None:
+                names = build_folders.path_change_names((folder, stage))
+                self.assertEqual(len(names), 2)
+                for name in names:
+                    with self.assertRaises(build_folders.PublicationNameHeld), build_folders.hold_publication_names(
+                            (name,), borrow=False):
+                        self.fail(f"{name.path} was available")
+                self.assertEqual(status, b"0\n")
+            publish.side_effect = checked_publish
+            self.assertEqual(mac_queue_worker.take_smoke_status(episode), 0)
+        publish.assert_called_once()
+        self.assertFalse(folder.exists())
+
     def test_stop_remote_fails_when_ssh_stalls(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -281,12 +335,19 @@ class QueueRunTests(unittest.TestCase):
                 canary = mounted / "keep"
                 _ = canary.write_text("keep")
                 identity = mounted.stat()
+                root_status = root.stat()
+                home = root / "home"
+                home.mkdir()
                 mount_id = removal_guard.mount_id
                 check_mount = build_folders._check_removal_mount  # pyright: ignore[reportPrivateUsage]
                 refused: list[Path] = []
 
                 def mounted_id(descriptor: int) -> str:
-                    return "nested mount" if os.path.samestat(identity, os.fstat(descriptor)) else mount_id(descriptor)
+                    if os.path.samestat(identity, os.fstat(descriptor)):
+                        return "nested mount"
+                    # Read the guest mount ID on the native platform.
+                    with mock.patch.object(sys, "platform", native_platform):
+                        return mount_id(descriptor)
 
                 def rename_fixture(parent: int, source: str, destination: str) -> None:
                     with mock.patch.object(sys, "platform", native_platform):
@@ -305,12 +366,16 @@ class QueueRunTests(unittest.TestCase):
                             refused.append(mounted)
                         raise
 
-                _ = cast(object, patches.enter_context(mock.patch.dict(os.environ, private_copy_config(root).environment)))
+                _ = cast(object, patches.enter_context(mock.patch.dict(os.environ, {
+                    **private_copy_config(root).environment, "HOME": str(home),
+                })))
+                _ = patches.enter_context(build_folders.verified_guest_removal_root(
+                    root, (root_status.st_dev, root_status.st_ino)))
                 _ = patches.enter_context(mock.patch.object(sys, "platform", platform))
                 _ = patches.enter_context(mock.patch.object(removal_guard, "mount_id", side_effect=mounted_id))
                 _ = patches.enter_context(mock.patch.object(build_folders, "_check_removal_mount", record_refusal))
                 if platform == "darwin":
-                    _ = patches.enter_context(mock.patch.object(build_folders, "_mac_mount_points",
+                    _ = patches.enter_context(mock.patch.object(folder_publication, "mac_mount_points",
                                                                 return_value=(Path("/"), mounted)))
                 if platform != native_platform:
                     _ = patches.enter_context(mock.patch.object(build_folders, "_open_directory_path",
@@ -1031,9 +1096,9 @@ with Path(sys.argv[2]).open() as lock:
         placed, released = events
         self.assertIn("--once", placed)
         self.assertIn("--wait-events", placed)
-        self.assertEqual(placed[placed.index("--target") + 1], "mac")
-        # The mark that tells List 845 this is the Mac queue route, not a caller's machine choice.
-        self.assertIn("--mac-queue", placed)
+        # The step needs macOS and names no machine; the queue picks the macOS target (List 2602).
+        self.assertEqual(placed[placed.index("--needs") + 1], "macos")
+        self.assertNotIn("--target", placed)
         self.assertEqual(placed[placed.index("--kind") + 1], kind)
         self.assertEqual(released[released.index("--episode") + 1], placed[placed.index("--episode") + 1])
         self.assertEqual(released[released.index("--pid") + 1], placed[placed.index("--pid") + 1])

@@ -50,27 +50,6 @@ class GatePinTest(unittest.TestCase):
         self.assertEqual(pin_refusal(gate_pin('', 'us-west-2'), DEPLOYED, REGIONS),
                          'No deployed gate subnet matches --region us-west-2')
 
-    def test_a_pinned_run_takes_no_assignment_outside_aws(self) -> None:
-        from pathlib import Path
-
-        from scripts.production import gate
-        from scripts.production.gate_modules import GateRefused
-
-        pin = gate_pin('c7a.8xlarge', '')
-        for target in ('natedev', gate.NO_GATE_ASSIGNMENT):
-            with self.subTest(target=target), self.assertRaisesRegex(
-                    GateRefused, '^gate.py --box-type c7a.8xlarge runs only on AWS, and the queue gave this run no AWS'):
-                _ = gate.run_gate_suites(Path('/nonexistent'), target=target, pin=pin)
-
-    def test_gate_flags_parse_into_the_pin(self) -> None:
-        from scripts.production import gate
-
-        import argparse
-
-        args = gate.parse_gate_arguments(['--affected', '--box-type', 'c7a.4xlarge', '--region', 'eu-south-2'],
-                                         argparse.ArgumentParser(), repo_default='.')
-        self.assertEqual(gate_pin(args.box_type_pin, args.region_pin), GatePin(Pinned('c7a.4xlarge'), Pinned('eu-south-2')))
-
 
 class GateTypeListTest(unittest.TestCase):
     """Gate pins use the types of the gate lane."""

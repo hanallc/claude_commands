@@ -247,7 +247,8 @@ def user_send_argv(rendered: RenderedPush, *, sender: str = "", machine: str = "
     """The send.py argv; a `key` lets `send.py retire --to user --key KEY` stop a blocked push's repeats.
     `self_clearing`: the caller retires its own blocked push, so send.py needs no --clears-when."""
     command = session_send.send_argv("--to", "user", "--from", sender or rendered.sender,
-                                     "--need", rendered.need, "--text-id", rendered.id, send_script=send_script)
+                                     "--need", rendered.need, "--text-id", rendered.id, send_script=send_script,
+                                     urgent=False)
     if key:
         command.extend(["--key", key])
     if self_clearing:
@@ -288,7 +289,7 @@ def send_user_push(rendered: RenderedPush, *, sender: str, key: str, clears_when
 def user_retire_argv(sender: str, key: str, *,
                      send_script: Path | UseConfiguredValue = UseConfiguredValue.CURRENT) -> list[str]:
     """The send.py argv that stops the repeats of the emergency push `user_send_argv` sent with `key`."""
-    return session_send.send_argv("retire", "--to", "user", "--from", sender, "--key", key, send_script=send_script)
+    return session_send.send_argv("retire", "--to", "user", "--from", sender, "--key", key, send_script=send_script, urgent=False)
 
 
 class FilledExampleRecord(TypedDict):
