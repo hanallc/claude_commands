@@ -294,6 +294,29 @@ class NativeClaudeUnitTests(StaffTestCase):
 
 @final
 class AddUnitLaunchTests(AddUnitTestCase):
+    def test_pilot_profile_rechecks_the_stored_unit_kind_before_clearing_an_intent(self) -> None:
+        pilot = prepare_pilot_launch(self)
+        with patch.dict(os.environ, self.env):
+            initial = staff.authority_snapshot()
+        identity = staff.native_id(fixture_runtime_id(pilot.name))
+        enrolled = staff.StaffRow(identity, "unit", pilot.name, staff.ReportsTo(pilot.parent.id),
+                                  current_session=identity, unit_type=staff.UnitDetails("direct"))
+        authority = staff.StaffSnapshot((*initial.rows, enrolled))
+        with (patch.object(staff, "initial_snapshot", return_value=initial),
+              patch.object(staff, "authority_snapshot", return_value=authority),
+              patch.object(add_unit, "_clear_retired_pilot_intent") as clear,
+              patch.object(add_unit, "_clear_unit_intent") as drop):
+            refused = pilot_cli(self, pilot.name, "--standby", "--account", "codex2")
+            arguments = ["--production", pilot.parent.name, pilot.name, "--drop-launch-intent"]
+            refused_drop = invoke_cli(add_unit, lambda: add_unit.main(arguments), arguments, self.env, self.checkout,
+                                      production_state=True)
+        self.assertEqual(refused.returncode, 2, refused.stderr)
+        self.assertIn("--profile requires a test unit", refused.stderr)
+        clear.assert_not_called()
+        self.assertEqual(refused_drop.returncode, 2, refused_drop.stderr)
+        self.assertIn("--drop-launch-intent requires a test unit", refused_drop.stderr)
+        drop.assert_not_called()
+
     def test_new_test_unit_selects_the_test_account_before_pilot_validation(self) -> None:
         pilot = prepare_pilot_launch(self)
         routes = role_map.RoleMap(role_map.StoredGroupSelections(), "codex2")
@@ -325,8 +348,13 @@ class AddUnitLaunchTests(AddUnitTestCase):
         before = self.repository_state(), self.staff.staff_file.read_bytes(), pilot.registry.read_bytes()
         with patch.dict(os.environ, self.env):
             production = read_production(pilot.parent.name)
+        arguments = ["--production", "build-followups", "fixture-control", "--standby", "--profile", PILOT_PROFILE]
+        refused = invoke_cli(add_unit, lambda: add_unit.main(arguments), arguments, self.env, self.checkout,
+                             production_state=True)
+        self.assertEqual(refused.returncode, 2, refused.stdout)
+        self.assertIn("requires a test unit", refused.stderr)
+        self.assertEqual((self.repository_state(), self.staff.staff_file.read_bytes(), pilot.registry.read_bytes()), before)
         for name, profile, flags, problem in (
-            ("fixture-control", PILOT_PROFILE, (), "requires a test unit"),
             (pilot.name, "codex:astra", (), "<family>:<model>:<effort>"),
             (pilot.name, PILOT_PROFILE, ("--model", "opus"), "--model requires --resume"),
             (occupied, PILOT_PROFILE, (), "requires a new unit"),

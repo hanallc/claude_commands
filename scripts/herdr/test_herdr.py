@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import errno
 import fcntl
+import heapq
 import json
 from importlib import import_module
 import io
@@ -46,7 +47,7 @@ from scripts.herdr.fake_herdr import CommandResponse
 from scripts.lib.agent_scope import agent_memory_properties, agents_slice
 from scripts.lib.agent_scope_test_support import fake_current_scope, run_scope_preamble, split_scope_preamble
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib import installed_tools, models_registry, operation_deadline, session_folder, transcripts
+from scripts.lib import agent_scope, installed_tools, models_registry, nix_env, operation_deadline, session_folder, transcripts
 from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.shell_test_support import fixture_zsh_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -2393,6 +2394,55 @@ class PromptSubmissionTests(unittest.TestCase):
         self.assertEqual(self.typed, [])
         self.assertEqual(self.enters, [])
 
+    def test_codex_opening_refuses_a_confirmed_pid_change_only_for_a_test_role(self) -> None:
+        pane = "destination:p1"
+        self.screen = "› "
+        self.submit_on_type = True
+        generation = herdr.AgentProcessIdentity(23456, 123)
+        recipient = herdr.ClaimedPromptRecipient("destination-terminal",
+            herdr.PromptRecipientProcess(generation.pid, "saved-start"), generation)
+        native = herdr.NativeAgentProcess(herdr.PaneSessionReport(self.transcript.session_id), "saved-start", {})
+        real = staff.StaffRow(staff.native_id(fixture_runtime_id("codex-showrunner")), "showrunner",
+                              "i1716-fixture-showrunner", staff.StaffRoot(),
+                              current_session=staff.StaffId(self.transcript.session_id))
+        test = replace(real, kind="test_showrunner", name="fixture-test-showrunner")
+        allow_recovery = False
+        for pid in (23456, 23457):
+            foreground_test_support.write_argv(self.root / "proc", pid, ["codex"])
+
+        def pane_info(*_arguments: str) -> dict[str, object]:
+            pid = generation.pid if allow_recovery and self.elapsed > 0 else 23457
+            return {"process_info": {"shell_pid": 23455, "foreground_process_group_id": pid,
+                                     "foreground_processes": [{"pid": pid, "argv": ["codex"]}]}}
+
+        opening = herdr.OpeningPrompt("resume the saved work", self.transcript, codex=True, claimed_recipient=recipient)
+        with (patch.object(self.client, "result", side_effect=pane_info),
+              patch.object(self.client, "pane_agent_process", return_value=herdr.AgentProcessIdentity(23457, 124)) as process,
+              patch.object(staff, "local_by_current_session", return_value=real) as owner,
+              patch.object(herdr, "native_process", return_value=native)):
+            retained = self.client.submit_opening_prompt(pane, opening, self.launched_at, 2000)
+            assert isinstance(retained, herdr.PromptNotSubmitted)
+            self.assertEqual(retained.reason, "prompt target is unknown; session retained")
+            self.assertGreaterEqual(self.elapsed, 2)
+            self.assertEqual(self.typed, [])
+            self.assertEqual(self.enters, [])
+            process.assert_not_called()
+
+            self.elapsed = 0
+            owner.return_value = test
+            refused = self.client.submit_opening_prompt(pane, opening, self.launched_at, 2000)
+            assert isinstance(refused, herdr.PromptNotSubmitted)
+            self.assertIn("recipient changed", refused.reason)
+            self.assertEqual(self.elapsed, 0)
+            self.assertEqual(self.typed, [])
+            self.assertEqual(self.enters, [])
+            process.return_value = generation
+            allow_recovery = True
+            outcome = self.client.submit_opening_prompt(pane, opening, self.launched_at, 2000)
+        self.assertIsInstance(outcome, herdr.PromptSubmitted)
+        self.assertEqual(len(self.typed), 1)
+        self.assertGreater(self.typed[0][2], 0)
+
     def test_codex_opening_reports_the_recipient_read_failure(self) -> None:
         self.screen = "› "
         opening = herdr.OpeningPrompt("resume the saved work", self.transcript, codex=True)
@@ -2461,7 +2511,8 @@ class PromptSubmissionTests(unittest.TestCase):
               patch.object(self.client, "foreground_launch", return_value=launch),
               patch.object(accounts, "_session_started_at", return_value=self.launched_at),
               patch.object(transcripts, "open_transcript", side_effect=append_on_first_read)):
-            restart.verify_live_pane_profile(self.client, pane, identity, settings, terminal=terminal)
+            restart.verify_live_pane_profile(self.client, pane, identity, settings, terminal=terminal,
+                                             owner_kind="test_unit")
         self.assertEqual(reads, 2)
 
     def test_restart_retries_a_codex_rollout_with_a_partial_record(self) -> None:
@@ -2501,7 +2552,8 @@ class PromptSubmissionTests(unittest.TestCase):
                       patch.object(accounts, "_session_started_at", return_value=self.launched_at),
                       patch.object(transcripts, "open_transcript", side_effect=count_reads),
                       patch.object(time, "sleep", side_effect=finish_record)):
-                    restart.verify_live_pane_profile(self.client, pane, identity, settings, terminal=terminal)
+                    restart.verify_live_pane_profile(self.client, pane, identity, settings, terminal=terminal,
+                                                     owner_kind="test_unit")
                 self.assertEqual(reads, 2)
 
     def test_opening_prompt_respects_a_codex_childs_terminal_input(self) -> None:
@@ -3823,6 +3875,252 @@ class LaunchDestinationTests(StaffTestCase):
         })))
         _ = self.enterContext(patch.object(herdr, "_PLATFORM", "linux"))
         _ = self.enterContext(patch.object(herdr, "_startup_processes", return_value=herdr.PaneAtShell()))
+
+    def test_restart_startups_share_a_pane_read_until_the_next_poll(self) -> None:
+        client = herdr.Herdr("agents")
+        clock = [1.0]
+        batch = herdr.RestartStartupBatch(2, lambda _identity, _step, _elapsed: None)
+        with (patch.object(time, "monotonic", side_effect=lambda: clock[0]),
+              patch.object(client, "listed", return_value=[{"pane_id": "first"}, {"pane_id": "second"}]) as listed,
+              patch.object(pane_launch, "read", return_value={}),
+              batch.admit() as first, batch.admit() as second):
+            first.submitted()
+            second.submitted()
+            self.assertEqual(first.observe(client, "first", "claude"), {"pane_id": "first"})
+            self.assertEqual(second.observe(client, "second", "codex"), {"pane_id": "second"})
+            listed.assert_called_once()
+            clock[0] += herdr.PANE_POLL_SECONDS
+            _ = first.observe(client, "first", "claude")
+            _ = second.observe(client, "second", "codex")
+            self.assertEqual(listed.call_count, 2)
+
+    def test_restart_launch_capacity_returns_at_the_hook_before_composer_readiness(self) -> None:
+        client = herdr.Herdr("agents")
+        clock = [1.0]
+        identity = fixture_runtime_id("history-load")
+        events: list[tuple[str, str, float]] = []
+
+        def record(session: str, step: str, elapsed: float) -> None:
+            events.append((session, step, elapsed))
+
+        batch = herdr.RestartStartupBatch(1, record)
+        with (patch.object(time, "monotonic", side_effect=lambda: clock[0]),
+              patch.object(client, "listed", return_value=[
+                  {"pane_id": "first", "agent": "claude", "agent_status": "starting", "interactive_ready": False}]),
+              patch.object(pane_launch, "read", return_value={}) as publications,
+              batch.admit() as first):
+            first.identity = identity
+            first.submitted()
+            clock[0] += 1
+            _ = first.observe(client, "first", "claude")
+            self.assertFalse(batch.admission.acquire(blocking=False))
+            clock[0] += 1
+            entry = pane_launch.launch("first", identity, str(self.root), {}, [], kind="claude")
+            entry["written_at"] = (first.sent_at + timedelta(seconds=2)).isoformat()
+            publications.return_value = {"first": entry}
+            _ = first.observe(client, "first", "claude")
+            with batch.admit() as second:
+                self.assertFalse(batch.admission.acquire(blocking=False))
+                self.assertNotIn("first valid composer", first.steps)
+                clock[0] += 1
+                first.composer_ready()
+                self.assertFalse(batch.admission.acquire(blocking=False))
+                second.release()
+        self.assertEqual(events, [(identity, "native load observed", 1.0), (identity, "hook publication", 2.0),
+                                  (identity, "first valid composer", 3.0)])
+
+    def test_restart_waits_to_read_a_composer_until_the_pane_accepts_input(self) -> None:
+        client = herdr.Herdr("agents")
+        clock = [1.0]
+        composer_times: list[float] = []
+        identity = fixture_runtime_id("ready-restart")
+        batch = herdr.RestartStartupBatch(1, lambda _identity, _step, _elapsed: None)
+
+        def advance(seconds: float) -> None:
+            clock[0] += seconds
+
+        def panes(*_args: object, **_options: object) -> list[dict[str, object]]:
+            return [{"pane_id": "p1", "terminal_id": "t1", "agent": "claude",
+                     "agent_status": "idle", "interactive_ready": clock[0] >= 2}]
+
+        def composer(_pane: str) -> herdr.ComposerInput:
+            composer_times.append(clock[0])
+            return herdr.ComposerInput("")
+
+        with (patch.object(time, "monotonic", side_effect=lambda: clock[0]),
+              patch.object(time, "sleep", side_effect=advance),
+              patch.object(client, "listed", side_effect=panes),
+              patch.object(client, "composer", side_effect=composer),
+              patch.object(client, "command_terminal", return_value="t1"),
+              patch.object(client, "run_in_pane"),
+              patch.object(client, "run"),
+              patch.object(client, "result", return_value={"agent": {"pane_id": "p1", "terminal_id": "t1"}}) as reads,
+              batch.admit() as load):
+            load.identity = identity
+            outcome = client.start_agent("fixture", "p1", "claude", ["--resume", identity],
+                                         herdr.NoOpeningPrompt(), 4000)
+        self.assertIsInstance(outcome, herdr.PromptSubmissionNotRequired)
+        self.assertEqual(len(composer_times), 1)
+        self.assertGreaterEqual(composer_times[0], 2)
+        self.assertEqual(reads.call_args_list, [call("agent", "get", "fixture")])
+
+    def test_cold_restart_replay_completes_the_first_report_for_84_rows(self) -> None:
+        client = herdr.Herdr("agents")
+        clock = [0.0]
+        limit = 4
+        count = 84
+        stages = ("stop", "native", "hook", "composer", "restore")
+        stop_times = [0] * 7 + [12 + index // 2 for index in range(76)] + [90]
+
+        def replay(shared: bool) -> dict[str, float]:
+            rows: dict[str, dict[str, object]] = {}
+            publications: dict[str, pane_launch.PaneLaunch] = {}
+            loads: dict[int, herdr.RestartNativeLoad] = {}
+            waiting: list[int] = []
+            events = [(stop_times[index] if shared else max(stop_times), index, "stop") for index in range(count)]
+            heapq.heapify(events)
+            last: dict[str, float] = {}
+            reports: set[int] = set()
+            measured: set[tuple[str, str]] = set()
+            batch = herdr.RestartStartupBatch(limit, lambda identity, step, _: measured.add((identity, step)))
+
+            def listed_rows(*_args: object, **_options: object) -> list[dict[str, object]]:
+                return list(rows.values())
+
+            def read_publications(_path: Path) -> dict[str, pane_launch.PaneLaunch]:
+                return dict(publications)
+
+            with (patch.object(time, "monotonic", side_effect=lambda: clock[0]),
+                  patch.object(client, "listed", side_effect=listed_rows),
+                  patch.object(pane_launch, "read", side_effect=read_publications)):
+                while events:
+                    at = events[0][0]
+                    clock[0] = float(at)
+                    due: list[tuple[int, str]] = []
+                    while events and events[0][0] == at:
+                        _, index, stage = heapq.heappop(events)
+                        due.append((index, stage))
+                    for index, stage in due:
+                        last[stage] = clock[0]
+                        pane = f"pane-{index}"
+                        kind = "claude" if index % 2 else "codex"
+                        identity = f"saved-{index}"
+                        if stage == "stop":
+                            waiting.append(index)
+                        elif stage == "native":
+                            rows[pane] = {"pane_id": pane, "agent": kind, "agent_status": "starting"}
+                        elif stage == "hook" and shared:
+                            launch = pane_launch.launch(pane, identity, str(self.root), {}, [], kind=kind)
+                            launch["written_at"] = (loads[index].sent_at + timedelta(seconds=5)).isoformat()
+                            publications[pane] = launch
+                        elif stage == "composer" and shared:
+                            loads[index].composer_ready()
+                        elif stage == "restore":
+                            reports.add(index)
+                            del loads[index]
+                    if shared:
+                        for index, stage in due:
+                            if stage in ("native", "hook"):
+                                _ = loads[index].observe(client, f"pane-{index}", "claude" if index % 2 else "codex")
+                    while waiting:
+                        if shared and not batch.admission.acquire(blocking=False):
+                            break
+                        if not shared and len(loads) == 16:
+                            break
+                        selected = waiting.pop(0)
+                        load = herdr.RestartNativeLoad(batch)
+                        load.identity = f"saved-{selected}"
+                        load.submitted()
+                        loads[selected] = load
+                        # Sixteen cold loads share the disk in the old scheduler.
+                        history = 5 if shared else 20
+                        for elapsed, step in ((2, "native"), (history, "hook"), (history + 3, "composer"),
+                                              (history + 8, "restore")):
+                            heapq.heappush(events, (at + elapsed, selected, step))
+            self.assertEqual(len(reports), count)
+            if shared:
+                self.assertEqual({identity for identity, step in measured if step == "first valid composer"},
+                                 {f"saved-{index}" for index in range(count)})
+            return last
+
+        before, after = replay(False), replay(True)
+        self.assertGreater(before["restore"], 180)
+        self.assertLess(after["restore"], 180)
+        print("Cold restart replay, fake seconds to last row.", file=sys.__stdout__)
+        for stage in stages:
+            print(f"{stage}: {before[stage]:.1f} before, {after[stage]:.1f} after", file=sys.__stdout__)
+
+    def test_restart_runs_both_agents_in_a_fresh_scope_in_the_saved_terminal(self) -> None:
+        client = herdr.Herdr("fixture")
+        identity = fixture_runtime_id("scoped-restart")
+        reason = "Memory is high. A reason can contain 'quotes' and $text."
+        place = herdr.ScopedRestartPane.for_agent("w1:p2", "saved", identity, reason)
+        prepared = herdr.PreparedAgentEnvironment(self.root, {})
+        start_time = 1.0
+        for kind, selector in (("claude", "--resume"), ("codex", "resume")):
+            agent = {"agent": kind, "agent_status": "idle", "terminal_id": place.terminal, "pane_id": place.pane}
+            row: herdr.PaneIdentity = {"pane_id": place.pane, "terminal_id": place.terminal,
+                                       "workspace_id": "w1", "label": "fixture", "session_id": identity}
+            pane_commands: list[str] = []
+
+            def run(*arguments: str) -> str:
+                if arguments[:3] == ("pane", "run", place.pane):
+                    pane_commands.append(arguments[3])
+                    if len(pane_commands) == 1:
+                        run_scope_preamble(arguments[3])
+                return ""
+
+            with (self.subTest(kind=kind),
+                  fake_current_scope(self.root / kind, "saved.scope") as updates,
+                  patch.object(time, "monotonic", side_effect=lambda: start_time),
+                  patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
+                  patch.object(herdr, "trust_claude_launch"),
+                  patch.object(nix_env, "caller_claude_program", return_value="/fixture/claude"),
+                  patch.object(client, "result", return_value={"agent": agent}),
+                  patch.object(client, "pane_row", return_value=row),
+                  patch.object(client, "run", side_effect=run),
+                  patch.object(herdr, "check_target", return_value=True),
+                  patch.object(client, "run_in_pane", wraps=client.run_in_pane) as shell,
+                  patch.object(client, "start_command") as ordinary,
+                  patch.object(client, "open_tab") as open_tab,
+                  patch.object(client, "composer", return_value=herdr.ComposerInput("")),
+                  patch.object(client, "check_command_target") as target,
+                  patch.object(client, "codex_launch", return_value={"name": "idle"}),
+                  patch.object(pane_launch, "write")):
+                started = herdr.launch_prepared_agent(client.session, place, prepared, kind, [selector, identity],
+                    herdr.NoOpeningPrompt(), 1000, agent="idle", client=client)
+                self.assertIsInstance(started.outcome, herdr.PromptSubmissionNotRequired)
+                self.assertEqual(started.pane, place.pane)
+                ordinary.assert_not_called()
+                open_tab.assert_not_called()
+                target.assert_called_once_with(place.pane, place.terminal, target=identity, codex=kind == "codex")
+                self.assertEqual(shell.call_count, 2)
+                properties = agent_memory_properties(runtime=True)
+                self.assertEqual(updates.read_text().splitlines(),
+                                 [" ".join(["--user", "set-property", "--runtime", "saved.scope", *properties])])
+                invocation = shell.call_args
+                self.assertEqual(invocation.args[0], place.pane)
+                self.assertEqual(invocation.kwargs["terminal"], place.terminal)
+                command = cast(list[str], invocation.args[1])
+                self.assertEqual(command[4], f"Restarting this session. {reason}")
+                helper = Path(agent_scope.__file__).resolve()
+                self.assertEqual(command[5:9], [str(helper.with_name("py")), str(helper), "run", "--"])
+                arguments = command[9:]
+                self.assertEqual(arguments[-2:], [selector, identity])
+                if kind == "codex":
+                    self.assertIn("--no-daemon", arguments)
+                self.assertEqual(len(pane_commands), 2)
+                self.assertIn(shlex.join(command), pane_commands[1])
+                with (patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)),
+                      patch.object(os, "execvp") as exec_scope):
+                    _ = agent_scope.main(command[7:])
+                scoped = cast(list[str], exec_scope.call_args.args[1])
+                separator = scoped.index("--")
+                scope = scoped[:separator]
+                self.assertIn("--scope", scope)
+                for setting in (*properties, "OOMPolicy=continue"):
+                    self.assertIn(f"--property={setting}", scope)
+                self.assertEqual(scoped[separator + 1:], arguments)
 
     def test_agent_launches_update_only_the_destination_scope(self) -> None:
         reused = herdr.ExistingPane("target", "terminal")

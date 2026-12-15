@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import tempfile
@@ -372,6 +373,26 @@ class MergeRecordTests(unittest.TestCase):
                          [("L13", shown)])
         self.assertEqual(merge_records.unchecked(self.repo, result.missing[-1], {("L13", shown[:change_review.SHORT])}), ())
 
+    def test_a_second_count_reads_the_kept_walk_and_asks_git_only_for_new_merges(self) -> None:
+        """List 2607: what a merge brought never changes, so each push asks git only about its new merges."""
+        _, first = self.unit_merge("work for List 12\n\nChange-Review: none — documents only", phase="l12")
+        before = merge_records.count(self.repo, "2000-01-01", branch="main")
+        saved = cast(dict[str, object], json.loads(merge_records._Walk.path().read_text(encoding="utf-8")))  # pyright: ignore[reportPrivateUsage]
+        self.assertIn(first, cast(dict[str, object], saved["brought"]))
+        _, second = self.unit_merge("work for List 13\n\nChange-Review: none — documents only", phase="l13")
+        real = merge_records._git  # pyright: ignore[reportPrivateUsage]
+        asked: list[str] = []
+
+        def git(repo: Path, *arguments: str) -> str:
+            if arguments[0] == "rev-list":
+                asked.append(arguments[1])
+            return real(repo, *arguments)
+
+        with mock.patch.object(merge_records, "_git", side_effect=git):
+            after = merge_records.count(self.repo, "2000-01-01", branch="main")
+        self.assertEqual(asked, [self.git("rev-parse", f"{second}^2")])
+        self.assertEqual(len(after.missing), len(before.missing) + 1)
+
     def test_a_row_with_the_earlier_check_words_stays_a_row_that_a_merge_added(self) -> None:
         """List 2607: the rows added before Dec 10 keep their words and still count as added by the merge."""
         self.assertTrue(change_review.record_entry("Read the merged commits; the merge gave no check steps. You see: x",
@@ -398,7 +419,8 @@ class MergeRecordTests(unittest.TestCase):
               mock.patch.object(change_review, "list_ready_rows", return_value=[]) as add):
             added = merge_records.add_entries(self.repo, self.root, "2000-01-01", write=False, branch="main")
         self.assertIsInstance(cast(object, add.call_args.kwargs["rehearsal"]), change_review.ListRehearsal)
-        self.assertEqual(add.call_args.kwargs["selection"], change_review.AddBeforePush((seen, plain)))
+        source = self.git("rev-parse", f"{seen}^2")
+        self.assertEqual(add.call_args.kwargs["selection"], change_review.AddBeforePush((seen, plain), ((seen, "L12", source),)))
         self.assertEqual(added.lines, [
             f"2 entry(s) not added: would add 0 row(s); a write would close 0 row(s) as {merge_records.EARLIER_VERDICT}: none",
             f"2 entry(s) still not on their item: L12 {seen[:10]}, L13 {plain[:10]}"])
@@ -407,6 +429,7 @@ class MergeRecordTests(unittest.TestCase):
         """List 2649: the write reports only rows it wrote, and names each wanted row that is not written."""
         seen, plain = self._two_recorded_merges()
         with (mock.patch.object(change_review, "entry_keys", return_value=set()),
+              mock.patch.object(change_review, "unfilled_entries", return_value=set()),
               mock.patch.object(change_review, "list_ready_rows", return_value=[]),
               mock.patch.object(change_review, "close_backfilled_entries", return_value=[])):
             added = merge_records.add_entries(self.repo, self.root, "2000-01-01", write=True, branch="main")

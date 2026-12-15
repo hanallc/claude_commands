@@ -48,6 +48,7 @@ from scripts.lib import file_lock
 from scripts.message import send_budget, session_send
 from scripts.message.session_send_test_support import forbid_real_sender
 from scripts.lib import atomic_file, build_folders, conf, copy_record, finished_output, removal_guard, target_leftovers
+from scripts.lib import removal_approval
 from scripts.lib.cargo_output import CargoOutputRoots
 from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
 from scripts.lib.process_start import Gone, ProcessStart, Started, proc_table_start
@@ -188,6 +189,8 @@ def setUpModule() -> None:
     unittest.enterModuleContext(mock.patch.dict(os.environ, {
         **config_environment(root), "HOME": str(root), "USER_ZONE": "America/Los_Angeles",
     }))
+    # These tests check the removal checks after nate's approval; test_removal_approval checks the approval.
+    _ = unittest.enterModuleContext(mock.patch.object(removal_approval, "approval_fault", return_value=""))
 
 
 @contextmanager

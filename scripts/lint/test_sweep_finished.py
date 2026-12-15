@@ -29,7 +29,7 @@ from scripts.alerts import switch
 from scripts.build_hold import cargo_folder
 from scripts.lib import checkout_safety, folder_publication, output_sweep_request
 from scripts.lib import build_copies, build_folder_lock, build_folders, conf, finished_output, git_files, machines, removal_guard
-from scripts.lib import target_leftovers
+from scripts.lib import removal_approval, target_leftovers
 from scripts.lib.build_copies_test_support import interrupt_copy_after_staging, private_copy_config, record_legacy_worktree
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox
@@ -104,6 +104,7 @@ class FinishedFolderTests(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(tmp_sweep, "PROC_DIR", str(self.proc)))
         _ = self.enterContext(private_mac_process_reads())
         _ = self.enterContext(mock.patch.object(sweep, "mac_sweep_proved", return_value=True))
+        _ = self.enterContext(mock.patch.object(removal_approval, "approval_fault", return_value=""))
 
     def assess(self, guard: removal_guard.RemovalGuard, path: Path,
                plan: removal_guard.RemovalList | removal_guard.ListMode, reason: str,
@@ -849,6 +850,7 @@ class FinishedWorktreeTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         _ = self.enterContext(mock.patch.object(sweep, "mac_sweep_proved", return_value=True))
+        _ = self.enterContext(mock.patch.object(removal_approval, "approval_fault", return_value=""))
         self.base = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-worktrees-"))).resolve()
         self.workspace = self.base / "worktrees"
         self.source = self.base / "source"
@@ -1056,6 +1058,7 @@ class FinishedNumberedCopyTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         _ = self.enterContext(mock.patch.object(sweep, "mac_sweep_proved", return_value=True))
+        _ = self.enterContext(mock.patch.object(removal_approval, "approval_fault", return_value=""))
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-copies-"))).resolve()
         configuration = private_copy_config(self.root)
         self.settings = configuration.settings
@@ -1902,10 +1905,12 @@ class ProfileUsesTests(unittest.TestCase):
 class OldUnitProofTests(unittest.TestCase):
     """List 2828: kind 3 removes an unused crate folder or unit under the Cargo locks; the newest of each name stays."""
 
-    def run_sweep(self, mode: str, *, proved: bool) -> tuple[RemovalSandbox, dict[str, Path], dict[str, Path], str]:
+    def run_sweep(self, mode: str, *, proved: bool, withdraw: tuple[removal_approval.RemovalKind, ...] = (),
+                  ) -> tuple[RemovalSandbox, dict[str, Path], dict[str, Path], str]:
         parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-old-unit-proof-"))).resolve()
         sandbox = RemovalSandbox(parent / "fixture")
         sandbox.configure()
+        sandbox.withdraw(*withdraw)
         set_removal_mode(sandbox.host_path(sandbox.home / "config/build_folders.conf"), mode)
         outside = sandbox.outside.read_bytes()
         build = sandbox.host_path(Path("/build"))
@@ -1966,6 +1971,25 @@ class OldUnitProofTests(unittest.TestCase):
         self.assertIn(f"kept '{session}': the folder or a child holds a lease", printed)
         records = "".join(path.read_text() for path in sandbox.host_path(sandbox.home / "buildlog").rglob("*.jsonl"))
         self.assertEqual(records.count('"leftover part"'), 2, records)
+
+    def test_a_proved_kind_without_its_approval_removes_nothing(self) -> None:
+        """List 2828: a proof record alone does not start a kind."""
+        _, live, _, printed = self.run_sweep("remove", proved=True, withdraw=(removal_approval.RemovalKind.OLD_UNIT,))
+        self.assertNotIn("removed ", printed)
+        for key in ("old_crate", "old_unit"):
+            self.assertEqual((live[key] / "out/output").read_text(), CANARY, key)
+        self.assertEqual(printed.count("old-unit (old build parts) waits for nate's approval"), 2, printed)
+
+    def test_each_kind_needs_its_own_approval(self) -> None:
+        """The old-unit approval removes kind 3 rows; the kind 2 row waits for the build-output approval."""
+        _, live, _, printed = self.run_sweep("remove", proved=True,
+                                             withdraw=(removal_approval.RemovalKind.BUILD_OUTPUT,))
+        for key in ("old_crate", "old_unit"):
+            self.assertFalse(live[key].exists(), f"{key}: {printed}")
+        session = PRIVATE / "live/debug/incremental/proof-1bbb/s-a-1-svh"
+        self.assertIn(f"kept '{session}': build-output (old build output on the build disk) waits for nate's approval",
+                      printed)
+        self.assertEqual((live["session"] / "output").read_text(), CANARY)
 
 
 @unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")

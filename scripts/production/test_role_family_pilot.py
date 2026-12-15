@@ -29,6 +29,7 @@ from scripts.agents.test_catch_up import claude_record, codex_item, codex_messag
 from scripts.herdr import herdr, pane_launch, worker_panes
 from scripts.herdr.herdr_types import HerdrFailure
 from scripts.lib import conf, conf_fixture, models_registry, session_folder
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.test_models_registry import write_registry
 from scripts.production import staff
@@ -126,7 +127,7 @@ status.reading_delay_seconds=1
 status.accounts.age_limit_seconds=45
 """, encoding="utf-8")
         _ = (config / "user_zone.conf").write_text("zone=UTC\n", encoding="utf-8")
-        _ = (config / "machines.conf").write_text("aliases=natedev mac\n", encoding="utf-8")
+        _ = write_config_fixture(config / "machines.conf")
         _ = (config / "staff.conf").write_text(
             "producer_workspace=pilot-producers\n" + "# range: 1..\ndelivery_receipt_days=1\n", encoding="utf-8")
         _ = (config / "statusline.conf").write_text("", encoding="utf-8")

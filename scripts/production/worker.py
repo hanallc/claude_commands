@@ -45,7 +45,7 @@ from scripts.herdr.worker_panes import (
     NoTranscriptTurn as NoTranscriptTurn, TranscriptCursor as TranscriptCursor, transcript_stream as transcript_stream,
 )
 from scripts.usage import rollouts
-from scripts.lib import atomic_file, conf, file_lock, models_registry, unit_runs
+from scripts.lib import atomic_file, conf, file_lock, models_registry, operation_deadline, unit_runs
 from scripts.lib.transcripts import open_transcript
 from scripts.lib.resume_message import BusyPass, IdleWorker, NoOwnPass, NO_OWN_PASS, PaneWorkerResume, ResumeWorkers, Unavailable, launcher_prompt, resume_message
 from scripts.lib.resume_message import UnsubmittedAssignment as UnsubmittedAssignment
@@ -3485,8 +3485,14 @@ class WorkerResume:
     detached: str = ""
 
 
+class RestoreMode(Enum):
+    DIRECT = "restore from a worker command"
+    RESTART = "restore within the restart"
+
+
 def _resume_launcher(opened: worker_panes.OpenWorker, resume: WorkerResume, *,
-                     on_submission: Callable[[], object] | NoLaunchCleanup = NO_LAUNCH_CLEANUP
+                     on_submission: Callable[[], object] | NoLaunchCleanup = NO_LAUNCH_CLEANUP,
+                     recovery: RestoreMode = RestoreMode.DIRECT,
                      ) -> Literal[ExitCode.OK] | DispatchEvidenceUnknown:
     """Deliver the resume step while restore holds the dispatch lock."""
     row = opened.row
@@ -3497,9 +3503,16 @@ def _resume_launcher(opened: worker_panes.OpenWorker, resume: WorkerResume, *,
     if parent is None or recipient is None:
         return DispatchEvidenceUnknown(f"{'worker' if recipient == row else 'director'} session is unavailable")
     if isinstance(step, UnsubmittedAssignment):
-        pane = next((item for item in client.tab_sessions() if item.session_id == parent.current_session), None)
-        if pane is None:
-            return DispatchEvidenceUnknown("director session is unavailable")
+        deadline = (time.monotonic() + operation_deadline.remaining(conf.read("shutdown").number("start_seconds"))
+                    if recovery is RestoreMode.RESTART else time.monotonic())
+        while True:
+            pane = next((item for item in client.tab_sessions() if item.session_id == parent.current_session), None)
+            if pane is not None:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return DispatchEvidenceUnknown("director session is unavailable")
+            time.sleep(min(herdr.PANE_POLL_SECONDS, remaining))
         pane_id = pane.pane_id
     else:
         pane_id = opened.pane
@@ -3781,6 +3794,31 @@ def clear_result_park(row: staff.StaffRow, park: worker_panes.ParkWaitingPass) -
             and not progress_history.parked_worker_pass(current))
 
 
+def _restore_finished_results(row: staff.StaffRow, director: staff.StaffRow, run: Path,
+                              passed: dict[str, object], hold: worker_panes.WorkerLockHold, *,
+                              receipt: detached_runs.WorkerResultReceipt | None = None) -> bool:
+    """Deliver finished results without closing the pass or adding a worker reply."""
+    from scripts.herdr import pass_notices
+
+    instance = pass_recorder.string(passed.get("instance_id"))
+    started = passed.get("started_at")
+    delivery = pass_recorder.dispatch_delivery(passed)
+    if (passed.get("worker_id") != row.id or not instance or not isinstance(started, (float, int))
+            or not delivery.line or not delivery.completion_id):
+        return False
+    ids = {receipt.run_id} if receipt is not None else set[str]()
+    awaiting = dispatch_receipt(row, delivery.line, delivery.completion_id, run=run, require_transcript=True)
+    if (isinstance(awaiting, (DispatchAwaitingReply, DispatchWaitingForRuns))
+            and waiting_recovery(awaiting) is CompletionRecovery.WAITING_ON_REPLY):
+        ids.update(awaiting.runs)
+    if not ids:
+        return False
+    for key in detached_runs.stage_restart_done_results(run, row, director, instance=instance,
+                                                       started=started, ids=ids):
+        hold.defer_until_unlock((run, instance, key), partial(pass_notices.retry_result, run, instance, key))
+    return True
+
+
 class RestoreFailureAction(Enum):
     RETRY = "retry restore"
     INSPECT_WORKER = "The director must inspect the worker."
@@ -3789,6 +3827,8 @@ class RestoreFailureAction(Enum):
 @dataclass
 class RestoreReport:
     restored: set[StaffId] = field(default_factory=set)
+    waiting_for_result: set[StaffId] = field(default_factory=set)
+    elapsed: dict[StaffId, float] = field(default_factory=dict)
     # A restored worker can still need a step to recover its reply.
     failures: dict[StaffId, tuple[str, str]] = field(default_factory=dict)
     run_failures: dict[Path, str] = field(default_factory=dict)
@@ -3804,7 +3844,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
             started_panes: dict[StaffId, str] | Literal["discard"] = "discard",
             runs: dict[str, list[str]] | None = None,
             codex: herdr.CodexConversations | herdr.CodexLaunchRead = herdr.CodexLaunchRead.CURRENT,
-            report: RestoreReport | None = None) -> ExitCode:
+            report: RestoreReport | None = None, mode: RestoreMode = RestoreMode.DIRECT) -> ExitCode:
     completion_notices = _completion_notices()
     record = staff.snapshot() if record is None else record
     holder = next(row for row in record.rows if row.id == parent)
@@ -3848,12 +3888,15 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
     runs = runs if runs is not None else {str(holder.current_session): [str(path) for path in observed.runs]}
     pending_completion = (CompletionRecovery.PENDING_CLOSE, CompletionRecovery.WAITING_ON_RUNS,
                           CompletionRecovery.WAITING_ON_REPLY)
+    restart_targets: frozenset[StaffId] = frozenset()
+    if mode is RestoreMode.RESTART:
+        restart_targets = (frozenset(StaffId(member) for member in shutdown_record.read()) if only == "all" else only)
 
     def failed(row: staff.StaffRow, reason: str, code: ExitCode = ExitCode.UNCERTAIN, *,
                notice: str = "", action: RestoreFailureAction = RestoreFailureAction.RETRY) -> None:
         nonlocal outcome
         outcome = code
-        if action is RestoreFailureAction.INSPECT_WORKER:
+        if action is RestoreFailureAction.INSPECT_WORKER and mode is RestoreMode.DIRECT:
             reason = f"{reason.rstrip('.')}. {action.value}"
         if report is not None:
             report.failures[row.id] = row.name, reason
@@ -3871,8 +3914,40 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
         return next((pane for pane in refreshed.states if pane.row.id == current.id),
                     worker_panes.WorkerNotObserved.CURRENT)
 
+    def report_restored(row: staff.StaffRow) -> None:
+        if report is not None:
+            report.restored.add(row.id)
+
+    def restore_idle(state: worker_panes.OpenWorker | worker_panes.StoppedWorker | worker_panes.ClosedWorker,
+                     hold: worker_panes.WorkerLockHold, selection: worker_panes.SelectedWorkerRows) -> bool:
+        nonlocal changed
+        row = state.row
+        if row.id not in restart_targets:
+            return False
+        if not isinstance(state, worker_panes.OpenWorker):
+            if workers_held and isinstance(staff.backend(row), staff.CodexBackend):
+                if report is not None:
+                    report.skipped[row.id] = "No-worker mode keeps this worker stopped"
+                return True
+            role = worker_panes.dispatch_role(row)
+            if held := worker_panes.start_hold(partial(worker_panes.resume_launch_kind, role, row), launch_account):
+                failed(row, held.refusal(), ExitCode.REFUSED)
+                return True
+            result = _restore_worker_pane(parent, row, hold, selection=selection, account=launch_account,
+                                          runs=runs, codex=codex)
+            if not isinstance(result, worker_panes.OpenWorker):
+                code, reason = _startup_failure(result)
+                failed(row, reason, code)
+                return True
+            if isinstance(started_panes, dict):
+                started_panes[row.id] = result.pane
+            changed = True
+        report_restored(row)
+        return True
+
     with progress_history.dispatch_reads(record, observed.runs):
         for previous in states:
+            began = time.monotonic()
             state = previous
             name = previous.row.name
             if (held := request.held_workers.get(state.row.id)) is not None and state.row.id not in reaped_panes:
@@ -3885,7 +3960,13 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
             resume_sent = False
             try:
                 worker_name = WorkerName.parse(name)
-                with worker_panes.worker_lock(parent, worker_name) as hold, ExitStack() as cleanup:
+                with ExitStack() as locks, ExitStack() as cleanup:
+                    hold = locks.enter_context(worker_panes.worker_lock(parent, worker_name))
+                    if isinstance(hold, worker_panes.Kept) and mode is RestoreMode.RESTART:
+                        locks.close()
+                        seconds = conf.read("shutdown").number("upkeep_row_wait_seconds")
+                        deadline = time.monotonic() + operation_deadline.remaining(seconds)
+                        hold = locks.enter_context(worker_panes.worker_lock(parent, worker_name, deadline=deadline))
                     if isinstance(hold, worker_panes.Kept):
                         failed(state.row, hold.blocker, ExitCode.REFUSED)
                         continue
@@ -3918,6 +3999,8 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                                 and state.row.id not in reaped_panes
                                 and evidence is detached_runs.NoCurrentResultDelivery.NONE
                                 and (plan := _resume_needed(state, (run, *held_runs), current_record)) is None):
+                            if restore_idle(state, hold, selected_row):
+                                continue
                             if only != "all" and report is None:
                                 print(f"{name}: closed; its next assign resumes it")
                             if isinstance(report, RestoreReport):
@@ -3945,11 +4028,19 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                                                                          record=current_record)
                     if recovery is CompletionRecovery.RECOVERED:
                         if isinstance(report, RestoreReport):
-                            report.skipped[state.row.id] = "The worker finished its dispatch"
+                            if mode is RestoreMode.RESTART:
+                                report.restored.add(state.row.id)
+                            else:
+                                report.skipped[state.row.id] = "The worker finished its dispatch"
                         changed = True
                         continue
                     if recovery is CompletionRecovery.WAITING_ON_REAP:
                         failed(state.row, recovery.value, notice=f"{name}: {recovery.value}")
+                        continue
+                    if recovery is CompletionRecovery.WAITING_ON_RUNS and mode is RestoreMode.RESTART:
+                        if isinstance(report, RestoreReport):
+                            report.restored.add(state.row.id)
+                            report.waiting_for_result.add(state.row.id)
                         continue
                     if parked or state.row.id in reaped_panes or isinstance(evidence, detached_runs.WorkerResultReceipt):
                         fresh = read_locked_pane(current, current_holder, current_record, observed_rows)
@@ -3974,7 +4065,11 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                             continue
                         if not isinstance(state, worker_panes.OpenWorker) or state.status not in (
                                 herdr.AgentStatus.WORKING, herdr.AgentStatus.RUNNING):
-                            failed(state.row, "The result arrived", action=RestoreFailureAction.INSPECT_WORKER)
+                            if (mode is RestoreMode.RESTART and _restore_finished_results(
+                                    state.row, current_holder, run, passed, hold, receipt=evidence)):
+                                report_restored(state.row)
+                            else:
+                                failed(state.row, "The result arrived", action=RestoreFailureAction.INSPECT_WORKER)
                             continue
                         if progress_history.parked_worker_pass(passed):
                             park = worker_panes.ParkWaitingPass(run, evidence.assignment.instance, evidence.assignment.completion)
@@ -3983,6 +4078,11 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                                 continue
                         if isinstance(report, RestoreReport):
                             report.restored.add(state.row.id)
+                        continue
+                    if (mode is RestoreMode.RESTART and recovery is CompletionRecovery.WAITING_ON_REPLY
+                            and passed.get("status") != "canceled"
+                            and _restore_finished_results(state.row, current_holder, run, passed, hold)):
+                        report_restored(state.row)
                         continue
                     if recovery is not CompletionRecovery.PENDING_CLOSE and parked:
                         if isinstance(state, worker_panes.ClosedWorker):
@@ -4052,11 +4152,15 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                                     else:
                                         failed(state.row, allowed.blocker)
                                 continue
+                            if restore_idle(state, hold, selected_row):
+                                continue
                             closed = worker_panes.close(parent, WorkerName.parse(name), lock=hold)
                             if not isinstance(closed, worker_panes.Closed):
                                 failed(state.row, closed.blocker if isinstance(closed, worker_panes.Kept) else closed.reason)
                                 continue
                             changed = True
+                        elif restore_idle(state, hold, selected_row):
+                            continue
                         if only != "all" and report is None:
                             print(f"{name}: closed; its next assign resumes it")
                         if isinstance(report, RestoreReport):
@@ -4072,7 +4176,8 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                         else:
                             print(f"{name}: not resumed: no-worker mode")
                         continue
-                    resume = _resume_launcher
+                    resume = (_resume_launcher if mode is RestoreMode.DIRECT else
+                              partial(_resume_launcher, recovery=mode))
                     if not isinstance(state, worker_panes.OpenWorker):
                         role = worker_panes.dispatch_role(state.row)
                         if held := worker_panes.start_hold(partial(worker_panes.resume_launch_kind, role, state.row),
@@ -4105,8 +4210,8 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                         continue
                     resume_sent = True
                     _ = cleanup.pop_all()
-                    # Only the report counts restored workers; it counts one after the worker accepts the assignment.
-                    if isinstance(plan.step, UnsubmittedAssignment) and isinstance(report, RestoreReport):
+                    if (mode is RestoreMode.DIRECT and isinstance(plan.step, UnsubmittedAssignment)
+                            and isinstance(report, RestoreReport)):
                         dispatch_id = plan.step.dispatch_id
                         assignments = (worker_panes.worker_pass(row, directory, record=resumed_record)
                                        for directory in dict.fromkeys((run, *held_runs)))
@@ -4118,6 +4223,13 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                         report.restored.add(row.id)
                     recovery = completion_notices.recover_completion(row, current_holder, run, hold,
                         record=staff.authority_snapshot(), pane=worker_panes.KeepCompletedPane.KEEP)
+                    if (isinstance(report, RestoreReport) and mode is RestoreMode.RESTART
+                            and recovery is CompletionRecovery.WAITING_ON_RUNS):
+                        report.waiting_for_result.add(row.id)
+                    if mode is RestoreMode.RESTART and recovery is CompletionRecovery.WAITING_ON_REPLY:
+                        passed = worker_panes.worker_pass(row, run)
+                        if passed.get("status") != "canceled":
+                            _ = _restore_finished_results(row, current_holder, run, passed, hold)
                     if report is None and recovery in (*pending_completion, CompletionRecovery.WAITING_ON_REAP):
                         print(f"{name}: {recovery.value}", file=sys.stderr)
             except (OSError, ValueError, ProductionPathsError, herdr_types.HerdrFailure, subprocess.SubprocessError,
@@ -4131,6 +4243,9 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                     report.failures[state.row.id] = name, f"Could not finish restore. {reason}"
                 else:
                     print(f"anomaly: {name}: {reason}", file=sys.stderr)
+            finally:
+                if isinstance(report, RestoreReport):
+                    report.elapsed[previous.row.id] = time.monotonic() - began
     if report is None:
         if outcome == ExitCode.OK:
             print(f"{holder.name}: workers {'restored' if changed else 'unchanged'}")

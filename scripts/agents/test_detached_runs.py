@@ -51,6 +51,7 @@ from scripts.astra import astra_roles
 from scripts.buildlog import treekey
 from scripts.build_hold import build_hold, hold_enforcer, shared_state_defaults
 from scripts.direct import progress_history, recorder_state
+from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib import (atomic_file, conf, file_lock, module_budget, process_group, process_start, process_stop, session_call,
                          transcripts, unit_runs)
 from scripts.lib.unit_runs_test_support import start_new_command
@@ -485,13 +486,11 @@ class DetachedRunsTests(unittest.TestCase):
     def test_verify_launcher_exit_before_supervise_leaves_cleanup_with_verify(self) -> None:
         original = self.root / "installed"
         pin = self.root / "verify-scripts.fixture"
-        launcher = pin / "scripts/lib/py"
-        launcher.parent.mkdir(parents=True)
-        _ = launcher.write_text("#!/bin/sh\nexit 91\n")
-        launcher.chmod(0o700)
         agents = pin / "scripts/agents"
-        agents.mkdir()
-        _ = shutil.copy2(Path(__file__).with_name("detached_wait.sh"), agents / "detached_wait.sh")
+        agents.mkdir(parents=True)
+        waiter = agents / "detached_wait.sh"
+        _ = waiter.write_text("#!/bin/sh\nexit 91\n")
+        waiter.chmod(0o700)
         self.stamp_pin(pin, original)
         _ = (pin / ".verify-owner").write_text(f"{os.getpid()}\n")
         command = ["bash", str(original / "scripts/direct/verify.sh"), "check"]
@@ -531,10 +530,11 @@ class DetachedRunsTests(unittest.TestCase):
         launcher.chmod(0o700)
         source_launcher = original / "scripts/lib/py"
         source_launcher.parent.mkdir(parents=True)
-        source_entry = source / "scripts/agents/detached_runs.py"
+        (original / "scripts/agents").mkdir(exist_ok=True)
+        (original / "scripts/agents/detached_runs.py").touch()
         _ = source_launcher.write_text(launcher.read_text().replace(repr(str(pin)), repr(str(source))).replace(
             "from scripts.agents import detached_runs",
-            f"sys.argv[0] = {str(source_entry)!r}\nfrom scripts.agents import detached_runs"))
+            f"sys.argv[0] = {str(source / 'scripts/agents/detached_runs.py')!r}\nfrom scripts.agents import detached_runs"))
         source_launcher.chmod(0o700)
         _ = launcher.write_text(launcher.read_text().replace("from scripts.agents import detached_runs",
             'assert sys.argv[2] != "finish", "the pin ran finish"\nfrom scripts.agents import detached_runs'))
@@ -579,9 +579,24 @@ class DetachedRunsTests(unittest.TestCase):
             self.assertEqual(supervisor.wait(timeout=20), 0, log.read_text())
         except subprocess.TimeoutExpired:
             self.fail(log.read_text())
+        wait_until(lambda: not pin.exists(), record.parent)
         self.assertEqual(runs.read_text().splitlines(), ["detached"])
         self.assertEqual(worker_lifecycle.read_json_object(record)["finish_source_root"], str(original))
         self.assertFalse(pin.exists())
+
+    def test_a_work_tree_run_finishes_with_the_main_checkout_code(self) -> None:
+        main = self.root / "main"
+        work = self.root / "work"
+        private = main / ".git/worktrees/work"
+        private.mkdir(parents=True)
+        _ = (private / "commondir").write_text("../..\n")
+        (work / "scripts/agents").mkdir(parents=True)
+        _ = (work / ".git").write_text(f"gitdir: {private}\n")
+        self.assertEqual(detached_runs._main_checkout(work), work)  # pyright: ignore[reportPrivateUsage]
+        (main / "scripts/agents").mkdir(parents=True)
+        (main / "scripts/agents/detached_runs.py").touch()
+        self.assertEqual(detached_runs._main_checkout(work), main.resolve())  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(detached_runs._main_checkout(main), main)  # pyright: ignore[reportPrivateUsage]
 
     def test_supervisor_keeps_completion_when_the_command_changes_its_module(self) -> None:
         module_name = "_fixture_detached_completion"
@@ -2774,7 +2789,7 @@ sys.exit(1)
 
     @unittest.skipUnless(process_stop.supported(), "pidfd stop needs Linux")
     def test_reap_finishes_a_run_whose_waiter_died_before_its_finish_step(self) -> None:
-        # The agents restart killed the shell waiter after the cloud gate wrote its cleanup receipt.
+        # One waiter died after the gate wrote its cleanup receipt. Another saved its exit.
         invocation = "a" * 32
         for populated in ("0", "1"):
             with (self.subTest(populated=populated), tempfile.TemporaryDirectory(dir=self.root) as runtime,
@@ -2785,8 +2800,15 @@ sys.exit(1)
                 _ = events.write_text(f"populated {populated}\n")
                 record = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
                 del record["exit_code"]
-                record.update(pid=DEAD_PID, shell_waiter=True, completion_after_slice_cleanup=True)
+                record.update(pid=DEAD_PID, shell_waiter=True, machine_finisher=True, completion_after_slice_cleanup=True)
                 _ = path.write_text(json.dumps(record), encoding="utf-8")
+                queued = self.record(["queued command"], run_id="queued")
+                self.update_record(queued, pid=DEAD_PID, shell_waiter=True, machine_finisher=True)
+                write_text_atomic(queued.with_suffix(".exit"), "23\n")
+                queue = self.root / "state/detached-runs"
+                queue.mkdir(exist_ok=True, parents=True)
+                (queue / queued.name).symlink_to(queued)
+                self.addCleanup((queue / queued.name).unlink, missing_ok=True)
                 controller = Path(gate_folder) / ("c" * 32 + ".controller")
                 _ = controller.write_text(json.dumps({"unit": "cloud-gate-" + "b" * 32, "timeout": 10,
                                                       "folder": gate_folder, "slice": events.parent.name}))
@@ -2798,20 +2820,27 @@ sys.exit(1)
                 gone = process_stop.UserUnitReading(process_stop.UserUnitState.GONE, "", "")
                 with (patch.object(process_stop, "CGROUP_ROOT", cgroups),
                       patch.object(process_stop, "read_user_unit", return_value=gone) as unit_read,
-                      (path.parent / ".start.lock").open("a") as admission,
+                      patch.object(detached_runs.OrphanReapResult, "complete", autospec=True) as complete,
+                      patch.object(subprocess, "Popen") as wake,
                       contextlib.redirect_stderr(io.StringIO())):
-                    fcntl.flock(admission, fcntl.LOCK_EX)
-                    reaped = detached_runs._reap_orphans_locked(path.parent)  # pyright: ignore[reportPrivateUsage]
+                    reaped = detached_runs.reap_orphans(str(self.session))
+                wake.assert_called_once()
+                self.assertEqual(worker_lifecycle.read_json_object(queued)["status"], "running")
+                self.assertEqual(queued.with_suffix(".exit").read_text(), "23\n")
+                (queue / queued.name).unlink()
+                complete.assert_called_once()
+                pending = cast(detached_runs.OrphanReapResult, complete.call_args.args[0]).pending_completions
                 saved = worker_lifecycle.read_json_object(path)
                 if populated == "1":
                     # A command that still runs keeps its run and its controller.
-                    self.assertEqual(reaped.run_ids, [])
+                    self.assertEqual(reaped, [])
+                    self.assertEqual(pending, [])
                     self.assertEqual(saved["status"], "running")
                     self.assertTrue((registry / controller.name).is_symlink())
                     unit_read.assert_not_called()
                 else:
-                    self.assertEqual(reaped.run_ids, [path.stem])
-                    self.assertEqual(reaped.pending_completions, [path])
+                    self.assertEqual(reaped, [path.stem])
+                    self.assertEqual(pending, [path])
                     self.assertEqual(saved["status"], "finished")
                     self.assertEqual(saved["ended"], "supervisor gone")
                     self.assertNotIn("slice_leftovers", saved)
@@ -8875,6 +8904,31 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
         saved = worker_lifecycle.read_json_object(path)
         self.assertEqual(saved["delivery"], f"sent: worker {row.name} at {pane}")
         self.assertNotIn("push_retries", saved)
+
+    def test_waiter_ends_when_the_completion_waits_on_a_worker_that_is_not_in_a_turn(self) -> None:
+        statuses: tuple[herdr.AgentStatus | None, ...] = (
+            None, herdr.AgentStatus.IDLE, herdr.AgentStatus.DONE, herdr.AgentStatus.WORKING)
+        for index, status in enumerate(statuses):
+            with self.subTest(status=status):
+                row = self.fixture.worker(family="codex")
+                pane = f"w1:p{index}"
+                record = self.record(row, f"reply-wait-{index}")
+                record.update(status="finished", exit_code=0, completion_pending=True, shell_waiter=True,
+                              delivery=f"sent: worker {row.name} at {pane}")
+                path = Path(record["log"]).with_suffix(".json")
+                write_text_atomic(path, json.dumps(record))
+                observed = (worker_panes.ClosedWorker(row) if status is None
+                            else worker_panes.OpenWorker(row, pane, f"terminal-{pane}", status))
+
+                with (patch.object(turn_end, "run_finished",
+                                   return_value=detached_runs.CompletionReplay.RETRY) as finished,
+                      patch.object(worker_panes, "observe_worker", return_value=observed),
+                      patch.object(time, "sleep") as delay):
+                    expected = detached_runs.FINISH_RETRY if status == herdr.AgentStatus.WORKING else 0
+                    self.assertEqual(waiter_fixture.finish(path, 0), expected)
+                finished.assert_called_once()
+                delay.assert_not_called()
+                self.assertIs(worker_lifecycle.read_json_object(path)["completion_pending"], True)
 
     def test_supervisor_completes_a_stopped_run_with_no_delivery_outcome(self) -> None:
         record = self.record(self.fixture.parent, "stopped-without-outcome")

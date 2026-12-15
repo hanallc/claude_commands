@@ -48,6 +48,7 @@ class CloneSource:
     kind: AgentKind
     launch: herdr.ForegroundLaunch
     producer_clone: staff.ProducerClone | staff.NotAClone
+    owner_kind: staff.Kind | None = None
 
     @property
     def identity(self) -> str:
@@ -131,19 +132,21 @@ def _source(reference: str, record: staff.StaffSnapshot) -> tuple[CloneSource, h
     member = record.by_current_session(identity)
     label = next((tab.label for tab in tabs if tab.pane_id == place.pane and tab.label), reference)
     producer_clone = staff.ProducerClone(member.id) if member is not None and base_kind(member.kind) == "producer" else staff.NotAClone()
-    return CloneSource(member.name if member is not None else label, place.pane, live.kind, launch, producer_clone), client
+    return CloneSource(member.name if member is not None else label, place.pane, live.kind, launch, producer_clone,
+                       member.kind if member is not None else None), client
 
 
 def _live_settings(source: CloneSource, client: herdr.Herdr, home: Path) -> models_registry.LaunchSettings:
     terminal = client.command_terminal(source.pane)
-    footer = client.command_footer(source.pane, terminal, target=source.identity, codex=source.kind == "codex")
+    footer = client.command_footer(source.pane, terminal, target=source.identity, codex=source.kind == "codex",
+                                   owner_kind=source.owner_kind)
     if source.kind == "claude":
         current = session_footer.current_claude_model(footer)
         model = f"claude-{current.model}" if current.model else ""
         effort = current.effort
     else:
         pairs = accounts.codex_pane_models(
-            client, source.pane, terminal, source.identity, home, footer, retry_rollout=True)
+            client, source.pane, terminal, source.identity, home, footer, retry_rollout=True, owner_kind=source.owner_kind)
         if len(pairs) > 1:
             raise ValueError(f"{source.name}: the live pane reports conflicting model and effort")
         shown = next(iter(pairs), session_footer.ScreenModel())

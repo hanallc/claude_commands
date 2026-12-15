@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
+import fcntl
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -14,7 +15,7 @@ try:
 except FileNotFoundError:
     pass
 
-from scripts.lib import build_folders, cargo_target_config, conf, folder_publication
+from scripts.lib import build_folder_lock, build_folders, cargo_target_config, conf, folder_publication
 
 
 def prepare_folder(root: Path, path: Path) -> None:
@@ -91,6 +92,19 @@ def cargo_folders(checkout: Path, root: Path, fixture: Path | None, owner: int) 
         target, parent = allocate_output(checkout, root, owner), root
     else:
         prepare_folder(parent, target)
+        if isinstance(build_folders.parse_resolved_form(target, root),
+                      (build_folders.WorktreeOutput, build_folders.MainOutput)):
+            # Refresh an existing stamp without making a new target eligible for expiry.
+            stamp = target / build_folders.COPY_USE_STAMP
+            if os.path.lexists(stamp):
+                with build_folder_lock.hold_named_lock(
+                    target, root, mode=fcntl.LOCK_SH, create=False,
+                    allocation_check=build_folders.allocation_parent_current,
+                    busy=BlockingIOError(f"{target}: the build folder is held"),
+                    changed=ValueError(f"{target}: the build folder lock changed"),
+                ) as descriptor:
+                    if descriptor is not None and os.path.lexists(stamp):
+                        build_folders.mark_folder_use(target)
     build = settings.get("build-dir")
     build_dir, build_parent = target, parent
     if build is not None:

@@ -935,7 +935,12 @@ A type-only failure leaves the full-required marker as it is.
 A run with `--nightly-report` that gives no result follows the `nightly.not_run` rules above.
 The owner notice names the job, the error line and the log place.
 The log place is `journalctl [--user] -u <service>` from `/proc/self/cgroup`, or the process id outside a service.
-These runs have no result: a failed fetch, a refused or failed copy, a refused placement, a gate failure before the check ends, and a placement exit.
+`copies.py basedpyright` uses `git ls-remote` to read one full commit ID for the requested branch.
+It fetches that commit without writing refs or `FETCH_HEAD` in the source repository.
+The type check uses that commit if a concurrent fetch changes the remote-tracking ref.
+An invalid branch reply or a failed fetch gives no result.
+A refused or failed copy also gives no result.
+A refused placement, a placement exit, or a gate failure before the check ends gives no result.
 The gate checks the types-only placement inside the type check, so a refused placement sends the notice once.
 The queue reads the gate job of the `copies.py basedpyright` owner as its gate command, `gate.py --types-only`.
 The notice names the files and gives a `basedpyright` command.
@@ -1881,7 +1886,11 @@ the token ownership fixture's process metadata observer.
 
 Lint repair ordering runs in `test_verify_lint_fixes.py` (successive fixes before judgment, with cache off and on) and `test_verify_lint_fix_failures.py` (formatting after failed repair and preservation of the final judgment status). Both reuse the committed lint-scope fixture, which builds once per class and restores private copies at the same paths. The convergence test inherits `VerifyLintCacheFixture`, enabling pass records through `UNIT_RUN_DIR` without an unrelated director token or progress window. Real Bash verification, source hashing, fake Cargo/Taplo/Git processes and every original assertion remain. There are no fixture sleeps or polling intervals; the existing 600-second hang guard in `scripts/lib/test_hang_guard.py` only guards hangs.
 
-Tree watcher scope coverage remains in `scripts/direct/test_tree_watch.py`, with `tree_watch_test_support.py` owning one Git fixture seed per class, including the two nested Cargo workspace layouts, and private copies restored at the same paths per test. Key CLI calls run in-process; scope tests run the real watcher loop with an event-controlled sleep, completing explicit snapshot iterations instead of waiting through fixed intervals. All Git snapshots and file publication stay real, and the parent-exit test keeps a real watcher process. Negative checks require two completed observations and a live watcher, followed by the original positive-change proof; the original 2.5-second change and parent-exit bounds remain. Only non-speed setup and cleanup waits use the named 600-second hang guard in `scripts/lib/test_hang_guard.py`.
+Tree watcher scope tests use the Git workspace fixtures in `scripts/direct/tree_watch_test_support.py`.
+The tests run the shell watcher and advance its clock after each file check.
+Git snapshots and file writes use production code.
+The tests require two checks without a change before they check a change that must fire.
+The change and parent-exit tests keep their 2.5-second bounds.
 
 2026-11-11: Dailies input, rendering, and their dedicated test fixtures were retired.
 Use [/showrunner:units](../../commands/showrunner/units.md) to read current unit status.

@@ -293,6 +293,27 @@ class LoginSittingsTests(unittest.TestCase):
         _ = self.run_pass(self.now + timedelta(days=1))
         self.assertEqual([kind for _, kind in self.sent], ["sitting"])
 
+    def test_a_small_change_to_a_stored_end_does_not_repeat_the_reminder(self) -> None:
+        original = sittings.LoginEnd("natedev", "claude1", self.now + timedelta(days=9, milliseconds=5))
+        self.local = (original,)
+        _ = self.run_pass(self.now)
+        self.assertEqual([kind for _, kind in self.sent], ["sitting"])
+        (original_key,) = self.state().accepted_batches
+
+        shifted = sittings.LoginEnd(original.machine, original.account, original.at - timedelta(milliseconds=10))
+        self.local = (shifted,)
+        _ = self.run_pass(self.now + timedelta(days=5))
+        self.assertEqual([kind for _, kind in self.sent], ["sitting"])
+        self.assertEqual(self.state().named, {original})
+        self.assertEqual(self.retire_calls, [])
+
+        renewed = self.end("claude1", 30)
+        self.local = (renewed,)
+        _ = self.run_pass(self.now + timedelta(days=10))
+        self.assertEqual([kind for _, kind in self.sent], ["sitting", "sitting"])
+        self.assertEqual(self.state().named, {renewed})
+        self.assertEqual(self.retire_calls, [original_key])
+
     def test_sitting_omits_a_machine_date_that_safety_already_reported(self) -> None:
         self.local = (self.end("claude1", 1),)
         mac_end = self.end("claude1", 9, "mac")

@@ -791,15 +791,24 @@ When old runs need cleanup, `start` launches `reap` in a separate process sessio
 The cleanup process delivers old results and prunes finished runs.
 The run log records cleanup errors (List 433).
 `send.py` uses the saved staff ID to deliver the result to the current session or queue it during a move.
-No Python process waits for a detached command. `detached_wait.sh` waits.
-The launcher saves the command PID, group, and start identity before it executes the command.
-On TERM, INT, or HUP, the waiter sends TERM to the command group.
-A shell process waits for `stop_grace_seconds`. It then runs a short Python command to check the group and send KILL.
-The check uses the saved command identity even if the waiter has exited.
-If the identity read fails, the shell uses `result_push_retry_seconds` before it tries again.
+`detached_wait.sh` waits for the command. The waiter starts no Python process.
+The command waits for `start` to save its PID, group, and start identity before it can run.
+For Verify, `start` also accepts the script pin before the command can run.
+If the scope fails before admission, the waiter starts the unscoped command once.
+The waiter records the unscoped command's exit. This gives the same result as finish outcome 79 for an older waiter.
+On TERM, INT, or HUP, the waiter records the signal in the machine queue.
+The finisher uses the saved process identity to send TERM to the command group.
+It checks the identity again before it sends KILL after `stop_grace_seconds`.
 The waiter saves the group leader's exit status in a file beside the run record with an atomic rename.
-The waiter then starts `detached_runs.py finish <record>` from the saved source checkout.
+The waiter exits. Its shell launcher waits for that exit, moves to `/`, enters a separate session, and tries the machine lock once.
+The launcher starts the finisher if the exit record still needs work. `start`, `stop`, and `reap` also wake the finisher for saved exits.
+A live finisher can hold the machine lock for hours. A launcher that meets the held lock becomes one standby: a small shell that waits with `flock`.
+The standby holds `.finish.standby.lock`. A second launcher that meets both held locks exits. The live finisher or the standby finishes its exit.
+With the machine lock, the standby runs `finish-pending` once for the whole queue. No Python launcher waits, and no launcher holds a work tree.
+The machine lock lets one `finish-pending` process handle signals and complete the queued exits.
+The launcher starts the finisher again if a signal kills the finisher. The launcher keeps the machine lock during the restart.
 A pinned Verify command runs from its pin. Its completion and retries use the source checkout.
+Other runs save the main checkout as their finish source, also when a work tree starts them. Code under change in a work tree never finishes a run.
 `finish` records the command exit before it starts delivery.
 A slice read error keeps the exit file and requests another attempt.
 Worker restore reports a saved exit status and its log path while completion is pending.
@@ -814,10 +823,16 @@ The reaper alerts the director if a finished run still has a failed push and its
 Before the reaper alerts for an unconfirmed push, it checks for a receipt.
 After the supervisor exits, a worker event records a delivery error even if it occurs before pane input.
 The worker event checks for a receipt and alerts the director if delivery fails or remains unconfirmed.
-A live waiter retains control of retries and alerts.
+The finisher owns retries and alerts for a saved exit.
 A deferred replay keeps a saved push failure.
 `finish` uses the retry count in `detached_runs.conf` and requests another attempt if necessary.
-The waiter uses `result_push_retry_seconds` between attempts.
+The finisher uses `result_push_retry_seconds` between delayed attempts and retries outcome 81 at once.
+Outcomes 0, 78, and 80 end the attempt for that record. The finisher continues with other records.
+A delivered result can wait only on the next worker reply. If that worker is not in a turn, `finish` returns 0 and keeps `completion_pending`.
+Not in a turn means no open pane, or an open pane with the status idle or done.
+The next worker turn end or a reap then completes the pass. A worker that is not in a turn writes no reply, so a retry cannot change the result.
+The memory test samples the waiter and its descendants and excludes the workload and the finisher after handoff.
+Each sample measures the sum of Pss and swap. The limit is `waiter.memory_limit_kb`.
 `finish` sends again only when the previous attempt sent nothing.
 If a pane or relay does not confirm delivery, `finish` checks for a receipt.
 After the last retry, `finish` sends the delivery state to the director.
@@ -890,7 +905,7 @@ On systems without pidfds, the stop checks the saved leader identity and sends T
 After a normal command exit, `finish` gives the slice members the stop grace to exit.
 `finish` stops any processes that remain and reports them as a cleanup in the result.
 A build hold records the run as stopped after the same slice stop confirms the end.
-The waiter stays alive through result delivery.
+The finisher delivers the result after the waiter ends.
 A run with a saved stop reason reports `STOPPED` and includes the reason.
 The result includes the command's exit status.
 Exits 76 and 77 also include instructions for the next action.

@@ -8,6 +8,7 @@ from functools import cached_property
 import io
 import json
 import os
+import time
 from pathlib import Path
 from typing import Literal, cast, final, override
 from unittest.mock import ANY, Mock, call, patch
@@ -581,6 +582,13 @@ class CloneCommandTests(StaffTestCase):
         assert call is not None
         self.assertIn('model_reasoning_effort="ultra"', cast(list[str], call.args[4]))
 
+    def test_real_codex_clone_reads_the_footer_without_listing_panes(self) -> None:
+        home = self.clone_scratch / ".codex"
+        self.source("codex", home, ["codex"], footer=" gpt-6.1-sol high")
+        with patch.object(self.client, "pane_row", side_effect=AssertionError("The footer listed the panes.")):
+            self.assertEqual(shutdown.main(["clone", SOURCE, "alpha-copy"]), 0)
+        self.assert_new_row(home)
+
     def test_codex_clone_uses_the_current_rollout_when_the_footer_is_cut(self) -> None:
         home = self.clone_scratch / ".codex4"
         started = process_identity.process_start(os.getpid())
@@ -600,6 +608,13 @@ class CloneCommandTests(StaffTestCase):
             self.assertEqual(shutdown.main(["clone", SOURCE, "alpha-copy"]), 2)
         self.assertIn("cannot prove the current model and effort", diagnostic.getvalue())
         cast(Mock, self.launch).assert_not_called()
+        complete = transcript.read_text()
+        _ = transcript.write_text(complete + '{"type":')
+        with (patch.object(time, "sleep", side_effect=AssertionError("a live Codex clone waited")),
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(shutdown.main(["clone", SOURCE, "alpha-copy"]), 2)
+        self.assertIn("cannot prove the current model and effort", errors.getvalue())
+        _ = transcript.write_text(complete)
         self.assertEqual(shutdown.main(["clone", SOURCE, "alpha-copy"]), 0)
         call = cast(Mock, self.launch).call_args
         assert call is not None
