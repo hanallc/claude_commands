@@ -1,6 +1,7 @@
 """Real verify.sh Mac fixture with disposable tools."""
 from __future__ import annotations
 
+from scripts.build_hold.build_hold_test_support import fixture_hold_words
 from scripts.lib.process_supervisor import launch as launch_process
 
 import unittest
@@ -221,7 +222,7 @@ Path({str(completed)!r}).touch()
                     try:
                         _ = build_hold.start_hold(Path(self.environment["BUILD_HOLD_DIR"]),
                             build_hold.HolderIdentity(f"hana-{delayed_start}", "hana"), "fixture recording", build_hold.NoReleaseEta(),
-                            datetime.now().astimezone())
+                            datetime.now().astimezone(), words=fixture_hold_words())
                     except BaseException as error:
                         failures.append(error)
 
@@ -297,7 +298,7 @@ signal.pause()
                         for key in ("first", "second"):
                             _ = build_hold.start_hold(Path(self.environment["BUILD_HOLD_DIR"]),
                                 build_hold.HolderIdentity(key, key), "blocked recording", build_hold.NoReleaseEta(),
-                                datetime.now().astimezone())
+                                datetime.now().astimezone(), words=fixture_hold_words())
                             self.wait_for_path(ready / key)
                 self.assertEqual(len(children), 2)
                 self.assertEqual(len(threads), 2)

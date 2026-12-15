@@ -7,14 +7,15 @@ import tempfile
 import subprocess
 import sys
 import unittest
-from contextlib import ExitStack, redirect_stderr
+from collections.abc import Generator
+from contextlib import ExitStack, contextmanager, redirect_stderr
 from io import StringIO
 from pathlib import Path
 from typing import TextIO, cast, override
 from unittest.mock import patch
 from uuid import UUID
 
-from scripts.lib import file_lock, session_folder
+from scripts.lib import build_folders, file_lock, session_folder
 from scripts.lib.session_folder import Member
 from scripts.message import session_records
 from scripts.production import staff
@@ -49,6 +50,39 @@ class SessionFolderTests(unittest.TestCase):
         self.assertIsNone(session_folder.session_folder("abc"))
         self.assertIsNone(session_folder.launch_folder(Member("m1", "verify"), "abc"))
         self.assertFalse(self.root.exists())
+
+    def test_folder_publication_precedes_the_root_lock_and_last_index_write(self) -> None:
+        self.root.mkdir()
+        folder = self.root / "verify"
+        names = build_folders.path_change_names((folder, self.root / session_folder.INDEX))
+        self.assertEqual(len(names), 2)
+        root_lock = session_folder.root_lock
+        link = session_folder.link
+        observed: list[str] = []
+
+        def require_publication(event: str) -> None:
+            for name in names:
+                with self.assertRaises(build_folders.PublicationNameHeld), build_folders.hold_publication_names(
+                        (name,), borrow=False):
+                    self.fail(f"{name.path} was available")
+            observed.append(event)
+
+        @contextmanager
+        def checked_lock(root: Path, *, deadline: float = math.inf) -> Generator[None]:
+            require_publication("lock")
+            with root_lock(root, deadline=deadline):
+                yield
+
+        def checked_link(root: Path, session: str, published: Path) -> None:
+            require_publication("index")
+            link(root, session, published)
+
+        with (patch.object(session_folder, "root_lock", checked_lock),
+              patch.object(session_folder, "link", checked_link)):
+            self.assertEqual(session_folder.launch_folder(Member("owner", "verify"), "caller"), folder)
+        self.assertEqual(observed, ["lock", "index"])
+        with build_folders.hold_publication_names(names, borrow=False):
+            self.assertEqual(session_folder.folder_for(self.root, "caller"), folder)
 
     def test_prepare_launch_selects_the_session_folder_or_keeps_the_environment(self) -> None:
         for case, expected in (("member", "verify"), ("saved", "previous"), ("cwd", "checkout"),
@@ -178,6 +212,38 @@ with session_folder.prepare_launch(session_folder.claude_launch([]), dict(os.env
                          ) -> session_records.LiveSessionProcess | session_records.SessionNotLive | session_records.SessionLivenessUnknown:
         del registry, deadline
         return self.liveness.get(session_id, session_records.SessionNotLive())
+
+    def walk(self, reading: session_records.RegistryRead) -> list[session_records.RegistryRead | None]:
+        """Launch past five folders of running sessions; return the registry that each liveness check got."""
+        self.root.mkdir()
+        cwd = Path("/proof/verify")
+        unstaffed = session_folder.FolderOwner.UNSTAFFED
+        for index in range(5):
+            with session_folder.prepare_launch(session_folder.claude_launch(["--session-id", f"s{index}"]), {}, cwd,
+                                               member=unstaffed):
+                pass
+            self.liveness[f"s{index}"] = session_records.SessionLivenessUnknown("the session runs")
+        seen: list[session_records.RegistryRead | None] = []
+
+        def liveness(session_id: str, registry: session_records.RegistryRead | None = None, *, deadline: float = math.inf
+                     ) -> session_records.LiveSessionProcess | session_records.SessionNotLive | session_records.SessionLivenessUnknown:
+            seen.append(registry)
+            return self.session_liveness(session_id, registry, deadline=deadline)
+
+        with (patch.object(session_records, "read_registry", return_value=reading) as read,
+              patch.object(session_records, "session_liveness", side_effect=liveness)):
+            launch = session_folder.claude_launch(["--session-id", "new"])
+            with session_folder.prepare_launch(launch, {}, cwd, member=unstaffed) as folder:
+                self.assertEqual(Path(folder["TMPDIR"]), self.root / "verify-6")
+        self.assertEqual(read.call_count, 1)
+        return seen
+
+    def test_a_launch_walk_reads_the_registry_once(self) -> None:
+        reading = session_records.RegistryRead((), ())
+        self.assertEqual(self.walk(reading), [reading] * 5)
+
+    def test_an_unreadable_registry_record_is_read_again_for_each_session(self) -> None:
+        self.assertEqual(self.walk(session_records.RegistryRead((), (Path("/proof/1.json"),))), [None] * 5)
 
     def test_a_launch_never_takes_the_folder_of_a_running_background_session(self) -> None:
         unknown = session_records.SessionLivenessUnknown("session registry unreadable")
@@ -350,7 +416,7 @@ with session_folder.prepare_launch(session_folder.claude_launch([]), dict(os.env
 
         def fail_folder_sync(fd: int) -> None:
             info = os.fstat(fd)
-            if os.path.samestat(info, replacement.parent.stat()):
+            if replacement.parent.exists() and os.path.samestat(info, replacement.parent.stat()):
                 self.assertEqual(json.loads(legacy.read_text(encoding="utf-8")), owner)
                 self.assertTrue(any(os.path.samestat(item, replacement.stat()) for item in synced))
                 raise OSError("injected replacement directory sync failure")

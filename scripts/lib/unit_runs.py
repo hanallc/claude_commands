@@ -21,9 +21,10 @@ from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
-from functools import lru_cache
+from functools import cache
 from pathlib import Path
 from importlib import import_module
+from stat import S_ISDIR
 from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
@@ -70,11 +71,12 @@ class RunOwnerUnrecorded:
 def run_owner(fields: Mapping[str, object], record: staff.StaffSnapshot) -> staff.StaffRow | RunOwnerUnrecorded:
     """Resolve the run owner through its fixed staff reference."""
     from scripts.production import staff
+    from scripts.production.development_roles import base_kind
 
     reference = fields.get(OWNER_FIELD)
     if isinstance(reference, str) and reference:
         row = record.by_id(staff.StaffId(reference))
-        if row is None or row.kind not in ("unit", "showrunner"):
+        if row is None or base_kind(row.kind) not in ("unit", "showrunner"):
             raise staff.StaffUnreadable(f"run owner {reference}: unit staff row is unavailable")
         return row
     return RunOwnerUnrecorded("run has no unit staff owner")
@@ -98,11 +100,18 @@ def recorded_run_owner(fields: Mapping[str, object],
     return run_owner(fields, record)
 
 
-def read_run_fields(folder: Path) -> dict[str, object]:
+def read_run_fields(folder: Path, *, strict: bool = False) -> dict[str, object]:
     """Read the exact run record. A missing record has no run state."""
+    path = folder / STATE_FILE
     try:
-        value = cast(object, json.loads((folder / STATE_FILE).read_text(encoding="utf-8")))
+        value = cast(object, json.loads(path.read_text(encoding="utf-8")))
     except FileNotFoundError:
+        if strict:
+            try:
+                _ = path.lstat()
+            except FileNotFoundError:
+                return {}
+            raise
         return {}
     if not isinstance(value, dict):
         raise ValueError(f"{folder}: invalid recorder state")
@@ -153,19 +162,47 @@ def environ(name: str) -> str:
     return os.environ.get(f"UNIT_{name}") or os.environ.get(f"PLAN_DELEGATE_{former}", "")
 
 
-def session_run_roots() -> tuple[Path, ...]:
+def directory_children(path: Path) -> tuple[Path, ...]:
+    """List child directories. Only a missing directory gives an empty list."""
+    try:
+        entries = sorted(path.iterdir())
+    except FileNotFoundError:
+        try:
+            _ = path.lstat()
+        except FileNotFoundError:
+            return ()
+        raise
+    return tuple(entry for entry in entries if S_ISDIR(entry.stat().st_mode))
+
+
+def session_run_roots(*, strict: bool = False) -> tuple[Path, ...]:
     """The run root of each session folder that has one, read at each call."""
     from scripts.lib import session_folder
 
+    if strict:
+        root = session_folder.configured_root()
+        roots: list[Path] = []
+        for folder in directory_children(root):
+            if folder.name.startswith("."):
+                continue
+            run = folder / session_folder.RUN
+            try:
+                mode = run.lstat().st_mode
+            except FileNotFoundError:
+                continue
+            if not S_ISDIR(mode) and not S_ISDIR(run.stat().st_mode):
+                raise NotADirectoryError(str(run))
+            roots.append(run)
+        return tuple(roots)
     root = session_folder.session_root()
     if root is None:
         return ()
     return tuple(sorted(path for path in root.glob(f"[!.]*/{session_folder.RUN}") if path.is_dir()))
 
 
-def run_roots(override: str | Path | None = None) -> tuple[Path, ...]:
+def run_roots(override: str | Path | None = None, *, strict: bool = False) -> tuple[Path, ...]:
     """The folders that hold run folders: session folders first, then the former roots."""
-    return (Path(override),) if override else (*session_run_roots(), RUN_ROOT, FORMER_RUN_ROOT)
+    return (Path(override),) if override else (*session_run_roots(strict=strict), RUN_ROOT, FORMER_RUN_ROOT)
 
 
 def new_run_root() -> Path:
@@ -322,10 +359,14 @@ def director(run: Path, *, dependencies: Callable[[Path], None] | None = None,
         return ""
 
 
-def run_folders(root_override: str | Path | None = None) -> list[Path]:
+def run_folders(root_override: str | Path | None = None, *, strict: bool = False) -> list[Path]:
     """List unique run folders in root and name order."""
     folders: dict[Path, Path] = {}
-    for root in run_roots(root_override):
+    for root in run_roots(root_override, strict=strict):
+        if strict:
+            for folder in directory_children(root):
+                _ = folders.setdefault(folder.resolve(strict=True), folder)
+            continue
         try:
             candidates = sorted(root.iterdir())
         except OSError:
@@ -339,6 +380,7 @@ def run_folders(root_override: str | Path | None = None) -> list[Path]:
 def _has_resumable_workers(run: Path, *, record: staff.StaffSnapshot | RunStaffAtUse) -> bool:
     from scripts.direct import worker_state
     from scripts.production import staff
+    from scripts.production.development_roles import base_kind
 
     def read_record(path: Path) -> dict[str, object]:
         try:
@@ -365,7 +407,7 @@ def _has_resumable_workers(run: Path, *, record: staff.StaffSnapshot | RunStaffA
     read_dispatch = cast(Callable[[staff.StaffId, Path], object], recorder.active_dispatch)
     active_dispatch_type = cast(type[object], recorder.ActiveDispatch)
     return any(isinstance(read_dispatch(row.id, run), active_dispatch_type)
-               for row in snapshot.find(kind="worker") if row.name in names)
+               for row in snapshot.rows if base_kind(row.kind) == "worker" and row.name in names)
 
 
 def held_by_session(root_override: str | Path | None = None, *,
@@ -383,12 +425,6 @@ def held_by_session(root_override: str | Path | None = None, *,
     return found
 
 
-@lru_cache(maxsize=4096)
-def _real_path(folder: str) -> Path:
-    """Resolve a scanned run folder once per process; one board read compares each folder many times."""
-    return Path(folder).resolve()
-
-
 def held(session_id: str, root_override: str | Path | None = None,
          *,
          scanned: dict[str, list[str]] | None = None,
@@ -397,21 +433,50 @@ def held(session_id: str, root_override: str | Path | None = None,
     if not session_id:
         return []
     folders = held_by_session(root_override, record=record) if scanned is None else scanned
+    @cache
+    def resolve(path: str) -> Path:
+        return Path(path).resolve()
+    return _held(session_id, folders, record, resolve, lambda target: next(
+        (owner for owner, paths in folders.items() if any(resolve(path) == target for path in paths)), None))
+
+
+def held_lookup(folders: dict[str, list[str]], *,
+                record: staff.StaffSnapshot | RunStaffAtUse = RunStaffAtUse.LOCAL) -> Callable[[str], list[str]]:
+    """Index scanned paths once for a group of director lookups."""
+    @cache
+    def resolve(path: str) -> Path:
+        return Path(path).resolve()
+    owners: dict[Path, str] = {}
+    for session, paths in folders.items():
+        for path in paths:
+            _ = owners.setdefault(resolve(path), session)
+
+    def list_held(session_id: str) -> list[str]:
+        found = _held(session_id, folders, record, resolve, owners.get)
+        if found:
+            _ = owners.setdefault(resolve(found[0]), session_id)
+        return found
+
+    return list_held
+
+
+def _held(session_id: str, folders: dict[str, list[str]], record: staff.StaffSnapshot | RunStaffAtUse,
+          resolve: Callable[[str], Path], find_owner: Callable[[Path], str | None]) -> list[str]:
+    if not session_id:
+        return []
     target = open_run(session_id, record=record)
     runs: list[str] = []
     if target is not None:
-        resolved = target.resolve()
-        owner = next((session for session, paths in folders.items()
-                      if any(_real_path(path) == resolved for path in paths)), None)
+        owner = find_owner(resolve(str(target)))
         if owner is None:
             owner = director(target, record=record)
             if owner == session_id:
                 folders.setdefault(owner, []).append(str(target))
         if owner == session_id:
             runs.append(str(target))
-    seen = {_real_path(run) for run in runs}
+    seen = {resolve(run) for run in runs}
     for folder in folders.get(session_id, ()):
-        resolved = _real_path(folder)
+        resolved = resolve(folder)
         if resolved not in seen:
             seen.add(resolved)
             runs.append(folder)

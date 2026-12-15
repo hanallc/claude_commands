@@ -10,14 +10,17 @@ import signal
 import stat
 import subprocess
 import sys
+from typing import cast
+from unittest import TestCase, mock
 
 from scripts.buildlog.store import host_name
-from scripts.lib import conf
-from scripts.lib.git_test_support import write_fixture_git_config
+from scripts.lib import build_folders, conf
+from scripts.lib.git_test_support import commit_repository, fixture_git_environment, write_fixture_git_config
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint import memory_test_support
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.production import staff
+from scripts.worktree import worktree_records, worktrees
 
 
 @dataclass(frozen=True)
@@ -25,6 +28,22 @@ class CopyTestConfiguration:
     settings: Path
     machine: str
     environment: Mapping[str, str]
+
+
+def fixture_live_build_root(test: TestCase, root: Path) -> Path:
+    """Give the test a private home, configuration, and live build root."""
+    home = root / "home"
+    live = home / "build"
+    config = home / ".claude" / "config"
+    machine = "linux-guest"
+    write_private_build_roots(config / "build_folders.conf", home, machine)
+    _ = cast(object, test.enterContext(mock.patch("socket.gethostname", return_value=machine)))
+    _ = cast(object, test.enterContext(mock.patch.dict(os.environ, {
+        **config_environment(config),
+        "HOME": str(home),
+        build_folders.TEST_LIVE_BUILD_ROOT_ENV: str(live),
+    })))
+    return live
 
 
 def write_private_build_roots(settings: Path, root: Path, machine: str) -> None:
@@ -88,7 +107,7 @@ folders.unused_days=2"""
         "SCRATCH_COPIES_ROOT": str(root / "workspaces"), "SCRATCH_HOLDS": str(root / "holds.json"),
         "SESSION_TEMP_ROOT": str(root / "session"), "SESSION_FORMER_ROOT": str(root / "former-session"),
         "CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": "", "CLAUDE_SESSION_FOLDER": "",
-        "STAFF_FILE": str(staff_file),
+        "BUILDLOG_OWNER_STAFF_ID": "", "STAFF_FILE": str(staff_file),
         "GIT_CONFIG_GLOBAL": str(git_config), "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.invalid",
         "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.invalid",
@@ -129,6 +148,28 @@ with (patch.object(build_folders, "_rename_without_replacing", stop_after_stagin
         raise AssertionError(stopped.stderr)
     stage, = (folder for folder in set(path.parent.glob(".removing-*")) - old_stages if folder.is_dir())
     return stage
+
+
+def record_legacy_worktree(root: Path, checkout: Path, output: Path) -> worktree_records.WorktreeRecord:
+    """Register a checkout outside the managed worktree layout."""
+    repository = root / "assignment-repo"
+    repository.mkdir()
+    environment = fixture_git_environment(root)
+    for arguments in (
+        ("init", "-q", "-b", "main"),
+        ("remote", "add", "origin", "https://example.invalid/proof.git"),
+    ):
+        subprocess.run(["git", "-C", str(repository), *arguments], capture_output=True,
+                       timeout=TEST_HANG_GUARD_SECS, env=environment).check_returncode()
+    base = commit_repository(repository, "assignment", allow_empty=True, env=environment)
+    subprocess.run(["git", "-C", str(repository), "worktree", "add", "-b", "legacy", str(checkout), base],
+                   capture_output=True, timeout=TEST_HANG_GUARD_SECS, env=environment).check_returncode()
+    record = worktree_records.WorktreeRecord(
+        1, str(checkout), "legacy", str(repository), base, "main", output.parent.name, "2026-12-04T00:00:00+00:00",
+        worktree_records.RecordedWorktreeOutput(output.parent.name, output.name, output),
+    )
+    worktrees.write_record(record)
+    return record
 
 
 def fixed_registration_snapshot(

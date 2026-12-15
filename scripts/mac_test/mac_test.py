@@ -11,7 +11,7 @@ import argparse
 from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from copy import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 import fcntl
@@ -98,6 +98,7 @@ from scripts.lib import process_start as process_identity
 from scripts.build_targets import target_config
 from scripts.build_targets.target_config import ConfigError
 from scripts.buildlog.mac_idle_alert import MacIdleConfigError, idle_config as idle_config
+from scripts.production import hold_words
 
 if TYPE_CHECKING:
     from scripts.build_queue.placement import SubmittingSession
@@ -360,6 +361,8 @@ class CliArguments(argparse.Namespace):
         self.remote: str | NoRemoteJob = NO_REMOTE_JOB
         self.holder: str = ""
         self.reason: str = ""
+        self.quote: str = ""
+        self.source: Path = Path()
         self.hours: str = ""
         self.showrunner: str = ""
         self.settings: str = ""
@@ -379,7 +382,7 @@ class CliArguments(argparse.Namespace):
         self.attempt: str = ""
         self.identity: bool = False
         self.session: SubmittingSession | claim_state.CallingSession = claim_state.CALLING_SESSION
-        self.asking: AskingSession | NoAskingSession = NO_ASKING_SESSION
+        self.asking: str = ""
 
 
 def state_paths(target: str = "") -> StatePaths:
@@ -522,24 +525,32 @@ def decode_free_message(value: object, path: Path) -> FreeMessage:
     raise StateReadError(f"{path} has an invalid block record")
 
 
+def decode_block_words(values: dict[str, object], path: Path) -> hold_words.HoldWords | hold_words.WordsNotRecorded:
+    try:
+        return hold_words.read_words(values)
+    except ValueError as error:
+        raise StateReadError(f"{path} has an invalid block record: {error}") from error
+
+
 def decode_legacy_block(values: dict[str, object], path: Path) -> MacBlockState:
     required = {"holder", "session", "for", "since", "state"}
-    if set(values) != required:
+    if values.keys() - {"words"} != required:
         raise StateReadError(f"{path} has an invalid block record")
     holder = required_string(values, "holder", path)
     reason = required_string(values, "for", path)
     since = aware_timestamp(values.get("since"), path, "since")
     delivery = decoded_delivery(values.get("session"), holder, path)
+    words = decode_block_words(values, path)
     state = values.get("state")
     if state == "pending":
         return PendingMacBlock(
             holder, reason, since, since + timedelta(hours=48), delivery,
-            NO_SHOWRUNNER, "still_on", WaitingOnLocalRun("a test"),
+            NO_SHOWRUNNER, "still_on", WaitingOnLocalRun("a test"), words=words,
         )
     if state == "active":
         return ActiveMacBlock(
             holder, reason, since, since + timedelta(hours=48), delivery,
-            NO_SHOWRUNNER, "still_on", FREE_MESSAGE_NOT_NEEDED,
+            NO_SHOWRUNNER, "still_on", FREE_MESSAGE_NOT_NEEDED, words=words,
         )
     raise StateReadError(f"{path} has an invalid block record")
 
@@ -556,7 +567,7 @@ def read_block(path: Path) -> MacBlockState:
         "expires", "state", "ci",
     }
     expected_keys = common_keys | ({"waiting_on"} if state == "pending" else {"free_message"})
-    if values.get("version") != 2 or set(values) != expected_keys:
+    if values.get("version") != 2 or values.keys() - {"words"} != expected_keys:
         raise StateReadError(f"{path} has an invalid block record")
     holder = required_string(values, "holder", path)
     reason = required_string(values, "for", path)
@@ -565,15 +576,16 @@ def read_block(path: Path) -> MacBlockState:
     delivery = decoded_delivery(values.get("session"), holder, path)
     showrunner = decoded_showrunner(values.get("showrunner"), path)
     ci = decoded_ci(values.get("ci"), path)
+    words = decode_block_words(values, path)
     if state == "pending":
         return PendingMacBlock(
             holder, reason, since, expires, delivery, showrunner, ci,
-            decode_waiting(values.get("waiting_on"), path),
+            decode_waiting(values.get("waiting_on"), path), words=words,
         )
     if state == "active":
         return ActiveMacBlock(
             holder, reason, since, expires, delivery, showrunner, ci,
-            decode_free_message(values.get("free_message"), path),
+            decode_free_message(values.get("free_message"), path), words=words,
         )
     raise StateReadError(f"{path} has an invalid block record")
 
@@ -583,132 +595,19 @@ def read_claim_block(paths: StatePaths) -> MacBlockState:
     return read_block(paths.block)
 
 
-@dataclass(frozen=True)
-class OffOnPurpose:
-    """The user turned the machine off. No watcher sends an outage push for it."""
+def machine_switched_off(target: str) -> bool:
+    """Tell whether the machine switch enabled.<target> is off. It is the one switch for a machine (List 2531).
 
-    reason: str
-
-
-@dataclass(frozen=True)
-class MachineInUse:
-    """No block or setting turns the machine off, so an outage push goes to the user."""
-
-
-MACHINE_IN_USE = MachineInUse()
-
-
-@dataclass(frozen=True)
-class AskingSession:
-    """The session that asks. A Mac block that it holds does not turn the Mac off for it."""
-
-    name: str
-
-
-class NoAskingSession:
-    """No session asks, so every Mac block counts."""
-
-
-NO_ASKING_SESSION = NoAskingSession()
-
-
-def machine_off_on_purpose(target: str, asking_session: AskingSession | NoAskingSession = NO_ASKING_SESSION
-                           ) -> OffOnPurpose | MachineInUse:
-    """The one rule for every machine notice and outage push: the user turned the named target off.
-
-    Each target reads enabled.<target>=off. The local target also reads the /build:hold holds in force. An SSH
-    target also reads the block in its own state folder and one switch in its settings file: offload=off for a
-    macOS target, and enabled=off for another target. Hana and the cloud gate keep their enabled key in their
-    settings files. A Hana GPU target also reads hana_gpu_route_enabled=off. A block is a lease that a showrunner
-    gives to one session, so it does not count when its holder asks. An unreadable record or setting proves
-    nothing, so the target counts as in use and a real outage still sends its notice.
+    Off: the queue sends the machine no work, and no sender messages about it. A read fault counts as on.
     """
-    enabled = f"enabled.{target}"
-    try:
-        # The gate refuses an unknown guest, but a missing key here counts as in use: an alert must not hide an outage.
-        if not conf.read("build_targets").value(enabled, conf.on_off, default=True, recover_invalid=False):
-            return OffOnPurpose(f"{enabled}=off")
-    except ConfigError:
-        pass
-    try:
-        configured = target_config.configured_ssh_target(target)
-    except ConfigError:
-        scaler = scaler_settings(target)
-        if isinstance(scaler, Path):
-            # The cloud gate has no block and no hold. Only its enabled switch turns it off (List 948).
-            return settings_switch_off(scaler, "enabled")
-        # The local target has no block and no settings switch. A hold in force turns it off.
-        return local_hold(target)
-    try:
-        block = read_claim_block(StatePaths(target_config.ssh_target_state_directory(target), target))
-        if not isinstance(block, NoMacBlock) and asking_session != AskingSession(block.holder):
-            return OffOnPurpose(f"{block.holder} blocks it: {block.reason}")
-    except StateReadError:
-        pass
-    switch = "offload" if target_config.uses_legacy_mac_layout(configured.platform) else "enabled"
-    switched = settings_switch_off(configured.settings, switch)
-    return switched if isinstance(switched, OffOnPurpose) else gpu_route_off(configured)
-
-
-@dataclass(frozen=True)
-class NotScaler:
-    """The registry names no scaler target with this name."""
-
-
-def scaler_settings(target: str) -> Path | NotScaler:
-    """Give the settings file of a scaler target. An unreadable registry names no scaler."""
-    try:
-        registered = target_config.read_registered_targets(selected=target, purpose=target_config.RegistryRead.PLACEMENT)
-    except ConfigError:
-        return NotScaler()
-    for found in registered:
-        if isinstance(found, target_config.ScalerTarget) and found.name == target:
-            return found.settings
-    return NotScaler()
-
-
-def settings_switch_off(settings: Path, switch: str) -> OffOnPurpose | MachineInUse:
-    """Read the live or committed switch without warnings and count only `off` as off on purpose."""
     try:
         with conf.diagnostics(report=False):
-            enabled = conf.read(settings).value(switch, conf.on_off, recover_invalid=False)
-        if not enabled:
-            return OffOnPurpose(f"{switch}=off")
+            # Recover a missing switch from the live checkout's history.
+            registry = replace(conf.read("build_targets"), repository_allowed=False)
+            return not target_config.target_enabled(registry, target,
+                                                    missing=conf.UseConfiguredValue.CURRENT, recover_missing=True)
     except ConfigError:
-        pass
-    return MACHINE_IN_USE
-
-
-def local_hold(target: str) -> OffOnPurpose | MachineInUse:
-    """A /build:hold hold in force turns the local target off. An unreadable hold state counts as in use."""
-    from scripts.build_hold import build_hold
-
-    try:
-        if not any(isinstance(found, target_config.LocalTarget) for found in target_config.read_targets(
-                selected=target, purpose=target_config.RegistryRead.PLACEMENT)):
-            return MACHINE_IN_USE
-        holds = build_hold.home_holds(build_hold.holder_directory())
-    except (ConfigError, OSError, UnicodeError, ValueError):
-        return MACHINE_IN_USE
-    if not holds.in_force:
-        return MACHINE_IN_USE
-    return OffOnPurpose("; ".join(f"{holder.name} holds it: {holder.purpose}" for holder in holds.in_force))
-
-
-def gpu_route_off(configured: target_config.SshTarget) -> OffOnPurpose | MachineInUse:
-    """The GPU route has its own switch, hana_gpu_route_enabled. Only "off" counts; another value is a setup fault."""
-    from scripts.aws_target import hana_placement
-    from scripts.build_targets.execution_transport import HanaGpuNextestTransport
-
-    switch = "hana_gpu_route_enabled"
-    try:
-        transport = hana_placement.read_execution_transport(configured)
-        if (isinstance(transport, HanaGpuNextestTransport)
-                and conf.read(transport.settings).value(switch, str, default="", recover_invalid=False) == "off"):
-            return OffOnPurpose(f"{switch}=off")
-    except (ConfigError, OSError, ValueError):
-        pass
-    return MACHINE_IN_USE
+        return False
 
 
 def blocking_claim_block(paths: StatePaths, session: SubmittingSession) -> MacBlockState:
@@ -758,6 +657,8 @@ def block_record(block: PendingMacBlock | ActiveMacBlock) -> dict[str, object]:
         "state": "pending" if isinstance(block, PendingMacBlock) else "active",
         "ci": block.ci,
     }
+    if isinstance(block.words, hold_words.HoldWords):
+        record["words"] = hold_words.words_record(block.words)
     if isinstance(block, PendingMacBlock):
         waiting = block.waiting_on
         if isinstance(waiting, WaitingOnLocalRun):
@@ -958,14 +859,18 @@ def claim_kind(record: RunRecord) -> MacClaimKind:
     return MacClaimKind.GUEST if record["claim_id"].startswith(MAC_LINUX_CLAIM_ID_PREFIX) else MacClaimKind.MIRROR
 
 
+def claim_uses_mac_lane(claim: HeldClaim, kind: MacClaimKind) -> bool:
+    """Keep unscoped claims in both lanes until they settle."""
+    return isinstance(claim.scope, WholeMacScope) or claim_kind(claim.record) is kind
+
+
 def mac_claim_holders(scope: RepositoryScope, claims: tuple[HeldClaim, ...], *,
                       kind: MacClaimKind, mirror_name: str = "") -> tuple[HeldClaim, ...]:
     """Find claims that share a repository or a native Mac mirror."""
     return tuple(claim for claim in claims
-                 if scopes_overlap(claim.scope, scope, mac=True)
-                 or (kind is MacClaimKind.MIRROR and claim_kind(claim.record) is MacClaimKind.MIRROR
-                     and isinstance(claim.scope, RepositoryScope)
-                     and claim.scope.name == (mirror_name or scope.name)))
+                 if claim_uses_mac_lane(claim, kind) and (scopes_overlap(claim.scope, scope, mac=True)
+                 or (kind is MacClaimKind.MIRROR and isinstance(claim.scope, RepositoryScope)
+                     and claim.scope.name == (mirror_name or scope.name))))
 
 
 def live_claims(paths: StatePaths) -> tuple[HeldClaim, ...]:
@@ -1062,7 +967,7 @@ def send_message(
         result = subprocess.run(
             session_send.send_argv("--to", target, "--from", "mac-test", "--summary", summary,
                                    "--key", key, "--repeat-minutes", f"{repeat_minutes:g}",
-                                   "--text", text, send_script=send_script),
+                                   "--text", text, send_script=send_script, urgent=False),
             capture_output=True,
             text=True,
             check=False,
@@ -1256,27 +1161,7 @@ def replace_ci(
     block: PendingMacBlock | ActiveMacBlock,
     ci: CiSwitch,
 ) -> PendingMacBlock | ActiveMacBlock:
-    if isinstance(block, PendingMacBlock):
-        return PendingMacBlock(
-            block.holder,
-            block.reason,
-            block.since,
-            block.expires,
-            block.delivery,
-            block.showrunner,
-            ci,
-            block.waiting_on,
-        )
-    return ActiveMacBlock(
-        block.holder,
-        block.reason,
-        block.since,
-        block.expires,
-        block.delivery,
-        block.showrunner,
-        ci,
-        block.free_message,
-    )
+    return replace(block, ci=ci)
 
 
 def send_target_free(block: ActiveMacBlock, owed: FreeMessageOwed, target: str) -> bool:
@@ -2086,16 +1971,7 @@ def pending_with_wait(
     block: PendingMacBlock,
     waiting_on: WaitingOn,
 ) -> PendingMacBlock:
-    return PendingMacBlock(
-        block.holder,
-        block.reason,
-        block.since,
-        block.expires,
-        block.delivery,
-        block.showrunner,
-        block.ci,
-        waiting_on,
-    )
+    return replace(block, waiting_on=waiting_on)
 
 
 def activate_block(
@@ -2122,20 +1998,12 @@ def activate_block(
         block.showrunner,
         block.ci,
         free_message,
+        words=block.words,
     )
 
 
 def mark_free_message_sent(block: ActiveMacBlock) -> ActiveMacBlock:
-    return ActiveMacBlock(
-        block.holder,
-        block.reason,
-        block.since,
-        block.expires,
-        block.delivery,
-        block.showrunner,
-        block.ci,
-        FREE_MESSAGE_SENT,
-    )
+    return replace(block, free_message=FREE_MESSAGE_SENT)
 
 
 def full_settle(
@@ -2373,12 +2241,15 @@ def claim_once(args: CliArguments, paths: StatePaths, scope: ClaimScope,
     except ClaimStateUnreadable as error:
         return unreadable_claim(error.path)
     for fence in fences:
+        if paths.platform == "macos" and isinstance(scope, RepositoryScope) and not claim_uses_mac_lane(fence, mac_kind):
+            continue
         if claim_blocks_scope(paths, fence, scope):
             start_claim_watcher(paths)
             return ClaimBusy(fence.record)
     if isinstance(replaces, _VerifiedMacReservation):
         claims = tuple(claim for claim in claims if claim.path != replaces.path)
-    overlapping = tuple(claim for claim in claims if scopes_overlap(claim.scope, scope, mac=paths.platform == "macos"))
+    overlapping = tuple(claim for claim in claims if scopes_overlap(claim.scope, scope, mac=paths.platform == "macos")
+        and (paths.platform != "macos" or not isinstance(scope, RepositoryScope) or claim_uses_mac_lane(claim, mac_kind)))
     identity = claim_state.ClaimIdentity(args.claim_id, args.episode, args.attempt)
     try:
         block = blocking_claim_block(paths, session)
@@ -2403,6 +2274,21 @@ def claim_once(args: CliArguments, paths: StatePaths, scope: ClaimScope,
                     claim_state.save_wait_location(paths, identity,
                                                    claim_state.WaitReservationLocation.for_claim(claim.path, record))
                 return finished_claim(args, record, claim.path)
+    try:
+        from scripts.mac_test.eligibility import KnownRepository
+
+        registry = conf.read("build_targets")
+        target = "mac-linux" if mac_kind is MacClaimKind.GUEST else paths.target
+        # Admission checks the switch when it authorizes an assigned Mac start.
+        assigned_mac = (paths.platform == "macos" and mac_kind is MacClaimKind.MIRROR
+                        and not isinstance(assignment, UnassignedClaim)
+                        and assignment.destination.provider == "mac" and assignment.destination.target == paths.target)
+        if (not target_config.target_enabled(registry, target) and not assigned_mac
+                or isinstance(scope, RepositoryScope) and isinstance(target_config.lane_limit(registry, target,
+                    KnownRepository(scope.name, scope.key).policy_name), target_config.ClosedLane)):
+            return ClaimDenied(12, f"The {target} lane is off")
+    except ConfigError as error:
+        return ClaimDenied(12, str(error), to_stderr=True)
     if isinstance(replaces, _KeepOtherReservations) and (isinstance(args.remote, str) or reserve_wait):
         for claim in overlapping:
             record = claim.record
@@ -2451,7 +2337,13 @@ def claim_once(args: CliArguments, paths: StatePaths, scope: ClaimScope,
         claimed["repo_key"] = scope.key
     path = claim_path(paths, scope)
     if isinstance(mac_repository, claim_state.MacMirrorIdentity) and isinstance(scope, RepositoryScope):
-        selected_repository = mac_repository.for_new_claim()
+        prefix = MAC_LINUX_CLAIM_ID_PREFIX if mac_kind is MacClaimKind.GUEST else ""
+        selected_repository = mac_repository.for_new_claim(prefix=prefix)
+        if mac_kind is MacClaimKind.MIRROR and any(
+                claim.path == paths.claims / selected_repository.claim_file and not claim_uses_mac_lane(claim, mac_kind)
+                for claim in claims):
+            # A guest from older code can still hold the original claim file.
+            selected_repository = mac_repository.for_new_claim(prefix="native-")
         if "remote_host" in claimed:
             selected_repository = selected_repository.for_remote_claim()
         claimed["mac_repository"] = selected_repository.record()
@@ -2611,6 +2503,8 @@ def adopt_wait_claim(args: CliArguments, paths: StatePaths, scope: ClaimScope,
     if "remote_host" not in claim.record:
         for other in all_claims:
             if (other.path != claim.path and scopes_overlap(other.scope, scope, mac=paths.platform == "macos")
+                    and (paths.platform != "macos" or not isinstance(claim.scope, RepositoryScope)
+                         or claim_uses_mac_lane(other, claim_kind(claim.record)))
                     and run_is_live(other.record)):
                 return ClaimBusy(other.record)
         try:
@@ -3142,6 +3036,7 @@ def free_now(
     = claim_state.RESOLVE_MAC_REPOSITORY,
     mac_scope: ClaimScope | claim_state.ResolveMacRepository = claim_state.RESOLVE_MAC_REPOSITORY,
     recover_mac_backoff: bool = False,
+    switch_check: target_config.MacSwitchCheck = target_config.MacSwitchCheck.BEFORE_CLAIM,
 ) -> FreeNowAnswer:
     """Whether a claim for repo_root's repository made now could start a Mac run.
 
@@ -3152,20 +3047,24 @@ def free_now(
     from scripts.mac_test import eligibility
     from scripts.buildlog import repository
 
+    registry = target_config.read_registry()
     guest = paths.platform == "macos" and mac_kind is MacClaimKind.GUEST
-    target_settings = configuration
     if paths.target == eligibility.MAC_LINUX_TARGET:
-        if not eligibility.mac_linux_enabled(conf.read("build_targets")):
+        if not eligibility.mac_linux_enabled(registry):
             return "off"
         if not recover_mac_backoff and isinstance(eligibility.read_backoff(time.time(), paths.target),
                                                    eligibility.ActiveBackoff):
             return "backoff"
-    elif not guest:
-        if isinstance(target_settings, conf.UseConfiguredValue):
-            path = eligibility.config_path() if isinstance(settings, eligibility.DefaultMacSettings) else settings
-            target_settings = conf.read(path)
-        if not target_settings.value("offload", conf.on_off):
+    elif guest:
+        if not target_config.target_enabled(registry, eligibility.MAC_LINUX_TARGET):
             return "off"
+    else:
+        if (not target_config.target_enabled(registry, paths.target)
+                and switch_check is target_config.MacSwitchCheck.BEFORE_CLAIM):
+            return "off"
+        target_settings = (eligibility.read_target_settings(settings)
+                           if isinstance(configuration, conf.UseConfiguredValue) else configuration)
+        _ = target_settings.text("host")
         if not recover_mac_backoff and isinstance(eligibility.read_backoff(time.time(), paths.target),
                                                    eligibility.ActiveBackoff):
             return "backoff"
@@ -3189,12 +3088,18 @@ def free_now(
         fences = claim_state.read_lost_mac_fences(paths)
     except (OSError, StateReadError):
         return "state"
-    if any(claim_blocks_scope(paths, fence, scope) for fence in fences):
+    if any(claim_blocks_scope(paths, fence, scope) and (paths.platform != "macos"
+           or not isinstance(scope, RepositoryScope) or claim_uses_mac_lane(fence, mac_kind)) for fence in fences):
         if recover_mac_backoff:
             start_claim_watcher(paths)
         return "busy"
     repository_name = (None if guest else repository.repo_name(str(repo_root)) if paths.platform == "linux"
                        else scope.name if isinstance(scope, RepositoryScope) else None)
+    lane = "mac-linux" if guest else paths.target
+    if isinstance(scope, RepositoryScope):
+        name = eligibility.KnownRepository(scope.name, scope.key).policy_name
+        if isinstance(target_config.lane_limit(registry, lane, name), target_config.ClosedLane):
+            return "off"
     if repository_name is not None and isinstance(
             eligibility.read_mirror_busy(time.time(), repository_name, paths.target), eligibility.ActiveBackoff):
         return "busy"
@@ -3286,6 +3191,12 @@ def command_block(
             + f"{config.block_max_hours:g} hours"
         )
         return 2
+    source = args.source.expanduser().absolute()
+    try:
+        words = hold_words.typed_hold_words(source, args.quote, utc_now())
+    except hold_words.HoldWordsRefused as error:
+        print(f"mac_test: {error}", file=sys.stderr)
+        return 2
     with locked(paths.control_lock):
         with locked(paths.lock):
             claims = live_claims(paths)
@@ -3308,6 +3219,7 @@ def command_block(
                     requested_showrunner(args.showrunner),
                     "still_on",
                     WAITING_ON_UNKNOWN_CI,
+                    words=words,
                 )
                 waiting_claims = tuple(claim for claim in claims if not claim_belongs_to_block(claim.record, pending))
                 block: PendingMacBlock | ActiveMacBlock = pending
@@ -3316,28 +3228,10 @@ def command_block(
                 elif not config.ci_repo:
                     block = activate_block(pending, now, False)
                 new_block = True
-            elif isinstance(existing, PendingMacBlock):
-                block = PendingMacBlock(
-                    existing.holder,
-                    args.reason,
-                    existing.since,
-                    expires,
-                    requested_delivery(args.holder),
-                    requested_showrunner(args.showrunner),
-                    existing.ci,
-                    existing.waiting_on,
-                )
-                new_block = False
             else:
-                block = ActiveMacBlock(
-                    existing.holder,
-                    args.reason,
-                    existing.since,
-                    expires,
-                    requested_delivery(args.holder),
-                    requested_showrunner(args.showrunner),
-                    existing.ci,
-                    existing.free_message,
+                block = replace(
+                    existing, reason=args.reason, expires=expires, delivery=requested_delivery(args.holder),
+                    showrunner=requested_showrunner(args.showrunner), words=words,
                 )
                 new_block = False
             write_block(paths.block, block)
@@ -3489,12 +3383,14 @@ def command_status(paths: StatePaths, config: MacTestConfig) -> int:
                 + f"({pending_wait_text(block.waiting_on)}), "
                 + f"lifts {block_time(block.expires)}: {block.reason}"
             )
+            print(hold_words.words_line(block.words))
             print_switch_with_block(block, switch_problem)
         else:
             print(
                 f"blocked by {holder_name(block.holder)} since {block_time(block.since)}, "
                 + f"lifts {block_time(block.expires)}: {block.reason}"
             )
+            print(hold_words.words_line(block.words))
             if isinstance(block.free_message, FreeMessageOwed):
                 print(
                     f'The "{"Mac" if paths.target == "mac" else paths.target} is free" message '
@@ -3522,6 +3418,7 @@ def command_target_status(paths: StatePaths) -> int:
         return 12
     if not isinstance(block, NoMacBlock):
         print(f"blocked by {holder_name(block.holder)} since {block_time(block.since)}: {block.reason}")
+        print(hold_words.words_line(block.words))
     for claim in claims:
         print(f"running: {claim.record['what']} ({claim.record['worktree']})")
     if isinstance(block, NoMacBlock) and not claims:
@@ -3534,9 +3431,9 @@ def command_target_status(paths: StatePaths) -> int:
     return 0
 
 
-def command_off_on_purpose(asking: AskingSession | NoAskingSession) -> int:
-    """Exit 0 when the user turned the Mac off for the asking session, 1 when it is in use."""
-    return 0 if isinstance(machine_off_on_purpose("mac", asking), OffOnPurpose) else 1
+def command_off_on_purpose() -> int:
+    """Exit 0 when the Mac switch enabled.mac is off, 1 when it is on."""
+    return 0 if machine_switched_off("mac") else 1
 
 
 def watch_interval() -> float:
@@ -3611,6 +3508,8 @@ def parser() -> argparse.ArgumentParser:
     block = commands.add_parser("block")
     _ = block.add_argument("--holder", required=True)
     _ = block.add_argument("--for", dest="reason", required=True)
+    _ = block.add_argument("--quote", required=True)
+    _ = block.add_argument("--source", type=Path, required=True)
     _ = block.add_argument("--hours", default="")
     _ = block.add_argument("--showrunner", default="")
 
@@ -3629,16 +3528,14 @@ def parser() -> argparse.ArgumentParser:
     def parsed_session(value: str) -> SubmittingSession:
         return OwningSession(value) if value else NoOwningSession()
 
-    def parsed_asking(value: str) -> AskingSession | NoAskingSession:
-        return AskingSession(value) if value else NO_ASKING_SESSION
-
     for command in (claim, wait_claim, free):
         _ = command.add_argument("--session", type=parsed_session, default=claim_state.CALLING_SESSION)
     for command in commands.choices.values():
         _ = command.add_argument("--target", default=argparse.SUPPRESS)
     # This subcommand checks only the Mac, so it takes no --target.
-    off = commands.add_parser("off-on-purpose", help="exit 0 when the user turned the Mac off, 1 when it is in use")
-    _ = off.add_argument("--asking", type=parsed_asking, default=NO_ASKING_SESSION, metavar="SESSION")
+    off = commands.add_parser("off-on-purpose", help="exit 0 when the Mac switch enabled.mac is off, 1 when it is on")
+    # Clear checks stored before List 2531 pass --asking. The switch alone decides, so the value is not read.
+    _ = off.add_argument("--asking", default="", help=argparse.SUPPRESS)
     return root
 
 
@@ -3668,7 +3565,7 @@ def dispatch_command(args: CliArguments, paths: StatePaths) -> int:
     if args.command == "free-now":
         return command_free_now(args, paths)
     if args.command == "off-on-purpose":
-        return command_off_on_purpose(args.asking)
+        return command_off_on_purpose()
     if args.command == "status" and args.target:
         return command_target_status(paths)
     try:

@@ -183,8 +183,7 @@ class VerifyNixShellTests(NixFixture):
         self.assertEqual(self.verification_start()["loop_marker"], "")
 
     def test_existing_shell_is_silent_and_never_calls_the_helper(self) -> None:
-        _ = self.envrc(self.work)
-        self.env["IN_NIX_SHELL"] = "pure"
+        self.env.update(self.flake(self.work))
         self.env["DIRENV_FAIL"] = "1"
         result = self.invoke("doc")
         self.assertEqual(result.returncode, 37, result.stdout + result.stderr)
@@ -192,6 +191,33 @@ class VerifyNixShellTests(NixFixture):
         self.assertEqual(self.direnv_calls(), [])
         self.assertEqual(self.helper_calls(), [])
         self.assertEqual(self.verification_start()["nix_shell"], "pure")
+
+    def test_shell_from_another_worktree_loads_the_worktree_envrc(self) -> None:
+        own = self.flake(self.work)
+        self.env.update(self.flake(self.work.with_name("other worktree")))
+        result = self.invoke("check")
+        self.assertEqual(result.returncode, 37, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, NOTICE)
+        self.assertEqual(self.verification_start()["envrc"], own["DIRENV_FILE"])
+        self.assertEqual(self.verification_start()["ldflags"], "-Lfixture")
+        self.assertEqual([call[1] for call in self.helper_calls()], ["exec"])
+        self.assertEqual(self.direnv_calls(), [
+            {"args": ["allow", own["DIRENV_FILE"]], "cwd": str(self.work)},
+            {"args": ["export", "json"], "cwd": str(self.work)},
+        ])
+
+    def test_shell_from_an_older_flake_loads_the_current_flake(self) -> None:
+        self.env.update(self.flake(self.work))
+        flake = self.work / "flake.nix"
+        previous = flake.stat().st_mtime_ns
+        _ = flake.write_text("{ description = \"new shell\"; }\n", encoding="utf-8")
+        os.utime(flake, ns=(previous, previous + 1_000_000_000))
+        result = self.invoke("check")
+        self.assertEqual(result.returncode, 37, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, NOTICE)
+        self.assertEqual(self.verification_start()["ldflags"], "-Lfixture")
+        self.assertEqual([call[1] for call in self.helper_calls()], ["exec"])
+        self.assertEqual(sum(call["args"] == ["export", "json"] for call in self.direnv_calls()), 1)
 
     def test_reexec_losing_proof_refuses_without_another_exec(self) -> None:
         _ = self.envrc(self.work)
@@ -242,8 +268,9 @@ class VerifyScriptPinTests(NixFixture):
         _ = shutil.copytree(SCRIPTS / "lib", scripts / "lib", ignore=shutil.ignore_patterns("__pycache__"))
         _ = shutil.copytree(SCRIPTS / "build_hold", scripts / "build_hold", ignore=shutil.ignore_patterns("__pycache__"))
         # The folder removal guard reads the repository name and the staff rows.
-        for path in ("buildlog/__init__.py", "buildlog/store.py", "buildlog/repository.py",
-                     "production/staff.py", "production/production_names.py"):
+        for path in ("agents/staff_record.py", "buildlog/__init__.py", "buildlog/store.py", "buildlog/repository.py",
+                     "production/staff.py", "production/production_names.py", "production/development_roles.py",
+                     "herdr/launch_records.py"):
             (scripts / path).parent.mkdir(exist_ok=True)
             _ = shutil.copy2(SCRIPTS / path, scripts / path)
         self.helper = scripts / "copies/copies.py"

@@ -23,7 +23,7 @@ class VerifyDocTests(VerifyDocFixture):
             "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
             + "pinned_targets=hana-gpu\nkind.hana-gpu=ssh\nplatform.hana-gpu=linux\n"
             + "settings.hana-gpu=cloud_gate.conf\nstall_timeout_seconds=120\n")
-        _ = write_config_fixture(self.root / "cloud_gate.conf", "enabled=on\nexecution_transport=hana-gpu\n")
+        _ = write_config_fixture(self.root / "cloud_gate.conf", "execution_transport=hana-gpu\n")
         admission = caller_admission(self, self.root, self.environment)
         run = admission.run_owner()
         self.environment["BUILDLOG_RUN"] = f"{run.pid}:{run.start_time}"

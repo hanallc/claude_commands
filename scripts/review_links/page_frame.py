@@ -26,6 +26,15 @@ QUESTION_WAITING = "The {owner_role} will answer this"
 LIST_PAGE_PATH = "/console/list.html"
 STUDIO_PAGE_PATH = "/console/studio.html"
 
+# Lucide pencil from github.com/lucide-icons/lucide/blob/main/icons/pencil.svg.
+EDIT_PENCIL = (
+    '<svg class="lucide lucide-pencil" width="15" height="15" viewBox="0 0 24 24"'
+    ' fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"'
+    ' aria-hidden="true" focusable="false">'
+    '<path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352'
+    'a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/><path d="m15 5 4 4"/></svg>'
+)
+
 
 def list_row_toggle(number: str, label: str, **attributes: str) -> str:
     """Render the button that opens and closes a List row."""
@@ -42,6 +51,56 @@ LIST_ROW_TOGGLE_SCRIPT = """function setListRowToggle(button, expanded, label){
  button.setAttribute('aria-label',label);
 }
 """
+
+
+def counted_fold_html(panel_id: str, label: str, count: int, content: str) -> str:
+    """Render a closed fold with a count in its label."""
+    panel = html.escape(panel_id, quote=True)
+    return ('<button type="button" class="list-log-toggle" data-log-toggle aria-expanded="false"'
+            + f' aria-controls="{panel}" id="{panel}-toggle"><span class="list-chevron" aria-hidden="true">›</span>'
+            + f'{html.escape(label)} <b>{count}</b></button>'
+            + f'<div class="list-log-fold" id="{panel}" hidden>{content}</div>')
+
+
+COUNTED_FOLD_STYLE = '''
+.list-log-toggle{display:inline-flex;align-items:center;gap:8px;margin-top:16px;padding:5px 12px;border:1px solid var(--line);
+ border-radius:999px;background:transparent;color:var(--ink);font:inherit;font-size:13px;cursor:pointer}
+.list-log-toggle b{color:var(--ink-2);font-weight:600}
+.list-log-toggle .list-chevron{color:var(--ink-3)}
+.list-log-toggle[aria-expanded="true"] .list-chevron{transform:rotate(90deg)}
+.list-log-fold{margin-top:10px;padding:12px 16px;border:1px solid var(--line);border-radius:10px;background:var(--card)}
+'''
+
+COUNTED_FOLD_SCRIPT = r'''function createCountedFolds(keyFor) {
+ const openFolds = new Set();
+ function show(button, open) {
+  const panel = button.nextElementSibling;
+  if (!panel?.matches('.list-log-fold')) return;
+  button.setAttribute('aria-expanded', String(open));
+  panel.hidden = !open;
+ }
+ return {
+  handleClick(event) {
+   if (event.defaultPrevented || event.button !== 0 || !(event.target instanceof Element)) return false;
+   const button = event.target.closest('[data-log-toggle]');
+   if (!button) return false;
+   const open = button.getAttribute('aria-expanded') !== 'true';
+   show(button, open);
+   const key = keyFor(button);
+   if (key) {
+    if (open) openFolds.add(key);
+    else openFolds.delete(key);
+   }
+   return true;
+  },
+  restore(root) {
+   for (const button of root.querySelectorAll('[data-log-toggle]')) {
+    if (openFolds.has(keyFor(button))) show(button, true);
+   }
+  }
+ };
+}
+'''
 
 
 def list_item_fragment(keeper: str, number: int, *, only_item: bool = False) -> str:
@@ -64,8 +123,8 @@ def snapshot_generation() -> str:
     return _snapshot_generation
 
 
-OWNER_PAGES = frozenset(("accounts", "alerts", "aws", "builds", "disks", "images", "list", "aws_machines", "placement_disk",
-                         "rebuilds", "review", "settings", "studio"))
+OWNER_PAGES = frozenset(("accounts", "alerts", "aws", "builds", "disks", "images", "jack_panel", "list", "aws_machines",
+                         "placement_disk", "rebuilds", "review", "settings", "studio"))
 TITLE_ELEMENT = re.compile(rb"<h1(?=[\s>])[^>]*>.*?</h1>", re.DOTALL)
 STATUS_ELEMENT = re.compile(rb'\s*<p class="page-status"(?=[\s>])[^>]*>.*?</p>', re.DOTALL)
 PAGE_TOP = '<div class="page-top">'
@@ -81,6 +140,26 @@ class OwnerNewItem(StrEnum):
 @dataclass(frozen=True)
 class NoShownOwner:
     """There is no staff name to show in the page heading."""
+
+
+def console_owner(members: staff.StaffSnapshot, identity: staff.StaffId) -> staff.OwnerResolution:
+    """Resolve test ownership and keep the existing route for live rows."""
+    from scripts.production.development_roles import is_test_kind
+
+    row = members.by_id(identity)
+    if row is not None and not is_test_kind(row.kind):
+        return staff.LegacyOwner(row)
+    return staff.resolve_owner(members, identity)
+
+
+def owner_row(members: staff.StaffSnapshot, identity: staff.StaffId) -> staff.StaffRow | None:
+    """Find the staff row for a console label or document."""
+    owner = console_owner(members, identity)
+    if isinstance(owner, (staff.StaffOwner, staff.LegacyOwner)):
+        return owner.row
+    if isinstance(owner, (staff.OwnerFenced, staff.OwnerStopped)):
+        return owner.owner.row
+    return members.by_id(identity)
 
 
 RESERVED_PAGE_ACTIONS = frozenset(("new-item", "owner"))
@@ -102,6 +181,7 @@ def owner_control(page: str, owner: staff.StaffRow | NoShownOwner, members: staf
 
     name = ""
     if isinstance(owner, staff.StaffRow):
+        owner = owner_row(members, owner.id) or owner
         rendered = staff_names.StaffNames(members).html(owner.id, owner.name)
         name = f'<span class="page-owner-name">{rendered}</span>'
     button = ""
@@ -126,7 +206,7 @@ def with_owner(content: bytes, page: str, owner: staff.StaffRow | NoShownOwner, 
         return content
     control = owner_control(page, owner, members, recipient=recipient, actions=actions).encode()
     area = HEADING_ACTIONS.encode() + control + b'</div>'
-    heading = TITLE_ELEMENT.search(content, main.end())
+    heading = TITLE_ELEMENT.search(content, 0 if page == "jack_panel" else main.end())
     top = PAGE_TOP.encode()
     if heading is None:
         row = area + b'<div class="page-heading"></div>'
@@ -420,9 +500,24 @@ def item_type_symbols() -> str:
             + symbols + '</svg>')
 
 
+# Register the Console handler before the Review links appear.
+CONSOLE_LINK_SCRIPT = """<script>
+if (window.frameElement?.consoleLinkHandler) {
+ document.addEventListener('click', window.frameElement.consoleLinkHandler);
+}
+</script>"""
+
+
+def warning_box(words: str) -> str:
+    """The one warning box at the top of a console page; empty when there is no warning."""
+    if not words:
+        return ''
+    return f'<div class="page-warning" role="alert" data-page-warning><b>Warning</b><span>{html.escape(words)}</span></div>'
+
+
 def title(text: str, page: str, version: str = "", *, status_companion: str = "",
-          frozen_controls: str = "", status_options: Mapping[str, object] | None = None) -> str:
-    """Build the title, refresh status, and optional frozen controls."""
+          frozen_controls: str = "", status_options: Mapping[str, object] | None = None, warning: str = "") -> str:
+    """Build the warning box, the title, refresh status, and optional frozen controls."""
     options = dict(status_options) if status_options is not None else {}
     if status_options is None:
         settings = conf.read_or_repository("console")
@@ -439,7 +534,7 @@ def title(text: str, page: str, version: str = "", *, status_companion: str = ""
                         ('Failed', 'triangle-alert'), ('Paused', 'circle-pause')))
     heading = f'<h1 class="page-title">{html.escape(text)}</h1>'
     controls = f'<div data-page-top-controls>{frozen_controls}</div>' if frozen_controls else ''
-    return (PAGE_TOP + heading
+    return ((CONSOLE_LINK_SCRIPT if page == "review" else '') + warning_box(warning) + PAGE_TOP + heading
             + '<p class="page-status" data-page-status data-state="Reading" role="status" aria-live="off" '
             + f'data-status-options="{html.escape(json.dumps(options), quote=True)}" '
             + (f'data-script-version="{version}" ' if version else '') + 'data-page-facts>'
@@ -498,6 +593,34 @@ SAVE_TIMEOUT_SCRIPT = r'''function saveTimeoutWords(error,seconds=pageRequestSec
  return error?.name==='TimeoutError' ? 'No answer in '+seconds+' s. The save can still finish.' : '';
 }
 '''
+# The HTML parser discards an incomplete marker start tag.
+STUDIO_DETAIL_END = '<meta data-studio-detail-complete="">'
+_DETAIL_END = STUDIO_DETAIL_END.encode()
+_DETAIL_BODY_START = b'<body>'
+_DETAIL_SUFFIX = _DETAIL_BODY_START + _DETAIL_END
+DETAIL_END_SCRIPT = ('\nconst studioDetailEnd=' + json.dumps(STUDIO_DETAIL_END)
+                     + ';\nconst studioDetailSuffix=' + json.dumps(_DETAIL_SUFFIX.decode()) + r''';
+function hasDetailEnd(text){return text.endsWith(studioDetailEnd);}
+async function readCompleteDetail(response,unavailable){
+ const text=await response.text();
+ if(!hasDetailEnd(text)) throw new Error(unavailable);
+ const suffix=text.endsWith(studioDetailSuffix) ? studioDetailSuffix : studioDetailEnd;
+ return text.slice(0,-suffix.length);
+}
+''')
+
+
+def complete_detail(content: bytes) -> bytes:
+    """Mark the end of a complete HTML response."""
+    if content.endswith(_DETAIL_SUFFIX):
+        return content
+    trimmed = content.rstrip(b' \t\r\n\f')
+    if trimmed.endswith(_DETAIL_END):
+        content = trimmed[:-len(_DETAIL_END)].removesuffix(_DETAIL_BODY_START) + content[len(trimmed):]
+    # A body start keeps the marker in the body of a title-only page.
+    return content + _DETAIL_SUFFIX
+
+
 TYPING_QUIET_SCRIPT = r'''function pageTypingPause(seconds){
  const quietTime=seconds*1000;
  const textField=field=>field?.isContentEditable ||
@@ -725,10 +848,10 @@ function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
 }
 '''
 
-CODE_FENCE_CLOSE = r"[ \t]*```[ \t]*\r?$"
+CODE_FENCE_CLOSE = r"[ \t]*(?P=fence)[ \t]*\r?$"
 CODE_BLOCK = re.compile(
-    rf"(?m)^[ \t]*```[^`\n]*\n((?:(?!{CODE_FENCE_CLOSE})[^\n]*\n)*){CODE_FENCE_CLOSE}"
-    + r"|^[ \t]*`([^`\n]+)`[ \t]*\r?$"
+    rf"(?m)^[ \t]*(?:(?P<fence>`{{3,}}+)[^`\n]*\n(?:(?!{CODE_FENCE_CLOSE})[^\n]*+\n)*+{CODE_FENCE_CLOSE}"
+    + r"|`([^`\n]+)`[ \t]*\r?$)"
 )
 
 
@@ -746,17 +869,25 @@ def code_block_run(text: str) -> tuple[re.Match[str], ...]:
 
 def code_block_html(block: re.Match[str]) -> str:
     """Build a code block with the shared copy button."""
-    text = block[1]
-    if text is None:
-        return copy_code_block(block[2])
-    text = text[:-2] if text.endswith("\r\n") else text.removesuffix("\n")
-    return copy_code_block(text)
+    if (inline := block[2]) is not None:
+        return copy_code_block(inline)
+    _, _, after_opening = block[0].partition("\n")
+    body, _, _ = after_opening.rpartition("\n")
+    return copy_code_block(body.removesuffix("\r"))
 
 
 def copy_code_block(text: str) -> str:
     """Show plain text with the shared copy button."""
     return ('<div class="code-block"><pre><code>' + html.escape(text)
             + '</code></pre>' + COPY_BUTTON + '</div>')
+
+
+def refused_command_detail(command: str, *, tool: str = "", reason: str = "") -> str:
+    """Keep a refused command, its tool and the permission check reason in one closed detail."""
+    label = f'<div class="refusal-tool">{html.escape(tool)}</div>' if tool else ''
+    words = f'<p class="refusal-reason">{reason}</p>' if reason else ''
+    return ('<details class="refusal-command"><summary>Refused command</summary><div class="refusal-code">'
+            + words + label + copy_code_block(command) + '</div></details>')
 
 
 def render_code_blocks(text: str, render_text: Callable[[str], str]) -> str:
@@ -802,6 +933,10 @@ STYLE = (BUTTON_STATES
 .page-status{display:flex;align-items:center;flex-wrap:wrap;gap:6px 0;font:14px/1.5 system-ui,sans-serif;
 color:var(--ink-2);margin:0 0 20px;min-height:21px;background:var(--bg,Canvas)}
 .action-failure{color:var(--error);white-space:pre-line;overflow-wrap:anywhere}
+.page-warning{display:flex;align-items:baseline;gap:12px;margin:0 0 16px;padding:12px 16px;border-radius:10px;
+font:15px/1.45 system-ui,sans-serif;color:var(--ink,CanvasText);
+border:1px solid color-mix(in srgb,var(--warning) 45%,var(--line));background:color-mix(in srgb,var(--warning) 8%,var(--card))}
+.page-warning b{color:var(--warning);font-size:12px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;white-space:nowrap}
 [data-send-held],[data-record-motion]:has([data-send-held]){display:none!important}
 .page-status>[hidden],.page-status [hidden]{display:none!important}
 .page-status>span:not(.page-status-announcement){white-space:nowrap;display:inline-flex;align-items:center;gap:6px}
@@ -929,7 +1064,7 @@ def console_dialog(dialog_id: str, title_id: str, title: str, body: str, *,
 CONSOLE_DIALOG_STYLE = '''
 [data-console-dialog] {
  position: fixed; inset: 0; box-sizing: border-box; margin: auto; padding: 0;
- width: min(560px, calc(100vw - 32px)); max-width: none;
+ width: min(var(--console-dialog-width-limit, 560px), calc(100vw - 32px)); max-width: none;
  max-height: calc(100dvh - 2 * max(16px, var(--page-window-top, 16px)));
  color: var(--ink, #f0efec); background: var(--card, #1a1a19); border: 1px solid var(--line, #34332f);
  border-radius: 12px; box-shadow: 0 20px 60px #0006; overflow: hidden;
@@ -999,6 +1134,92 @@ function bindConsoleDialog(dialog,close){
 CONSOLE_DIALOG_ASSETS = f'<style>{CONSOLE_DIALOG_STYLE}</style><script>{CONSOLE_DIALOG_SCRIPT}</script>'
 
 
+# A page outside the Studio shows one List item in the Studio's own item overlay (List 2626).
+# The frame holds the Studio page in its item-only mode, so the item has the Studio code and style.
+STUDIO_CARD_HOST = ('<style>iframe[data-studio-card-host]{position:fixed;inset:0;width:100%;height:100%;'
+                    + 'border:0;background:transparent;z-index:2147483647}'
+                    + 'iframe[data-studio-card-host]:not([data-open]){visibility:hidden;pointer-events:none}</style>'
+                    + '<script>' + r'''
+// prepare() loads the Studio once, so a later open() shows the item at once. release() removes the frame.
+var studioCard=studioCard ?? (()=>{
+ let frame=null,returnFocus=null,pending=null;
+ const ready=()=>frame?.contentWindow?.studioCardOnly;
+ const show=()=>{
+  if(!pending || !ready()) return;
+  frame.toggleAttribute('data-open',true);
+  frame.focus();
+  ready().open(pending);
+  pending=null;
+ };
+ function prepare(){
+  if(frame) return;
+  frame=document.createElement('iframe');
+  frame.setAttribute('data-studio-card-host','');
+  frame.title='List item';
+  frame.addEventListener('studio-card-ready',show);
+  frame.addEventListener('studio-card-closed',()=>{
+   frame.removeAttribute('data-open');
+   const target=returnFocus;returnFocus=null;
+   target?.focus({preventScroll:true});
+  });
+  frame.src=''' + json.dumps(STUDIO_PAGE_PATH) + r''';
+  document.body.append(frame);
+ }
+ // key is the List key "<keeper>/L<number>"; focus returns to returnTo when the item closes.
+ function open(key,returnTo){
+  prepare();
+  returnFocus=returnTo ?? document.activeElement;
+  pending=key;
+  show();
+ }
+ function release(){
+  frame?.remove();
+  frame=null;pending=null;returnFocus=null;
+ }
+ return {prepare,open,release};
+})();
+''' + '</script>')
+
+
+LIST_ITEM_DIALOG = (
+    CONSOLE_LINK_SCRIPT + '<style>#review-bug-dialog{width:min(1060px,calc(100vw - 32px))}'
+    + '#review-bug-dialog .review-bug-content{display:flex;padding:0}'
+    + '#review-bug-dialog iframe{width:100%;height:72dvh;border:0}</style>'
+    + console_dialog('review-bug-dialog', 'review-bug-title', 'List item',
+                     '<iframe title="List item"></iframe>', body_class='review-bug-content'))
+
+LIST_ITEM_DIALOG_SCRIPT = r'''
+const bugDialog=document.getElementById('review-bug-dialog'),bugFrame=bugDialog.querySelector('iframe');
+let bugOrigin;
+bindConsoleDialog(bugDialog,()=>bugDialog.close());
+bugDialog.addEventListener('close',()=>{
+ bugFrame.removeAttribute('src');
+ const {link,key}=bugOrigin ?? {};
+ let target=link;
+ if(key && !link.isConnected){
+  const card=document.querySelector('[data-list-item-focus="'+CSS.escape(key)+'"]');
+  const selector='a[data-review-item-link][href="'+CSS.escape(link.getAttribute('href'))+'"]';
+  target=card?.querySelector(selector) ?? card;
+ }
+ target?.focus({preventScroll:true});
+ bugOrigin=null;
+});
+bugFrame.addEventListener('load',()=>bugFrame.contentDocument?.addEventListener('keydown',event=>{
+ if(event.key==='Escape' && !event.defaultPrevented && !event.isComposing &&
+  !bugFrame.contentDocument.querySelector('dialog[open]')) bugDialog.close();
+}));
+document.addEventListener('click',event=>{
+ const link=event.target.closest('a[data-review-item-link], #review-draft-list a[data-review-bug-link]');
+ if(!link || event.defaultPrevented || event.button!==0 || event.metaKey || event.ctrlKey ||
+  event.shiftKey || event.altKey) return;
+ event.preventDefault();
+ bugOrigin={link,key:link.closest('[data-list-item-focus]')?.dataset.listItemFocus};
+ bugFrame.src=link.href;
+ bugDialog.showModal();
+});
+'''
+
+
 def review_action_groups(closing_buttons: str, returning_buttons: str, later_controls: str = "", *,
                          returning_heading_html: str = "") -> str:
     """Render the Review action groups that have controls."""
@@ -1020,14 +1241,15 @@ def action_select(name: str, label: str, options: str) -> str:
             + f'<select name="{html.escape(name, quote=True)}">{options}</select></label>')
 
 
-COPY_BUTTON = '''<button type="button" data-copy-code aria-label="Copy code" title="Copy">
+COPY_ICONS = '''
 <svg data-copy-icon width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
 stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
 <rect width="14" height="14" x="8" y="8" rx="2" ry="2"/>
 <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
 <svg data-copied-icon hidden width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
 stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-<path d="M20 6 9 17l-5-5"/></svg></button>'''
+<path d="M20 6 9 17l-5-5"/></svg>'''
+COPY_BUTTON = '<button type="button" data-copy-code aria-label="Copy code" title="Copy">' + COPY_ICONS + '</button>'
 
 COPY_STYLE = '''
 .code-block{position:relative;margin:16px 0}
@@ -1043,8 +1265,12 @@ background:transparent;color:inherit;opacity:.55;cursor:pointer;user-select:none
 COPY_SCRIPT = r'''(() => {
 const resultMs=2000, states=new WeakMap();
 function show(button,copied,failed=false){
- button.setAttribute('aria-label',failed ? 'Copy failed' : 'Copy code');
- button.title=failed ? 'Copy failed' : 'Copy';
+ const label=button.querySelector('[data-copy-label]');
+ if(label) label.textContent=failed ? 'Copy failed' : copied ? 'Copied' : 'Copy';
+ else{
+  button.setAttribute('aria-label',failed ? 'Copy failed' : 'Copy code');
+  button.title=failed ? 'Copy failed' : 'Copy';
+ }
  button.querySelector('[data-copy-icon]').toggleAttribute('hidden',copied);
  button.querySelector('[data-copied-icon]').toggleAttribute('hidden',!copied);
 }
@@ -1064,16 +1290,17 @@ function copyText(text){
  }
 }
 document.addEventListener('click',async event=>{
- const button=event.target instanceof Element ? event.target.closest('[data-copy-code]') : null;
+ const button=event.target instanceof Element ? event.target.closest('[data-copy-code],[data-copy-text]') : null;
  if(!button) return;
- const code=button.closest('.code-block')?.querySelector('pre code');
- if(!code) return;
+ const source=button.hasAttribute('data-copy-text') ? document.getElementById(button.dataset.copyText)
+  : button.closest('.code-block')?.querySelector('pre code');
+ if(!source) return;
  const state=states.get(button) || {timer:0,request:0};states.set(button,state);
  clearTimeout(state.timer);const request=++state.request;
  let copied=false;
  try{
-  if(navigator.clipboard?.writeText) await navigator.clipboard.writeText(code.textContent);
-  else copyText(code.textContent);
+  if(navigator.clipboard?.writeText) await navigator.clipboard.writeText(source.textContent);
+  else copyText(source.textContent);
   copied=true;
  }catch{}
  if(request!==state.request) return;
@@ -1084,7 +1311,8 @@ document.addEventListener('click',async event=>{
 # A plain click on a data-image-zoom link opens its image in a panel over the page (item 707).
 # The panel spans the area of the image, such as the item with its log, so more of the image shows.
 # It starts at Fit. The + and - tools and keys, or a click on the image, step it from Fit up to 4x.
-# A click keeps the point under the pointer in place. The panel scrolls a large image.
+# A click keeps the point under the pointer in place. A click at 4x returns to Fit.
+# A mouse drags an image larger than the panel, with a hand cursor; touch and trackpads scroll it.
 # Escape, the close tool or a click outside the panel closes it and returns focus to the link.
 # A click with a modifier key, or any other button, keeps the browser's link action.
 # In a data-image-zoom-group, the left and right arrow keys and the arrow buttons show the previous
@@ -1124,14 +1352,17 @@ pointer-events:none;visibility:hidden}
 border-bottom-width:2px;border-radius:4px;background:#fff;font:700 16px/18px system-ui,sans-serif;text-align:center}
 [data-image-zoom-frame]{flex:1 1 auto;min-height:0;overflow:auto;overscroll-behavior:contain;background:var(--bg,#121211)}
 [data-image-zoom-dialog] img{display:block;width:auto;height:auto;max-width:100%;margin:0 auto;
-border:0;border-radius:0;cursor:zoom-in}
-[data-image-zoom-dialog][data-image-zoom-most] img{cursor:default}
+border:0;border-radius:0;cursor:zoom-in;user-select:none}
+[data-image-zoom-dialog][data-image-zoom-most] img{cursor:zoom-out}
+[data-image-zoom-dialog][data-image-zoom-moves] img{cursor:grab}
+[data-image-zoom-dialog][data-image-zoom-moving] img{cursor:grabbing}
 '''
 
 ZOOM_SCRIPT = DIALOG_ROOT_SCRIPT + r'''(() => {
 const make=(tag,name)=>{const part=document.createElement(tag);if(name) part.setAttribute(name,'');return part;};
 const dialog=make('dialog','data-image-zoom-dialog'), panel=make('div','data-image-zoom-panel');
 const tools=make('div','data-image-zoom-tools'), frame=make('div','data-image-zoom-frame'), image=make('img');
+image.draggable=false;
 const badge=make('div','data-image-zoom-badge'), level=make('span','data-image-zoom-level'), gap=make('span','data-image-zoom-gap');
 dialog.setAttribute('role','dialog');dialog.setAttribute('aria-modal','true');dialog.tabIndex=-1;
 badge.setAttribute('aria-live','polite');badge.hidden=true;level.setAttribute('aria-live','polite');
@@ -1187,6 +1418,7 @@ function layout(){
  level.textContent=at ? LEVELS[at]+'×' : 'Fit';
  smaller.disabled=at===0;larger.disabled=at===LEVELS.length-1;
  dialog.toggleAttribute('data-image-zoom-most',at===LEVELS.length-1);
+ dialog.toggleAttribute('data-image-zoom-moves',frame.scrollWidth>frame.clientWidth || frame.scrollHeight>frame.clientHeight);
 }
 // The point under the pointer, or the middle of the panel, stays in place as the image grows or shrinks.
 function zoomTo(next,x,y){
@@ -1255,7 +1487,33 @@ for(const {step,button} of steps) button.addEventListener('click',()=>{move(step
 smaller.addEventListener('click',()=>{zoomTo(at-1);keepKeys(smaller);});
 larger.addEventListener('click',()=>{zoomTo(at+1);keepKeys(larger);});
 closer.addEventListener('click',close);
-image.addEventListener('click',event=>zoomTo(at+1,event.clientX,event.clientY));
+// A mouse press that moves 4px or more is a drag, never a click. It moves an image larger than the panel.
+let drag=null, dragged=false;
+image.addEventListener('pointerdown',event=>{
+ if(drag) return;
+ dragged=false;
+ if(event.pointerType!=='mouse' || event.button!==0) return;
+ drag={id:event.pointerId,x:event.clientX,y:event.clientY,left:frame.scrollLeft,top:frame.scrollTop};
+ image.setPointerCapture(event.pointerId);
+});
+image.addEventListener('pointermove',event=>{
+ if(drag?.id!==event.pointerId) return;
+ const across=event.clientX-drag.x, down=event.clientY-drag.y;
+ if(!dragged && Math.hypot(across,down)<4) return;
+ dragged=true;
+ if(!dialog.hasAttribute('data-image-zoom-moves')) return;
+ dialog.toggleAttribute('data-image-zoom-moving',true);
+ frame.scrollLeft=drag.left-across;frame.scrollTop=drag.top-down;
+});
+const stopDrag=event=>{
+ if(drag?.id!==event.pointerId) return;
+ drag=null;dialog.removeAttribute('data-image-zoom-moving');
+};
+for(const name of ['pointerup','pointercancel','lostpointercapture']) image.addEventListener(name,stopDrag);
+image.addEventListener('click',event=>{
+ if(dragged){dragged=false;return;}
+ zoomTo(at===LEVELS.length-1 ? 0 : at+1,event.clientX,event.clientY);
+});
 document.addEventListener('click',event=>{
  if(dialog.open && event.target===dialog){close();return;}
  if(event.defaultPrevented || event.button!==0 || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return;
@@ -1496,11 +1754,11 @@ function showFiledReceipt(toast,text,message,remove){
  text.textContent=message;toast.hidden=false;
  fadeSendToast(toast,3000).finished.then(remove,remove);
 }
-async function showImmediateReceipt(request,response,filedReceipt){
- if(!filedReceipt || !response.ok || request.closed) return;
+async function showImmediateReceipt(response,filedReceipt,isCurrent){
+ if(!filedReceipt || !response.ok || !isCurrent()) return;
  const result=await response.clone().json().catch(()=>null);
  const message=filedReceiptText(response,result,filedReceipt);
- if(!message || request.closed) return;
+ if(!message || !isCurrent()) return;
  const {toast,text}=createSendToast();
  showFiledReceipt(toast,text,message,()=>toast.remove());
 }
@@ -1639,7 +1897,7 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
  const holdStatus=first.headers.get('X-Send-Hold');
  if(holdStatus!=='held'){
   if(first.status<500 || holdStatus==='refused') request.finish();
-  if(filedReceipt) await showImmediateReceipt(request,first,filedReceipt);
+  if(filedReceipt) await showImmediateReceipt(first,filedReceipt,()=>!request.closed);
   return first;
  }
  const {hold,seconds}=await first.json();
@@ -1673,7 +1931,7 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
  }
  if(undo===true){request.finish();throw new SendUndone();}
  const result=await readHeldResult(hold,request,undo,resumable,{requestTimeoutSeconds,undoExpired,onPending});
- if(filedReceipt && !undo) await showImmediateReceipt(request,result,filedReceipt);
+ if(filedReceipt && !undo) await showImmediateReceipt(result,filedReceipt,()=>!request.closed);
  return result;
 }
 async function readHeldResult(hold,request,undo,resumable,
@@ -1726,6 +1984,7 @@ async function readHeldResult(hold,request,undo,resumable,
  }
 }
 heldFetch.newId=newHoldId;
+heldFetch.showReceipt=showImmediateReceipt;
 heldFetch.resume=(id,limits)=>{
  const request=heldRequests.get(id);
  return readHeldResult(request?.hold ?? id,request,false,true,limits);

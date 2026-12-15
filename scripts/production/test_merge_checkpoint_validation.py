@@ -71,6 +71,19 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         self.assertIn("beta", result.process.stdout)
         self.assertIn("shared.txt", result.process.stdout)
     def test_changed_example_gets_its_own_verify_call(self) -> None:
+        self.executable(self.bin / "cargo", '''#!/usr/bin/env python3
+import json
+from pathlib import Path
+import sys
+
+if sys.argv[1:] != ["metadata", "--no-deps", "--format-version", "1"]:
+    sys.exit(99)
+folder = Path.cwd()
+print(json.dumps({"packages": [{
+    "manifest_path": str(folder / "Cargo.toml"),
+    "targets": [{"name": "demo", "kind": ["example"], "src_path": str(folder / "examples/demo.rs")}],
+}]}))
+''')
         self.write(self.unit, "crates/alpha/Cargo.toml", '[package]\nname = "alpha"\nversion = "0.1.0"\n')
         self.write(self.unit, "crates/alpha/examples/demo.rs", "fn main() {}\n")
         _ = self.git("add", "crates/alpha", cwd=self.unit)
@@ -180,8 +193,9 @@ with (state / "validation-locks").open("a") as output:
         self.assertEqual(result.process.returncode, 1)
         self.assert_stopped_before_merge(result, "held", "checkpoint(alpha): grid fades: no Change-Review line")
         self.assertIn(sha[:change_review.SHORT], result.process.stdout)
-        self.assertIn("a plain commit, not a merge: a merge may carry only `Change-Review: none` lines", result.process.stdout)
-        self.assertIn(change_review.COVERS, result.process.stdout)
+        self.assertIn("change review: held — commits without a Change-Review line:", result.process.stdout)
+        self.assertIn("Make a plain commit with Change-Review lines that describe the change.", result.process.stdout)
+        self.assertIn(f"Add a `{change_review.COVERS}: <hash>` line for each listed commit.", result.process.stdout)
     def test_a_visible_checkpoint_without_an_image_is_held_before_merge(self) -> None:
         line = "Change-Review: The grid fades | Open Hana | The grid appears"
         with mock.patch.dict(self.env, {"GIT_COMMITTER_DATE": "2026-11-16T00:00:00-05:00",
@@ -222,23 +236,32 @@ with (state / "validation-locks").open("a") as output:
             assert isinstance(member.parent, staff.ReportsTo)
             production = member.parent.id
         self.assertRegex(review.read_text(encoding="utf-8").splitlines()[-1],
-                         rf"^\| C8 \| The grid fades gently \| \d{{4}}-\d\d-\d\d \d\d:\d\d · {merged} \| not yet \| Run `hana` in a natedev terminal\. You see: The grid lines fade out farther away \| {production} \| {producer} \| 012345abcdef \|  \|$")
+                         rf"^\| C8 \| The grid fades gently \| \d{{4}}-\d\d-\d\d \d\d:\d\d · {merged} \| not yet \| Run `hana` in a natedev terminal\. You see: The grid lines fade out farther away \| {production} \| {producer} \| 012345abcdef \| L1 \|$")
         self.assertIn("change review: ok — 1 row(s) added", result.process.stdout)
         self.assertNotIn("change review: drift", result.process.stdout)
         self.assertEqual(self.git("status", "--porcelain"), "")
     def test_a_production_without_a_list_writes_no_rows(self) -> None:
-        for message, count in (("checkpoint(alpha): grid fades\n\nChange-Review: none — the merge script", 1),
-                               ("Show waiting and starting session states", 0),
-                               ("Show waiting and starting session states\n\n"
-                                + "Change-Review: Sessions show waiting | Read the session list | The state reads waiting | image 012345abcdef", 1)):
+        self.production_doc(with_change_review=False)
+        for message in ("checkpoint(alpha): grid fades\n\nChange-Review: none — the merge script",
+                        "Show waiting and starting session states\n\n"
+                        + "Change-Review: Sessions show waiting | Read the session list | The state reads waiting | image 012345abcdef"):
             with self.subTest(message=message):
                 sha = self.dated_checkpoint(message)
                 result = self.run_checkpoint(sha)
                 self.assertEqual(result.process.returncode, 0, result.process.stderr + result.process.stdout)
                 self.assertIn("change review: ok — the production doc has no Change review line; no rows written",
                               result.process.stdout)
-                self.assertIn(f"change review: ok — {count} unit commit(s) carry their Change-Review lines",
+                self.assertIn("change review: ok — 1 unit commit(s) carry their Change-Review lines",
                               result.process.stdout)
+
+    def test_a_production_without_a_list_holds_code_without_a_change_review_line(self) -> None:
+        message = "Show waiting and starting session states"
+        sha = self.dated_checkpoint(message)
+        result = self.run_checkpoint(sha)
+        self.assertEqual(result.process.returncode, 1, result.process.stdout + result.process.stderr)
+        self.assert_stopped_before_merge(result, "held", f"{sha[:8]} {message}: no Change-Review line")
+        self.assertNotIn("change review: ok", result.process.stdout)
+
     def test_absent_optional_fields_default_to_validate_push_without_promotion(self) -> None:
         self.push = ""
         self.production_doc()
@@ -255,7 +278,7 @@ with (state / "validation-locks").open("a") as output:
         subject = f"Merge alpha phase 2 ({sha[:7]}) into production"
         self.assertEqual(self.git("log", "-1", "--format=%B"),
                          subject + "\n\nDelivers one reusable checkpoint command.\n\n"
-                         + "Co-authored-by: Test <test@example.invalid>")
+                         + "Co-authored-by: Test <test@example.invalid>\n\nChange-Review-Item: L1")
     def test_missing_or_empty_delivers_is_refused_before_merge(self) -> None:
         sha = self.checkpoint()
         for delivers in (None, ""):
@@ -326,7 +349,8 @@ with (state / "refreshed-test-locks").open("a") as output:
             completion.unlink()
             refused = self.run_checkpoint(checkpoint)
             self.assertEqual(refused.process.returncode, 1, refused.process.stdout + refused.process.stderr)
-            self.assertIn("red: failed — Expected ']' at the end of a table declaration", refused.process.stdout)
+            self.assertRegex(refused.process.stdout, r"red: failed — [^\n]+/crates/main-proof/Cargo\.toml: "
+                                                     + r"Expected '\]' at the end of a table declaration")
             self.assertEqual(self.git("rev-parse", "HEAD"), before_refresh)
             self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), before_refresh)
             self.assertEqual(self.git("status", "--porcelain"), "")

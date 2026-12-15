@@ -1,7 +1,7 @@
 """Validate the tagged decoder with both Python union forms."""
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 import json
 from pathlib import Path
 import sys
@@ -21,9 +21,10 @@ from scripts.build_queue.queue_fixture import fixture_reservation, head_reading
 from scripts.lint import memory_admit
 from scripts.lint.memory_test_support import admission_policy_fixture
 from scripts.build_hold.owning_session import NoOwningSession
+from scripts.build_hold.build_hold_test_support import fixture_hold_words
 from scripts.mac_test.claim_state import RepositoryScope, WholeMacScope
 from scripts.build_queue.scope_activity import LiveBuildRun, NotServiceSlice, RunningServiceJob, WaitingServiceJob, UnmatchedServiceJob
-from scripts.production import staff
+from scripts.production import hold_words, staff
 from scripts.production.staff import StaffId
 
 
@@ -170,6 +171,29 @@ class SnapshotCodecTests(unittest.TestCase):
             retained = replace(held, identity=recovered)
             expected = replace(slot, slot=retained) if isinstance(slot, records.ContinuationSlot) else retained
             self.assertEqual(parsed, replace(inputs, slots=(expected,)))
+
+    def test_slot_lifetimes_preserve_the_legacy_record(self) -> None:
+        for planned in (False, True):
+            with self.subTest(planned=planned):
+                saved: dict[str, object] = {"kind": "BetweenStepsSlot",
+                    "run": codec.snapshot_value(LiveBuildRun(42, "start", 90)),
+                    "reservation": "finished", "bytes": GIB, "expires_at": 100.0,
+                    "identity": {"kind": "HoldPredatesStepFacts"}}
+                if planned:
+                    saved["plan"] = {"kind": "StepPlan", "number": 1, "count": 2}
+                held = wire.parse_record(json.dumps(saved), records.BetweenStepsSlot)
+                self.assertNotIn("expires_at", [member.name for member in fields(held)])
+                expected = records.PlannedHold(100.0, records.StepPlan(1, 2)) if planned else records.TimedHold(100.0)
+                self.assertEqual(held.lifetime, expected)
+                encoded = codec.snapshot_value(held)
+                self.assertEqual(encoded, saved)
+                with pinned_snapshot_reader("7bcad06250") as (parse, _, _):
+                    older_schema = cast(type, getattr(sys.modules["_pinned_admission_records"], "BetweenStepsSlot"))
+                    older = parse(encoded, older_schema)
+                    self.assertEqual(cast(float, getattr(older, "expires_at")), 100.0)
+                self.assertTrue(memory_admit.slot_in_force(held, 99))
+                self.assertEqual(memory_admit.slot_in_force(held, 100), planned)
+                self.assertTrue(memory_admit.slot_in_force(records.ContinuationSlot(held, "successor"), 101))
 
     def test_older_hold_snapshot_recovers_the_caller_from_its_reservation(self) -> None:
         inputs = head_reading().explanation.decided_from
@@ -475,11 +499,23 @@ class SnapshotCodecTests(unittest.TestCase):
 
     def test_a_saved_hold_record_of_the_old_kind_reads_as_a_home_hold(self) -> None:
         saved: dict[str, object] = {"kind": "NatedevHeld", "holder": "fps", "purpose": "Phase 3 timing"}
-        self.assertEqual(codec.parse_snapshot_value(saved, records.WaitReason), records.HomeHeld("fps", "Phase 3 timing"))
-        self.assertEqual(codec.parse_snapshot_value({**saved, "kind": "HomeHeld"}, records.HomeHeld),
-                         records.HomeHeld("fps", "Phase 3 timing"))
+        legacy = records.HomeHeld("fps", "Phase 3 timing", words=hold_words.WordsNotRecorded())
+        words = fixture_hold_words()
+        for payload, schema, expected in (
+            (saved, records.WaitReason, legacy),
+            ({**saved, "kind": "HomeHeld"}, records.HomeHeld, legacy),
+            ({**saved, "kind": "HomeHeld", "words": hold_words.words_record(words)}, records.HomeHeld,
+             replace(legacy, words=words)),
+        ):
+            with self.subTest(payload=payload):
+                self.assertEqual(codec.parse_snapshot_value(payload, schema), expected)
         with self.assertRaises(ValueError):
             _ = codec.parse_snapshot_value({**saved, "kind": "NatedevHeld"}, records.BehindHead)
+
+    def test_a_saved_mac_queue_route_reads_as_a_macos_route(self) -> None:
+        # A nightly Mac run that waits across the List 2602 reload saved this route; it must still read.
+        saved: dict[str, object] = {"kind": "MacQueueRoute", "target": "mac"}
+        self.assertEqual(codec.parse_snapshot_value(saved, target_config.StepRoute), target_config.MAC_ONLY)
 
     def test_gpu_capacity_wait_keeps_its_shape_in_a_field_with_no_wait_behind_the_head(self) -> None:
         waiting = wait_reply(records.NeedsMemory()).snapshot
@@ -491,7 +527,7 @@ class SnapshotCodecTests(unittest.TestCase):
         reply = replace(wait_reply(status), snapshot=snapshot)
         line = wire.encode_reply(reply)
         written = cast(dict[str, object], cast(dict[str, object], codec.snapshot_value(snapshot))["decision"])
-        self.assertEqual(written["gpu"], {"kind": "GpuSlotWait", "used": 1, "slots": 1})
+        self.assertEqual(written["gpu"], {"kind": "GpuSlotWait", "used": 1, "slots": 1, "holders": []})
         self.assertNotIn("gpu" + codec.GPU_SLOT_SUFFIX, written)
         self.assertEqual(wire.parse_reply(line), reply)
         for revision in OLDER_CLIENTS:
@@ -500,6 +536,12 @@ class SnapshotCodecTests(unittest.TestCase):
                 older_snapshot = cast(object, getattr(parsed, "snapshot"))
                 gpu = cast(object, getattr(cast(object, getattr(older_snapshot, "decision")), "gpu", None))
                 self.assertEqual(type(gpu).__name__, "NoneType" if revision == "7fdfd9a6a" else "GpuSlotWait")
+
+    def test_repository_run_limits_write_the_integer_map(self) -> None:
+        limits = records.RepositoryRunLimits({"natedev.capped": 2, "natedev.closed": 0}, configured=True)
+        written = cast(dict[str, object], codec.snapshot_value(limits))
+        self.assertEqual(written["by_machine_and_repository"], {"natedev.capped": 2, "natedev.closed": 0})
+        self.assertEqual(codec.parse_snapshot_value(written, records.RepositoryRunLimits), limits)
 
     def test_each_older_service_reads_a_command_kind_request_and_the_new_service_reads_each_older_request(self) -> None:
         destination = placement.PlacementDestination("ssh", "mac", "fixture-mac", RepositoryScope("hana"))
@@ -520,6 +562,24 @@ class SnapshotCodecTests(unittest.TestCase):
                     self.assertNotIn("command_kind", older_line)
                     self.assertEqual(wire.parse_request(older_line),
                                      replace(request, constraints=replace(constraints, command_kind=placement.CommandKindNotSent())))
+
+    def test_older_service_accepts_step_plans_and_older_clients_use_the_timed_hold(self) -> None:
+        with AdmissionFixture() as fixture:
+            local = fixture.request(run=fixture.run_owner())
+            owner = placement.SubmittingOwner("natedev", local.owner.pid, local.owner.start_time)
+            destination = placement.PlacementDestination("ssh", "mac", "fixture-mac", RepositoryScope("hana"))
+            constraints = placement.PlacementConstraints(execution_identity.SourceKeyKnown("source-a"),
+                local.argv, local.cwd, "hana", NoOwningSession(), (placement.PlacementCandidate(destination),))
+            placed = wire.PlacementRequest(local.episode, owner, local.since, local.profile, constraints, run=local.run)
+            with pinned_snapshot_reader("7bcad06250"):
+                older_wire = sys.modules["_pinned_admission_wire"]
+                parse = cast(Callable[[str], object], getattr(older_wire, "parse_request"))
+                encode = cast(Callable[[object], str], getattr(older_wire, "encode_request"))
+                for request in (local, placed):
+                    planned = replace(request, plan=records.StepPlan(1, 2))
+                    line = wire.encode_request(planned)
+                    self.assertEqual(wire.parse_request(line), planned)
+                    self.assertEqual(wire.parse_request(encode(parse(line))), request)
 
     def test_acquisition_defaults_unused_variants_and_restores_strict_reads(self) -> None:
         for field in ("job_state", "service_job_state"):

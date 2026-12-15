@@ -26,6 +26,7 @@ import unittest
 
 from scripts.lint.memory_test_support import fake_memory_readings
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.direct.verify_machine_pin_test_support import machine_pin
 
 VERIFY = Path(__file__).with_name("verify.sh")
 SCRIPTS = VERIFY.parent.parent
@@ -147,8 +148,9 @@ class VerifyDocFixture(unittest.TestCase):
         tools.mkdir()
         self.executable(tools / "cargo", CARGO_STUB)
         self.executable(tools / "rustc", '#!/bin/sh\nprintf "rustc fixture\\n"\n')
-        _ = (self.root / "build_targets.conf").write_text(
+        _ = write_config_fixture(self.root / "build_targets.conf",
             "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
+            + "lanes.natedev.workspace=99\n"
             + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
         for name in ("ssh", "rsync", "scp", "gh", "systemd-run"):
             self.executable(tools / name, "#!/bin/sh\nexit 99\n")
@@ -226,8 +228,9 @@ class VerifyDocFixture(unittest.TestCase):
                               capture_output=True, text=True, check=True, timeout=TEST_HANG_GUARD_SECS).stdout.strip()
 
     def verify(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+        arguments, pin = machine_pin(arguments)
         return subprocess.run(["bash", str(VERIFY), "doc", *arguments], cwd=self.repo,
-                              env=self.environment, capture_output=True, text=True, check=False,
+                              env={**self.environment, **pin}, capture_output=True, text=True, check=False,
                               timeout=TEST_HANG_GUARD_SECS)
 
     def pass_records(self) -> list[Path]:
@@ -242,10 +245,11 @@ class VerifyDocFixture(unittest.TestCase):
         holders.mkdir()
         _ = (holders / "other").write_text("private hold")
         settings = self.root / "mac.conf"
-        _ = write_config_fixture(settings, f"offload=on\nlinux_only.{self.repo.name}=\n", template="mac_test")
-        _ = (self.root / "build_targets.conf").write_text(
+        _ = write_config_fixture(settings, f"linux_only.{self.repo.name}=\n", template="mac_test")
+        _ = write_config_fixture(self.root / "build_targets.conf",
             "targets=natedev,mac\nkind.natedev=local\nplatform.natedev=linux\n"
-            + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac.conf\n" + UNREACHABLE_WAIT_FIXTURE)
+            + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac.conf\nlanes.mac.workspace=1\n"
+            + UNREACHABLE_WAIT_FIXTURE)
         self.environment["MAC_TEST_CONFIG"] = str(settings)
         self.environment["CONF_DIR"] = str(Path(settings).parent)
         self.environment["MAC_IDLE_STATE_DIR"] = str(self.root / "mac-idle")

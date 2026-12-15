@@ -27,7 +27,7 @@ from scripts.production import showrunners
 from scripts.production.staff_test_support import fixture_member, recorded_showrunner
 from scripts.whoami import account
 from scripts.whoami import agent_accounts
-from scripts.accounts import accounts, moves, refusals
+from scripts.accounts import accounts, moves, refusal_watch, refusals
 from scripts.accounts.home_test_support import scratch_accounts_config
 from scripts.accounts.move_test_support import FakeSessionMoves, MoveCall, write_claude_move_credentials
 from scripts.agents import stop_resume
@@ -35,6 +35,7 @@ from scripts.agents.test_restart import showrunner, top_level, unit
 from scripts.agents.test_support import ShutdownTestCase
 from scripts.agents.test_support import write_machine_config
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.lib.groups_file_test_support import checked_groups_file
 
 # Hang guard: natedev reached load 136 on 2026-10-29; scheduling delays are not failures.
 HANG_GUARD_SECONDS = 300
@@ -60,7 +61,8 @@ class AccountMoveTests(ShutdownTestCase):
             "NOTIFIER_SESSIONS_DIR": str(self.root / "registry"),
         })))
         del context
-        _ = self.enterContext(patch.object(agent_accounts, "user_zone", return_value=timezone.utc))
+        _ = checked_groups_file(accounts.groups_file())
+        _ = self.enterContext(patch.object(refusal_watch, "refusal_zone", return_value=timezone.utc))
         self.moves = FakeSessionMoves()
         _ = self.enterContext(patch.object(stop_resume, "move_sessions", side_effect=self.moves))
         (self.root / ".claude").mkdir()

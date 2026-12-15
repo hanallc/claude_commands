@@ -30,16 +30,16 @@ import unittest
 from unittest.mock import Mock, call, patch
 from uuid import uuid4
 
-from scripts.aws_target import cloud_gate
+from scripts.aws_target import cloud_gate, cloud_gate_run
 from scripts.build_hold.owning_session import OwningSession
-from scripts.build_queue import admission_client, admission_protocol as wire, admission_records, admission_wire, execution_identity, first_step, mac_run, placement, progress_profile, queue_place, remote_use
+from scripts.build_queue import admission_client, admission_protocol as wire, admission_records, admission_service, admission_wire, execution_identity, first_step, mac_run, placement, progress_profile, queue_place, remote_use
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNotRecorded, StepJob
 from scripts.build_queue.snapshot_codec import UNKNOWN_CALLER
 from scripts.build_targets import build_targets, mac_linux, target_config
 from scripts.build_targets.mac_linux import send_guest_execution
 from scripts.buildlog import machine_facts, machine_watch, sample as machine_sample, store, treekey
 from scripts.copies import copies
-from scripts.lib import atomic_file, build_folders, conf, process_group, process_start, scratch
+from scripts.lib import atomic_file, build_folders, conf, conf_fixture, process_group, process_start, scratch
 from scripts.lib import build_copies_test_support
 from scripts.lib.build_copies import CopyQueuePosition
 from scripts.lib.build_copies_test_support import (FixedRegistrationKillPoint, fixed_registration_snapshot,
@@ -128,6 +128,9 @@ if scenario == 'offline' or scenario == 'main-probe-failure' and probe and not i
     print('fixture SSH refused the connection', file=sys.stderr)
     sys.exit(255)
 environment = dict(os.environ, HOME=str(home))
+# The guest keeps its publication locks in the private route folder, as a test run.
+if route_root := os.environ.get('FIXTURE_ROUTE_ROOT'):
+    environment['GATE_MODULE_TEMP_DIR'] = route_root
 for name in ('GIT_CONFIG_SYSTEM', 'GIT_CONFIG_GLOBAL', 'GIT_TEMPLATE_DIR', 'GIT_WORK_TREE'):
     if value := os.environ.get('FIXTURE_GUEST_' + name):
         environment[name] = value
@@ -237,7 +240,7 @@ if report_fault:
     for line in guest.stdout:
         if drop_report:
             continue
-        if line.startswith(b'mac-linux report "fixture second failure'):
+        if line.startswith(b'mac-linux report "  fixture second failure'):
             if report_fault == 'missing-frame':
                 continue
             if report_fault == 'discarded-frame':
@@ -329,6 +332,10 @@ if [[ $host != fixture-mac ]]; then
         echo "$stage" >> "$FIXTURE_SSH_TRACE" || exit 1
     fi
     export HOME=$FIXTURE_GUEST_HOME
+    # The guest keeps its publication locks in the private route folder, as a test run.
+    if [[ -n ${FIXTURE_ROUTE_ROOT:-} ]]; then
+        export GATE_MODULE_TEMP_DIR=$FIXTURE_ROUTE_ROOT
+    fi
     if [[ -n ${FIXTURE_GUEST_PATH+set} ]]; then
         export PATH=$FIXTURE_GUEST_PATH
     fi
@@ -443,7 +450,7 @@ from pathlib import Path
 import signal
 import socket
 import subprocess
-from time import sleep
+import sys
 from unittest.mock import patch
 
 from scripts.copies import copies
@@ -500,6 +507,32 @@ def run_suites(repo, *, type_dirs, full, mode, machine, selected, module_time_li
         assert probe.returncode == 128, probe
         parent_stat = parent.stat()
         (parent / 'mount-proof').write_text(f'{parent_stat.st_dev} {parent_stat.st_ino}')
+    if 'FIXTURE_REMOVAL_MODULE_PROOF' in os.environ:
+        assert Path(os.environ['GUEST_REMOVAL_ROOT']) == parent
+        module = parent / 'module.py'
+        module.write_text('import unittest\\nclass Proof(unittest.TestCase):\\n    def test_probe(self): pass\\n')
+        allocation = parent / 'module-output'
+        allocation.mkdir()
+        source = os.environ['FIXTURE_SOURCE_TREE']
+        program = ('import runpy, sys\\nfrom pathlib import Path\\n'
+                   'sys.path.insert(0, sys.argv.pop(1))\\n'
+                   'sys.path.insert(0, sys.argv[2])\\n'
+                   'from scripts.lib import build_folders\\n'
+                   'with build_folders.use_build_root(Path(sys.argv[2]).parent):\\n'
+                   '    sys.argv.pop(0)\\n'
+                   '    runpy.run_path(sys.argv[0], run_name="__main__")\\n')
+        runner = Path(source) / 'scripts/test_times/module_run.py'
+        command = [sys.executable, '-I', '-S', '-c', program, source, str(runner), str(parent), module.name]
+        environment = {**os.environ, 'MERGE_GATE_MODULE_DIR': str(allocation), 'PYTHONPATH': str(parent)}
+        answer = subprocess.run(command, cwd=source, env=environment, capture_output=True, text=True)
+        assert answer.returncode == 0, answer.stderr
+        assert not list(allocation.iterdir()), list(allocation.iterdir())
+        identity = environment['GUEST_REMOVAL_IDENTITY'].rsplit(':', 1)[0]
+        environment['GUEST_REMOVAL_IDENTITY'] = identity + ':0'
+        answer = subprocess.run(command, cwd=source, env=environment, capture_output=True, text=True)
+        assert answer.returncode != 0 and 'the guest gate parent changed' in answer.stderr, answer.stderr
+        assert not list(allocation.iterdir()), list(allocation.iterdir())
+        (parent / 'module-proof').write_text('checked')
     if 'FIXTURE_DIRECT_TEST_PARENT' in os.environ:
         parent = build_folders.test_runs_parent(repo)
         assert parent == Path(os.environ['FIXTURE_DIRECT_TEST_PARENT']), parent
@@ -554,7 +587,6 @@ def run_suites(repo, *, type_dirs, full, mode, machine, selected, module_time_li
     if scenario in ('lost-run-reply', 'lost-confirmed-reply'):
         Path(os.environ['FIXTURE_RUN_GROUP']).write_text(str(os.getpgrp()))
     if scenario == 'time-limit':
-        sleep(time_limit.seconds)
         report = f'time limit: limit {time_limit.seconds:g} s'
         print(report)
         jobs = tuple(GateJobResult(suite, path.name, 124, time_limit.seconds, report)
@@ -626,20 +658,28 @@ import signal
 import socket
 import sys
 
-import scripts
-from scripts.aws_target import gate_box, ledger
+# Resolve AWS modules from the fixture checkout when the runner first imports them.
+import scripts.aws_target
+from scripts.lib.conf_fixture import host_account_home
 
 os.chdir(sys.argv[1])
 socket.gethostname = lambda: 'nixos'
-if ('--check-placement' not in sys.argv
-        and os.environ['FIXTURE_GUEST_RESULT'] in ('disconnect-before-copy', 'interrupted-before-copy')):
-    print('fixture pause before take_copy', file=sys.stderr, flush=True)
-    signal.pause()
-sys.argv = sys.argv[2:]
-runner_root = Path(sys.argv[0]).parents[2]
+entry = sys.argv[2]
+sys.argv = sys.argv[3:]
+runner_path = entry or sys.argv[0]
+if os.environ['FIXTURE_GUEST_RESULT'] in ('disconnect-before-copy', 'interrupted-before-copy'):
+    def pause_before_copy(frame, event, _arg):
+        if (event == 'call' and frame.f_code.co_filename == runner_path
+                and frame.f_code.co_name == 'run_guest'):
+            sys.setprofile(None)
+            print('fixture pause before take_copy', file=sys.stderr, flush=True)
+            signal.pause()
+
+    sys.setprofile(pause_before_copy)
+runner_root = Path(runner_path).parents[2]
 if '--run-copy' in sys.argv and os.environ['FIXTURE_GUEST_RESULT'] == 'candidate-rerun-limit':
     from scripts.production import gate as real_gate
-real_report = os.environ['FIXTURE_GUEST_RESULT'] in ('rerun-alone', 'rerun-red')
+real_report = os.environ['FIXTURE_GUEST_RESULT'] in ('rerun-alone', 'rerun-red', 'import-red')
 gate_root = Path(scripts.__path__[0]) if real_report else runner_root / 'scripts'
 scripts.__path__ = [str(runner_root / 'scripts'), *scripts.__path__]
 if '--run-copy' in sys.argv:
@@ -652,7 +692,13 @@ if '--run-copy' in sys.argv:
     if real_report:
         gate._gate_job_parent = lambda: Path(os.environ['TMPDIR'])
         os.environ['GATE_PYTHON'] = sys.executable
-runpy.run_path(sys.argv[0], run_name='__main__')
+with host_account_home(Path(os.environ['FIXTURE_GUEST_HOME'])):
+    if entry:
+        _, code, *arguments = sys.argv
+        sys.argv = ['-c', *arguments]
+        exec(compile(code, '<string>', 'exec'))
+    else:
+        runpy.run_path(sys.argv[0], run_name='__main__')
 '''
 
 
@@ -901,6 +947,7 @@ class GuestEntryTests(unittest.TestCase):
     def test_sandboxed_gate_forwards_the_reply_pipe_and_keeps_the_exit_status(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         parent = root / 'gate'
+        parent.mkdir()
 
         def fixture_command(_jobs: int, _runner: Path, _request: Path, fd: int) -> list[str]:
             code = (f'import os, stat; assert stat.S_ISFIFO(os.fstat({fd}).st_mode); '
@@ -1415,6 +1462,8 @@ class MacLinuxRouteTests(unittest.TestCase):
             python = shlex.quote(sys.executable)
             shim = """#!/usr/bin/env bash
 candidate="$PWD"
+entry="${VERIFY_PY_ENTRY:-}"
+unset VERIFY_PY_ENTRY
 options=()
 if [[ "$1" == "-X" ]]; then
     options=("$1" "$2")
@@ -1422,7 +1471,7 @@ if [[ "$1" == "-X" ]]; then
 fi
 """
             # Run module commands directly. Only the guest entry points need the fixture bootstrap.
-            shim += ('if [[ "$FIXTURE_GUEST_RESULT" == candidate-rerun-limit ]]; then\n'
+            shim += ('if [[ "$FIXTURE_GUEST_RESULT" == candidate-rerun-limit && -z "$entry" ]]; then\n'
                      + '    case "$1" in\n'
                      + f'        -c|*/scripts/test_times/module_run.py) exec {python} -B "$@" ;;\n'
                      + '    esac\n'
@@ -1433,7 +1482,7 @@ fi
                             + 'unset CLAUDE_DISABLE_DATACLASS_CODE_CACHE\n'
                             + f'export {DATACLASS_CODE_ROOT_ENV}={shlex.quote(str(cls.dataclass_cache))}\n'
                             + f'exec {python} -B "${{options[@]}}" -X {cache_option}'
-                            + f' -c {shlex.quote(GUEST_BOOTSTRAP)} "$candidate" "$@"\n')
+                            + f' -c {shlex.quote(GUEST_BOOTSTRAP)} "$candidate" "$entry" "$@"\n')
             _ = shutil.copyfile(Path(mac_linux.__file__), repo / mac_linux.RUNNER_PATH)
             # Each test writes its guest build roots, then commits the main checkout.
 
@@ -1619,7 +1668,17 @@ fi
     def assert_guest_files(self, *, records: tuple[Path, ...], markers: tuple[Path, ...]) -> None:
         main = self.guest_home / '.claude'
         build = self.guest_home / 'build'
-        self.assertLessEqual(set(self.guest_home.iterdir()), {main, build})
+        local = self.guest_home / '.local'
+        self.assertLessEqual(set(self.guest_home.iterdir()), {main, build, local})
+        if local.exists():
+            state = local / 'state'
+            publication = state / 'build-publication'
+            self.assertEqual(set(local.iterdir()), {state})
+            self.assertEqual(set(state.iterdir()), {publication})
+            for host in publication.iterdir():
+                self.assertRegex(host.name, r'^[0-9a-f]{64}$')
+                self.assertTrue(host.is_dir())
+                self.assertLessEqual({path.name for path in host.iterdir()}, {'prefixes', 'roots.json', 'roots.lock'})
         self.assertFalse((main / '.git/mac-linux').exists())
         claim_locks = build / '.build-claim-locks'
         checkout = build / 'claude/mac-linux'
@@ -1641,6 +1700,11 @@ fi
         _ = self.registry.write_text('enabled.mac-linux=off\n'
                                      + "# whole: 1..2147483647\nstall_timeout_seconds=120\n", encoding='utf-8')
         self.assertEqual(self.route(), 'mac-linux is off (build_targets.conf enabled.mac-linux=off)')
+        self.assert_guest_clean()
+
+    def test_missing_lane_names_the_lane_without_ssh(self) -> None:
+        _ = self.registry.write_text('enabled.mac-linux=on\n', encoding='utf-8')
+        self.assertEqual(self.route(), 'mac-linux has no open lane (build_targets.conf lanes.mac-linux.claude_commands)')
         self.assert_guest_clean()
 
     def test_guest_end_proof_is_durable_before_the_report_send_fails(self) -> None:
@@ -1759,10 +1823,11 @@ fi
                 proof = cast(dict[str, object], json.loads(line))
                 self.assertEqual(proof['claim'], self.consumed[0][0].claim.claim_id)
                 self.assertEqual(proof['result'], 'proven')
+                self.assertEqual(mac_linux.guest_cleanup_notice(self.placed.episode, 16), mac_linux.EndProofSaved())
                 self.assertIsInstance(mac_linux.settlement(self.placed.episode, 16), placement.Pending)
                 return pending
             with patch('scripts.aws_target.cloud_gate.start_reconcile_service') as submit:
-                mac_linux.reconcile_unproven(self.placed.episode, 16)
+                _ = mac_linux.reconcile_unproven(self.placed.episode, 16)
             submit.assert_not_called()
             mac_linux.reconcile_guest_end(self.placed.episode, 16)
             self.assertIsInstance(mac_linux.settlement(self.placed.episode, 16), placement.Pending)
@@ -2087,7 +2152,7 @@ fi
         self.assertIsInstance(mac_linux.settlement(episode, 23), placement.Pending)
 
         with patch('scripts.aws_target.cloud_gate.start_reconcile_service') as submit:
-            mac_linux.reconcile_unproven(episode, 23)
+            _ = mac_linux.reconcile_unproven(episode, 23)
         submit.assert_called_once()
         command = cast(list[str], submit.call_args.args[0])
         self.assertEqual(command[-3:], ['--reconcile-end', episode, '23'])
@@ -2147,7 +2212,7 @@ fi
                     self.assertEqual(outcome, mac_linux.GuestNotStarted(reason, settlement_required=True))
                 report.assert_not_called()
                 with patch('scripts.aws_target.cloud_gate.start_reconcile_service') as submit:
-                    mac_linux.reconcile_unproven(self.placed.episode, attempt)
+                    _ = mac_linux.reconcile_unproven(self.placed.episode, attempt)
                 submit.assert_called_once()
                 mac_linux.reconcile_guest_end(self.placed.episode, attempt)
                 self.assertEqual(mac_linux.settlement(self.placed.episode, attempt), placement.Settled())
@@ -2165,7 +2230,7 @@ fi
 
         self.assertIsInstance(mac_linux.settlement(episode, 29), placement.Pending)
         with patch('scripts.aws_target.cloud_gate.start_reconcile_service') as submit:
-            mac_linux.reconcile_unproven(episode, 29)
+            _ = mac_linux.reconcile_unproven(episode, 29)
         submit.assert_called_once()
         mac_linux.reconcile_guest_end(episode, 29)
         self.assertEqual(mac_linux.settlement(episode, 29), placement.Settled())
@@ -2309,10 +2374,10 @@ fi
                 report.assert_not_called()
                 self.assertIsInstance(mac_linux.settlement(self.placed.episode, attempt), placement.Pending)
                 with patch('scripts.aws_target.cloud_gate.start_reconcile_service') as submit:
-                    mac_linux.reconcile_unproven(self.placed.episode, attempt)
+                    _ = mac_linux.reconcile_unproven(self.placed.episode, attempt)
                     submit.assert_not_called()
                     with patch.object(process_start, 'process_start', return_value=process_start.Gone()):
-                        mac_linux.reconcile_unproven(self.placed.episode, attempt)
+                        _ = mac_linux.reconcile_unproven(self.placed.episode, attempt)
                     submit.assert_called_once()
 
     def test_direct_affected_retries_after_a_consumed_guest_takes_no_run(self) -> None:
@@ -2528,10 +2593,10 @@ fi
         launch, _ = path.read_bytes().splitlines(keepends=True)
         _ = path.write_bytes(launch)
         with patch('scripts.aws_target.cloud_gate.start_reconcile_service') as submit:
-            mac_linux.reconcile_unproven(episode, 43)
+            _ = mac_linux.reconcile_unproven(episode, 43)
             submit.assert_not_called()
             with patch.object(process_start, 'process_start', return_value=process_start.Gone()):
-                mac_linux.reconcile_unproven(episode, 43)
+                _ = mac_linux.reconcile_unproven(episode, 43)
                 submit.assert_called_once()
                 self.assertIsInstance(mac_linux.settlement(episode, 43, legacy_holder_ended=True), placement.Pending)
                 mac_linux.reconcile_guest_end(episode, 43)
@@ -2542,7 +2607,7 @@ fi
         episode = self.placed.episode
         with (patch('scripts.aws_target.cloud_gate.start_reconcile_service') as submit,
               patch.object(mac_linux, 'recover_guest_launch') as fence):
-            mac_linux.reconcile_unproven(episode, 44)
+            _ = mac_linux.reconcile_unproven(episode, 44)
             mac_linux.reconcile_guest_end(episode, 44)
         submit.assert_not_called()
         fence.assert_not_called()
@@ -2562,7 +2627,7 @@ fi
 
         with (patch.object(Path, 'resolve', finish_recovery),
               patch('scripts.aws_target.cloud_gate.start_reconcile_service') as submit):
-            mac_linux.reconcile_unproven(episode, 40)
+            self.assertFalse(mac_linux.reconcile_unproven(episode, 40))
         submit.assert_not_called()
         self.assertEqual(mac_linux.settlement(episode, 40), placement.Settled())
         self.assert_guest_clean('fence')
@@ -2575,7 +2640,7 @@ fi
         path = self.root / 'target-state/mac-linux/end-proofs.jsonl'
         history = path.read_bytes()
         with patch('scripts.aws_target.cloud_gate.start_reconcile_service') as submit:
-            mac_linux.reconcile_unproven(episode, 37)
+            _ = mac_linux.reconcile_unproven(episode, 37)
         submit.assert_not_called()
         mac_linux.reconcile_guest_end(episode, 37)
         self.assertEqual(path.read_bytes(), history)
@@ -2606,7 +2671,7 @@ fi
         with chdir(self.root), patch.dict(os.environ, {'BUILD_TARGETS_STATE_DIR': 'target-state'}):
             self.assertEqual(mac_linux.settlement(episode, 23), placement.Settled())
             with patch('scripts.aws_target.cloud_gate.start_reconcile_service') as reconcile:
-                mac_linux.reconcile_unproven(episode, 24)
+                _ = mac_linux.reconcile_unproven(episode, 24)
             reconcile.assert_called_once()
             with patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)) as watcher:
                 mac_test.start_claim_watcher(claim_state.state_paths('mac'))
@@ -2654,11 +2719,11 @@ fi
               redirect_stderr(io.StringIO()) as errors):
             for _index in range(3):
                 self.assertIsInstance(mac_linux.settlement(episode, attempt), placement.Pending)
-                mac_linux.reconcile_unproven(episode, attempt)
+                _ = mac_linux.reconcile_unproven(episode, attempt)
                 self.assertEqual(prove.call_count, _index)
                 mac_linux.reconcile_guest_end(episode, attempt)
             self.assertEqual(mac_linux.settlement(episode, attempt), placement.Settled())
-            mac_linux.reconcile_unproven(episode, attempt)
+            _ = mac_linux.reconcile_unproven(episode, attempt)
             self.assertEqual(start.call_count, 3)
             mac_linux.reconcile_guest_end(episode, attempt)
         for launch in start.call_args_list:
@@ -2722,9 +2787,14 @@ fi
         with (patch.object(subprocess, 'run', side_effect=duplicate) as start,
               patch.object(mac_linux, 'prove_kept_guest_end', return_value=mac_linux.GuestEndPending('guest unavailable')),
               redirect_stderr(io.StringIO()) as errors):
-            mac_linux.reconcile_unproven(episode, attempt)
+            self.assertFalse(mac_linux.reconcile_unproven(episode, attempt))
             start.assert_called_once()
             self.assertEqual(errors.getvalue(), '')
+            with patch('scripts.aws_target.cloud_gate.start_reconcile_service', side_effect=OSError('no bus')):
+                self.assertFalse(mac_linux.reconcile_unproven(episode, attempt))
+            self.assertIn('no bus', errors.getvalue())
+            _ = errors.seek(0)
+            _ = errors.truncate()
             mac_linux.reconcile_guest_end(episode, attempt)
             self.assertEqual(errors.getvalue(), 'Mac Linux guest reconcile failed: guest unavailable\n')
 
@@ -3113,7 +3183,7 @@ fi
                               .replace('"test-affected"', '"other-affected"'))
         _ = self.git('commit', '-qam', 'Use suite mode values this code does not read')
         result = self.route()
-        self.assertEqual(result, 'mac-linux: ' + cloud_gate.old_candidate_reason(SuiteMode.GATE))
+        self.assertEqual(result, 'mac-linux: ' + cloud_gate_run.old_candidate_reason(SuiteMode.GATE))
         self.assertIn('Merge main first.', str(result))
         self.assert_guest_clean()
 
@@ -3524,6 +3594,10 @@ with (patch.object(conf, 'read', read_config),
               patch.object(conf, '_repository_path', return_value=fallback)):
             _ = os.environ.pop('CONF_DIR', None)
             self.assertEqual(mac_test.free_now(paths, configuration, self.repo), 'free')
+            gate_settings = mac_linux.new_run_settings()
+            assert isinstance(gate_settings, str), gate_settings
+            self.assertIn('enabled.mac-linux', gate_settings)
+            self.assertIsInstance(admission_service.mac_linux_backoff(time.time()), admission_service.MacLinuxReadyForProbe)
 
     def test_free_now_reads_the_probe_backoff_for_a_registered_guest(self) -> None:
         _ = write_config_fixture(self.registry, 'pinned_targets=hana-gpu,mac-linux\n')
@@ -3644,7 +3718,7 @@ with (patch.object(conf, 'read', read_config),
                 self.assertIs(eligibility.read_backoff(expired - 1, mac_linux.TARGET), expected)
 
     def test_route_records_backoff_for_a_guest_outside_the_placement_lists(self) -> None:
-        _ = write_config_fixture(self.registry, 'targets=hana-aws,mac,natedev\npinned_targets=hana-gpu\n')
+        _ = write_config_fixture(self.registry, 'targets=mac,natedev\npinned_targets=hana-gpu\n')
         registry = conf.read(self.registry)
         for key in ('targets', 'pinned_targets'):
             self.assertNotIn(mac_linux.TARGET, registry.text(key).split(','))
@@ -3802,8 +3876,9 @@ with (patch.object(conf, 'read', read_config),
         for entry in Path('/proc').iterdir():
             if entry.name.isdigit():
                 with suppress(OSError):
-                    state, parent, group, session = entry.joinpath('stat').read_text().rpartition(')')[2].split()[:4]
-                    if state != 'Z':
+                    # The name in the stat line can hold bytes that are not UTF-8, so the line stays as bytes.
+                    state, parent, group, session = entry.joinpath('stat').read_bytes().rpartition(b')')[2].split()[:4]
+                    if state != b'Z':
                         found[int(entry.name)] = (int(parent), int(group), int(session))
         return found
 
@@ -4204,7 +4279,8 @@ with (patch.object(conf, 'read', read_config),
             _ = held.write('-1 invalid-group-fixture\n')
             held.flush()
             for expired_backoff in (False, True):
-                with self.subTest(expired_backoff=expired_backoff):
+                with (self.subTest(expired_backoff=expired_backoff),
+                      patch.object(mac_linux, 'GUEST_KILL_GRACE_SECONDS', 0)):
                     expired = time.time() - 1
                     if expired_backoff:
                         offload.write_backoff(expired, mac_linux.TARGET, strict=True)
@@ -4910,7 +4986,7 @@ with (patch.object(conf, 'read', read_config),
 
     def test_replacement_guest_keeps_the_slot_without_saved_retirement_evidence(self) -> None:
         mac_uuid = '12345678-1234-1234-1234-123456789abc'
-        start = 'Tue Dec 3 12:00:01 2024'
+        start = 'Tue Dec 3 11:59:59 2024'
         processes = f'10 1 {start} manager\n' + self.managed_qemu(43, 10, start)
         for armed in (True, False):
             for fields, missing in (
@@ -4920,12 +4996,60 @@ with (patch.object(conf, 'read', read_config),
                     ({'mac_hardware_uuid': mac_uuid, 'managed_process': 'invalid'}, 'QEMU process identity')):
                 with self.subTest(armed=armed, fields=fields):
                     self.check_guest_retirement(fields, processes, 'e' * 32, mac_uuid, armed=armed,
-                                                retired=False, missing=missing)
+                                                retired=False, missing=missing,
+                                                checks_manager='mac_hardware_uuid' in fields and 'managed_process' not in fields)
 
     def test_replacement_guest_warns_once_with_an_old_attempt_marker(self) -> None:
         mac_uuid = '12345678-1234-1234-1234-123456789abc'
         self.check_guest_retirement({'mac_hardware_uuid': mac_uuid}, '', 'e' * 32, mac_uuid,
-                                    armed=True, retired=False, missing='QEMU process identity', old_warning=True)
+                                    armed=True, retired=False, missing='QEMU process identity',
+                                    checks_manager=True, old_warning=True)
+
+    def test_legacy_guest_retirement_requires_one_managed_qemu_newer_than_the_arm_row(self) -> None:
+        mac_uuid = '12345678-1234-1234-1234-123456789abc'
+        before = 'Tue Dec 3 11:59:59 2024'
+        after = 'Tue Dec 3 12:00:01 2024'
+        replacement = self.managed_qemu(43, 10, after)
+        for armed in (True, False):
+            for reason, processes, retired in (
+                    ('one newer process', replacement, True),
+                    ('older process', self.managed_qemu(43, 10, before), False),
+                    ('two processes', replacement + self.managed_qemu(44, 10, before), False),
+                    ('unreadable start', self.managed_qemu(43, 10, 'Tue Dec 3 12:99:00 2024'), False),
+                    ('process outside launchd job', self.managed_qemu(43, 1, after), False)):
+                with self.subTest(armed=armed, reason=reason):
+                    self.check_guest_retirement({'mac_hardware_uuid': mac_uuid}, f'10 1 {before} manager\n' + processes,
+                                                'e' * 32, mac_uuid, armed=armed, retired=retired)
+
+    def test_legacy_guest_retirement_requires_a_mac_uuid_saved_for_the_attempt(self) -> None:
+        mac_uuid = '12345678-1234-1234-1234-123456789abc'
+        other_mac = '87654321-1234-1234-1234-123456789abc'
+        start = 'Tue Dec 3 12:00:01 2024'
+        processes = f'10 1 {start} manager\n' + self.managed_qemu(43, 10, start)
+        for armed in (True, False):
+            for known_macs, observed, retired in (
+                    ((), mac_uuid, False),
+                    (((mac_uuid, 'other-route'),), mac_uuid, False),
+                    (((mac_uuid, 'mac'),), other_mac, False),
+                    (((mac_uuid, 'mac'), (other_mac, 'mac')), mac_uuid, False),
+                    (((mac_uuid, 'mac'),), mac_uuid, False)):
+                with self.subTest(armed=armed, known_macs=known_macs, observed=observed):
+                    self.check_guest_retirement({}, processes, 'e' * 32, observed,
+                                                armed=armed, retired=retired, known_macs=known_macs)
+
+    def test_legacy_guest_launch_has_an_explicit_mac_identity_state(self) -> None:
+        mac_uuid = '12345678-1234-1234-1234-123456789abc'
+        for fields, expected in (({}, mac_linux.LegacyMacIdentityUnknown()),
+                                 ({'mac_hardware_uuid': mac_uuid}, mac_linux.LegacyMacIdentityKnown(mac_uuid))):
+            with self.subTest(fields=fields):
+                self.check_guest_retirement(fields, '', 'e' * 32, mac_uuid, armed=False, retired=False)
+                row = cast(dict[str, str], json.loads(target_config.mac_linux_end_proof_journal().read_text()))
+                attempt = int(row['attempt'][-32:], 16)
+                launch = mac_linux._read_guest_end(self.placed.episode, attempt)  # pyright: ignore[reportPrivateUsage]
+                assert isinstance(launch, mac_linux.GuestLaunchRecovery)
+                evidence = launch.retirement_evidence
+                assert isinstance(evidence, mac_linux.LegacyGuestRetirement)
+                self.assertEqual(evidence.mac_identity, expected)
 
     def test_impossible_qemu_start_keeps_the_guest_slot_held(self) -> None:
         mac_uuid = '12345678-1234-1234-1234-123456789abc'
@@ -4954,7 +5078,8 @@ with (patch.object(conf, 'read', read_config),
         return f'{pid} {parent} {start} /bin/qemu-system-aarch64 -netdev user,hostfwd=tcp:127.0.0.1:31022-:22\n'
 
     def check_guest_retirement(self, fields: dict[str, str], processes: str, machine: str, mac_uuid: str, *,
-                               armed: bool, retired: bool, missing: str = '', old_warning: bool = False) -> None:
+                               armed: bool, retired: bool, missing: str = '', checks_manager: bool = False,
+                               old_warning: bool = False, known_macs: tuple[tuple[str, str], ...] = ()) -> None:
         settings = replace(mac_linux.read_settings(conf.read(self.registry)), ssh_hops=('mac', 'linux-guest'))
         guest = mac_linux.ArmedGuestAttempt('kept-attempt', 'f' * 32, 'boot-id', 10, settings.guest_user, '/fixture')
         episode = self.placed.episode
@@ -4968,7 +5093,10 @@ with (patch.object(conf, 'read', read_config),
             'guest_user': settings.guest_user, 'guest_checkout': {'machine_id': guest.machine_id, 'path': guest.checkout},
             'holder': {'pid': 42, 'start': '123'}, **fields}
         saved: dict[str, object] = {**common, 'result': 'unproven', 'armed': guest.to_record()}
-        rows = (launch, saved) if armed else (launch,)
+        anchors = tuple({**launch, 'attempt': execution_identity.attempt_key(episode, uuid4().hex),
+                         'mac_hardware_uuid': known_mac, 'mac_host': host}
+                        for known_mac, host in known_macs)
+        rows = (*anchors, launch, saved) if armed else (*anchors, launch)
         _ = journal.write_text('\n'.join(map(json.dumps, rows)) + '\n')
 
         def run(command: tuple[str, ...], _timeout: float) -> subprocess.CompletedProcess[str]:
@@ -5007,7 +5135,7 @@ with (patch.object(conf, 'read', read_config),
         if missing:
             warning = f'The slot stays held because the launch record has no valid saved {missing}'
             self.assertEqual(warnings.getvalue().count(warning), 1, warnings.getvalue())
-            self.assertEqual(ssh.call_count, 2 if old_warning else 1)
+            self.assertEqual(ssh.call_count, (2 if old_warning else 1) * (2 if checks_manager else 1))
             self.assertEqual(journal.read_text().splitlines(), list(map(json.dumps, rows)))
 
     def test_kept_guest_end_proof_uses_the_route_settings_and_exact_attempt(self) -> None:
@@ -5240,26 +5368,69 @@ with (patch.object(conf, 'read', read_config),
         self.assertIn(result.time_limit_report, output.getvalue().splitlines())
         self.assertIn(result.time_limit_report, errors.getvalue().splitlines())
         for job in result.jobs:
-            self.assertIn(f'--- {job.suite}/{job.module} exit=124 ---\n{job.output}', errors.getvalue())
+            self.assertIn(f'--- {job.suite}/{job.module} exit=124 ---\n  {result.time_limit_report}', errors.getvalue())
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
 
+    def test_guest_import_failure_fails_the_gate(self) -> None:
+        self.use_real_gate_report()
+        path = 'scripts/fixture/broken.py'
+        _ = (self.repo / path).write_text('raise RuntimeError("fixture import failure")\n')
+        _ = self.git('add', '.')
+        _ = self.git('commit', '-qm', 'Add a broken import')
+        with (patch.dict(os.environ, {'FIXTURE_GUEST_RESULT': 'import-red',
+                                     'FIXTURE_EXPECTED_MAIN': self.git('rev-parse', 'origin/main')}),
+              redirect_stderr(io.StringIO()) as errors):
+            result = gate.run_gate_suites(self.repo, target=gate.MacLinuxAssignment(self.placed),
+                                          imports=(path,))
+        with tarfile.open(self.root / 'source.payload') as archive:
+            request = archive.extractfile('request.json')
+            assert request is not None
+            row = cast(mac_linux.GuestRequest, json.load(request))
+        self.assertEqual(row.get('imports'), [path])
+        self.assertIsInstance(result, mac_linux.MacLinuxGateRun)
+        self.assertFalse(result.passed)
+        job, = result.jobs
+        self.assertIs(job.kind, GateJobKind.IMPORT_CHECK)
+        self.assertEqual(job.returncode, 1)
+        self.assertIn(f'Python import failed: {path}', job.output)
+        self.assertIn('RuntimeError: fixture import failure', errors.getvalue())
+        self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
+
+    @contextmanager
+    def retry_clock(self) -> Generator[list[float]]:
+        delays: list[float] = []
+        elapsed = 0.0
+
+        def advance(seconds: float) -> None:
+            nonlocal elapsed
+            delays.append(seconds)
+            elapsed += seconds
+
+        with (patch.object(mac_linux, 'sleep', advance),
+              patch.object(mac_linux, 'monotonic', lambda: time.monotonic() + elapsed)):
+            yield delays
+
     def test_guest_retries_one_inner_connect_failure_for_each_ssh_call(self) -> None:
-        with patch.dict(os.environ, {'FIXTURE_SSH_PROBE': 'reset', 'FIXTURE_SSH_ARM': 'refused',
-                                     'FIXTURE_SSH_RUN': 'reset', 'FIXTURE_SSH_CLEANUP': 'reset'}):
+        with (self.retry_clock() as delays,
+              patch.dict(os.environ, {'FIXTURE_SSH_PROBE': 'reset', 'FIXTURE_SSH_ARM': 'refused',
+                                      'FIXTURE_SSH_RUN': 'reset', 'FIXTURE_SSH_CLEANUP': 'reset'})):
             result = self.route()
         assert isinstance(result, mac_linux.MacLinuxGateRun), result
         self.assertTrue(result.passed)
         self.assert_bundle(result, mac_linux.BundleForm.FIRST, mac_linux.BundleReason.FIRST_RUN, 'first')
         self.assertEqual(len(self.consumed), 1)
         self.assert_guest_clean('probe', 'probe', 'arm', 'arm', 'run', 'run', 'cleanup', 'cleanup')
+        self.assertEqual(delays, [1, 1, 1, 1])
 
     def test_three_inner_connect_resets_refuse_the_run_with_the_attempt_count(self) -> None:
-        with patch.dict(os.environ, {'FIXTURE_SSH_RUN': 'reset,reset,reset'}):
+        with (self.retry_clock() as delays,
+              patch.dict(os.environ, {'FIXTURE_SSH_RUN': 'reset,reset,reset'})):
             reason = self.unconfirmed(self.route())
         self.assertIn('Connection reset by peer after 3 connect attempts', reason)
         self.assertIn('Guest cleanup: ended', reason)
         self.assert_guest_clean('probe', 'arm', 'run', 'run', 'run', 'cleanup')
         self.assertFalse((self.guest_home / 'build').exists())
+        self.assertEqual(delays, [1, 1])
 
     def test_probe_arm_and_stream_use_the_configured_connect_attempt_limit(self) -> None:
         _ = write_config_fixture(self.registry.with_name('mac_linux.conf'), 'ssh.connect_attempts=1\n')
@@ -5293,19 +5464,23 @@ with (patch.object(conf, 'read', read_config),
                 self.assertEqual(delay.call_count, int(retries))
 
     def test_inner_reset_after_the_guest_started_does_not_retry(self) -> None:
-        with (patch.dict(os.environ, {'FIXTURE_SSH_RUN': 'reset,reset-after-start'}),
+        with (self.retry_clock() as delays,
+              patch.dict(os.environ, {'FIXTURE_SSH_RUN': 'reset,reset-after-start'}),
               self.assertRaises(GateResultUnknown) as result):
             _ = self.route()
         self.assertIn(mac_linux.RUN_START, str(result.exception))
         self.assertIn('Connection reset by peer', str(result.exception))
         self.assert_guest_clean('probe', 'arm', 'run', 'run', 'cleanup')
+        self.assertEqual(delays, [1])
 
     def test_a_different_ssh_error_does_not_retry(self) -> None:
-        with patch.dict(os.environ, {'FIXTURE_SSH_RUN': 'reset,denied'}):
+        with (self.retry_clock() as delays,
+              patch.dict(os.environ, {'FIXTURE_SSH_RUN': 'reset,denied'})):
             reason = self.unconfirmed(self.route())
         self.assertIn('Permission denied (publickey)', reason)
         self.assert_guest_clean('probe', 'arm', 'run', 'run', 'cleanup')
         self.assertFalse((self.guest_home / 'build').exists())
+        self.assertEqual(delays, [1])
 
     def test_the_guest_connect_deadline_can_stop_retries_before_three_attempts(self) -> None:
         settings = replace(mac_linux.read_settings(conf.read(self.registry)), unreachable_wait_seconds=1)
@@ -5450,7 +5625,8 @@ with (patch.object(conf, 'read', read_config),
         build = self.root / 'disk'
         checkout = build / 'claude/mac-linux'
         expected = self.gate_root / 'test-runs/claude/mac-linux'
-        with (patch.object(build_folders, 'build_root', return_value=build),
+        with (conf_fixture.host_account_home(self.guest_home),
+              patch.object(build_folders, 'build_root', return_value=build),
               patch.object(build_folders, 'build_folder_form',
                            return_value=build_folders.FixedRepositoryBuildFolders(mac_linux.TARGET))):
             self.assertEqual(mac_linux.prepare_guest_gate_parent(checkout, self.guest_home), expected)
@@ -5474,6 +5650,18 @@ with (patch.object(conf, 'read', read_config),
         parent_stat = parent.stat()
         self.assertEqual((parent / 'mount-proof').read_text(), f'{parent_stat.st_dev} {parent_stat.st_ino}')
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
+
+    def test_guest_launch_passes_the_verified_gate_mount_to_module_subprocesses(self) -> None:
+        fixture_path = os.environ['PATH'].partition(os.pathsep)[2]
+        real_bwrap = shutil.which('bwrap', path=fixture_path)
+        if real_bwrap is None:
+            self.fail('The guest gate mount test requires Bubblewrap.')
+        with patch.dict(os.environ, {'FIXTURE_REAL_BWRAP': real_bwrap, 'FIXTURE_REMOVAL_MODULE_PROOF': '1'}):
+            result = self.route()
+        assert isinstance(result, mac_linux.MacLinuxGateRun), result
+        self.assertTrue(result.passed)
+        parent = self.gate_root / 'test-runs/claude/mac-linux'
+        self.assertEqual((parent / 'module-proof').read_text(), 'checked')
 
     def test_guest_copy_uses_the_account_build_root_with_a_different_checkout_setting(self) -> None:
         root = self.guest_home / 'configured-output'
@@ -5978,6 +6166,20 @@ with (patch.object(conf, 'read', read_config),
         self.assertFalse((main / mac_linux.BOOTSTRAP_DIR).exists())
         self.assertEqual((main / 'history.txt').read_text(), 'The incoming source.\n')
 
+        _ = config.write_bytes(original_config.replace(b'forms.build.mac-linux=per-repository',
+                                                       b'forms.build.mac-linux=per-unit'))
+        _ = self.git('commit', '-qam', 'configure an invalid guest folder form')
+        rejected_revision = self.git('rev-parse', 'HEAD')
+        _ = self.git('update-ref', 'refs/remotes/origin/main', rejected_revision)
+
+        result = self.route()
+
+        reason = self.not_started(result)
+        self.assertIn('forms.build.mac-linux: the build folder form must be per-repository', reason)
+        self.assertNotIn('InvalidFolderForm:', reason)
+        self.assertEqual(self.git_at(main, 'rev-parse', 'HEAD', 'origin/main').splitlines(), [rejected_revision] * 2)
+        self.assertFalse((main / mac_linux.BOOTSTRAP_DIR).exists())
+
         _ = config.write_bytes(original_config)
         _ = (self.repo / 'history.txt').write_text('old source\n')
         _ = self.git('commit', '-qam', 'restore a valid guest build root')
@@ -5988,6 +6190,30 @@ with (patch.object(conf, 'read', read_config),
         self.assertEqual(self.git_at(main, 'rev-parse', 'HEAD'), revision)
         self.assertEqual((main / 'history.txt').read_text(), 'old source\n')
         self.assertFalse((main / mac_linux.BOOTSTRAP_DIR).exists())
+
+    def test_guest_checks_placement_with_an_older_archived_runner(self) -> None:
+        runner = self.runner_repo / mac_linux.RUNNER_PATH
+        source, dispatch, _ = runner.read_text(encoding='utf-8').partition("\nif __name__ == '__main__':\n")
+        self.assertTrue(dispatch)
+        # The older runner enters the allocator when the second argument has a new flag.
+        _ = runner.write_text(source + dispatch + """    if sys.argv[2:3] == ['--check-placement']:
+        raise SystemExit(check_guest_placement(Path(sys.argv[1])))
+    raise SystemExit(run_guest(Path(sys.argv[1])))
+""", encoding='utf-8')
+        _ = self.git_at(self.runner_repo, 'commit', '-qam', 'Use the older guest entry')
+        config = self.repo / 'config/build_folders.conf'
+        _ = config.write_bytes(config.read_bytes().replace(b'forms.build.mac-linux=per-repository',
+                                                           b'forms.build.mac-linux=per-unit'))
+        _ = self.git('commit', '-qam', 'configure an invalid guest folder form')
+        _ = self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+
+        result = self.route()
+
+        reason = self.not_started(result)
+        self.assertIn('forms.build.mac-linux: the build folder form must be per-repository', reason)
+        self.assertNotIn('InvalidFolderForm:', reason)
+        self.assertFalse((self.guest_home / 'build/claude/mac-linux').exists())
+        self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
 
     def test_rows_23_27_guest_checks_incoming_cargo_after_reset(self) -> None:
         self.assertIsInstance(self.route(), GateRun)
@@ -6471,10 +6697,10 @@ with (patch.object(conf, 'read', read_config),
                 module = self.runner_repo / 'scripts/fixture/runner_only.py'
                 _ = module.write_text(f'REVISION = {form.value!r}\n', encoding='utf-8')
                 _ = runner.write_text(runner_code.replace(
-                    'from scripts.aws_target import gate_box, ledger',
+                    'from scripts.build_queue import admission_records, execution_identity',
                     'from scripts.fixture.runner_only import REVISION\n'
                     + f'assert REVISION == {form.value!r}\n'
-                    + 'from scripts.aws_target import gate_box, ledger', 1), encoding='utf-8')
+                    + 'from scripts.build_queue import admission_records, execution_identity', 1), encoding='utf-8')
                 _ = self.git_at(self.runner_repo, 'add', 'scripts')
                 _ = self.git_at(self.runner_repo, 'commit', '-qm', 'Advance the guest runner')
                 commit = self.git_at(self.runner_repo, 'rev-parse', 'HEAD')
@@ -6698,13 +6924,14 @@ with (patch.object(conf, 'read', read_config),
         self.assertEqual(attempts[0].output.strip(), 'fixture first failure')
         label = '--- fixture/test_first.py passed on rerun alone; first run exit=1 ---'
         self.assertEqual(output.getvalue().splitlines().count(label), 2)
-        self.assertIn('fixture first failure', output.getvalue())
+        self.assertEqual(output.getvalue().count(f'{label}\n  fixture first failure\n'), 2)
         self.assertIn('Mac Linux guest gate passed: 2 modules', output.getvalue())
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
 
     def test_selected_guest_uses_the_candidate_rerun_limit(self) -> None:
         _ = write_config_fixture(conf.path('gate'), 'rerun.max_failed_modules=1\n')
         _ = write_config_fixture(self.repo / 'config/gate.conf', 'rerun.max_failed_modules=0\n')
+        _ = write_config_fixture(self.repo / 'config/build_targets.conf')
         runner = self.repo / 'scripts/test_times/module_run.py'
         runner.parent.mkdir()
         _ = runner.write_text(
@@ -6751,10 +6978,11 @@ with (patch.object(conf, 'read', read_config),
                     self.assertIn('Mac Linux guest gate passed: 2 modules', streamed)
                 else:
                     self.assertIn('Mac Linux guest gate failed', errors.getvalue())
-                    self.assertIn(f'{lines[0]}\nfixture first failure', errors.getvalue())
-                    self.assertIn('--- fixture/test_first.py exit=2 ---\nfixture second failure', errors.getvalue())
+                    self.assertIn(f'{lines[0]}\n  fixture first failure', errors.getvalue())
+                    self.assertIn('--- fixture/test_first.py exit=2 ---\n  fixture second failure', errors.getvalue())
 
     def use_real_gate_report(self) -> None:
+        _ = write_config_fixture(self.repo / 'config/build_targets.conf')
         runner = self.repo / 'scripts/test_times/module_run.py'
         runner.parent.mkdir()
         _ = runner.write_text(REPORT_MODULE_RUNNER, encoding='utf-8')
@@ -6766,7 +6994,7 @@ with (patch.object(conf, 'read', read_config),
               redirect_stdout(io.StringIO()) as output,
               self.assertRaisesRegex(GateResultUnknown, 'fixture SSH dropped after the first failure')):
             _ = self.route('rerun-red')
-        self.assertIn('--- fixture/test_first.py exit=1 ---\nfixture first failure', output.getvalue())
+        self.assertIn('--- fixture/test_first.py exit=1 ---\n  fixture first failure', output.getvalue())
         self.assertNotIn('Gate tests:', output.getvalue())
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
 
@@ -6781,7 +7009,7 @@ with (patch.object(conf, 'read', read_config),
                                           target=gate.MacLinuxAssignment(self.placed))
                 self.assertFalse(run.passed)
                 self.assertIn('Runner: 2 modules', output.getvalue())
-                self.assertIn('--- fixture/test_first.py exit=2 ---\nfixture second failure', errors.getvalue())
+                self.assertIn('--- fixture/test_first.py exit=2 ---\n  fixture second failure', errors.getvalue())
                 self.assertNotIn('fixture second failure', output.getvalue())
 
     def test_guest_refuses_when_the_type_check_tool_is_missing(self) -> None:
@@ -6846,7 +7074,7 @@ with (patch.object(conf, 'read', read_config),
             result = first_step.run_gate_with_placement(run, path, fixture.request, place)
         self.assertEqual(attempts, [('mac-linux', 79), ('natedev', 1)], result.stderr)
         self.assertEqual(result.returncode, 1)
-        self.assertIn('basedpyright: RED\ntype-check venv missing:', output.getvalue())
+        self.assertIn('basedpyright: RED\n  type-check venv missing:', output.getvalue())
         self.assertIn(str(missing), output.getvalue())
         refusal = wire.parse_request(fixture.report_file.read_bytes())
         assert isinstance(refusal, wire.ClaimFailure), refusal

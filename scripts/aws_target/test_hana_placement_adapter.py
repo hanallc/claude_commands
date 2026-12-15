@@ -19,6 +19,7 @@ from scripts.build_targets.execution_transport import HanaGpuNextestTransport
 from scripts.buildlog import treekey
 from scripts.copies import copies
 from scripts.lib import process_start
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.mac_test import claim_state
 
 
@@ -27,7 +28,7 @@ class HanaPlacementAdapterTests(unittest.TestCase):
         fixture = test_hana_placement.HanaGpuPlacementTests()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
-        _ = (fixture.root / 'build_admission.conf').write_text('# whole: 1..\ngpu_test_slots=2\n')
+        _ = write_config_fixture(fixture.root / 'build_targets.conf', 'lanes.hana-gpu.hana=2\n')
         with fixture.gpu_settings.open('a') as config:
             _ = config.write(f'# whole: 1..\nhana_gpu_runs_per_region={runs_per_region}\n')
         return fixture

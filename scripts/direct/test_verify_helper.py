@@ -287,9 +287,7 @@ export -f fixture_function
 env -0 > "$4/environment"
 env() { return 91; }
 verify_helper "$3"
-compgen() { return 1; }
-verify_helper_environment='caller array name' verify_helper "$3" > "$4/env-without-compgen"
-unset -f compgen
+verify_helper_environment='caller array name' verify_helper "$3" > "$4/shadowed-environment"
 (unset VERIFY_HELPER_INPUT input entry; verify_helper "$3") > "$4/fallback-environment"
 FIXTURE_EXECUTION=next verify_helper "$3" > "$4/next-environment"
 '''
@@ -308,8 +306,8 @@ FIXTURE_EXECUTION=next verify_helper "$3" > "$4/next-environment"
         helper_expected = {name: value for name, value in expected.items()
                            if name not in ("BASH_FUNC_fixture_function%%", "inherited-key")}
         self.assertEqual(actual, helper_expected)
-        without_compgen = cast(dict[str, str], json.loads((self.root / "env-without-compgen").read_text()))
-        self.assertEqual(without_compgen, {**helper_expected, "verify_helper_environment": "caller array name"})
+        shadowed = cast(dict[str, str], json.loads((self.root / "shadowed-environment").read_text()))
+        self.assertEqual(shadowed, {**helper_expected, "verify_helper_environment": "caller array name"})
         fallback = cast(dict[str, str], json.loads((self.root / "fallback-environment").read_text()))
         self.assertEqual(fallback.pop("FIXTURE_EXECUTION"), "local")
         _ = fallback.pop("_", None)
@@ -327,7 +325,6 @@ FIXTURE_EXECUTION=next verify_helper "$3" > "$4/next-environment"
 set -e
 VERIFY_START_DIR=$1; PY=$2
 verify_helper --start
-compgen() { return 1; }
 verify_helper "$3" pid
 for status in 1 0; do
     PATH="$4:$PATH" VALUE=caller FIXTURE_STREAM_EXIT="$status" verify_helper --stdin "$3" "$status" <<< 'fixture input'
@@ -443,6 +440,48 @@ fi
                     self.assertEqual((result.returncode, result.stdout), (9, "shell:argument\n"))
                 else:
                     self.assertEqual((result.returncode, result.stdout), (128 + int(signal.Signals["SIG" + mode]), ""))
+
+    def test_restart_closes_the_killed_helpers_terminal_status(self) -> None:
+        script = shell_functions(DIRECT / "verify.sh", "stop_verify_helper", "restart_verify_helper") + r'''
+set -eu
+verify_helper() { [[ "$1" == --start ]]; }
+unset VERIFY_EXIT_STDERR_FD
+coproc STATUS_HELPER {
+    if [[ -t 2 ]]; then
+        printf 'waiting for mac: busy' >&2
+    else
+        printf 'waiting for mac: busy\n' >&2
+    fi
+    printf 'ready\n'
+    read -r unused
+}
+VERIFY_HELPER_PID=$STATUS_HELPER_PID
+read -r ready <&"${STATUS_HELPER[0]}"
+[[ "$ready" == ready ]]
+if [[ "$1" == replay ]]; then
+    exec 74>&2 2>"$2"
+    VERIFY_EXIT_STDERR_FD=74
+fi
+restart_verify_helper
+printf 'next diagnostic\n' >&2
+if [[ "$1" == replay ]]; then cat -- "$2" >&74; fi
+'''
+        for mode in ("pipe", "terminal", "replay"):
+            with self.subTest(mode=mode):
+                command = ["bash", "-c", script, "helper-test", mode, str(self.root / "diagnostics")]
+                if mode == "pipe":
+                    result = subprocess.run(command, env=verify_test_environment(), stderr=subprocess.PIPE,
+                                            check=False, timeout=TEST_HANG_GUARD_SECS)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stderr, b"waiting for mac: busy\nnext diagnostic\n")
+                    continue
+                master, slave = os.openpty()
+                with os.fdopen(master, "rb") as terminal, os.fdopen(slave, "wb") as stderr:
+                    result = subprocess.run(command, env=verify_test_environment(), stderr=stderr,
+                                            check=False, timeout=TEST_HANG_GUARD_SECS)
+                    self.assertEqual(result.returncode, 0)
+                    self.assertEqual(terminal.readline(), b"waiting for mac: busy\r\n")
+                    self.assertEqual(terminal.readline(), b"next diagnostic\r\n")
 
     def test_a_group_signal_leaves_the_helper_running(self) -> None:
         script = shell_functions(DIRECT / "verify.sh", "verify_helper") + '''

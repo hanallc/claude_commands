@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from scripts.lint.memory_test_support import copy_config_file_fixture
-from scripts.production import checkpoint_gate
+from scripts.production import checkpoint_gate, gate
 
 from scripts.agents import remote
 from scripts.agents.remote import local_machine
@@ -20,26 +20,33 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from collections.abc import Callable
 from contextlib import nullcontext
+from dataclasses import replace
 from unittest import mock
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import cast, final, override
 from zoneinfo import ZoneInfo
 
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT_FLAG, OutsideDailyLimit,
                                            command_daily_limit)
-from scripts.production import merge_checkpoint
-from scripts.direct import phase_reservation
+from scripts.build_queue import admission_client, admission_records, ci_cargo_front
+from scripts.copies import copies
+from scripts.build_queue.admission_test_support import caller_admission
+from scripts.production import delivery_store, land_queue, merge_checkpoint
+from scripts.berth import work_name
+from scripts.direct import phase_reservation, recorder_state
 from scripts.worktree import worktrees
 from scripts.production import showrunners
-from scripts.production import production_doc
+from scripts.production import change_review, production_doc
 
-from scripts.lib import build_folders, finished_output, main_publish, scratch
-from scripts.lib.git_test_support import fixture_git_environment
+from scripts.lib import build_folders, conf_fixture, main_publish, output_sweep_request, process_stop, scratch, step_report
+from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 
+from scripts.production.change_review_test_support import fixture_list_items
 from scripts.production.merge_checkpoint_test_support import (
     DELIVERS, REAL_MERGE_TESTS, STARTED, STUB, TRIAL, MergeCheckpointFixture, configure_test_environment,
 )
@@ -74,7 +81,94 @@ class ParentProductionTests(unittest.TestCase):
             _ = request.parent_production
 
 
+class PromotionEditConflictTests(unittest.TestCase):
+    def test_promotion_compares_cleaned_worktree_and_index_to_target(self) -> None:
+        with tempfile.TemporaryDirectory(dir=os.environ["ZONE_STATE"]) as temporary:
+            root = Path(temporary)
+            repo = root / "repo"
+            repo.mkdir()
+            environment = {**fixture_git_environment(root), "XDG_STATE_HOME": str(root / "state"),
+                           "CONF_DIR": str(repo / "config")}
+
+            def git(*arguments: str) -> str:
+                return subprocess.check_output(["git", *arguments], cwd=repo, env=environment, text=True).strip()
+
+            _ = git("init", "-q")
+            _ = git("config", "filter.fixture.clean", "sed '/^local:/d'")
+            _ = git("config", "filter.fixture.smudge", "cat")
+            _ = git("config", "filter.fixture.required", "true")
+            _ = (repo / ".gitattributes").write_text("*.txt filter=fixture\n")
+            files = (repo / "settings.txt", repo / "quote\" and\nnewline.txt")
+            removed = repo / "removed.txt"
+            link = repo / "link"
+            for file in (*files, removed):
+                _ = file.write_text("base\n")
+            link.symlink_to(removed.name)
+            base = commit_repository(repo, "Fixture base", env=environment)
+            for file in files:
+                _ = file.write_text("target\n")
+            files[1].chmod(0o755)
+            removed.unlink()
+            link.unlink()
+            link.symlink_to(files[0].name)
+            target = commit_repository(repo, "Fixture target", env=environment)
+            _ = git("reset", "--hard", base)
+
+            for file in files:
+                _ = file.write_text("target\nlocal: kept by the worktree\n")
+            files[1].chmod(0o755)
+            removed.unlink()
+            link.unlink()
+            link.symlink_to(files[0].name)
+            with mock.patch.dict(os.environ, environment, clear=True):
+                self.assertEqual(gate.promotion_edit_conflict(repo, target), "")
+                _ = git("add", "-u")
+                index = (repo / ".git/index").read_bytes()
+                self.assertEqual(gate.promotion_edit_conflict(repo, target), "")
+                self.assertEqual((repo / ".git/index").read_bytes(), index)
+
+                _ = files[0].write_text("different\nlocal: kept by the worktree\n")
+                refusal = 'promotion refused: tracked edits overlap promotion: "settings.txt"'
+                self.assertEqual(gate.promotion_edit_conflict(repo, target), refusal)
+                _ = git("add", "settings.txt")
+                _ = files[0].write_text("target\nlocal: kept by the worktree\n")
+                self.assertEqual(gate.promotion_edit_conflict(repo, target), refusal)
+
+                _ = git("reset", "--mixed", base)
+                files[0].chmod(0o755)
+                self.assertEqual(gate.promotion_edit_conflict(repo, target), refusal)
+                files[0].chmod(0o644)
+                _ = files[0].write_text("different\nlocal: kept by the worktree\n")
+                with self.assertRaisesRegex(OSError, "settings.txt.*not uptodate"):
+                    main_publish.install_live_checkout(repo, target, fast_forward=True, expected_head=base)
+                self.assertEqual(git("rev-parse", "HEAD"), base)
+                self.assertEqual(git("diff", "--cached", "--name-only"), "")
+                self.assertEqual(files[0].read_text(), "different\nlocal: kept by the worktree\n")
+
+                _ = files[0].write_text("target\nlocal: kept by the worktree\n")
+                _ = git("update-index", "--assume-unchanged", "--", files[1].name)
+                _ = git("update-index", "--skip-worktree", "--", link.name)
+                versions = [file.stat().st_ctime_ns for file in files]
+                main_publish.install_live_checkout(repo, target, fast_forward=True, expected_head=base)
+                self.assertEqual(git("rev-parse", "HEAD"), target)
+                self.assertEqual(git("status", "--porcelain"), "")
+                self.assertEqual([file.read_text() for file in files],
+                                 ["target\nlocal: kept by the worktree\n"] * len(files))
+                self.assertEqual([file.stat().st_ctime_ns for file in files], versions)
+
+
 class CheckpointTestFolderTests(unittest.TestCase):
+    def _cargo_example_environment(self, checkout: Path, package: Path) -> dict[str, str]:
+        metadata = json.dumps({"packages": [{"manifest_path": str(package / "Cargo.toml"),
+                                            "targets": [{"name": "demo", "kind": ["example"],
+                                                         "src_path": str(package / "examples/demo.rs")}]}]})
+        cargo = checkout / "cargo"
+        _ = cargo.write_text("#!/bin/sh\n"
+                             + '[ "$*" = "metadata --no-deps --format-version 1" ] || exit 1\n'
+                             + f"printf '%s\\n' {shlex.quote(metadata)}\n")
+        cargo.chmod(0o755)
+        return {"PATH": str(checkout) + os.pathsep + os.environ["PATH"]}
+
     def test_package_step_uses_the_manifest_name_and_package_folder(self) -> None:
         with tempfile.TemporaryDirectory(dir=os.environ["ZONE_STATE"]) as temporary:
             checkout = Path(temporary)
@@ -89,19 +183,24 @@ class CheckpointTestFolderTests(unittest.TestCase):
             self.assertEqual(steps[0].command[-2:], ["test", "aws-routing-proof"])
             self.assertEqual(steps[0].folder, package)
 
-    def test_example_step_uses_the_manifest_name_and_checkout_folder(self) -> None:
+    def test_example_step_uses_the_manifest_name_and_package_folder(self) -> None:
         with tempfile.TemporaryDirectory(dir=os.environ["ZONE_STATE"]) as temporary:
             checkout = Path(temporary)
             package = checkout / "crates/proof_crate"
-            package.mkdir(parents=True)
-            _ = (package / "Cargo.toml").write_text('[package]\nname = "aws-routing-proof"\nversion = "0.1.0"\n')
+            (package / "src").mkdir(parents=True)
+            (package / "src/lib.rs").touch()
+            (package / "examples").mkdir()
+            _ = (package / "examples/demo.rs").write_text("fn main() {}\n")
+            _ = (package / "Cargo.toml").write_text('[package]\nname = "aws-routing-proof"\nversion = "0.1.0"\n'
+                                                    + '[[example]]\nname = "demo"\npath = "examples/demo.rs"\n')
             production = production_doc.ProductionDocument(checkout / "production.md", "fixture", "merge", checkout,
                                                   checkout / "production.log", ZoneInfo("UTC"))
-            steps = checkpoint_gate.test_steps(production, ("crates/proof_crate/examples/demo.rs",), ())
+            with mock.patch.dict(os.environ, self._cargo_example_environment(checkout, package)):
+                steps = checkpoint_gate.test_steps(production, ("crates/proof_crate/examples/demo.rs",), ())
             self.assertEqual(len(steps), 2)
             self.assertEqual(steps[1].label, "example aws-routing-proof/demo")
             self.assertEqual(steps[1].command[-4:], ["example", "aws-routing-proof", "--name", "demo"])
-            self.assertEqual(steps[1].folder, checkout)
+            self.assertEqual(steps[1].folder, package)
 
     def test_package_commands_use_the_workspace_and_retries_use_the_package_folder(self) -> None:
         for workspace in (False, True):
@@ -117,6 +216,8 @@ class CheckpointTestFolderTests(unittest.TestCase):
                     _ = (package / "Cargo.toml").write_text('[package]\nname = "proof_crate"\nversion = "0.1.0"\n')
                     if workspace:
                         _ = (checkout / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/proof_crate"]\n')
+                        (package / "src").mkdir()
+                        (package / "src/lib.rs").touch()
                     verify = checkout / "verify.sh"
                     _ = verify.write_text(
                         f"#!{sys.executable}\nfrom pathlib import Path\nimport sys\n"
@@ -129,7 +230,10 @@ class CheckpointTestFolderTests(unittest.TestCase):
                                                           checkout / "production.log", ZoneInfo("UTC"))
                     log = checkout / "test.log"
                     merge_tests = ((sys.executable, "-c", "from pathlib import Path; print(f'merge={Path.cwd()}')"),)
-                    with mock.patch.dict(os.environ, {"MERGE_CHECKPOINT_VERIFY": str(verify)}):
+                    environment = {"MERGE_CHECKPOINT_VERIFY": str(verify)}
+                    if workspace:
+                        environment.update(self._cargo_example_environment(checkout, package))
+                    with mock.patch.dict(os.environ, environment):
                         _ = checkpoint_gate.run_checkpoint_test_steps(
                             production, (relative,), merge_tests, frozenset({"proof_crate"}), frozenset(), log,
                             merge_head="fixture-merge")
@@ -143,7 +247,7 @@ class CheckpointTestFolderTests(unittest.TestCase):
                     if retry:
                         self.assertIn("package_proof_crate_RERUN_EXIT=0", output)
                     if workspace:
-                        self.assertIn(f"example={checkout}\n", output)
+                        self.assertIn(f"example={package.resolve()}\n", output)
                     self.assertIn(f"merge={checkout}\n", output)
 
 
@@ -159,6 +263,32 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                          if key.startswith("GIT_")})
         self.env["GIT_CONFIG_SYSTEM"] = os.devnull
 
+    def test_bump_places_a_gate_while_the_parent_keeps_the_copy_lease(self) -> None:
+        self.prepare_bump_gate(blocked=False)
+        self.env["BUILDLOG_DIR"] = str(self.root / "buildlog")
+        self.env["BUILDLOG_GATE_TARGETS"] = "natedev"
+        queue = self.root / "queue"
+        queue.mkdir()
+        registry = "targets=natedev\nlanes.natedev.origin=99\n"
+        for folder in (self.root, queue):
+            _ = write_config_fixture(folder / "build_targets.conf", registry)
+        _ = caller_admission(self, queue, self.env)
+        self.production_doc(merge_tests_line="- **Merge tests:** `python3 scripts/production/gate.py --tests-only`")
+        launched = self.state / "gate-started"
+        checkpoint = self.checkpoint("scripts/production/gate.py", "\n".join((
+            "import os, subprocess",
+            "from pathlib import Path",
+            "os.fstat(int(os.environ['NUMBERED_COPY_LOCK_FD']))",
+            "assert Path(os.environ['BUILDLOG_PLACEMENT_FILE']).is_file()",
+            f"Path({str(launched)!r}).write_bytes(subprocess.check_output(['git', 'rev-parse', 'HEAD']))",
+        )))
+        result = self.run_checkpoint(checkpoint, "--bump")
+        self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
+        tip = self.git("rev-parse", "production", cwd=self.origin)
+        record = self.wait_bump_result(tip)
+        self.assertEqual(record["result"], "green", record)
+        self.assertEqual(launched.read_text().strip(), tip)
+
     def test_legacy_git_push_to_main_submits_one_sweep(self) -> None:
         _ = self.git("commit", "--allow-empty", "-m", "Publish the tested checkpoint",
                      "-m", "Change-Review: none — fixture publication", cwd=self.promote)
@@ -166,10 +296,379 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         production = production_doc.ProductionDocument(
             self.doc, "example", "main", self.promote, self.doc, ZoneInfo("UTC"))
         with (mock.patch.dict(os.environ, self.env, clear=True),
-              mock.patch.object(finished_output, "submit_unused_folder_sweep") as submit):
+              mock.patch.object(output_sweep_request, "submit_unused_folder_sweep") as submit):
             self.assertEqual(merge_checkpoint.push_git(production, tip), tip)
         self.assertEqual(self.git("rev-parse", "main", cwd=self.origin), tip)
         submit.assert_called_once_with(self.promote)
+
+    def test_a_queued_row_must_name_its_list_item_before_the_claim(self) -> None:
+        fixture_list_items(self.env, 2467)
+        self.write(self.unit, "src/plain.txt", "plain work\n")
+        _ = self.git("add", "src/plain.txt", cwd=self.unit)
+        _ = self.git("commit", "-m", "plain work", cwd=self.unit, fixture_trailer=False)
+        plain = self.git("rev-parse", "HEAD", cwd=self.unit)
+        _ = self.git("push", "origin", "alpha-branch", cwd=self.unit)
+        line = shlex.join(("alpha", "2", plain, "--started", STARTED, "--review-trial", TRIAL,
+                           "--delivers", "Delivers plain work."))
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            self.assertEqual(merge_checkpoint.fetch_queued_commit("example", line), "")
+            with self.assertRaisesRegex(production_doc.Refusal, f"{plain[:10]} names no List item"):
+                _ = merge_checkpoint.validate_queued_checkpoint("alpha", "example", "production", line)
+            _ = merge_checkpoint.validate_queued_checkpoint("alpha", "example", "production", f"{line} --list-item L2467")
+            with self.assertRaisesRegex(production_doc.Refusal, "is not in .*The queue fetches origin/alpha-branch"):
+                _ = merge_checkpoint.validate_queued_checkpoint("alpha", "example", "production",
+                                                            line.replace(plain, "f" * 40))
+
+    def test_the_queue_item_takes_part_in_the_item_resolution(self) -> None:
+        fixture_list_items(self.env, 2467)
+        self.write(self.unit, "src/plain.txt", "plain work\n")
+        _ = self.git("add", "src/plain.txt", cwd=self.unit)
+        _ = self.git("commit", "-m", "plain work", cwd=self.unit, fixture_trailer=False)
+        plain = self.git("rev-parse", "HEAD", cwd=self.unit)
+        self.write(self.unit, "src/named.txt", "named work\n")
+        _ = self.git("add", "src/named.txt", cwd=self.unit)
+        _ = self.git("commit", "-m", "named work", "-m", "Change-Review-Item: L9", cwd=self.unit, fixture_trailer=False)
+        named = self.git("rev-parse", "HEAD", cwd=self.unit)
+        _ = self.git("push", "origin", "alpha-branch", cwd=self.unit)
+
+        def line(commit: str, *options: str) -> str:
+            return shlex.join(("alpha", "2", commit, "--started", STARTED, "--review-trial", TRIAL,
+                               "--delivers", "Delivers work.", *options))
+
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            self.assertEqual(merge_checkpoint.fetch_queued_commit("example", line(named)), "")
+            self.assertEqual(merge_checkpoint.validate_queued_checkpoint(
+                "alpha", "example", "production", line(plain), list_item="L2467"), ("L2467",))
+            with self.assertRaisesRegex(production_doc.Refusal, "names L9, but --list-item is L6"):
+                _ = merge_checkpoint.validate_queued_checkpoint("alpha", "example", "production", line(named),
+                                                                list_item="L6")
+            with self.assertRaisesRegex(production_doc.Refusal, "The queue item L6 differs from --list-item L2467"):
+                _ = merge_checkpoint.validate_queued_checkpoint(
+                    "alpha", "example", "production", line(plain, "--list-item", "L2467"), list_item="L6")
+
+    def test_the_gate_jobs_use_the_saved_queue_item(self) -> None:
+        # astra round 2 P2-6 (List 2467): a row with only the queue --item keeps that item for its gate jobs.
+        request = cast(merge_checkpoint.MergeRequest,
+                       mock.Mock(list_item=None, items=("L6",), commit="a" * 40, phase="2"))
+        with mock.patch.object(copies, "resolve_item",
+                               return_value=admission_records.ItemRecord("L6", "SUBMITTED")) as resolve:
+            self.assertEqual(merge_checkpoint._checkpoint_item(request).item, "L6")  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(resolve.call_args.args[0], "L6")
+
+    def test_unnumbered_checkpoint_merge_keeps_the_item_for_ci(self) -> None:
+        fixture_list_items(self.env, 2467)
+        checkpoint = self.checkpoint(
+            subject="Checkpoint work\n\nChange-Review: none — fixture\nChange-Review-Item: L2467")
+        result = self.run_checkpoint(checkpoint, phase="2")
+        self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
+        merge = self.git("rev-parse", "refs/heads/production", cwd=self.origin)
+        self.assertEqual(self.git("rev-parse", f"{merge}^2", cwd=self.origin), checkpoint)
+        with mock.patch.dict(os.environ, {
+            "GITHUB_SHA": merge, "GITHUB_ACTIONS": "true", "HISTORY_DIR": str(self.root / "runner-history"),
+            admission_client.ITEM_ENV: "", admission_client.ITEM_SOURCE_ENV: "",
+        }):
+            item = ci_cargo_front.ci_job_item(["cargo", "test"], str(self.origin))
+        self.assertEqual(item, admission_records.ItemRecord("L2467", "SUBMITTED"))
+        self.assertIn("Change-Review-Item: L2467", self.git("show", "-s", "--format=%B", merge, cwd=self.origin))
+
+    def test_unnumbered_checkpoint_saves_the_explicit_list_item(self) -> None:
+        fixture_list_items(self.env, 2467)
+        checkpoint = self.checkpoint(subject="Checkpoint work\n\nChange-Review: none — fixture")
+
+        result = self.run_checkpoint(checkpoint, "--list-item", "L2467", delivers="Delivers the checkpoint work.")
+
+        self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
+        merge = self.git("rev-parse", "refs/heads/production", cwd=self.origin)
+        with mock.patch.dict(os.environ, {"UNIT_HISTORY_DIR": self.env["UNIT_HISTORY_DIR"]}):
+            record, = delivery_store.records_for_merge(merge)
+        self.assertEqual((record.source, record.item), (checkpoint, "L2467"))
+
+    def test_the_merge_keeps_every_resolved_item_with_a_request_item(self) -> None:
+        fixture_list_items(self.env, 5, 6)
+        checkpoint = self.checkpoint(subject="Work for List 5 and List 6\n\nChange-Review: none — fixture")
+
+        result = self.run_checkpoint(checkpoint, "--list-item", "L5", delivers="Delivers the checkpoint work.")
+
+        self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
+        merge = self.git("rev-parse", "refs/heads/production", cwd=self.origin)
+        message = self.git("show", "-s", "--format=%B", merge, cwd=self.origin)
+        self.assertIn("Change-Review-Item: L5\nChange-Review-Item: L6", message)
+        with mock.patch.dict(os.environ, {"UNIT_HISTORY_DIR": self.env["UNIT_HISTORY_DIR"]}):
+            records = delivery_store.records_for_merge(merge)
+        self.assertEqual(sorted(record.item for record in records), ["L5", "L6"])
+
+    def test_the_merge_uses_the_items_that_its_group_saved(self) -> None:
+        fixture_list_items(self.env, 2467)
+        self.write(self.unit, "src/plain.txt", "plain work\n")
+        _ = self.git("add", "src/plain.txt", cwd=self.unit)
+        _ = self.git("commit", "-m", "plain work", cwd=self.unit, fixture_trailer=False)
+        plain = self.git("rev-parse", "HEAD", cwd=self.unit)
+        _ = self.git("push", "origin", "alpha-branch", cwd=self.unit)
+        line = shlex.join(("alpha", "2", plain, "--started", STARTED, "--review-trial", TRIAL,
+                           "--delivers", "Delivers plain work."))
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            _ = self.git("fetch", "-q", "origin", "alpha-branch")
+            request = merge_checkpoint._batch_request(  # pyright: ignore[reportPrivateUsage]
+                line, "test", "example", "")._replace(items=("L2467",))
+            with mock.patch.object(merge_checkpoint, "request_items", side_effect=AssertionError("resolved again")):
+                self.assertIn("Change-Review-Item: L2467",
+                              merge_checkpoint.item_trailers(merge_checkpoint.merge_message(request), request.items))
+                head = merge_checkpoint.merge(request, save_delivery=False)
+        self.assertIn("Change-Review-Item: L2467", self.git("show", "-s", "--format=%B", head))
+
+    def test_the_merge_uses_the_phase_instance_that_recorded_the_checkpoint(self) -> None:
+        fixture_list_items(self.env, 2467)
+        checkpoint = self.checkpoint(subject="Checkpoint work\n\nChange-Review: none — fixture\nChange-Review-Item: L2467")
+        line = shlex.join(("alpha", "2", checkpoint, "--started", STARTED, "--review-trial", TRIAL,
+                           "--delivers", "Delivers checkpoint work."))
+        with mock.patch.dict(os.environ, {**self.env, "HOME": str(self.root)}, clear=True):
+            _ = self.git("fetch", "-q", "origin", "alpha-branch")
+            request = merge_checkpoint._batch_request(  # pyright: ignore[reportPrivateUsage]
+                line, "test", "example", "")._replace(items=("L2467",))
+            record = request.staff_record
+            assert record is not None
+            owner = record.by_id(request.unit.staff_id)
+            assert owner is not None
+            earlier, current = self.root / "checkpoint-run", self.root / "current-run"
+            owner = replace(owner, run=staff.OpenRun(current))
+            request = request._replace(staff_record=staff.StaffSnapshot(rows=(owner,)))
+            earlier_key = work_name.legacy_work_name("previous-session", "2")
+            for run, key in ((earlier, earlier_key), (current, work_name.legacy_work_name("current-session", "2"))):
+                directory = phase_reservation.phase_directory(run, "2")
+                directory.mkdir(parents=True)
+                _ = (directory / work_name.WORK_NAME_FILE).write_text(key)
+            directory = phase_reservation.phase_directory(earlier, "2")
+            recorder = earlier / recorder_state.STATE_FILENAME
+            _ = recorder.write_text(json.dumps({"phase": {"id": "2", "instance_id": "old-instance", "status": "completed"}}))
+            phase_reservation.reset_for_start(directory, "2")
+            _ = recorder.write_text(json.dumps({"open_phases": [{"id": "2", "instance_id": "new-instance"}]}))
+            _ = (directory / work_name.WORK_NAME_FILE).write_text(work_name.legacy_work_name("reopened-session", "2"))
+            runs = Path(self.env["UNIT_HISTORY_DIR"]) / "runs"
+            runs.mkdir(parents=True, exist_ok=True)
+            history = runs / "checkpoint.jsonl"
+            _ = history.write_text(json.dumps({
+                "schema_version": 1, "event_type": "checkpoint", "phase_id": "2", "session_dir": str(earlier),
+                "checkpoint_commit": checkpoint, "owner_staff_id": owner.id, "phase_instance_id": "old-instance",
+            }) + "\n")
+            clean_history = history.read_text()
+            with mock.patch.object(merge_checkpoint, "run_merge_command", wraps=merge_checkpoint.run_merge_command) as merge:
+                _ = history.write_text(clean_history + '{"event_type": "checkpoint",\n')
+                with self.assertRaisesRegex(checkpoint_gate.Stop, r"checkpoint\.jsonl: .*unreadable checkpoint records"):
+                    _ = merge_checkpoint.merge(request, save_delivery=False)
+                merge.assert_not_called()
+                second_event = clean_history.replace('"old-instance"', '"new-instance"')
+                _ = history.write_text(clean_history + second_event)
+                with self.assertRaisesRegex(checkpoint_gate.Stop, "more than one phase instance recorded checkpoint"):
+                    _ = merge_checkpoint.merge(request, save_delivery=False)
+                merge.assert_not_called()
+                _ = history.write_text(clean_history)
+                archive = directory / phase_reservation.INSTANCE_NAMES_DIR
+                parked = archive.with_name("parked-names")
+                _ = archive.rename(parked)
+                with self.assertRaisesRegex(checkpoint_gate.Stop, "no saved Berth name for phase instance old-instance"):
+                    _ = merge_checkpoint.merge(request, save_delivery=False)
+                merge.assert_not_called()
+                _ = parked.rename(archive)
+                _ = merge_checkpoint.merge(request, save_delivery=False)
+            merge.assert_called_once()
+            self.assertEqual(cast(object, merge.call_args.kwargs["berth_session"]), earlier_key)
+
+    def test_bound_release_uses_the_same_earlier_run_as_the_merge(self) -> None:
+        fixture_list_items(self.env, 2467)
+        checkpoint = self.checkpoint(subject="Checkpoint work\n\nChange-Review: none — fixture\nChange-Review-Item: L2467")
+        line = shlex.join(("alpha", "2", checkpoint, "--started", STARTED, "--review-trial", TRIAL,
+                           "--delivers", "Delivers checkpoint work."))
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            _ = self.git("fetch", "-q", "origin", "alpha-branch")
+            request = merge_checkpoint._batch_request(  # pyright: ignore[reportPrivateUsage]
+                line, "test", "example", "")._replace(items=("L2467",))
+            assert request.staff_record is not None
+            owner = request.staff_record.by_id(request.unit.staff_id)
+            assert owner is not None
+            earlier, current = self.root / "earlier", self.root / "current"
+            owner = replace(owner, kind="test_unit", name="i1716-test-release", run=staff.OpenRun(current),
+                            ownership=staff.RecordedOwnership(2, "claude", "natedev"))
+            request = request._replace(unit=request.unit._replace(name=owner.name),
+                                       staff_record=staff.StaffSnapshot((owner,)))
+            keys = [work_name.legacy_work_name(name, "2") for name in ("earlier-session", "current-session")]
+            directories: list[Path] = []
+            for run, key, reservation, commit in zip((earlier, current), keys, ("r1", "r2"),
+                                                     (checkpoint, self.git("rev-parse", "HEAD")), strict=True):
+                directory = phase_reservation.phase_directory(run, "2")
+                directories.append(directory)
+                directory.mkdir(parents=True)
+                _ = (directory / work_name.WORK_NAME_FILE).write_text(key)
+                _ = (directory / phase_reservation.STATE_FILE).write_text(json.dumps({
+                    "kind": phase_reservation.PENDING, phase_reservation.PENDING_FIELD: {
+                        "phase": "2", "checkpoint_commit": commit, "reservation_id": reservation,
+                        "coordination_run_id": "c1", "phase_start_head": commit}}))
+                _ = (run / recorder_state.STATE_FILENAME).write_text(json.dumps({
+                    "open_phases": [{"id": "2", "instance_id": run.name}]}))
+                bindings = run / phase_reservation.PHASE_BINDINGS
+                bindings.mkdir()
+                _ = (bindings / f"{owner.current_session}.2.json").write_text(json.dumps({
+                    "member": owner.id, "native_session": owner.current_session, "generation": 2,
+                    "work": {"run": str(run), "home": str(self.unit), "base_key": key,
+                             "phases": {run.name: {"directory": "2", "key": key}}},
+                }))
+            runs = Path(self.env["UNIT_HISTORY_DIR"]) / "runs"
+            runs.mkdir(parents=True, exist_ok=True)
+            _ = (runs / "checkpoint.jsonl").write_text(json.dumps({
+                "schema_version": 1, "event_type": "checkpoint", "phase_id": "2", "session_dir": str(earlier),
+                "checkpoint_commit": checkpoint, "owner_staff_id": owner.id, "phase_instance_id": earlier.name,
+            }) + "\n")
+            with (mock.patch.object(merge_checkpoint, "run_merge_command", wraps=merge_checkpoint.run_merge_command) as merge,
+                  mock.patch.object(phase_reservation, "_lifecycle", side_effect=[
+                      {"status": "active"}, {"status": "released_after_checkpoint", "protected_tip": checkpoint}]),
+                  mock.patch.object(phase_reservation, "session_reservation", return_value=("r1", "c1")),
+                  mock.patch.object(phase_reservation, "_berth") as berth,
+                  mock.patch.object(merge_checkpoint, "record"),
+                  mock.patch.object(merge_checkpoint, "record_land"),
+                  mock.patch.object(merge_checkpoint, "end_phase_scratch")):
+                _ = merge_checkpoint.merge(request, save_delivery=False)
+                self.assertEqual(cast(object, merge.call_args.kwargs["berth_session"]), keys[0])
+                merge_checkpoint.finish_checkpoint(request, checkpoint, "green")
+            berth.assert_called_once_with(self.unit, "release", "r1", session_key=keys[0])
+            self.assertTrue((directories[0] / phase_reservation.RELEASED_FILE).is_file())
+            self.assertTrue((directories[1] / phase_reservation.STATE_FILE).is_file())
+    def test_an_item_named_phase_gets_a_trailer_for_each_checked_item(self) -> None:
+        line = shlex.join(("alpha", "2", "0" * 40, "--started", STARTED, "--review-trial", TRIAL,
+                           "--delivers", "Delivers plain work."))
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            request = merge_checkpoint._batch_request(  # pyright: ignore[reportPrivateUsage]
+                line, "test", "example", "")._replace(phase="l2467", items=("L2467", "L5"))
+            message = merge_checkpoint.item_trailers("Merge l2467", request.items)
+        self.assertIn("Change-Review-Item: L2467\nChange-Review-Item: L5", message)
+
+    def _saved_item_merge(self) -> tuple[merge_checkpoint.MergeRequest, str]:
+        """Merge a commit that names L5 for a row whose group saved L6."""
+        fixture_list_items(self.env, 5, 6)
+        self.write(self.unit, "src/ancestor.txt", "ancestor work\n")
+        _ = self.git("add", "src/ancestor.txt", cwd=self.unit)
+        _ = self.git("commit", "-m", "ancestor work\n\nChange-Review-Item: L5", cwd=self.unit, fixture_trailer=False)
+        commit = self.git("rev-parse", "HEAD", cwd=self.unit)
+        _ = self.git("push", "origin", "alpha-branch", cwd=self.unit)
+        line = shlex.join(("alpha", "2", commit, "--started", STARTED, "--review-trial", TRIAL,
+                           "--delivers", "Delivers the work."))
+        _ = self.git("fetch", "-q", "origin", "alpha-branch")
+        request = merge_checkpoint._batch_request(  # pyright: ignore[reportPrivateUsage]
+            line, "test", "example", "")._replace(items=("L6",))
+        return request, merge_checkpoint.merge(request, save_delivery=False)
+
+    def test_the_publication_records_the_items_that_its_group_saved(self) -> None:
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            request, head = self._saved_item_merge()
+            merge_checkpoint.record_resumed_merge(request, head)
+            records = delivery_store.records_for_merge(head)
+        self.assertEqual(sorted(record.item for record in records), ["L6"])
+
+    def test_the_publication_stops_when_a_saved_item_has_no_record(self) -> None:
+        from scripts.production import merge_records
+
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            request, head = self._saved_item_merge()
+            with (mock.patch.object(merge_records, "record_delivery", return_value=()),
+                  self.assertRaisesRegex(checkpoint_gate.Stop, "L6")):
+                merge_checkpoint.record_resumed_merge(request, head)
+
+    def test_a_queued_row_fetch_failure_refuses_only_that_row(self) -> None:
+        fixture_list_items(self.env, 2467)
+        line = shlex.join(("alpha", "2", "f" * 40, "--started", STARTED, "--review-trial", TRIAL,
+                           "--delivers", "Delivers plain work.", "--list-item", "L2467"))
+        _ = self.git("remote", "set-url", "origin", str(self.root / "missing-origin"))
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            self.assertIn("git fetch origin alpha-branch", merge_checkpoint.fetch_queued_commit("example", line))
+            with self.assertRaisesRegex(production_doc.Refusal, "is not in .*The queue fetches origin/alpha-branch"):
+                _ = merge_checkpoint.validate_queued_checkpoint("alpha", "example", "production", line)
+
+    def test_a_queued_row_fetch_has_a_deadline(self) -> None:
+        line = shlex.join(("alpha", "2", "f" * 40, "--started", STARTED, "--review-trial", TRIAL,
+                           "--delivers", "Delivers plain work.", "--list-item", "L2467"))
+        stalled = change_review.ChangeReviewError("git fetch origin alpha-branch: no answer after 1 s")
+        with (mock.patch.dict(os.environ, self.env, clear=True),
+              mock.patch.object(change_review, "git_step", side_effect=stalled) as step):
+            self.assertEqual(merge_checkpoint.fetch_queued_commit("example", line), str(stalled))
+        self.assertEqual(step.call_args.args[2:4], ("fetch", "--no-prune"))
+
+    def test_checkpoint_refuses_a_list_item_that_conflicts_with_its_metadata(self) -> None:
+        fixture_list_items(self.env, 2467, 2468, 2469)
+        checkpoint = self.checkpoint(
+            subject="Checkpoint work\n\nChange-Review: none — fixture\nChange-Review-Item: L2467")
+        before = self.git("rev-parse", "refs/heads/production", cwd=self.origin)
+
+        # The commit names L2467. A phase that names another item refuses first (astra P1-4), then --list-item.
+        for phase, conflict in (("l2469", "its phase l2469 names L2469"), ("2", "--list-item is L2468")):
+            with self.subTest(phase=phase):
+                result = self.run_checkpoint(checkpoint, "--list-item", "L2468", phase=phase)
+
+                self.assertEqual(result.process.returncode, 1, result.process.stdout + result.process.stderr)
+                self.assertIn(f"{checkpoint[:10]} names L2467, but {conflict}; send it again with one item",
+                              result.process.stdout)
+                self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.gate_checkout), before)
+                self.assertEqual(self.git("rev-parse", "refs/heads/production", cwd=self.origin), before)
+        with mock.patch.dict(os.environ, {"UNIT_HISTORY_DIR": self.env["UNIT_HISTORY_DIR"]}):
+            self.assertEqual(delivery_store.records(), [])
+
+    def test_resumed_checkpoint_saves_the_explicit_list_item(self) -> None:
+        fixture_list_items(self.env, 2467)
+        checkpoint = self.checkpoint(subject="Checkpoint work\n\nChange-Review: none — fixture")
+        _ = self.git("merge", "--no-ff", "-m", f"Merge alpha phase 2 ({checkpoint[:7]}) into production", checkpoint)
+        merge = self.git("rev-parse", "HEAD")
+
+        result = self.run_checkpoint(checkpoint, "--list-item", "L2467", delivers="Delivers the checkpoint work.")
+
+        self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
+        self.assertEqual(self.git("rev-parse", "refs/heads/production", cwd=self.origin), merge)
+        with mock.patch.dict(os.environ, {"UNIT_HISTORY_DIR": self.env["UNIT_HISTORY_DIR"]}):
+            record, = delivery_store.records_for_merge(merge)
+        self.assertEqual((record.source, record.item), (checkpoint, "L2467"))
+
+    def test_resumed_checkpoint_uses_its_saved_list_item_trailer(self) -> None:
+        fixture_list_items(self.env, 2467, 2468)
+        checkpoint = self.checkpoint(subject="Checkpoint work\n\nChange-Review: none — fixture")
+        before = self.git("rev-parse", "HEAD")
+        _ = self.git("merge", "--no-ff", "-m", f"Merge alpha phase 2 ({checkpoint[:7]}) into production",
+                     "-m", "Change-Review-Item: L2467", checkpoint)
+        merge = self.git("rev-parse", "HEAD")
+
+        refused = self.run_checkpoint(checkpoint, "--list-item", "L2468", delivers="Delivers the checkpoint work.")
+
+        self.assertEqual(refused.process.returncode, 1, refused.process.stdout + refused.process.stderr)
+        self.assertIn(f"{checkpoint[:10]} names L2467, but --list-item is L2468; send it again with one item",
+                      refused.process.stdout)
+        self.assertEqual(self.git("rev-parse", "refs/heads/production", cwd=self.origin), before)
+        with mock.patch.dict(os.environ, {"UNIT_HISTORY_DIR": self.env["UNIT_HISTORY_DIR"]}):
+            self.assertEqual(delivery_store.records_for_merge(merge), [])
+
+        resumed = self.run_checkpoint(checkpoint, delivers="Delivers the checkpoint work.")
+
+        self.assertEqual(resumed.process.returncode, 0, resumed.process.stdout + resumed.process.stderr)
+        self.assertEqual(self.git("rev-parse", "refs/heads/production", cwd=self.origin), merge)
+        with mock.patch.dict(os.environ, {"UNIT_HISTORY_DIR": self.env["UNIT_HISTORY_DIR"]}):
+            record, = delivery_store.records_for_merge(merge)
+        self.assertEqual((record.source, record.item), (checkpoint, "L2467"))
+
+    def test_child_handoff_saves_the_explicit_list_item(self) -> None:
+        _ = self.child_production()
+        fixture_list_items(self.env, 2467)
+        checkpoint = self.checkpoint(subject="Style work\n\nChange-Review: none — fixture")
+
+        result = self.run_handoff(checkpoint, "--list-item", "L2467")
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        merge = self.git("rev-parse", "refs/heads/production", cwd=self.origin)
+        with mock.patch.dict(os.environ, {"UNIT_HISTORY_DIR": self.env["UNIT_HISTORY_DIR"]}):
+            record, = delivery_store.records_for_merge(merge)
+            delivery_store.record_path(checkpoint, "L2467").unlink()
+        self.assertEqual((record.source, record.item), (checkpoint, "L2467"))
+
+        resumed = self.run_handoff(checkpoint)
+
+        self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
+        self.assertEqual(self.git("rev-parse", "refs/heads/production", cwd=self.origin), merge)
+        with mock.patch.dict(os.environ, {"UNIT_HISTORY_DIR": self.env["UNIT_HISTORY_DIR"]}):
+            recovered, = delivery_store.records_for_merge(merge)
+        self.assertEqual((recovered.source, recovered.item), (checkpoint, "L2467"))
 
     def test_checkpoint_protects_enrolled_live_files_before_publication(self) -> None:
         for path, content, allowed, merge_on_main in (
@@ -271,6 +770,76 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                 self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), self.git("rev-parse", "HEAD"))
                 self.assertEqual(self.events("checkpoint-test"), [[]])
 
+    def record_serving_merge_unit(self, production: production_doc.Production) -> staff.StaffRow:
+        return staff.ensure("unit", name="example-merges", parent=staff.ReportsTo(production.owner.id),
+                            unit_type="merge", runtime_id=fixture_runtime_id("example-merges"))
+
+    def test_productions_share_the_serving_merge_unit_gate(self) -> None:
+        with mock.patch.dict(os.environ):
+            _ = os.environ.pop("MERGE_CHECKPOINT_GATE_ROOT", None)
+            production = production_doc.read_production("example")
+            merge_unit = self.record_serving_merge_unit(production)
+            child_doc = self.promote / "child-production.md"
+            _ = child_doc.write_text("# Child production\n")
+            child = production_doc.read_production(recorded_showrunner("child", child_doc, "example"))
+            self.assertNotEqual(child.checkout, production.checkout)
+
+            gate = merge_checkpoint.open_gate_checkout(production)
+            child_gate = merge_checkpoint.open_gate_checkout(child)
+
+            expected = self.root / "workspaces" / build_folders.repo_word(self.checkout) / merge_unit.name / "gate"
+            self.assertEqual(gate.checkout, expected)
+            self.assertEqual(child_gate.checkout, expected)
+            self.assertNotEqual(merge_checkpoint.single_green_path(gate), merge_checkpoint.single_green_path(child_gate))
+
+    def test_a_new_gate_checkout_links_its_target_to_its_build_folder(self) -> None:
+        with mock.patch.dict(os.environ):
+            _ = os.environ.pop("MERGE_CHECKPOINT_GATE_ROOT", None)
+            production = production_doc.read_production("example")
+            merge_unit = self.record_serving_merge_unit(production)
+            gate = merge_checkpoint.open_gate_checkout(production)
+            expected = build_folders.output_path(build_folders.repo_word(self.checkout), merge_unit.name, "gate")
+            self.assertEqual(gate.output, expected)
+            self.assertTrue(gate.output.is_relative_to(self.root), gate.output)
+            target = gate.checkout / "target"
+
+            merge_checkpoint.start_gate_checkout(gate, gate.start_tip)
+            self.assertEqual(target.readlink(), gate.output)
+            self.assertTrue(gate.output.is_dir())
+            _ = (target / "cache.txt").write_text("kept\n")
+
+            # The clean at the next gate start removes the link; the start links it again, and the output stays.
+            merge_checkpoint.start_gate_checkout(gate, gate.start_tip)
+            self.assertEqual(target.readlink(), gate.output)
+            self.assertEqual((gate.output / "cache.txt").read_text(), "kept\n")
+            self.assertEqual(self.git("status", "--porcelain", "--untracked-files=all", cwd=gate.checkout), "")
+
+    def test_gate_root_uses_the_serving_merge_unit_name(self) -> None:
+        with mock.patch.dict(os.environ, {"MERGE_CHECKPOINT_GATE_ROOT": self.env["MERGE_CHECKPOINT_GATE_ROOT"]}):
+            production = production_doc.read_production("example")
+            merge_unit = self.record_serving_merge_unit(production)
+
+            gate = merge_checkpoint.open_gate_checkout(production)
+
+        self.assertEqual(gate.checkout, self.root / "gates" / merge_unit.name)
+        git_dir = Path(self.git("rev-parse", "--absolute-git-dir", cwd=gate.checkout))
+        common = self.git("rev-parse", "--path-format=absolute", "--git-common-dir")
+        self.assertEqual((git_dir / "checkpoint-gate-owner").read_text(), f"{common}\n{merge_unit.name}\n")
+
+    def test_open_gate_checkout_reuses_the_merge_unit_gate(self) -> None:
+        with mock.patch.dict(os.environ, {"MERGE_CHECKPOINT_GATE_ROOT": self.env["MERGE_CHECKPOINT_GATE_ROOT"]}):
+            production = production_doc.read_production("example")
+            _ = self.record_serving_merge_unit(production)
+            gate = merge_checkpoint.open_gate_checkout(production)
+            self.write(gate.checkout, "gate-note.txt", "Retained gate\n")
+
+            with mock.patch.object(build_folders, "create_build_folder") as create:
+                reopened = merge_checkpoint.open_gate_checkout(production)
+
+        create.assert_not_called()
+        self.assertEqual(reopened.checkout, gate.checkout)
+        self.assertEqual((reopened.checkout / "gate-note.txt").read_text(), "Retained gate\n")
+
     def test_checkpoint_refuses_an_unowned_registered_gate_and_keeps_its_edits(self) -> None:
         checkpoint = self.checkpoint()
         showrunner = self.showrunner_state()
@@ -282,7 +851,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         result = self.run_checkpoint(checkpoint).process
 
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn("expected this production's private gate checkout", result.stdout)
+        self.assertIn("expected the private gate checkout for example", result.stdout)
         self.assertEqual((self.gate_checkout / tracked).read_text(), "Operator edit\n")
         self.assertEqual((self.gate_checkout / "operator-notes.txt").read_text(), "Operator notes\n")
         self.assertEqual(self.showrunner_state(), showrunner)
@@ -334,6 +903,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                 build = self.root / "build"
                 _ = write_config_fixture(self.root / "build_folders.conf",
                                          f"roots.workspace={workspace}\nroots.build={build}\nroots.build.natedev={build}\n"
+                                         + conf_fixture.main_checkout_setting("origin", self.checkout)
                                          + "locks.probe_wait_seconds=0.05\nlocks.probe_retry_seconds=0.005\n")
                 trees = {f"{unit}-work": workspace / "origin" / unit / "work" for unit in ("landed", "dirty", "absent")}
                 for unit in ("landed", "dirty", "absent"):
@@ -499,7 +1069,7 @@ done
                                   result.process.stdout)
                 else:
                     self.assertEqual(result.process.returncode, 0, result.process.stderr + result.process.stdout)
-                    self.assertIn("test: ok — as-built has no package tests", result.process.stdout)
+                    self.assertIn("test: ok — shrink and as-built have no package tests", result.process.stdout)
                     tree = self.git("ls-tree", "-r", "--name-only", "HEAD")
                     self.assertIn("docs/as-built/alpha.md", tree)
                     self.assertNotIn("docs/plans/alpha.md", tree)
@@ -790,13 +1360,23 @@ if "-E" not in args:
                 if outcome == "batch":
                     self.write(self.other, "src/beta.txt", "local batch item\n")
                     _ = self.git("add", "src/beta.txt", cwd=self.other)
-                    _ = self.git("commit", "-m", "beta work", cwd=self.other)
+                    _ = self.git("commit", "-m", "beta work",
+                                 "-m", "Change-Review: none — batch fixture", cwd=self.other)
                     _ = self.git("push", "origin", "beta-branch", cwd=self.other)
                     beta_tip = self.git("rev-parse", "HEAD", cwd=self.other)
                     flags = ("--started", STARTED, "--review-trial", TRIAL, "--delivers", DELIVERS)
                     batch = self.root / "batch.txt"
-                    _ = batch.write_text(shlex.join(["beta", "2", beta_tip, *flags]) + "\n"
-                                         + shlex.join(["alpha", "2", checkpoint, *flags]) + "\n")
+                    self.env["GATE_STATE_DIR"] = str(self.root / "gate-state")
+                    lines: list[str] = []
+                    with mock.patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+                        for unit, commit in (("beta", beta_tip), ("alpha", checkpoint)):
+                            label = f"{unit} 2"
+                            invocation = shlex.join((unit, "2", commit, *flags))
+                            land_queue.add(label, invocation=invocation, destination="sdlc", branch=repo_branch,
+                                           policy="all")
+                            land_queue.approve(label, commit, by="producer")
+                            lines.append(invocation)
+                    _ = batch.write_text("\n".join(lines) + "\n", encoding="utf-8")
                     result = self.invoke(["--production", "sdlc", "--batch", str(batch)])
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     landed = self.git("rev-parse", repo_branch, cwd=self.origin)
@@ -862,7 +1442,8 @@ if "-E" not in args:
                 if failure == "rustfmt missing module":
                     self.write(self.checkout, rust_file, "fn work() {}\n")
                     _ = self.git("add", rust_file)
-                    _ = self.git("commit", "-m", "Add alpha module")
+                    _ = self.git("commit", "-m", "Add alpha module",
+                                 "-m", "Change-Review: none — Rust module fixture")
                     _ = self.git("merge", "--ff-only", self.git("rev-parse", "HEAD"), cwd=self.unit)
                 self.write(self.checkout, "local-only.txt", "local commit must survive\n")
                 _ = self.git("add", "local-only.txt")
@@ -876,7 +1457,8 @@ if "-E" not in args:
                 progress = "still waiting for memory (47 min): place 8 in line"
                 if failure == "rustfmt missing module":
                     _ = self.git("rm", rust_file, cwd=self.unit)
-                    _ = self.git("commit", "-m", "Remove alpha module", cwd=self.unit)
+                    _ = self.git("commit", "-m", "Remove alpha module",
+                                 "-m", "Change-Review: none — Rust module fixture", cwd=self.unit)
                     checkpoint = self.git("rev-parse", "HEAD", cwd=self.unit)
                     _ = self.git("push", "origin", "alpha-branch", cwd=self.unit)
                 else:
@@ -884,7 +1466,8 @@ if "-E" not in args:
                 showrunner = self.showrunner_state()
                 if failure in ("gate-base-fetch", "gate-base-ref"):
                     arguments = (("fetch", "--no-prune", "--no-write-fetch-head", "origin",
-                                  "+refs/heads/production:refs/remotes/origin/production")
+                                  "+refs/heads/production:refs/remotes/origin/production",
+                                  "+refs/heads/main:refs/remotes/origin/main")
                                  if failure == "gate-base-fetch" else ("rev-parse", "refs/remotes/origin/production"))
                     original_git = merge_checkpoint.git
 
@@ -1080,7 +1663,8 @@ raise SystemExit(1)
 
         self.write(self.other, "crates/alpha/imported.txt", "other production\n")
         _ = self.git("add", "crates/alpha/imported.txt", cwd=self.other)
-        _ = self.git("commit", "-m", "checkpoint(other): already on another production", cwd=self.other)
+        _ = self.git("commit", "-m", "checkpoint(other): already on another production", cwd=self.other,
+                     fixture_trailer=False)
         foreign = self.git("rev-parse", "HEAD", cwd=self.other)
         _ = self.git("push", "origin", "HEAD:refs/heads/other-production", cwd=self.other)
         _ = self.git("fetch", "origin", cwd=self.unit)
@@ -1161,12 +1745,27 @@ raise SystemExit(1)
         with mock.patch.dict(os.environ, self.env):
             worktrees.write_record(worktrees.new_record(tree, branch, self.checkout, base, "alpha", ""))
 
-    def test_checkpoint_on_second_origin_branch_merges_the_checkpoint_and_names_branch(self) -> None:
+    # List 2628: four tests of about six cases each, so one test stays far under the direct-test time limit.
+    def test_checkpoint_on_second_origin_branch_with_a_branch_owner(self) -> None:
+        self.assert_second_origin_branch("live-owner", "recorded-unit", "staff-owner", "separate-rebase",
+                                         "linked-rebase", "linked-worktree")
+
+    def test_checkpoint_on_second_origin_branch_with_a_named_phase_or_main(self) -> None:
+        self.assert_second_origin_branch("ancestor", "explicit-phase", "reused-name", "direct-main", "direct-extra",
+                                         "local-only")
+
+    def test_checkpoint_on_second_origin_branch_with_a_moved_branch(self) -> None:
+        self.assert_second_origin_branch("suffix-only", "equal-patch", "merge-branch", "enrolled-merge-branch", "moved",
+                                         "local-moved")
+
+    def test_checkpoint_on_second_origin_branch_with_no_landing_or_promotion(self) -> None:
+        self.assert_second_origin_branch("unlanded", "local-unlanded", "delete-failed", "unresolved production",
+                                         "no-promotion")
+
+    def assert_second_origin_branch(self, *outcomes: str) -> None:
+        """The checkpoint on a second origin branch merges, and the branch is named or cleaned for each outcome."""
         suffix_ref = "refs/heads/archive/refs/heads/alpha-phase"
-        for outcome in ("live-owner", "recorded-unit", "staff-owner", "separate-rebase", "linked-rebase",
-                        "linked-worktree", "ancestor", "explicit-phase", "reused-name", "direct-main", "direct-extra",
-                        "local-only", "suffix-only", "equal-patch", "merge-branch", "enrolled-merge-branch", "moved",
-                        "local-moved", "unlanded", "local-unlanded", "delete-failed", "unresolved production", "no-promotion"):
+        for outcome in outcomes:
             with self.subTest(outcome=outcome):
                 shutil.rmtree(self.root)
                 _ = shutil.copytree(self.fixture_snapshot, self.root)
@@ -1505,6 +2104,94 @@ raise SystemExit(1)
         self.assertFalse(any(".venv" in arg for arg in all_args))
         self.assertIn("test: ok", result.process.stdout)
 
+    def test_a_markdown_path_that_a_test_names_keeps_the_tests(self) -> None:
+        self.production_doc()
+        first = self.run_checkpoint(self.checkpoint("scripts/test_words.py", 'WORDS = "docs/words.md"\n'))
+        self.assertEqual(first.process.returncode, 0, first.process.stdout + first.process.stderr)
+        checkpoint = self.checkpoint("docs/words.md", "# Words\n")
+
+        result = self.run_checkpoint(checkpoint)
+
+        self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
+        self.assertNotIn("test: skipped — docs-only", result.process.stdout)
+
+    def test_markdown_outside_docs_keeps_the_tests(self) -> None:
+        self.production_doc()
+        checkpoint = self.checkpoint("commands/alpha.md", "# Command\n")
+
+        result = self.run_checkpoint(checkpoint)
+
+        self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
+        self.assertNotIn("test: skipped — docs-only", result.process.stdout)
+
+    def test_docs_only_checkpoint_pushes_and_promotes_without_tests(self) -> None:
+        self.promotions = str(self.promote)
+        self.production_doc(merge_tests_line="- **Merge tests:** `missing-checkpoint-gate`")
+        _ = self.checkpoint("docs/plans/alpha.md", "# Plan\n")
+        _ = self.checkpoint("docs/as-built/alpha.md", "# As built\n")
+        checkpoint = self.checkpoint("docs/accounts.md", "# Accounts\n")
+        main = self.push_main_change("scripts/main.py", "VALUE = 1\n")
+
+        result = self.run_checkpoint(checkpoint)
+
+        output = result.process.stdout
+        self.assertEqual(result.process.returncode, 0, output + result.process.stderr)
+        self.assertEqual(output.count("test: skipped — docs-only (3 Markdown files)"), 1)
+        self.assertEqual(self.events("checkpoint-test"), [])
+        self.assertEqual(self.events("verify.sh"), [])
+        self.assertIn("tests skipped for docs-only checkpoint", self.log.read_text())
+        tip = self.git("rev-parse", "production", cwd=self.origin)
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.promote), tip)
+        self.assertEqual(self.git("merge-base", checkpoint, tip), checkpoint)
+        self.assertEqual(self.git("merge-base", main, tip), main)
+
+    def test_markdown_outside_plan_and_as_built_folders_runs_merge_tests(self) -> None:
+        _ = self.checkpoint("docs/plans/alpha.md", "# Plan\n")
+        checkpoint = self.checkpoint("CLAUDE.md", "# Instructions\n")
+
+        result = self.run_checkpoint(checkpoint)
+
+        self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
+        self.assertEqual(self.events("checkpoint-test"), [[]])
+        self.assertNotIn("test: skipped", result.process.stdout)
+
+    def test_docs_only_handoff_pushes_with_a_missing_merge_test_program(self) -> None:
+        self.production_doc(merge_tests_line="- **Merge tests:** `missing-checkpoint-gate`")
+        _ = self.child_production()
+        checkpoint = self.checkpoint("docs/accounts.md", "# Accounts\n")
+
+        result = self.run_handoff(checkpoint)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("test: skipped — docs-only (1 Markdown file)", result.stdout)
+        self.assertEqual(self.git("rev-parse", "production^2", cwd=self.origin), checkpoint)
+
+    def add_plan_reader(self) -> None:
+        fixture = self.checkpoint("scripts/test_plan.py", 'PLAN = "docs/plans/sdlc-phases-design.md"\n', push=False)
+        _ = self.git("merge", "--ff-only", fixture)
+        _ = self.git("push", "origin", "production", "production:main")
+
+    def test_a_shrink_of_a_plan_that_a_test_reads_runs_no_tests(self) -> None:
+        self.add_plan_reader()
+        checkpoint = self.checkpoint("docs/plans/sdlc-phases-design.md", "# Updated design\n",
+                                     subject="shrink(sdlc-phases-design): phase 2 — Complete the phase")
+
+        result = self.run_checkpoint(checkpoint, "--shrink", review=False)
+
+        self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
+        self.assertEqual(self.events("checkpoint-test"), [])
+        self.assertIn("test: ok — shrink and as-built have no package tests", result.process.stdout)
+
+    def test_python_path_in_plan_folder_runs_merge_tests(self) -> None:
+        _ = self.checkpoint("docs/as-built/alpha.md", "# As built\n")
+        checkpoint = self.checkpoint("docs/plans/alpha.py", "VALUE = 1\n")
+
+        result = self.run_checkpoint(checkpoint)
+
+        self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
+        self.assertEqual(self.events("checkpoint-test"), [[]])
+        self.assertNotIn("test: skipped", result.process.stdout)
+
     def test_red_gate_uses_the_unpushed_tip_and_checks_the_base_after_rollback(self) -> None:
         self.production_doc(merge_tests_line="- **Merge tests:** `env HERDR_BIN=/nonexistent/herdr "
                             + "python3 scripts/production/gate.py --checkout . --tests-only`")
@@ -1521,11 +2208,12 @@ raise SystemExit(1)
             self.assertNotIn("env", options)
             self.assertEqual(os.environ["BUILDLOG_UNIT"], "fixture-merge-unit")
             self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), original_tip)
-            self.assertEqual(command[:2], ["env", "HERDR_BIN=/nonexistent/herdr"])
-            self.assertEqual(command[4:8], ["run", "--repo", str(self.gate_checkout), "--commit"])
             tip = self.git("rev-parse", "HEAD", cwd=self.gate_checkout)
-            self.assertEqual(command[8:15], [tip, "--", "python3", "scripts/production/gate.py",
-                                            "--checkout", "{tree}", "--tests-only"])
+            self.assertEqual(command[2:15], [
+                "run", "--repo", str(self.gate_checkout), "--commit", tip,
+                "env", "HERDR_BIN=/nonexistent/herdr", "--",
+                "python3", "scripts/production/gate.py", "--checkout", "{tree}", "--tests-only",
+            ])
             _ = self.git("merge-base", "--is-ancestor", main, tip)
             tested.append(tip)
             if len(tested) < 3:
@@ -1797,8 +2485,6 @@ raise SystemExit(1)
                             ("--review-minutes", "14"), ("--ux-check-minutes", "4"),
                             ("--ux-repair-minutes", "1")):
             self.assertEqual(review[0][review[0].index(flag) + 1], value)
-        self.assertNotIn("--simplify-findings", review[0])
-        self.assertNotIn("--simplify-minutes", review[0])
         self.assertNotIn("--note", review[0])
 
     def test_a_checkpoint_merge_adds_a_review_row_beside_an_older_row(self) -> None:
@@ -1824,7 +2510,8 @@ raise SystemExit(1)
         first = self.run_checkpoint(self.checkpoint())
         self.assertEqual(first.process.returncode, 0, first.process.stderr + first.process.stdout)
         first_log = self.log.read_bytes()
-        sha = self.checkpoint(content="alpha repair\n", subject="repair alpha")
+        sha = self.checkpoint(content="alpha repair\n",
+                              subject="repair alpha\n\nChange-Review: none — repair fixture")
         failure = self.state / "fail-review_regime.py"
         failure.touch()
 
@@ -1871,18 +2558,69 @@ class TestPassedTests(unittest.TestCase):
         self.assertTrue(checkpoint_gate.test_passed(subprocess.CompletedProcess(["python3"], 0, "", "")))
 
 
+_GATE_SCOPE_CALLER = """import subprocess, sys
+sys.path.insert(0, sys.argv[1])
+from scripts.production import merge_checkpoint
+merge_checkpoint.GATE_SLICE = sys.argv[2]
+sleep = [sys.executable, "-c", "import time; time.sleep(600)"]
+quiet = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+scope = merge_checkpoint.gate_scope("a" * 40)
+gate = subprocess.Popen([*scope.prefix, *sleep], start_new_session=True, **quiet)
+held = subprocess.Popen(sleep, start_new_session=True, **quiet)
+print(gate.pid, held.pid, scope.unit, flush=True)
+"""
+
+
+def private_slice_name() -> str:
+    """Name a private test slice after the test process that owns it."""
+    return f"bumpgatetest_{os.getpid()}_{time.monotonic_ns()}.slice"
+
+
+def private_scope_name() -> str:
+    return f"bump-gate-caller-{os.getpid()}-{time.monotonic_ns()}.scope"
+
+
+@final
+@unittest.skipUnless(sys.platform == "linux", "gate scopes use the systemd user manager")
+class GateScopeTests(unittest.TestCase):
+    def test_a_stop_of_the_caller_scope_leaves_the_bump_gate_running(self) -> None:
+        private = private_slice_name()
+        caller = private_scope_name()
+        self.addCleanup(subprocess.run, ["systemctl", "--user", "stop", private], capture_output=True, check=False)
+        environment = {key: value for key, value in os.environ.items() if key != "BUILDLOG_SCOPE"}
+        started = subprocess.run(
+            ["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--slice={private}", f"--unit={caller}",
+             "--", sys.executable, "-c", _GATE_SCOPE_CALLER, str(Path(__file__).resolve().parents[2]), private],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, check=True, env=environment)
+        gate_text, held_text, unit = started.stdout.split()
+
+        _ = subprocess.run(["systemctl", "--user", "stop", caller], capture_output=True, timeout=60, check=True)
+
+        self.assertFalse(Path(f"/proc/{held_text}").exists())
+        self.assertIn(f"/{private}/{unit}", Path(f"/proc/{gate_text}/cgroup").read_text())
+
+
+@final
+class GateScopeEnvironmentTests(unittest.TestCase):
+    # linus Dec 11 (List 2467): the bump gate in its own scope kept the run slice of the merge run, and the AWS gate
+    # controller refused it with "the caller is outside its run slice".
+    def test_a_gate_in_its_own_scope_drops_the_run_slice(self) -> None:
+        scope = merge_checkpoint.GateScope("bump-gate-x.scope", ("systemd-run",))
+        environment = scope.environment({process_stop.DETACHED_SLICE_ENV: "builds-detached-r1.slice", "KEEP": "1"})
+        self.assertEqual(environment, {"KEEP": "1"})
+
+    def test_a_gate_without_its_own_scope_keeps_the_run_slice(self) -> None:
+        environment = {process_stop.DETACHED_SLICE_ENV: "builds-detached-r1.slice"}
+        self.assertEqual(merge_checkpoint.GateScope("", ()).environment(environment), environment)
+
+
 @final
 class MacPromotionPathTests(unittest.TestCase):
     def remote_command(self, promote_line: str) -> str:
         promotion = production_doc.promotion_from_doc([f"- **Promote:** {promote_line}"])
         assert isinstance(promotion, production_doc.PromoteTo)
         assert isinstance(promotion.mac, production_doc.MacCheckout)
-        done = subprocess.CompletedProcess(["ssh"], 0, "rc=0\n", "")
-        with mock.patch("scripts.production.merge_checkpoint.subprocess.run", return_value=done) as run:
-            _ = merge_checkpoint.pull_mac_checkout(promotion.mac.path, Path("/home/natepiano/.claude"))
-        argv = cast(list[str], run.call_args.args[0])
-        self.assertEqual(argv[:2], ["ssh", "mac"])
-        return argv[2]
+        return main_publish.mac_pull_command(promotion.mac.path, Path("/home/natepiano/.claude"))
 
     def test_tilde_mac_path_is_expanded_by_the_mac_shell(self) -> None:
         remote = self.remote_command("mac `~/.claude`")
@@ -1902,102 +2640,60 @@ class MacPromotionPathTests(unittest.TestCase):
                     main_publish, "ssh", return_value=subprocess.CompletedProcess(["ssh"], 0, output, "")):
                 self.assertIsInstance(main_publish.run_mac_pull("fixture pull", ssh_program="ssh"), expected)
 
-    def test_mac_pull_queues_only_connection_failures_and_preserves_zone_notices(self) -> None:
-        cases = (("offline", 255, "", "", main_publish.MacPullPending),
-                 ("partial offline receipt", 255, "rc=\n", "", main_publish.MacPullPending),
-                 ("receipt before output", 0, "rc=0\nunexpected output\n", "", checkpoint_gate.Stop),
-                 ("bare carriage return", 0, "diagnostic\rrc=0\n", "", checkpoint_gate.Stop),
-                 ("transport failed after success", 255, "rc=0\n", "", checkpoint_gate.Stop),
-                 ("remote failure", 0, "rc=1\n", "", checkpoint_gate.Stop),
-                 ("remote exit 255", 255, "rc=1\n", "", checkpoint_gate.Stop),
-                 ("pulled", 0, "rc=0\n", "", main_publish.MacPulled),
-                 ("pulled with zone", 0, "rc=0\n", "Zone changed", main_publish.MacPulled),
-                 ("offline with zone", 255, "", "Zone changed", main_publish.MacPullPending))
-        for label, code, output, text, expected in cases:
-            with self.subTest(label=label), tempfile.TemporaryDirectory(dir=os.environ["ZONE_STATE"]) as folder:
-                state = Path(folder)
-                ssh = state / "ssh"
-                _ = ssh.write_text(f"#!{sys.executable}\nimport sys\n"
-                                   + f"sys.stdout.write({output!r})\n"
-                                   + f"sys.stderr.write({'Mac asleep' if code == 255 else 'pull refused'!r})\n"
-                                   + f"sys.exit({code})\n")
-                ssh.chmod(0o755)
-                config = state / "merge_checkpoint.conf"
-                _ = config.write_text("# whole: 1..\nmac_pull_tries=2\n"
-                                      + "# range: 0..\nmac_pull_retry_seconds=0\n")
-                with mock.patch.dict(os.environ, {"ZONE_STATE": str(state / "zone"), "CONF_DIR": folder,
-                                                  "PATH": folder + os.pathsep + os.environ["PATH"]}):
-                    waiting = main_publish.PendingMacPull("zone", text, "2026-11-08", "earlier failure")
-                    if text or expected is not main_publish.MacPullPending:
-                        main_publish.queue(waiting)
-                    if expected is checkpoint_gate.Stop:
-                        with self.assertRaises(checkpoint_gate.Stop):
-                            _ = merge_checkpoint.pull_mac_checkout(PurePosixPath("~/.claude"), state)
-                        self.assertEqual(main_publish.read_queue(), waiting)
-                        continue
-                    outcome = merge_checkpoint.pull_mac_checkout(PurePosixPath("~/.claude"), state)
-                    self.assertIsInstance(outcome, expected)
-                    pending = main_publish.read_queue()
-                    if expected is main_publish.MacPullPending:
-                        self.assertIsInstance(pending, main_publish.PendingMacPull)
-                        assert isinstance(pending, main_publish.PendingMacPull)
-                        self.assertEqual(pending.text, text)
-                        self.assertIn("Mac asleep", pending.reason)
-                        self.assertEqual({path.name for path in (state / "zone").iterdir()}, {"mac.json", "mac.lock"})
-                        if text:
-                            self.assertEqual((pending.label, pending.since), (waiting.label, waiting.since))
-                    elif text:
-                        waiting = main_publish.PendingMacPull(waiting.label, waiting.text, waiting.since, waiting.reason, ())
-                        self.assertEqual(pending, waiting)
-                    else:
-                        self.assertIsInstance(pending, main_publish.NoPendingMacPull)
 
-        from scripts.lib import zone
 
-        for text in ("", "Zone changed"):
-            with self.subTest(custom_checkout=True, text=text), tempfile.TemporaryDirectory(dir=os.environ["ZONE_STATE"]) as folder:
-                state = Path(folder)
-                ssh = state / "ssh"
-                _ = ssh.write_text(f"#!{sys.executable}\n" + '''import json
-from pathlib import Path
-import sys
-state = Path(__file__).parent
-with (state / "ssh.log").open("a") as output:
-    output.write(json.dumps(sys.argv[1:]) + "\\n")
-if (state / "offline").exists():
-    print("Mac asleep", file=sys.stderr)
-    raise SystemExit(255)
-print("mac: fixture - sent" if "broadcast.py" in sys.argv[-1] else "rc=0")
-''')
-                ssh.chmod(0o755)
-                _ = (state / "merge_checkpoint.conf").write_text(
-                    "# whole: 1..\nmac_pull_tries=1\n# range: 0..\nmac_pull_retry_seconds=0\n")
-                offline = state / "offline"
-                offline.touch()
-                targets = ((PurePosixPath("~/custom checkout"), state / "first-source"),
-                           (PurePosixPath("/Users/fixture/second checkout"), state / "second-source"))
-                with mock.patch.dict(os.environ, {"ZONE_STATE": str(state / "zone"), "CONF_DIR": folder,
-                                                  "ZONE_SSH": str(ssh),
-                                                  "PATH": folder + os.pathsep + os.environ["PATH"]}):
-                    if text:
-                        main_publish.queue(main_publish.PendingMacPull("zone", text, "2026-11-08", "offline"))
-                    for mac, source in targets:
-                        self.assertIsInstance(merge_checkpoint.pull_mac_checkout(mac, source), main_publish.MacPullPending)
-                    offline.unlink()
-                    self.assertIsInstance(merge_checkpoint.pull_mac_checkout(PurePosixPath("~/.claude"), state),
-                                          main_publish.MacPulled)
-                    self.assertIsInstance(main_publish.read_queue(), main_publish.PendingMacPull)
-                    before_drain = len((state / "ssh.log").read_text().splitlines())
-                    _ = zone.drain(state, pulled=None)
-                    commands = [cast(list[str], json.loads(line))[-1]
-                                for line in (state / "ssh.log").read_text().splitlines()[before_drain:]]
-                    for mac, source in targets:
-                        self.assertTrue(any(f"cd {main_publish.remote_path(mac)} && {MAC_RECOVERY} && tip=$(git ls-remote" in command
-                                            and f"natedev:{source} main" in command for command in commands), commands)
-                    if text:
-                        self.assertTrue(any("broadcast.py" in command and text in command for command in commands), commands)
-                    self.assertIsInstance(main_publish.read_queue(), main_publish.NoPendingMacPull)
+@final
+class PublicationFailureTests(unittest.TestCase):
+    """astra round 4 P1-1, P1-6 and P1-7 (List 2467 rule 1): a tool failure never lets a merge run finish."""
 
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.reports: list[tuple[str, str]] = []
+
+    @override
+    def setUp(self) -> None:
+        self.reports.clear()
+        def record(_step: str, state: str, text: str) -> None:
+            self.reports.append((state, text))
+
+        _ = self.enterContext(mock.patch.object(step_report, "report", side_effect=record))
+
+    def publish_without_a_resolved_list(self, doc_text: str) -> int:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        doc = folder / "production.md"
+        _ = doc.write_text(doc_text, encoding="utf-8")
+        pair = change_review.RequiredPair(source="a" * 40, item="L3")
+        with (mock.patch.object(merge_checkpoint, "_publication_list", return_value=iter(())),
+              mock.patch.object(change_review, "merge_required_pairs", return_value=(pair,)),
+              mock.patch.object(sys, "stdin", new=mock.Mock(read=mock.Mock(return_value="")))):
+            return merge_checkpoint._publish_review_command(  # pyright: ignore[reportPrivateUsage]
+                [str(folder), str(doc), "production", "--require-merge", "b" * 40])
+
+    def test_a_run_with_items_and_a_list_that_does_not_resolve_fails(self) -> None:
+        status = self.publish_without_a_resolved_list("- **Change review:** `missing.md` — review list\n")
+        self.assertEqual(status, 1, self.reports)
+        self.assertIn("failed", [state for state, _ in self.reports])
+
+    def test_a_production_without_a_change_review_line_needs_no_entries(self) -> None:
+        self.assertEqual(self.publish_without_a_resolved_list("# Production\n"), 0, self.reports)
+
+    def test_an_unconfirmed_list_write_fails_the_run(self) -> None:
+        unconfirmed = change_review.ReviewListDurabilityUnconfirmed(Path("/list.md"), [], OSError("sync failed"))
+        with mock.patch.object(change_review, "list_ready_rows", side_effect=unconfirmed):
+            written = merge_checkpoint._write_publication_changes(  # pyright: ignore[reportPrivateUsage]
+                Path("/repo"), Path("/production.md"), "production", Path("/list.md"), True, None,
+                change_review.UNKNOWN_PRODUCER)
+        self.assertFalse(written)
+        self.assertIn("failed", [state for state, _ in self.reports])
+
+    def test_unreadable_live_files_hold_the_group(self) -> None:
+        from scripts.lib import main_sync
+
+        with (mock.patch.object(main_sync, "live_file_conflicts",
+                                side_effect=production_doc.ProductionPathsError("document unreadable")),
+              self.assertRaises(checkpoint_gate.Stop) as stop):
+            merge_checkpoint.require_live_files_clear(Path("/checkout"), "c" * 40, "merge")
+        self.assertFalse(merge_checkpoint._row_refusal(stop.exception))  # pyright: ignore[reportPrivateUsage]
 
 if __name__ == "__main__":
     _ = unittest.main()

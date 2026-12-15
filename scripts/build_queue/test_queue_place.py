@@ -6,6 +6,7 @@ from scripts.lib import atomic_file, build_folders, cancellation
 from contextlib import ExitStack, redirect_stderr, redirect_stdout, suppress
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, datetime
 import fcntl
 import functools
@@ -516,6 +517,33 @@ class QueuePlaceTests(unittest.TestCase):
             self.assertEqual(poll_times, [0, 1])
             cancel.assert_called_once()
 
+    def test_leaving_placement_closes_the_mac_busy_terminal_line(self) -> None:
+        self.check_terminal_line_closes_on_placement_end(client.LeftQueue())
+
+    def test_dispatch_refusal_closes_the_mac_busy_terminal_line(self) -> None:
+        from scripts.build_queue import placement
+
+        reason = "fixture dispatch refusal"
+        refusal = wire.DispatchStatus(placement.UnknownAssignment("episode", ""),
+            placement.ClosedAssignment(reason), placement.NoLaunchPermission(reason), reason)
+        self.check_terminal_line_closes_on_placement_end(refusal)
+
+    def check_terminal_line_closes_on_placement_end(self, end: client.LeftQueue | wire.DispatchStatus) -> None:
+        from scripts.build_queue.placement_test_support import placement_request
+
+        with AdmissionFixture() as fixture:
+            request = placement_request(fixture)
+            busy = wire.PlacementWait(request.episode, request.since, 1, (), wire.PlacementResourceWait("mac", "busy"))
+            with (mock.patch.object(queue, "time", fixture.clock),
+                  mock.patch.object(client, "acquire_placement", side_effect=[busy, end]),
+                  mock.patch.object(client, "cancel_placement") as cancel,
+                  mock.patch.dict(os.environ, {"BUILD_QUEUE_LOCAL_REASON": ""}),
+                  redirect_stderr(io.StringIO()) as terminal,
+                  mock.patch.object(terminal, "isatty", return_value=True)):
+                self.assertIs(queue.wait_for_placement(request, "placement ended"), end)
+            cancel.assert_called_once()
+            self.assertEqual(terminal.getvalue(), "\r\x1b[Kwaiting for mac: busy\n")
+
     def test_detached_module_scope_stays_in_builds_slice(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             builds = Path(directory) / "builds.slice"
@@ -777,6 +805,22 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
                                          (repository, "build", str(source.resolve()), 4 * GIB))
                         self.assertEqual(record.queue_waiter.get("repository_name"), repository)
                         self.assertEqual("verify" in record.queue_waiter, verified)
+
+    def test_admitted_step_sizes_a_new_step_as_a_cargo_build_in_its_repository_row(self) -> None:
+        with QueuePlaceFixture() as fixture:
+            source = fixture.root / "hana"
+            source.mkdir()
+            argv = [sys.executable, "-c", "pass"]
+            first = step_estimator.memory_config().program_first_peaks["cargo"]
+            with queue.admitted_step(source, argv):
+                record, = fixture.admission.server.reservations.values()
+                self.assertEqual((record.repo, record.worktree, record.need), ("hana", str(source.resolve()), first))
+                self.assertNotIn("verify", record.queue_waiter)
+            config = step_estimator.memory_config()
+            with (mock.patch.object(step_estimator, "memory_config", return_value=replace(config, program_first_peaks={})),
+                  self.assertRaisesRegex(queue.QueuePlaceRefused, "program_first_peak_gib.cargo")):
+                with queue.admitted_step(source, argv):
+                    self.fail("a step with no cargo first peak was admitted")
 
     def test_cargo_command_sizes_from_its_step_history(self) -> None:
         with QueuePlaceFixture() as fixture:

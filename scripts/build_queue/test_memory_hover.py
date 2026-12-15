@@ -23,7 +23,7 @@ from typing import TypedDict, cast
 from scripts.accounts import accounts
 from scripts.lint import memory_admit as gate
 from scripts.build_queue import limits_view, memory_feed, program_memory_feed, progress_profile as progress, queue_view, snapshot_codec
-from scripts.build_queue import test_memory_feed
+from scripts.build_queue import scheduled_runs, test_memory_feed
 from scripts.build_queue.memory_files import PAGE_NAME
 from scripts.lint.memory_test_support import admission_policy_fixture, write_config_fixture
 from scripts.lint import test_memory_admit as memory_tests
@@ -31,7 +31,7 @@ from scripts.lib import test_hang_guard
 from scripts.lib.build_steps import RECORDED_STEP_NAMES, read_step_names
 from scripts.message import unit_labels
 from scripts.review_links import page_frame
-from scripts.review_links.browser_test_support import chrome_page_dom
+from scripts.review_links.browser_test_support import chrome_page_dom, shared_chrome
 from scripts.review_links import new_item_dialog
 from scripts.production import staff
 from scripts.review_links import staff_names
@@ -248,7 +248,264 @@ WAIT_MEMORY_LABELS = ("Queue cap", "− Builds", "− Build reserved", "− Earl
                       "Free", "− Held elsewhere", "+ Released", "Short by")
 
 
+def scheduled_marks(runs: list[scheduled_runs.RunLog], at: int, span: int) -> scheduled_runs.Marks:
+    window = scheduled_runs.MarkWindow(at - span, span, bytearray((scheduled_runs.MARK_COLUMNS + 3) // 4))
+    for run in runs:
+        window.add(scheduled_runs.CompletedInvocation("fixture.service", run["start"], run["end"], run["status"]))
+    return window.marks()
+
+
+def scheduled_job(timer: str, name: str, description: str, schedule: str, next_run: int,
+                  runs: list[scheduled_runs.RunLog], at: int) -> scheduled_runs.JobRow:
+    return {"timer": timer, "name": name, "description": description, "schedule": schedule, "next_run": next_run,
+            "day": scheduled_marks(runs, at, scheduled_runs.DAY_SECONDS),
+            "week": scheduled_marks(runs, at, scheduled_runs.HISTORY_SECONDS)}
+
+
+def scheduled_fixture_script(timeline: scheduled_runs.Timeline, runs: list[scheduled_runs.RunLog]) -> str:
+    return """
+const fixtureReport = {kind: "IndexUnavailable", reason: "No costs in this fixture", scheduled_runs: __TIMELINE__};
+const fixtureLogs = __LOGS__;
+const fixtureLogRequests = [];
+Date.now = () => fixtureReport.scheduled_runs.read_at * 1000;
+globalThis.fetch = async name => {
+  const url = new URL(name, location.href);
+  if (url.pathname.endsWith('/report.json')) return Response.json(fixtureReport);
+  if (url.pathname === '/console/builds/scheduled-runs') {
+    const before = Number(url.searchParams.get('before'));
+    const limit = Number(url.searchParams.get('limit'));
+    const candidates = fixtureLogs.filter(run => run.end * 1e6 <= before);
+    const runs = candidates.slice(0, limit);
+    fixtureLogRequests.push(runs.map(run => run.id));
+    return Response.json({runs, before: candidates.length > limit ? runs.at(-1).end * 1e6 - 1 : null});
+  }
+  return new Response(null, {status: 404});
+};
+""".replace("__TIMELINE__", json.dumps(timeline)).replace("__LOGS__", json.dumps(runs))
+
+
 class MemoryHoverTests(unittest.TestCase):
+    def merge_step_tooltip(self, **group: object) -> list[object]:
+        row = {"key": "merge-step", "kind": "mac-build", "machine": "mac", "name": "fixture: test all",
+               "unit": "fixture", "repository": "hana", "used": 1.5, "started_at": 100, "read_at": 190,
+               "stage": {"kind": "MacBuilding"}, "merge_group": {"id": "g-fixture", "changes": 5, **group}}
+        return cast(list[object], self.page_expression(
+            "tooltipRows('row:merge-step', data).map(field => field.value)", {"read_at": 200, "walk": [row]}))
+
+    def test_step_tooltip_shows_the_merge_group_size(self) -> None:
+        fields = self.merge_step_tooltip(subset="g-fixture/s1", round=1, active=5, merged=0, sent_back=0, part="all")
+        self.assertIn("Merge group of 5 changes. This run tests all 5 together.", fields)
+
+    def test_step_tooltip_shows_the_bisect_size_and_outcomes(self) -> None:
+        fields = self.merge_step_tooltip(subset="g-fixture/s4", round=3, active=2, merged=1, sent_back=1, part="search")
+        self.assertIn("Merge group of 5 changes: 1 merged, 1 sent back. "
+                      + "This run tests 2 of the other 3 to find the change that fails.", fields)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Scheduled runs view.")
+    def test_scheduled_runs_switch_windows_and_request_only_the_visible_log_batch(self) -> None:
+        from scripts.build_queue.test_scheduled_runs import NIGHTLY, READ_AT, SYNC
+
+        with tempfile.TemporaryDirectory(prefix="scheduled-runs-") as directory:
+            page = Path(directory) / PAGE_NAME
+            _ = page.write_text(memory_feed.page_document(0), encoding="utf-8")
+            stamp = int(READ_AT.timestamp())
+            runs: list[scheduled_runs.RunLog] = [
+                {"id": f"{number:032x}", "start": stamp - age, "end": stamp - age + 300,
+                 "status": "failed" if number < 2 else "passed", "lines": [f"fixture log {number:02d}"],
+                 "assigned_unit": "builds/verify" if number == 0 else None,
+                 "assigned_at": stamp - 3000 if number == 0 else None,
+                 "fixed_at": stamp - 900 if number == 0 else None}
+                for number, age in enumerate((3600, 7200, *range(90000, 90000 + 13 * 3600, 3600)))
+            ]
+            nightly_description = ("Run the full type check and test suite on the main branch. "
+                                   "Send the results to the production owner when the run fails.")
+            timeline: scheduled_runs.Timeline = {
+                "read_at": stamp, "zone": "America/New_York",
+                "jobs": [
+                    scheduled_job(f"{NIGHTLY}.timer", "Nightly check", nightly_description,
+                                  "03:00 EST every day on natedev", stamp + 43200, runs, stamp),
+                    scheduled_job(f"{SYNC}.timer", "Claude sync", "Sync Claude on natedev.",
+                                  "Every 15 minutes on natedev", stamp + 900, [], stamp),
+                ],
+            }
+            browser = shared_chrome(self)
+            session = browser.session
+            _ = browser.command("Emulation.setDeviceMetricsOverride",
+                                {"width": 1200, "height": 900, "deviceScaleFactor": 1, "mobile": False}, session)
+            _ = browser.command("Emulation.setEmulatedMedia",
+                                {"features": [{"name": "prefers-color-scheme", "value": "dark"}]}, session)
+            hook = browser.command("Page.addScriptToEvaluateOnNewDocument",
+                                   {"source": scheduled_fixture_script(timeline, runs)}, session)
+            try:
+                browser.navigate(page.as_uri())
+                reply = browser.command("Runtime.evaluate", {
+                    "awaitPromise": True, "returnByValue": True, "expression": r"""
+(async () => {
+  const check = (pass, problem) => { if (!pass) throw new Error(problem); };
+  const until = (predicate, problem) => new Promise((resolve, reject) => {
+    if (predicate()) { resolve(); return; }
+    const observer = new MutationObserver(() => {
+      if (predicate()) { observer.disconnect(); clearTimeout(timeout); resolve(); }
+    });
+    const timeout = setTimeout(() => { observer.disconnect(); reject(new Error(problem)); }, 5000);
+    observer.observe(document.body, {childList:true, subtree:true, characterData:true, attributes:true});
+  });
+  await readReport("scheduled-runs-fixture");
+  const section = document.querySelector("#scheduled-runs");
+  check(section?.innerText.includes("Scheduled runs"), "The report shows Scheduled runs.");
+  const button = label => [...section.querySelectorAll("button")].find(item => item.textContent.includes(label));
+  const nightly = () => section.querySelector('[data-scheduled-timer="claude-nightly.timer"]');
+  const range24 = section.querySelector('[data-scheduled-days="1"]');
+  const range7 = section.querySelector('[data-scheduled-days="7"]');
+  check(range24?.getAttribute("aria-pressed") === "true", "The default window is Last 24 hours.");
+  check(nightly()?.innerText.includes("2 runs") && nightly().innerText.includes("2 failed"), "Count the recent runs.");
+  check(button("Claude sync")?.innerText.includes("0 runs"), "Show a timer with no runs.");
+  check(fixtureLogRequests.length === 0, "Do not request logs before a row click.");
+
+  nightly().scrollIntoView({block:"center"});
+  const point = nightly().getBoundingClientRect();
+  nightly().dispatchEvent(new PointerEvent("pointermove", {bubbles:true, pointerType:"mouse",
+    clientX:point.left + 10, clientY:point.top + 10}));
+  const tip = document.querySelector("#scheduled-tip");
+  check(tip?.getBoundingClientRect().width > 0, "Hover shows the timer tooltip.");
+  const labels = [...tip.querySelectorAll("dt")];
+  const fields = [...tip.querySelectorAll("dd")];
+  check(labels.map(node => node.textContent.trim()).join("|") === "What it does|Schedule|Next run", tip.innerText);
+  check(fields[0]?.textContent.includes("Run the full type check"), tip.innerText);
+  check(fields[1]?.textContent.includes("03:00 EST every day on natedev"), tip.innerText);
+  check(fields[2]?.textContent.includes("03:00 EST"), tip.innerText);
+  const left = node => node.getBoundingClientRect().left;
+  const range = document.createRange();
+  range.selectNodeContents(fields[0]);
+  const wrapped = [...range.getClientRects()];
+  check(wrapped.length > 1, "The fixture description must wrap.");
+  check(fields.every(node => Math.abs(left(node) - left(fields[0])) < 1)
+    && wrapped.every(rect => Math.abs(rect.left - left(fields[0])) < 1)
+    && labels.every(node => node.getBoundingClientRect().right <= left(fields[0])),
+    "Wrapped text stays in a single column beside the labels.");
+
+  range7.click();
+  check(section.querySelector('[data-scheduled-days="7"]')?.getAttribute("aria-pressed") === "true", "Select Last 7 days.");
+  check(nightly()?.innerText.includes("15 runs"), "The seven-day window includes 13 older runs.");
+  const track = nightly().querySelector("canvas");
+  const pixels = track.getContext("2d").getImageData(0, 0, track.width, track.height);
+  const hasMark = (age, red) => {
+    const x = Math.floor(track.width * (1 - age / (7 * 86400)));
+    const index = (11 * track.width + x + 1) * 4;
+    const [r, g, , alpha] = pixels.data.slice(index, index + 4);
+    return alpha > 0 && (red ? r > g : g > r);
+  };
+  check(hasMark(3600, true) && hasMark(90000, false), "Draw red and green marks at the run times.");
+  check(fixtureLogRequests.length === 0, "Changing the window must not request unselected logs.");
+  nightly().click();
+  const shown = index => [...section.querySelectorAll(".scheduled-run-log")]
+    .some(log => log.innerText.includes("fixture log " + String(index).padStart(2, "0")));
+  await until(() => shown(1), "The first two logs did not appear.");
+  check(fixtureLogRequests.length === 1 && fixtureLogRequests[0].length === 2, "Request only the first two logs.");
+  check(section.innerText.indexOf("fixture log 00") < section.innerText.indexOf("fixture log 01"),
+    "Show the newest log first.");
+  const firstLog = section.querySelector(".scheduled-run-log header").innerText;
+  check(firstLog.includes("Assigned to builds/verify at Mon, Dec 7 14:10")
+    && firstLog.includes("Fixed: Mon, Dec 7 14:45") && firstLog.includes("Time to fix: 40m"), firstLog);
+  check(section.innerText.includes("not recorded") && section.innerText.includes("—"), section.innerText);
+  check(!shown(2), "Keep older logs out of the first batch.");
+
+  section.querySelector("#scheduled-load-more").click();
+  await until(() => shown(11), "The next ten logs did not appear.");
+  check(fixtureLogRequests.length === 2 && fixtureLogRequests[1].length === 10 && !shown(12), "Request ten more logs per click.");
+  section.querySelector("#scheduled-load-more").click();
+  await until(() => shown(14), "The last three logs did not appear.");
+  check(fixtureLogRequests.length === 3 && fixtureLogRequests[2].length === 3, "Request each remaining log once.");
+  check(fixtureLogRequests.flat().every((id, index) => id === fixtureLogs[index].id),
+    "Request logs in newest-first order.");
+  const more = section.querySelector("#scheduled-load-more");
+  check(!more || more.hidden, "Hide the load control when all logs are visible.");
+  return "Scheduled runs checked";
+})()
+""",
+                }, session)
+            finally:
+                _ = browser.command("Page.removeScriptToEvaluateOnNewDocument", {"identifier": hook["identifier"]}, session)
+        self.assertNotIn("exceptionDetails", reply, reply)
+        self.assertEqual(cast(dict[str, object], reply["result"])["value"], "Scheduled runs checked")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Scheduled runs view.")
+    def test_an_open_scheduled_row_refreshes_one_log_and_keeps_older_logs(self) -> None:
+        from scripts.build_queue.test_scheduled_runs import NIGHTLY, READ_AT
+
+        with tempfile.TemporaryDirectory(prefix="scheduled-refresh-") as directory:
+            page = Path(directory) / PAGE_NAME
+            _ = page.write_text(memory_feed.page_document(0), encoding="utf-8")
+            stamp = int(READ_AT.timestamp())
+            runs: list[scheduled_runs.RunLog] = [
+                {"id": f"{number:032x}", "start": stamp - age, "end": stamp - age + 30,
+                 "status": "failed", "lines": [f"fixture log {number}"],
+                 "assigned_unit": None, "assigned_at": None, "fixed_at": None}
+                for number, age in enumerate((3600, 7200, 10800))
+            ]
+            job = scheduled_job(f"{NIGHTLY}.timer", "Nightly check", "Check main.", "Daily on natedev",
+                                stamp + 3600, runs, stamp)
+            timeline: scheduled_runs.Timeline = {"read_at": stamp, "zone": "UTC", "jobs": [job]}
+            browser = shared_chrome(self)
+            session = browser.session
+            hook = browser.command("Page.addScriptToEvaluateOnNewDocument",
+                                   {"source": scheduled_fixture_script(timeline, runs)}, session)
+            try:
+                browser.navigate(page.as_uri())
+                reply = browser.command("Runtime.evaluate", {"awaitPromise": True, "returnByValue": True,
+                    "expression": """
+(async () => {
+  await readReport("initial");
+  const waitForLogs = () => new Promise(resolve => {
+    const observer = new MutationObserver(() => {
+      if (document.querySelector("#scheduled-log-count").textContent.includes("Showing")) {
+        observer.disconnect();
+        resolve();
+      }
+    });
+    observer.observe(document.querySelector("#scheduled-log-count"), {childList:true});
+  });
+  let displayed = waitForLogs();
+  document.querySelector("[data-scheduled-timer]").click();
+  await displayed;
+  displayed = waitForLogs();
+  document.querySelector("#scheduled-load-more").click();
+  await displayed;
+  const picked = fixtureLogs[0];
+  picked.fixed_at = picked.end + 120;
+  const refreshed = fixtureReport.scheduled_runs;
+  refreshed.read_at += 300;
+  displayed = waitForLogs();
+  renderScheduledRuns(structuredClone(refreshed));
+  await displayed;
+  const newRun = {...picked, id: "f".repeat(32), start: picked.start + 60, end: picked.end + 60,
+    lines: ["newest output"], fixed_at: null};
+  fixtureLogs.unshift(newRun);
+  refreshed.read_at += 300;
+  refreshed.jobs[0].week.count = 4;
+  refreshed.jobs[0].day.count = 4;
+  refreshed.jobs[0].week.running = 1;
+  refreshed.jobs[0].day.running = 1;
+  displayed = waitForLogs();
+  renderScheduledRuns(structuredClone(refreshed));
+  await displayed;
+  return {
+    logRequests: fixtureLogRequests.map(batch => batch.length),
+    shown: [...document.querySelectorAll(".scheduled-run-log pre")].map(log => log.textContent),
+    fixed: document.querySelectorAll(".scheduled-run-log header")[1].textContent.includes("Time to fix: 2m"),
+    row: document.querySelector(".scheduled-count").textContent,
+    count: document.querySelector("#scheduled-log-count").textContent
+  };
+})()
+"""}, session)
+            finally:
+                _ = browser.command("Page.removeScriptToEvaluateOnNewDocument", {"identifier": hook["identifier"]}, session)
+        self.assertNotIn("exceptionDetails", reply, reply)
+        self.assertEqual(cast(dict[str, object], reply["result"])["value"], {
+            "logRequests": [2, 1, 1, 1], "shown": ["newest output", "fixture log 0", "fixture log 1", "fixture log 2"],
+            "fixed": True, "row": "4 runs · 3 failed · Running", "count": "Running. Showing 4 of 4 runs.",
+        })
+
     def test_build_limits_move_names_and_wait_reasons_to_hover(self) -> None:
         wait = limits_view.WaitGroup(limits_view.WaitWords("1 run waits for space.", "{count} runs wait for space."),
                                      ["Test <one>", "Test two"])
@@ -542,16 +799,6 @@ class MemoryHoverTests(unittest.TestCase):
         self.assertEqual(rows[0]["label"], "core  services · Phase 56c pass 2 stage CPU")
         self.assertEqual(fields.get("Showrunner"), "cargo-liner")
 
-    def test_mac_tooltip_shows_the_raw_unit_once_when_what_matches_it(self) -> None:
-        fixture = test_memory_feed.MemoryFeedTests()
-        self.addCleanup(fixture.doCleanups)
-        fixture.setUp()
-        reading = fixture.handler_mac_page(recorded_unit="core  services", caller_unit="core  services",
-                                           what="core  services")
-        rows = self.read_work_tooltip(reading, "mac-build")
-        self.assertEqual(rows[0]["label"], "core  services")
-        self.assertEqual([field["value"] for field in rows if field["label"] == "Showrunner"], ["cargo-liner"])
-
     def test_mac_tooltip_uses_the_base_owner_when_the_matched_caller_has_no_showrunner(self) -> None:
         fixture = test_memory_feed.MemoryFeedTests()
         self.addCleanup(fixture.doCleanups)
@@ -649,7 +896,7 @@ class MemoryHoverTests(unittest.TestCase):
         guest = next(row for row in fixture.guest_gate_page()["walk"] if row.get("guest_run"))
         reading = {"total": 64, "read_at": 200, "walk": [
             {"name": "gpu", "kind": "cloud", "machine": "hana-gpu", "machine_name": "g6.2xlarge"},
-            {"name": "cpu", "kind": "cloud", "machine": "aws-hana", "machine_name": "—"},
+            {"name": "cpu", "kind": "cloud", "machine": "hana-gpu", "machine_name": "—"},
             {"name": "fixture", "kind": "cloud", "machine": "aws", "machine_name": "Feed value"},
             snapshot_codec.snapshot_value(native), snapshot_codec.snapshot_value(guest)]}
         rendered = self.page_expression("(renderWalk(data), $('walk').innerHTML)", reading, walk=True)
@@ -738,13 +985,13 @@ class MemoryHoverTests(unittest.TestCase):
         guest = {"name": "builder: gate", "unit": "builder", "showrunner": "builds", "queued": True,
                  "started_at": 100, "used": 1, "reserved": 0, "counted": 1, "machine": "mac-linux",
                  "guest_run": {"target": "mac-linux", "attempt": "guest-attempt"},
-                 "targets": ["natedev", "mac-linux", "hana-aws"], "runs_on": "natedev or mac-linux or hana-aws",
+                 "targets": ["natedev", "mac-linux", "hana-gpu"], "runs_on": "natedev or mac-linux or hana-gpu",
                  "title": {"unit": "builder", "step": "gate"}}
         native = {**guest, "name": "builder: mac gate", "machine": "mac", "guest_run": None,
-                  "targets": ["mac", "natedev", "mac-linux", "hana-aws"], "runs_on": "mac or natedev or mac-linux or hana-aws"}
+                  "targets": ["mac", "natedev", "mac-linux", "hana-gpu"], "runs_on": "mac or natedev or mac-linux or hana-gpu"}
         waiting = {"name": "builder: gate", "unit": "builder", "showrunner": "builds", "caller": "test",
                    "since": 100, "need": 1, "title": {"unit": "builder", "step": "test affected"},
-                   "targets": ["natedev", "mac-linux", "hana-aws"]}
+                   "targets": ["natedev", "mac-linux", "hana-gpu"]}
         data = {"total": 64, "cap": 48, "taken": 4, "read_at": 200, "walk": [row, ci, guest, native], "waiters": [waiting]}
         rendered = cast(list[str], self.page_expression("(()=>{" + setup + "renderWalk(data);"
             + "return [$('walk').innerHTML, ...data.walk.map(row => tooltipHtml('row:'+row.key, data))];})()", data, walk=True))
@@ -781,7 +1028,7 @@ class MemoryHoverTests(unittest.TestCase):
         waiting_target = root.find(".//tr[@data-tip='wait:fixture-wait-0']/td[@class='machine']")
         assert waiting_target is not None
         self.assertEqual([(icon.get("class"), icon.get("aria-label"), icon.get("data-machine")) for icon in waiting_target],
-                         [("machine machine-icon dim", name, name) for name in ("natedev", "mac-linux", "hana-aws")])
+                         [("machine machine-icon dim", name, name) for name in ("natedev", "mac-linux", "hana-gpu")])
         # Each machine name in the hover shows in its machine color.
         def machines(*names: str) -> str:
             return " or ".join(f'<span class="machine" data-machine="{name}">{name}</span>' for name in names)
@@ -795,8 +1042,8 @@ class MemoryHoverTests(unittest.TestCase):
             return re.findall(r'<span class="machine machine-icon" data-machine="[^"]+"[^>]*role="img" aria-label="([^"]+)">',
                               found.group(1))
 
-        self.assertEqual(target_icons(rendered[3]), ["natedev", "mac-linux", "hana-aws"])
-        self.assertEqual(target_icons(rendered[4]), ["mac", "natedev", "mac-linux", "hana-aws"])
+        self.assertEqual(target_icons(rendered[3]), ["natedev", "mac-linux", "hana-gpu"])
+        self.assertEqual(target_icons(rendered[4]), ["mac", "natedev", "mac-linux", "hana-gpu"])
         self.assertNotIn("Named targets", rendered[3] + rendered[4])
         self.assertEqual(root.findtext(".//div[@data-run='fixture-run-1']//span[@class='name']"), "hana CI")
         self.assertEqual(root.findtext(".//div[@data-run='fixture-run-1']//span[@class='owner']"), "")
@@ -815,7 +1062,6 @@ class MemoryHoverTests(unittest.TestCase):
             "mac-linux": ("#machine-apple", "#machine-linux", None),
             "aws": ("#machine-cloud", None, None),
             "claude-aws": ("#machine-cloud", "#machine-linux", None),
-            "hana-aws": ("#machine-cloud", None, "🌸"),
             "hana-gpu": ("#machine-cloud", None, "⚡"),
         }
         self.assertEqual(len(set(forms.values())), len(forms))
@@ -1294,6 +1540,26 @@ document.querySelector('#result').textContent = JSON.stringify({
         self.assertEqual(testing["duration"].get("style"), "--dur-h:4.0;--dur-s:92.0%;--dur-l:56.0%")
         self.assertIsNone(other["duration"].get("data-dur"))
 
+    def test_running_duration_turns_yellow_at_20_minutes_and_red_after_40_minutes(self) -> None:
+        cases = (
+            (20 * 60 - 1, "--dur-h:105.0;--dur-s:60.0%;--dur-l:55.0%"),
+            (20 * 60, "--dur-h:58.0;--dur-s:88.0%;--dur-l:57.0%"),
+            (40 * 60, "--dur-h:46.0;--dur-s:88.0%;--dur-l:57.0%"),
+            (40 * 60 + 1, "--dur-h:4.0;--dur-s:55.0%;--dur-l:64.0%"),
+        )
+        read_at = 3700
+        data = {"total": 64, "cap": 48, "taken": 4, "read_at": read_at, "waiters": [],
+                "walk": [{"name": f"run at {seconds} seconds", "queued": True, "started_at": read_at - seconds,
+                          "used": 1, "reserved": 0, "counted": 1} for seconds, _ in cases]}
+        rendered = self.page_expression("(renderWalk(data), $('walk').innerHTML)", data, walk=True)
+        root = ElementTree.fromstring(f"<root>{rendered}</root>")
+        for index, (seconds, style) in enumerate(cases):
+            with self.subTest(seconds=seconds):
+                cell = root.find(f".//tr[@data-tip='row:fixture-run-{index}']/td[@class='duration']")
+                assert cell is not None
+                self.assertEqual(cell.get("data-dur"), "")
+                self.assertEqual(cell.get("style"), style)
+
     def test_a_waiting_row_note_shows_only_its_reason_and_the_hover_shows_the_job_start(self) -> None:
         started = "10:14 PST · 1h 10m ago"
         held = "natedev is held by fps for Phase 3 timing; waiting for release"
@@ -1509,8 +1775,8 @@ document.querySelector('#result').textContent = JSON.stringify({
     def test_the_running_row_tooltip_shows_tokens_and_the_header_shows_the_pool(self) -> None:
         data = {"total": 64, "cap": 48, "taken": 4, "read_at": 200,
                 "waiters": [{"name": "queued nextest", "need": 1, "since": 120}],
-                "walk": [{"name": "hana nextest", "queued": True, "pid": 10, "tokens": 3, "progress": {"kind": "NoProgress"}},
-                         {"name": "mac nextest", "queued": True, "pid": 11, "progress": {"kind": "NoProgress"}},
+                "walk": [{"name": "hana nextest", "queued": True, "machine": "natedev", "pid": 10, "tokens": 3, "progress": {"kind": "NoProgress"}},
+                         {"name": "mac nextest", "queued": True, "machine": "mac", "pid": 11, "progress": {"kind": "NoProgress"}},
                          {"name": "fixture between steps", "queued": True, "pid": 12, "between_steps": True},
                          {"name": "Mac", "kind": "mac-unavailable", "status": "The Mac reading failed."}]}
         rendered = self.page_expression("(renderWalk(data), $('walk').innerHTML)", data, walk=True)
@@ -1520,6 +1786,13 @@ document.querySelector('#result').textContent = JSON.stringify({
             "[...data.walk.map(row => 'row:'+row.key), ...data.waiters.map(row => 'wait:'+row.key)]"
             + ".map(key => tooltipRows(key,data).find(field => field.label === 'Tokens')?.value)", data, walk=True)
         self.assertEqual(tips, ["3", "—", None, None, None])
+        with self.subTest(machine_filter="mac"):
+            title, filtered = cast(list[str], self.page_expression(
+                "(machineFilter = 'mac', renderWalk(data), [$('walk-title').textContent, $('walk').innerHTML])",
+                data, walk=True))
+            self.assertEqual(title, "Running, in start order (1)")
+            rows = ElementTree.fromstring(f"<root>{filtered}</root>").findall(".//tbody/tr")
+            self.assertEqual([row.get("data-tip") for row in rows], ["row:fixture-run-1"])
         gib = 1024 ** 3
         for pool, expected in (({"kind": "TokenPool", "total": 31, "free": 4, "memory_floor_bytes": 12 * gib, "paused": True},
                                 [("Total", "31"), ("Available", "4")]),
@@ -1770,7 +2043,7 @@ document.querySelector('#result').textContent = JSON.stringify({
 
     def test_fixed_final_route_names_natedev_and_its_reason_in_the_tooltip(self) -> None:
         from datetime import UTC
-        from scripts.build_queue import admission_client, execution_identity, placement, target_availability
+        from scripts.build_queue import execution_identity, placement, target_availability
         from scripts.build_targets import target_config
         from scripts.mac_test import claim_state
         from scripts.build_hold.owning_session import NoOwningSession
@@ -1780,7 +2053,7 @@ document.querySelector('#result').textContent = JSON.stringify({
         constraints = placement.PlacementConstraints(execution_identity.SourceKeyKnown("source"), ("cargo", "check"),
             "/fixture", "", NoOwningSession(), (placement.PlacementCandidate(mac,
                 placement.FixedExclusion("full gate runs on natedev")), placement.PlacementCandidate(local)))
-        route = admission_client.constrained_step_route(target_config.ANY_ELIGIBLE_TARGET, constraints)
+        route = placement.constrained_step_route(target_config.ANY_ELIGIBLE_TARGET, constraints)
         shown = memory_feed.step_runs_on(route, target_availability.MacRoutes((), {}, UTC), "check", "/fixture", "")
         data = {"read_at": 200, "waiters": [{"name": "cargo-liner check", "since": 100, "need": 5,
             "runs_on": shown.text(), "because": shown.reason}]}
@@ -1903,6 +2176,85 @@ document.querySelector('#result').textContent = JSON.stringify({
                 hover = cast(list[str], self.page_expression(
                     "tipText('row:fixture-run-0', data)", {"read_at": 400, "walk": [row]}))
                 self.assertEqual(hover[1], "Showrunner  fixture-production\nTokens  —\n" + expected.removesuffix("\n"))
+
+    def test_running_trial_row_and_hover_show_the_wait_and_its_details(self) -> None:
+        run: dict[str, object] = {"name": "fixture nextest", "unit": "fixture", "queued": True,
+            "reserved": 0, "counted": 0, "started_at": 100, "machine": "hana-gpu", "assignment_target": "hana-gpu"}
+        holder_file = "a" * 64 + ".holder"
+        lock_details = (("text", "eu-south-2"), ("text", "shared-input"),
+                        ("path", "/state/trial/input-wait.json"), ("path", f"/state/input-locks/{holder_file}"))
+        capacity_details = (("path", "/state/trial/capacity-round-3.json"),)
+        capacity_text = "GPU capacity round 3: no eligible offer"
+        for text, hover, measured, details in (
+            ("waits for trial holder-trial (upload since 14:02)", "trial holder-trial (upload since 14:02)", False, lock_details),
+            ("waits for an unknown holder", "an unknown holder", False, lock_details),
+            (capacity_text, capacity_text, True, capacity_details),
+        ):
+            with self.subTest(text=text):
+                row = {**run, "used": 1 if measured else {"kind": "RemoteMemoryUnavailable"},
+                       "trial_wait": {"text": text, "hover_text": hover,
+                                      "details": [{"kind": kind, "text": value} for kind, value in details]}}
+                data = {"total": 64, "cap": 48, "taken": 4, "read_at": 200, "waiters": [], "walk": [row]}
+                table, tip_html = cast(tuple[str, str], self.page_expression(
+                    "(renderWalk(data), [$('walk').innerHTML, tooltipHtml('row:fixture-run-0', data)])", data, walk=True))
+                self.assertIn(text, table)
+                for _, value in details:
+                    self.assertNotIn(value, table)
+                fields = list(ElementTree.fromstring(tip_html))
+                labels = [field.text for field in fields if field.tag == "dt"]
+                with self.subTest(field="Waits for"):
+                    self.assertEqual(labels.count("Waits for"), 1)
+                    index = next(i for i, field in enumerate(fields) if field.tag == "dt" and field.text == "Waits for")
+                    self.assertEqual(fields[index + 1].text or fields[index + 2].text, hover)
+                with self.subTest(field="Details"):
+                    index = next(i for i, field in enumerate(fields) if field.tag == "dt" and field.text == "Details")
+                    values = fields[index + 2:index + 2 + len(details)]
+                    self.assertEqual(["".join(value.itertext()) for value in values], [value for _, value in details])
+                    for value, (kind, detail) in zip(values, details, strict=True):
+                        self.assertEqual(value.tag, "dd")
+                        if kind == "path":
+                            segments = value.findall("span")
+                            self.assertEqual(segments[-1].text, Path(detail).name)
+                            self.assertEqual([mark.tag for mark in value], ["span", "wbr"] * detail.count("/") + ["span"])
+                            self.assertTrue(all((mark.text or "").endswith("/") for mark in segments[:-1]))
+
+    def test_the_running_trial_wait_leaves_space_for_the_missing_memory_label(self) -> None:
+        chrome = shutil.which("google-chrome")
+        if chrome is None:
+            self.skipTest("Chrome is required for the trial wait layout check.")
+        fixture = test_memory_feed.MemoryFeedTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        text = "waits for trial holder-trial (upload since 14:02)"
+        script = """
+const reading = __READING__;
+const guest = reading.walk.find(row => row.guest_run);
+const run = {...guest, key:'trial-wait', guest_run:undefined, machine:'hana-gpu', assignment_target:'hana-gpu',
+  title:{unit:'fixture', step:'nextest'}, progress:undefined, used:{kind:'RemoteMemoryUnavailable'},
+  trial_wait:{text:__WAIT__, hover_text:'trial holder-trial (upload since 14:02)', details:[]}};
+render({...reading, walk:[run], waiters:[], held_places:[]});
+const row = document.querySelector('[data-run="trial-wait"]');
+const note = row.querySelector('.wait-note');
+const amounts = row.querySelector('.amounts');
+const range = document.createRange();
+range.selectNodeContents(amounts);
+const memory = range.getBoundingClientRect();
+const wait = note.getBoundingClientRect();
+document.querySelector('#result').textContent = JSON.stringify({
+  wait:note.textContent, memory:amounts.textContent,
+  overlap: wait.left < memory.right && memory.left < wait.right && wait.top < memory.bottom && memory.top < wait.bottom,
+  fits: note.scrollWidth <= note.clientWidth,
+});
+""".replace("__READING__", memory_feed.page_json(fixture.guest_gate_page())).replace("__WAIT__", json.dumps(text))
+        with tempfile.TemporaryDirectory(prefix="trial-wait-layout-") as folder:
+            page = Path(folder) / PAGE_NAME
+            document = memory_feed.page_document(0).replace("</body>",
+                '<output id="result"></output><script>' + script + '</script></body>')
+            _ = page.write_text(document, encoding="utf-8")
+            result = chrome_page_dom(chrome, page.as_uri(), (1440, 900))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        output = result.stdout.partition('<output id="result">')[2].partition("</output>")[0]
+        self.assertEqual(json.loads(output), {"wait": text, "memory": "no memory reading", "overlap": False, "fits": True})
 
     def test_a_run_that_lost_machines_shows_the_time_on_each_machine_and_the_total(self) -> None:
         # The user, 11-30 (List 875): "we should show the runtime on each machine and the total".
@@ -2477,7 +2829,7 @@ document.querySelector('#result').textContent = JSON.stringify(
         data = {"total": 64, "cap": 48, "taken": 4, "read_at": 200, "waiters": [], "walk": [{
             "kind": "mac-unavailable", "name": "Mac builds", "unit": "—", "machine": "mac",
             "started_at": 0, "read_at": 0, "used": {"kind": "MacMemoryUnavailable"},
-            "stage": {"kind": "MacStageUnavailable"}, "status": "Mac reading is old · age unavailable"}]}
+            "stage": {"kind": "MacStageUnavailable"}, "status": "Mac not read yet"}]}
         result = cast(list[str], self.page_expression(
             "(renderWalk(data), [$('walk').innerHTML, tooltipHtml('row:fixture-run-0', data)])", data, walk=True))
         root = ElementTree.fromstring(f"<root>{result[0]}</root>")
@@ -2487,10 +2839,8 @@ document.querySelector('#result').textContent = JSON.stringify(
             self.assertEqual(row.findtext(f"td[@class='{column}']"), "—")
         self.assertIsNone(row.find("td[@class='pid']"))
         self.assertEqual(step_text(row, "th[@class='step']"), "")
-        # List 913: only the Mac reading status says unavailable, once, in the tooltip; the row cells do not.
-        self.assertNotIn("unavailable", result[0])
-        self.assertEqual(result[1].count("unavailable"), 1)
-        self.assertNotIn("Mac not read yet", result[0] + result[1])
+        self.assertNotIn("unavailable", result[0] + result[1])
+        self.assertEqual(result[1].count("Mac not read yet"), 1)
 
     def test_queue_notes_appear_once_in_their_row_tooltips(self) -> None:
         room = {"unavailable": "", "rows": [{"label": "Queue cap", "gib": 11.3},
@@ -3443,27 +3793,6 @@ process.stdout.write(JSON.stringify(steps));
             ["ignored", 2, False], ["foreign", 2, False], ["resumed", 4, True],
             ["input, textarea, select, button, summary, [contenteditable]"]])
 
-    def test_aws_cost_hover_uses_the_label_and_value_grid(self) -> None:
-        cases = (
-            ("(awsCostTiles(data, awsSum(data.days), awsLimitTips), tooltipHtml('aws-cost:day-limit', data))",
-             [("Daily limit", ""), ("Limit", "$35.00"),
-              ("Starts again", "Thu Nov 19, 7:00 PM EST")]),
-            ("(awsCostTiles(data, awsSum(data.days), awsLimitTips), tooltipHtml('aws-cost:month-limit', data))",
-             [("Monthly limit", ""), ("Limit", "$400.00"),
-              ("Starts again", "Mon Nov 30, 7:00 PM EST")]),
-            ("(awsPeriodTips.set('day', awsDateRange('Sun Nov 1', awsDate('2026-11-01'),"
-             + " awsDate('2026-11-02'))), tooltipHtml('aws-cost:day', data))",
-             [("Sun Nov 1 (UTC)", ""), ("Starts", "Sat Oct 31, 8:00 PM EDT"), ("Ends", "Sun Nov 1, 7:00 PM EST")]),
-        )
-        for expression, expected in cases:
-            with self.subTest(title=expected[0]):
-                grid = ElementTree.fromstring(str(self.page_expression(expression, aws_cost_fixture(), walk=True)))
-                self.assertEqual((grid.tag, grid.get("class")), ("dl", "tip"))
-                labels, values = grid.findall("dt"), grid.findall("dd")
-                self.assertEqual((labels[0].get("class"), values[0].get("class")), ("title", "title"))
-                fields = [(label.text or "", value.text or "") for label, value in zip(labels, values, strict=True)]
-                self.assertEqual(fields, expected)
-
     def test_open_aws_day_refreshes_its_unit_color_with_the_same_report(self) -> None:
         result = self.page_expression("(()=>{" + self.role_setup() + r"""
             const day = data.days[0].day;
@@ -3869,6 +4198,23 @@ renderWalk = reading => { painted = reading; };
                     "name": "fixture", "need": 1, "since": 100, "why": memory_feed.wait_why(reason)}]})
                 self.assertIn("Waits for  "+expected, str(hover))
 
+    def test_long_wait_uses_the_full_width_above_the_missing_aws_lane_details(self) -> None:
+        wait = admission_records.RunLimitWait(1, 1, "claude_commands", "natedev")
+        key = "lanes.claude-aws.claude_commands"
+        data = {"read_at": 200, "waiters": [{"name": "fixture", "need": 1, "since": 100,
+            "why": memory_feed.wait_why(wait), "runs_on": "natedev only",
+            "because": f"mac-linux: busy · aws: The lane is missing. Set {key} in build_targets.conf."}]}
+        html = str(self.page_expression("tooltipHtml('wait:fixture-wait-0', data)", data, walk=True))
+        tooltip = ElementTree.fromstring(html)
+        fields = list(tooltip)
+        for label, value in (("Waits for", "1 of 1 claude_commands runs on natedev"),
+                             ("Details", f"{key} in build_targets.conf")):
+            index = next(index for index, field in enumerate(fields) if field.tag == "dt" and field.text == label)
+            self.assertIsNone(fields[index + 1].text)
+            self.assertEqual((fields[index + 2].get("class"), fields[index + 2].text), ("long", value))
+        self.assertIn("mac-linux: busy · AWS: no lane set", [value.text for value in tooltip.findall("dd")])
+        self.assertNotIn("The lane is missing", html)
+
     def test_build_space_wait_shows_the_reason_in_the_chart_and_tooltip(self) -> None:
         wait = admission_records.BuildSpaceLow(8, 10)
         reason = "8 GiB free, 10 GiB required"
@@ -3883,6 +4229,51 @@ renderWalk = reading => { painted = reading; };
                           (value.text for value in tooltip.findall("dd")), strict=True))
         self.assertEqual(labels["Waits for"], "build space")
         self.assertEqual(labels["Reason"], reason)
+
+    def test_gpu_floor_wait_shows_its_reason_without_a_place(self) -> None:
+        reason = "memory safety floor (3.0 GiB)"
+        data = {"read_at": 200, "waiters": [
+            {"name": "hana build", "need": 9, "since": 100, "place": 0, "why": reason, "reason": reason,
+             "targets": ["natedev"], "machine_waits": [
+                 {"machine": "natedev", "place": {"kind": "OutsideMemoryLine"}, "reason": reason}]},
+            {"name": "demo nextest", "need": 9, "since": 101, "place": 1, "first_in_line": True}]}
+        html, hover, machine_hover = cast(list[str], self.page_expression(
+            """(renderWalk(data), [$('walk').innerHTML, tooltipHtml('wait:fixture-wait-0', data),
+            waitingMachineTooltip('wait:fixture-wait-0', {...data, machinePlacesPending:true})])""",
+            data, walk=True))
+        page = ElementTree.fromstring(f"<root>{html}</root>")
+        for index, place in enumerate(("—", "1")):
+            self.assertEqual(page.findtext(f".//tr[@data-tip='wait:fixture-wait-{index}']/td[@class='place']"), place)
+        self.assertEqual(page.findtext(".//div[@data-tip='wait:fixture-wait-0']//span[@class='wait-note']"), reason)
+        tooltip = ElementTree.fromstring(hover)
+        self.assertNotIn("Place in line", [label.text for label in tooltip.findall("dt")])
+        self.assertIn(reason, [value.text for value in tooltip.findall("dd")])
+        machine_tip = ElementTree.fromstring(machine_hover)
+        self.assertEqual([cell.text for cell in machine_tip.findall(".//tbody/tr/td")[1:]], ["—", reason])
+
+    def test_place_one_shows_its_reason_after_a_gpu_floor_wait(self) -> None:
+        floor = "memory safety floor (3.0 GiB)"
+        reason = "free memory"
+        data = {"read_at": 200, "waiters": [
+            {"name": "hana build", "need": 9, "since": 100, "place": 0, "why": floor, "reason": floor},
+            {"name": "demo nextest", "need": 9, "since": 101, "place": 1, "why": "memory", "reason": reason}]}
+        html = self.page_expression("(renderWalk(data), $('walk').innerHTML)", data, walk=True)
+        page = ElementTree.fromstring(f"<root>{html}</root>")
+        self.assertEqual(page.findtext(".//div[@data-tip='wait:fixture-wait-1']//span[@class='wait-note']"), reason)
+
+    def test_first_numbered_waiter_shows_its_reason_after_a_kept_place(self) -> None:
+        floor = "memory safety floor (3.0 GiB)"
+        reason = "free memory"
+        data = {"read_at": 200, "held_places": [{**self.kept_place_row(), "position": 1}], "waiters": [
+            {"name": "hana build", "need": 9, "since": 100, "place": 0, "why": floor, "reason": floor},
+            {"name": "demo nextest", "need": 9, "since": 101, "place": 2, "why": "memory", "reason": reason},
+            {"name": "demo build", "need": 9, "since": 102, "place": 3, "why": "memory", "reason": reason}]}
+        html = self.page_expression("(renderWalk(data), $('walk').innerHTML)", data, walk=True)
+        page = ElementTree.fromstring(f"<root>{html}</root>")
+        self.assertEqual(page.findtext(".//tr[@data-tip='held:4242-99']/td[@class='place']"), "1")
+        self.assertEqual(page.findtext(".//tr[@data-tip='wait:fixture-wait-1']/td[@class='place']"), "2")
+        self.assertEqual(page.findtext(".//div[@data-tip='wait:fixture-wait-1']//span[@class='wait-note']"), reason)
+        self.assertIsNone(page.find(".//div[@data-tip='wait:fixture-wait-2']//span[@class='wait-note']"))
 
     def test_a_mac_only_wait_hover_names_what_holds_the_mac_below_can_run_on(self) -> None:
         reason = "held by research for Mac CI restore"
@@ -3910,10 +4301,6 @@ renderWalk = reading => { painted = reading; };
         self.assertEqual(self.page_expression("data.walk.map(unsampledState)", {"walk": [row, testing]}), ["", "testing"])
         page = Path(memory_feed.__file__).with_name("memory_live.html").read_text()
         self.assertNotIn("Use unavailable", page)
-
-    def test_the_queue_cap_tooltip_names_what_is_outside_the_cap(self) -> None:
-        hover = self.page_expression("tipText('cap', data)", {"cap": 31})
-        self.assertEqual(hover, ["Queue cap  31.0 GiB", "What builds may use\nBuilds  7.0 GiB\n+ Build reserved  6.0 GiB\n+ Free  18.0 GiB"])
 
     def test_missing_pressure_keeps_the_other_limit_readings(self) -> None:
         result = self.page_expression("[level(data), tipText('g-full', data), tipText('cap', data)]", {
@@ -3955,58 +4342,6 @@ renderWalk = reading => { painted = reading; };
         self.assertIn('<div class="brace cap" id="b-cap" data-tip="cap">', bar)
         for removed in ("updateNativeOwnerTips", "pageOwnerTipFields", "nativeTipText", 'id="mark"', 'id="marklabel"'):
             self.assertNotIn(removed, page)
-
-    def test_memory_tooltips_use_the_shared_aligned_grid(self) -> None:
-        data = {"read_at": 400, "cap": 31, "psi": {"some": 3.2, "full": 0}, "limits": {"some": 10, "full": 2},
-                "ram": {**RAM_FIXTURE, "ci_services": [{"name": "hana-linux-1", "bytes": 512 * MIB}]},
-                "tokens": {"kind": "TokenPool", "total": 31, "free": 4, "memory_floor_bytes": 2 * GIB},
-                "walk": [program_memory_row(program_memory_fixture(started=True)),
-                         {"name": "Mac nextest", "kind": "mac-build", "used": 2, "started_at": 340, "read_at": 380},
-                         {"name": "AWS integrate", "kind": "cloud", "stage": "uploading", "started_at": 340}],
-                "waiters": [{"name": "cables build", "since": 280, "need": 1, "place": 1, "runs_on": "natedev only",
-                             "because": "edits the merged checkout with mend and fmt.", "first_in_line": True}],
-                "swap_by": [{"name": "firefox", "kind": "owner", "bytes": 32 * MIB}]}
-        grids = cast(dict[str, str], self.page_expression("""
-            Object.fromEntries([...Object.keys(TIPS), 'row:hana', 'row:fixture-run-1', 'row:fixture-run-2',
-                'wait:fixture-wait-0', 'swap:0', 'swap-pool:builds_ci', 'swap-pool:outside'].map(
-                    key => [key, buildsTooltipHtml(key, data)]))
-        """, data, walk=True))
-        for key, markup in grids.items():
-            with self.subTest(key=key):
-                grid = ElementTree.fromstring(markup)
-                self.assertEqual((grid.tag, grid.get("class")), ("dl", "tip"))
-                self.assertFalse(grid.findall(".//dl"))
-                self.assertEqual([cell.tag for cell in grid[:2]], ["dt", "dd"])
-                self.assertEqual([cell.get("class") for cell in grid[:2]], ["title", "title"])
-                pairs: list[tuple[str, str]] = []
-                for index, cell in enumerate(grid):
-                    classes = (cell.get("class") or "").split()
-                    if cell.tag == "dt":
-                        value = grid[index + 1]
-                        self.assertEqual((value.tag, value.get("class")), ("dd", cell.get("class")))
-                        label, text = "".join(cell.itertext()), "".join(value.itertext())
-                        self.assertNotIn(":", label)
-                        self.assertNotRegex(text, r"[.!?]$")
-                        pairs.append((label, text))
-                    else:
-                        self.assertEqual(cell.tag, "dd")
-                        if "caption" in classes or "long" in classes:
-                            self.assertNotRegex(cell.text or "", r"[.!?]$")
-                        if "caption" in classes:
-                            self.assertLessEqual(len(cell.text or ""), 44)
-                        if "program-memory" in classes:
-                            self.assertEqual(len(set(pairs)), len(pairs))
-                            pairs.clear()
-                self.assertEqual(len(set(pairs)), len(pairs))
-        self.assertIn('<dt>Because</dt><dd></dd><dd class="long">edits the merged checkout with mend and fmt</dd>',
-                      grids["wait:fixture-wait-0"])
-        page = Path(memory_feed.__file__).with_name("memory_live.html").read_text()
-        self.assertRegex(page, r"\.tip \{[^}]*grid-template-columns: fit-content\(44%\) minmax\(0, 1fr\)")
-        self.assertIn('data-build-tools-tip=""', grids["tools"])
-        self.assertRegex(page, r"\.tip \{[^}]*[;{]\s*width: max-content;")
-        self.assertIn(".tip :is(dt, dd) { overflow-wrap: anywhere; }", page)
-        self.assertRegex(page, r"\.tip dt \{[^}]*text-align: left")
-        self.assertRegex(page, r"\.tip dd \{[^}]*text-align: right")
 
     def test_each_ram_block_tooltip_uses_the_design_text(self) -> None:
         keys = ["g-builds", "tools", "queued", "g-free", "reserved", "room", "system", "safety", "swap",

@@ -1,6 +1,7 @@
 """Isolated command fixtures for the nix launch contract; never evaluate nix."""
 from __future__ import annotations
 
+import base64
 import json
 import os
 from pathlib import Path
@@ -9,9 +10,10 @@ import tempfile
 from typing import cast, override
 import unittest
 from unittest.mock import patch
+import zlib
 
 from scripts.buildlog.store import host_name
-from scripts.lib import conf_reads
+from scripts.lib import conf_reads, testing_folders
 from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.lint.memory_test_support import copy_config_fixture, write_config_fixture
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
@@ -36,6 +38,22 @@ sys.stdout.write(os.environ.get("DIRENV_DIFF", '{"IN_NIX_SHELL":"impure","NIX_LD
 '''
 
 
+def flake_shell_environment(directory: Path) -> dict[str, str]:
+    """Record the direnv watches for a fixture flake."""
+    directory = directory.resolve()
+    watches: list[dict[str, str | int | bool]] = []
+    for name in (".envrc", "flake.nix", "flake.lock"):
+        path = directory / name
+        try:
+            seconds = path.stat().st_mtime_ns // 1_000_000_000
+        except FileNotFoundError:
+            watches.append({"path": str(path), "modtime": 0, "exists": False})
+        else:
+            watches.append({"path": str(path), "modtime": seconds, "exists": True})
+    encoded = base64.urlsafe_b64encode(zlib.compress(json.dumps(watches).encode())).decode()
+    return {"IN_NIX_SHELL": "pure", "DIRENV_FILE": str(directory / ".envrc"), "DIRENV_WATCHES": encoded}
+
+
 class NixFixture(unittest.TestCase):
     root: Path = Path()
     home: Path = Path()
@@ -56,7 +74,8 @@ class NixFixture(unittest.TestCase):
         write_private_build_roots(configuration / "build_folders.conf", self.root, host_name())
         _ = write_config_fixture(configuration / "nix_env.conf",
                                  "trusted_home_folders=rust worktrees\ntrusted_home_prefix=.claude\n")
-        self.env = {**conf_reads.shift_child_environment(), "CONF_DIR": str(configuration), "HOME": str(self.home), "PATH": str(self.bin) + os.pathsep + os.environ.get("PATH", os.defpath),
+        # The run marker and private roots keep launches off the live session and build state.
+        self.env = {**conf_reads.shift_child_environment(), **testing_folders.run_environment(), "CONF_DIR": str(configuration), "HOME": str(self.home), "PATH": str(self.bin) + os.pathsep + os.environ.get("PATH", os.defpath),
                     "XDG_STATE_HOME": str(self.root / "state"),
                     "XDG_CONFIG_HOME": str(self.root / "config"),
                     "HERDR_BIN": MISSING_HERDR_BIN,
@@ -76,6 +95,11 @@ class NixFixture(unittest.TestCase):
         path = directory / ".envrc"
         _ = path.write_text("use flake\n", encoding="utf-8")
         return path
+
+    def flake(self, directory: Path) -> dict[str, str]:
+        _ = self.envrc(directory)
+        _ = (directory / "flake.nix").write_text("{}\n", encoding="utf-8")
+        return flake_shell_environment(directory)
 
     def direnv_calls(self) -> list[dict[str, object]]:
         path = Path(self.env["DIRENV_LOG"])

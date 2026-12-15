@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 from collections.abc import Callable, Generator, Mapping, Sequence
+from concurrent.futures import ALL_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import chdir, contextmanager, ExitStack, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import asdict, replace
 from io import BytesIO, StringIO
@@ -11,8 +12,10 @@ from decimal import Decimal
 from email.utils import format_datetime
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from importlib.util import module_from_spec, spec_from_file_location
 import tarfile
 import json
+import linecache
 import os
 from pathlib import Path
 import shlex
@@ -20,11 +23,13 @@ import shutil
 import signal
 from random import Random
 import re
+import select
 import subprocess
 import sys
 import tempfile
-from threading import Thread
+from threading import Barrier, current_thread, Event, Lock, main_thread, Thread
 import time
+import tokenize
 import tomllib
 from typing import BinaryIO, Literal, cast, final, override
 import unittest
@@ -32,22 +37,25 @@ from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
-from scripts.aws_target import cloud_gate, deploy, gpu_size_trial as trial, ledger
+from scripts.aws_target import cloud_gate, deploy, gpu_size_trial as trial, hana_placement_adapter, ledger, machines, run_cost
+from scripts.aws_target.test_machines import machine_entries
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, largest_gate_vcpus
 from scripts.aws_target.controller_lock import control_lock
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit
+from scripts.aws_target.quota_requests import GPU_SPOT_QUOTA
 from scripts.aws_target.gate_box import BOX_CURL_RETRY
 from scripts.aws_target.gate_pin import REGION_PIN, UNPINNED, Pinned, PinValue
 from scripts.aws_target.ledger_test_support import (
     CostFixture, install_aws_fixture_settings, override_fixture_settings,
 )
 from scripts.build_hold import build_hold
-from scripts.build_queue import admission_records, admission_wire, placement, progress_profile, remote_use, step_estimator
+from scripts.build_queue import admission_records, admission_wire, progress_profile, remote_use, step_estimator
 from scripts.build_queue.admission_client import AdmissionHoldCheck
 from scripts.build_queue.queue_place import RepositoryProgramRow
 from scripts.buildlog import repository
 from scripts.build_targets import build_targets, target_config
-from scripts.lib import conf, process_start
+from scripts.lib import atomic_file, conf, process_start
+from scripts.lib.checkout_test_support import write_stdlib_tool
 from scripts.lib.file_lock import LockResult, exclusive, exclusive_within
 from scripts.lib.process_group import fixture_process_lifeline
 from scripts.lib.shell_test_support import shell_functions
@@ -122,6 +130,8 @@ class GpuTrialTests(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         install_aws_fixture_settings(self.root / 'config')
+        override_fixture_settings(self.root / 'config/cloud_gate.conf',
+            'test_machines=g4dn.2xlarge gpu 8, g6.2xlarge gpu 8')
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {**config_environment(self.root / 'config'),
                 'HOME': str(self.root), 'XDG_STATE_HOME': str(self.root / 'state'),
                 'BUILD_TARGETS_STATE_DIR': str(self.root / 'targets'),
@@ -133,20 +143,19 @@ class GpuTrialTests(unittest.TestCase):
         config = conf.path('cloud_gate')
         override_fixture_settings(config,
             'gpu_size_trial_limit_usd=4\ngpu_size_trial_lifetime_minutes=25\n'
-            + 'gpu_size_trial_spot_max_usd_per_hour={"g6.2xlarge":0.73}')
+            + 'test_machines=g6.2xlarge gpu 8\ncap.trial=1.00')
         after = trial.settings()
         source = conf.read('cloud_gate')
         self.assertEqual(after.lifetime_minutes, source.whole('gpu_size_trial_lifetime_minutes'))
         self.assertEqual(after.limit_usd, conf.decimal(source.text('gpu_size_trial_limit_usd')))
-        self.assertEqual(list(after.spot_max_usd_per_hour), list(trial.mapping(cast(object, json.loads(source.text('gpu_size_trial_spot_max_usd_per_hour'))))))
+        self.assertEqual(after.spot_max_usd_per_hour, {'g6.2xlarge': Decimal('1.00')})
         self.assertNotEqual(before, after)
 
-    def test_price_map_refuses_bad_values_and_types(self) -> None:
-        for value in ('{}', '{"g6.xlarge":0}', '{"g6.xlarge":11}', '{"g6.xlarge":"NaN"}',
-                      '{"m7a.8xlarge":0.5}', '[]'):
+    def test_trial_refuses_bad_caps(self) -> None:
+        for value in ('0', '11', 'NaN', 'bad'):
             with self.subTest(value=value):
-                override_fixture_settings(conf.path('cloud_gate'), 'gpu_size_trial_spot_max_usd_per_hour=' + value)
-                with self.assertRaises(ValueError):
+                override_fixture_settings(conf.path('cloud_gate'), 'cap.trial=' + value)
+                with self.assertRaisesRegex(ValueError, 'cap.trial'):
                     _ = trial.settings()
 
     def test_hardware_check_requires_at_least_one_hardware_adapter(self) -> None:
@@ -195,6 +204,8 @@ if name == 'vulkaninfo':
 elif name == 'curl':
     if '-T' in args:
         shutil.copyfile(args[args.index('-T') + 1], args[-1])
+        if '--write-out' in args:
+            print(args[args.index('--write-out') + 1].replace('%{http_code}', '200'), end='')
     else:
         index = args.index('-o')
         shutil.copyfile(args[index - 1], args[index + 1])
@@ -218,9 +229,7 @@ elif name == 'cargo':
             'status': 0, 'wall_s': 1, 'largest_process_peak_rss_kib': 1024}))
 '''
         for name in ('cargo', 'vulkaninfo', 'curl'):
-            executable = tools / name
-            _ = executable.write_text('#!' + sys.executable + '\n' + fake)
-            executable.chmod(0o700)
+            write_stdlib_tool(tools / name, fake)
         guest = folder / 'guest.py'
         _ = guest.write_text(trial.guest_program().replace(
             "root = Path('/var/lib/gpu-size-trial')", 'root = Path(' + repr(str(folder)) + ')', 1))
@@ -290,14 +299,14 @@ archive_mode = os.environ.get('FIXTURE_ARCHIVE_MODE')
 uploaded_result = Path(os.environ['FIXTURE_FINISHED'])
 child_ack = Path(os.environ['FIXTURE_CHILD_ACK'])
 
-def report_test_start():
+def report_test_start(at):
     config = tomllib.loads(Path(args[args.index('--config-file') + 1]).read_text())
     profile = args[args.index('--profile') + 1] if '--profile' in args else 'default'
     junit = config['profile'][profile]['junit']
     if profile == 'ci':
         assert not junit['store-failure-output']
         assert junit['store-success-output']
-    started = datetime.datetime.now(datetime.timezone.utc)
+    started = datetime.datetime.fromtimestamp(at, datetime.timezone.utc)
     if progress_mode == 'invalid JUnit time':
         started = datetime.datetime.fromtimestamp(1, datetime.timezone.utc)
     Path(junit['path']).write_text(f'<testsuites timestamp="{started.isoformat()}"/>')
@@ -305,15 +314,17 @@ def report_test_start():
 
 def wait_for_progress(step, message):
     log = Path(os.environ['FIXTURE_PROGRESS_LOG'])
-    deadline = time.monotonic() + 6
-    while time.monotonic() < deadline:
-        for line in log.read_text().splitlines(keepends=True):
-            if line.endswith('\n'):
-                record = json.loads(line)
-                if record['step'] == step and record['line'] == message:
-                    return
+    offset = log.stat().st_size
+    (Path(os.environ['CARGO_TARGET_DIR']).parent / 'fixture-progress-request').touch()
+    while True:
+        with log.open('rb') as stream:
+            stream.seek(offset)
+            line = stream.readline()
+        if line.endswith(b'\n'):
+            record = json.loads(line)
+            assert (record['step'], record['line']) == (step, message), record
+            return record['at']
         time.sleep(0.02)
-    raise AssertionError(f'The guest did not upload {step} with {message}')
 
 if name == 'vulkaninfo':
     assert not progress_mode.startswith('cpu '), 'The standard box must not probe Vulkan'
@@ -349,17 +360,11 @@ elif name == 'curl':
                 print(json.dumps(record), file=log)
             if progress_mode == 'fail':
                 sys.exit(1)
-            if archive_mode == 'slow progress' and record['step'] == 'build start' and not record['line']:
-                source.with_name('archive-build-started').write_text(str(time.monotonic()))
-            if archive_mode == 'slow progress' and record['line'] == os.environ['FIXTURE_COMPILE_LINE']:
-                ended = source.with_name('archive-build-ended')
-                deadline = time.monotonic() + 6
-                while not ended.is_file() and time.monotonic() < deadline:
-                    time.sleep(0.02)
-                assert ended.is_file()
-                time.sleep(4)
-            if archive_mode == 'test deadline' and record['line'] == 'Waiting for the test deadline':
-                time.sleep(6)
+            if record['line'] == 'Waiting for the test deadline':
+                source.with_name('archive-progress-ready').touch()
+                if archive_mode == 'test deadline':
+                    sys.stdin.buffer.read(1)
+                    sys.exit(28)
         elif source.name == 'hana-tests.tar.zst' and archive_mode == 'upload fails':
             sys.exit(22)
         elif source.name == 'hana-tests.tar.zst' and archive_mode == 'multipart':
@@ -376,15 +381,12 @@ elif name == 'curl':
         else:
             shutil.copyfile(source, args[-1])
             if source.name == 'finished.json':
-                if archive_mode and archive_mode.endswith(' deadline'):
-                    source.with_name('archive-result-published').write_text(str(time.time()))
                 if progress_mode == 'lingering stderr':
-                    deadline = time.monotonic() + 2
                     while not child_ack.exists():
-                        assert time.monotonic() < deadline, 'The child closed stderr before the result'
                         time.sleep(.01)
     if '--write-out' in args:
-        print('\n' + str(status), end='')
+        template = args[args.index('--write-out') + 1]
+        print(template.replace('%{response_code}', str(status)).replace('%{http_code}', str(status)), end='')
 elif name == 'cargo':
     if args == ['nextest', '--version']:
         print(os.environ['FIXTURE_NEXTEST_VERSION'])
@@ -422,6 +424,7 @@ elif name == 'cargo':
                 def stop_test(signum, frame):
                     child.terminate()
                     signal.signal(signal.SIGTERM, kill_test)
+                    (target.parent / 'archive-first-term').touch()
 
                 signal.signal(signal.SIGTERM, stop_test)
             if archive_mode == 'discovery deadline':
@@ -431,10 +434,11 @@ elif name == 'cargo':
 
                 signal.signal(signal.SIGTERM, stop_discovery_parent)
             if archive_mode and archive_mode.endswith(' deadline'):
-                (target.parent / 'archive-nextest-pid').write_text(str(os.getpid()))
-                print('Waiting for the test deadline', file=sys.stderr, flush=True)
-                wait_for_progress('test start', 'Waiting for the test deadline')
-                time.sleep(4)
+                with open(os.environ['FIXTURE_ARCHIVE_LIFELINE'], 'rb') as control:
+                    (target.parent / 'archive-nextest-pid').write_text(str(os.getpid()))
+                    print('Waiting for the test deadline', file=sys.stderr, flush=True)
+                    (target.parent / 'fixture-progress-request').touch()
+                    control.read(1)
             print(os.environ['FIXTURE_NEXTEST_PLAN'], end='', file=sys.stderr)
             if archive_mode == 'test counts':
                 retry, final = os.environ['FIXTURE_COUNT_LINES'].splitlines()
@@ -459,7 +463,6 @@ elif name == 'cargo':
                 compile_line = os.environ['FIXTURE_COMPILE_LINE']
                 print(compile_line, file=sys.stderr, flush=True)
                 wait_for_progress('build start', compile_line)
-                (target.parent / 'archive-build-ended').write_text(str(time.monotonic()))
             sys.exit(0)
         if progress_mode in ('cpu pass', 'cpu incomplete'):
             assert os.environ['HANA_FIXTURE_ENV'] == 'test value'
@@ -477,28 +480,31 @@ elif name == 'cargo':
             print(os.environ['FIXTURE_NEXTEST_PASSED'], end='')
             sys.exit(0)
         if progress_mode in ('short test', 'invalid JUnit time', 'lingering stderr'):
-            report_test_start()
+            started = int(os.environ['FIXTURE_TEST_START'])
+            report_test_start(started)
             print(os.environ['FIXTURE_NEXTEST_PLAN'], end='', file=sys.stderr, flush=True)
             if progress_mode == 'lingering stderr':
                 _ = subprocess.Popen([sys.executable, '-c', '''
 from pathlib import Path
-import sys, time
-deadline = time.monotonic() + 3
-while time.monotonic() < deadline:
+import os, sys, time
+while True:
     if Path(sys.argv[1]).exists():
         Path(sys.argv[2]).touch()
         break
+    try:
+        os.kill(int(sys.argv[3]), 0)
+    except ProcessLookupError:
+        break
     time.sleep(.01)
-''', str(uploaded_result), str(child_ack)], stdin=subprocess.DEVNULL)
-            Path('test-end').write_text(str(time.time()))
+''', str(uploaded_result), str(child_ack), str(os.getppid())], stdin=subprocess.DEVNULL)
+            Path('test-end').write_text(str(started + 1))
             print(os.environ['FIXTURE_NEXTEST_PASSED'], end='')
             sys.exit(0)
         if progress_mode in ('record', 'split start', 'test count', 'retry count'):
             compile_line = os.environ['FIXTURE_COMPILE_LINE']
             print(compile_line, file=sys.stderr, flush=True)
-            wait_for_progress('build start', compile_line)
             plan = os.environ['FIXTURE_NEXTEST_PLAN']
-            report_test_start()
+            report_test_start(wait_for_progress('build start', compile_line))
             if progress_mode == 'split start':
                 first, rest = plan.split(' across', 1)
                 print(first, end='', file=sys.stderr, flush=True)
@@ -523,20 +529,162 @@ while time.monotonic() < deadline:
         sys.exit(100)
 """
         for name in ('cargo', 'vulkaninfo', 'curl'):
-            executable = tools / name
-            _ = executable.write_text('#!' + sys.executable + '\n' + fake)
-            executable.chmod(0o700)
+            write_stdlib_tool(tools / name, fake)
         guest = folder / 'guest.py'
         meminfo = folder / 'meminfo'
         _ = meminfo.write_text('MemTotal: 8388608 kB\nMemAvailable: 1048576 kB\n')
-        generated = trial.guest_program().replace(
-            "root = Path('/var/lib/gpu-size-trial')", 'root = Path(' + repr(str(folder)) + ')', 1)
-        generated = generated.replace("if sys.argv[1:] == ['--measure-output-sizes']:\n",
-            "if sys.argv[1:] == ['--measure-output-sizes']:\n"
-            + "    if os.environ['FIXTURE_PROGRESS_MODE'] == 'slow sizes':\n"
-            + "        assert Path(os.environ['FIXTURE_FINISHED']).exists()\n"
-            + "        time.sleep(30)\n", 1)
-        generated = generated.replace("Path('/proc/meminfo')", f'Path({str(meminfo)!r})', 1)
+        fixture_driver = '''
+archive_mode = os.environ.get('FIXTURE_ARCHIVE_MODE', '')
+progress_mode = os.environ.get('FIXTURE_PROGRESS_MODE', '')
+deadline_case = archive_mode.endswith(' deadline')
+short_test = progress_mode in ('short test', 'invalid JUnit time', 'lingering stderr')
+measured_exit = archive_mode and not deadline_case and archive_mode not in ('slow progress', 'test counts')
+real_sleep = time.sleep
+nextest_waiting = Event()
+deadline_reached = Event()
+reporter_finished = Event()
+progress_request = root / 'fixture-progress-request'
+
+class FixtureClock:
+    elapsed = 0 if archive_mode else int(os.environ['FIXTURE_TEST_START']) - 1
+
+    def monotonic(self):
+        return self.elapsed
+
+    time = monotonic
+
+time = FixtureClock()
+
+def wait_for_tick(interval, stopped):
+    # Cargo asks for a progress tick after it writes the next frame.
+    while not stopped():
+        if progress_request.exists():
+            progress_request.unlink()
+            time.elapsed += interval
+            return False
+        real_sleep(0.01)
+    return True
+
+class FixtureFinished(Event):
+    def set(self):
+        super().set()
+        reporter_finished.set()
+
+    def wait(self, timeout=None):
+        if deadline_case:
+            nextest_waiting.wait()
+        return wait_for_tick(timeout, self.is_set)
+
+Event = FixtureFinished
+
+class FixtureFuture:
+    def __init__(self, future):
+        self.future = future
+        self.done = future.done
+
+    def result(self, timeout=None):
+        if not wait_for_tick(timeout, self.done):
+            raise TimeoutError
+        return self.future.result()
+
+class FixtureExecutor(ThreadPoolExecutor):
+    def submit(self, *args, **kwargs):
+        return FixtureFuture(super().submit(*args, **kwargs))
+
+ThreadPoolExecutor = FixtureExecutor
+
+class FixtureProcess(subprocess.Popen):
+    wait_count = 0
+    cargo_finished = False
+
+    def __init__(self, args, *options, **kwargs):
+        self.started = time.monotonic()
+        self.scan = args[1:] == [__file__, '--measure-output-sizes']
+        self.payload = Path(args[args.index('-T') + 1]) if '-T' in args else None
+        self.progress = self.payload is not None and self.payload.name == 'progress.json'
+        if (self.scan and progress_mode == 'slow sizes') or (self.progress and archive_mode == 'test deadline'):
+            # Hold the child until the guest kills it or communicate closes stdin.
+            kwargs['stdin'] = subprocess.PIPE
+        super().__init__(args, *options, **kwargs)
+
+    def reach(self, marker):
+        while not (root / marker).exists():
+            assert self.poll() is None, f'The fixture exited before {marker}'
+            real_sleep(0.01)
+
+    def expire_after(self, marker, timeout):
+        expires = time.monotonic() + timeout
+        nextest_waiting.set()
+        self.reach(marker)
+        time.elapsed = max(time.elapsed, expires)
+        deadline_reached.set()
+        raise subprocess.TimeoutExpired(self.args, timeout)
+
+    def communicate(self, input=None, timeout=None):
+        if self.scan and progress_mode == 'slow sizes':
+            assert timeout == 3, f'Expected a 3-second size scan timeout, got {timeout}'
+            self.reach('fixture-scan-ready')
+            time.elapsed += timeout
+            raise subprocess.TimeoutExpired(self.args, timeout)
+        if timeout is not None and archive_mode == 'checksum deadline' and self.args[:2] == [sys.executable, '-c']:
+            self.expire_after('archive-checksum-pid', timeout)
+        if self.progress:
+            line = read_json(self.payload)['line']
+            if (archive_mode == 'test deadline' and line == 'Waiting for the test deadline'
+                    and timeout is not None):
+                self.reach('archive-progress-ready')
+                deadline_reached.wait()
+                time.elapsed = max(time.elapsed, self.started + timeout)
+                (root / 'fixture-progress-timeout').write_text(f'{self.started} {timeout}')
+                raise subprocess.TimeoutExpired(self.args, timeout)
+            if archive_mode == 'slow progress' and line == os.environ['FIXTURE_COMPILE_LINE']:
+                result = super().communicate(input)
+                reporter_finished.wait()
+                time.elapsed += 4
+                return result
+        result = super().communicate(input)
+        if '--max-filesize' in self.args:
+            time.elapsed += 1
+        if self.payload is not None and self.payload.name == 'hana-tests.tar.zst':
+            time.elapsed += 1
+        if deadline_case and self.payload is not None and self.payload.name == 'finished.json':
+            time.elapsed += 1
+            (root / 'fixture-result-uploaded-at').write_text(str(time.time()))
+        return result
+
+    def wait(self, timeout=None):
+        if deadline_case and timeout is not None and self.args[1:3] == ['nextest', 'run']:
+            self.wait_count += 1
+            if self.wait_count == 1:
+                self.expire_after('archive-progress-ready', timeout)
+            if self.wait_count == 2 and archive_mode == 'test group deadline':
+                self.expire_after('archive-first-term', timeout)
+        status = super().wait()
+        if not self.cargo_finished and self.args[0] == os.environ['GPU_TRIAL_CARGO']:
+            self.cargo_finished = True
+            if short_test and self.args[1:3] == ['nextest', 'run']:
+                time.elapsed = float((root / 'source' / 'test-end').read_text())
+            if measured_exit and self.args[1:3] in (['nextest', 'run'], ['nextest', 'archive']):
+                time.elapsed += 1
+        return status
+
+subprocess.Popen = FixtureProcess
+'''
+
+        def guest_fixture(*, require_hardware_vulkan: bool = True) -> str:
+            generated = trial.guest_program(require_hardware_vulkan=require_hardware_vulkan).replace(
+                "root = Path('/var/lib/gpu-size-trial')", 'root = Path(' + repr(str(folder)) + ')', 1)
+            generated = generated.replace("Path('/proc/meminfo')", f'Path({str(meminfo)!r})', 1)
+            generated = generated.replace('\nos.chdir(root)\n', fixture_driver + '\nos.chdir(root)\n', 1)
+            return generated.replace("if sys.argv[1:] == ['--measure-output-sizes']:\n",
+                "if sys.argv[1:] == ['--measure-output-sizes']:\n"
+                + "    assert Path(os.environ['FIXTURE_FINISHED']).exists()\n"
+                + "    if os.environ.get('FIXTURE_PROGRESS_MODE') == 'slow sizes':\n"
+                + "        (root / 'fixture-scan-ready').touch()\n"
+                + "        sys.stdin.buffer.read(1)\n", 1)
+
+        generated = guest_fixture()
+        standard_guest = guest_fixture(require_hardware_vulkan=False)
         _ = guest.write_text(generated)
         compile_line = 'Compiling fixture v0.1.0'
         test_line = 'Running the fixture test'
@@ -552,7 +700,7 @@ while time.monotonic() < deadline:
                        'FIXTURE_FINAL_PROGRESS': str(final_progress),
                        'FIXTURE_FINISHED': str(finished), 'FIXTURE_CHILD_ACK': str(child_ack),
                        'FIXTURE_NEXTEST_PLAN': NEXTEST_PLAN, 'FIXTURE_NEXTEST_PASSED': NEXTEST_PASSED,
-                       'FIXTURE_SLOW_LINE': slow}
+                       'FIXTURE_SLOW_LINE': slow, 'FIXTURE_TEST_START': '11'}
         hardware = 'PHYSICAL_DEVICE_TYPE_DISCRETE_GPU'
         for version, device, failure, progress_mode in (
                 ('0.9.142', hardware, 'does not match the Hana CI pin', 'ordinary'),
@@ -573,6 +721,7 @@ while time.monotonic() < deadline:
                 ('0.9.143', 'PHYSICAL_DEVICE_TYPE_CPU', '', 'cpu pass'),
                 ('0.9.143', 'PHYSICAL_DEVICE_TYPE_CPU', '', 'cpu incomplete')):
             with self.subTest(version=version, device=device, progress=progress_mode):
+                (folder / 'fixture-progress-request').unlink(missing_ok=True)
                 finished.unlink(missing_ok=True)
                 progress.unlink(missing_ok=True)
                 final_progress.unlink(missing_ok=True)
@@ -588,14 +737,10 @@ while time.monotonic() < deadline:
                     {'arguments': selection, 'instance_types': ['g6.2xlarge']})
                 trial.write_json(folder / 'manifest.json', manifest)
                 short_run = progress_mode in ('short test', 'invalid JUnit time', 'lingering stderr')
-                interval = 30 if short_run else 1
-                if progress_mode == 'final count':
-                    interval = TEST_HANG_GUARD_SECS + 1
-                trial.write_json(folder / 'links.json', {**links, 'progress_seconds': str(interval)})
+                trial.write_json(folder / 'links.json', {**links, 'progress_seconds': '1'})
                 count_lines = (retry_pass, retry_fail) if progress_mode == 'retry count' else (counted,)
                 if standard:
-                    _ = guest.write_text(trial.guest_program(require_hardware_vulkan=False).replace(
-                        "root = Path('/var/lib/gpu-size-trial')", 'root = Path(' + repr(str(folder)) + ')', 1))
+                    _ = guest.write_text(standard_guest)
                 result = subprocess.run([sys.executable, str(guest)], capture_output=True, text=True,
                     timeout=TEST_HANG_GUARD_SECS,
                                         env={**environment, 'FIXTURE_VULKAN': device,
@@ -612,6 +757,7 @@ while time.monotonic() < deadline:
                     continue
                 self.assertNotIn('cargo_target_bytes', document)
                 if progress_mode == 'slow sizes':
+                    self.assertTrue((folder / 'fixture-scan-ready').is_file())
                     self.assertFalse(sizes.exists())
                 else:
                     size_report = trial.read_json(sizes)
@@ -702,8 +848,7 @@ while time.monotonic() < deadline:
                 cargo_manifest: dict[str, object] = {**manifest, 'hana_nextest': trial.HanaGpuRequest(
                     ('--workspace', '--', '-D', 'warnings'), (size,), step=trial.CargoStep('clippy')).fields()}
                 trial.write_json(folder / 'manifest.json', cargo_manifest)
-                _ = guest.write_text(trial.guest_program(require_hardware_vulkan=require_vulkan).replace(
-                    "root = Path('/var/lib/gpu-size-trial')", 'root = Path(' + repr(str(folder)) + ')', 1))
+                _ = guest.write_text(generated if require_vulkan else standard_guest)
                 result = subprocess.run([sys.executable, str(guest)], capture_output=True, text=True,
                                         timeout=TEST_HANG_GUARD_SECS, env={**environment, 'FIXTURE_VULKAN': device,
                                             'FIXTURE_NEXTEST_VERSION': 'cargo-nextest 0.9.143'})
@@ -721,8 +866,7 @@ while time.monotonic() < deadline:
         archive_manifest: dict[str, object] = {**manifest, 'trial': 'fixture-trial', 'hana_nextest':
             trial.HanaGpuRequest((), ('c7a.4xlarge',), step=trial.ArchiveStep()).fields()}
         trial.write_json(folder / 'manifest.json', archive_manifest)
-        _ = guest.write_text(trial.guest_program(require_hardware_vulkan=False).replace(
-            "root = Path('/var/lib/gpu-size-trial')", 'root = Path(' + repr(str(folder)) + ')', 1))
+        _ = guest.write_text(standard_guest)
         archive_path = folder / 'hana-tests.tar.zst'
         upload = self.root / 'uploaded-archive'
         report = self.root / 'published-archive-build.json'
@@ -739,7 +883,12 @@ while time.monotonic() < deadline:
             ('size mismatch', 1, 'The stored archive size differs from the local archive size', 15),
             ('slow progress', 0, '', 15),
         ):
-            with self.subTest(archive=mode):
+            with self.subTest(archive=mode), ExitStack() as cleanup:
+                calls = folder / 'cargo-invocations'
+                _ = cleanup.callback(calls.unlink, missing_ok=True)
+                _ = cleanup.callback(shutil.rmtree, folder / 'source', ignore_errors=True)
+                _ = cleanup.callback(shutil.rmtree, folder / 'target', ignore_errors=True)
+                _ = cleanup.callback((folder / 'fixture-progress-request').unlink, missing_ok=True)
                 upload.unlink(missing_ok=True)
                 report.unlink(missing_ok=True)
                 progress.unlink(missing_ok=True)
@@ -749,13 +898,12 @@ while time.monotonic() < deadline:
                     'archive_key': key, 'archive_bucket': 'fixture-bucket',
                     'archive_head': str(upload), 'archive_build': str(report),
                     'archive_region': 'fixture-region', 'archive_plan': 'fixture-plan', 'archive_plan_wait_seconds': '6',
-                    'archive_stop_at': str(int(time.time()) + TEST_HANG_GUARD_SECS)})
+                    'archive_stop_at': '20'})
                 completed = subprocess.run([sys.executable, str(guest)], capture_output=True, text=True,
                     timeout=TEST_HANG_GUARD_SECS, env={**environment, 'FIXTURE_NEXTEST_VERSION': 'cargo-nextest 0.9.143',
                          'FIXTURE_ARCHIVE_MODE': mode, 'FIXTURE_ARCHIVE_LOG': str(archive_log),
                          'FIXTURE_ARCHIVE_REPORT': str(report)})
                 self.assertEqual(completed.returncode, 0, completed.stderr)
-                calls = folder / 'cargo-invocations'
                 self.assertEqual(cast(object, json.loads(calls.read_text())), ['nextest', 'archive', '--workspace',
                     '--archive-file', str(archive_path), '--locked', '--offline', '--color', 'never'])
                 document = trial.read_json(finished)
@@ -771,9 +919,7 @@ while time.monotonic() < deadline:
                                       actual.archive_upload_error), (byte_count, key, 'fixture-region', error))
                     self.assertGreater(actual.archive_minutes, 0)
                     if mode == 'slow progress':
-                        began = float((folder / 'archive-build-started').read_text())
-                        ended = float((folder / 'archive-build-ended').read_text())
-                        self.assertLess(actual.archive_minutes * 60, ended - began + 2)
+                        self.assertAlmostEqual(actual.archive_minutes * 60, 1)
                 if mode in ('single PUT', 'slow progress'):
                     self.assertEqual(upload.read_bytes(), b'fixture archive')
                     assert isinstance(actual, trial.PublishedHanaArchiveResult)
@@ -785,9 +931,6 @@ while time.monotonic() < deadline:
                     self.assertFalse(upload.exists())
                 if mode == 'multipart':
                     self.assertEqual(archive_log.read_text().splitlines(), ['fixture-part', 'fixture-abort'])
-                shutil.rmtree(folder / 'source')
-                shutil.rmtree(folder / 'target')
-                calls.unlink()
 
         published = trial.nextest_result(trial.read_json(finished), archive_attempt, archive_manifest)
         stored = trial.StoredHanaArchive.from_fields(asdict(published))
@@ -796,16 +939,8 @@ while time.monotonic() < deadline:
             step=trial.ArchiveRunStep(stored),
             test_environment=(('FIXTURE_TEST_SETTING', 'enabled'), ('CARGO_BUILD_JOBS', '3'))).fields()}
         trial.write_json(folder / 'manifest.json', run_manifest)
-        archive_guest = trial.guest_program().replace(
-            "root = Path('/var/lib/gpu-size-trial')", 'root = Path(' + repr(str(folder)) + ')', 1)
-        archive_guest = archive_guest.replace("Path('/proc/meminfo')", f'Path({str(meminfo)!r})', 1)
-        archive_guest = archive_guest.replace(
-            f'ARCHIVE_RUN_RESULT_PREPARE_SECONDS = {trial.ARCHIVE_RUN_RESULT_PREPARE_SECONDS}\n',
-            'ARCHIVE_RUN_RESULT_PREPARE_SECONDS = 1\n', 1).replace(
-            f'ARCHIVE_RUN_SIGNAL_GRACE_SECONDS = {trial.ARCHIVE_RUN_SIGNAL_GRACE_SECONDS}\n',
-            'ARCHIVE_RUN_SIGNAL_GRACE_SECONDS = 0.2\n', 1)
-        _ = guest.write_text(archive_guest)
-        _ = (tools / 'sitecustomize.py').write_text('''import hashlib, os, time
+        _ = guest.write_text(generated)
+        _ = (tools / 'sitecustomize.py').write_text('''import hashlib, os
 from pathlib import Path
 
 file_digest = hashlib.file_digest
@@ -813,8 +948,12 @@ file_digest = hashlib.file_digest
 def slow_archive_checksum(content, algorithm):
     archive = Path(os.environ['FIXTURE_ARCHIVE_PATH'])
     if archive.is_file() and os.path.samestat(archive.stat(), os.fstat(content.fileno())):
-        archive.with_name('archive-checksum-pid').write_text(str(os.getpid()))
-        time.sleep(6)
+        with open(os.environ['FIXTURE_ARCHIVE_LIFELINE'], 'rb') as control:
+            pid_file = archive.with_name('archive-checksum-pid')
+            pending = pid_file.with_suffix('.tmp')
+            pending.write_text(str(os.getpid()))
+            pending.rename(pid_file)
+            control.read(1)
     return file_digest(content, algorithm)
 
 hashlib.file_digest = slow_archive_checksum
@@ -834,6 +973,9 @@ hashlib.file_digest = slow_archive_checksum
                 _ = cleanup.callback(calls.unlink, missing_ok=True)
                 _ = cleanup.callback(shutil.rmtree, folder / 'source', ignore_errors=True)
                 _ = cleanup.callback(shutil.rmtree, folder / 'target', ignore_errors=True)
+                for marker in ('archive-progress-ready', 'archive-first-term', 'fixture-progress-request',
+                               'fixture-progress-timeout', 'fixture-result-uploaded-at'):
+                    _ = cleanup.callback((folder / marker).unlink, missing_ok=True)
                 lifeline = folder / f'archive-child-lifeline-{mode}'
                 cleanup.enter_context(fixture_process_lifeline(lifeline))
                 progress.unlink(missing_ok=True)
@@ -842,7 +984,7 @@ hashlib.file_digest = slow_archive_checksum
                 archive_path.unlink(missing_ok=True)
                 _ = upload.write_bytes(payload)
                 deadline_case = mode.endswith(' deadline')
-                stop_at = int(time.time()) + (4 if deadline_case else TEST_HANG_GUARD_SECS)
+                stop_at = 20
                 trial.write_json(folder / 'links.json', {**links, 'archive_get': str(upload),
                     'archive_stop_at': str(stop_at), 'archive_storage_cost_usd': '0.0042'})
                 slow_checksum = ({'PYTHONPATH': str(tools), 'FIXTURE_ARCHIVE_PATH': str(archive_path)}
@@ -853,18 +995,30 @@ hashlib.file_digest = slow_archive_checksum
                         'FIXTURE_COUNT_LINES': '\n'.join((retry_pass, retry_fail)),
                         'FIXTURE_ARCHIVE_LIFELINE': str(lifeline)})
                 self.assertEqual(completed.returncode, 0, completed.stderr)
-                actual = trial.nextest_result(trial.read_json(finished), 'fixture-attempt', run_manifest)
+                document = trial.read_json(finished)
+                actual = trial.nextest_result(document, 'fixture-attempt', run_manifest)
                 assert isinstance(actual, trial.HanaArchiveRunResult)
-                self.assertEqual(actual.exit_code, code)
+                self.assertEqual(actual.exit_code, code, actual.stderr)
                 self.assertGreater(actual.download_minutes, 0)
                 self.assertEqual(actual.storage_cost_usd, 0.0042)
                 if reason:
                     self.assertIn(reason, actual.stderr)
                 if deadline_case:
-                    self.assertLess(float((folder / 'archive-result-published').read_text()), stop_at)
+                    finished_at = stop_at - trial.ARCHIVE_RUN_RESULT_PREPARE_SECONDS
+                    if mode == 'test group deadline':
+                        finished_at += trial.ARCHIVE_RUN_SIGNAL_GRACE_SECONDS
+                    self.assertEqual(document['finished'], finished_at)
+                    uploaded_at = float((folder / 'fixture-result-uploaded-at').read_text())
+                    self.assertGreater(uploaded_at, finished_at)
+                    self.assertLess(uploaded_at, stop_at)
                 if mode == 'checksum deadline':
                     with self.assertRaises(ProcessLookupError):
                         os.kill(int((folder / 'archive-checksum-pid').read_text()), 0)
+                if mode == 'test deadline':
+                    started_at, timeout = map(float, (folder / 'fixture-progress-timeout').read_text().split())
+                    remaining = stop_at - trial.ARCHIVE_RUN_RESULT_PREPARE_SECONDS - started_at
+                    self.assertGreater(timeout, 0)
+                    self.assertLessEqual(timeout, remaining)
                 if code == 1:
                     self.assertFalse(calls.exists())
                     self.assertEqual(actual.test_minutes, 0)
@@ -899,7 +1053,7 @@ hashlib.file_digest = slow_archive_checksum
                         os.kill(pid, 0)
                 if mode == 'discovery deadline':
                     self.assertEqual((folder / 'archive-discovery-term').read_text(), 'SIGTERM\n')
-                    with exclusive_within(folder / 'archive-child.lock', 1) as status:
+                    with exclusive_within(folder / 'archive-child.lock', TEST_HANG_GUARD_SECS) as status:
                         self.assertIs(status, LockResult.ACQUIRED, 'The discovery child still holds its lock')
 
     def test_hana_nextest_uses_cargo_default_jobs(self) -> None:
@@ -1015,7 +1169,7 @@ hashlib.file_digest = slow_archive_checksum
     def test_nextest_cli_keeps_real_preparation_hold_progress_on_stderr(self) -> None:
         install_gpu_route_fixture(self.root / 'targets', {'gpu_instance_types': ['g6.2xlarge']})
         override_fixture_settings(conf.path('cloud_gate'),
-            'hana_gpu_instance_types=g6.2xlarge\nhana_gpu_spot_max_usd_per_hour={"g6.2xlarge":0.8}')
+            'test_machines=g6.2xlarge gpu 8')
         holder = build_hold.Holder('fixture holder', datetime.now(UTC), 'fixture', build_hold.UnknownReleaseEta(), 'fixture')
         holds = build_hold.HomeHolds((holder,))
         attempt = 'f' * 64
@@ -1057,13 +1211,13 @@ hashlib.file_digest = slow_archive_checksum
 
     def test_nextest_cli_refuses_aws_off_before_preparation(self) -> None:
         install_gpu_route_fixture(self.root / 'targets', {'gpu_instance_types': ['g4dn.2xlarge', 'g6.2xlarge']})
-        _ = write_config_fixture(conf.path('cloud_gate'), 'enabled=off')
+        _ = write_config_fixture(conf.path('build_targets'), 'enabled.hana-gpu=off')
         errors = StringIO()
         with (mock.patch.object(trial, 'prepare_locked') as prepare, redirect_stderr(errors)):
             code = trial.main(['nextest', '--repo', str(self.root), '--commit', 'HEAD',
                                '--instance-types', 'g6.2xlarge', '--', '--test', 'shader_variants'])
         self.assertEqual(code, trial.NEXTEST_INFRASTRUCTURE_EXIT)
-        self.assertIn(placement.CLOUD_GATE_OFF_REASON, errors.getvalue())
+        self.assertIn(hana_placement_adapter.GPU_SETUP_REQUIRED, errors.getvalue())
         prepare.assert_not_called()
 
     def test_environment_removes_software_overrides(self) -> None:
@@ -1083,7 +1237,7 @@ hashlib.file_digest = slow_archive_checksum
             folder = self.root / str(status)
             result = subprocess.run([sys.executable, str(trial.WRAPPER), sys.executable, str(script), str(status)],
                                     env={**os.environ, 'GPU_TRIAL_SAMPLES': str(folder), 'NEXTEST_BINARY_ID': 'fixture'},
-                                    check=False, capture_output=True, timeout=10)
+                                    check=False, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual(result.returncode, status, result.stderr)
             row = trial.read_json(next(folder.glob('*.json')))
             self.assertEqual(row['status'], status)
@@ -1095,7 +1249,8 @@ hashlib.file_digest = slow_archive_checksum
         _ = script.write_text('import os, signal\nos.kill(os.getpid(), signal.SIGTERM)\n')
         result = subprocess.run([sys.executable, str(trial.WRAPPER), sys.executable, str(script)],
                                 env={**os.environ, 'GPU_TRIAL_SAMPLES': str(self.root / 'samples'),
-                                     'NEXTEST_BINARY_ID': 'fixture'}, check=False, capture_output=True, timeout=10)
+                                     'NEXTEST_BINARY_ID': 'fixture'}, check=False, capture_output=True,
+                                timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(result.returncode, -signal.SIGTERM, result.stderr)
         row = trial.read_json(next((self.root / 'samples').glob('*.json')))
         self.assertEqual(row['status'], -signal.SIGTERM)
@@ -1106,7 +1261,7 @@ hashlib.file_digest = slow_archive_checksum
         folder = self.root / 'listing'
         result = subprocess.run([sys.executable, str(trial.WRAPPER), sys.executable, str(script), '--list'],
                                 env={**os.environ, 'GPU_TRIAL_SAMPLES': str(folder)},
-                                check=False, capture_output=True, timeout=10)
+                                check=False, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, b'fixture: test\n')
         self.assertFalse(folder.exists())
@@ -1407,10 +1562,11 @@ hashlib.file_digest = slow_archive_checksum
         _ = (fixture_store / 'nix-cache-info').write_text(cache_info)
         key_file = self.root / 'fixture-key'
         nix = ['nix', '--extra-experimental-features', 'nix-command']
-        secret = subprocess.check_output([*nix, 'key', 'generate-secret', '--key-name', 'fixture-cache'], timeout=5)
+        secret = subprocess.check_output([*nix, 'key', 'generate-secret', '--key-name', 'fixture-cache'],
+                                         timeout=TEST_HANG_GUARD_SECS)
         _ = key_file.write_bytes(secret)
         key = subprocess.run([*nix, 'key', 'convert-secret-to-public'], input=secret, capture_output=True,
-                             check=True, timeout=5).stdout.decode().strip()
+                             check=True, timeout=TEST_HANG_GUARD_SECS).stdout.decode().strip()
         public_answers: dict[str, str] = {}
         for request, path in ((public_request, public), (other_request, other_public)):
             narinfo = fixture_store / request.removeprefix('/')
@@ -1418,7 +1574,7 @@ hashlib.file_digest = slow_archive_checksum
             _ = narinfo.write_text(f'StorePath: {path}\nURL: nar/fixture.nar\nCompression: none\n' +
                                    f'FileHash: {hash_field}\nFileSize: 32\nNarHash: {hash_field}\nNarSize: 32\n')
             _ = subprocess.run([*nix, 'store', 'sign', '--store', fixture_store.as_uri(), '--key-file',
-                                str(key_file), '--', path], capture_output=True, check=True, timeout=5)
+                                str(key_file), '--', path], capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS)
             public_answers[request] = narinfo.read_text()
         queries: list[str] = []
 
@@ -1987,7 +2143,7 @@ hashlib.file_digest = slow_archive_checksum
         _ = (repo / '.config/nextest.toml').write_text('[profile.ci]\ndefault-filter="all()"\n')
         for args in (['init', '-q'], ['add', '.'], ['-c', 'user.name=Fixture', '-c',
                      'user.email=fixture@example.invalid', 'commit', '-qm', 'Fixture source']):
-            _ = subprocess.run(['git', *args], cwd=repo, check=True, capture_output=True, timeout=10)
+            _ = subprocess.run(['git', *args], cwd=repo, check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
         commit = trial.checked(['git', 'rev-parse', 'HEAD'], repo)
         folder = trial.trial_root() / 'trial'
         folder.mkdir(parents=True)
@@ -2191,6 +2347,7 @@ class FakeGpuAws:
         self.expensive: set[str] = set()
         self.fail_price_read = False
         self.refused_upload = ''
+        self.refused_upload_keys: list[str] = []
         self.live_prices: dict[tuple[str, str], Decimal] = {}
         self.zone_prices: dict[tuple[str, str], dict[str, Decimal]] = {}
         self.subnet_zones: dict[str, str] = {}
@@ -2208,6 +2365,7 @@ class FakeGpuAws:
         self.launch_timeout = False
         self.launch_seconds = 60
         self.launch_time: str | None = None
+        self.launch_state: ledger.InstanceState | None = None
         self.described_launch_times: list[str | None] = []
         self.launch_error = ''
         self.launch_errors: dict[tuple[str, str] | tuple[str, str, str], str] = {}
@@ -2226,6 +2384,8 @@ class FakeGpuAws:
         self.discoveries: list[int] = []
         self.objects: dict[str, bytes] = {}
         self.allow_regional_buckets = False
+        self.report_bucket_created_elsewhere = False
+        self.concurrent_bucket_create = False
         self.bucket_policy_errors: set[str] = set()
         self.regional_buckets: dict[str, str] = {}
         self.regional_objects: dict[str, dict[str, bytes]] = {}
@@ -2234,6 +2394,8 @@ class FakeGpuAws:
         self.copy_parts: dict[int, bytes] = {}
         self.copies: list[tuple[str, str, str]] = []
         self.on_copy_start: Callable[[str, str], None] | None = None
+        self.on_copy_abort: Callable[[], None] | None = None
+        self.on_missing_head: Callable[[str], None] = lambda _key: None
         self.refuse_copy_create = False
         self.fail_copy_part = 0
         self.stop_after_copy = False
@@ -2245,6 +2407,7 @@ class FakeGpuAws:
         self.put_keys: list[str] = []
         self.on_put: Callable[[str], None] | None = None
         self.put_times_out = False
+        self.put_seconds = 0
         self.refuse_manifest_upload = False
         self.nextest_sizes: dict[str, int] = {}
         self.on_put_path: Callable[[Path], None] | None = None
@@ -2321,6 +2484,7 @@ class FakeGpuAws:
         objects = self.regional_objects.get(bucket, self.objects)
         self.events.append(operation)
         if operation == self.refused_upload:
+            self.refused_upload_keys.append(arguments[arguments.index('--key') + 1])
             aws_operation = ''.join(part.capitalize() for part in operation.split('-'))
             return subprocess.CompletedProcess(arguments, 1, '',
                 f'An error occurred (AccessDenied) when calling the {aws_operation} operation: fixture')
@@ -2363,7 +2527,7 @@ class FakeGpuAws:
         elif service == 'sts' and operation == 'get-caller-identity':
             reply = {'Account': '123456789012'}
         elif operation == 'head-bucket':
-            if bucket not in self.regional_buckets:
+            if bucket not in self.regional_buckets or self.concurrent_bucket_create:
                 return subprocess.CompletedProcess(arguments, 1, '',
                     'An error occurred (404) when calling the HeadBucket operation: Not Found')
             reply = {'BucketRegion': self.regional_buckets[bucket]}
@@ -2371,10 +2535,17 @@ class FakeGpuAws:
             if not self.allow_regional_buckets:
                 return subprocess.CompletedProcess(arguments, 1, '',
                     'An error occurred (AccessDenied) when calling the CreateBucket operation: fixture')
+            if self.concurrent_bucket_create and bucket in self.regional_buckets:
+                self.concurrent_bucket_create = False
+                return subprocess.CompletedProcess(arguments, 1, '',
+                    'An error occurred (BucketAlreadyOwnedByYou) when calling the CreateBucket operation: fixture')
             configuration = ledger.mapping(cast(object, json.loads(arguments[arguments.index('--create-bucket-configuration') + 1])))
             self.regional_buckets[bucket] = str(configuration.get('LocationConstraint', 'us-east-1'))
             self.regional_objects[bucket] = {}
             self.bucket_setup[bucket] = {'put-bucket-tagging': {'TagSet': configuration['Tags']}}
+            if self.report_bucket_created_elsewhere:
+                return subprocess.CompletedProcess(arguments, 1, '',
+                    'An error occurred (BucketAlreadyOwnedByYou) when calling the CreateBucket operation: fixture')
             reply = {}
         elif operation == 'get-bucket-tagging':
             if 'put-bucket-tagging' not in self.bucket_setup[bucket]:
@@ -2400,9 +2571,11 @@ class FakeGpuAws:
             if self.refuse_manifest_upload and key.endswith('/manifest.json'):
                 return subprocess.CompletedProcess(arguments, 1, '',
                     'An error occurred (AccessDenied) when calling the PutObject operation: fixture')
-            if self.put_times_out:
+            if self.put_times_out or timeout < self.put_seconds:
                 self.pause(timeout)
                 raise subprocess.TimeoutExpired(arguments, timeout)
+            if self.put_seconds:
+                self.pause(self.put_seconds)
             path = Path(arguments[arguments.index('--body') + 1])
             if self.on_put_path is not None:
                 self.on_put_path(path)
@@ -2422,6 +2595,7 @@ class FakeGpuAws:
                 return subprocess.CompletedProcess(arguments, 1, '',
                     'An error occurred (SlowDown) when calling the HeadObject operation: fixture')
             if key not in objects:
+                self.on_missing_head(key)
                 return subprocess.CompletedProcess(arguments, 1, '',
                     'An error occurred (403) when calling the HeadObject operation: Forbidden')
             reply = {'ContentLength': len(objects[key]), 'ETag': hashlib.sha256(objects[key]).hexdigest(),
@@ -2466,6 +2640,8 @@ class FakeGpuAws:
             reply = {}
         elif operation == 'abort-multipart-upload':
             self.copy_parts.clear()
+            if self.on_copy_abort is not None:
+                self.on_copy_abort()
             reply = {}
         elif operation == 'list-objects-v2':
             prefix = arguments[arguments.index('--prefix') + 1]
@@ -2483,6 +2659,8 @@ class FakeGpuAws:
             key = arguments[arguments.index('--key') + 1]
             if key.endswith('/progress.json'):
                 fail_read = self.fail_progress_read
+            elif key.startswith(trial.GPU_TRIAL_REQUEST_PREFIX):
+                fail_read = False
             else:
                 fail_read = self.fail_result
                 self.fail_result = False
@@ -2496,17 +2674,17 @@ class FakeGpuAws:
                     f'aws: [ERROR]: An error occurred ({code}) when calling the GetObject operation: Not Found')
             if key.endswith('/progress.json'):
                 self.on_progress_download(key)
-            if key not in self.objects:
+            if key not in objects:
                 code = 'NoSuchKey' if key.endswith('/progress.json') else '403'
                 return subprocess.CompletedProcess(arguments, 1, '',
                     f'An error occurred ({code}) when calling the GetObject operation: fixture')
             target = Path(arguments[arguments.index('--key') + 2])
             if self.interrupt_result_download and key.endswith('/finished.json'):
                 self.interrupted_result_targets.append(target)
-                _ = target.write_bytes(self.objects[key][:10])
+                _ = target.write_bytes(objects[key][:10])
                 return subprocess.CompletedProcess(arguments, 1, '',
                     'An error occurred (AccessDenied) when calling the GetObject operation: interrupted transfer')
-            _ = target.write_bytes(self.objects[key])
+            _ = target.write_bytes(objects[key])
             reply = {}
         elif operation == 'export-credentials' and service == 'configure':
             reply = {'AccessKeyId': 'ASIAFIXTUREKEY000000', 'SecretAccessKey': 'fixture-secret',
@@ -2540,6 +2718,8 @@ class FakeGpuAws:
                                           'Placement': {'AvailabilityZone': zone}}
             if self.launch_time is not None:
                 launched['LaunchTime'] = self.launch_time
+            if self.launch_state is not None:
+                launched['State'] = {'Name': self.launch_state}
             reply = {'Instances': [launched]}
             self.now += self.launch_seconds
         elif operation == 'terminate-instances':
@@ -2578,7 +2758,19 @@ class FakeGpuAws:
         return subprocess.CompletedProcess(arguments, 0, json.dumps(reply), '')
 
 
-@final
+class TransferWaitLog(StringIO):
+    def __init__(self, waits: dict[str, Event]) -> None:
+        super().__init__()
+        self.waits: dict[str, Event] = waits
+
+    @override
+    def flush(self) -> None:
+        line = self.getvalue().rstrip('\n').rpartition('\n')[2]
+        for marker, event in self.waits.items():
+            if marker in line:
+                event.set()
+
+
 class GpuOnlineTests(CostFixture):
     folder: Path = Path()
     book: ledger.CostLedger = ledger.CostLedger(Path())
@@ -2590,8 +2782,9 @@ class GpuOnlineTests(CostFixture):
     def setUp(self) -> None:
         super().setUp()
         override_fixture_settings(conf.path('cloud_gate'), """spot_candidate_regions=us-east-1 us-east-2 us-west-2
-hana_gpu_instance_types=g4dn.2xlarge g6.2xlarge
-hana_gpu_spot_max_usd_per_hour={"g4dn.2xlarge":0.75,"g6.2xlarge":0.98}
+test_machines=g4dn.2xlarge gpu 8, g6.2xlarge gpu 8
+machines=c7a.4xlarge cpu 16
+hana_gpu_spot_max_usd_per_hour={"g4dn.2xlarge":0.75,"g6.2xlarge":0.98,"g6.4xlarge":0.98}
 # whole: 1..
 hana_gpu_capacity_retry_s=60
 hana_cpu_spot_max_usd_per_hour={"c7a.4xlarge":0.25}
@@ -2610,9 +2803,9 @@ gpu_size_trial_root_gib=100
 expiry_schedule_minutes=1
 expiry_timeout_s=30
 gpu_size_trial_lifetime_minutes=60
-gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
 """)
-        override_fixture_settings(conf.path('hana_aws'), '# range: 0.001..\ngp3_usd_per_gib_month=0.08\n')
+        override_fixture_settings(conf.path('build_targets'), 'cap.hana-gpu.hana.gpu_tests=0.98')
+        override_fixture_settings(conf.path('cloud_gate'), '# range: 0.001..\ngpu_size_trial_gp3_usd_per_gib_month=0.08\n')
         self.costs({'ipv4_usd_per_month': '3.65'})
         candidates = conf.read('cloud_gate').words('spot_candidate_regions')
         region = candidates[0]
@@ -2655,6 +2848,40 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         with redirect_stdout(StringIO()):
             self.worker.execute(self.folder, self.deployment)
 
+    def test_input_bucket_created_during_setup_is_checked_and_reused(self) -> None:
+        home = trial.GpuTrialBucket('fixture-bucket', self.fake.region)
+        region = 'eu-central-1'
+        self.fake.allow_regional_buckets = True
+        self.fake.report_bucket_created_elsewhere = True
+
+        bucket = self.worker.prepare_input_bucket(home, 'fixture-deployment', region, trial=self.folder.name)
+
+        self.assertEqual(bucket, trial.GpuTrialBucket('cloud-claude-gate-fixture-deployment-eu-central-1', region))
+        calls = self.fake.events
+        self.assertEqual(calls[calls.index('head-bucket'):calls.index('get-bucket-tagging') + 1],
+                         ['head-bucket', 'head-bucket', 'create-bucket', 'head-bucket', 'get-bucket-tagging'])
+        tags = ledger.rows(ledger.mapping(self.fake.bucket_setup[bucket.name]['put-bucket-tagging']), 'TagSet')
+        self.assertIn({'Key': 'Name', 'Value': 'cloud-claude-gate'}, tags)
+
+    def test_archive_plan_write_failure_aborts_the_multipart_upload(self) -> None:
+        key = 'requests/gpu-size-trial/fixture/hana-tests.tar.zst'
+
+        write_json = trial.write_json
+
+        def fail_plan_write(path: Path, value: object) -> None:
+            if path.name == 'upload.json' and 'parts' in ledger.mapping(value):
+                raise OSError('Fixture lost the plan write.')
+            write_json(path, value)
+
+        with mock.patch.object(trial, 'write_json', side_effect=fail_plan_write):
+            self.worker.offer_archive_multipart(self.folder, {'archive_key': key, 'expires': int(self.fake.now) + 60},
+                {'bucket': 'fixture-bucket', 'bucket_region': self.fake.region}, str(trial.ARCHIVE_SINGLE_PUT_BYTES + 1))
+
+        self.assertLess(self.fake.events.index('create-multipart-upload:' + key),
+                        self.fake.events.index('abort-multipart-upload'))
+        marker = ledger.mapping(cast(object, json.loads(self.fake.objects[key + '.upload.json'])))
+        self.assertIn('OSError', ledger.text(marker, 'error'))
+
     def test_upload_uses_s3_cp_at_the_multipart_limit(self) -> None:
         payload = self.folder / 'large-payload'
         with payload.open('wb') as stream:
@@ -2679,7 +2906,7 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
             code = trial.main(['archive', '--repo', str(self.root), '--commit', 'a' * 40, '--instance-types', size])
         return code, output.getvalue(), errors.getvalue()
 
-    def archive_run_cli(self, size: str, archive: trial.StoredHanaArchive, *flags: str) -> tuple[int, str, str]:
+    def archive_run_cli(self, size: str, archive: trial.StoredHanaArchive) -> tuple[int, str, str]:
         receipt = self.root / 'archive-result.json'
         trial.write_json(receipt, {**asdict(archive), 'exit_code': 0, 'archive_upload_error': ''})
         output, errors = StringIO(), StringIO()
@@ -2687,7 +2914,7 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         with (self.hana_run_fixture((size,), arguments, step=trial.ArchiveRunStep(archive)),
               redirect_stdout(output), redirect_stderr(errors)):
             code = trial.main(['archive-run', '--repo', str(self.root), '--archive-result', str(receipt),
-                               '--instance-types', size, *flags])
+                               '--instance-types', size])
         return code, output.getvalue(), errors.getvalue()
 
     @contextmanager
@@ -2739,11 +2966,11 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
             yield
 
     def test_hana_nextest_uses_the_cheapest_offer_within_quota_and_settles(self) -> None:
+        override_fixture_settings(conf.path('build_targets'), 'cap.hana-gpu.hana.gpu_tests=0.25')
         self.fake.nextest_sizes = {'cargo_target_bytes': 1_500_000_000}
         types = ('g4dn.2xlarge', 'g6.2xlarge', 'g6.4xlarge')
         override_fixture_settings(conf.path('cloud_gate'),
-            'hana_gpu_instance_types=' + ' '.join(types) + '\n'
-            + 'hana_gpu_spot_max_usd_per_hour={"g4dn.2xlarge":0.75,"g6.2xlarge":0.98,"g6.4xlarge":1.32}')
+            'test_machines=' + machine_entries(types, 'gpu'))
         first, second, third = conf.read('cloud_gate').words('spot_candidate_regions')[:3]
         self.fake.quotas = {first: 4, second: 8, third: 8}
         self.fake.live_prices = {
@@ -2765,7 +2992,7 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         self.assertEqual(result, {'attempt': launch['ClientToken'], 'commit': 'a' * 40, 'tree': 'b' * 40,
                                   'exit_code': 0, 'stdout': NEXTEST_PASSED, 'stderr': NEXTEST_PLAN})
         self.assertEqual(launch['InstanceType'], 'g6.2xlarge')
-        self.assertEqual((booking.region, booking.usd_per_hour), (second, Decimal('.98')))
+        self.assertEqual((booking.region, booking.usd_per_hour), (second, Decimal('.25')))
         self.assertIsInstance(booking.state, ledger.GateLaunchPending)
         settled, = self.book.read_snapshot().gate_reservations
         self.assertIsInstance(settled.state, ledger.GateTerminated)
@@ -2858,6 +3085,7 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         self.fake.on_put = update_price
         cases = (
             ('AWS launch time', zone, price),
+            ('terminated while pending', zone, price),
             ('first describe has the launch time', zone, price),
             ('later describe has the launch time', zone, price),
             ('AWS omits the launch time', zone, price),
@@ -2871,13 +3099,23 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         for case, launched_zone, launched_price in cases:
             with self.subTest(case=case):
                 failed_write = False
+                running_reads: list[int] = []
+
+                def track_runtime(_region: str, instance_id: str) -> None:
+                    if self.fake.instances[instance_id] == 'running':
+                        if case == 'terminated while pending':
+                            self.fake.instances[instance_id] = 'pending'
+                        else:
+                            running_reads.append(int(self.fake.clock()))
+
+                self.fake.on_instance_read = track_runtime
                 self.fake.zone_prices[region, size] = {region + 'a': Decimal(other_price), zone: Decimal(price)}
                 self.fake.subnet_zones['subnet-' + zone] = launched_zone
                 instance = f'i-fixture-{len(self.fake.launches) + 1}'
                 launched_at = self.fake.clock() + 2.5
                 aws_time = datetime.fromtimestamp(launched_at, UTC).isoformat()
                 later_aws_time = datetime.fromtimestamp(launched_at + 1, UTC).isoformat()
-                self.fake.launch_time = aws_time if case in ('AWS launch time', 'report write fails') else None
+                self.fake.launch_time = aws_time if case in ('AWS launch time', 'report write fails', 'terminated while pending') else None
                 self.fake.described_launch_times = []
                 if case in ('AWS launch time', 'first describe has the launch time'):
                     first_describe_time = later_aws_time if case == 'AWS launch time' else aws_time
@@ -2904,11 +3142,18 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                     expected['instance'] = instance
                     expected['instance_type'] = size
                 if case in ('AWS launch time', 'first describe has the launch time', 'later describe has the launch time',
-                            'describe time write retries'):
+                            'describe time write retries', 'terminated while pending'):
                     expected['launched_at'] = launched_at
                 if launched_price:
                     expected['spot_price'] = {'usd_per_hour': launched_price, 'zone': launched_zone}
                 self.assertEqual(trial.read_json(box / 'launch.json'), expected)
+                booking, = self.book.gate_claim_reservations(attempt)
+                assert isinstance(booking.state, ledger.GateTerminated)
+                self.assertEqual(booking.termination_observed_at, booking.state.at)
+                if case == 'terminated while pending':
+                    self.assertIsNone(booking.running_started_at)
+                else:
+                    self.assertEqual(booking.running_started_at, running_reads[0])
                 self.assertEqual(self.fake.events[start:].count('describe-spot-price-history'), 2)
                 self.assertEqual(sum(index >= start for index in self.fake.discoveries), 2)
 
@@ -2954,7 +3199,9 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         self.fake.quotas[self.fake.region] = 16
         self.fake.lose_nextest_result = True
         self.deployment['instance_types'] = [cpu]
-        override_fixture_settings(conf.path('cloud_gate'), 'hana_cpu_spot_max_usd_per_hour={"c7a.4xlarge":".25"}')
+        override_fixture_settings(conf.path('cloud_gate'),
+            'hana_cpu_spot_max_usd_per_hour={"c7a.4xlarge":".25"}\n'
+            + '# range: 0..\ngpu_size_trial.transfer_usd_per_gb=0.02')
         trial.write_json(self.root / 'targets/aws/gate-deployment.json', self.deployment)
         bill_end = int(self.fake.now) // 86400 * 86400
         bill_start = bill_end - 86400
@@ -2968,7 +3215,7 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         minutes = 7.5
         archive_key = ''
         attempt = ''
-        reclaimed = False
+        case = ''
         before_upload: list[ledger.GateReservation] = []
         archive_writes: list[str] = []
         upload = self.root / 'multipart-guest'
@@ -3022,18 +3269,27 @@ print('\n200', end='')
             self.fake.objects[f'artifacts/gpu-size-trial/{attempt}/archive-build.json'] = self.fake.archive_result(
                 attempt, size, minutes, 'The archive upload did not finish')
 
+        def refuse_plan(path: Path) -> None:
+            if path.name == 'upload.json' and 'parts' in trial.read_json(path):
+                raise AwsUnavailable('The fixture refuses the archive plan')
+
         def guest_reads_plan(key: str) -> None:
             if key != archive_key + '.upload.json':
                 return
             plan = trial.mapping(cast(object, json.loads(self.fake.objects[key])))
+            if case == 'plan upload refused':
+                self.assertEqual(plan, {'error': 'Prepare the archive multipart upload: AwsUnavailable'})
+                self.fake.objects[f'artifacts/gpu-size-trial/{attempt}/finished.json'] = self.fake.archive_result(
+                    attempt, size, minutes, ledger.text(plan, 'error'))
+                return
             parts = trial.string_list(plan['parts'])
             first = urlsplit(parts[0])
-            self.assertEqual(first.netloc, f"{self.deployment['bucket']}.s3.{self.fake.region}.amazonaws.com")
+            self.assertEqual(first.netloc, f'{self.deployment["bucket"]}.s3.{self.fake.region}.amazonaws.com')
             self.assertEqual(first.path, '/' + archive_key)
             self.assertEqual(parse_qs(first.query)['uploadId'], ['fixture+/='])
             self.assertEqual([parse_qs(urlsplit(url).query)['partNumber'] for url in parts],
                              [[str(number)] for number in range(1, 39)])
-            if reclaimed:
+            if case in ('Spot reclaimed', 'regional Spot reclaimed'):
                 instance = f'i-fixture-{len(self.fake.launches)}'
                 self.fake.instances[instance] = 'terminated'
                 self.fake.state_reason = {'Code': 'Server.SpotInstanceTermination', 'Message': 'Fixture reclaimed the box'}
@@ -3045,15 +3301,16 @@ print('\n200', end='')
                 measurements = upload / 'measurements.json'
                 _ = measurements.write_bytes(self.fake.objects[f'artifacts/gpu-size-trial/{attempt}/archive-build.json'])
                 trial.write_json(upload / 'plan.json', plan)
-                deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+                deadline = self.fake.clock() + TEST_HANG_GUARD_SECS
                 environment = {'PATH': str(upload) + os.pathsep + os.environ.get('PATH', ''),
                                'FIXTURE_MULTIPART_ROOT': str(upload)}
-                with (mock.patch.dict(os.environ, environment), mock.patch.object(trial, 'ARCHIVE_PART_BYTES', 1)):
+                with (mock.patch.dict(os.environ, environment), mock.patch.object(trial, 'ARCHIVE_PART_BYTES', 1),
+                      mock.patch.object(trial, 'time', mock.Mock(monotonic=self.fake.clock, time=self.fake.clock))):
                     _ = trial.archive_transfer('Publish archive measurements', deadline,
                                                '-T', str(measurements), 'fixture-report')
                     checksum = trial.upload_hana_archive_parts(payload, len(content), {
                         'progress': 'fixture-progress', 'archive_plan': 'fixture-plan',
-                        'archive_plan_wait_seconds': '6'}, deadline)
+                        'archive_plan_wait_seconds': str(TEST_HANG_GUARD_SECS)}, deadline)
                 self.assertEqual((upload / 'stored-archive').read_bytes(), content)
                 self.assertEqual(checksum, trial.digest(upload / 'stored-archive'))
                 archive_writes.extend((upload / 'writes').read_text().splitlines())
@@ -3062,25 +3319,55 @@ print('\n200', end='')
 
         self.fake.on_launch = launched
         self.fake.on_put = guest_reads_plan
-        for reclaimed, expected_status, upload_error in (
-            (False, 0, ''), (True, 1, 'Spot reclaimed: Fixture reclaimed the box'),
+        home = self.fake.region
+        remote = 'us-west-2'
+        for case, launch_region, expected_status, upload_error in (
+            ('uploaded', home, 0, ''),
+            ('Spot reclaimed', home, 1, 'Spot reclaimed: Fixture reclaimed the box'),
+            ('plan upload refused', home, 1, 'Prepare the archive multipart upload: AwsUnavailable'),
+            ('regional Spot reclaimed', remote, 1, 'Spot reclaimed: Fixture reclaimed the box'),
+            ('regional upload', remote, 0, ''),
         ):
-            with self.subTest(reclaimed=reclaimed):
+            with self.subTest(case=case):
+                self.fake.quotas = {launch_region: 16}
+                self.fake.live_prices[launch_region, cpu] = Decimal('.15')
+                self.fake.allow_regional_buckets = launch_region != home
+                self.fake.on_put_path = refuse_plan if case == 'plan upload refused' else None
+                event_start = len(self.fake.events)
                 code, output, errors = self.archive_cli(cpu)
                 self.assertEqual(code, expected_status, errors)
                 line, = output.splitlines()
                 result = trial.mapping(cast(object, json.loads(line)))
                 self.assertEqual(
                     (result['archive_gb'], result['archive_minutes'], result['archive_s3_key'], result['archive_region']),
-                    (5.000000001, minutes, archive_key, self.fake.region))
+                    (5.000000001, minutes, archive_key, home))
                 self.assertEqual(result['archive_upload_error'], upload_error)
                 self.assertEqual(self.fake.events.count('create-multipart-upload:' + archive_key), 1)
+                self.assertEqual(self.fake.events[event_start:].count('abort-multipart-upload'),
+                                 int(case == 'plan upload refused'))
                 booking = next(row for row in self.book.read_snapshot().gate_reservations if row.attempt == attempt)
                 self.assertFalse(ledger.gate_is_open(booking))
-                if reclaimed:
-                    self.assertEqual(self.fake.events.count('get-object:archive-build.json'), 1)
+                if case in ('Spot reclaimed', 'regional Spot reclaimed'):
+                    self.assertEqual(self.fake.events[event_start:].count('get-object:archive-build.json'), 1)
                     self.assertEqual(booking.allowance_usd, before_upload[-1].allowance_usd)
-                else:
+                if launch_region == remote:
+                    self.assertEqual(booking.region, remote)
+                    launch = self.fake.launches[-1]
+                    command = next(line for line in ledger.text(launch, 'UserData').splitlines()
+                                   if line.endswith('> "$root/links.json"'))
+                    links = trial.mapping(cast(object, json.loads(shlex.split(command)[2])))
+                    for name in ('archive_put', 'archive_head', 'archive_plan', 'archive_build', 'finished'):
+                        self.assertEqual(urlsplit(ledger.text(links, name)).hostname,
+                                         f'fixture-bucket.s3.{home}.amazonaws.com')
+                    bucket = 'cloud-claude-gate-fixture-deployment-' + remote
+                    download = next(line for line in ledger.text(launch, 'UserData').splitlines()
+                                    if line.startswith('download payload.tar '))
+                    self.assertEqual(urlsplit(shlex.split(download)[-1]).hostname,
+                                     f'{bucket}.s3.{remote}.amazonaws.com')
+                    self.assertIn((home, 'fixture-bucket', archive_key + '.upload.json'), self.fake.put_locations)
+                if case == 'regional upload':
+                    self.assertAlmostEqual(ledger.gate_allowance(booking).usd, Decimal('.180374'), places=5)
+                elif case == 'uploaded':
                     # The verified 5 GB object costs less than the 100 GiB reserve.
                     self.assertAlmostEqual(ledger.gate_allowance(booking).usd, Decimal('.080374'), places=5)
                     # The fixture costs USD .080163697525 before the archive writes.
@@ -3111,8 +3398,28 @@ print('\n200', end='')
                 self.assertEqual(self.fake.events, [])
                 self.assertEqual(trial.read_json(folder / 'run-error.json')['reason'], reason)
 
+    def test_hana_cpu_offers_use_the_cheapest_cpu_within_the_lane_cap(self) -> None:
+        cpus = ('c7a.4xlarge', 'm7a.4xlarge')
+        override_fixture_settings(conf.path('cloud_gate'), 'machines=' + machine_entries(cpus))
+        first, second = cpus
+        override_fixture_settings(conf.path('cloud_gate'),
+            'hana_cpu_spot_max_usd_per_hour=' + json.dumps({first: '.30', second: '.22'}))
+        request = trial.HanaGpuRequest(('--workspace',), cpus, region=Pinned(self.fake.region),
+                                       step=trial.CargoStep('check'))
+        limits = trial.hana_nextest_limits(request)
+        self.assertEqual(limits.spot_max_usd_per_hour, {first: Decimal('.25'), second: Decimal('.22')})
+        self.fake.live_prices = {(self.fake.region, first): Decimal('.25'), (self.fake.region, second): Decimal('.20')}
+        ranked = self.worker.select_nextest_offer(self.deployment, limits.spot_max_usd_per_hour,
+            lifetime_minutes=limits.lifetime_minutes, request=request, check_quota=False)
+        assert isinstance(ranked, tuple), ranked
+        self.assertEqual([row.instance_type for row in ranked], [second, first])
+        self.fake.live_prices = {(self.fake.region, size): Decimal('.26') for size in cpus}
+        self.assertIsInstance(self.worker.select_nextest_offer(self.deployment, limits.spot_max_usd_per_hour,
+            lifetime_minutes=limits.lifetime_minutes, request=request, check_quota=False), trial.NoEligibleHanaGpuOffer)
+
     def test_hana_cargo_uses_the_standard_price_cap_and_saved_gate_deployment(self) -> None:
         cpu = 'c7a.4xlarge'
+        override_fixture_settings(conf.path('cloud_gate'), 'machines=' + machine_entries((cpu, 'm7a.4xlarge')))
         self.fake.live_prices[self.fake.region, cpu] = Decimal('.15')
         self.fake.quotas[self.fake.region] = 16
         check = trial.CargoStep('check')
@@ -3187,7 +3494,13 @@ print('\n200', end='')
         code, output, errors = self.nextest_cli((size,), ('--test', 'shader_variants'))
         self.assertEqual(code, trial.NEXTEST_INFRASTRUCTURE_EXIT)
         self.assertEqual(output, '')
-        self.assertEqual(errors.strip(), 'Hana GPU infrastructure failure: run-instances: TimeoutExpired')
+        *transfers, failure = errors.strip().splitlines()
+        self.assertEqual(failure, 'Hana GPU infrastructure failure: run-instances: TimeoutExpired')
+        self.assertEqual(len(transfers), 6)
+        for name, started, done in zip(('closure', 'source', 'cargo-home'), transfers[::2], transfers[1::2], strict=True):
+            prefix = rf'^2026-01-15 12:00:00 UTC GPU trial {name} [0-9a-f]{{12}} upload to us-east-1'
+            self.assertRegex(started, prefix + r' started, 0\.00 GB$')
+            self.assertRegex(done, prefix + r' done in \d+\.\d{2} s$')
         folder = trial.trial_root() / str(self.fake.manifest['trial'])
         self.assertEqual(trial.read_json(folder / 'run-error.json')['reason'], 'run-instances: TimeoutExpired')
         launch = trial.read_json(folder / 'boxes' / size / 'launch.json')
@@ -3738,6 +4051,36 @@ print('\n200', end='')
         tags = ledger.rows(ledger.rows(launch, 'TagSpecifications')[0], 'Tags')
         self.assertIn({'Key': 'ExpiresAt', 'Value': str(stop_at)}, tags)
 
+    def test_hana_resume_refreshes_off_types_and_live_prices(self) -> None:
+        first, second = self.fake.types
+        home, remote, _ = conf.read('cloud_gate').words('spot_candidate_regions')
+        self.fake.quotas = {home: 8, remote: 8}
+        self.fake.live_prices = {(home, first): Decimal('.15'), (home, second): Decimal('.20'),
+                                 (remote, first): Decimal('.30'), (remote, second): Decimal('.40')}
+        with self.hana_run_fixture((first, second), ('--test', 'shader_variants')):
+            with (mock.patch.object(self.book, 'reserve_gate', side_effect=InterruptedError('before booking')),
+                  self.assertRaises(InterruptedError)):
+                self.worker.run_trial(self.folder, self.deployment, self.fake.manifest)
+            override_fixture_settings(conf.path('cloud_gate'), f'test_machines={first} gpu 8 off, {second} gpu 8')
+            self.fake.live_prices[home, second] = Decimal('1.01')
+            self.worker.run_trial(self.folder, self.deployment, self.fake.manifest)
+        self.assertEqual([row[:2] for row in self.fake.launch_requests], [(remote, second)])
+
+    def test_hana_retries_the_next_offer_when_the_price_rises_before_send(self) -> None:
+        first, second = self.fake.types
+        home = self.fake.region
+        self.fake.live_prices = {(home, first): Decimal('.15'), (home, second): Decimal('.20')}
+        artifacts = self.worker.artifacts
+
+        def upload(folder: Path, online: dict[str, object]) -> None:
+            artifacts(folder, online)
+            self.fake.live_prices[home, first] = Decimal('1.01')
+
+        with mock.patch.object(self.worker, 'artifacts', new=upload):
+            code, _, errors = self.nextest_cli((first, second), ('--test', 'shader_variants'))
+        self.assertEqual(code, 0, errors)
+        self.assertEqual([row[:2] for row in self.fake.launch_requests], [(home, second)])
+
     def test_legacy_upload_without_bundle_sizes_refuses_a_cross_region_launch(self) -> None:
         _ = self.prepare_assigned_trial()
         home, remote, _ = conf.read('cloud_gate').words('spot_candidate_regions')
@@ -3986,17 +4329,22 @@ print('\n200', end='')
         first, second, _third = conf.read('cloud_gate').words('spot_candidate_regions')
         self.add_nextest_zone(first + 'b')
         upload = self.worker.artifacts
-        for size, vcpus, next_zone_price, next_region_price, refusal_event, launch_regions in (
-            ('g6.2xlarge', 8, '.3', '.4', 'run-instances', [first, second]),
-            ('c7a.4xlarge', 16, '.22', '.24', 'describe-instance-types', [second]),
+        for size, vcpus, next_zone_price, next_region_price, refusal_event, launch_regions, inputs in (
+            ('g6.2xlarge', 8, '.3', '.4', 'run-instances', [first, second], 'home'),
+            ('c7a.4xlarge', 16, '.22', '.24', 'describe-instance-types', [second], 'home'),
+            ('c7a.4xlarge', 16, '.22', '.24', 'describe-instance-types', [second], 'interrupted cleanup'),
+            ('c7a.4xlarge', 16, '.22', '.24', 'describe-instance-types', [second], 'regional'),
         ):
-            with self.subTest(refusal=refusal_event):
+            with self.subTest(refusal=refusal_event, inputs=inputs):
+                self.fake.allow_regional_buckets = inputs != 'home'
                 self.fake.quotas = {first: vcpus, second: vcpus}
                 self.fake.zone_prices[first, size] = {first + 'a': Decimal('.2'), first + 'b': Decimal(next_zone_price)}
                 self.fake.live_prices[second, size] = Decimal(next_region_price)
                 self.fake.events.clear()
                 self.fake.launch_requests.clear()
                 self.fake.objects.clear()
+                put_start = len(self.fake.put_locations)
+                self.fake.instance_type_reads.clear()
                 booking_start = len(self.book.read_snapshot().gate_reservations)
                 if refusal_event == 'run-instances':
                     self.fake.launch_errors[first, size] = (
@@ -4009,6 +4357,18 @@ print('\n200', end='')
                         if online['region'] == first:
                             self.fake.used_types[first] = ('c5.metal',)
                             self.fake.denied_instance_type_regions.add(first)
+                            if inputs == 'interrupted cleanup':
+                                prepared = trial.validate_prepared(folder)
+                                save = cloud_gate.save
+
+                                def stop_before_receipt(path: Path, row: dict[str, object]) -> None:
+                                    if path.name == 'inputs-removed.json':
+                                        raise KeyboardInterrupt('The inputs are removed')
+                                    save(path, row)
+
+                                with (mock.patch.object(cloud_gate, 'save', new=stop_before_receipt),
+                                      self.assertRaisesRegex(KeyboardInterrupt, 'The inputs are removed')):
+                                    trial.remove_run_inputs(folder, self.fake.now, prepared.identity)
 
                     request = trial.HanaGpuRequest(('--workspace',), (size,), step=trial.CargoStep('check'))
                     with (self.hana_run_fixture(request.instance_types, request.arguments, step=request.step),
@@ -4031,8 +4391,16 @@ print('\n200', end='')
                 self.assertNotEqual(refused.attempt, launched.attempt)
                 self.assertIsInstance(refused.state, ledger.GateAbsent)
                 self.assertIsInstance(launched.state, ledger.GateTerminated)
-                self.assertEqual(self.fake.events.count('put-object'), 5)
-                self.assertNotIn('put-object', retry_events)
+                if inputs == 'regional':
+                    trial_id = ledger.text(self.fake.manifest, 'trial')
+                    bucket = 'cloud-claude-gate-fixture-deployment-' + second
+                    self.assertIn((second, bucket, f'requests/gpu-size-trial/{trial_id}/payload.tar'),
+                                  self.fake.put_locations[put_start:])
+                    online = trial.read_json(trial.trial_root() / trial_id / 'online.json')
+                    self.assertEqual((online['bucket'], online['bucket_region']), (bucket, second))
+                else:
+                    self.assertEqual(self.fake.events.count('put-object'), 5)
+                    self.assertNotIn('put-object', retry_events)
                 self.assertNotIn('describe-spot-instance-requests', self.fake.events)
 
                 if refusal_event != 'run-instances':
@@ -4056,6 +4424,7 @@ print('\n200', end='')
                 self.assertNotIn('get-service-quota:' + first, events[events.index('run-instances') + 1:])
 
         size = 'g6.2xlarge'
+        self.fake.allow_regional_buckets = False
         ohio, frankfurt = second, 'eu-central-1'
         self.fake.quotas = {first: 8, ohio: 8, frankfurt: 8}
         regions = ledger.rows(self.deployment, 'regions')
@@ -4232,7 +4601,14 @@ print('\n200', end='')
                     self.assertIn('No Hana GPU Spot offer has capacity', errors)
                     for size, zone in refused_offers:
                         self.assertIn(f'{size} {zone} (InsufficientInstanceCapacity)', errors)
+                refused_labels = [f'{region}/{zone}/{size} InsufficientInstanceCapacity' for size, zone in refused_offers]
+                launched_labels = [f'{region}/{zone}/{size} Launched' for size, zone in launched_offers]
+                timestamp = r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC'
+                self.assertEqual(errors.count(' GPU capacity round '), 2 if retry_round else 1)
                 if retry_round or not launched_offers:
+                    tried = re.escape(', '.join(refused_labels))
+                    outcome = 'GPU capacity round 1 ended with status no eligible offer'
+                    self.assertRegex(errors, rf'(?m)^{timestamp} {outcome}\. Offers tried {tried}\.$')
                     self.assertEqual(capacity_pauses, [expected_pause])
                     self.assertEqual(len({booking.expires for booking in bookings}), 1)
                     trial_folder = trial.trial_root() / ledger.text(self.fake.manifest, 'trial')
@@ -4240,6 +4616,8 @@ print('\n200', end='')
                     self.assertEqual([(row['instance_type'], row['zone'], row['code'])
                                       for row in ledger.rows(progress, 'offers')],
                                      [(size, zone, 'InsufficientInstanceCapacity') for size, zone in refused_offers])
+                    ended_at = datetime.fromtimestamp(ledger.instant(progress, 'ended_at'), UTC)
+                    self.assertIn(f'{ended_at:%Y-%m-%d %H:%M:%S UTC} {outcome}.', errors)
                     if retry_round:
                         progress = trial.read_json(trial_folder / 'capacity-round-2.json')
                         self.assertEqual([(row['instance_type'], row['zone'], row['code'])
@@ -4249,6 +4627,11 @@ print('\n200', end='')
                     self.assertEqual([key for key in self.fake.put_keys if key.startswith(prefix)],
                                      [prefix + 'payload.tar', prefix + 'manifest.json'])
                     self.assertEqual(self.fake.events[event_start:first_launch].count('put-object'), 5)
+                if launched_offers:
+                    number = 2 if retry_round else 1
+                    tried = re.escape(', '.join(launched_labels if retry_round else refused_labels + launched_labels))
+                    outcome = f'GPU capacity round {number} ended with status launched'
+                    self.assertRegex(errors, rf'(?m)^{timestamp} {outcome}\. Offers tried {tried}\.$')
                 self.assertEqual(self.fake.events.count('put-object') - uploads, 5)
 
     def test_hana_resumes_after_a_saved_capacity_refusal(self) -> None:
@@ -4578,6 +4961,333 @@ print('\n200', end='')
                 else:
                     self.assertEqual(self.fake.events.count('put-object') - uploads, 5)
 
+    def test_hana_serializes_only_transfers_of_the_same_regional_input(self) -> None:
+        home = trial.GpuTrialBucket('fixture-bucket', self.fake.region)
+        remote = trial.GpuTrialBucket('fixture-remote-bucket', 'us-west-2')
+        self.fake.regional_objects[remote.name] = {}
+
+        def transfer(owner: str, bucket: trial.GpuTrialBucket, *entries: trial.SharedGpuInput) -> None:
+            folder = fixtures / owner
+            online: dict[str, object] = {'trial': owner, 'bucket': bucket.name, 'bucket_region': bucket.region,
+                'result_bucket': home.name, 'result_bucket_region': home.region, 'upload_started': True}
+            with ExitStack() as staging:
+                uploads, _ = self.worker.prepare_shared_transfers(folder, online, entries, staging, last_stop_at=stop_at)
+                self.worker.transfer_shared_inputs(folder, online, uploads, wait_lock=Lock(),
+                                                   last_stop_at=stop_at, lifetime_s=5, stop_event=Event())
+
+        stop_at = int(self.fake.now) + 3600
+        since = datetime.fromtimestamp(self.fake.now, UTC)
+        source = self.folder / 'source.tar'
+        shared = trial.SharedGpuInput('source.tar', source, trial.digest(source))
+        with tempfile.TemporaryDirectory(dir=self.root) as directory:
+            fixtures = Path(directory)
+            path = fixtures / 'source.tar'
+            _ = path.write_bytes(b'other source')
+            different = trial.SharedGpuInput('source.tar', path, trial.digest(path))
+            cargo = fixtures / 'cargo-home.tar'
+            _ = cargo.write_bytes(b'fixture Cargo home')
+            dependency = trial.SharedGpuInput(cargo.name, cargo, trial.digest(cargo))
+            source_started, allow_source, source_saved, allow_release = Event(), Event(), Event(), Event()
+            same_wait, cargo_wait = Event(), Event()
+            region_source = (home.region, home.name, shared.key)
+
+            def start_upload(path: Path) -> None:
+                if path == source and region_source not in self.fake.put_locations and not source_started.is_set():
+                    source_started.set()
+                    self.assertTrue(allow_source.wait(TEST_HANG_GUARD_SECS))
+
+            def save_upload(key: str) -> None:
+                if key == shared.key and self.fake.put_locations[-1] == region_source:
+                    source_saved.set()
+                    self.assertTrue(allow_release.wait(TEST_HANG_GUARD_SECS))
+
+            self.fake.on_put_path = start_upload
+            self.fake.on_put = save_upload
+            log = TransferWaitLog({' waits for trial holder ': same_wait, ' waits for trial cargo-owner ': cargo_wait})
+            with (self.subTest(case='release source before waiting for Cargo home'),
+                  ThreadPoolExecutor(max_workers=3) as workers, redirect_stderr(log)):
+                with self.book.gpu_input_uploads(home.region, dependency.key, trial='cargo-owner',
+                                                 action='upload', clock=self.fake.clock):
+                    holder = workers.submit(transfer, 'holder', home, shared, dependency)
+                    try:
+                        self.assertTrue(source_started.wait(TEST_HANG_GUARD_SECS))
+                        for owner, bucket, entry in (('different key', home, different), ('different region', remote, shared)):
+                            with self.subTest(independent=owner):
+                                workers.submit(transfer, owner, bucket, entry).result(timeout=TEST_HANG_GUARD_SECS)
+                                self.assertIn((bucket.region, bucket.name, entry.key), self.fake.put_locations)
+                        self.fake.pause(2)
+                        waiting = workers.submit(transfer, 'same input', home, shared)
+                        self.assertTrue(same_wait.wait(TEST_HANG_GUARD_SECS), log.getvalue())
+                        self.assertFalse(waiting.done())
+                        allow_source.set()
+                        self.assertTrue(source_saved.wait(TEST_HANG_GUARD_SECS))
+                        workers.submit(transfer, 'reusable input', home, shared).result(timeout=TEST_HANG_GUARD_SECS)
+                        self.assertFalse(waiting.done())
+                        allow_release.set()
+                        self.assertTrue(cargo_wait.wait(TEST_HANG_GUARD_SECS), log.getvalue())
+                        waiting.result(timeout=TEST_HANG_GUARD_SECS)
+                        self.assertFalse(holder.done())
+                        self.fake.objects[dependency.key] = cargo.read_bytes()
+                    finally:
+                        allow_source.set()
+                        allow_release.set()
+                holder.result(timeout=TEST_HANG_GUARD_SECS)
+
+            at = datetime.fromtimestamp(self.fake.now, UTC)
+            label = f'{at:%Y-%m-%d %H:%M:%S UTC} GPU input {shared.key} in {home.region}'
+            messages = log.getvalue().splitlines()
+            self.assertIn(f'{label} waits for trial holder (upload since {since:%Y-%m-%d %H:%M:%S UTC})', messages)
+            elapsed, = (line for line in messages if line.startswith(label) and ' waited ' in line)
+            self.assertRegex(elapsed, rf'^{re.escape(label)} waited \d+\.\d{{2}} s$')
+            self.assertCountEqual(self.fake.put_locations, [(home.region, home.name, different.key),
+                (remote.region, remote.name, shared.key), region_source])
+
+            self.fake.on_put_path = None
+            self.fake.on_put = None
+            del self.fake.objects[shared.key]
+            controller_wait = Event()
+            controller_label = f'GPU input {shared.key} in {home.region} controller'
+            with (self.subTest(case='an older worker finishes the upload'), ThreadPoolExecutor(max_workers=1) as workers,
+                  redirect_stderr(TransferWaitLog({controller_label + ' waits': controller_wait})) as controller_log):
+                with control_lock(self.state / 'gpu-size-trial' / 'uploads'):
+                    retry = workers.submit(transfer, 'retry after older worker', home, shared)
+                    self.assertTrue(controller_wait.wait(TEST_HANG_GUARD_SECS), controller_log.getvalue())
+                    self.fake.objects[shared.key] = source.read_bytes()
+                retry.result(timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(self.fake.put_locations.count(region_source), 1)
+            self.assertIn('upload skipped', controller_log.getvalue())
+            self.assertIn(f'{label} controller waits for an older worker', controller_log.getvalue())
+            self.assertRegex(controller_log.getvalue(), rf'{re.escape(label)} controller waited \d+\.\d{{2}} s')
+
+            lock_root = self.state / 'gpu-size-trial' / 'input-locks'
+            with self.book.gpu_input_uploads(home.region, shared.key, trial='stale', action='upload', clock=self.fake.clock):
+                record, = lock_root.glob('*.holder')
+                saved = trial.read_json(record)
+                pid = os.getpid()
+                identity = process_start.process_start(pid)
+                assert isinstance(identity, process_start.Started), identity
+                self.assertEqual(saved, {'trial': 'stale', 'action': 'upload', 'region': home.region, 'key': shared.key,
+                                         'since': int(self.fake.now), 'pid': pid, 'start': identity.start})
+            with subprocess.Popen([sys.executable, '-c', 'pass']) as exited:
+                self.assertEqual(exited.wait(timeout=TEST_HANG_GUARD_SECS), 0)
+            wait_file = fixtures / 'retry after crash' / 'input-wait.json'
+            for case, changes, expected_puts, holder_name in (
+                ('ended process', {'pid': exited.pid}, 2, 'an unknown holder'),
+                ('reused PID', {'start': identity.start + '-old'}, 3, 'an unknown holder'),
+                ('live process', {}, 4, f'trial stale (upload since {at:%Y-%m-%d %H:%M:%S UTC})'),
+            ):
+                with self.subTest(holder_state=case):
+                    trial.write_json(record, {**saved, **changes})
+                    del self.fake.objects[shared.key]
+                    stale_wait = Event()
+                    with (ThreadPoolExecutor(max_workers=1) as workers,
+                          redirect_stderr(TransferWaitLog({' waits for ': stale_wait})) as stale_log):
+                        with exclusive(record.with_suffix('.lock'), wait=True) as locked:
+                            self.assertIs(locked, LockResult.ACQUIRED)
+                            retry = workers.submit(transfer, 'retry after crash', home, shared)
+                            self.assertTrue(stale_wait.wait(TEST_HANG_GUARD_SECS), stale_log.getvalue())
+                            self.assertEqual(trial.read_json(wait_file), {
+                                'action': 'upload', 'region': home.region, 'key': shared.key,
+                                'since': int(self.fake.now), 'pid': pid, 'start': identity.start,
+                            })
+                        retry.result(timeout=TEST_HANG_GUARD_SECS)
+                    with self.assertRaises(FileNotFoundError):
+                        _ = trial.read_json(wait_file)
+                    self.assertIn(f'{label} waits for {holder_name}', stale_log.getvalue())
+                    self.assertEqual(self.fake.put_locations.count(region_source), expected_puts)
+
+    def test_hana_parallel_transfers_wait_for_their_own_inputs(self) -> None:
+        region, bucket = 'eu-central-1', 'fixture-regional-bucket'
+        closure = self.folder / 'closure.export'
+        closure_key = trial.gpu_shared_input_key(closure.name, trial.digest(closure))
+        source = self.folder / 'source.tar'
+        source_key = trial.gpu_shared_input_key(source.name, trial.digest(source))
+        self.fake.objects[closure_key] = closure.read_bytes()
+        wait_file = self.folder / 'input-wait.json'
+
+        for hold_source, fail_sync in ((False, False), (True, False), (False, True)):
+            with self.subTest(hold_source=hold_source, fail_sync=fail_sync):
+                self.fake.regional_objects[bucket] = {}
+                online: dict[str, object] = {'trial': self.folder.name, 'bucket': bucket, 'bucket_region': region,
+                    'region': region, 'result_bucket': 'fixture-bucket', 'result_bucket_region': self.fake.region,
+                    'types': ['g6.2xlarge'], 'lifetime_minutes': 90, 'limit_usd': '6'}
+                closure_wait, source_wait, copy_started, upload_started = Event(), Event(), Event(), Event()
+                log = TransferWaitLog({' waits for trial closure-holder ': closure_wait,
+                                       ' waits for trial source-holder ': source_wait})
+                source_heads = 0
+
+                sync_folder = atomic_file.sync_folder
+
+                def sync_wait_record(folder: Path) -> None:
+                    if fail_sync and folder == self.folder and not closure_wait.is_set():
+                        self.assertEqual(trial.read_json(wait_file)['key'], closure_key)
+                        closure_wait.set()
+                        raise OSError('fixture wait record sync failed')
+                    sync_folder(folder)
+
+                def check_source(key: str) -> None:
+                    nonlocal source_heads
+                    if key == source_key:
+                        source_heads += 1
+                        if source_heads == 2:
+                            self.assertTrue(closure_wait.wait(TEST_HANG_GUARD_SECS), log.getvalue())
+
+                def copy_closure(destination: str, key: str) -> None:
+                    self.assertEqual((destination, key), (bucket, closure_key))
+                    copy_started.set()
+
+                def upload_source(path: Path) -> None:
+                    if path == source:
+                        upload_started.set()
+
+                with (ThreadPoolExecutor(max_workers=1) as worker, redirect_stderr(log),
+                      mock.patch.object(atomic_file, 'sync_folder', new=sync_wait_record),
+                      mock.patch.object(self.fake, 'on_missing_head', new=check_source),
+                      mock.patch.object(self.fake, 'on_copy_start', new=copy_closure),
+                      mock.patch.object(self.fake, 'on_put_path', new=upload_source),
+                      ExitStack() as source_lock):
+                    if hold_source:
+                        _ = source_lock.enter_context(self.book.gpu_input_uploads(
+                            region, source_key, trial='source-holder', action='upload', clock=self.fake.clock))
+                    with self.book.gpu_input_uploads(region, closure_key, trial='closure-holder', action='copy',
+                                                     clock=self.fake.clock):
+                        batch = worker.submit(self.worker.artifacts, self.folder, online)
+                        if fail_sync:
+                            with self.assertRaisesRegex(atomic_file.AtomicDurabilityUnconfirmed, 'wait record sync failed'):
+                                batch.result(timeout=TEST_HANG_GUARD_SECS)
+                            with self.assertRaises(FileNotFoundError):
+                                _ = trial.read_json(wait_file)
+                            continue
+                        if hold_source:
+                            self.assertTrue(source_wait.wait(TEST_HANG_GUARD_SECS), log.getvalue())
+                            self.assertEqual(trial.read_json(wait_file)['key'], source_key)
+                        else:
+                            self.assertTrue(upload_started.wait(TEST_HANG_GUARD_SECS), log.getvalue())
+                            self.assertEqual(trial.read_json(wait_file)['key'], closure_key)
+                    if hold_source:
+                        self.assertTrue(copy_started.wait(TEST_HANG_GUARD_SECS), log.getvalue())
+                        self.assertEqual(trial.read_json(wait_file)['key'], source_key)
+                    source_lock.close()
+                    batch.result(timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(self.fake.regional_objects[bucket][source_key], source.read_bytes())
+                self.assertEqual(self.fake.regional_objects[bucket][closure_key], closure.read_bytes())
+                with self.assertRaises(FileNotFoundError):
+                    _ = trial.read_json(wait_file)
+
+    def test_hana_parallel_transfers_join_before_staging_cleanup(self) -> None:
+        region, bucket = 'eu-central-1', 'fixture-regional-bucket'
+        closure = self.folder / 'closure.export'
+        closure_key = trial.gpu_shared_input_key(closure.name, trial.digest(closure))
+        source = self.folder / 'source.tar'
+        source_key = trial.gpu_shared_input_key(source.name, trial.digest(source))
+        self.fake.objects[closure_key] = closure.read_bytes()
+
+        for case in ('both fail', 'interrupt during copy', 'interrupt during input wait', 'interrupt before join'):
+            with self.subTest(case=case), ExitStack() as held:
+                self.fake.regional_objects[bucket] = {source_key: source.read_bytes()}
+                online: dict[str, object] = {'trial': self.folder.name, 'bucket': bucket, 'bucket_region': region,
+                    'region': region, 'result_bucket': 'fixture-bucket', 'result_bucket_region': self.fake.region,
+                    'types': ['g6.2xlarge'], 'lifetime_minutes': 90, 'limit_usd': '6'}
+                copy_ready, upload_ready, release, upload_ended = Event(), Event(), Event(), Event()
+                diagnostics = TransferWaitLog({' waits for trial closure-holder ': copy_ready})
+                if case in ('interrupt during input wait', 'interrupt before join'):
+                    _ = held.enter_context(self.book.gpu_input_uploads(
+                        region, closure_key, trial='closure-holder', action='copy', clock=self.fake.clock))
+
+                def copy_closure(destination: str, key: str) -> None:
+                    self.assertEqual((destination, key), (bucket, closure_key))
+                    copy_ready.set()
+                    self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+                    if case == 'both fail':
+                        raise AwsUnavailable('fixture copy failed')
+
+                def upload_cargo(path: Path) -> None:
+                    self.assertEqual(path.name, 'cargo-home.tar')
+                    upload_ready.set()
+                    self.assertTrue(copy_ready.wait(TEST_HANG_GUARD_SECS), diagnostics.getvalue())
+                    if case == 'both fail':
+                        raise AwsUnavailable('fixture upload failed')
+                    self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+                    with tarfile.open(path) as archive:
+                        self.assertIn('cargo-home', archive.getnames())
+                    upload_ended.set()
+
+                interrupted_join = False
+                first_interrupt = False
+                set_event = Event.set
+
+                def fixture_interrupt(*signal_arguments: object) -> None:
+                    nonlocal first_interrupt
+                    self.assertEqual(signal_arguments[0], signal.SIGINT)
+                    if first_interrupt:
+                        raise KeyboardInterrupt('second interrupt before join')
+                    first_interrupt = True
+                    raise KeyboardInterrupt('first interrupt')
+
+                if case == 'interrupt before join':
+                    previous = signal.signal(signal.SIGINT, fixture_interrupt)
+                    _ = held.callback(signal.signal, signal.SIGINT, previous)
+
+                def interrupt_before_join(event: Event) -> None:
+                    nonlocal interrupted_join
+                    if (case == 'interrupt before join' and first_interrupt and not interrupted_join
+                            and current_thread() is main_thread()):
+                        interrupted_join = True
+                        self.assertFalse(upload_ended.is_set())
+                        signal.raise_signal(signal.SIGINT)
+                    set_event(event)
+
+                def wait_for_workers(futures: tuple[Future[None], ...], *, timeout: float | None = None,
+                                     return_when: str = ALL_COMPLETED) -> None:
+                    nonlocal interrupted_join
+                    if timeout is None and return_when == ALL_COMPLETED:
+                        if case != 'both fail' and not interrupted_join:
+                            interrupted_join = True
+                            self.assertFalse(upload_ended.is_set())
+                            raise KeyboardInterrupt('second interrupt')
+                        release.set()
+                        _, pending = wait(futures, timeout=TEST_HANG_GUARD_SECS)
+                        self.assertFalse(pending)
+                        return
+                    self.assertTrue(copy_ready.wait(TEST_HANG_GUARD_SECS), diagnostics.getvalue())
+                    self.assertTrue(upload_ready.wait(TEST_HANG_GUARD_SECS))
+                    if case == 'both fail':
+                        done, _ = wait(futures, timeout=TEST_HANG_GUARD_SECS, return_when=return_when)
+                        release.set()
+                        self.assertTrue(done)
+                        return
+                    if case == 'interrupt before join':
+                        signal.raise_signal(signal.SIGINT)
+                        return
+                    raise KeyboardInterrupt('first interrupt')
+
+                expected = (self.assertRaisesRegex(AwsUnavailable, '^fixture upload failed$') if case == 'both fail'
+                            else self.assertRaisesRegex(KeyboardInterrupt, '^first interrupt$'))
+                started = len(self.fake.events)
+                charges = len(self.book.read_snapshot().gpu_closure_copies)
+                with (mock.patch.object(self.fake, 'on_copy_start', new=copy_closure),
+                      mock.patch.object(self.fake, 'on_put_path', new=upload_cargo),
+                      mock.patch.object(Event, 'set', new=interrupt_before_join),
+                      mock.patch.object(trial, 'wait', new=wait_for_workers),
+                      redirect_stderr(diagnostics), expected):
+                    self.worker.artifacts(self.folder, online)
+                operations = self.fake.events[started:]
+                if case == 'both fail':
+                    self.assertIn('GPU input copy also failed: fixture copy failed\n', diagnostics.getvalue())
+                else:
+                    self.assertTrue(interrupted_join)
+                    self.assertTrue(upload_ended.is_set())
+                    self.assertNotIn('also failed', diagnostics.getvalue())
+                if case == 'interrupt before join':
+                    self.assertIs(signal.getsignal(signal.SIGINT), fixture_interrupt)
+                if case == 'interrupt during copy':
+                    self.assertIn('abort-multipart-upload', operations)
+                self.assertNotIn('upload-part-copy', operations)
+                self.assertNotIn('complete-multipart-upload', operations)
+                self.assertEqual(self.book.read_snapshot().gpu_closure_copies[charges:], [])
+                with self.assertRaises(FileNotFoundError):
+                    _ = trial.read_json(self.folder / 'input-wait.json')
+
     def test_hana_reuses_shared_inputs_and_signs_their_hash_keys(self) -> None:
         size = 'g6.2xlarge'
         self.fake.live_prices = {(self.fake.region, size): Decimal('.44')}
@@ -4588,13 +5298,15 @@ print('\n200', end='')
         source_key = trial.GPU_TRIAL_REQUEST_PREFIX + 'source/' + trial.digest(source) + '.tar'
         dependency = self.folder / 'cargo-home/dependency'
         cases = (
-            ('closure absent', None, True, 'crate', True),
-            ('closure present, far expiry', timedelta(days=5), False, 'crate', False),
-            ('closure present, expiry inside the trial lifetime', timedelta(minutes=30), True, 'crate', False),
-            ('changed Cargo archive', timedelta(days=5), False, 'different crate', True),
+            ('closure absent', None, True, 'crate', True, 0),
+            ('closure present, far expiry', timedelta(days=5), False, 'crate', False, 0),
+            ('closure present, expiry inside the trial lifetime', timedelta(minutes=30), True, 'crate', False, 0),
+            ('changed Cargo archive', timedelta(days=5), False, 'different crate', True, 0),
+            ('reused inputs near the stop time', timedelta(days=5), False, 'different crate', False, 12),
+            ('one shared upload near the stop time', timedelta(minutes=30), True, 'different crate', False, 10),
         )
         cargo_keys: dict[str, str] = {}
-        for name, time_until_expiry, upload_closure, contents, upload_cargo in cases:
+        for name, time_until_expiry, upload_closure, contents, upload_cargo, put_seconds in cases:
             with self.subTest(case=name):
                 _ = dependency.write_text(contents)
                 expiry = None
@@ -4606,7 +5318,19 @@ print('\n200', end='')
                 put_start = len(self.fake.put_keys)
                 launch_start = len(self.fake.launches)
 
-                code, output, errors = self.nextest_cli((size,), ('--test', 'shader_variants'))
+                with ExitStack() as timing:
+                    if put_seconds:
+                        deadline = self.fake.now + trial.hana_nextest_limits(
+                            trial.HanaGpuRequest(('--test', 'shader_variants'), (size,))).lifetime_minutes * 60
+                        self.fake.live_prices[self.fake.region, size] = Decimal('1')
+                        self.fake.put_seconds = put_seconds
+
+                        def lower_price(_seconds: float) -> None:
+                            self.fake.live_prices[self.fake.region, size] = Decimal('.44')
+                            self.fake.now = deadline - 70
+
+                        _ = timing.enter_context(mock.patch.object(self.worker.gates, 'pause', new=lower_price))
+                    code, output, errors = self.nextest_cli((size,), ('--test', 'shader_variants'))
 
                 self.assertEqual(code, 0, errors)
                 prefix = trial.GPU_TRIAL_REQUEST_PREFIX + ledger.text(self.fake.manifest, 'trial') + '/'
@@ -4642,6 +5366,7 @@ print('\n200', end='')
                     skip_line = next((line for line in (output + errors).splitlines() if 'upload skipped' in line), '')
                     self.assertIn('upload skipped', skip_line)
                     self.assertIn(expiry.strftime('%Y-%m-%d %H:%M UTC'), skip_line)
+                    self.assertRegex(skip_line, r'^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC GPU trial')
                 self.assertCountEqual(self.fake.put_keys[put_start:], expected)
                 launch, = self.fake.launches[launch_start:]
                 user_data = ledger.text(launch, 'UserData')
@@ -4652,10 +5377,57 @@ print('\n200', end='')
                     url = next(word for word in shlex.split(download) if word.startswith('https://'))
                     self.assertEqual(urlsplit(url).path, '/' + key)
 
+        claim = self.prepare_assigned_trial()
+        cargo_key = cargo_keys['different crate']
+        for case, shared_uploads, publish_after, put_seconds, seconds_left in (
+            ('another worker publishes all shared inputs', (), (cargo_key, 1), 2, 35),
+            ('another worker publishes source and Cargo home', (closure_key,), (closure_key, 2), 1, 36),
+        ):
+            with self.subTest(case=case):
+                shared = {key: self.fake.objects.pop(key) for key in (closure_key, source_key, cargo_key)}
+                for key in shared:
+                    _ = self.fake.expirations.pop(key, None)
+                stop_at = int(self.fake.now) + 600
+                online: dict[str, object] = {'trial': claim, 'bucket': 'fixture-bucket', 'bucket_region': self.fake.region,
+                    'region': self.fake.region, 'types': [size], 'lifetime_minutes': 90, 'stop_at': stop_at}
+                missing_checks = 0
+
+                def publish_shared_inputs(key: str) -> None:
+                    nonlocal missing_checks
+                    if key != publish_after[0]:
+                        return
+                    missing_checks += 1
+                    if missing_checks != publish_after[1]:
+                        return
+                    for input_key, contents in shared.items():
+                        if input_key not in shared_uploads:
+                            with self.book.gpu_input_uploads(self.fake.region, input_key, trial='another-worker',
+                                                             action='upload', clock=self.fake.clock):
+                                self.fake.objects[input_key] = contents
+                    # Leave 35 seconds for API calls and four seconds for the uploads.
+                    self.fake.now = stop_at - 39
+
+                self.fake.on_missing_head = publish_shared_inputs
+                self.fake.put_seconds = put_seconds
+                put_start = len(self.fake.put_keys)
+                self.worker.artifacts(self.folder, online)
+                self.assertEqual(self.fake.clock(), stop_at - seconds_left)
+                prefix = trial.GPU_TRIAL_REQUEST_PREFIX + claim + '/'
+                self.assertEqual(self.fake.put_keys[put_start:],
+                                 [*shared_uploads, prefix + 'payload.tar', prefix + 'manifest.json'])
+                self.assertIs(trial.read_json(self.folder / 'online.json')['uploaded'], True)
+
     def test_saved_legacy_upload_keeps_its_trial_payload_link(self) -> None:
         prefix = trial.GPU_TRIAL_REQUEST_PREFIX + self.folder.name + '/'
+        with BytesIO() as stream:
+            with tarfile.open(fileobj=stream, mode='w') as payload:
+                for name in ('source.tar', 'cargo-home', 'closure.json', 'manifest.json'):
+                    payload.add(self.folder / name, arcname=name)
+                trial.add_payload_member(payload, 'guest.py', trial.guest_program().encode())
+            saved = stream.getvalue()
+        self.fake.objects[prefix + 'payload.tar'] = saved
         online: dict[str, object] = {'uploaded': True, 'trial': self.folder.name, 'bucket': 'fixture-bucket',
-                                     'payload_sha256': 'a' * 64}
+                                     'payload_sha256': hashlib.sha256(saved).hexdigest(), 'lifetime_minutes': 60}
         request: dict[str, object] = {'attempt': 'fixture-attempt', 'instance_type': self.fake.types[0],
                                      'started': int(self.fake.now), 'expires': int(self.fake.now) + 3600}
         for shared_closure in (False, True):
@@ -4713,17 +5485,21 @@ print('\n200', end='')
 
     def test_hana_books_the_uploaded_bundle_only_outside_the_home_region(self) -> None:
         size = 'g6.2xlarge'
+        cpu = 'c7a.4xlarge'
         home = conf.read(self.settings).text('region')
         remote = 'eu-central-1'
+        cpu_region = 'us-west-2'
         long_region = 'us-gov-west-1'
         values = conf.path('cloud_gate')
-        override_fixture_settings(values, f'spot_candidate_regions={home} {remote} {long_region}\n'
+        override_fixture_settings(values, f'spot_candidate_regions={home} {remote} {cpu_region} {long_region}\n'
             + '# range: 0..\ngpu_size_trial.transfer_usd_per_gb=0.02')
         regions = ledger.rows(self.deployment, 'regions')
         self.deployment['regions'] = [regions[0], *(dict(regions[1], region=region,
-            subnets=[{'id': 'subnet-fixture', 'zone': region + 'a'}]) for region in (remote, long_region))]
+            subnets=[{'id': 'subnet-fixture', 'zone': region + 'a'}]) for region in (remote, cpu_region, long_region))]
         self.fake.quotas = dict.fromkeys((home, remote, long_region), 8)
         self.fake.live_prices = {(region, size): Decimal('.44') for region in self.fake.quotas}
+        self.fake.quotas[cpu_region] = 16
+        self.fake.live_prices[cpu_region, cpu] = Decimal('.20')
         self.deployment['deployment_id'] = 'd' * 32
         trial.write_json(self.root / 'targets/aws/gate-deployment.json', self.deployment)
         closure = self.folder / 'closure.export'
@@ -4741,19 +5517,94 @@ print('\n200', end='')
             self.assertEqual(saved.transfer.usd, Decimal(closure.stat().st_size) * Decimal('.02') / 10**9)
 
         self.fake.on_copy_start = require_copy_reservation
+        overlap = Barrier(2, timeout=TEST_HANG_GUARD_SECS)
+
+        def copy_with_source(bucket: str, key: str) -> None:
+            require_copy_reservation(bucket, key)
+            _ = overlap.wait()
+
+        def check_upload_order(path: Path) -> None:
+            if path.name == 'source.tar':
+                _ = overlap.wait()
+            if path.name in ('payload.tar', 'manifest.json'):
+                trial_id = ledger.text(self.fake.manifest, 'trial')
+                copied, = (row for row in self.book.read_snapshot().gpu_closure_copies if row.trial.trial_id == trial_id)
+                self.assertIsInstance(copied.state, ledger.GpuClosureCopyCompleted)
+                uploads = self.fake.regional_objects[name]
+                self.assertIn(trial.gpu_shared_input_key('source.tar', trial.digest(self.folder / 'source.tar')), uploads)
+                self.assertTrue(any(key.endswith('.tar') and '/cargo-home/' in key for key in uploads))
+
+        def check_transfer_log(errors: str, entry: str, checksum: str, action: str, region: str, size_gb: str) -> None:
+            stamp = r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC'
+            label = re.escape(f'GPU trial {entry} {checksum[:12]} {action} to {region}')
+            self.assertRegex(errors, rf'(?m)^{stamp} {label} started, {re.escape(size_gb)} GB$')
+            self.assertRegex(errors, rf'(?m)^{stamp} {label} done in \d+\.\d{{2}} s$')
         for case, region, grant, copied in (('old grant', remote, False, False), ('home', home, False, False),
                                              ('long name', long_region, False, False),
                                              ('first regional run', remote, True, True),
                                              ('next regional run', remote, True, False),
+                                             ('concurrent create', remote, True, False),
+                                             ('refresh budget refusal', remote, True, False),
                                              ('copy budget refusal', remote, True, False),
-                                             ('EC2 refusal after copy', remote, True, True)):
+                                             ('EC2 refusal after copy', remote, True, True),
+                                             ('CPU old grant', cpu_region, False, False),
+                                             ('CPU first regional run', cpu_region, True, True),
+                                             ('CPU next regional run', cpu_region, True, False)):
             with self.subTest(case=case):
                 self.fake.allow_regional_buckets = grant
+                self.fake.concurrent_bucket_create = case == 'concurrent create'
                 started = len(self.fake.events)
                 puts = len(self.fake.put_locations)
                 launches = len(self.fake.launches)
                 booking_start = len(self.book.read_snapshot().gate_reservations)
                 charge_start = len(self.book.read_snapshot().gpu_closure_copies)
+                if case == 'refresh budget refusal':
+                    request = trial.HanaGpuRequest(('--test', 'shader_variants'), (size,), Pinned(region))
+                    folder = self.folder.with_name('regional-refresh')
+                    folder.mkdir()
+                    with self.hana_run_fixture(request.instance_types, request.arguments, region=request.region):
+                        trial.prepare_locked(self.root, 'a' * 40, folder, request)
+                    manifest = trial.read_json(folder / 'manifest.json')
+                    artifacts = self.worker.artifacts
+
+                    def interrupt_after_upload(folder: Path, online: dict[str, object]) -> None:
+                        artifacts(folder, online)
+                        raise InterruptedError('before input refresh')
+
+                    with (mock.patch.object(self.worker, 'artifacts', new=interrupt_after_upload),
+                          self.assertRaisesRegex(InterruptedError, 'before input refresh')):
+                        self.worker.run_trial(folder, self.deployment, manifest)
+                    path = folder / 'online.json'
+                    online = trial.read_json(path)
+                    self.assertIs(online['uploaded'], True)
+                    online['shared_inputs_valid_through'] = int(self.fake.now) - 1
+                    trial.write_json(path, online)
+                    closure_key = trial.gpu_shared_input_key(closure.name, trial.digest(closure))
+                    regional_objects = self.fake.regional_objects[name]
+                    saved_closure = regional_objects.pop(closure_key)
+                    before_refresh = len(self.fake.events)
+                    before_puts = self.fake.put_keys.copy()
+                    override_fixture_settings(values, 'gpu_size_trial.transfer_usd_per_gb=1000')
+                    try:
+                        with redirect_stdout(StringIO()), redirect_stderr(StringIO()) as diagnostic:
+                            self.worker.run_trial(folder, self.deployment, manifest)
+                    finally:
+                        override_fixture_settings(values, 'gpu_size_trial.transfer_usd_per_gb=0.02')
+                        regional_objects[closure_key] = saved_closure
+                    self.assertEqual(self.fake.put_keys, before_puts)
+                    self.assertNotIn('create-multipart-upload', self.fake.events[before_refresh:])
+                    saved = self.book.read_snapshot()
+                    self.assertEqual(saved.gpu_closure_copies[charge_start:], [])
+                    self.assertEqual(saved.gate_reservations[booking_start:], [])
+                    receipt = trial.read_json(folder / 'online-result.json')
+                    self.assertEqual(receipt['status'], 'budget stop')
+                    self.assertEqual(receipt['reason'], 'gpu_size_trial_limit_usd')
+                    capacity = trial.read_json(folder / 'capacity-round-1.json')
+                    self.assertEqual(capacity['outcome'], receipt['status'])
+                    stamp = datetime.fromtimestamp(ledger.instant(capacity, 'ended_at'), UTC)
+                    line = f'{stamp:%Y-%m-%d %H:%M:%S UTC} GPU capacity round 1 ended with status budget stop.'
+                    self.assertIn(line + ' Offers tried none.', diagnostic.getvalue())
+                    continue
                 if case == 'copy budget refusal':
                     with closure.open('ab') as stream:
                         _ = stream.write(b'new closure')
@@ -4770,7 +5621,25 @@ print('\n200', end='')
                     self.fake.launch_errors[remote, size, first] = (
                         'An error occurred (InsufficientInstanceCapacity) when calling the RunInstances operation: fixture')
                     trial.write_json(self.root / 'targets/aws/gate-deployment.json', self.deployment)
-                code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'), Pinned(region))
+                cpu_run = region == cpu_region
+                if cpu_run:
+                    request = trial.HanaGpuRequest(('--workspace',), (cpu,), Pinned(region),
+                                                   step=trial.CargoStep('check'))
+                    with (self.hana_run_fixture(request.instance_types, request.arguments,
+                                                region=request.region, step=request.step),
+                          redirect_stderr(StringIO()) as diagnostic):
+                        code = trial.run_nextest(self.root, 'a' * 40, request).exit_code
+                    errors = diagnostic.getvalue()
+                elif case == 'first regional run':
+                    with (mock.patch.object(self.fake, 'on_copy_start', new=copy_with_source),
+                          mock.patch.object(self.fake, 'on_put_path', new=check_upload_order)):
+                        code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'), Pinned(region))
+                    source = self.folder / 'source.tar'
+                    check_transfer_log(errors, 'closure', trial.digest(closure), 'copy', region, '0.01')
+                    check_transfer_log(errors, 'source', trial.digest(source), 'upload', region, '0.00')
+                    self.assertNotRegex(errors, r'GPU trial (payload|manifest) .*upload to')
+                else:
+                    code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'), Pinned(region))
                 saved = self.book.read_snapshot()
                 if case == 'copy budget refusal':
                     self.assertEqual(code, trial.NEXTEST_INFRASTRUCTURE_EXIT, errors)
@@ -4778,6 +5647,12 @@ print('\n200', end='')
                     self.assertNotIn('create-multipart-upload', self.fake.events[started:])
                     self.assertEqual(saved.gpu_closure_copies[charge_start:], [])
                     self.assertEqual(saved.gate_reservations[booking_start:], [])
+                    folder = trial.trial_root() / ledger.text(self.fake.manifest, 'trial')
+                    receipt = trial.read_json(folder / 'capacity-round-1.json')
+                    stamp = datetime.fromtimestamp(ledger.instant(receipt, 'ended_at'), UTC)
+                    self.assertEqual(receipt['outcome'], 'budget stop')
+                    line = f'{stamp:%Y-%m-%d %H:%M:%S UTC} GPU capacity round 1 ended with status budget stop.'
+                    self.assertIn(line + ' Offers tried none.', errors)
                     continue
                 if case == 'EC2 refusal after copy':
                     self.assertEqual(code, 0, errors)
@@ -4795,12 +5670,51 @@ print('\n200', end='')
                 trial_id = ledger.text(self.fake.manifest, 'trial')
                 booking = saved.gate_reservations[-1]
                 self.assertEqual(booking.region, region)
+                input_bucket = f"cloud-claude-gate-{'d' * 32}-{region}"
                 if grant:
                     events = self.fake.events[started:]
-                    self.assertEqual(self.fake.regional_buckets, {name: remote})
+                    buckets = {name: remote}
+                    if cpu_run:
+                        buckets[input_bucket] = region
+                    self.assertEqual(self.fake.regional_buckets, buckets)
                     self.assertIn('head-bucket', events)
-                    self.assertEqual('create-bucket' in events, copied)
-                    objects = self.fake.regional_objects[name]
+                    self.assertEqual('create-bucket' in events, copied or case == 'concurrent create')
+                    if case == 'next regional run':
+                        setup = self.fake.bucket_setup[input_bucket]
+                        tag_record = setup['put-bucket-tagging']
+                        tags = ledger.rows(trial.mapping(tag_record), 'TagSet')
+                        bucket = trial.GpuTrialBucket(input_bucket, region)
+                        prefix = f'GPU input bucket {input_bucket} in {region}'
+                        for ready in (True, False):
+                            with self.subTest(bucket_ready=ready):
+                                changed = Event()
+                                log = TransferWaitLog({f'{prefix} waits for trial setup': changed})
+                                call_start = len(self.fake.events)
+                                with ThreadPoolExecutor(max_workers=1) as workers, redirect_stderr(log):
+                                    with self.book.gpu_bucket_setup(region, input_bucket, trial='setup',
+                                                                    clock=self.fake.clock):
+                                        if not ready:
+                                            setup['put-bucket-tagging'] = {'TagSet': [tag for tag in tags if tag['Key'] != 'Name']}
+                                        try:
+                                            prepared = workers.submit(self.worker.prepare_input_bucket,
+                                                trial.GpuTrialBucket('fixture-bucket', home), 'd' * 32, region, trial='ready')
+                                            if ready:
+                                                self.assertEqual(prepared.result(timeout=TEST_HANG_GUARD_SECS), bucket)
+                                            else:
+                                                self.assertTrue(changed.wait(TEST_HANG_GUARD_SECS), log.getvalue())
+                                        finally:
+                                            setup['put-bucket-tagging'] = tag_record
+                                    self.assertEqual(prepared.result(timeout=TEST_HANG_GUARD_SECS), bucket)
+                                calls = ['get-caller-identity', 'head-bucket', 'get-bucket-tagging']
+                                self.assertEqual(self.fake.events[call_start:],
+                                                 calls if ready else [*calls, 'head-bucket', 'get-bucket-tagging'])
+                                if not ready:
+                                    self.assertRegex(log.getvalue(), rf'{re.escape(prefix)} waited \d+\.\d{{2}} s')
+                    if case == 'concurrent create':
+                        bucket_operations = {'head-bucket', 'create-bucket', 'get-bucket-tagging'}
+                        self.assertEqual([event for event in events if event in bucket_operations],
+                                         ['head-bucket', 'head-bucket', 'create-bucket', 'head-bucket', 'get-bucket-tagging'])
+                    objects = self.fake.regional_objects[input_bucket]
                     prefix = trial.GPU_TRIAL_REQUEST_PREFIX + trial_id + '/'
                     manifest = ledger.mapping(cast(object, json.loads(objects[prefix + 'manifest.json'])))
                     keys = {kind: trial.gpu_shared_input_key(kind, ledger.text(ledger.mapping(manifest['sha256']), kind))
@@ -4808,24 +5722,31 @@ print('\n200', end='')
                     closure_key = keys['closure.export']
                     self.assertEqual(objects[closure_key], self.fake.objects[closure_key])
                     self.assertEqual(events.count('complete-multipart-upload'), int(copied))
-                    self.assertEqual(self.fake.copies, [('fixture-bucket', name, closure_key)] * 3)
+                    copies = self.fake.copies if not cpu_run else [
+                        copy for copy in self.fake.copies if copy[1] == input_bucket]
+                    self.assertEqual(copies, [('fixture-bucket', input_bucket, closure_key)] * 3)
                     expected = [prefix + 'manifest.json', prefix + 'payload.tar']
                     if copied:
                         expected += [keys['source.tar'], keys['cargo-home.tar']]
-                    self.assertCountEqual(self.fake.put_locations[puts:], [(remote, name, key) for key in expected])
+                    self.assertCountEqual(self.fake.put_locations[puts:], [(region, input_bucket, key) for key in expected])
                     launch, = self.fake.launches[launches:]
                     downloads = {words[1]: urlsplit(words[-1]) for line in ledger.text(launch, 'UserData').splitlines()
                                  if line.startswith('download ') and (words := shlex.split(line))}
                     for kind, key in {**keys, 'payload.tar': prefix + 'payload.tar'}.items():
-                        self.assertEqual(downloads[kind].hostname, f'{name}.s3.{remote}.amazonaws.com')
+                        self.assertEqual(downloads[kind].hostname, f'{input_bucket}.s3.{region}.amazonaws.com')
                         self.assertEqual(downloads[kind].path, '/' + key)
                     size_bytes = len(objects[closure_key])
                     self.assertEqual(booking.gpu_bundle_transfer,
                                      ledger.GpuBundleTransfer(size_bytes, Decimal(size_bytes) * Decimal('0.00000000002'))
                                      if copied else ledger.NoGpuBundleTransfer())
+                    online = trial.read_json(trial.trial_root() / trial_id / 'online.json')
+                    self.assertEqual((online['bucket'], online['bucket_region'], online['result_bucket']),
+                                     (input_bucket, region, 'fixture-bucket'))
+                    routes = [row.route for row in saved.gpu_closure_copies[charge_start:]]
+                    self.assertEqual(routes, [ledger.GpuClosureCopyRoute(home, region)] if copied else [])
                 elif region != home:
                     self.assertIn('Use the home bucket', errors)
-                    self.assertEqual(self.fake.regional_buckets, {})
+                    self.assertEqual(self.fake.regional_buckets, {name: remote} if cpu_run else {})
                     if region == long_region:
                         self.assertIn('exceeds 63 characters', errors)
                         self.assertNotIn('create-bucket', self.fake.events[started:])
@@ -4840,7 +5761,7 @@ print('\n200', end='')
                 else:
                     self.assertEqual(booking.gpu_bundle_transfer, ledger.NoGpuBundleTransfer())
 
-        for failure in ('create refused', 'part interrupted', 'worker stopped after copy'):
+        for failure in ('create refused', 'part interrupted', 'worker stopped after copy', 'home seed'):
             with self.subTest(copy=failure):
                 with closure.open('ab') as stream:
                     _ = stream.write(failure.encode())
@@ -4868,7 +5789,41 @@ print('\n200', end='')
                     self.assertEqual(reused.gpu_bundle_transfer, ledger.NoGpuBundleTransfer())
                     self.assertEqual(self.fake.events[events:].count('create-multipart-upload'), 1)
                     continue
-                code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'), Pinned(remote), resumable=True)
+                if failure == 'home seed':
+                    code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'), Pinned(remote))
+                    self.assertEqual(code, 0, errors)
+                    checksum = trial.digest(closure)
+                    check_transfer_log(errors, 'closure', checksum, 'upload', home, '0.01')
+                    check_transfer_log(errors, 'closure', checksum, 'copy', remote, '0.01')
+                    self.assertLess(errors.index(f'upload to {home} done'), errors.index(f'copy to {remote} started'))
+                    continue
+                if failure == 'part interrupted':
+                    source = self.folder / 'source.tar'
+                    source_key = trial.gpu_shared_input_key(source.name, trial.digest(source))
+                    del self.fake.regional_objects[name][source_key]
+                    closure_key = trial.gpu_shared_input_key(closure.name, trial.digest(closure))
+                    self.fake.objects[closure_key] = closure.read_bytes()
+                    upload_started, copy_aborted = Event(), Event()
+                    put_start = len(self.fake.put_locations)
+                    launch_start = len(self.fake.launches)
+
+                    def copy_during_upload(bucket: str, key: str) -> None:
+                        require_copy_reservation(bucket, key)
+                        self.assertTrue(upload_started.wait(TEST_HANG_GUARD_SECS))
+
+                    def upload_during_copy(path: Path) -> None:
+                        if path.name == 'source.tar':
+                            upload_started.set()
+                            self.assertTrue(copy_aborted.wait(TEST_HANG_GUARD_SECS))
+
+                    with (mock.patch.object(self.fake, 'on_copy_start', new=copy_during_upload),
+                          mock.patch.object(self.fake, 'on_put_path', new=upload_during_copy),
+                          mock.patch.object(self.fake, 'on_copy_abort', new=copy_aborted.set)):
+                        code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'), Pinned(remote), resumable=True)
+                    self.assertEqual(self.fake.put_locations[put_start:], [(remote, name, source_key)])
+                    self.assertEqual(self.fake.launches[launch_start:], [])
+                else:
+                    code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'), Pinned(remote), resumable=True)
                 self.assertEqual(code, trial.NEXTEST_INFRASTRUCTURE_EXIT, errors)
                 charges = self.book.read_snapshot().gpu_closure_copies[charge_start:]
                 if failure == 'create refused':
@@ -4940,7 +5895,9 @@ print('\n200', end='')
                     else:
                         self.worker.execute(folder, self.deployment)
                 self.fake.fail_head_suffix = ''
-                online = trial.read_json(folder / 'online.json')
+                online_path = folder / 'online.json'
+                saved_online = online_path.read_bytes()
+                online = trial.read_json(online_path)
                 self.assertEqual(ledger.mapping(online['confirmed_inputs'])['bucket'], {'name': name, 'region': remote})
                 self.assertEqual((folder / 'closure.export').is_file(), local_inputs)
                 setup['put-bucket-tagging'] = {'TagSet': [{'Key': key, 'Value': value} for key, value in tags.items()
@@ -4952,9 +5909,9 @@ print('\n200', end='')
                     else:
                         with self.assertRaisesRegex(ValueError, 'Ohio GPU input fallback.*Start a new GPU trial'):
                             self.worker.execute(folder, self.deployment)
-                resumed = trial.read_json(folder / 'online.json')
-                self.assertEqual(resumed['bucket'], 'fixture-bucket')
                 if local_inputs:
+                    resumed = trial.read_json(online_path)
+                    self.assertEqual(resumed['bucket'], 'fixture-bucket')
                     confirmation = ledger.mapping(resumed['confirmed_inputs'])
                     self.assertEqual(confirmation['bucket'], {'name': 'fixture-bucket', 'region': home})
                     objects = ledger.mapping(confirmation['objects'])
@@ -4964,8 +5921,15 @@ print('\n200', end='')
                                     if line.startswith('download closure.export '))
                     self.assertEqual(urlsplit(shlex.split(download)[-1]).hostname, f'fixture-bucket.s3.{home}.amazonaws.com')
                 else:
-                    self.assertNotIn('confirmed_inputs', resumed)
+                    self.assertEqual(online_path.read_bytes(), saved_online)
                     self.assertEqual(self.fake.launches[launches:], [])
+                    setup['put-bucket-tagging'] = {'TagSet': [{'Key': key, 'Value': value} for key, value in tags.items()]}
+                    with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                        self.worker.execute(folder, self.deployment)
+                    launch, = self.fake.launches[launches:]
+                    download = next(line for line in ledger.text(launch, 'UserData').splitlines()
+                                    if line.startswith('download closure.export '))
+                    self.assertEqual(urlsplit(shlex.split(download)[-1]).hostname, f'{name}.s3.{remote}.amazonaws.com')
 
     def test_hana_region_pin_takes_no_other_region(self) -> None:
         size = 'g6.2xlarge'
@@ -4986,13 +5950,11 @@ print('\n200', end='')
             first, 'd' * 64, 15, 7.5, 1.25)
         attempts = list(self.fake.launch_requests)
         bookings = self.book.read_snapshot().gate_reservations
-        for receipt, flags in ((archive, ('--region', second)), (replace(archive, archive_region=second), ())):
-            with self.subTest(archive_region=receipt.archive_region, gpu_flags=flags):
-                code, output, errors = self.archive_run_cli(size, receipt, *flags)
-                self.assertEqual((code, output), (1, ''))
-                self.assertIn('HanaArchiveRegionMismatch', errors)
-                self.assertEqual(self.fake.launch_requests, attempts)
-                self.assertEqual(self.book.read_snapshot().gate_reservations, bookings)
+        code, output, errors = self.archive_run_cli(size, replace(archive, archive_region=second))
+        self.assertEqual((code, output), (1, ''))
+        self.assertIn('HanaArchiveRegionMismatch', errors)
+        self.assertEqual(self.fake.launch_requests, attempts)
+        self.assertEqual(self.book.read_snapshot().gate_reservations, bookings)
 
     def test_hana_budget_includes_the_backstop_before_launch(self) -> None:
         size = 'g6.2xlarge'
@@ -5549,7 +6511,7 @@ print('\n200', end='')
             command.chmod(0o700)
         bootstrap = bootstrap.replace('export PATH=/run/current-system/sw/bin:$PATH', 'export PATH=' + str(tools) + ':$PATH')
         bootstrap = bootstrap.replace('/var/lib/gpu-size-trial', str(root))
-        result = subprocess.run(['sh'], input=bootstrap, capture_output=True, text=True, timeout=5)
+        result = subprocess.run(['sh'], input=bootstrap, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertFalse(root.exists())
         stop = next(int(line.removeprefix('--on-calendar=@')) for line in result.stdout.splitlines()
@@ -5578,12 +6540,21 @@ if name == 'curl':
     with Path(os.environ['FIXTURE_CURL_CALLS']).open('a') as calls:
         print(json.dumps(args), file=calls)
     if '-T' in args:
-        record = json.loads(Path(args[args.index('-T') + 1]).read_text())
+        path = Path(args[args.index('-T') + 1])
+        record = json.loads(path.read_text())
         event = 'progress ' + record['step']
         assert type(record['at']) is int, record
         if event != 'progress start failed':
             assert record['line'] == '', record
-        status = 7
+        if event == 'progress runner start':
+            assert not path.with_name('progress-sent').is_file()
+            if failure == 'runner-progress':
+                status = 22
+            if '--write-out' in args:
+                code = {'runner-progress': '500', 'runner-redirect': '307'}.get(failure, '200')
+                print(args[args.index('--write-out') + 1].replace('%{http_code}', code), end='')
+        else:
+            status = 7
     else:
         destination = Path(args[args.index('-o') + 1])
         event = 'download ' + destination.name
@@ -5640,7 +6611,7 @@ sys.exit(status)
                        'FIXTURE_PUBLIC_KEY': trial.PUBLIC_NIX_KEY}
         bootstrap = bootstrap.replace('/nix/store/fixture-system/bin/switch-to-configuration',
                                       shlex.quote(str(tools / 'switch-to-configuration')))
-        result = subprocess.run(['sh'], input=bootstrap, capture_output=True, text=True, timeout=5,
+        result = subprocess.run(['sh'], input=bootstrap, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS,
                                 env=environment)
         boot_log = root / 'boot.log'
         self.assertEqual(result.returncode, 0, result.stderr + (boot_log.read_text() if boot_log.is_file() else ''))
@@ -5659,6 +6630,32 @@ sys.exit(status)
                          f'/artifacts/gpu-size-trial/{attempt}/progress.json')
         self.assertEqual(int(str(links['progress_seconds'])), progress_seconds)
 
+        run = (root / 'run').read_text()
+        self.assertIn('/run/current-system/sw/bin/python3 ./guest.py', run)
+        self.assertIn("progress 'start failed'", run)
+        run = run.replace('/run/current-system/sw/bin/python3', shlex.quote(sys.executable))
+        run = run.replace('/run/current-system/sw/bin:$PATH', shlex.quote(str(tools)) + ':$PATH')
+        _ = (root / 'runtime.env').write_text('')
+        for guest, status, failure_line in (
+                ('  pass\n', 1, 'IndentationError: unexpected indent'),
+                ("from pathlib import Path\nPath('progress-sent').touch()\nraise SystemExit(7)\n", 7, ''),
+                ('pass\n', 0, '')):
+            with self.subTest(guest_exit=status):
+                _ = (root / 'guest.py').write_text(guest)
+                recorded = commands.read_text().splitlines()
+                result = subprocess.run(['bash'], input=run, capture_output=True, text=True,
+                                        timeout=TEST_HANG_GUARD_SECS, env=environment)
+                self.assertEqual(result.returncode, status, result.stderr)
+                events = commands.read_text().splitlines()[len(recorded):]
+                if failure_line:
+                    self.assertEqual(events, ['progress start failed'], result.stderr)
+                    progress = trial.read_json(root / 'progress.json')
+                    self.assertEqual((progress['step'], progress['line']), ('start failed', failure_line))
+                    args = cast(list[str], json.loads(curl_calls.read_text().splitlines()[-1]))
+                    self.assertEqual(args[-1], links['progress'])
+                else:
+                    self.assertEqual(events, [])
+
         checksum_failure = 'Checksum "payload" failed at \\fixture'
         substitute_output = (f'copying {public_paths[0]}', f'error: substitute for {public_paths[-1]} is unavailable')
         for failure, status, step, line in (('payload', 1, 'start failed', 'Download GPU payload failed'),
@@ -5670,7 +6667,7 @@ sys.exit(status)
                 failed_root = self.root / f'guest-{failure}'
                 failed_commands = self.root / f'boot-commands-{failure}'
                 result = subprocess.run(['sh'], input=bootstrap.replace(str(root), str(failed_root)),
-                    capture_output=True, text=True, timeout=5, env={**environment,
+                    capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS, env={**environment,
                         'FIXTURE_BOOT_LOG': str(failed_commands), 'FIXTURE_BOOT_FAILURE': failure,
                         'FIXTURE_CHECKSUM_FAILURE': checksum_failure})
                 self.assertEqual(result.returncode, status, result.stderr)
@@ -5692,7 +6689,7 @@ sys.exit(status)
                 failed_root = self.root / f'corrupt-{artifact}'
                 failed_commands = self.root / f'boot-commands-{artifact}'
                 result = subprocess.run(['sh'], input=bootstrap.replace(str(root), str(failed_root)),
-                    capture_output=True, text=True, timeout=5, env={**environment,
+                    capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS, env={**environment,
                         'FIXTURE_BOOT_LOG': str(failed_commands), 'FIXTURE_BOOT_FAILURE': artifact})
                 self.assertEqual(result.returncode, 1, result.stderr)
                 events = failed_commands.read_text().splitlines()
@@ -5709,9 +6706,44 @@ sys.exit(status)
                 url = next(arg for arg in args if arg.startswith('https://'))
                 self.assertEqual(parse_qs(urlsplit(url).query)['X-Amz-Security-Token'], [self.fake.session_token])
 
+        guest = trial.guest_program().replace('/var/lib/gpu-size-trial', str(root))
+        (root / 'manifest.json').unlink()
+        runtime = root / 'runtime.env'
+        for case, setup, upload_failure, events, error in (
+                ('missing runtime', None, '', ['progress start failed'], './runtime.env: No such file or directory'),
+                ('marker write fails', 'ln -s missing/marker progress-sent\n', '',
+                 ['progress runner start', 'progress start failed'], 'progress-sent'),
+                ('first PUT fails', '', 'runner-progress',
+                 ['progress runner start', 'progress start failed'], 'manifest.json'),
+                ('first PUT redirects', '', 'runner-redirect',
+                 ['progress runner start', 'progress start failed'], 'manifest.json'),
+                ('exit after progress', '', '', ['progress runner start'], 'manifest.json')):
+            with self.subTest(case=case):
+                if setup is None:
+                    runtime.unlink()
+                else:
+                    _ = runtime.write_text(setup)
+                _ = (root / 'guest.py').write_text(guest)
+                start = len(commands.read_text().splitlines())
+                fixture = {**environment, 'FIXTURE_BOOT_FAILURE': upload_failure}
+                result = subprocess.run(['bash'], input=run, capture_output=True, text=True,
+                                        timeout=TEST_HANG_GUARD_SECS, env=fixture)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(commands.read_text().splitlines()[start:], events, result.stderr)
+                progress = trial.read_json(root / 'progress.json')
+                self.assertIn(error, result.stderr)
+                if events[-1] == 'progress start failed':
+                    self.assertEqual(progress['step'], 'start failed')
+                    self.assertIn(error, str(progress['line']))
+                    self.assertFalse((root / 'progress-sent').is_file())
+                else:
+                    self.assertEqual(progress['step'], 'runner start')
+                    self.assertTrue((root / 'progress-sent').is_file())
+
     def test_hana_nextest_above_price_cap_refuses_before_launch(self) -> None:
+        override_fixture_settings(conf.path('build_targets'), 'cap.hana-gpu.hana.gpu_tests=0.25')
         size = 'g6.2xlarge'
-        self.fake.live_prices = {(self.fake.region, size): Decimal('1')}
+        self.fake.live_prices = {(self.fake.region, size): Decimal('.26')}
         code, output, errors = self.nextest_cli((size,), ('--test', 'shader_variants'))
         self.assertEqual(code, trial.NEXTEST_INFRASTRUCTURE_EXIT)
         self.assertEqual(output, '')
@@ -5719,6 +6751,8 @@ sys.exit(status)
         self.assertEqual(self.fake.launches, [])
         self.assertEqual(self.fake.objects, {})
 
+    def test_hana_capacity_wait_shares_the_launch_deadline(self) -> None:
+        size = 'g6.2xlarge'
         interval = conf.read('cloud_gate').whole('hana_gpu_capacity_retry_s')
         lifetime = conf.read('cloud_gate').whole('hana_gpu_lifetime_minutes') * 60
         cases = (
@@ -5798,7 +6832,13 @@ sys.exit(status)
         hashes['closure.json'] = trial.digest(self.folder / 'closure.json')
         self.assertEqual(hashes['closure.export'], checksum)
         trial.write_json(self.folder / 'manifest.json', self.fake.manifest)
+        wait_file = self.folder / 'input-wait.json'
+        trial.write_json(wait_file, {'action': 'upload', 'region': self.fake.region,
+            'key': trial.gpu_shared_input_key('closure.export', checksum), 'since': int(self.fake.now),
+            'pid': os.getpid(), 'start': 'earlier process'})
         self.execute()
+        with self.assertRaises(FileNotFoundError):
+            _ = trial.read_json(wait_file)
         self.assertEqual(trial.read_json(self.folder / 'online-result.json')['status'], 'complete')
         for name in trial.RUN_INPUT_NAMES:
             self.assertFalse((self.folder / name).exists())
@@ -5858,9 +6898,41 @@ sys.exit(status)
         arguments = ['--cleanup', str(self.folder), '--directory', str(self.state), '--settings', str(self.settings)]
         inputs = [self.folder / name for name in trial.RUN_INPUT_NAMES if name != 'payload.tar']
         payload = self.folder / 'payload.tar'
+        wait_file = self.folder / 'input-wait.json'
+        source_key = trial.gpu_shared_input_key('source.tar', trial.digest(self.folder / 'source.tar'))
+        wait_on_input = """
+import sys
+from pathlib import Path
+from scripts.aws_target.ledger import CostLedger
+state, folder, region, key, now = sys.argv[1:]
+with CostLedger(Path(state)).gpu_input_uploads(region, key, trial=Path(folder).name, action='upload',
+                                               clock=lambda: float(now), wait_file=Path(folder) / 'input-wait.json'):
+    raise RuntimeError('The fixture lock was released')
+"""
+        with (self.subTest(case='SIGTERM during an input lock wait'),
+              self.book.gpu_input_uploads(self.fake.region, source_key, trial='holder',
+                                          action='upload', clock=self.fake.clock),
+              subprocess.Popen([sys.executable, '-c', wait_on_input, str(self.state), str(self.folder),
+                                self.fake.region, source_key, str(self.fake.now)], stderr=subprocess.PIPE) as waiter):
+            try:
+                assert waiter.stderr is not None
+                self.assertTrue(select.select([waiter.stderr], [], [], TEST_HANG_GUARD_SECS)[0])
+                identity = process_start.process_start(waiter.pid)
+                assert isinstance(identity, process_start.Started), identity
+                self.assertEqual(trial.read_json(wait_file), {'action': 'upload', 'region': self.fake.region,
+                    'key': source_key, 'since': int(self.fake.now), 'pid': waiter.pid, 'start': identity.start})
+                waiter.terminate()
+                _, diagnostics = waiter.communicate(timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(waiter.returncode, -signal.SIGTERM, diagnostics)
+                self.assertEqual(trial.read_json(wait_file)['pid'], waiter.pid)
+            finally:
+                if waiter.returncode is None:
+                    waiter.kill()
         with (mock.patch.object(trial, 'AwsCli', return_value=self.worker.gates.api),
               mock.patch.object(trial.GpuTrialWorker, 'cleanup', side_effect=[False, True, True]) as cleanup):
             self.assertEqual(trial.online_main(arguments), 1)
+            with self.assertRaises(FileNotFoundError):
+                _ = trial.read_json(wait_file)
             self.assertTrue(all(path.exists() for path in inputs))
             self.assertFalse((self.folder / 'inputs-removed.json').exists())
             self.assertFalse(trial.cleanup_receipt(self.folder).exists())
@@ -5872,7 +6944,14 @@ sys.exit(status)
             self.assertFalse((self.folder / 'inputs-removed.json').exists())
             self.assertFalse(trial.cleanup_receipt(self.folder).exists())
             payload.rmdir()
-            self.assertEqual(trial.online_main(arguments), 0)
+            with self.subTest(case='the input wait record cannot be removed'):
+                wait_file.mkdir()
+                kept = wait_file / 'kept'
+                _ = kept.write_text('fixture content')
+                with redirect_stderr(StringIO()) as errors:
+                    self.assertEqual(trial.online_main(arguments), 0)
+                self.assertIn(f'Cannot remove the input wait record {wait_file}', errors.getvalue())
+                self.assertEqual(kept.read_text(), 'fixture content')
         self.assertEqual(cleanup.call_args_list, [mock.call(self.folder)] * 3)
         self.assertIn('before it saved a final result', str(trial.read_json(self.folder / 'run-error.json')['reason']))
         for name in trial.RUN_INPUT_NAMES:
@@ -6142,6 +7221,8 @@ sys.exit(status)
         moved = self.folder / 'moved-payload'
 
         def replace_payload(path: Path) -> None:
+            if path.name != payload.name:
+                return
             self.assertEqual(path, payload)
             _ = path.rename(moved)
             _ = path.write_bytes(b'fixture replacement file')
@@ -6157,6 +7238,8 @@ sys.exit(status)
         self.assertFalse((self.folder / 'inputs-removed.json').exists())
 
     def test_upload_failure_removes_the_payload_and_requires_new_preparation(self) -> None:
+        cargo = self.root / 'cargo-home.tar'
+        trial.archive_cargo_home(self.folder / 'cargo-home', cargo)
         cases = (('payload-put', 'put-object'), ('home-closure-put', 'put-object'),
                  ('regional-copy', 'create-multipart-upload'))
         for name, operation in cases:
@@ -6169,17 +7252,34 @@ sys.exit(status)
                     remote = conf.read('cloud_gate').words('spot_candidate_regions')[1]
                     self.fake.quotas = {remote: largest_gate_vcpus(self.fake.types)}
                     self.fake.allow_regional_buckets = True
+                    home = trial.GpuTrialBucket('fixture-bucket', self.fake.region)
+                    regional = self.worker.prepare_input_bucket(home, str(self.deployment['deployment_id']),
+                                                                remote, trial=folder.name)
+                    for path in (folder / 'source.tar', cargo):
+                        key = trial.gpu_shared_input_key(path.name, trial.digest(path))
+                        self.fake.regional_objects[regional.name][key] = path.read_bytes()
                 closure = folder / 'closure.export'
                 closure_key = trial.gpu_shared_input_key(closure.name, trial.digest(closure))
+                available: dict[str, bytes] = {}
+                if name == 'payload-put':
+                    for path in (closure, folder / 'source.tar', cargo):
+                        available[trial.gpu_shared_input_key(path.name, trial.digest(path))] = path.read_bytes()
+                    self.fake.objects.update(available)
                 if name == 'regional-copy':
                     self.fake.objects[closure_key] = closure.read_bytes()
                 event_start = len(self.fake.events)
+                refusal_start = len(self.fake.refused_upload_keys)
                 self.fake.refused_upload = operation
                 with (redirect_stdout(StringIO()),
                       self.assertRaisesRegex(AwsUnavailable, f'{operation}: AccessDenied')):
                     self.worker.execute(folder, self.deployment)
                 uploads = {'put-object', 'cp', 'create-multipart-upload', 'upload-part-copy', 'complete-multipart-upload'}
                 self.assertEqual([event for event in self.fake.events[event_start:] if event in uploads], [operation])
+                refused_key = (trial.GPU_TRIAL_REQUEST_PREFIX + folder.name + '/payload.tar'
+                               if name == 'payload-put' else closure_key)
+                self.assertEqual(self.fake.refused_upload_keys[refusal_start:], [refused_key])
+                for key in available:
+                    del self.fake.objects[key]
                 for input_name in trial.RUN_INPUT_NAMES:
                     self.assertFalse((folder / input_name).exists())
                 self.fake.refused_upload = ''
@@ -6209,6 +7309,25 @@ sys.exit(status)
             _ = online.pop('upload_started')
             trial.save_online_trial(folder / 'online.json', online)
             artifacts(folder, online)
+
+        with self.subTest(case='shared input fails validation before upload'):
+            closure = self.folder / 'closure.export'
+            original = closure.read_bytes()
+            prepared = trial.validate_prepared(self.folder)
+
+            def changed_closure(folder: Path, online: dict[str, object]) -> None:
+                _ = closure.write_bytes(b'changed closure')
+                try:
+                    artifacts(folder, online)
+                finally:
+                    _ = closure.write_bytes(original)
+
+            with (mock.patch.object(self.worker, 'artifacts', new=changed_closure),
+                  self.assertRaisesRegex(ValueError, 'closure.export differs from its saved SHA-256')):
+                self.execute()
+            self.assertEqual(self.fake.put_keys, [])
+            self.assertIs(trial.read_json(self.folder / 'online.json')['upload_started'], False)
+            self.assertEqual(trial.validate_prepared(self.folder).identity, prepared.identity)
 
         for resumable in (True, False):
             with self.subTest(resumable=resumable):
@@ -6250,45 +7369,139 @@ sys.exit(status)
         regions = conf.read('cloud_gate').words('spot_candidate_regions')
         self.assertEqual(self.fake.events, ['get-service-quota:' + region for region in regions])
 
+    def test_comparison_chooses_the_cheapest_region_for_each_type(self) -> None:
+        home, remote, no_quota = conf.read('cloud_gate').words('spot_candidate_regions')
+        first, second = self.fake.types
+        self.fake.quotas = {home: 8, remote: 8, no_quota: 4}
+        self.fake.live_prices = {(home, first): Decimal('1.01'), (remote, first): Decimal('0.20'),
+                                 (home, second): Decimal('0.10'), (remote, second): Decimal('0.30'),
+                                 (no_quota, first): Decimal('0.01')}
+        self.execute()
+        self.assertEqual([row[:2] for row in self.fake.launch_requests], [(remote, first), (home, second)])
+
+    def test_comparison_counts_the_archive_transfer_for_remote_bookings(self) -> None:
+        home, remote, _ = conf.read('cloud_gate').words('spot_candidate_regions')
+        first, second = self.fake.types
+        self.fake.quotas = {home: 8, remote: 8}
+        self.fake.live_prices = {(home, first): Decimal('.30'), (remote, first): Decimal('.20'),
+                                 (home, second): Decimal('.10'), (remote, second): Decimal('.30')}
+        override_fixture_settings(conf.path('cloud_gate'), '# range: 0..\ngpu_size_trial.transfer_usd_per_gb=0.02')
+        self.execute()
+        remote_booking, home_booking = self.book.read_snapshot().gate_reservations
+        self.assertEqual((remote_booking.region, home_booking.region), (remote, home))
+        online = trial.read_json(self.folder / 'online.json')
+        sizes = ledger.mapping(online['bundle_sizes'])
+        names = ('closure.export', 'payload.tar', 'source.tar', 'cargo-home.tar')
+        archive = trial.GPU_TRIAL_REQUEST_PREFIX + self.folder.name + '/hana-tests.tar.zst'
+        size_bytes = sum(ledger.nonnegative_integer(sizes, name) for name in names) + len(self.fake.objects[archive])
+        self.assertEqual(remote_booking.gpu_bundle_transfer,
+                         ledger.GpuBundleTransfer(size_bytes, Decimal(size_bytes) * Decimal('0.00000000002')))
+        self.assertEqual(home_booking.gpu_bundle_transfer, ledger.NoGpuBundleTransfer())
+
+    def test_resumed_comparison_reads_the_missing_archive_size_from_s3(self) -> None:
+        home, remote, _ = conf.read('cloud_gate').words('spot_candidate_regions')
+        first, second = self.fake.types
+        self.fake.quotas = {home: 8, remote: 8}
+        self.fake.live_prices = {(home, first): Decimal('.3'), (remote, first): Decimal('.2'),
+                                 (home, second): Decimal('.1'), (remote, second): Decimal('.3')}
+        self.upload_before_comparison_resume()
+        path = self.folder / 'online.json'
+        online = trial.read_json(path)
+        sizes = ledger.mapping(online['bundle_sizes'])
+        archive_bytes = ledger.nonnegative_integer(sizes, 'hana-tests.tar.zst')
+        _ = sizes.pop('hana-tests.tar.zst')
+        total_bytes = sum(ledger.nonnegative_integer(sizes, name) for name in sizes) + archive_bytes
+        trial.write_json(path, online)
+        self.execute()
+        remote_booking, _ = self.book.read_snapshot().gate_reservations
+        assert isinstance(remote_booking.gpu_bundle_transfer, ledger.GpuBundleTransfer)
+        self.assertEqual(remote_booking.gpu_bundle_transfer.size_bytes, total_bytes)
+
+    def test_comparison_skips_failed_quota_reads_and_never_reads_undeployed_regions(self) -> None:
+        home, broken, undeployed = conf.read('cloud_gate').words('spot_candidate_regions')
+        self.deployment['regions'] = list(ledger.rows(self.deployment, 'regions')[:2])
+        self.fake.quotas = {home: 8}
+        self.fake.quota_timeouts.update((broken, undeployed))
+        self.execute()
+        self.assertEqual([row[:2] for row in self.fake.launch_requests], [(home, size) for size in self.fake.types])
+        self.assertIn((broken, GPU_SPOT_QUOTA), self.fake.quota_reads)
+        self.assertNotIn((undeployed, GPU_SPOT_QUOTA), self.fake.quota_reads)
+
+    def test_comparison_uses_small_region_only_for_the_type_that_fits(self) -> None:
+        first, larger = 'g4dn.2xlarge', 'g6.4xlarge'
+        override_fixture_settings(conf.path('cloud_gate'), 'test_machines=' + machine_entries((first, larger), 'gpu'))
+        home, remote, _ = conf.read('cloud_gate').words('spot_candidate_regions')
+        self.fake.quotas = {home: 16, remote: 8}
+        self.fake.live_prices = {(home, first): Decimal('.3'), (remote, first): Decimal('.1'),
+                                 (home, larger): Decimal('.4'), (remote, larger): Decimal('.1')}
+        self.execute()
+        self.assertEqual([row[:2] for row in self.fake.launch_requests], [(remote, first), (home, larger)])
+
+    def test_hana_resume_retries_a_booking_without_a_launch_record(self) -> None:
+        size = 'g6.2xlarge'
+        home, remote, _ = conf.read('cloud_gate').words('spot_candidate_regions')
+        self.fake.quotas = {home: 8, remote: 8}
+        self.fake.live_prices = {(home, size): Decimal('.2'), (remote, size): Decimal('.3')}
+        execute = self.worker.execute
+
+        def resume(folder: Path, deployment: dict[str, object]) -> None:
+            manifest = trial.read_json(folder / 'manifest.json')
+            with (mock.patch.object(self.worker, 'signed_links', side_effect=KeyboardInterrupt),
+                  mock.patch.object(self.worker, 'cleanup', return_value=True),
+                  self.assertRaises(KeyboardInterrupt)):
+                self.worker.run_trial(folder, deployment, manifest)
+            first, = self.book.read_snapshot().gate_reservations
+            box = trial.gpu_box(folder, folder.name, size, first.attempt)
+            self.assertIsInstance(first.state, ledger.GateLaunchPending)
+            self.assertTrue((box / 'request.json').is_file())
+            self.assertFalse((box / 'launch.json').exists())
+            self.assertEqual(self.fake.launch_requests, [])
+            execute(folder, deployment)
+            confirmed, launched = self.book.read_snapshot().gate_reservations
+            self.assertIsInstance(confirmed.state, ledger.GateAbsent)
+            self.assertIsInstance(launched.state, ledger.GateTerminated)
+            self.assertEqual([row[:2] for row in self.fake.launch_requests], [(remote, size)])
+
+        with mock.patch.object(self.worker, 'execute', new=resume):
+            code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'))
+        self.assertEqual(code, 0, errors)
+
     def selection_fixture(self, types: str) -> tuple[tuple[str, ...], int]:
-        price = next(iter(trial.settings().spot_max_usd_per_hour.values()))
         override_fixture_settings(conf.path('cloud_gate'),
-            'gpu_size_trial_spot_max_usd_per_hour='
-            + json.dumps({name: str(price) for name in types.split()}) + '\n'
+            'test_machines=' + machine_entries(types.split(), 'gpu') + '\n'
             + 'spot_candidate_regions=fixture-first fixture-second fixture-last')
         values = conf.read('cloud_gate')
         regions = values.words('spot_candidate_regions')
         self.deployment['regions'] = [{'region': region} for region in regions]
-        prices = trial.mapping(cast(object, json.loads(values.text('gpu_size_trial_spot_max_usd_per_hour'))))
-        return regions, largest_gate_vcpus(tuple(prices))
+        return regions, largest_gate_vcpus(machines.listed('gpu', values))
 
     def test_small_types_accept_a_region_with_room_for_two_boxes(self) -> None:
         regions, needed = self.selection_fixture('g6.xlarge g4dn.xlarge')
         self.fake.quotas = {regions[0]: 2 * needed}
-        self.assertEqual(self.worker.select_region(self.deployment, trial.settings())['region'], regions[0])
-        self.assertEqual(self.fake.events, ['get-service-quota:' + regions[0]])
+        self.assertEqual(self.worker.comparison_regions(self.deployment, trial.settings()), {regions[0]: 2 * needed})
+        self.assertEqual(self.fake.events, ['get-service-quota:' + region for region in regions])
 
-    def test_region_below_the_largest_configured_gpu_type_is_skipped(self) -> None:
+    def test_region_below_the_largest_type_still_fits_the_smaller_type(self) -> None:
         regions, needed = self.selection_fixture('g6.xlarge g6.8xlarge')
         smaller = largest_gate_vcpus((next(iter(trial.settings().spot_max_usd_per_hour)),))
         self.fake.quotas = {regions[0]: smaller, regions[1]: needed, regions[2]: needed * 2}
-        self.assertEqual(self.worker.select_region(self.deployment, trial.settings())['region'], regions[1])
-        self.assertEqual(self.fake.events, ['get-service-quota:' + region for region in regions[:2]])
+        self.assertEqual(self.worker.comparison_regions(self.deployment, trial.settings()), self.fake.quotas)
+        self.assertEqual(self.fake.events, ['get-service-quota:' + region for region in regions])
 
     def test_region_selection_uses_captured_limits_after_configuration_changes(self) -> None:
         regions, needed = self.selection_fixture('g6.xlarge g6.8xlarge')
         limits = trial.settings()
         _, smaller = self.selection_fixture('g6.xlarge')
         self.assertLess(smaller, needed)
-        self.fake.quotas = {regions[0]: smaller, regions[1]: needed}
-        self.assertEqual(self.worker.select_region(self.deployment, limits)['region'], regions[1])
-        self.assertEqual(self.fake.events, ['get-service-quota:' + region for region in regions[:2]])
+        self.fake.quotas = {regions[0]: smaller - 1, regions[1]: needed}
+        self.assertEqual(self.worker.comparison_regions(self.deployment, limits), {regions[1]: needed})
+        self.assertEqual(self.fake.events, ['get-service-quota:' + region for region in regions])
 
     def test_quota_refusal_names_the_requirement_and_every_applied_value(self) -> None:
-        regions, needed = self.selection_fixture('g6.xlarge g6.8xlarge')
+        regions, needed = self.selection_fixture('g6.xlarge g4dn.xlarge')
         self.fake.quotas = {region: needed - index - 1 for index, region in enumerate(regions)}
         with self.assertRaises(ValueError) as refused:
-            _ = self.worker.select_region(self.deployment, trial.settings())
+            _ = self.worker.comparison_regions(self.deployment, trial.settings())
         message = str(refused.exception)
         self.assertIn(f'at least {needed} vCPUs', message)
         for region in regions:
@@ -6298,11 +7511,10 @@ sys.exit(status)
 
     def test_unknown_gpu_vcpu_count_refuses_before_aws_reads(self) -> None:
         limits = trial.settings()
-        _ = self.selection_fixture('fixture.unknown')
         price = next(iter(limits.spot_max_usd_per_hour.values()))
         unknown = replace(limits, spot_max_usd_per_hour={'fixture.unknown': price})
         with self.assertRaisesRegex(ValueError, 'No vCPU count is available for configured GPU type: fixture.unknown'):
-            _ = self.worker.select_region(self.deployment, unknown)
+            _ = self.worker.comparison_regions(self.deployment, unknown)
         self.assertEqual(self.fake.events, [])
 
     def test_not_offered_type_is_reported_and_next_type_runs(self) -> None:
@@ -6371,6 +7583,61 @@ sys.exit(status)
                                      'price above max')
                 if expensive == self.fake.types:
                     self.assertEqual(self.fake.put_keys[upload_start:], [])
+
+    def test_comparison_uses_guest_boot_when_the_state_read_fails(self) -> None:
+        starts: dict[str, int] = {}
+        reads: dict[str, int] = {}
+        ended_at: dict[str, int] = {}
+        original_results = self.fake.results
+
+        def configure_launch(_attempt: str) -> None:
+            self.fake.launch_state = 'running' if self.fake.launches else 'pending'
+
+        def publish_result(attempt: str, size: str) -> None:
+            original_results(attempt, size)
+            starts[attempt] = int(self.fake.clock())
+            key = trial.GPU_TRIAL_ARTIFACT_PREFIX + attempt + '/finished.json'
+            self.fake.objects[key] = json.dumps({
+                'status': 'complete', 'setup': {'boot': starts[attempt] + 5}, 'finished': starts[attempt] + 30.5,
+            }).encode()
+
+        def read_state(_region: str, instance: str) -> None:
+            self.assertEqual(self.fake.instances[instance], 'terminated')
+            reads[instance] = reads.get(instance, 0) + 1
+            if instance == 'i-fixture-1' and reads[instance] == 1:
+                raise subprocess.TimeoutExpired('describe-instances', 1)
+            self.fake.pause(25)
+            ended_at[instance] = int(self.fake.clock())
+
+        self.fake.on_launch = configure_launch
+        self.fake.on_instance_read = read_state
+        with (mock.patch.object(self.fake, 'results', side_effect=publish_result),
+              redirect_stderr(StringIO()) as errors):
+            self.execute()
+
+        self.assertIn('describe-instances: GpuAwsTimeout', errors.getvalue())
+        self.assertEqual(reads, {'i-fixture-1': 2, 'i-fixture-2': 1})
+        rows = self.book.read_snapshot().gate_reservations
+        self.assertEqual(len(rows), len(self.fake.types))
+        day = datetime.fromtimestamp(min(starts.values()), UTC).replace(hour=0, minute=0, second=0)
+        hours = run_cost.box_hours(self.book, day, day + timedelta(days=1), self.fake.region, 'm7a.4xlarge')
+        for booking in rows:
+            assert isinstance(booking.state, ledger.GateTerminated)
+            instance = booking.state.instance_id
+            box = self.folder / 'boxes' / booking.instance_type
+            self.assertEqual(trial.read_json(box / 'result.json')['status'], 'complete')
+            launch_at = starts[booking.attempt]
+            self.assertEqual(booking.guest_boot_at, launch_at + 5)
+            if instance == 'i-fixture-1':
+                self.assertIsNone(booking.running_started_at)
+                start = launch_at + 5
+            else:
+                start = launch_at + self.fake.launch_seconds
+                self.assertEqual(booking.running_started_at, start)
+            self.assertEqual(booking.termination_observed_at, ended_at[instance])
+            duration = ended_at[instance] - start
+            self.assertGreater(duration, 0)
+            self.assertEqual(hours[booking.instance_type, booking.region, day.date().isoformat()], Decimal(duration) / 3600)
 
     def test_results_and_resolution_precede_next_launch(self) -> None:
         override_fixture_settings(conf.path('cloud_gate'), 'gpu_size_trial_gp3_usd_per_gib_month_by_region='
@@ -6474,6 +7741,37 @@ sys.exit(status)
                 self.assertEqual(self.book.read_snapshot().gate_reservations, [])
                 self.assertEqual(self.fake.launches, [])
                 del self.fake.expirations[prefix + name]
+
+        payload_key = prefix + 'payload.tar'
+        original_payload = self.fake.objects[payload_key]
+        online_path = self.folder / 'online.json'
+        original_online = trial.read_json(online_path)
+        early_marker_guest = b"from pathlib import Path\nroot = Path('.')\n(root / 'progress-sent').touch()\n"
+        unused_helper = b'\ndef _record_gpu_progress_sent(root):\n    pass\n'
+        for case, guest in (('invalid Python', b'  pass\n'),
+                            ('older valid guest', b'# Older GPU guest\n'),
+                            ('early marker', early_marker_guest),
+                            ('early marker with unused helper', early_marker_guest + unused_helper),
+                            ('current guest with an extra newline', trial.guest_program().encode('utf-8') + b'\n')):
+            with self.subTest(saved_guest=case), BytesIO() as stream:
+                with (tarfile.open(fileobj=BytesIO(original_payload)) as saved,
+                      tarfile.open(fileobj=stream, mode='w') as replacement):
+                    for member in saved:
+                        if member.name == 'guest.py':
+                            trial.add_payload_member(replacement, member.name, guest)
+                        else:
+                            replacement.addfile(member, saved.extractfile(member))
+                payload = stream.getvalue()
+                self.fake.objects[payload_key] = payload
+                trial.write_json(online_path, {**original_online, 'payload_sha256': hashlib.sha256(payload).hexdigest()})
+                uploads = list(self.fake.put_keys)
+                reason = 'GpuGuestCompileError: The saved GPU guest differs from the current guest. Prepare a new GPU trial.'
+                with self.assertRaisesRegex(ValueError, re.escape(reason)):
+                    self.worker.run_trial(self.folder, self.deployment, manifest)
+                self.assertEqual(self.fake.put_keys, uploads)
+                self.assertEqual(self.fake.launch_requests, [])
+        self.fake.objects[payload_key] = original_payload
+        trial.write_json(online_path, original_online)
 
         with self.subTest(name='old payload missing closure checksums'):
             old_key = prefix + 'payload.tar'
@@ -6599,7 +7897,8 @@ sys.exit(status)
 
         with mock.patch.object(self.worker.gates, 'pause', side_effect=publish) as pause:
             self.worker.collect(self.folder, box, request,
-                                {'bucket': 'fixture-bucket', 'bucket_region': self.fake.region}, 10)
+                                {'bucket': 'fixture-bucket', 'bucket_region': self.fake.region}, 10,
+                                instance='i-fixture')
 
         self.assertEqual(trial.read_json(box / 'result.json')['status'], 'complete')
         pause.assert_called_once_with(7)
@@ -6747,7 +8046,16 @@ sys.exit(status)
                         self.assertTrue(uploads.isdisjoint(self.fake.events[event_start:]))
                         self.fake.fail_price_read = False
                     self.assertEqual(self.fake.launches[launch_start:], [])
+                    wait_file = folder / 'input-wait.json'
+                    if name == 'price-read':
+                        closure = folder / 'closure.export'
+                        trial.write_json(wait_file, {'action': 'upload', 'region': self.fake.region,
+                            'key': trial.gpu_shared_input_key(closure.name, trial.digest(closure)),
+                            'since': int(self.fake.now), 'pid': os.getpid(), 'start': 'earlier process'})
                     self.assertEqual(trial.online_main(['--worker', *args]), 0, errors.getvalue())
+                    if name == 'price-read':
+                        with self.assertRaises(FileNotFoundError):
+                            _ = trial.read_json(wait_file)
 
                 self.assertEqual([row['InstanceType'] for row in self.fake.launches[launch_start:]],
                                  list(self.fake.types))
@@ -6957,6 +8265,14 @@ sys.exit(status)
         self.assertIsInstance(launched.state, ledger.GateTerminated)
         self.assertEqual(trial.read_json(self.folder / 'boxes' / first / 'outcome.json')['status'], 'refused')
 
+    def test_resumed_comparison_skips_a_type_that_is_now_off(self) -> None:
+        self.upload_before_comparison_resume()
+        first, second = self.fake.types
+        override_fixture_settings(conf.path('cloud_gate'), f'test_machines={first} gpu 8 off, {second} gpu 8')
+        self.execute()
+        self.assertEqual([row['InstanceType'] for row in self.fake.launches], [second])
+        self.assertEqual(trial.read_json(self.folder / 'boxes' / first / 'outcome.json')['status'], 'off')
+
     def test_comparison_resumes_a_capacity_refusal_before_or_after_settlement(self) -> None:
         first, second = self.fake.types
         self.fake.launch_errors[self.fake.region, first] = (
@@ -7111,6 +8427,70 @@ sys.exit(status)
         self.assertNotIn('signal.signal', guest)
         self.assertIn('publish(run)', guest)
 
+        with tempfile.TemporaryDirectory(dir=self.root) as directory:
+            path = Path(directory) / 'gpu_size_trial.py'
+            original = Path(trial.__file__).read_text()
+            _ = path.write_text(original)
+            spec = spec_from_file_location('scripts.aws_target.fixture_gpu_size_trial', path)
+            assert spec is not None and spec.loader is not None
+            fixture = module_from_spec(spec)
+            try:
+                with mock.patch.dict(sys.modules, {spec.name: fixture}):
+                    spec.loader.exec_module(fixture)
+                    self.assertNotIn(str(path), linecache.cache)
+                    stamp = path.stat()
+                    _ = path.write_text('raise RuntimeError("The checkout changed")\n')
+                    os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 1_000_000_000))
+                    generate = cast(Callable[[], str], fixture.__dict__['guest_program'])
+                    generated = generate()
+                _ = compile(generated, 'guest.py', 'exec')
+                self.assertEqual(generated, guest)
+            finally:
+                _ = linecache.cache.pop(str(path), None)
+
+            _ = path.write_text(original)
+            read_source = tokenize.open
+            for filename, replacement in (
+                    (path.name, ("self.partial_line = b''", "self.partial_line = b'changed'")),
+                    ('process_group.py', ('if pid <= 1:', 'if pid <= 2:')),
+                    (path.name, None)):
+                with self.subTest(source=filename, unavailable=replacement is None):
+                    def source_at_import(name: str) -> StringIO:
+                        with read_source(name) as source:
+                            contents = source.read()
+                        if Path(name).name == filename:
+                            if replacement is None:
+                                raise FileNotFoundError(name)
+                            previous, updated = replacement
+                            contents = contents.replace(previous, updated, 1)
+                        return StringIO(contents)
+
+                    fixture = module_from_spec(spec)
+                    with (mock.patch.dict(sys.modules, {spec.name: fixture}),
+                          mock.patch.object(tokenize, 'open', new=source_at_import)):
+                        spec.loader.exec_module(fixture)
+                        generate = cast(Callable[[], str], fixture.__dict__['guest_program'])
+                        with (mock.patch.object(trial, 'guest_program', new=generate),
+                              self.assertRaisesRegex(ValueError, 'GpuGuestSourceMismatch: .*' + re.escape(filename))):
+                            manifest = trial.read_json(self.folder / 'manifest.json')
+                            self.worker.run_trial(self.folder, self.deployment, manifest)
+                        self.assertEqual(self.fake.put_keys, [])
+                        self.assertEqual(self.fake.launch_requests, [])
+
+    def test_guest_compile_error_refuses_the_trial_before_upload(self) -> None:
+        _ = self.prepare_assigned_trial()
+        size = 'g6.2xlarge'
+        self.fake.live_prices = {(self.fake.region, size): Decimal('.44')}
+        arguments = ['--worker', str(self.folder), '--directory', str(self.state), '--settings', str(self.settings)]
+        with (mock.patch.object(trial, 'GUEST', trial.GUEST + '\n  pass\n'),
+              mock.patch.object(cloud_gate, 'GateWorker', return_value=self.worker.gates),
+              mock.patch.object(trial, 'gate_deployment', return_value=self.deployment),
+              redirect_stderr(StringIO()) as errors):
+            self.assertEqual(trial.online_main(arguments), 1)
+        self.assertIn('GpuGuestCompileError: The GPU guest program does not compile', errors.getvalue())
+        self.assertEqual(self.fake.put_keys, [])
+        self.assertEqual(self.fake.launch_requests, [])
+
     def prepare_assigned_trial(self) -> str:
         claim = self.folder.name
         self.fake.manifest['trial'] = claim
@@ -7193,7 +8573,7 @@ CMD=test
         for command, status in (('forward_mac_runner_signal TERM 143', 143), ('cancel_tree_run', 77)):
             with self.subTest(command=command):
                 result = subprocess.run(['bash', '-c', cancel + command, 'verify.sh', str(self.root)],
-                                        capture_output=True, text=True, timeout=5)
+                                        capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual(result.returncode, status, result.stderr)
                 self.assertNotIn('command not found', result.stderr)
                 self.assertEqual(result.stdout.splitlines(),

@@ -157,7 +157,7 @@ class TmpSweepCase(unittest.TestCase):
             "BUILDLOG_DIR": str(base / "buildlog"),
             **environment,
         })))
-        self.addCleanup(self.pane_world.process_directory.cleanup)
+        self.pane_world.bind_process_root(self)
         pane_patches = [
             cast(object, self.enterContext(mock.patch.object(worker_panes, "_client", return_value=self.pane_world))),
             cast(object, self.enterContext(mock.patch.object(herdr, "native_process", side_effect=self.pane_world.native_process))),
@@ -1162,6 +1162,40 @@ class ProcessUseTests(TmpSweepCase):
         self.assertEqual(used, tmp_sweep.ProcessUsesKnown(
             [], unreadable_cwd_pids=(17,), kernel_hidden=(tmp_sweep.KernelHiddenProcess(17, "fixture-capable"),)))
 
+    def test_removal_scan_is_complete_beside_system_and_capable_processes(self) -> None:
+        fake_caller_capabilities(self.proc, 0b1010)
+        system = 17
+        fake_process(self.proc, system, cwd=str(self.tmp))
+        other = os.geteuid() + 1
+        _ = (self.proc / str(system) / "status").write_text(
+            f"State:\tS\nUid:\t{other}\t{other}\t{other}\t{other}\nCapPrm:\t0\nThreads:\t1\n")
+        capable = 18
+        fake_process(self.proc, capable, cwd=str(self.tmp))
+        fake_process_status(self.proc / str(capable), "S", capabilities=0b0011)
+        _ = (self.proc / str(capable) / "comm").write_text("fixture-capable\n")
+        user = 19
+        fake_process(self.proc, user, cwd=str(self.tmp / "other"))
+        fake_process_status(self.proc / str(user), "S")
+        read_link = os.readlink
+        hidden = tuple(os.fsencode(self.proc / str(pid)) + b"/" for pid in (system, capable))
+
+        def denied(path: AnyStr) -> AnyStr:
+            if os.fsencode(path).startswith(hidden):
+                raise PermissionError(EACCES, "denied")
+            return read_link(path)
+
+        with (mock.patch.object(tmp_sweep, "PROC_DIR", str(self.proc)), mock.patch.object(sys, "platform", "linux"),
+              mock.patch.object(os, "readlink", side_effect=denied)):
+            self.assertEqual(tmp_sweep.process_scan_failure(tmp_sweep.process_paths(str(self.proc), str(self.tmp))),
+                             tmp_sweep.PROCESS_SCAN_INCOMPLETE)
+            uses = tmp_sweep.removal_process_paths(str(self.tmp / "folder"))
+        self.assertEqual(uses, tmp_sweep.ProcessUsesKnown(
+            [], unreadable_cwd_pids=(capable,), kernel_hidden=(tmp_sweep.KernelHiddenProcess(capable, "fixture-capable"),)))
+        self.assertEqual(tmp_sweep.removal_process_scan_failure(uses), "")
+        self.assertEqual(tmp_sweep.removal_process_scan_failure(
+            tmp_sweep.ProcessUsesKnown([], unreadable_cwd_pids=(user,))),
+            f"{tmp_sweep.PROCESS_SCAN_INCOMPLETE}: pid {user}: its working directory cannot be read")
+
     def test_process_scan_distinguishes_denied_paths_from_vanished_paths(self) -> None:
         fake_caller_capabilities(self.proc, 0b1010)
         fake_process(self.proc, 17)
@@ -1205,9 +1239,78 @@ class ProcessUseTests(TmpSweepCase):
                 raise FileNotFoundError("the process exited")
             return readlink(path)
 
+        _ = (self.proc / "18/comm").write_text("fixture-reader\n")
         with mock.patch.object(os, "readlink", side_effect=read_descriptor):
             used = tmp_sweep.process_paths(str(self.proc), str(self.tmp), require_readable_user_processes=True)
-        self.assertEqual(used, tmp_sweep.ProcessUsesKnown([], unreadable_process_pids=(17, 18, 20)))
+        # Pid 20 ended after its failed read, so it uses nothing.
+        self.assertEqual(used, tmp_sweep.ProcessUsesKnown([], unreadable_process_pids=(17, 18)))
+        assert isinstance(used, tmp_sweep.ProcessUsesKnown)
+        self.assertEqual(used.incomplete_reasons, {
+            17: "pid 17: a file descriptor could not be read",
+            18: "pid 18 (fixture-reader): a file descriptor could not be read",
+        })
+        self.assertEqual(tmp_sweep.removal_process_scan_failure(used),
+                         "process use scan is incomplete: pid 17: a file descriptor could not be read")
+
+    def test_a_descriptor_number_that_opens_again_during_the_read_is_read_again(self) -> None:
+        fake_caller_capabilities(self.proc)
+        fake_process(self.proc, 17, fds=(str(self.tmp / "held"),))
+        readlink = os.readlink
+        descriptor = os.fsencode(self.proc / "17/fd/0")
+        reads: list[bytes] = []
+
+        def reopen_descriptor(path: bytes) -> bytes:
+            if path == descriptor:
+                reads.append(path)
+                if len(reads) == 1:
+                    raise FileNotFoundError("the descriptor closed, and the number opened again")
+            return readlink(path)
+
+        with mock.patch.object(os, "readlink", side_effect=reopen_descriptor):
+            used = tmp_sweep.process_paths(str(self.proc), str(self.tmp), require_readable_user_processes=True)
+        self.assertEqual(used, tmp_sweep.ProcessUsesKnown([(str(self.tmp / "held"), 17, tmp_sweep.HOLDS_FILE)]))
+        self.assertEqual(len(reads), 2)
+
+    def test_a_task_that_ends_after_a_failed_read_keeps_the_scan_complete(self) -> None:
+        fake_caller_capabilities(self.proc)
+        fake_process(self.proc, 17)
+        process = self.proc / "17"
+        fake_process_status(process, "S", threads=2)
+        (process / "root").symlink_to("/")
+        fake_process(process / "task", 18)
+        thread = process / "task/18"
+        fake_process_status(thread, "R")
+        readlink = os.readlink
+
+        def exiting_thread(path: AnyStr) -> AnyStr:
+            # An exiting task has released its memory and folders: its links refuse or are gone.
+            if os.fsencode(thread) in os.fsencode(path):
+                fake_process_status(thread, "Z")
+                raise PermissionError(EACCES, "denied") if os.fsencode(path).endswith(b"cwd") else FileNotFoundError("gone")
+            return readlink(path)
+
+        with mock.patch.object(os, "readlink", side_effect=exiting_thread):
+            used = tmp_sweep.process_paths(str(self.proc), str(self.tmp), user_processes_only=True,
+                                           classify_fd_access=False)
+        self.assertEqual(used, tmp_sweep.ProcessUsesKnown([]))
+        self.assertEqual(tmp_sweep.removal_process_scan_failure(used), "")
+
+    def test_a_descriptor_that_closes_during_the_scan_keeps_the_scan_complete(self) -> None:
+        fake_caller_capabilities(self.proc)
+        fake_process(self.proc, 17, fds=(str(self.tmp / "other"), str(self.tmp / "held")))
+        fake_process_status(self.proc / "17", "S")
+        readlink = os.readlink
+        closing = os.fsencode(self.proc / "17/fd/0")
+
+        def close_descriptor(path: bytes) -> bytes:
+            if path == closing:
+                (self.proc / "17/fd/0").unlink()
+                raise FileNotFoundError("the descriptor closed")
+            return readlink(path)
+
+        with mock.patch.object(os, "readlink", side_effect=close_descriptor):
+            used = tmp_sweep.process_paths(str(self.proc), str(self.tmp), require_readable_user_processes=True)
+        self.assertEqual(used, tmp_sweep.ProcessUsesKnown([(str(self.tmp / "held"), 17, tmp_sweep.HOLDS_FILE)]))
 
     def test_worker_removal_descriptors_are_ignored_only_for_the_worker(self) -> None:
         fake_caller_capabilities(self.proc)
@@ -1274,7 +1377,8 @@ class ProcessUseTests(TmpSweepCase):
         candidate = write(self.tmp / "idle" / "a").parent
         fake_process(self.proc, 17, fds=(str(self.tmp / (r"\012name" * 5)),))
         with mock.patch.object(tmp_sweep, "PROC_DIR", str(self.proc)):
-            self.assertEqual(tmp_sweep.live_entry_use(candidate), "process use scan is incomplete")
+            self.assertEqual(tmp_sweep.live_entry_use(candidate),
+                             "process use scan is incomplete: pid 17: a process path has too many newline escapes")
 
     def test_live_entry_use_reports_a_file_held_only_by_another_thread(self) -> None:
         held = write(self.tmp / "candidate" / "data")
@@ -1436,6 +1540,24 @@ thread.join()
 
 
 class ScratchRootTests(TmpSweepCase):
+    def test_open_tasks_use_the_configured_idle_limit(self) -> None:
+        self.now = float(int(self.now))
+        idle_seconds = DAY
+        cutoff = self.now - idle_seconds
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "lint.conf",
+                                f"tmp_sweep.task_idle_seconds={idle_seconds}\n")
+        scratch_root = self.tmp / "scratch"
+        boundary = write(scratch_root / "boundary" / "data")
+        older = write(scratch_root / "older" / "data")
+        for file, changed_at in ((boundary, cutoff), (older, cutoff - 1)):
+            scratch.write_record(file.parent, scratch.until_task(self.now + DAY), 0.0)
+            os.utime(file, (changed_at, changed_at))
+
+        result = self.sweep()
+
+        self.assertEqual(result.kept[tmp_sweep.TASK_OPEN], [str(boundary.parent)])
+        self.assert_reviewed(older.parent)
+
     def test_common_task_folder_keeps_live_ownership_and_expires_through_the_sweep(self) -> None:
         with mock.patch.dict(os.environ, {copy_record.ROOT_ENV: str(self.tmp / "scratch")}):
             live = scratch.new(scratch.until_task(self.now + DAY), "build")
@@ -1666,6 +1788,44 @@ class TempFolderTests(TmpSweepCase):
         for path in [full, nix_full, deep_file, other_file, used, *kept]:
             self.assertTrue(path.exists(), path)
 
+    def test_a_memory_root_lists_idle_hand_folders_this_user_owns(self) -> None:
+        memory = self.tmp.parent / "shm"
+        idle = write(memory / "l2608d-pass10.d0cBVL" / "proof.json").parent
+        idle_file = write(memory / "notes.json")
+        recent = write(memory / "i334-solo.e6MbOV" / "out.log").parent
+        used = write(memory / "l1120-proof.Q0LoWJ" / "a").parent
+        fake_process(self.proc, 12, cwd=str(used))
+        system = [write(memory / "lttng-ust-wait-8-1000"), write(memory / "sem.queue")]
+        link = memory / "linked"
+        link.symlink_to(idle)
+        for path in (idle, idle_file, used, *system):
+            os.utime(path, (1000, 1000))
+        for path in (idle / "proof.json", used / "a"):
+            os.utime(path, (1000, 1000))
+        self.recent(recent / "out.log")
+        roots = tmp_sweep.default_roots(str(self.tmp.parent / "plain"), (), (), (), (), (), (),
+                                        memory_roots=(str(memory),))
+        self.assertEqual(roots.memory, (str(memory),))
+        result = tmp_sweep.sweep(False, roots, self.now, str(self.proc))
+        listed = sorted(entry["path"] for entry in result.deleted if Path(entry["path"]).parent == memory)
+        self.assertEqual(listed, sorted([str(idle), str(idle_file)]))
+        self.assertEqual(result.kept[tmp_sweep.IN_USE], [f"{used}: pid 12 works in it"])
+        self.assertIn(str(recent), result.kept[tmp_sweep.RECENT])
+        for path in (idle, idle_file, recent, used, link, *system):
+            self.assertTrue(os.path.lexists(path), path)
+
+    def test_only_the_live_tmp_root_adds_the_memory_root(self) -> None:
+        self.assertEqual(tmp_sweep.default_roots(str(self.tmp), (), (), (), (), (), ()).memory, ())
+        memory = self.tmp.parent / "shm"
+        memory.mkdir()
+        with mock.patch.object(tmp_sweep, "MEMORY_ROOT", str(memory)):
+            live = tmp_sweep.default_roots(tmp_sweep.TMP_ROOT, (), (), (), (), (), ())
+            absent = tmp_sweep.default_roots(tmp_sweep.TMP_ROOT, (), (), (), (), (), (),
+                                             memory_roots=(str(self.tmp.parent / "none"),))
+        self.assertEqual(live.memory, (str(memory),))
+        self.assertIn(str(memory), live.all())
+        self.assertEqual(absent.memory, ())
+
     def test_a_verify_folder_stays_only_while_the_run_that_made_it_runs(self) -> None:
         wide = self.tmp.parent / "wide"
         made = time.time() - 100
@@ -1788,32 +1948,95 @@ class OwnerTests(TmpSweepCase):
         self.assertEqual(result.kept[tmp_sweep.DIRECTOR_RUNS], [str(runs[LIVE_SESSION])])
 
     def test_a_running_sessions_folder_stays_and_only_its_large_idle_entries_go(self) -> None:
-        """The size line is three 4 KiB files: an entry at it goes, one a file under it stays."""
+        """An idle entry qualifies when its files total the size limit."""
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "lint.conf", "tmp_sweep.session_entry_min_mib=1\n")
         live = self.project / LIVE_SESSION
         large = live / "scratchpad" / "merge"
-        for name in ("a", "b", "c"):
-            _ = write(large / name)
         small = live / "scratchpad" / "template"
-        for name in ("a", "b"):
-            _ = write(small / name)
-        fresh = live / "scratchpad" / "fresh"
-        for name in ("a", "b", "c"):
-            self.recent(write(fresh / name))
+        fresh_file = live / "scratchpad" / "fresh" / "a"
+        cutoff = 1 << 20
+        for file, size in (
+            (large / "a", cutoff // 2),
+            (large / "b", cutoff // 2),
+            (small / "a", cutoff - (32 << 10)),
+            (fresh_file, cutoff),
+        ):
+            file.parent.mkdir(parents=True, exist_ok=True)
+            _ = file.write_bytes(os.urandom(size))
+            self.assertEqual(file.stat().st_blocks * 512, size, file)
+        self.recent(fresh_file)
         output = write(live / "tasks" / "b1.output")
         ended = write(self.project / ENDED_SESSION / "scratchpad" / "a").parents[1]
         other = write(self.project / "rust" / "kept")
-        with mock.patch.object(tmp_sweep, "SESSION_ENTRY_MIN_BYTES", 3 * 4096):
-            result = self.sweep()
+
+        result = self.sweep()
+
         self.assertTrue((live / "scratchpad").is_dir())
         self.assert_reviewed(large)
         self.assertTrue(small.is_dir())
-        self.assertTrue(fresh.is_dir())
+        self.assertTrue(fresh_file.is_file())
+        self.assertIn(str(fresh_file.parent), result.kept[tmp_sweep.RECENT])
         self.assertTrue(output.is_file())
         self.assert_reviewed(ended)
         self.assert_reviewed(other.parent)
         self.assertEqual(result.kept[tmp_sweep.SESSION_RUNS], [str(live)])
         self.assertEqual(sorted(result.kept[tmp_sweep.SMALL_IN_LIVE_SESSION]), [str(small), str(output)])
         self.assertIn(str(large), [entry["path"] for entry in result.deleted])
+
+    def session_parent_roots(self) -> tuple[Path, Path]:
+        """A /session parent with one named session root, and a /tmp root, both of this user."""
+        parent = self.tmp.parent / "session-parent"
+        session_root = parent / "natest" / f"claude-{os.getuid()}"
+        system_root = Path(tmp_sweep.SYSTEM_TEMP_ROOT) / f"claude-{os.getuid()}"
+        for folder in (session_root, system_root, parent / "natest" / "claude-other"):
+            folder.mkdir(parents=True)
+        _ = self.enterContext(mock.patch.object(tmp_sweep, "SESSION_ROOT", str(parent)))
+        return session_root, system_root
+
+    def test_session_scratch_roots_read_session_and_tmp_roots_of_this_user(self) -> None:
+        session_root, system_root = self.session_parent_roots()
+        self.assertEqual(sorted(tmp_sweep.session_scratch_roots()), sorted([str(system_root), str(session_root)]))
+        with mock.patch.object(os, "getuid", return_value=os.getuid() + 1):
+            self.assertEqual(tmp_sweep.session_scratch_roots(), ())
+        with mock.patch.object(tmp_sweep, "SESSION_ROOT", str(self.tmp.parent / "no-session-parent")):
+            self.assertEqual(tmp_sweep.session_scratch_roots(), (str(system_root),))
+
+    def test_a_session_root_lists_an_ended_session_and_keeps_a_live_one(self) -> None:
+        session_root, _system_root = self.session_parent_roots()
+        project = session_root / PROJECT
+        ended = write(project / ENDED_SESSION / "scratchpad" / "a").parents[1]
+        live = write(project / LIVE_SESSION / "scratchpad" / "small").parents[1]
+        self.now = time.time() + 8 * DAY
+        roots = tmp_sweep.default_roots(str(self.tmp), (str(self.delegate), str(self.unit)), None, (),
+                                        (str(self.tmp / "scratch"),), (), (str(self.tmp / "session"),))
+        plan = removal_guard.RemovalList(removal_guard.Tool.TEMPORARY)
+        result = tmp_sweep.sweep(False, roots, self.now, str(self.proc), plan=plan)
+        self.assertEqual(plan.rows[ended].fingerprint, "")
+        self.assertIn(f"kept {str(ended)!r}", self.approve(plan.publish()))
+        self.assertTrue(ended.is_dir())
+        self.assertEqual(result.kept[tmp_sweep.SESSION_RUNS], [str(live)])
+        reasons = {entry["path"]: entry["reason"] for entry in result.deleted}
+        self.assertEqual(reasons[str(ended)], f"idle and unused for 7 days; tier A; session {ENDED_SESSION}")
+
+    def test_session_rows_name_tier_b_and_clone_only_after_7_days(self) -> None:
+        live = self.project / LIVE_SESSION
+        large = live / "scratchpad" / "merge"
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "lint.conf", "tmp_sweep.session_entry_min_mib=1\n")
+        for name in ("a", "b", "c"):
+            _ = write(large / name, "x" * (350 << 10))
+        clone = live / "scratchpad" / "clone"
+        for name in ("a", "b", "c"):
+            _ = write(clone / "data" / name, "x" * (350 << 10))
+        _ = subprocess.run(["git", "init", "-q", str(clone / "repo")], check=True, capture_output=True)
+        for path in (clone, *clone.rglob("*")):
+            os.utime(path, (time.time(), time.time()), follow_symlinks=False)
+        reasons = {entry["path"]: entry["reason"] for entry in self.sweep().deleted}
+        self.assertEqual(reasons[str(large)], "idle and unused")
+        self.now = time.time() + 8 * DAY
+        reasons = {entry["path"]: entry["reason"] for entry in self.sweep().deleted}
+        self.assertEqual(reasons[str(large)], f"idle and unused for 7 days; tier B; session {LIVE_SESSION}")
+        self.assertEqual(reasons[str(clone)], f"idle and unused for 7 days; tier clone; session {LIVE_SESSION}")
+        self.assert_reviewed(clone)
 
     def test_an_unreadable_session_record_keeps_session_and_run_folders(self) -> None:
         self.now = time.time() + 8 * DAY
@@ -1863,7 +2086,7 @@ class LogTests(TmpSweepCase):
 
     def log_settings(self, sample: int, max_mib: int) -> conf.ConfigRead:
         return conf.read(write(self.state / "log-settings.conf",
-            f"# whole: 0..\ntmp_sweep_log_sample={sample}\n# whole: 1..\ntmp_sweep_log_max_mib={max_mib}\n"))
+            f"# whole: 0..\ntmp_sweep.log_sample={sample}\n# whole: 1..\ntmp_sweep.log_max_mib={max_mib}\n"))
 
     def test_log_line_keeps_each_count_and_a_sample_of_the_paths(self) -> None:
         result = tmp_sweep.Sweep()
@@ -1911,7 +2134,7 @@ class LogTests(TmpSweepCase):
         payload = write(self.tmp / "idle-file")
         with (mock.patch.object(tmp_sweep, "default_roots", return_value=self.roots()),
               mock.patch.object(tmp_sweep, "process_paths", return_value=tmp_sweep.ProcessUsesKnown([])),
-              mock.patch.object(removal_guard.RemovalList, "report", side_effect=OSError("private list failure")) as report,
+              mock.patch.object(removal_guard.RemovalList, "publish", side_effect=OSError("private list failure")) as report,
               redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
             self.assertEqual(tmp_sweep.run_if_due(False, self.now), tmp_sweep.CompletedSweepAssessment(1))
             self.assertTrue(payload.is_file())
@@ -1922,15 +2145,15 @@ class LogTests(TmpSweepCase):
         self.assertEqual(status, 0, output)
         self.assert_reviewed(payload)
 
-    def test_a_run_waits_an_hour_after_the_last(self) -> None:
+    def test_a_run_waits_the_run_interval_after_the_last(self) -> None:
         self.now = time.time() + 8 * DAY
         idle = write(self.tmp / "shots" / "1.png")
         run = tmp_sweep.run
 
         def fixture_run(dry_run: bool, now: float, *, lint_settings: conf.ConfigRead,
-                        scratch_settings: conf.ConfigRead) -> int:
+                        scratch_settings: conf.ConfigRead, notify_cleaners: bool) -> int:
             return run(dry_run, now, self.roots(), str(self.proc),
-                       lint_settings=lint_settings, scratch_settings=scratch_settings)
+                       lint_settings=lint_settings, scratch_settings=scratch_settings, notify_cleaners=notify_cleaners)
 
         with (mock.patch.object(tmp_sweep, "default_roots", return_value=self.roots()),
               mock.patch.object(tmp_sweep, "run", side_effect=fixture_run),
@@ -1938,11 +2161,108 @@ class LogTests(TmpSweepCase):
             self.assertEqual(tmp_sweep.run_if_due(False, self.now), tmp_sweep.CompletedSweepAssessment(0))
             self.assertTrue(idle.exists())
             idle = write(self.tmp / "shots" / "2.png")
-            self.assertEqual(tmp_sweep.run_if_due(False, self.now + 3500), tmp_sweep.SkippedSweepAssessment())
+            self.assertEqual(tmp_sweep.run_if_due(False, self.now + tmp_sweep.RUN_INTERVAL_SECONDS - 100),
+                             tmp_sweep.SkippedSweepAssessment())
             self.assertTrue(idle.is_file())
-            self.assertEqual(tmp_sweep.run_if_due(False, self.now + 3600), tmp_sweep.CompletedSweepAssessment(0))
+            self.assertEqual(tmp_sweep.run_if_due(False, self.now + tmp_sweep.RUN_INTERVAL_SECONDS),
+                             tmp_sweep.CompletedSweepAssessment(0))
             self.assertTrue(idle.exists())
         self.assertEqual(len(list((Path.home() / removal_guard.LIST_DIRECTORY).iterdir())), 2)
+
+    def test_the_cleaner_notice_waits_its_own_interval(self) -> None:
+        self.now = time.time() + 8 * DAY
+        notices: list[bool] = []
+
+        def fixture_run(dry_run: bool, now: float, *, lint_settings: conf.ConfigRead,
+                        scratch_settings: conf.ConfigRead, notify_cleaners: bool) -> int:
+            del dry_run, now, lint_settings, scratch_settings
+            notices.append(notify_cleaners)
+            return 0
+
+        def due(moment: float, notify: bool) -> tmp_sweep.SweepAssessment:
+            return tmp_sweep.run_if_due(False, moment, notify_cleaners=notify)
+
+        hour = tmp_sweep.RUN_INTERVAL_SECONDS
+        with mock.patch.object(tmp_sweep, "run", side_effect=fixture_run):
+            self.assertEqual(due(self.now, False), tmp_sweep.CompletedSweepAssessment(0))
+            self.assertEqual(due(self.now + 1, True), tmp_sweep.CompletedSweepAssessment(0))
+            self.assertEqual(due(self.now + 2, True), tmp_sweep.SkippedSweepAssessment())
+            self.assertEqual(due(self.now + hour + 2, True), tmp_sweep.CompletedSweepAssessment(0))
+            self.assertEqual(due(self.now + tmp_sweep.NOTICE_INTERVAL_SECONDS + 1, True),
+                             tmp_sweep.CompletedSweepAssessment(0))
+        self.assertEqual(hour, tmp_sweep.HOUR_SECONDS)
+        self.assertEqual(notices, [False, True, False, True])
+
+
+class ScratchCleanerTests(TmpSweepCase):
+    def unit_row(self, name: str, duties: tuple[staff.Duty, ...] = ()) -> staff.StaffRow:
+        unit_id = staff.StaffId(f"{name}-id")
+        return staff.StaffRow(unit_id, "unit", name, staff.STAFF_ROOT, current_session=unit_id,
+                              worktree=staff.PresentWorktree("natedev", self.tmp.parent / "worktrees" / name), duties=duties)
+
+    def notified_run(self, holders: tuple[str, ...]) -> tuple[int, list[tuple[list[str], str]]]:
+        self.now: float = self.now + 6 * DAY
+        _ = write(self.tmp / "shots" / "1.png")
+        with (mock.patch.object(tmp_sweep, "scratch_cleaners", return_value=(holders, [])),
+              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as sender,
+              redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO())):
+            status = tmp_sweep.run(False, self.now, self.roots(), str(self.proc), notify_cleaners=True)
+        calls = [(cast(list[str], call.args[0]), cast(str, call.kwargs["input"])) for call in sender.call_args_list]
+        self.listing = next(line.removeprefix("removal list: ") for line in output.getvalue().splitlines()
+                            if line.startswith("removal list: "))
+        return status, calls
+
+    listing: str = ""
+
+    def test_a_list_goes_once_to_each_holder(self) -> None:
+        status, calls = self.notified_run(("resources",))
+        self.assertEqual(status, 0)
+        self.assertEqual(len(calls), 1)
+        argv, text = calls[0]
+        self.assertEqual(argv[argv.index("--to") + 1], "resources")
+        self.assertEqual(argv[argv.index("--from") + 1], tmp_sweep.CLEANER_SENDER)
+        self.assertIn(self.listing, text)
+        self.assertIn("removal-by-hand.md", text)
+
+    def test_no_holder_fails_the_notice(self) -> None:
+        self.now = self.now + 6 * DAY
+        _ = write(self.tmp / "shots" / "1.png")
+        other = self.unit_row("builds")
+        with (mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((other,))),
+              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as sender,
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
+            status = tmp_sweep.run(False, self.now, self.roots(), str(self.proc), notify_cleaners=True)
+        self.assertEqual(status, 1)
+        sender.assert_not_called()
+        self.assertIn(f"{tmp_sweep.SCRATCH_CLEANER} holder", errors.getvalue())
+
+    def test_a_failed_notice_fails_the_run(self) -> None:
+        self.now = self.now + 6 * DAY
+        _ = write(self.tmp / "shots" / "1.png")
+        with (mock.patch.object(tmp_sweep, "scratch_cleaners", return_value=(("resources",), [])),
+              mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("send.py", 5)),
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
+            status = tmp_sweep.run(False, self.now, self.roots(), str(self.proc), notify_cleaners=True)
+        self.assertEqual(status, 1)
+        self.assertIn(f"{tmp_sweep.SCRATCH_CLEANER} notice to resources", errors.getvalue())
+
+    def test_the_holder_is_the_staff_row_with_the_duty(self) -> None:
+        holder = self.unit_row("resources", (staff.Duty.SCRATCH_FOLDER_CLEANER,))
+        other = self.unit_row("builds")
+        with mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((holder, other))):
+            self.assertEqual(tmp_sweep.scratch_cleaners(), (("resources",), []))
+        with mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((other,))):
+            holders, failed = tmp_sweep.scratch_cleaners()
+        self.assertEqual(holders, ())
+        self.assertEqual([entry["path"] for entry in failed], [f"{tmp_sweep.SCRATCH_CLEANER} holder"])
+
+    def test_two_holders_fail_the_notice(self) -> None:
+        first = self.unit_row("resources", (staff.Duty.SCRATCH_FOLDER_CLEANER,))
+        second = self.unit_row("builds", (staff.Duty.SCRATCH_FOLDER_CLEANER,))
+        with mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((first, second))):
+            holders, failed = tmp_sweep.scratch_cleaners()
+        self.assertEqual(holders, ())
+        self.assertEqual([entry["path"] for entry in failed], [f"{tmp_sweep.SCRATCH_CLEANER} holder"])
 
 
 class RunFolderTests(TmpSweepCase):

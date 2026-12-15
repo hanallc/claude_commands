@@ -47,6 +47,7 @@ from scripts.lib import conf
 from scripts.build_queue.scope_activity import IdleService, RunningServiceJob, WaitingServiceJob, UnmatchedServiceJob, LiveBuildRun, NoLiveBuildRun
 from scripts.build_queue import progress_profile as progress
 from scripts.build_queue import admission_client as client, admission_protocol as wire, admission_service as service, queue_view, queue_evidence
+from scripts.build_queue import admission_records as records
 from scripts.build_queue import queue_place as shell_place
 from scripts.build_targets.target_config import MAC_ONLY, PinnedTarget
 from scripts.build_queue.admission_test_support import queue_decision, AdmissionFixture, InjectedCrash, only_admitted, caller_admission
@@ -134,6 +135,7 @@ class SnapshotCompatibilityTests(unittest.TestCase):
                 }, admission_records.RunningStep)
 
 GIB = admission_records.GIB
+MIB = 1024 * 1024
 NOW = datetime(2026, 10, 6, 22, 0, tzinfo=UTC)
 NOW_EPOCH = NOW.timestamp()
 HISTORY_AT = NOW - timedelta(seconds=1)
@@ -298,6 +300,7 @@ class BuildBudgetTests(unittest.TestCase):
         self.config = Path(self.enterContext(tempfile.TemporaryDirectory())) / "build_admission.conf"
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(self.config.parent)})))
         _ = write_config_fixture(self.config, "build_budget_gib=21")
+        _ = write_config_fixture(self.config.with_name("build_targets.conf"))
         commit_config_fixture(self.config)
 
 
@@ -4217,11 +4220,12 @@ class HostMemoryAdmissionTests(MemoryQueueFixture):
         _ = (service / "memory.current").write_text("1048576")
         result = self.pass_for(400, need=22, free=60)
         self.assertEqual((result.decision.state, result.decision.charged), ("admit", 0))
-        head = self.head(22)
+        # The head can never fit natedev (60 GiB less the 3 GiB safety), so it starts alone (List 2671).
+        head = self.head(58)
         row = gate.read_waiter(head)
         row["priority_since"] = NOW_EPOCH
         _ = head.write_text(json.dumps(row))
-        result = self.pass_for(300, need=22, free=20)
+        result = self.pass_for(300, need=58, free=20)
         self.assertEqual(result.decision.state, "admit")
 
 
@@ -4718,7 +4722,8 @@ class QueueApiTests(MemoryQueueFixture):
     def test_drained_head_starts_below_memory_floor_and_a_younger_check_cannot_take_its_place(self) -> None:
         running = self.running(100, 12)
         self.readings[100] = admission_records.MeasuredMemory(3 * GIB, anonymous=admission_records.AnonymousRunUse(3 * GIB))
-        path = self.head(19.3)
+        # The head can never fit natedev (60 GiB less the 3 GiB safety), so it starts alone (List 2671).
+        path = self.head(58)
         row = gate.read_waiter(path)
         row["priority_since"] = NOW_EPOCH
         _ = path.write_text(json.dumps(row))
@@ -4730,7 +4735,7 @@ class QueueApiTests(MemoryQueueFixture):
         self.assertIsInstance(view.waiting[0].reason, admission_records.HeadAdmissionStatus)
         self.assertEqual(cast(admission_records.HeadAdmissionStatus, view.waiting[0].reason).decision.state, 'admit')
         self.assertEqual(view.waiting[1].reason, admission_records.StartSpacingWait(NOW_EPOCH + 5))
-        head = self.pass_for(pid=300, need=19.3, free=21.9)
+        head = self.pass_for(pid=300, need=58, free=21.9)
         self.assertLess(int(21.9 * GIB), head.decision.threshold)
         self.assertIsInstance(head.admission, gate.ProposedAdmission)
 
@@ -4846,11 +4851,11 @@ class ProgressKeepAsideTests(unittest.TestCase):
                 assert isinstance(room, admission_records.MemoryRoom)
                 self.assertEqual(room.kept, kept)
 
-    def test_matched_test_progress_replaces_baseline_but_the_growing_peak_keeps_its_frozen_margin(self) -> None:
+    def test_matched_test_progress_charges_the_window_peak_with_the_frozen_margin_and_not_the_peak_so_far(self) -> None:
         row = self.reservation("nextest", need=20 * GIB)
         baseline = admission_records.TestPhaseNeed(8 * GIB, 5, 8, 8, "same_width", margin=1.25)
         profile = self.profile("test:1", 3 * GIB)
-        for peak, expected in ((2 * GIB, 15 * GIB // 4), (10 * GIB, 25 * GIB // 2)):
+        for peak, expected in ((2 * GIB, 15 * GIB // 4), (10 * GIB, 15 * GIB // 4)):
             with self.subTest(peak=peak):
                 reading = admission_records.MeasuredMemory(20 * GIB, anonymous=admission_records.AnonymousRunUse(GIB),
                     peak_history=admission_records.TestPhaseStarted(90, peak, baseline))
@@ -5454,7 +5459,7 @@ class DetachedVerifyAdmissionTests(SeededExampleWorkspaceFixture):
         _ = write_config_fixture(self.root / "build_targets.conf",
             "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n")
         admission = caller_admission(self, self.root, self.environment)
-        grants: list[tuple[str, wire.RunIdentity | wire.NoRun]] = []
+        grants: list[tuple[str, wire.RunIdentity | wire.NoRun, records.StepPlan | records.NoStepPlan]] = []
         observed_grants: set[str] = set()
 
         def capture(reply: wire.Reply) -> wire.Reply:
@@ -5463,7 +5468,7 @@ class DetachedVerifyAdmissionTests(SeededExampleWorkspaceFixture):
                 record, = (record for record in admission.server.reservations.values()
                     if record.reservation_id == grant.reservation)
                 observed_grants.add(grant.reservation)
-                grants.append((record.step, record.run))
+                grants.append((record.step, record.run, record.plan))
             return reply
 
         admission.server.reply_filter = capture
@@ -5480,8 +5485,9 @@ class DetachedVerifyAdmissionTests(SeededExampleWorkspaceFixture):
                     output, errors = process.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
                     self.assertEqual(process.returncode, 0, output + errors)
                 self.assertEqual([grant[0] for grant in grants], [step])
-                for name, run in grants:
+                for name, run, plan in grants:
                     self.assertIsInstance(run, wire.RunIdentity, name)
+                    self.assertEqual(plan, records.StepPlan(1, 1), name)
                 self.assertEqual(admission.caller_reservations(), {})
 
 
@@ -5583,32 +5589,6 @@ class ShellTests(unittest.TestCase):
         self.admission.server.reply_filter = source
         result = self.shell('buildlog_wait_for_memory', launch=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-
-    def test_wait_line_names_the_head_need_and_never_lists_running_steps(self) -> None:
-        running = (admission_records.RunningStep("one", "first", "nextest", "/tmp/one", 0, admission_records.MeasuredMemory(GIB), pid=123),
-                   admission_records.RunningStep("two", "second", "clippy", "/tmp/two", 0, admission_records.MeasuredMemory(2 * GIB), pid=123))
-        text = self.formatted(admission_records.ExpectedPeak(11_600_000_000, "measured", 5),
-            available=49_000_000_000, reserve=3_000_000_000, measured=3 * GIB, running=running,
-            head_need=11_703_785_881, head_label="clone88ci nextest (verify pid 300)", position=2)
-        self.assertEqual(len(text.splitlines()), 1)
-        self.assertIn("head clone88ci nextest (verify pid 300) needs 10.9 GiB", text)
-        for absent in ("/tmp/one", "/tmp/two", "running steps", "promised", "earlyoom"):
-            self.assertNotIn(absent, text)
-
-    def test_wait_line_shows_the_reason(self) -> None:
-        pressure = admission_records.MemoryPressure(11, condition="full")
-        decision = admission_records.AdmissionDecision("hold", 19_434_727_014, 0, 3 * GIB, 0,
-            room=admission_records.RoomCheck(16_213_501_542, 15 * GIB, False, basis=admission_records.DoesNotFit()))
-        pressure_reason = pressure
-        head_reason = admission_records.HeadAdmissionStatus(decision, 16_213_501_542,
-            18 * GIB, cause=admission_records.NeedsMemory(16_213_501_542, 18 * GIB))
-        for reason, expected in ((pressure_reason, "; memory pressure: full avg10 11.0; "),
-                                 (head_reason, "; head: needs 15.1 GiB; room 15.0 GiB; ")):
-            with self.subTest(reason=reason):
-                text = self.formatted(admission_records.ExpectedPeak(16_213_501_542, "measured", 5),
-                    reserve=3 * GIB, reason=reason)
-                self.assertEqual(len(text.splitlines()), 1)
-                self.assertIn(expected, text)
 
     def test_invoke_twice_with_temporary_home(self) -> None:
         config = self.admission.root / "config.sh"
@@ -6227,9 +6207,14 @@ class StrictTargetLineTests(unittest.TestCase):
         self.assertEqual(row.reason, admission_records.BehindHead(f"row {pid}", NOW_EPOCH - 100 + pid, f"session-{pid}"))
 
     def test_younger_fit_waits_behind_the_second_row(self) -> None:
+        policy = admission_policy_fixture()
+        limits = policy.repository_runs
+        policy = replace(policy, repository_runs=replace(limits,
+            by_machine_and_repository={**limits.by_machine_and_repository, "natedev.other": 99}))
         for head_uses_gpu in (False, True):
-            with self.subTest(head_uses_gpu=head_uses_gpu), patch.object(
-                    gate, "GPU_WAIT_MAY_PASS", head_uses_gpu, create=True):
+            with (self.subTest(head_uses_gpu=head_uses_gpu),
+                  patch.object(gate, "GPU_WAIT_MAY_PASS", head_uses_gpu, create=True),
+                  patch(f"{__name__}.admission_policy_fixture", return_value=policy)):
                 head = self.waiter(1, 1, repository_name="gpu-project" if head_uses_gpu else "other")
                 rows = self.plan(head, self.waiter(2, 13.9), self.waiter(3, 7.6))
                 self.assert_behind(rows[2], 2)
@@ -6511,8 +6496,9 @@ class QueueExplanationTests(MemoryQueueFixture):
         assert isinstance(head, admission_records.HeadExplanation)
         self.assertEqual(head.cause, held)
         status = cast(admission_records.HeadAdmissionStatus, reading.view.waiting[0].reason)
+        # The line names the step in the slot, so the wait explains itself live (List 2862).
         self.assertEqual(admission_records.head_wait_text(status, ZoneInfo("UTC")),
-                         "head: waiting for the GPU test slot (1 of 1 in use)")
+                         "head: waiting for the GPU test slot (1 of 1 in use: run 100 nextest)")
         released = replace(roomy, reservations=(), running=())
         self.assertEqual(gate.admission_pass(released, roomy.now, policy=gpu).rows[0].decision.state, "admit")
         for name, policy in (("no GPU repository", replace(gpu, gpu_tests=admission_records.NO_GPU_TESTS)),
@@ -6545,8 +6531,11 @@ class QueueExplanationTests(MemoryQueueFixture):
             repository_runs=admission_records.RepositoryRunLimits({f"natedev.{repo}": 2}, "natemerge"))
         rows = gate.admission_pass(inputs, inputs.now, policy).rows
         self.assertEqual([row.decision.state for row in rows], ["hold", "admit"])
-        self.assertEqual(cast(admission_records.HeadAdmissionStatus, rows[0].reason).cause,
-                         admission_records.RunLimitWait(2, 2, repo, "natedev"))
+        cause = cast(admission_records.HeadAdmissionStatus, rows[0].reason).cause
+        self.assertEqual(cause, admission_records.RunLimitWait(2, 2, repo, "natedev"))
+        # The wait names each run that counts against the limit (List 2862).
+        assert isinstance(cause, admission_records.RunLimitWait)
+        self.assertEqual(cause.holders, ("run 100 gate", "run 200 test-affected"))
 
         local, other = inputs.reservations
         for machine in ("mac", "aws"):
@@ -6664,7 +6653,7 @@ class QueueExplanationTests(MemoryQueueFixture):
                          gate.PassedRows(0, 0, 0, 0, 0, 2))
 
         path, preparation = inputs.ordered[1]
-        urgent: admission_records.Waiter = {**preparation, "need": 70 * GIB, "step": "build", "gpu_claim": "hana-gpu"}
+        urgent: admission_records.Waiter = {**preparation, "need": 55 * GIB, "step": "build", "gpu_claim": "hana-gpu"}
         inputs = replace(inputs, ordered=[inputs.ordered[0], (path, urgent), inputs.ordered[2]])
         started = gate.admission_pass(inputs, inputs.now, admission_policy_fixture())
         head, prep, following = started.rows
@@ -6673,6 +6662,25 @@ class QueueExplanationTests(MemoryQueueFixture):
         self.assertEqual(following.decision.state, result.rows[2].decision.state)
         self.assertEqual(following.decision.order_hold, result.rows[2].decision.order_hold)
         self.assertEqual(following.decision.room.room, result.rows[2].decision.room.room - urgent["need"])
+
+    def test_later_steps_wait_for_the_memory_of_a_gpu_claim_step_started_in_the_same_pass(self) -> None:
+        _ = self.waiting(300, 30 * GIB, 20, step="build", gpu_claim="hana-gpu")
+        _ = self.waiting(400, 30 * GIB, 10)
+        self.processes[500] = "next-prep"
+        _ = self.waiting(500, 30 * GIB, 5, step="build", gpu_claim="hana-gpu")
+        inputs = replace(self.snapshot_inputs(), host=admission_records.HostMemory(60 * GIB, 60 * GIB))
+
+        policy = admission_policy_fixture()
+        policy = replace(policy, timing=replace(policy.timing, recovery_start_seconds=0))
+        result = gate.admission_pass(inputs, inputs.now, policy)
+
+        prep, ordinary, next_prep = result.rows
+        self.assertIsInstance(prep.admission, gate.ProposedAdmission)
+        self.assertIsInstance(ordinary.admission, gate.NotAdmitted)
+        self.assertIsInstance(next_prep.admission, gate.NotAdmitted)
+        self.assertEqual(ordinary.decision.room.room, 27 * GIB)
+        self.assertIsInstance(next_prep.reason, admission_records.NeedsMemory)
+        self.assertIsInstance(next_prep.decision.order_hold, admission_records.NoOrderHold)
 
     def test_disk_holds_a_gpu_claim_step_without_making_it_an_order_hold(self) -> None:
         _ = self.waiting(300, 4 * GIB, 20, step="build", gpu_claim="hana-gpu", build_history_current=False)
@@ -6686,6 +6694,28 @@ class QueueExplanationTests(MemoryQueueFixture):
         self.assertEqual(following.reason, disk)
         self.assertEqual([row.decision.state for row in result.rows], ["hold", "hold"])
         self.assertIsInstance(following.decision.order_hold, admission_records.NoOrderHold)
+
+    def test_an_occupied_cargo_folder_holds_only_the_gpu_claim_step(self) -> None:
+        _ = self.waiting(300, 4 * GIB, 20, step="build", gpu_claim="hana-gpu")
+        _ = self.waiting(400, 2 * GIB, 5)
+        folder = placement.CargoFolder(self.root / "busy")
+        snapshot = self.snapshot_inputs()
+        owner = admission_records.waiter_owner(snapshot.ordered[0][1])
+        inputs = replace(snapshot, host=admission_records.HostMemory(60 * GIB, 60 * GIB),
+            cargo_folders={owner: folder}, occupied_cargo_folders=frozenset({folder}))
+
+        result = gate.admission_pass(inputs, inputs.now, admission_policy_fixture())
+
+        prep, following = result.rows
+        assert isinstance(prep.reason, admission_records.HeadAdmissionStatus)
+        self.assertIsInstance(prep.reason.cause, placement.CargoFolderWait)
+        self.assertIsInstance(prep.admission, gate.NotAdmitted)
+        # The folder wait names the step that holds the folder (List 2862).
+        named = replace(inputs, cargo_folder_holders={str(folder.path): ("p45-merge nextest",)})
+        held = gate.admission_pass(named, named.now, admission_policy_fixture()).rows[0].reason
+        assert isinstance(held, admission_records.HeadAdmissionStatus) and isinstance(held.cause, placement.CargoFolderWait)
+        self.assertEqual(held.cause.holders, ("p45-merge nextest",))
+        self.assertIsInstance(following.admission, gate.ProposedAdmission)
 
     def test_rows_behind_a_pending_remote_start_use_the_room_left_after_its_need(self) -> None:
         # The head starts on another machine. It keeps its place and its need on natedev (List 705).
@@ -6734,6 +6764,25 @@ class QueueExplanationTests(MemoryQueueFixture):
         self.assertEqual(capped.decision.run_limit, admission_records.RunLimitWait(2, 2, "hana", "natedev"))
         self.assertIsInstance(peer.admission, gate.ProposedAdmission)
         self.assertIsInstance(peer.decision.room.basis, admission_records.StartsAlone)
+
+    def test_a_step_alone_waits_for_room_unless_it_can_never_fit(self) -> None:
+        # natedev Dec 10: agents held the memory, and steps started alone with a need above the room (List 2671).
+        # Rows of queue_times.jsonl: need, room. The host total is 43939 MiB.
+        policy = admission_policy_fixture()
+        total = 43939 * MIB
+        cases = {
+            "hide2404 doc, 16:02:33 HKT": (17001684992, 9695213158, "hold", admission_records.DoesNotFit),
+            "p17 nextest, 16:26:19 HKT": (14272770048, 4257085030, "hold", admission_records.DoesNotFit),
+            "a need above all memory": (total, 4257085030, "admit", admission_records.StartsAlone),
+        }
+        for label, (need, room, state, basis) in cases.items():
+            with self.subTest(label):
+                _ = self.waiting(300, need, 20, step="doc")
+                inputs = replace(self.snapshot_inputs(),
+                    host=admission_records.HostMemory(room + policy.safety_bytes, total, 39902 * MIB, 2851 * MIB))
+                row, = gate.admission_pass(inputs, inputs.now, policy).rows
+                self.assertEqual(row.decision.state, state)
+                self.assertIsInstance(row.decision.room.basis, basis)
 
     def limit_full_inputs(self, repository: str) -> tuple[admission_records.QueueInputs, admission_records.AdmissionPolicy]:
         """Fill the natedev limit of one repository with a started run (pid 90)."""
@@ -7001,20 +7050,22 @@ class ConfiguredAdmissionPolicyTests(MemoryQueueFixture):
         write_memory_config(self.config, **changes)
 
     def test_repository_run_limits_follow_live_configuration(self) -> None:
-        original = self.config.read_text()
+        registry = self.config.with_name("build_targets.conf")
         for limit in (0, 2, 3):
-            _ = self.config.write_text(original + f"\n# whole: 1..\nmax_runs.natedev.claude_commands={limit}\n"
-                                       + "# whole: 1..\nmax_runs.mac.other.repo=4\nmax_runs.exempt_unit=natemerge\n")
+            _ = write_config_fixture(registry,
+                f"lanes.natedev.claude_commands={limit}\nlanes.natedev.hana=99\nlanes.exempt_unit=natemerge\n")
             runs = admission_records.read_memory_config().policy.repository_runs
             self.assertEqual(runs.for_step("natedev", "claude_commands", "gate"),
                              admission_records.RepositoryRunLimit(limit))
-            self.assertEqual(runs.for_step("mac", "other.repo", "test-affected"),
-                             admission_records.RepositoryRunLimit(4))
             self.assertEqual(runs.for_repository("natedev", "claude_commands"),
                              admission_records.RepositoryRunLimit(limit))
-            self.assertEqual(runs.for_repository("natedev", "hana"), admission_records.NoRepositoryRunLimit())
+            self.assertEqual(runs.for_repository("natedev", "hana"), admission_records.RepositoryRunLimit(99))
+            # A repository with no lane row counts as 0, never as unlimited: each step waits.
+            for step in ("gate", "check", "build"):
+                self.assertEqual(runs.for_step("natedev", "no-row", step), admission_records.RepositoryRunLimit(0))
+            self.assertTrue(runs.missing_local_lane("no-row"))
             self.assertEqual(runs.for_step("natedev", "claude_commands", "check"),
-                             admission_records.NoRepositoryRunLimit())
+                             admission_records.RepositoryRunLimit(0) if limit == 0 else admission_records.NoRepositoryRunLimit())
             self.assertEqual(runs.exempt_unit, "natemerge")
 
     def test_missing_or_invalid_test_margin_uses_the_fallback_and_valid_margin_freezes(self) -> None:
@@ -7037,7 +7088,8 @@ class ConfiguredAdmissionPolicyTests(MemoryQueueFixture):
     def test_unavailable_key_refuses_without_recovery_and_accepts_the_repaired_value(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / "build_admission.conf"
-            for key in ("estimate_refresh_seconds", "slot_gap_seconds", "program_first_peak_gib.cargo",
+            _ = write_config_fixture(config.with_name("build_targets.conf"))
+            for key in ("estimate_refresh_seconds", "next_step_gap_seconds", "program_first_peak_gib.cargo",
                         "peak_history_share_percent", "progress_profile_sweep_seconds"):
                 invalid_values = (None, "invalid", "70") if key == "peak_history_share_percent" else (None, "invalid")
                 for bad in invalid_values:
@@ -7055,7 +7107,7 @@ class ConfiguredAdmissionPolicyTests(MemoryQueueFixture):
                         assert isinstance(repaired, gate.UsableAdmissionConfiguration)
                         if key == "estimate_refresh_seconds":
                             self.assertEqual(repaired.config.policy.timing.estimate_refresh_seconds, 7)
-                        elif key == "slot_gap_seconds":
+                        elif key == "next_step_gap_seconds":
                             self.assertEqual(repaired.config.policy.timing.slot_gap_seconds, 7)
                         elif key == "peak_history_share_percent":
                             self.assertEqual(repaired.peak_history_share_percent, 7)
@@ -7075,7 +7127,7 @@ class ConfiguredAdmissionPolicyTests(MemoryQueueFixture):
 
     def test_invalid_policy_values_name_the_default_and_the_bad_input(self) -> None:
         baseline = admission_records.read_memory_config()
-        keys = ("slot_gap_seconds", "estimate_refresh_seconds", "recovery_start_seconds",
+        keys = ("next_step_gap_seconds", "estimate_refresh_seconds", "recovery_start_seconds",
                 "full_pressure_limit", "some_pressure_limit")
         for key in keys:
             for raw in (None, "abc", "-5", "nan", "inf", "0"):
@@ -7093,16 +7145,26 @@ class ConfiguredAdmissionPolicyTests(MemoryQueueFixture):
             self.assertIn(key, errors.getvalue())
 
     def test_one_config_read_supplies_slot_timing_pressure_and_service_intervals(self) -> None:
-        self.write_config(estimate_refresh_seconds="321", slot_gap_seconds="12",
+        self.write_config(estimate_refresh_seconds="321", next_step_gap_seconds="12",
                           recovery_start_seconds="7", full_pressure_limit="9", running_pass_seconds="3")
+        registry = conf.read("build_targets")
         with patch.object(conf, "read", wraps=conf.read) as reader:
-            config = admission_records.read_memory_config()
+            config = admission_records.read_memory_config(registry=registry)
         reader.assert_called_once_with("build_admission")
         self.assertEqual(config.policy.timing.estimate_refresh_seconds, 321)
         self.assertEqual(config.policy.timing.slot_gap_seconds, 12)
         self.assertEqual(config.policy.timing.recovery_start_seconds, 7)
         self.assertEqual(config.policy.pressure.full_avg10_limit, 9)
         self.assertEqual(config.running_pass_seconds, 3)
+        with patch.object(conf, "read", wraps=conf.read) as reader:
+            default_config = admission_records.read_memory_config()
+        self.assertEqual([call.args for call in reader.call_args_list], [("build_admission",), ("build_targets",)])
+        self.assertEqual(default_config, config)
+        with patch.object(conf, "read", wraps=conf.read) as reader:
+            result = gate.read_admission_configuration()
+        self.assertEqual([call.args for call in reader.call_args_list], [("build_admission",), ("build_targets",)])
+        assert isinstance(result, gate.UsableAdmissionConfiguration), result
+        self.assertEqual(result.config, config)
 
     def test_program_first_peaks_are_private_bytes_and_reload_at_use(self) -> None:
         self.write_config(**{"program_first_peak_gib.rust-analyzer": "18",

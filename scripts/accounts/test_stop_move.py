@@ -28,6 +28,7 @@ from scripts.agents import inventory, pane_record, shutdown, stop_resume
 from scripts.agents.test_support import write_machine_config
 from scripts.herdr import herdr
 from scripts.lib import conf, machines
+from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff
@@ -136,7 +137,7 @@ class StopMoveTests(unittest.TestCase):
         return output.getvalue()
 
     def write_selections(self, selections: dict[str, object]) -> None:
-        path = role_map.groups_file()
+        path = checked_groups_file(role_map.groups_file())
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text(json.dumps(selections), encoding="utf-8")
 
@@ -621,7 +622,7 @@ class StopMoveTests(unittest.TestCase):
         _ = self.group_members("units")
         identity = NATIVE["started"]
         moves.write_latest_request(identity, moves.LatestMoveRequest(batch, "group:units"))
-        self.assertTrue(moves.record_group_admission(batch, identity, identity, TARGET))
+        self.assertTrue(moves.save_group_member_admission(batch, identity, identity, TARGET))
         clock = Mock(wraps=time, monotonic=Mock(side_effect=count(step=1_000)), sleep=Mock(return_value=None))
         with patch.object(accounts, "time", clock):
             _ = self.stop_group("units")
@@ -691,7 +692,7 @@ class StopMoveTests(unittest.TestCase):
             self.assertEqual(moves.group_member_admissions(batch), {
                 identity: moves.GroupMemberAdmission(identity, identity, TARGET),
             })
-            self.assertFalse(moves.record_group_admission(batch, identity, identity, SOURCE))
+            self.assertFalse(moves.save_group_member_admission(batch, identity, identity, SOURCE))
             raise SystemExit("Fixture batch exit.")
 
         with (patch.dict(os.environ, {"HOME": str(mac), "XDG_STATE_HOME": str(mac / "state")}),

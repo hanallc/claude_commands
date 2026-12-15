@@ -42,13 +42,15 @@ DIMENSIONS = {
         Dimension("model", "t.model"),
         Dimension("effort", "coalesce(t.effort, 'unreported')"),
         Dimension("machine", "t.machine"),
+        Dimension("family", "t.family"),
+        Dimension("job", "coalesce(t.job_id, 'none')"),
         Dimension("unit", "coalesce(u.unit, 'unknown')"),
         Dimension("activity", "t.activity"),
     )
 }
 ALL_DIMENSIONS = tuple(DIMENSIONS.values())
 # An outcome taken from a thread's turn context has no request activity of its own.
-CONTEXT_DIMENSIONS = tuple(dimension for dimension in ALL_DIMENSIONS if dimension.name != "activity")
+CONTEXT_DIMENSIONS = tuple(dimension for dimension in ALL_DIMENSIONS if dimension.name not in ("activity", "job"))
 RUN_DIMENSIONS = tuple(DIMENSIONS[name] for name in ("day", "machine", "unit"))
 
 
@@ -89,7 +91,7 @@ OUTCOMES = {
             WHERE p.kind = 'review'
         """, RUN_DIMENSIONS),
         QueryOutcome("compactions", """
-            SELECT c.at, c.machine, f.folder, coalesce(t.role, 'unassigned') AS role,
+            SELECT c.at, c.machine, c.family, f.folder, coalesce(t.role, 'unassigned') AS role,
                    t.lens, coalesce(t.lens_state, 'not_applicable') AS lens_state,
                    coalesce(t.model, 'unreported') AS model, t.effort
             FROM compactions c LEFT JOIN turns t ON t.rowid = coalesce((
@@ -103,7 +105,7 @@ OUTCOMES = {
                 = (c.machine, c.family, c.parent_id, c.agent_id)
         """, CONTEXT_DIMENSIONS),
         QueryOutcome("compaction_reread", """
-            SELECT t.at, t.machine, f.folder, t.role, t.lens, t.lens_state, t.attribution,
+            SELECT t.at, t.machine, t.family, f.folder, t.role, t.lens, t.lens_state, t.attribution,
                    t.model, t.effort,
                    CASE WHEN w.weight_entry IS NOT NULL THEN
                        t.input + t.cache_write_5m * w.write_5m + t.cache_write_1h * w.write_1h
@@ -239,6 +241,12 @@ METRICS = {
                ReportFormat.SHARE),
         Metric("context_share", "Cache reads at their weight as a share of weighted tokens",
                TurnSum("cache_read_weighted", (TurnValue.CACHE_READ_WEIGHTED,)), WEIGHTED, ReportFormat.SHARE),
+        *(Metric(f"{value.value}_tokens", description, TurnSum(value.value, (value,), show_turns=True))
+          for value, description in ((TurnValue.INPUT, "Uncached input tokens"),
+                                     (TurnValue.CACHE_WRITE_5M, "Five-minute cache write tokens"),
+                                     (TurnValue.CACHE_WRITE_1H, "One-hour cache write tokens"),
+                                     (TurnValue.CACHE_READ, "Cache read tokens"),
+                                     (TurnValue.OUTPUT, "Output tokens"))),
     )
 }
 
@@ -432,11 +440,24 @@ def weighted_sql(alias: str) -> str:
             f"+ {alias}.cache_write_1h * w.write_1h + {alias}.output * w.output END")
 
 
+def has_table(db: sqlite3.Connection, name: str) -> bool:
+    return db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)).fetchone() is not None
+
+
 def turn_relation(db: sqlite3.Connection, request: ReportRequest) -> tuple[str, tuple[str, ...]]:
     sides = metric_sides(request.metric)
     general = any(isinstance(side, TurnAggregate) for side in sides)
     outcomes = {side.outcome.name: side.outcome for side in sides if isinstance(side, OutcomeCount)}
     dimensions = list(ALL_DIMENSIONS if general else request.dimensions if any(turn_side(side) for side in sides) else ())
+    need_job = DIMENSIONS["job"] in request.dimensions
+    job_column = "NULL AS job_id"
+    job_join = ""
+    if not need_job and DIMENSIONS["job"] in dimensions:
+        dimensions.remove(DIMENSIONS["job"])
+    if need_job and has_table(db, "document_usage_turns"):
+        job_column = "j.job_id AS job_id"
+        job_join = (" LEFT JOIN document_usage_turns j ON (j.machine, j.family, j.parent_id, j.agent_id, j.turn_key) "
+                    + "= (t.machine, t.family, t.parent_id, t.agent_id, t.turn_key)")
     for name in ("role", "lens", "model"):
         if DIMENSIONS[name] not in dimensions:
             dimensions.append(DIMENSIONS[name])
@@ -463,11 +484,13 @@ def turn_relation(db: sqlite3.Connection, request: ReportRequest) -> tuple[str, 
         raw_columns.append("t.effort")
     if DIMENSIONS["day"] in dimensions:
         raw_columns.append(day_sql("t", offsets) + " AS day")
+    if need_job:
+        raw_columns.append(job_column)
     raw_columns.append(weight_sql.active_entry + " AS weight_entry")
-    group_names = [column.split(" AS ")[-1] if " AS " in column else column[2:] for column in raw_columns]
+    group_names = [column.split(" AS ")[-1] if " AS " in column else column for column in raw_columns]
     # This is the only full turn scan for additive reports. Lookup joins see its groups.
     grouped = [*raw_columns, "count(*) AS turns", *(f"total(t.{column}) AS {column}" for column in TOKEN_CLASSES)]
-    ctes.append(f"turn_grain AS MATERIALIZED (SELECT {', '.join(grouped)} FROM turns t "
+    ctes.append(f"turn_grain AS MATERIALIZED (SELECT {', '.join(grouped)} FROM turns t{job_join} "
                 + f"WHERE {predicate}{exact} GROUP BY {', '.join(group_names)})")
     lookup_joins = (" LEFT JOIN agent_edits e ON (e.machine, e.family, e.parent_id, e.agent_id) "
                     + "= (t.machine, t.family, t.parent_id, t.agent_id)")
@@ -477,7 +500,7 @@ def turn_relation(db: sqlite3.Connection, request: ReportRequest) -> tuple[str, 
                         + "LEFT JOIN folder_units u ON u.folder IS f.folder")
     normalized = [f"{dimension.expression} AS {dimension.name}" for dimension in dimensions]
     normalized.extend("t." + column for column in AGENT_COLUMNS
-                      if column != "machine" or DIMENSIONS["machine"] not in dimensions)
+                      if column not in DIMENSIONS or DIMENSIONS[column] not in dimensions)
     if DIMENSIONS["activity"] not in dimensions:
         normalized.append("t.activity")
     normalized.extend(["t.attribution", "t.weight_entry", "t.before_first_edit",
@@ -504,8 +527,10 @@ def turn_relation(db: sqlite3.Connection, request: ReportRequest) -> tuple[str, 
                       "t.role", "t.lens", "t.lens_state", "t.effort", "t.before_first_edit", "t.activity",
                       *(f"CAST(t.{column} AS REAL) AS {column}" for column in TOKEN_CLASSES),
                       weight_sql.active_entry + " AS weight_entry", day_sql("t", offsets) + " AS day"]
+        if need_job:
+            individual.append(job_column)
         predicate, bounds = request.window.predicate("t.at")
-        ctes.append(f"individual_counts AS NOT MATERIALIZED (SELECT {', '.join(individual)} FROM turns t "
+        ctes.append(f"individual_counts AS NOT MATERIALIZED (SELECT {', '.join(individual)} FROM turns t{job_join} "
                     + f"WHERE {predicate}{exact})")
         parameters = (*parameters, *bounds)
         ctes.append(f"turn_relation AS MATERIALIZED (SELECT {', '.join(normalized)}, t.at, 1 AS turns, "
@@ -811,6 +836,29 @@ def sources(db: sqlite3.Connection, zone: ZoneInfo) -> list[str]:
     return lines
 
 
+def unmeasured_job_intervals(db: sqlite3.Connection, request: ReportRequest) -> list[str]:
+    if not has_table(db, "document_usage_jobs"):
+        return []
+    since, until = request.window.since, request.window.until
+    filters = ["capture = 'unmeasured'"]
+    bounds: list[str] = []
+    if isinstance(since, TimeBound):
+        filters.append("unmeasured_until >= ?")
+        bounds.append(since.at.isoformat())
+    if isinstance(until, TimeBound):
+        filters.append("unmeasured_since < ?")
+        bounds.append(until.at.isoformat())
+    rows = cast(Iterable[sqlite3.Row], db.execute(
+        "SELECT job_id, host, role, family, unmeasured_since, unmeasured_until FROM document_usage_jobs WHERE "
+        + " AND ".join(filters) + " ORDER BY host, job_id", bounds))
+    entries = [[*(cast(tuple[str, str, str, str], tuple(row)[:4])),
+                source_time(cast(object, row[4]), request.zone), source_time(cast(object, row[5]), request.zone)]
+               for row in rows]
+    if not entries:
+        return []
+    return ["Unmeasured job intervals", "", *markdown_table(("job", "machine", "role", "family", "since", "until"), entries), ""]
+
+
 def render_report(db: sqlite3.Connection, request: ReportRequest) -> str:
     def bound_text(bound: Bound) -> str:
         return bound.at.astimezone(request.zone).isoformat() if isinstance(bound, TimeBound) else "unbounded"
@@ -830,6 +878,7 @@ def render_report(db: sqlite3.Connection, request: ReportRequest) -> str:
                        else aggregate_groups(request, request.metric.denominator, data["denominator"]))
         lines.extend([*metric_table(request, join_groups(request, numerator, denominator)), "",
                       *coverage(request, data), ""])
+    lines.extend(unmeasured_job_intervals(db, request))
     lines.extend(sources(db, request.zone))
     return "\n".join(lines).rstrip() + "\n"
 

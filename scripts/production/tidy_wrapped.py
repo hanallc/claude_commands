@@ -195,12 +195,14 @@ class ReviewRecordMove:
             raise hint.error
         original = self.source
         browser_token_digest = ""
+        draft_delivery_replay = review_submissions.DraftDeliveryReplay.LEGACY_RECEIPT
         if isinstance(hint, review_submissions.NativeSubmissionDestination):
             if (hint.address != address or hint.id != self.identity
                     or hint.payload_hash != self.submission.request_digest):
                 raise TidyRefused(f"{self.identity}: the Review receipt disagrees with {self.source}")
             original = hint.original_path
             browser_token_digest = hint.browser_token_digest
+            draft_delivery_replay = hint.draft_delivery_replay
         elif (isinstance(hint, review_submissions.PendingFiling)
               and hint.payload_hash != self.submission.request_digest):
             raise TidyRefused(f"{self.identity}: the pending Review request disagrees with {self.source}")
@@ -208,7 +210,7 @@ class ReviewRecordMove:
             self.identity, self.kind, recipient, request_id, self.submission.request_digest,
             self.target, original, self.owner, self.source, self.source_owner,
             review_submissions.MoveContentDigests(self.source_digest, sha256(self.note.content).hexdigest()),
-            browser_token_digest=browser_token_digest,
+            browser_token_digest=browser_token_digest, draft_delivery_replay=draft_delivery_replay,
             has_capture_intent=isinstance(self.submission.capture_intent, new_item_dialog.DeferredCaptureIntent))
 
     def apply(self, numbers: record_store.LockedRecordNumbers, later: Path, journal: Path,

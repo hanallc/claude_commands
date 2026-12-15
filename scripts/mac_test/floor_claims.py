@@ -8,7 +8,7 @@ except FileNotFoundError:
     pass
 
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import AbstractContextManager, suppress
+from contextlib import AbstractContextManager, ExitStack, suppress
 from dataclasses import dataclass, field
 import hashlib
 from importlib import import_module
@@ -18,6 +18,7 @@ from pathlib import Path
 import select
 import shlex
 import signal
+import stat
 import subprocess
 import time
 from typing import Protocol, cast
@@ -152,9 +153,82 @@ class ClaimSnapshot:
     mirrors: tuple[HeldMirror, ...] = ()
     repository_holders: Mapping[str, RepositoryClaimHolder] = field(default_factory=dict[str, RepositoryClaimHolder])
 
+    def holds_checked_mirror(self, path: Path, current: Path, record: dict[str, object], *,
+                             exemption: MirrorIdentity) -> bool:
+        """Check a mirror with the record from its held directory."""
+        repo = record.get("repo")
+        if "*" in self.repositories or not isinstance(repo, str) or repo in self.repositories:
+            return True
+        for held in self.mirrors:
+            if held.identity == exemption or held.identity.host != exemption.host:
+                continue
+            remote = mirror_local_path(held.identity.path)
+            try:
+                if path.is_relative_to(remote) or current.is_relative_to(remote.resolve()):
+                    return True
+            except (OSError, RuntimeError):
+                return True
+        return False
+
     def holds(self, target: str, mirror: Path, *,
               exemption: MirrorIdentity | NoMirrorExemption = NO_MIRROR_EXEMPTION) -> bool:
         return not isinstance(self.matching_claim(target, mirror, exemption=exemption), NoMatchingClaim)
+
+    def matching_repository_claim(self, directory: int, layout: int | Path
+                                  ) -> RepositoryClaimHolder | UnknownClaimHolder | NoMatchingClaim:
+        """Check records and layout entries through directory descriptors."""
+        if "*" in self.repositories:
+            return UnknownClaimHolder()
+        flags = os.O_RDONLY | os.O_DIRECTORY
+        try:
+            with ExitStack() as opened:
+                current = directory
+                ancestors: set[tuple[int, int]] = set()
+                while True:
+                    info = os.fstat(current)
+                    identity = (info.st_dev, info.st_ino)
+                    if identity in ancestors:
+                        break
+                    ancestors.add(identity)
+                    try:
+                        record = os.open(MIRROR_RECORD, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=current)
+                    except FileNotFoundError:
+                        current = os.open("..", flags | os.O_NOFOLLOW, dir_fd=current)
+                        _ = opened.callback(os.close, current)
+                        continue
+                    with os.fdopen(record, encoding="utf-8") as source:
+                        if not stat.S_ISREG(os.fstat(record).st_mode):
+                            return UnknownClaimHolder()
+                        fields = cast(object, json.load(source))
+                    if not isinstance(fields, dict):
+                        return UnknownClaimHolder()
+                    name = cast(dict[str, object], fields).get("repo")
+                    if not isinstance(name, str):
+                        return UnknownClaimHolder()
+                    if name in self.repositories:
+                        return self.repository_holders.get(name, UnknownClaimHolder())
+                    return NoMatchingClaim()
+
+                if not self.repositories:
+                    return NoMatchingClaim()
+                if isinstance(layout, Path):
+                    try:
+                        layout = os.open(layout, flags)
+                    except FileNotFoundError:
+                        return NoMatchingClaim()
+                    _ = opened.callback(os.close, layout)
+                for name in self.repositories:
+                    try:
+                        claimed = os.stat(name, dir_fd=layout, follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    if stat.S_ISLNK(claimed.st_mode):
+                        return UnknownClaimHolder()
+                    if stat.S_ISDIR(claimed.st_mode) and (claimed.st_dev, claimed.st_ino) in ancestors:
+                        return self.repository_holders.get(name, UnknownClaimHolder())
+        except (OSError, ValueError):
+            return UnknownClaimHolder()
+        return NoMatchingClaim()
 
     def matching_claim(self, target: str, mirror: Path, *,
                        exemption: MirrorIdentity | NoMirrorExemption = NO_MIRROR_EXEMPTION
@@ -171,49 +245,42 @@ class ClaimSnapshot:
                 remote = mirror_local_path(held.identity.path)
                 if path.is_relative_to(remote.resolve()):
                     return held if held.session.strip() else UnknownClaimHolder()
-            for parent in (path, *path.parents):
-                record = parent / MIRROR_RECORD
-                if record.exists():
-                    try:
-                        fields = read_mirror_record(record)
-                        name = fields.get("repo")
-                        if name in self.repositories:
-                            return self.repository_holders.get(str(name), UnknownClaimHolder())
-                        return NoMatchingClaim()
-                    except (OSError, ValueError):
-                        return UnknownClaimHolder()
-            for name in self.repositories:
-                try:
-                    claimed = (mirror / name).resolve(strict=True)
-                except FileNotFoundError:
-                    continue
-                if path.is_relative_to(claimed):
-                    return self.repository_holders.get(name, UnknownClaimHolder())
-            return NoMatchingClaim()
+            directory = path if path.is_dir() else path.parent
+            descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                return self.matching_repository_claim(descriptor, mirror)
+            finally:
+                os.close(descriptor)
         except (OSError, RuntimeError):
             return UnknownClaimHolder()
 
 
-def read_claims(timeout: float) -> ClaimSnapshot:
-    """Read both claim sources within one timeout or the enclosing operation deadline."""
+def read_claims(timeout: float, *, mirror_host: str = "", local_only: bool = False) -> ClaimSnapshot:
+    """Read each required claim source before the deadline.
+
+    With local_only, read only this machine's claims: a Mac sweep runs while natedev is offline (L2828 part 6).
+    """
     from scripts.agents import worker_lifecycle
+    from scripts.buildlog.store import host_name
 
     deadline = worker_lifecycle.effective_deadline(time.monotonic() + timeout)
     names: set[str] = set()
     mirrors: list[HeldMirror] = []
     holders: dict[str, RepositoryClaimHolder] = {}
-    remote_source = Path(__file__).read_text().replace(
-        "from __future__ import annotations",
-        "from __future__ import annotations\n"
-        + "__file__ = __import__('os').path.expanduser('~/.claude/scripts/mac_test/floor_claims.py')",
-        1,
-    )
-    commands = (
-        [str(Path(__file__).resolve().parents[1] / "lib/py"), str(Path(__file__).resolve()), "--serve"],
-        ["ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={max(1, int(timeout))}",
-         "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=1", "natedev",
-         "~/.claude/scripts/lib/py -c " + shlex.quote(remote_source)],
-    )
+    script = Path(__file__).resolve()
+    commands = [[str(script.parents[1] / "lib/py"), str(script), "--serve"]]
+    claim_host = "natedev"
+    if not local_only and (host_name() != claim_host or mirror_host not in ("localhost", claim_host)):
+        remote_source = script.read_text().replace(
+            "from __future__ import annotations",
+            "from __future__ import annotations\n"
+            + "__file__ = __import__('os').path.expanduser('~/.claude/scripts/mac_test/floor_claims.py')",
+            1,
+        )
+        commands.append(
+            ["ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={max(1, int(timeout))}",
+             "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=1", claim_host,
+             "~/.claude/scripts/lib/py -c " + shlex.quote(remote_source)])
     try:
         for command in commands:
             value = claim_reader_reply(command, deadline)

@@ -3,11 +3,11 @@ from __future__ import annotations
 
 import unittest
 from typing import cast
-from scripts.direct.verify_token_wait_test_support import VerifyTokenWaitFixture
+from scripts.direct.verify_token_ownership_test_support import VerifyTokenOwnershipFixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
-class VerifyTokenQueueTests(VerifyTokenWaitFixture):
+class VerifyTokenQueueTests(VerifyTokenOwnershipFixture):
     def test_a_newer_call_supersedes_an_older_call_still_waiting_for_the_token(self) -> None:
         board = self.root / "board"
         shared = {**self.environment, "UNIT_RUN_DIR": str(board)}
@@ -15,7 +15,7 @@ class VerifyTokenQueueTests(VerifyTokenWaitFixture):
         try:
             self.wait_for_running(self.root / "running", holder)
             older = self.start_check({**shared, "UNIT_TEAM_ROLE": "impl"})
-            self.wait_for_waiter(board, older)
+            self.wait_for_running(self.root / "second-acquiring", older)
             newer = self.start_check({**shared, "UNIT_TEAM_ROLE": "impl"})
             older_output, older_errors = older.communicate(timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual(older.returncode, 76, older_output + older_errors)

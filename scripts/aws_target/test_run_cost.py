@@ -1,9 +1,11 @@
 """Test the gate cost estimate and the price of saved time."""
 
 from dataclasses import replace
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 import json
+import sqlite3
 from typing import override
 from unittest.mock import patch
 
@@ -45,7 +47,7 @@ class SettledSpotHoursTests(ledger_test_support.CostFixture):
         _ = (folder / (bill.day + '.json')).write_text(json.dumps(document))
 
     def check(self, end: datetime) -> run_cost.HoursCheck:
-        scope = run_cost.SpotHoursScope((self.size,), {})
+        scope = run_cost.SpotHoursScope((self.size,))
         checks = run_cost.day_hours_checks(ledger.CostLedger(self.state), self.day, end, self.region,
                                           'm7a.4xlarge', scope, Decimal('0.15'),
                                           settlement=aws_config.read_settings(self.settings))
@@ -76,6 +78,83 @@ class SettledSpotHoursTests(ledger_test_support.CostFixture):
         settings = aws_config.read_settings(self.settings)
         self.assertEqual(ledger.CostLedger(self.state).read_complete_day_amounts(settings, int(end.timestamp())), ())
 
+    def test_running_interval_uses_termination_observation_across_midnight(self) -> None:
+        split = int(self.midnight.timestamp())
+        book = ledger.CostLedger(self.state)
+        with book.transaction() as evidence:
+            evidence.gate_reservations = [
+                ledger.GateReservation('gate', split - 3600, split + 3600, Decimal(1), Decimal(0),
+                    ledger.GateTerminated(split - 60, 'i-fixture'), instance_type=self.size, region=self.region,
+                    running_started_at=split - 900, termination_observed_at=split + 900),
+                ledger.GateReservation('absent', split - 3600, split, Decimal(1), Decimal(0),
+                    ledger.GateAbsent(split), instance_type=self.size, region=self.region),
+            ]
+        hours = run_cost.box_hours(book, self.day, self.midnight + timedelta(days=1), self.region, 'm7a.4xlarge')
+        self.assertEqual(hours, {
+            (self.size, self.region, self.day.date().isoformat()): Decimal('0.25'),
+            (self.size, self.region, self.midnight.date().isoformat()): Decimal('0.25'),
+        })
+        book.record_inventory(ledger.ResourceInventory(split - 86400, (), 'fixture', builder_removed=True))
+        directory = self.root / 'compact'
+        book.stage_gate_start(directory, self.settings, split + 3600)
+        compact = ledger.CostLedger(directory)
+        expected = {(self.size, self.region, self.midnight.date().isoformat()): Decimal('0.25')}
+        end = self.midnight + timedelta(days=1)
+        self.assertEqual(run_cost.box_hours(compact, self.midnight, end, self.region, 'm7a.4xlarge'), expected)
+        # The report still supports a compact ledger created before the hours index.
+        with closing(sqlite3.connect(directory / ledger.GATE_BOOKING_HISTORY_NAME)) as db, db:
+            db.execute('DROP INDEX booking_box_hours_end').close()
+        self.assertEqual(run_cost.box_hours(compact, self.midnight, end, self.region, 'm7a.4xlarge'), expected)
+
+    def test_first_hour_exemption_requires_an_aws_spot_stop(self) -> None:
+        start = int(self.midnight.timestamp()) - 1800
+        cases = (
+            ('Server.SpotInstanceTermination', 3599, False),
+            ('Server.SpotInstanceShutdown', 3599, False),
+            ('Server.SpotInstanceTermination', 3600, True),
+            ('Server.SpotInstanceTermination', 3601, True),
+            ('Client.UserInitiatedShutdown', 3599, True),
+            ('', 3599, True),
+        )
+        for reason, seconds, billable in cases:
+            with self.subTest(reason=reason, seconds=seconds):
+                end = start + seconds
+                reservation = ledger.GateReservation(
+                    'gate', start - 60, end, Decimal(1), Decimal(0), ledger.GateTerminated(end, 'i-fixture'),
+                    running_started_at=start).with_runtime_observation(
+                        ledger.GateRuntimeObservation(end, 'terminated', reason))
+                self.assertEqual(run_cost.counted_gate_running_interval(reservation), (start, end) if billable else None)
+
+    def test_saved_spot_stop_without_an_interruption_time_uses_the_termination_time(self) -> None:
+        start = int(self.day.timestamp())
+        end = start + 3599
+        book = ledger.CostLedger(self.state)
+        with book.transaction() as evidence:
+            prior, = evidence.gate_reservations
+            evidence.gate_reservations = [replace(
+                prior, state=ledger.GateTerminated(end, 'i-fixture'), running_started_at=start,
+                termination_observed_at=end, termination_reason_code='Server.SpotInstanceTermination')]
+
+        saved, = book.read_snapshot().gate_reservations
+        self.assertIsNone(saved.spot_interruption_observed_at)
+        self.assertIsNone(run_cost.counted_gate_running_interval(saved))
+
+    def test_controller_stop_counts_time_after_an_earlier_spot_stop_observation(self) -> None:
+        start = int(self.day.timestamp())
+        interrupted = start + 1800
+        end = start + 3599
+        reservation = ledger.GateReservation(
+            'gate', start - 60, end, Decimal(1), Decimal(0), ledger.GateTerminated(end, 'i-fixture'),
+            running_started_at=start)
+        reservation = reservation.with_runtime_observation(
+            ledger.GateRuntimeObservation(interrupted, 'shutting-down', 'Server.SpotInstanceTermination'))
+        reservation = reservation.with_runtime_observation(
+            ledger.GateRuntimeObservation(end, 'terminated', 'Client.UserInitiatedShutdown'))
+
+        self.assertEqual(reservation.spot_interruption_observed_at, interrupted)
+        self.assertEqual(reservation.termination_reason_code, 'Client.UserInitiatedShutdown')
+        self.assertEqual(run_cost.counted_gate_running_interval(reservation), (start, end))
+
 
 class GateRunPricingTests(ledger_test_support.CostFixture):
     def test_ranked_cost_includes_transfer_and_wait(self) -> None:
@@ -100,7 +179,7 @@ class GateRunPricingTests(ledger_test_support.CostFixture):
     def test_a_type_with_no_box_time_gets_a_default_that_scales_with_its_vcpus(self) -> None:
         config = self.root / 'cloud_gate.conf'
         ledger_test_support.override_fixture_settings(config,
-            'instance_types.default=c7a.4xlarge c7a.8xlarge\nlifetime_minutes=20\ngate_wait_usd_per_minute=0\n')
+            'machines=c7a.4xlarge cpu 16, c7a.8xlarge cpu 32\nlifetime_minutes=20\ngate_wait_usd_per_minute=0\n')
         evidence = run_cost.RunEvidence({}, {}, {}, {}, {}, Decimal(0))
         home = 'us-east-2'
         pricing = run_cost.GateRunPricing.from_config(conf.read(config), evidence, home, ('gate',))
@@ -198,6 +277,89 @@ class GateRunPricingTests(ledger_test_support.CostFixture):
         self.assertEqual(eligible.expired_types, frozenset())
         self.assertEqual(eligible.slow_box_seconds, {(small.instance_type, region): Decimal(1225)})
 
+    def capacity_event(self, at: int, *, result: str = 'refused',
+                       size: str = 'c7a.4xlarge', zone: str = 'us-east-2a', attempt: str = '') -> None:
+        row = {'time': at, 'attempt': attempt or f'capacity-{at}-{size}-{zone}', 'mode': 'gate', 'result': result,
+               'region': 'us-east-2', 'instance_type': size, 'availability_zone': zone,
+               'error_code': 'InsufficientInstanceCapacity' if result == 'refused' else ''}
+        with ledger.CostLedger(self.state).launch_history_path.open('a') as stream:
+            _ = stream.write(json.dumps(row) + '\n')
+
+    def paused_pairs(self, now: int) -> set[ledger.GateCapacityPair]:
+        values = conf.read(self.root / 'cloud_gate.conf')
+        return set(run_cost.read_placement_run_history(
+            self.state, now, values, conf.read(self.settings), 'us-east-2').capacity_pauses)
+
+    def test_capacity_pause_stays_at_the_limit_until_a_launch(self) -> None:
+        self.configure_gate('capacity_pause.initial_seconds=30\ncapacity_pause.maximum_seconds=1800\n')
+        at = 100
+        pair = ('us-east-2', 'c7a.4xlarge', 'us-east-2a')
+        for refusal, seconds in enumerate((30, 60, 120, 240, 480, 960, *(1800,) * 8), start=1):
+            with self.subTest(refusal=refusal):
+                self.capacity_event(at)
+                self.assertEqual(self.paused_pairs(at + seconds - 1), {pair})
+                self.assertEqual(self.paused_pairs(at + seconds), set())
+                at += seconds + 1
+        self.capacity_event(at, result='launched')
+        self.capacity_event(at + 1)
+        self.assertEqual(self.paused_pairs(at + 30), {pair})
+        self.assertEqual(self.paused_pairs(at + 31), set())
+
+    def test_capacity_launch_resets_only_its_zone_and_type(self) -> None:
+        self.configure_gate('capacity_pause.initial_seconds=60\ncapacity_pause.maximum_seconds=1800\n')
+        pair = ('us-east-2', 'c7a.4xlarge', 'us-east-2a')
+        other_type = ('us-east-2', 'c7a.8xlarge', 'us-east-2a')
+        other_zone = ('us-east-2', 'c7a.4xlarge', 'us-east-2b')
+        self.capacity_event(100)
+        self.capacity_event(110)
+        self.capacity_event(110, size='c7a.8xlarge')
+        self.capacity_event(110, zone='us-east-2b')
+        self.assertEqual(self.paused_pairs(110), {pair, other_type, other_zone})
+        self.capacity_event(115, result='launched')
+        self.assertEqual(self.paused_pairs(115), {other_type, other_zone})
+        self.capacity_event(130)
+        self.assertEqual(self.paused_pairs(189), {pair})
+        self.assertEqual(self.paused_pairs(190), set())
+
+    def test_capacity_pause_uses_older_refusals_when_the_cap_increases(self) -> None:
+        self.configure_gate('capacity_pause.initial_seconds=1\ncapacity_pause.maximum_seconds=4\n')
+        pair = ('us-east-2', 'c7a.4xlarge', 'us-east-2a')
+        for at in range(100, 110):
+            self.capacity_event(at)
+        self.assertEqual(self.paused_pairs(113), set())
+
+        self.configure_gate('capacity_pause.initial_seconds=1\ncapacity_pause.maximum_seconds=512\n')
+        self.assertEqual(self.paused_pairs(620), {pair})
+        self.assertEqual(self.paused_pairs(621), set())
+
+    def test_capacity_events_use_time_order_when_a_launch_row_arrives_late(self) -> None:
+        self.configure_gate('capacity_pause.initial_seconds=60\ncapacity_pause.maximum_seconds=1800\n')
+        self.capacity_event(100)
+        self.capacity_event(200)
+        self.capacity_event(150, result='launched')
+        self.assertEqual(self.paused_pairs(259), {('us-east-2', 'c7a.4xlarge', 'us-east-2a')})
+        self.assertEqual(self.paused_pairs(260), set())
+
+    def test_capacity_pause_counts_old_refusals_until_a_launch(self) -> None:
+        self.configure_gate('capacity_pause.initial_seconds=60\ncapacity_pause.maximum_seconds=1800\n')
+        pair = ('us-east-2', 'c7a.4xlarge', 'us-east-2a')
+        self.capacity_event(99)
+        self.capacity_event(100)
+        self.capacity_event(9100)
+        self.assertEqual(self.paused_pairs(9339), {pair})
+        self.assertEqual(self.paused_pairs(9340), set())
+
+    def test_duplicate_launch_rows_do_not_clear_later_refusals(self) -> None:
+        self.configure_gate('capacity_pause.initial_seconds=60\ncapacity_pause.maximum_seconds=1800\n')
+        self.capacity_event(100, result='launched', attempt='recovered')
+        self.capacity_event(110)
+        self.capacity_event(120)
+        pair = ('us-east-2', 'c7a.4xlarge', 'us-east-2a')
+        self.assertEqual(self.paused_pairs(120), {pair})
+        self.capacity_event(130, result='launched', attempt='recovered')
+        self.assertEqual(self.paused_pairs(239), {pair})
+        self.assertEqual(self.paused_pairs(240), set())
+
     def test_placement_history_reuses_decoded_rows_and_pairs_a_late_launch(self) -> None:
         self.configure_gate('max_gate_minutes=20\n')
         values, policy = conf.read(self.root / 'cloud_gate.conf'), conf.read(self.settings)
@@ -209,7 +371,9 @@ class GateRunPricingTests(ledger_test_support.CostFixture):
         launch = {**expiry, 'time': start - 55, 'result': 'launched', 'region': region}
         path = ledger.CostLedger(self.state).launch_history_path
         _ = path.write_text(json.dumps(expiry) + '\n')
-        with patch.object(json, 'loads', wraps=json.loads) as decode:
+        # Count journal line decodes. The index rows are read again for each window.
+        journal_row = ledger._journal_row  # pyright: ignore[reportPrivateUsage]
+        with patch.object(ledger, '_journal_row', wraps=journal_row) as decode:
             unmatched = run_cost.read_placement_run_history(self.state, now, values, policy, home)
             self.assertEqual(decode.call_count, 1)
             self.assertIn((size, home, mode), unmatched.run_history.evidence.latest_expiries)

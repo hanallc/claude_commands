@@ -262,14 +262,15 @@ class RemoveRunScratchTests(unittest.TestCase):
 
     def test_a_worktree_the_source_cannot_remove_is_deleted_and_the_source_pruned(self) -> None:
         source, _, gate = self.worktree_run()
-        real = remove_run_scratch.git
-        def refuse_remove(common: Path, *arguments: str) -> bool:
-            return False if arguments[0] == "remove" else real(common, *arguments)
-
-        with mock.patch.object(remove_run_scratch, "git", side_effect=refuse_remove) as git:
+        _ = subprocess.run(["git", "-C", str(source), "worktree", "lock", str(gate)],
+                           check=True, capture_output=True)
+        refused = subprocess.run(["git", "-C", str(source), "worktree", "remove", "--force", str(gate)],
+                                 check=False, capture_output=True, text=True)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("locked", refused.stderr)
+        with mock.patch.object(remove_run_scratch, "git", side_effect=AssertionError("pathname Git removal")):
             scratch.remove_marked(gate, source_deletion=scratch.SourceDeletion.RUN)
 
-        self.assertEqual([call.args[1] for call in git.call_args_list], ["remove", "prune"])
         self.assertFalse(gate.exists())
         self.assertEqual(self.worktrees(source), [str(source)])
 

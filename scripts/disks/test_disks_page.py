@@ -1202,9 +1202,14 @@ with file_lock.exclusive(folder / disks_page.COORD_FILE):
         """)
         javascript = fake + record_table.EMPTY_RESULT_SCRIPT + functions + script + "\nPromise.resolve(result).then(value => process.stdout.write(JSON.stringify(value)));\n"
         executable = shutil.which("node") or str(next(Path("/nix/store").glob("*nodejs*/bin/node")))
-        completed = subprocess.run([executable, "-e", javascript], input=json.dumps({"tree": TREE, "settings": SETTINGS, "keep": KEEP, "storage": storage,
-                                                                                **(extra or {})}),
-                                   text=True, capture_output=True, timeout=test_hang_guard.TEST_HANG_GUARD_SECS, check=False)
+        with tempfile.TemporaryDirectory() as directory:
+            node_script = Path(directory) / "drive.cjs"
+            _ = node_script.write_text(javascript, encoding="utf-8")
+            completed = subprocess.run(
+                [executable, str(node_script)],
+                input=json.dumps({"tree": TREE, "settings": SETTINGS, "keep": KEEP, "storage": storage, **(extra or {})}),
+                text=True, capture_output=True, timeout=test_hang_guard.TEST_HANG_GUARD_SECS, check=False,
+            )
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
         return cast(object, json.loads(completed.stdout))
 

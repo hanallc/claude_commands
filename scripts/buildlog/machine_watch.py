@@ -1,8 +1,8 @@
 """One watch for every build machine: one notice when a machine runs no work for too long.
 
-A machine that is not off on purpose sends one notice when, for longer than its notice time, it is unusable or
-steps wait for it and it runs none. Nate gets a phone push only when a natedev, Mac or mac-linux machine does not
-answer: only he can repair that. Every other notice is a session message to bob and the builds showrunner.
+A machine with enabled.<machine> on sends a notice when it runs no work past the notice time.
+Nate gets a phone push when a machine fails in a way that requires his action.
+Other outage notices go to the machine-outage-alerts duty holder.
 `buildlog sample` runs `watch_once` each minute on natedev.
 """
 
@@ -13,6 +13,7 @@ except FileNotFoundError:
     pass
 
 import fcntl
+import json
 import math
 import os
 import re
@@ -22,7 +23,7 @@ import time
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, TypedDict, cast
+from typing import TYPE_CHECKING, NotRequired, TypedDict, cast
 
 from scripts.alerts import switch
 from scripts.buildlog import mac_idle, mac_idle_alert, store
@@ -30,8 +31,7 @@ from scripts.lib import conf
 from scripts.lib.display_text import display_field
 
 if TYPE_CHECKING:
-    from scripts.aws_target.aws_page import LaunchesRefused, LaunchesWorking, NoLaunchEvidence
-    from scripts.build_queue.placement import CandidateEligibility
+    from scripts.aws_target.launch_evidence import LaunchesRefused, LaunchesWorking, NoLaunchEvidence
     from scripts.build_targets.execution_transport import ExecutionTransport
     from scripts.build_targets.target_config import RegisteredTarget, ScalerTarget, Target
     from scripts.direct.step_record import StepRecord
@@ -40,8 +40,6 @@ if TYPE_CHECKING:
 SCRIPTS = Path(__file__).resolve().parents[1]
 SENDER = "Machine watch"
 UNREACHABLE_TEXT = "machine_watch.unreachable"
-SESSION_RECEIVERS = ("bob", "builds")
-"""Bob and the builds showrunner repair a machine that takes no work. The receivers are code, not configuration."""
 
 
 @dataclass(frozen=True)
@@ -73,6 +71,16 @@ class StepsWait:
 
 
 @dataclass(frozen=True)
+class AwsStepsWait:
+    """These AWS reasons keep steps in the queue."""
+
+    count: int
+    reasons: tuple[str, ...]
+    needs_person: bool
+    waiting_since: float
+
+
+@dataclass(frozen=True)
 class UnreachableMacAlert:
     """The Mac idle watch saved an unreachable reading while steps wait. Its push keeps its own text and key."""
 
@@ -89,7 +97,7 @@ FIRST_SEEN = FirstSeen()
 
 @dataclass(frozen=True)
 class Outage:
-    cause: Unusable | StepsWait | UnreachableMacAlert
+    cause: Unusable | StepsWait | AwsStepsWait | UnreachableMacAlert
     since: float | FirstSeen
 
 
@@ -156,6 +164,7 @@ class SavedNotice(TypedDict):
     since: float
     sent: bool
     kind: NoticeKind
+    waiting_since: NotRequired[float]
 
 
 class SavedBlockNotice(TypedDict):
@@ -171,12 +180,17 @@ class NoSavedNotice:
 NO_SAVED_NOTICE = NoSavedNotice()
 
 
-def read_notice(path: Path) -> SavedNotice | NoSavedNotice:
+def read_notice(path: Path, *, include_waiting_since: bool = False) -> SavedNotice | NoSavedNotice:
+    """Read the notice. The watch can also read the timestamp that identifies the AWS wait."""
     row = mac_idle.read_record(path)
     since, sent, kind = row.get("since"), row.get("sent"), row.get("kind")
     if not mac_idle_alert.nonnegative_time(since) or type(sent) is not bool or kind not in list(NoticeKind):
         return NO_SAVED_NOTICE
-    return {"since": float(cast(float, since)), "sent": sent, "kind": NoticeKind(cast(str, kind))}
+    notice = SavedNotice(since=float(cast(float, since)), sent=sent, kind=NoticeKind(cast(str, kind)))
+    waiting_since = row.get("waiting_since")
+    if include_waiting_since and mac_idle_alert.nonnegative_time(waiting_since):
+        notice["waiting_since"] = float(cast(float, waiting_since))
+    return notice
 
 
 def read_block_notice(path: Path) -> SavedBlockNotice | NoSavedNotice:
@@ -186,6 +200,15 @@ def read_block_notice(path: Path) -> SavedBlockNotice | NoSavedNotice:
             or not all(isinstance(name, str) for name in cast(list[object], sent))):
         return NO_SAVED_NOTICE
     return {"since": float(cast(float, since)), "sent": cast(list[str], sent)}
+
+
+def switched_off(machine: str) -> bool:
+    """The machine switch is off. The Linux guest runs on the Mac, so a Mac switched off turns it off too."""
+    from scripts.mac_test import mac_test
+    from scripts.mac_test.eligibility import MAC_LINUX_CLAIM_TARGET, MAC_LINUX_TARGET
+
+    machines = (machine, MAC_LINUX_CLAIM_TARGET) if machine == MAC_LINUX_TARGET else (machine,)
+    return any(mac_test.machine_switched_off(name) for name in machines)
 
 
 def notice_seconds(machine: str, settings: conf.ConfigRead) -> float:
@@ -225,17 +248,93 @@ def transport_for(target: RegisteredTarget) -> Transport:
 
 def nate_repairs(transport: Transport) -> bool:
     """Nate repairs a local or plain SSH machine that does not answer. Bob repairs a Hana or cloud gate machine."""
-    from scripts.build_targets.execution_transport import HanaControlTransport, HanaGpuNextestTransport
+    from scripts.build_targets.execution_transport import HanaGpuNextestTransport
 
-    return not isinstance(transport, HanaControlTransport | HanaGpuNextestTransport | ScalerMachine)
+    return not isinstance(transport, HanaGpuNextestTransport | ScalerMachine)
+
+
+# A journal changed less than this long before the read is read again: an append in the same clock tick keeps its mtime.
+_SETTLED_NS = 2_000_000_000
+
+
+def _journal_stamp(path: Path) -> list[int] | None:
+    try:
+        status = path.stat()
+    except OSError:
+        return None
+    return [status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns, status.st_ctime_ns]
+
+
+def _saved_evidence(path: Path, stamp: list[int]) -> NoLaunchEvidence | LaunchesWorking | LaunchesRefused | None:
+    """The evidence saved for this journal stamp, or None."""
+    from scripts.aws_target.launch_evidence import LAUNCH_REFUSAL_REASONS, OtherLaunchRefusal
+
+    try:
+        saved = cast(object, json.loads(path.read_text()))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(saved, dict):
+        return None
+    fields = cast(dict[str, object], saved)
+    evidence = fields.get("evidence")
+    if fields.get("journal") != stamp or not isinstance(evidence, dict):
+        return None
+    row = cast(dict[str, object], evidence)
+
+    def moment(key: str) -> float | None:
+        value = row.get(key)
+        return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+    kind, latest, last_good = row.get("kind"), moment("latest_attempt_at"), moment("last_good_at")
+    if kind == "no-evidence":
+        return {"kind": "no-evidence"}
+    if kind == "working" and latest is not None and last_good is not None:
+        return {"kind": "working", "last_good_at": last_good, "latest_attempt_at": latest}
+    code, first, count = row.get("code"), moment("first_at"), row.get("count")
+    if (kind != "refused" or latest is None or first is None or type(count) is not int
+            or code not in tuple(OtherLaunchRefusal)):
+        return None
+    refusal = OtherLaunchRefusal(cast(str, code))
+    refused: LaunchesRefused = {"kind": "refused", "code": refusal, "latest_attempt_at": latest,
+                                "reason": LAUNCH_REFUSAL_REASONS.get(refusal, "The launch could not proceed."),
+                                "first_at": first, "count": count}
+    if last_good is not None:
+        refused["last_good_at"] = last_good
+    return refused
 
 
 def launch_evidence() -> NoLaunchEvidence | LaunchesWorking | LaunchesRefused:
-    """Read the AWS launch evidence as the AWS page does. The read takes every row, about 90 ms on natedev."""
-    from scripts.aws_target import aws_page, ledger
+    """Read the AWS launch evidence as the AWS page does, from the launch journal index.
+
+    Only the rows from the newest good launch on decide the evidence. A fallback row counts only when no row anywhere
+    requested its attempt, and a request row can come before that launch, so the index names the requested attempts.
+    A read of every row took 256 MB and 2 s each minute on natedev (List 2734, Dec 13).
+    The reader checks only the index rows from the newest launch on, so a pass reads about 1 MB.
+    A pass saves its evidence with the journal stamp. When the journal has not changed, the next pass reads no journal
+    or index byte (List 2734).
+    """
+    from scripts.aws_target import launch_evidence as evidence, launch_watch, ledger
+    from scripts.lib.atomic_file import write_text_atomic
     from scripts.build_targets.target_config import ssh_target_state_directory
 
-    return aws_page.launch_evidence(ledger.all_gate_launches(ssh_target_state_directory("aws")))
+    directory = ssh_target_state_directory("aws")
+    journal = directory / launch_watch.JOURNAL
+    saved_path = state_dir() / "launch_evidence.json"
+    stamp = _journal_stamp(journal)
+    if stamp is not None and (saved := _saved_evidence(saved_path, stamp)) is not None:
+        return saved
+    history = ledger.GateSpendingReader(directory).read_recent_launch_history()
+    newest = history.newest_launch_at()
+    rows = [row for _, row in history.window(-math.inf if newest is None else newest, math.inf)]
+    fallbacks = {attempt for row in rows if row.get("result") == "fallback" and isinstance(attempt := row.get("attempt"), str)}
+    found = evidence.launch_evidence(rows, history.attempts_with_results(fallbacks, evidence.LAUNCH_REQUEST_RESULTS))
+    if stamp is not None and _journal_stamp(journal) == stamp and time.time_ns() - stamp[3] >= _SETTLED_NS:
+        try:
+            saved_path.parent.mkdir(parents=True, exist_ok=True)
+            write_text_atomic(saved_path, json.dumps({"journal": stamp, "evidence": found}, separators=(",", ":")))
+        except OSError as error:
+            print(f"Machine watch: AWS launch evidence not saved: {error}", file=sys.stderr)
+    return found
 
 
 def refused_credential() -> Outage | Usable:
@@ -243,13 +342,13 @@ def refused_credential() -> Outage | Usable:
 
     The run of refusals starts at its oldest refusal after the newest good launch, so a run that is older than the
     notice time sends its notice at once. Only a credential code or BLOCKED counts as the newest refusal: another
-    code, such as a service error, can end by itself. The read takes every row, as the page does, because a fallback
-    row counts only when no row anywhere requested its attempt.
+    code, such as a service error, can end by itself. A fallback row counts only when no row anywhere requested its
+    attempt, as on the page.
     """
-    from scripts.aws_target import aws_page
+    from scripts.aws_target.launch_evidence import LAUNCH_REFUSAL_REASONS
 
     evidence = launch_evidence()
-    if evidence["kind"] != "refused" or evidence["code"] not in aws_page.LAUNCH_REFUSAL_REASONS:
+    if evidence["kind"] != "refused" or evidence["code"] not in LAUNCH_REFUSAL_REASONS:
         return USABLE
     return Outage(Unusable(evidence["reason"]), evidence["first_at"])
 
@@ -320,20 +419,14 @@ def _probe_idle_guest(settings: conf.ConfigRead, now: float) -> None:
 
 
 def unusable(target: Target, transport: Transport) -> Outage | Usable:
-    """Only a fixed cause counts. A busy, starting or unprovisioned Hana box is a temporary state."""
-    from scripts.aws_target import hana_box, hana_placement
+    """Only a fixed cause counts: a refused GPU setup, a refused key, or an unreachable SSH target."""
+    from scripts.aws_target import hana_placement
     from scripts.build_targets import targets
-    from scripts.build_targets.execution_transport import HanaControlTransport, HanaGpuNextestTransport
+    from scripts.build_targets.execution_transport import HanaGpuNextestTransport
     from scripts.build_targets.target_config import SshTarget
     from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 
     if not isinstance(target, SshTarget):
-        return USABLE
-    if isinstance(transport, HanaControlTransport):
-        controller = hana_placement.controller_for(transport, read_only=True)
-        snapshot = controller.inspect()
-        if isinstance(snapshot, hana_box.HanaLifecycleEvidence) and not controller.image_is_current(snapshot.deployment):
-            return Outage(Unusable(hana_box.HANA_IMAGE_STALE), FIRST_SEEN)
         return USABLE
     if isinstance(transport, HanaGpuNextestTransport):
         setup = hana_placement.gpu_setup(transport)
@@ -409,21 +502,32 @@ def newest_good_start() -> float:
     return evidence.get("last_good_at", 0.0) if evidence["kind"] == "refused" else 0.0
 
 
-def waits_for_scaler(candidates: tuple[CandidateEligibility, ...], name: str) -> bool:
-    """A step waits for the scaler when the scaler is a candidate and no fixed cause excludes it."""
-    from scripts.build_queue.placement import FixedExclusion
-
-    return any(candidate.destination.target == name and not isinstance(candidate.eligibility, FixedExclusion)
-               for candidate in candidates)
+ALL_GATE_TARGETS_OFF = "All gate targets are off"
 
 
-def scaler_reading(target: ScalerTarget, now: float) -> Reading:
+def blocked_gate_scalers(registry: conf.ConfigRead) -> tuple[str, ...]:
+    """Return the gate scalers in registry order when all gate lanes are closed."""
+    from scripts.build_targets import target_config
+    from scripts.build_targets.gate_targets import gate_reason_label
+
+    try:
+        targets = target_config.read_registered_targets(purpose=target_config.RegistryRead.STRICT_PLACEMENT,
+                                                        configuration=registry)
+        gates = tuple(target for target in targets if gate_reason_label(registry, target) is not None)
+        if all(isinstance(target_config.enabled_lane_limit(registry, target.name, "claude_commands", required=True),
+                          target_config.ClosedLane) for target in gates):
+            return tuple(target.name for target in gates if isinstance(target, target_config.ScalerTarget))
+    except conf.Unusable:
+        pass
+    return ()
+
+
+def scaler_reading(target: ScalerTarget, now: float, *, blocked_scalers: tuple[str, ...] = ()) -> Reading:
     """Read the published queue view, the same read as the Builds page (List 948).
 
-    A step that runs on the scaler ends the outage. The outage starts at the later of the oldest wait and the newest
-    good launch, so a launch refusal does not move it. A stale view proves nothing, so the saved state stays.
+    A running step clears waits that can recover without a person. A stale view keeps the saved state.
     """
-    from scripts.build_queue import admission_protocol, queue_snapshot
+    from scripts.build_queue import admission_protocol, placement, queue_snapshot
 
     try:
         published = queue_snapshot.read_view_snapshot(store.root() / "admission")
@@ -432,12 +536,50 @@ def scaler_reading(target: ScalerTarget, now: float) -> Reading:
     if published.fresh_until < now:
         return NO_CHANGE
     view = published.reading.view
-    if any(step.assignment_target == target.name for step in view.running):
-        return NO_OUTAGE
-    starts = [step.since for step in view.waiting if waits_for_scaler(step.placement_candidates, target.name)]
+    if blocked_scalers:
+        blocked = [step.since for step in view.waiting
+                   if (step.gate_targets is not None and step.gate_targets.names)
+                   or any(candidate.destination.target in blocked_scalers
+                          and not isinstance(candidate.eligibility, placement.FixedExclusion)
+                          for candidate in step.placement_candidates)]
+        if not blocked:
+            return NO_OUTAGE
+        since = min(blocked)
+        return Outage(AwsStepsWait(len(blocked), (ALL_GATE_TARGETS_OFF,), True, since), since)
+
+    running = any(step.assignment_target == target.name for step in view.running)
+    starts: list[float] = []
+    immediate_starts: list[float] = []
+    reasons: dict[str, None] = {}
+    for step in view.waiting:
+        candidates = step.placement_candidates
+        backup_ready = any(candidate.destination.target != target.name
+                           and isinstance(candidate.eligibility, placement.AllowedHost) for candidate in candidates)
+        for candidate in candidates:
+            if candidate.destination.target != target.name:
+                continue
+            state = candidate.eligibility
+            if isinstance(state, placement.FixedExclusion):
+                continue
+            reason = state.reason if not isinstance(state, placement.AllowedHost) else ""
+            off = reason in ("off", placement.PLACEMENT_REASON_TEXT["off"],
+                             placement.LANE_CLOSED) or placement.CLOUD_GATE_OFF_REASON in reason
+            words = placement.candidate_reason_words(reason)
+            limit = any(value in words.casefold() for value in ("daily limit", "daily spending limit", "retry limit"))
+            immediate = not backup_ready and (off or limit)
+            if off and backup_ready or running and not immediate:
+                continue
+            starts.append(step.since)
+            if words:
+                reasons[words] = None
+            if immediate:
+                immediate_starts.append(step.since)
+            break
     if not starts:
         return NO_OUTAGE
-    return Outage(StepsWait(len(starts)), max(min(starts), newest_good_start()))
+    waiting_since = min(immediate_starts or starts)
+    since = waiting_since if immediate_starts else max(waiting_since, newest_good_start())
+    return Outage(AwsStepsWait(len(starts), tuple(reasons), bool(immediate_starts), waiting_since), since)
 
 
 def read_machine(target: RegisteredTarget, transport: Transport, paths: WatchPaths, now: float) -> Reading:
@@ -454,11 +596,17 @@ def read_machine(target: RegisteredTarget, transport: Transport, paths: WatchPat
     return Outage(StepsWait(count), FIRST_SEEN) if count else NO_OUTAGE
 
 
-def cause_text(cause: Unusable | StepsWait) -> str:
+def cause_text(cause: Unusable | StepsWait | AwsStepsWait) -> str:
     if isinstance(cause, Unusable):
         text = display_field(cause.reason)
         return text if text.endswith(".") else text + "."
-    return f"{mac_idle_alert.waiting_steps_text(cause.count)} for it, and nobody turned it off."
+    waiting = mac_idle_alert.waiting_steps_text(cause.count)
+    if isinstance(cause, AwsStepsWait):
+        if cause.reasons == (ALL_GATE_TARGETS_OFF,):
+            return f"{waiting}. {ALL_GATE_TARGETS_OFF}."
+        reasons = " / ".join(display_field(reason).rstrip(".") for reason in cause.reasons)
+        return f"{waiting} for it. AWS reports {reasons}." if reasons else f"{waiting} for it."
+    return f"{waiting} for it, and nobody turned it off."
 
 
 def send_session(to: str, text: str, key: str) -> bool:
@@ -466,7 +614,7 @@ def send_session(to: str, text: str, key: str) -> bool:
     from scripts.message import send_budget, send_result
     from scripts.message.session_send import session_send_argv
 
-    command = session_send_argv(to, sender=SENDER)
+    command = session_send_argv(to, sender=SENDER, urgent=False)
     command.extend(["--key", key])
     try:
         result = subprocess.run(command, input=text, text=True, capture_output=True,
@@ -496,45 +644,49 @@ def push_to_nate(machine: str, since: float, now: float) -> bool:
 
 
 def notice_kind(transport: Transport,
-                cause: Unusable | StepsWait | UnreachableMacAlert) -> NoticeKind:
+                cause: Unusable | StepsWait | AwsStepsWait | UnreachableMacAlert) -> NoticeKind:
     """A push goes only for an action that only nate can take. A machine that takes no work is ours to repair."""
     if isinstance(cause, UnreachableMacAlert) or isinstance(cause, Unusable) and nate_repairs(transport):
         return NoticeKind.PUSH
     return NoticeKind.MESSAGE
 
 
-# The Mac held but idle and AWS machine watch rows on the Alerts page (scripts/alerts/registry.py).
-# The Machine down row switches with notices.<machine>.
+# The Machine down, Mac held but idle and AWS machine watch rows on the Alerts page (scripts/alerts/registry.py).
+# The machine switch suppresses its notice unless every Claude gate target is off.
+MACHINE_DOWN_ALERT = 1
 HELD_IDLE_ALERT = 2
 AWS_ALERT = 66
 
 
-def send_notice(machine: str, kind: NoticeKind, cause: Unusable | StepsWait | UnreachableMacAlert,
-                since: float, now: float, settings: conf.ConfigRead) -> bool:
-    if machine == "aws" and not switch.allowed(AWS_ALERT):
+def send_notice(target: RegisteredTarget, kind: NoticeKind, cause: Unusable | StepsWait | AwsStepsWait | UnreachableMacAlert,
+                since: float, now: float) -> bool:
+    from scripts.build_targets.target_config import ScalerTarget
+    from scripts.production import duty_alert, staff
+
+    if not switch.allowed(MACHINE_DOWN_ALERT) or isinstance(target, ScalerTarget) and not switch.allowed(AWS_ALERT):
         return True
-    if kind is NoticeKind.PUSH and not settings.value(
-            f"notices.{machine}", conf.on_off, default=True, recover_invalid=False,
-            host_override=conf.HostOverride.IGNORED):
-        return False
+    machine = target.name
     if isinstance(cause, UnreachableMacAlert):
         return mac_idle.push_outage(cause.alert, now)
     if kind is NoticeKind.PUSH:
         return push_to_nate(machine, since, now)
-    text = (f"Machine watch: {machine} has run no work for {int((now - since) // 60)} min. {cause_text(cause)}\n"
+    status = "has blocked steps" if isinstance(cause, AwsStepsWait) and cause.needs_person else "has run no work"
+    text = (f"Machine watch: {machine} {status} for {int((now - since) // 60)} min. {cause_text(cause)}\n"
             + f"Check {machine}. This message goes once for this outage.")
-    # Send to each receiver, then confirm all. A retry sends again, and the key stops a second delivery.
-    sent = [send_session(to, text, f"machine-watch-{machine}-{int(since)}") for to in SESSION_RECEIVERS]
-    return all(sent)
+    try:
+        recipient = duty_alert.recipient(staff.Duty.MACHINE_OUTAGE_ALERTS)
+    except (OSError, ValueError) as error:
+        print(f"Machine watch: cannot route the outage alert: {error}", file=sys.stderr)
+        return False
+    return send_session(recipient.address, recipient.message(text), f"machine-watch-{machine}-{int(since)}")
 
 
 def nate_ordered(block: PendingMacBlock | ActiveMacBlock, machine: str) -> bool:
-    """A block that nate ordered names him in its reason, or offload=off turns the Mac off as well."""
+    """A block that nate ordered names him in its reason, or the machine switch is off."""
     from scripts.mac_test import mac_test
 
     return (re.search(r"\bnate\b", block.reason, re.IGNORECASE) is not None
-            or isinstance(mac_test.machine_off_on_purpose(machine, mac_test.AskingSession(block.holder)),
-                          mac_test.OffOnPurpose))
+            or mac_test.machine_switched_off(machine))
 
 
 def holder_showrunner(block: PendingMacBlock | ActiveMacBlock) -> Showrunner:
@@ -551,11 +703,13 @@ def holder_showrunner(block: PendingMacBlock | ActiveMacBlock) -> Showrunner:
 
 
 def watch_idle_block(machine: str, paths: WatchPaths, now: float, notice: float) -> None:
-    """A unit block that holds the Mac with no Mac work past the notice time sends one message to each receiver.
+    """Report an idle Mac block after the notice time.
 
-    The receivers are bob and the holder's showrunner. A block that nate ordered sends none.
+    Send to the build queue duty holder and the block holder's showrunner.
+    A block that Nate ordered sends no alert.
     """
     from scripts.mac_test import mac_test
+    from scripts.production import duty_alert, staff
 
     if not switch.allowed(HELD_IDLE_ALERT):
         return
@@ -579,23 +733,29 @@ def watch_idle_block(machine: str, paths: WatchPaths, now: float, notice: float)
     if not isinstance(previous, NoSavedNotice) and int(previous["since"]) == int(since):
         notice_row["sent"] = previous["sent"]
     showrunner = holder_showrunner(block)
-    recipients = ("bob", showrunner.name) if isinstance(showrunner, mac_test.NamedShowrunner) else ("bob",)
     holder = display_field(block.holder)
     text = (f"Machine watch: {holder} has blocked the Mac for {int((now - since) // 60)} min, and the Mac ran no "
             + f"work in that time. Block reason: {display_field(block.reason)}.\n"
             + f"Ask {holder} to use the Mac or to remove the block with /build:mac unblock.")
-    for recipient in recipients:
-        if recipient in notice_row["sent"]:
-            continue
-        if send_session(recipient, text, f"machine-watch-{machine}-block-{int(since)}"):
-            notice_row["sent"].append(recipient)
+    key = f"machine-watch-{machine}-block-{int(since)}"
+    duty = staff.Duty.BUILD_QUEUE_ALERTS
+    if duty not in notice_row["sent"]:
+        try:
+            recipient = duty_alert.recipient(duty)
+            if send_session(recipient.address, recipient.message(text), key):
+                notice_row["sent"].append(duty.value)
+                mac_idle.write_record(path, notice_row)
+        except (OSError, ValueError) as error:
+            print(f"Machine watch: cannot send the idle block alert to {duty}: {error}", file=sys.stderr)
+    if isinstance(showrunner, mac_test.NamedShowrunner) and showrunner.name not in notice_row["sent"]:
+        if send_session(showrunner.name, text, key):
+            notice_row["sent"].append(showrunner.name)
             mac_idle.write_record(path, notice_row)
 
 
 def watch_machine(target: RegisteredTarget, paths: WatchPaths, now: float, settings: conf.ConfigRead) -> None:
-    """Apply the one rule to one machine."""
-    from scripts.build_targets.target_config import SshTarget, uses_legacy_mac_layout
-    from scripts.mac_test import mac_test
+    """Apply the notice rule to one machine."""
+    from scripts.build_targets.target_config import ScalerTarget, SshTarget, uses_legacy_mac_layout
     from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 
     notice = notice_seconds(target.name, settings)
@@ -606,11 +766,13 @@ def watch_machine(target: RegisteredTarget, paths: WatchPaths, now: float, setti
             # A failed block check must not stop the outage notice below.
             print(f"Machine watch: {target.name} block check failed: {error}", file=sys.stderr)
     path = paths.state / f"{target.name}.json"
-    if isinstance(mac_test.machine_off_on_purpose(target.name), mac_test.OffOnPurpose):
-        # A machine that the user turned off ends a sent notice, so a new outage sends again when it is in use.
+    blocked_scalers = blocked_gate_scalers(settings) if isinstance(target, ScalerTarget) else ()
+    # Only the first scaler reports a block that affects the complete gate queue.
+    reports_block = bool(blocked_scalers and target.name == blocked_scalers[0])
+    if not reports_block and (switched_off(target.name) or target.name in blocked_scalers):
         path.unlink(missing_ok=True)
         return
-    saved = read_notice(path)
+    saved = read_notice(path, include_waiting_since=True)
     awaiting_guest_answer = False
     if target.name == MAC_LINUX_TARGET and not isinstance(saved, NoSavedNotice) and saved["kind"] is NoticeKind.PUSH:
         answer = _guest_answer_after(saved["since"])
@@ -623,7 +785,8 @@ def watch_machine(target: RegisteredTarget, paths: WatchPaths, now: float, setti
         else:
             awaiting_guest_answer = True
     transport = transport_for(target)
-    reading = read_machine(target, transport, paths, now)
+    reading = (scaler_reading(target, now, blocked_scalers=blocked_scalers)
+               if reports_block and isinstance(target, ScalerTarget) else read_machine(target, transport, paths, now))
     if awaiting_guest_answer and (not isinstance(reading, Outage) or not isinstance(reading.cause, Unusable)):
         reading = Outage(Unusable("Builds could not connect to it (no fresh answer)"), FIRST_SEEN)
     if isinstance(reading, NoChange):
@@ -639,14 +802,32 @@ def watch_machine(target: RegisteredTarget, paths: WatchPaths, now: float, setti
         since = now if isinstance(kept, NoSavedNotice) else kept["since"]
     else:
         since = reading.since
+    send_now = isinstance(reading.cause, AwsStepsWait) and reading.cause.needs_person
+    if isinstance(reading.cause, AwsStepsWait) and send_now and not isinstance(kept, NoSavedNotice):
+        waiting_since = kept.get("waiting_since")
+        same_wait = (reading.cause.waiting_since == waiting_since if waiting_since is not None
+                     else kept["since"] in (since, max(since, newest_good_start())))
+        if same_wait:
+            since = kept["since"]
     sent = not isinstance(kept, NoSavedNotice) and int(kept["since"]) == int(since) and kept["sent"]
-    if not sent and now - since >= notice:
-        sent = send_notice(target.name, kind, reading.cause, since, now, settings)
-    mac_idle.write_record(path, SavedNotice(since=since, sent=sent, kind=kind))
+    if not sent and (send_now or now - since >= notice):
+        sent = send_notice(target, kind, reading.cause, since, now)
+    saved_notice = SavedNotice(since=since, sent=sent, kind=kind)
+    if isinstance(reading.cause, AwsStepsWait):
+        saved_notice["waiting_since"] = reading.cause.waiting_since
+    mac_idle.write_record(path, saved_notice)
 
 
 def watch_once(paths: WatchPaths, now: float) -> None:
-    """Run the Mac idle watch, then the one rule for each machine."""
+    """Check AWS launch refusals, Mac idle state, build machines and overdue AWS cost reads."""
+    from scripts.aws_target import launch_watch
+    from scripts.aws_target.ledger import CostLedger
+    from scripts.build_targets.target_config import ssh_target_state_directory
+
+    try:
+        launch_watch.start(launch_watch.state_directory())
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"Machine watch: AWS launch watch failed: {error}", file=sys.stderr)
     try:
         mac_idle.watch_once(paths.mac, now)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
@@ -663,14 +844,17 @@ def watch_once(paths: WatchPaths, now: float) -> None:
                 watch_machine(target, paths, now, settings)
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 print(f"Machine watch: {target.name} check failed: {error}", file=sys.stderr)
+    try:
+        _ = CostLedger(ssh_target_state_directory('aws')).check_cost_read_overdue(conf.path('aws_target'), int(now))
+    except (OSError, ValueError, ArithmeticError, subprocess.SubprocessError) as error:
+        print(f"Machine watch: AWS cost read check failed: {error}", file=sys.stderr)
 
 
 def cleared(machine: str, since: float) -> bool:
-    """The clear check of a phone push: the machine is off on purpose, or the saved push outage ended."""
-    from scripts.mac_test import mac_test
+    """The clear check of a phone push: the switch of the machine or its Mac is off, or the saved push outage ended."""
     from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 
-    if isinstance(mac_test.machine_off_on_purpose(machine), mac_test.OffOnPurpose):
+    if switched_off(machine):
         return True
     path = watch_paths().state / f"{machine}.json"
     if not path.exists():

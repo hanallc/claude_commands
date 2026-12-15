@@ -3,7 +3,6 @@ import json
 import os
 import subprocess
 from pathlib import Path
-from typing import Literal
 
 from scripts.lib import git_files
 
@@ -32,13 +31,10 @@ def _trusted_folders(folder: Path) -> tuple[Path, ...]:
     return folder, main_folder
 
 
-def trust_arguments(kind: Literal["claude", "codex"], folder: str, arguments: list[str]) -> list[str]:
-    if kind == "claude":
-        return arguments
-    # -C sets the launch folder for a resume after a move.
-    launch_folder = Path(folder).resolve()
+def trust_config(folder: Path) -> str:
+    """Trust the launch folder and its verified main checkout."""
     # TOML requires an escape for DEL in a quoted key.
     keys = (json.dumps(str(path), ensure_ascii=False).replace("\x7f", r"\u007f")
-            for path in _trusted_folders(launch_folder))
+            for path in _trusted_folders(folder.resolve()))
     projects = ",".join(key + '={trust_level="trusted"}' for key in keys)
-    return ["-C", str(launch_folder), "-c", "projects={" + projects + "}", *arguments]
+    return "projects={" + projects + "}"

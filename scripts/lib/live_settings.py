@@ -14,6 +14,7 @@ import json
 import os
 import platform
 from pathlib import Path, PurePosixPath
+import re
 import shlex
 import sys
 import tempfile
@@ -118,7 +119,7 @@ def editable_setting(stem: str, key: str, value: str, *, accepted: bool = False,
         if host := model_color_host(key):
             raise conf.Unusable(f"{stem}: {key}: .{host} is a host override, not a model color")
         settings = conf.settings(conf.path(stem).read_text(encoding="utf-8"))
-        if (key not in settings and conf.host_override(stem, settings, key) is None
+        if (key not in settings and conf.host_override(settings, key) is None
                 and conf.full_model_color_key(stem, key) and (accepted or model_color_key(stem, key))):
             if not model_color_value(value):
                 raise conf.Unusable(f"{stem}: {key}: use a color in #rrggbb format")
@@ -175,7 +176,7 @@ def _editable_change(change: WaitingChange) -> ExistingSetting | NewModelColor |
     model_key = key.removesuffix(".service_tier") + ".model"
     if model_key not in settings:
         raise conf.Unusable(f"{stem}.{key}: {model_key} is missing")
-    if override := conf.host_override(source, settings, key):
+    if override := conf.host_override(settings, key):
         raise conf.Unusable(f"{stem}.{key}: {override} is a host override")
     setting = settings.get(key)
     if change.action == SaveAction.SET:
@@ -246,6 +247,7 @@ def stage_credit_use(label: str, enabled: bool, *,
 
 def _record_save(pending: LockedJournal, change: WaitingChange,
                  setting: ExistingSetting | NewModelColor | NamedRow | CliTierSetting) -> StagedSave:
+    """Record and apply a validated row change under the journal lock."""
     stem, key, value = change.stem, change.key, change.value
     order = pending.last_order + 1
     _ = pending.accept(stem, key, AcceptedSave(order, value, action=change.action))
@@ -428,10 +430,69 @@ def _seconds(key: str) -> int:
     return conf.read_or_repository("live_settings").whole(key)
 
 
+def _edit_cli_family(family: str, reason: str, *, apply: bool, scope: str,
+                     model_edits: dict[str, str]) -> bool:
+    path = conf.path("cli")
+    with ExitStack() as stack:
+        pending = None
+        if apply:
+            checkout = main_publish.checkout_of(path)
+            pending = stack.enter_context(locked_journal(journal_path()))
+            pending.restore(checkout, "HEAD")
+        settings = conf.settings(live_text(path) or "")
+        keys = [key for key in settings if
+                (scope != "tool-families" and key == "family")
+                or (scope != "family" and re.fullmatch(r"[a-z][a-z0-9_]*\.family", key))]
+        if not keys and scope != "tool-families":
+            raise ValueError(f"{path}: family: exact stored key is missing")
+        changes = [key for key in keys if settings[key].value != family]
+        kept: list[str] = []
+        if scope == "tool-families":
+            if family not in ("claude", "codex"):
+                raise ValueError(f"{path}: invalid CLI family {family!r}")
+            for key in changes:
+                tool = key.removesuffix(".family")
+                model_key = f"{tool}.{family}.model"
+                model = settings.get(model_key)
+                if model is None:
+                    kept.append(key)
+                    continue
+                if tool == "hand_made":
+                    kept.append(key)
+                    continue
+                for saved_key, setting in settings.items():
+                    host = saved_key.removeprefix(f"{model_key}.")
+                    if saved_key == model_key or (host != saved_key and host and "." not in host):
+                        pair = model_edits.get(saved_key, setting.value)
+                        models_registry.check_agent_value(models_registry.registry_path(), f"cli.{tool}", family, pair)
+        if pending is None:
+            return False
+        changed = False
+        for key in changes:
+            setting = settings[key]
+            if key in kept:
+                tool = key.removesuffix(".family")
+                detail = (f"no {family} pair for cli.{tool}" if f"{tool}.{family}.model" not in settings
+                          else f"cli.{tool} runs on Claude")
+                print(f"# kept cli.{tool} on {setting.value}: {detail}")
+                continue
+            message = f"tune(cli): {key} {setting.value} -> {family}\n\n{reason}"
+            change = WaitingChange("cli", key, family, message)
+            _ = _record_save(pending, change, ExistingSetting(setting.line, setting.value))
+            changed = True
+        return changed
+
+
 def _cli_edit(command: str, action_word: str, reason: str, *rows: str) -> int:
     action = SaveAction(action_word)
     if len(rows) < 2 or len(rows) % 2:
         raise ValueError("CLI changes need key and value pairs")
+    family_edit = rows[0] in ("family", "family-sweep", "tool-families")
+    changed = False
+    if family_edit:
+        model_edits = dict(zip(rows[2::2], rows[3::2], strict=True))
+        changed = _edit_cli_family(rows[1], reason, apply=command == "cli-save", scope=rows[0], model_edits=model_edits)
+        rows = rows[2:]
     changes = [WaitingChange("cli", key, value, "", action=action)
                for key, value in zip(rows[::2], rows[1::2], strict=True)]
     if command == "cli-check":
@@ -440,8 +501,10 @@ def _cli_edit(command: str, action_word: str, reason: str, *rows: str) -> int:
         return 0
     for change in changes:
         value_label = change.value if change.action == SaveAction.SET else "inherit"
-        _ = stage_save(change, describe=lambda old: f"tune(cli): {change.key} {old} -> {value_label}\n\n{reason}")
-    print("main: waiting; the next merge or the notes timer adds this row")
+        saved = stage_save(change, describe=lambda old: f"tune(cli): {change.key} {old} -> {value_label}\n\n{reason}")
+        changed = isinstance(saved, StagedSave) or changed
+    if changed or not family_edit:
+        print("main: waiting; the next merge or the notes timer adds this row")
     return 0
 
 

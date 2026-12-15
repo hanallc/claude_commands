@@ -297,6 +297,43 @@ def checkout_record(path: Path) -> WorktreeRecord | None:
     return value
 
 
+class ConflictingWorktreeOutputs(ValueError):
+    """Keep both outputs when the record disagrees with Git."""
+
+    def __init__(self, checkout: Path, recorded: Path, expected: Path) -> None:
+        super().__init__(f"{checkout}: recorded output {recorded} differs from {expected}")
+        self.outputs: tuple[Path, Path] = (recorded, expected)
+
+
+def checked_assignment(checkout: Path) -> Path | UnassignedOutput:
+    """Verify the recorded output against the checkout's Git registration."""
+    record = checkout_record(checkout)
+    if record is None:
+        return UnassignedOutput()
+    if record.stage is not MakeStage.DONE:
+        raise ValueError(f"{checkout}: worktree creation is incomplete")
+    layout = record.layout
+    if isinstance(layout, UnassignedOutput):
+        return layout
+    repository = Path(record.repo)
+    if checkout.resolve(strict=True) != checkout or not repository.is_absolute():
+        raise ValueError(f"{checkout}: the recorded Git repository cannot be verified")
+    try:
+        _ = build_folders.linked_build_checkout(checkout, repository)
+    except (OSError, ValueError) as error:
+        raise ValueError(f"{checkout}: cannot verify the Git worktree link: {error}") from error
+    try:
+        fields = git(repository, "worktree", "list", "--porcelain", "-z").stdout.split("\0")
+    except Refused as error:
+        raise ValueError(f"{checkout}: cannot read Git worktree registration: {error}") from error
+    if f"worktree {checkout}" not in fields:
+        raise ValueError(f"{checkout}: Git has no registration for the recorded checkout")
+    expected = build_folders.output_path(build_folders.repo_word(checkout), layout.unit, layout.short_name)
+    if layout.output != expected:
+        raise ConflictingWorktreeOutputs(checkout, layout.output, expected)
+    return expected
+
+
 def registered_worktree_branches(repo: Path) -> Generator[tuple[Path, str]]:
     path = repo
     for field in git(repo, "worktree", "list", "--porcelain", "-z").stdout.split("\0"):

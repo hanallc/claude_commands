@@ -6,7 +6,10 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from scripts.direct import rerun_lens
+from scripts.lib.in_process_test_support import call_main
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.production.cli_fixture import process_boundary, process_boundary_for_case
 
 SCRIPT = Path(__file__).with_name("rerun_lens.py")
 
@@ -22,13 +25,18 @@ class RerunLensTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "phase.diff"
             _ = path.write_text(diff)
-            result = subprocess.run([sys.executable, str(SCRIPT), "arm", "--diff", str(path)],
-                                    capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+            arguments = [str(SCRIPT), "arm", "--diff", str(path)]
+            if process_boundary_for_case(self):
+                result = subprocess.run([sys.executable, *arguments], capture_output=True, text=True,
+                                        check=False, timeout=TEST_HANG_GUARD_SECS)
+            else:
+                result = call_main(rerun_lens.main, arguments)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(path.read_text(), diff)
             self.assertEqual(list(Path(directory).iterdir()), [path])
             return result.stdout.splitlines()
 
+    @process_boundary
     def test_python_state_writes_moves_and_locks_name_the_changed_lines(self) -> None:
         lines = self.scan(diff_file("scripts/restore.py", [
             'state.write_text(json.dumps(record))', 'os.replace(source, destination)',

@@ -34,7 +34,7 @@ class RegistryOverrideTests(unittest.TestCase):
         _ = os.environ.pop("MODELS_CONFIG_FILE", None)
 
     def test_shell_assignments_preserve_parsed_values_without_executing_them(self) -> None:
-        text = "[roles]\nrunner = quoted ' value $(exit 9) # comment\nbare\n[empty]\n"
+        text = "[fixture]\nrunner = quoted ' value $(exit 9) # comment\nbare\n[empty]\n"
         parsed = models_registry.parse_registry(text)
         _ = self.path.write_text(text)
         result = subprocess.run([
@@ -43,9 +43,9 @@ class RegistryOverrideTests(unittest.TestCase):
             + '"${_models_table_values[@]}"',
         ], capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(parsed, {"roles": {"runner": "quoted ' value $(exit 9)", "bare": ""}, "empty": {}})
+        self.assertEqual(parsed, {"fixture": {"runner": "quoted ' value $(exit 9)", "bare": ""}, "empty": {}})
         self.assertEqual(result.stdout.splitlines(), [
-            "roles", "roles", "roles", "empty", "", "runner", "bare", "",
+            "fixture", "fixture", "fixture", "empty", "", "runner", "bare", "",
             "", "quoted ' value $(exit 9)", "", "",
         ])
 

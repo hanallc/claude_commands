@@ -17,7 +17,7 @@ from unittest import mock
 from scripts.lib.checkout_test_support import (STANDALONE_TEST_STARTUP, WITHOUT_GATE_ANCESTRY, copy_test_runner,
                                               direct_test_fixture_environment, run_gate_test_fixture,
                                               without_user_test_manager, write_stdlib_tool)
-from scripts.lib.python_startup import sitecustomize as startup
+from scripts.lib.python_startup import runtime_test_proof, sitecustomize as startup
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
@@ -35,13 +35,13 @@ import os
 
 startup = sys.modules["_devtools_python_startup"]
 if sys.platform == "linux":
-    inherited_cgroup = startup._cgroup(os.getpid())
-    direct_test_unit = startup._direct_test_unit
+    inherited_cgroup = startup.runtime_test_proof.process_cgroup(os.getpid())
+    direct_test_unit = startup.runtime_test_proof.direct_test_unit
 
     def fixture_unit(cgroup: str) -> str:
         return "" if cgroup == inherited_cgroup else direct_test_unit(cgroup)
 
-    startup._direct_test_unit = fixture_unit
+    startup.runtime_test_proof.direct_test_unit = fixture_unit
 """
 LIMIT_FIXTURE = DIRECT_TEST_STARTUP + """
 startup._user_test_manager_available = lambda: True
@@ -249,7 +249,12 @@ runner.run({selection})
         startup_hook = self.root / "startup/sitecustomize.py"
         for platform in dict.fromkeys((sys.platform, "darwin")):
             with self.subTest(platform=platform):
-                _ = startup_hook.write_text(LIMIT_FIXTURE + f"\nsys.platform = {platform!r}\n")
+                _ = startup_hook.write_text(LIMIT_FIXTURE + f"""
+from types import SimpleNamespace
+from scripts.lib import build_folders, removal_guard
+build_folders.sys = removal_guard.sys = SimpleNamespace(**vars(sys))
+sys.platform = {platform!r}
+""")
                 result = self.invoke(sys.executable, "-c", f"""
 import os, subprocess, sys, unittest
 
@@ -287,9 +292,9 @@ from scripts.berth.tests.test_two_cases import Example
 startup = sys.modules["_devtools_python_startup"]
 runner = unittest.TextTestRunner()
 assert runner.run(Example("test_first")).wasSuccessful()
-startup._cgroup = lambda pid: "/fixture/{FIXTURE_SCOPE}"
+startup.runtime_test_proof.process_cgroup = lambda pid: "/fixture/{FIXTURE_SCOPE}"
 # The parent now runs in its own direct test scope, which enforces the deadline.
-startup._direct_test_scope_enforces_deadline = lambda unit: unit == "{FIXTURE_SCOPE}"
+startup.runtime_test_proof._direct_test_scope_enforces_deadline = lambda unit: unit == "{FIXTURE_SCOPE}"
 child = os.fork()
 if child == 0:
     with patch.object(startup, "_begin_direct_test", side_effect=AssertionError("scope restarted")):
@@ -362,7 +367,7 @@ unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromModule(mod
         self.environment["PATH"] = os.pathsep.join((str(self.root), self.environment["PATH"]))
         probe = WITHOUT_GATE_ANCESTRY + f"""
 import runpy
-sys.modules["_devtools_python_startup"]._cgroup = lambda pid: "/fixture/{FIXTURE_SCOPE}"
+sys.modules["_devtools_python_startup"].runtime_test_proof.process_cgroup = lambda pid: "/fixture/{FIXTURE_SCOPE}"
 runpy.run_module("unittest", run_name="__main__", alter_sys=True)
 """
         fixture = self.root / "parent_case.py"
@@ -471,11 +476,11 @@ unittest.TextTestRunner().run(case)
     def test_scope_name_without_enforcement_cannot_bypass_the_direct_limit(self) -> None:
         for properties in (f"t {2**64 - 1}\ni {signal.SIGKILL.value}\n", f"t 90000000\ni {signal.SIGTERM.value}\n"):
             with (self.subTest(properties=properties),
-                  mock.patch.object(startup, "_verified_gate", return_value=False),
-                  mock.patch.object(startup, "_descends_from_gate_module", return_value=False),
-                  mock.patch.object(startup, "_cgroup", return_value=f"/fixture/{FIXTURE_SCOPE}"),
+                  mock.patch.object(runtime_test_proof, "_verified_gate", return_value=False),
+                  mock.patch.object(runtime_test_proof, "_descends_from_gate_module", return_value=False),
+                  mock.patch.object(runtime_test_proof, "process_cgroup", return_value=f"/fixture/{FIXTURE_SCOPE}"),
                   mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, properties))):
-                self.assertFalse(startup.within_test_limit())
+                self.assertFalse(runtime_test_proof.within_test_limit())
 
     @unittest.skipUnless(sys.platform == "linux", "Gate commands use Linux process records")
     def test_each_installed_gate_entry_point_is_a_gate_parent(self) -> None:
@@ -496,7 +501,7 @@ unittest.TextTestRunner().run(case)
                     self.assertTrue(readable, "the gate fixture did not report readiness")
                     self.assertEqual(process.stdout.readline(), b"ready\n")
                     with mock.patch("pwd.getpwuid", return_value=mock.Mock(pw_dir=str(home))):
-                        recognized = startup._gate_command(str(process.pid))  # pyright: ignore[reportPrivateUsage]
+                        recognized = runtime_test_proof._gate_command(str(process.pid))  # pyright: ignore[reportPrivateUsage]
                     self.assertEqual(recognized, expected)
                 finally:
                     _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
@@ -575,7 +580,7 @@ class GateChild(unittest.TestCase):
         write_stdlib_tool(self.root / "busctl", f"print({properties!r}, end='')\n")
         self.environment["PATH"] = os.pathsep.join((str(self.root), self.environment["PATH"]))
         probe = WITHOUT_GATE_ANCESTRY + f"""
-startup._cgroup = lambda pid: "/fixture/{FIXTURE_SCOPE}"
+startup.runtime_test_proof.process_cgroup = lambda pid: "/fixture/{FIXTURE_SCOPE}"
 """ + NESTED_TEST_PROBE
         result = self.invoke(sys.executable, "-c", NESTED_FIXTURE + f"""
 run_nested(Path({str(self.root)!r}), {shim!r}, {probe!r}, {TEST_HANG_GUARD_SECS!r}, "direct")
@@ -713,7 +718,7 @@ unittest.TextTestRunner().run(Example("test_long"))
 
     def test_observer_requests_scope_deadline_and_reports_timeout(self) -> None:
         output, errors = io.StringIO(), io.StringIO()
-        with (mock.patch.object(startup, "_cgroup", return_value="/user.slice/fixture.slice/test.service"),
+        with (mock.patch.object(runtime_test_proof, "process_cgroup", return_value="/user.slice/fixture.slice/test.service"),
               mock.patch.object(startup, "_start_transient_unit") as start,
               mock.patch.object(subprocess, "run") as run,
               mock.patch("secrets.token_hex", return_value="0" * 32),
@@ -748,7 +753,7 @@ unittest.TextTestRunner().run(Example("test_long"))
                 for name, value in files.items():
                     _ = (Path(root) / folder / name).write_text(value + "\n")
             with (mock.patch.object(startup, "_CGROUP_ROOT", root),
-                  mock.patch.object(startup, "_cgroup", return_value=cgroup),
+                  mock.patch.object(runtime_test_proof, "process_cgroup", return_value=cgroup),
                   mock.patch.object(startup, "_start_transient_unit") as start,
                   mock.patch.object(subprocess, "run"),
                   mock.patch("secrets.token_hex", return_value="0" * 32),

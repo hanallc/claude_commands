@@ -1,0 +1,96 @@
+#!/bin/sh
+# Wait for one command and publish its exit status.
+record=$1
+delay=$2
+report=$DETACHED_WAIT_REPORT
+release=$DETACHED_WAIT_RELEASE
+watch=$DETACHED_WAIT_WATCH
+done_fd=$DETACHED_WAIT_DONE
+case "$report:$release:$watch:$done_fd" in
+    :*|*:|*[!0-9:]*) exit 2 ;;
+esac
+direct=$DETACHED_WAIT_COMMAND
+scoped=$DETACHED_SCOPED_COMMAND
+finish=$DETACHED_FINISH_COMMAND
+signal_note=$DETACHED_WAIT_SIGNAL
+unset DETACHED_WAIT_SIGNAL DETACHED_WAIT_REPORT DETACHED_WAIT_RELEASE DETACHED_WAIT_COMMAND DETACHED_SCOPED_COMMAND DETACHED_FINISH_COMMAND
+unset DETACHED_WAIT_WATCH DETACHED_WAIT_DONE
+
+child=
+stopped=
+launcher=
+if command -v setsid >/dev/null; then
+    launcher=setsid
+else
+    set -m
+fi
+
+stop_command() {
+    stopped=$1
+    trap '' TERM INT HUP
+    : > "$signal_note"
+}
+
+trap 'stop_command 143' TERM
+trap 'stop_command 130' INT
+trap 'stop_command 129' HUP
+
+run_command() {
+    if [ -n "$stopped" ]; then
+        status=$stopped
+        return
+    fi
+    (
+        exec <&"$release" >&"$report"
+        eval "exec $release<&- $report>&- $watch<&- $done_fd>&-"
+        if [ -n "$launcher" ]; then
+            exec "$launcher" "$@"
+        fi
+        exec "$@"
+    ) &
+    child=$!
+    if [ -n "$stopped" ]; then stop_command "$stopped"; fi
+    wait "$child"
+    status=$?
+    if [ -n "$stopped" ]; then
+        # A signal can interrupt wait before the command exits.
+        wait "$child"
+        waited=$?
+        if [ "$waited" -ne 127 ]; then status=$waited; fi
+    fi
+    child=
+}
+
+# The start process admits the workload only after it verifies the scope.
+# Python quotes the scoped command for this shell. A failed scope runs no workload.
+if [ -n "$scoped" ]; then
+    eval "run_command $scoped"
+fi
+if [ -z "$stopped" ] && [ ! -f "${record%.json}.run-slice" ]; then
+    eval "run_command $direct"
+elif [ -z "${status+x}" ]; then
+    status=$stopped
+fi
+eval "exec $release<&- $report>&-"
+tmp=${record%.json}.exit.$$
+umask 077
+set -C
+printf '%s\n' "$status" > "$tmp" || exit 1
+
+# Start the machine launcher after the waiter exits.
+waiter=$$
+(
+    eval "exec $done_fd>&-"
+    IFS= read -r unused <&"$watch" || :
+    eval "exec $watch<&-"
+    while kill -0 "$waiter" 2>/dev/null; do
+        if [ -r "/proc/$waiter/stat" ]; then
+            IFS= read -r row < "/proc/$waiter/stat" || break
+            case ${row##*) } in Z\ *) break ;; esac
+        fi
+        sleep "$delay"
+    done
+    eval "exec $finish"
+) &
+eval "exec $watch<&-"
+exec mv -f "$tmp" "${record%.json}.exit"

@@ -34,7 +34,7 @@ from scripts.direct import step_record
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.lib import test_hang_guard
 from scripts.build_queue.admission_test_support import caller_admission, private_provider_evidence
-from scripts.build_queue import admission_service, placement, admission_protocol as wire
+from scripts.build_queue import admission_records, admission_service, placement, admission_protocol as wire
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.build_queue.placement_test_support import placement_request
 from scripts.mac_test import claim_state, mac_test
@@ -490,7 +490,8 @@ class CopyWatchProcessTests(unittest.TestCase):
         self.runner = self.root / "runner.py"
         _ = self.runner.write_text(RUNNER_STUB)
         _ = (self.root / "step.py").write_text(STEP_STUB)
-        _ = write_config_fixture(self.root / "mac_test.conf", "offload=on\nlinux_only.repo=\n")
+        _ = write_config_fixture(self.root / "mac_test.conf", "linux_only.repo=\n")
+        _ = write_config_fixture(self.root / "build_targets.conf", "enabled.mac=on\nlanes.mac.repo=1\n")
         busy: ClaimRecord = {
             "claim_id": "busy-claim", "episode": "busy-episode", "attempt": "busy-attempt", "submitting_session": "",
             "pid": os.getpid(),
@@ -500,8 +501,11 @@ class CopyWatchProcessTests(unittest.TestCase):
             "since": datetime.now(timezone.utc).isoformat(),
         }
         # The startup hook gives the watcher, step and runner starts the dataclass code cache, as scripts/lib/py does.
+        # The fixture queue knows no live staff row, so the watcher names a fixture owner, not the caller's.
+        caller = {name: value for name, value in os.environ.items() if name not in admission_records.OWNER_VARIABLES}
         self.environment = startup_environment({
-            **os.environ,
+            **caller,
+            "CLAUDE_SESSION_NAME": "copy-watch-fixture",
             "TEST_ROOT": str(self.root),
             "MAC_TEST_STATE_DIR": str(self.state),
             "MAC_TEST_CONFIG": str(self.root / "mac_test.conf"), **config_environment(self.root),

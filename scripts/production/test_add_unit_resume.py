@@ -14,6 +14,7 @@ from unittest.mock import Mock, patch
 
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.transcript_test_support import compressed_copy
+from scripts.lint.memory_test_support import write_main_checkout_fixture
 from scripts.production import add_unit
 from scripts.production import staff, unit_config
 from scripts.production import unit_lookup
@@ -34,6 +35,11 @@ def setUpModule() -> None:
 
 @final
 class AddUnitResumeTests(AddUnitTestCase):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        write_main_checkout_fixture(Path(self.env["CONF_DIR"]), "origin", self.checkout)
+
     def test_resume_preserves_existing_config_settings_and_launches_with_the_same_staff_id(self) -> None:
         self.write_agent_config(director="sonnet:high")
         worktree = self.unit_tree("alpha")

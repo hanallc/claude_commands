@@ -12,7 +12,7 @@ from typing import cast
 from urllib.parse import quote
 
 from scripts.agents import pane_record, remote
-from scripts.lib import atomic_file, models_registry, registry_rows
+from scripts.lib import atomic_file, build_folders, models_registry, registry_rows
 from scripts.lib import names as display_names
 from scripts.production import staff
 
@@ -150,7 +150,9 @@ def admit_clone(name: str, identity: str, clone_of: staff.ProducerClone, folder:
         raise staff.StaffRefused(f"{name}: the session home must be absolute")
     if not staff.is_owner():
         return staff.remote_producer_clone(name, identity, clone_of, folder, home)
-    with staff.slot_operation("producer-marker-" + name.casefold(), name):
+    checkouts = (folder.path,) if staff.same_worktree_host(folder.machine, remote.local_machine()) else ()
+    with (build_folders.hold_checkout_publication(*checkouts),
+          staff.slot_operation("producer-marker-" + name.casefold(), name)):
         try:
             _ = require_record(name, {})
         except ValueError as error:

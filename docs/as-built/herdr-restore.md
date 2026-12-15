@@ -107,7 +107,9 @@ The [launch-name policy](shutdown-and-restart.md#launch-names) supplies current 
 
 ## Codex panes
 
-- A Codex pane launch passes `--no-daemon`. A daemon-attached Codex reports no `agent_session`.
+- `member_launch.codex_command` builds the program, arguments and environment for a Codex start, resume or fork.
+  Herdr sends the command to the pane. Accounts executes the command for a direct launch.
+- A Codex worker pane launch passes `--no-daemon`. A daemon-attached Codex reports no `agent_session`.
 - A fresh Codex worker gets one short first turn, `worker_first_turn_text`, with the limit
   `worker_first_turn_seconds` (`config/direct.conf`). `worker_panes.start_or_resume` then publishes
   the staff row from the pane's `agent_session`.
@@ -115,12 +117,11 @@ The [launch-name policy](shutdown-and-restart.md#launch-names) supplies current 
 - A Codex launch entry holds `codex_policy`: the `--sandbox`, `--ask-for-approval` and `-c` option
   and value pairs, in launch order (`pane_launch.launch`, paired and `--opt=<v>` forms, stopping at
   `--`). A Claude entry has no such field.
-- `pane_record.resume_arguments` gives `resume <id>`, then `--model <m>` when set, then the recorded
-  pairs unchanged. So a restored worker keeps its `model_reasoning_effort`, `service_tier`,
-  rate-limit nudge and `notify` settings. An entry without the field resumes with `resume <id>` and
-  `--model` only.
+- `pane_record.resume_arguments` passes the saved identity and policy to `member_launch.codex_command`.
+  The command uses `resume <id>` and keeps the saved effort, service tier, rate-limit notice and `notify` settings.
+  Configured producer resumes use the current model, effort and service tier.
 - The record omits `-c projects=...` so a resume uses the current launch folder after a move.
-  `codex_trust.trust_arguments` passes one `projects` value for the launch.
+  `member_launch.codex_command` passes one `projects` value when the launch needs folder trust.
   It trusts the launch folder. For a linked worktree, it also trusts the main checkout when Git confirms it.
 - `herdr.pane_native_process` reads pane membership for one foreground `codex`:
   - an `agent_session` equal to the row's `current_session` proves the pane;
@@ -148,6 +149,9 @@ Each upkeep run uses this order:
 2. Save the shared layout.
 3. Refresh the detection rules.
 4. Check and resume each selected producer through `stop_resume.resume_for_upkeep(row.id)`.
+5. Check unassigned nightly and main red results.
+
+If a Herdr step raises an exception, upkeep still checks those results and the job fails.
 
 `accounts.producer_upkeep_members()` reads the local staff snapshot.
 It selects local, unpaused producers from both families, including producers with exit holds.

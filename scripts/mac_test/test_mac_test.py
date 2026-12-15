@@ -36,7 +36,10 @@ from zoneinfo import ZoneInfo
 
 from scripts.lint.memory_test_support import write_config_fixture, commit_config_fixture, config_environment
 
-from scripts.production import staff
+from scripts.production import hold_words, staff
+from scripts.build_hold.build_hold_test_support import (
+    FIXTURE_HOLD_CLI, fixture_hold_words, fixture_words_patch, hold_cli_arguments,
+)
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
 from scripts.mac_test import claim_state, mac_test
 from scripts.mac_test.offload_test_support import OffloadCommandFixture
@@ -427,7 +430,9 @@ class MacTestCommandTests(NotificationGuardedTestCase):
         _ = path.write_text("#!/usr/bin/env python3\n" + source, encoding="utf-8")
         path.chmod(0o755)
 
-    def write_config(self, **changes: str | None) -> None:
+    def write_config(self, *, mac_enabled: str | None = None, **changes: str | None) -> None:
+        if mac_enabled is not None:
+            _ = write_config_fixture(self.config_path.with_name("build_targets.conf"), f"enabled.mac={mac_enabled}\n")
         values: dict[str, str] = {
             "ci_repo": "hanallc/hana",
             "ci_variable": "MACOS_CI",
@@ -462,11 +467,14 @@ class MacTestCommandTests(NotificationGuardedTestCase):
         environment: dict[str, str] | None = None,
         timeout: float = test_hang_guard.TEST_HANG_GUARD_SECS,
         subprocess_cli: bool = False,
+        verified: bool = True,
     ) -> subprocess.CompletedProcess[str]:
         selected_environment = self.environment if environment is None else environment
+        command_arguments = hold_cli_arguments(list(arguments)) if verified else list(arguments)
         if subprocess_cli:
+            wrapper = ["-c", FIXTURE_HOLD_CLI] if verified and arguments[0] == "block" else []
             return subprocess.run(
-                [sys.executable, str(SCRIPT), *arguments], cwd=self.root,
+                [sys.executable, *wrapper, str(SCRIPT), *command_arguments], cwd=self.root,
                 env=selected_environment, stdin=subprocess.DEVNULL, capture_output=True,
                 text=True, check=False, timeout=timeout, pass_fds=(self.writer_write_fd,))
         real_run = subprocess.run
@@ -514,13 +522,17 @@ class MacTestCommandTests(NotificationGuardedTestCase):
 
         with (mock.patch.object(subprocess, "run", side_effect=run),
               mock.patch.object(mac_test, "start_hold_recorder", side_effect=record)):
-            return invoke_cli(mac_test, mac_test.main, list(arguments), selected_environment, self.root)
+            if verified:
+                with fixture_words_patch():
+                    return invoke_cli(mac_test, mac_test.main, command_arguments, selected_environment, self.root)
+            return invoke_cli(mac_test, mac_test.main, command_arguments, selected_environment, self.root)
 
     def start_command(
         self, *arguments: str, environment: dict[str, str] | None = None
     ) -> subprocess.Popen[str]:
+        wrapper = ["-c", FIXTURE_HOLD_CLI] if arguments[0] == "block" else []
         process = subprocess.Popen(
-            [sys.executable, str(SCRIPT), *arguments],
+            [sys.executable, *wrapper, str(SCRIPT), *hold_cli_arguments(list(arguments))],
             cwd=self.root,
             env=self.environment if environment is None else environment,
             stdin=subprocess.DEVNULL,
@@ -994,7 +1006,7 @@ finally:
                 self.assertFalse((self.state_directory / "run.json").exists())
 
     def test_a_memory_wait_reservation_cannot_transfer_after_another_session_blocks_the_mac(self) -> None:
-        self.write_config(offload="on")
+        self.write_config(mac_enabled="on")
         waiter = self.start_child()
         runner = self.start_child()
         claimed = self.command("claim", "--pid", str(waiter.pid),
@@ -1010,7 +1022,7 @@ finally:
         self.assertEqual(self.run_state(), before)
 
     def test_free_now_reads_past_own_block_to_free_or_busy(self) -> None:
-        self.write_config(offload="on")
+        self.write_config(mac_enabled="on")
         _ = self.write_block(session=fixture_runtime_id("session-a"), free_message={"kind": "not_needed"})
         environment = self.unit_environment(fixture_runtime_id("session-a"))
         self.assert_command(self.command("free-now", environment=environment), 0, "free\n")
@@ -1236,9 +1248,9 @@ finally:
         self.assertEqual(path.read_bytes(), before)
 
     def test_free_now_answers_from_local_state_alone(self) -> None:
-        self.write_config(offload="off")
+        self.write_config(mac_enabled="off")
         self.assert_command(self.command("free-now"), 1, "off\n")
-        self.write_config(offload="on")
+        self.write_config(mac_enabled="on")
         self.assert_command(self.command("free-now"), 0, "free\n")
 
         owner = self.start_child()
@@ -1263,9 +1275,9 @@ finally:
         self.assert_command(self.command("free-now"), 1, "state\n")
         (self.state_directory / "block.json").unlink()
 
-        settings = self.root / "off.conf"
-        _ = write_config_fixture(settings, "offload=off\n", template="mac_test")
-        self.assert_command(self.command("free-now", "--settings", str(settings)), 1, "off\n")
+        settings = self.root / "other.conf"
+        _ = write_config_fixture(settings, template="mac_test")
+        self.assert_command(self.command("free-now", "--settings", str(settings)), 0, "free\n")
         self.assert_command(self.command("free-now"), 0, "free\n")
         self.assertEqual(self.logged_arguments("gh"), [])
 
@@ -1337,6 +1349,31 @@ finally:
                          + self.local_time(self.repository_claim("cargo-liner")["since"]))
         self.assertEqual(lines[2:], ["no block", "CI's Mac switch: not configured"])
 
+    def test_only_an_assigned_mac_claim_reaches_launch_permission_with_the_switch_off(self) -> None:
+        from scripts.build_hold.owning_session import NoOwningSession
+        from scripts.build_queue import admission_protocol as wire, placement
+
+        worktree = self.repository("hana")
+        mirror = claim_state.mac_repository_identity(str(worktree))
+        assert isinstance(mirror, claim_state.ResolvedMacMirror)
+        repository = mirror.claim_repository()
+        assert isinstance(repository, claim_state.MacRepositoryIdentity)
+        owner = self.start_child()
+        started = process_identity.process_start(owner.pid)
+        assert isinstance(started, process_identity.Started)
+        scope = claim_state.RepositoryScope(mirror.mirror_name, mirror.key)
+        assignment = placement.PlacementAssignment("episode", "attempt", placement.PlacementDestination(
+            "mac", "mac", "fixture-mac", scope), execution_identity.SourceKeyKnown("source"),
+            placement.SubmittingOwner("fixture", owner.pid, started.start), NoOwningSession(), time.time())
+        self.write_config(mac_enabled="off")
+
+        self.assert_command(self.claim_in(owner.pid, "hana tests", worktree), 12, "The mac lane is off\n")
+        self.assertEqual(self.claim_names(), [])
+        result = self.command("claim", "--pid", str(owner.pid), "--what", "hana tests", "--worktree", str(worktree),
+            "--mac-repository", json.dumps(repository.record()), "--assignment", wire.encode_reply(wire.Assignment(assignment)))
+        self.assert_command(result, 0, "claimed\n")
+        self.assertEqual(self.repository_claim("hana")["attempt"], assignment.attempt)
+
     def test_second_claim_for_one_repository_is_busy(self) -> None:
         hana = self.repository("hana")
         (hana / "crates").mkdir()
@@ -1380,7 +1417,7 @@ finally:
     def test_free_now_answers_for_the_named_repository(self) -> None:
         hana, liner = self.repository("hana"), self.repository("cargo-liner")
         (hana / "crates").mkdir()
-        self.write_config(offload="on")
+        self.write_config(mac_enabled="on")
         path = self.state_directory / "mirror-busy-hana.until"
         path.parent.mkdir(parents=True, exist_ok=True)
         for value, answer in ((str(time.time() + 120), "busy"), (str(time.time() - 1), "free"),
@@ -1416,7 +1453,7 @@ finally:
 
     def test_copy_claim_record_status_and_free_now(self) -> None:
         hana = self.repository("hana")
-        self.write_config(offload="on", ci_repo="")
+        self.write_config(mac_enabled="on", ci_repo="")
         owner = self.start_child()
         self.assert_command(self.copy_claim(owner.pid, hana), 0, "claimed\n")
         record = self.repository_claim("hana")
@@ -1519,7 +1556,7 @@ finally:
 
     def test_machine_wide_record_holds_every_repository_with_a_known_worktree(self) -> None:
         hana, liner = self.repository("hana"), self.repository("cargo-liner")
-        self.write_config(offload="on")
+        self.write_config(mac_enabled="on")
         owner, other = self.start_child(), self.start_child()
         record = self.write_machine_wide_record(owner.pid, hana)
         legacy = self.state_directory / "run.json"
@@ -1537,7 +1574,7 @@ finally:
 
     def test_machine_wide_record_outside_any_repository_holds_every_repository(self) -> None:
         hana, liner = self.repository("hana"), self.repository("cargo-liner")
-        self.write_config(offload="on")
+        self.write_config(mac_enabled="on")
         owner, other = self.start_child(), self.start_child()
         record = self.write_machine_wide_record(owner.pid, self.root / "elsewhere")
         legacy = self.state_directory / "run.json"
@@ -1693,6 +1730,7 @@ from datetime import datetime, timedelta, timezone
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
 from scripts.mac_test import mac_test
+from scripts.build_hold.build_hold_test_support import fixture_words_patch, hold_cli_arguments
 
 class Clock(datetime):
     tick: int = 0
@@ -1708,8 +1746,9 @@ for arguments in (
     ["unblock", "--holder", "alice"],
     ["block", "--holder", "alice", "--for", "second block"],
 ):
-    sys.argv = ["mac_test.py", *arguments]
-    assert mac_test.main() == 0
+    sys.argv = ["mac_test.py", *hold_cli_arguments(arguments)]
+    with fixture_words_patch():
+        assert mac_test.main() == 0
 """
         result = subprocess.run([str(SCRIPT.parents[2] / "scripts/lib/py"), "-c", source, str(SCRIPT.parent)],
                                 env=self.environment, capture_output=True, text=True, timeout=test_hang_guard.TEST_HANG_GUARD_SECS, check=False,
@@ -1727,10 +1766,16 @@ for arguments in (
         first = self.command("block", "--holder", "alice", "--for", "rendering")
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
         initial = self.block_state()
-        renewed = self.command("block", "--holder", "alice", "--for", "more rendering", "--hours", "5")
+        words = fixture_hold_words()
+        new_quote = "Keep the Mac blocked for the next render."
+        renewed = self.command("block", "--holder", "alice", "--for", "more rendering", "--hours", "5",
+                               "--quote", new_quote, "--source", str(words.source))
         self.assertEqual(renewed.returncode, 0, renewed.stdout + renewed.stderr)
         self.assertEqual(len(self.hold_events()), 1)
         self.assertEqual(self.block_state()["since"], initial["since"])
+        self.assertEqual(self.block_state()["words"], {
+            "quote": new_quote, "source": str(words.source), "said_at": words.said_at.isoformat(),
+        })
         result = self.command("unblock", "--holder", "alice")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         rows = self.hold_events(2)
@@ -1780,6 +1825,7 @@ for arguments in (
         _ = self.release_claim(os.getpid())
         _ = self.command("status")
         self.assertEqual(self.block_state()["state"], "active")
+        self.assertEqual(self.block_state()["words"], block["words"])
         self.assertEqual(len(self.hold_events()), 1)
 
     def test_pending_block_with_only_own_claim_activates_without_free_message(self) -> None:
@@ -1801,8 +1847,8 @@ for arguments in (
         self.assertEqual(self.logged_arguments("send-delivered"), [])
 
     def test_pending_block_waits_on_other_or_unrecorded_claim_beside_own_claim(self) -> None:
-        own_repository = self.repository("alpha")
-        other_repository = self.repository("beta")
+        own_repository = self.repository("hana")
+        other_repository = self.repository("cargo-liner")
         owner = self.start_child()
         other = self.start_child()
         environment = {**self.environment, "CLAUDE_CODE_SESSION_ID": "session-a"}
@@ -1842,6 +1888,18 @@ for arguments in (
         self.assertEqual(self.read_fixture_variable(), "false")
         self.assertEqual(self.logged_arguments("send-delivered"), [])
 
+    def test_block_refuses_unverified_words_before_changing_state(self) -> None:
+        arguments = ["block", "--holder", "alice", "--for", "rendering"]
+        for proof in ([], hold_cli_arguments(arguments)[len(arguments):]):
+            with self.subTest(proof=proof):
+                result = self.command(*arguments, *proof, verified=False)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("--quote" if not proof else "the source does not verify Nate's quote", result.stderr)
+                self.assertFalse((self.state_directory / "block.json").exists())
+                self.assertFalse((self.state_directory / "control.lock").exists())
+                self.assertEqual(self.logged_arguments("gh"), [])
+                self.assertEqual(self.read_fixture_variable(), "true")
+
     def test_block_records_state_and_turns_the_switch_off(self) -> None:
         environment = {**self.environment, "CLAUDE_CODE_SESSION_ID": "session-123"}
         result = self.command(
@@ -1874,6 +1932,7 @@ for arguments in (
                 "state",
                 "free_message",
                 "ci",
+                "words",
             },
         )
         self.assertEqual(block["version"], 2)
@@ -1882,9 +1941,16 @@ for arguments in (
         self.assertEqual(block["state"], "active")
         self.assertEqual(block["free_message"], {"kind": "not_needed"})
         self.assertEqual(block["ci"], "off_by_this_block")
+        words = fixture_hold_words()
+        self.assertEqual(block["words"], {
+            "quote": words.quote, "source": str(words.source), "said_at": words.said_at.isoformat(),
+        })
         self.assertEqual(self.gh_calls("variable set"), 1)
         self.assertIn("--body", self.logged_arguments("gh")[1])
         self.assertEqual(self.read_fixture_variable(), "false")
+        status = self.command("status")
+        self.assertEqual(status.returncode, 0, status.stdout + status.stderr)
+        self.assertIn(f'nate: "{words.quote}" (', status.stdout)
 
     def test_invalid_block_hours_write_nothing(self) -> None:
         for hours in ("0", "-1", "nan", "inf", "49"):
@@ -2163,6 +2229,7 @@ for arguments in (
             "free\n"
             + f"blocked by alice since {self.local_time(cast(str, block['since']), include_day=True)}, "
             + f"lifts {self.local_time(cast(str, block['expires']), include_day=True)}: release work\n"
+            + "nate's words: not recorded\n"
             + "CI's Mac switch: off (this block)\n"
             + "The block is past its time limit but could not lift: CI's Mac switch "
             + "could not be turned back on (gpg-agent is cold). Run github-warmup, "
@@ -2192,6 +2259,7 @@ for arguments in (
             "free\n"
             + "block pending for alice (a CI run may still use the Mac), "
             + f"lifts {self.local_time(cast(str, block['expires']), include_day=True)}: release work\n"
+            + "nate's words: not recorded\n"
             + "CI's Mac switch: off (this block)\n"
             + "The block is past its time limit but could not lift: CI's Mac switch "
             + "could not be turned back on (gpg-agent is cold). Run github-warmup, "
@@ -2214,6 +2282,7 @@ for arguments in (
             "free\n"
             + f"blocked by alice since {self.local_time(cast(str, block['since']), include_day=True)}, "
             + f"lifts {self.local_time(cast(str, block['expires']), include_day=True)}: release work\n"
+            + "nate's words: not recorded\n"
             + "CI's Mac switch: off (this block)\n",
         )
 
@@ -2236,6 +2305,7 @@ for arguments in (
             "free\n"
             + f"blocked by alice since {self.local_time(cast(str, block['since']), include_day=True)}, "
             + f"lifts {self.local_time(cast(str, block['expires']), include_day=True)}: rendering\n"
+            + f'nate: "{fixture_hold_words().quote}" (2026-10-01 11:30 EDT)\n'
             + "CI's Mac switch: still on (request lost)\n",
         )
 
@@ -3071,6 +3141,7 @@ subprocess.run = expire_gh
         self.assertEqual(active.since.isoformat(), since)
         self.assertEqual(active.expires, active.since + timedelta(hours=48))
         self.assertEqual(active.ci, "still_on")
+        self.assertIsInstance(active.words, hold_words.WordsNotRecorded)
 
         status = self.command("status")
         self.assertEqual(status.returncode, 0, status.stdout + status.stderr)
@@ -3078,6 +3149,10 @@ subprocess.run = expire_gh
         self.assertEqual(upgraded["version"], 2)
         self.assertEqual(upgraded["since"], since)
         self.assertEqual(upgraded["ci"], "off_by_this_block")
+        self.assertIn("nate's words: not recorded", status.stdout)
+        released = self.command("unblock", "--holder", "alice")
+        self.assertEqual(released.returncode, 0, released.stdout + released.stderr)
+        self.assertFalse((self.state_directory / "block.json").exists())
 
     def test_read_block_rejects_bad_json_missing_key_and_naive_time(self) -> None:
         self.state_directory.mkdir(parents=True)
@@ -5101,71 +5176,54 @@ class MachineOffOnPurposeTests(unittest.TestCase):
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             "CONF_DIR": str(self.root), "MAC_TEST_STATE_DIR": str(state),
             "BUILD_TARGETS_STATE_DIR": str(self.root / "targets"), "BUILD_HOLD_DIR": str(self.root / "holds")})))
-        _ = write_config_fixture(self.root / "mac_test.conf", "offload=off\n")
-        _ = write_config_fixture(self.root / "build_targets.conf")
-        _ = write_config_fixture(self.root / "hana_aws.conf")
+        _ = write_config_fixture(self.root / "mac_test.conf")
+        _ = write_config_fixture(self.root / "build_targets.conf", "enabled.mac=off\n")
         since = datetime.fromtimestamp(1000, timezone.utc)
         mac_test.write_block(state / "block.json", mac_test.ActiveMacBlock(
             "hana", "nate closes the Mac", since, since + timedelta(hours=1), mac_test.HolderQueue("hana"),
             mac_test.NO_SHOWRUNNER, "off_before", mac_test.FREE_MESSAGE_NOT_NEEDED))
 
-    def test_the_mac_block_and_offload_turn_off_only_the_mac(self) -> None:
-        self.assertIsInstance(mac_test.machine_off_on_purpose("mac"), mac_test.OffOnPurpose)
+    def test_the_switch_turns_off_only_its_machine(self) -> None:
+        self.assertTrue(mac_test.machine_switched_off("mac"))
         _ = write_config_fixture(self.root / "mac_linux.conf")
         with self.subTest(target="mac-linux"), redirect_stderr(io.StringIO()) as warnings:
-            self.assertIs(mac_test.machine_off_on_purpose("mac-linux"), mac_test.MACHINE_IN_USE)
+            self.assertFalse(mac_test.machine_switched_off("mac-linux"))
             self.assertEqual(warnings.getvalue(), "")
-        for target in ("natedev", "hana-aws"):
+        for target in ("natedev", "hana-gpu"):
             with self.subTest(target=target):
-                self.assertIs(mac_test.machine_off_on_purpose(target), mac_test.MACHINE_IN_USE)
+                self.assertFalse(mac_test.machine_switched_off(target))
                 _ = write_config_fixture(self.root / "build_targets.conf", f"enabled.{target}=off\n")
-                self.assertEqual(mac_test.machine_off_on_purpose(target),
-                                 mac_test.OffOnPurpose(f"enabled.{target}=off"))
+                self.assertTrue(mac_test.machine_switched_off(target))
 
-    def test_a_natedev_hold_in_force_turns_off_only_the_local_target(self) -> None:
+    def test_a_block_or_a_hold_does_not_turn_a_machine_off(self) -> None:
+        # A block and a hold stop work, not messages: the switch alone stops messages (List 2531).
+        _ = write_config_fixture(self.root / "build_targets.conf", "enabled.mac=on\n")
         holds = self.root / "holds"
         holds.mkdir()
         _ = (holds / "research").write_text("2026-11-23T00:00:00Z image work\n")
-        self.assertEqual(mac_test.machine_off_on_purpose("natedev"),
-                         mac_test.OffOnPurpose("research holds it: image work"))
-        self.assertIs(mac_test.machine_off_on_purpose("hana-aws"), mac_test.MACHINE_IN_USE)
-        (holds / "research").unlink()
-        self.assertIs(mac_test.machine_off_on_purpose("natedev"), mac_test.MACHINE_IN_USE)
-        holds.rmdir()
-        _ = holds.write_text("not a folder\n")
-        # An unreadable hold state counts as in use.
-        self.assertIs(mac_test.machine_off_on_purpose("natedev"), mac_test.MACHINE_IN_USE)
+        self.assertFalse(mac_test.machine_switched_off("mac"))
+        self.assertFalse(mac_test.machine_switched_off("natedev"))
 
     def test_the_gpu_route_switch_turns_off_only_the_gpu_target(self) -> None:
-        cloud_gate_conf = self.root / "cloud_gate.conf"
-        for value, expected in (("on", mac_test.MACHINE_IN_USE), ("bad", mac_test.MACHINE_IN_USE),
-                                ("off", mac_test.OffOnPurpose("hana_gpu_route_enabled=off"))):
-            _ = write_config_fixture(cloud_gate_conf, f"hana_gpu_route_enabled={value}\n")
+        registry = self.root / "build_targets.conf"
+        for value, expected in (("on", False), ("bad", False), ("off", True)):
+            _ = write_config_fixture(registry, f"enabled.hana-gpu={value}\n")
             with self.subTest(value=value):
-                self.assertEqual(mac_test.machine_off_on_purpose("hana-gpu"), expected)
-                self.assertIs(mac_test.machine_off_on_purpose("hana-aws"), mac_test.MACHINE_IN_USE)
+                self.assertIs(mac_test.machine_switched_off("hana-gpu"), expected)
+                self.assertFalse(mac_test.machine_switched_off("natedev"))
 
     def off_on_purpose(self, *arguments: str) -> int:
         with mock.patch.object(sys, "argv", ["mac_test.py", "off-on-purpose", *arguments]):
             return mac_test.main()
 
-    def test_off_on_purpose_exits_0_for_each_off_signal_and_1_in_use(self) -> None:
-        mac_test_conf, build_targets_conf = self.root / "mac_test.conf", self.root / "build_targets.conf"
-        _ = write_config_fixture(mac_test_conf, "offload=on\n")
-        # The block alone: it counts for every session but its holder.
+    def test_off_on_purpose_exits_0_only_when_the_mac_switch_is_off(self) -> None:
+        registry = self.root / "build_targets.conf"
         self.assertEqual(self.off_on_purpose(), 0)
-        self.assertEqual(self.off_on_purpose("--asking", "nate"), 0)
-        self.assertEqual(self.off_on_purpose("--asking", "hana"), 1)
-        (self.root / "mac-state/block.json").unlink()
+        # A clear check stored before List 2531 passes --asking. The switch alone decides.
+        self.assertEqual(self.off_on_purpose("--asking", "hana"), 0)
+        _ = write_config_fixture(registry, "enabled.mac=on\n")
         self.assertEqual(self.off_on_purpose(), 1)
-        for name, settings, path in (("offload", "offload=off\n", mac_test_conf),
-                                     ("enabled", "enabled.mac=off\n", build_targets_conf)):
-            _ = write_config_fixture(path, settings)
-            with self.subTest(signal=name):
-                self.assertEqual(self.off_on_purpose("--asking", "hana"), 0)
-            _ = write_config_fixture(path, settings.replace("=off", "=on"))
-            with self.subTest(signal=name, state="in use"):
-                self.assertEqual(self.off_on_purpose("--asking", "hana"), 1)
+        self.assertEqual(self.off_on_purpose("--asking", "nate"), 1)
 
 
 if __name__ == "__main__":

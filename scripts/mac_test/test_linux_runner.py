@@ -23,6 +23,7 @@ from scripts.lib.helper_tree_test_support import COPY_HELPERS, copy_helpers
 
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.build_targets import target_config
 from scripts.mac_test import eligibility, linux_runner, offload
 from scripts.mac_test.offload_test_commands import WORKSPACE_SWEEP_SETTINGS
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
@@ -172,7 +173,7 @@ class LinuxShellTests(unittest.TestCase):
         _ = write_config_fixture(self.root / "mac_test.conf", template="mac_test")
         _ = write_config_fixture(self.root / "user_zone.conf")
         _ = write_config_fixture(self.settings,
-            "offload=on\nhost=fake-linux\nkinds=test,check,doc\n"
+            "host=fake-linux\nkinds=test,check,doc\n"
             + "free_floor_gib=10\nbuild_budget_gib=32\ntarget_budget_gib=24\n"
             + "target_budget_gib.hana=31\ntarget_budget_gib.phase-copy=2\n"
             + "devshell.hana=ci\ndevshell.phase-copy=wrong\nskip.hana=test(gpu)\n"
@@ -185,7 +186,7 @@ class LinuxShellTests(unittest.TestCase):
             "targets=linux,mac\nkind.linux=ssh\nplatform.linux=linux\nsettings.linux=linux.conf\n"
             + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac.conf\n" + UNREACHABLE_WAIT_FIXTURE
         )
-        _ = (self.root / "mac.conf").write_text("offload=on\nhost=fake-mac\nlinux_only.phase-copy=\n")
+        _ = (self.root / "mac.conf").write_text("host=fake-mac\nlinux_only.phase-copy=\n")
         _ = (self.root / "lint.conf").write_text(WORKSPACE_SWEEP_SETTINGS)
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             "HOME": str(self.root), "XDG_CONFIG_HOME": str(self.root / ".config"),
@@ -495,8 +496,10 @@ class LinuxProcessTests(unittest.TestCase):
         self.process(102, cwd=self.root)
         self.deny_reads(environ=(102,), cwd=(102,), cmdline=(102,))
         self.use_private_processes()
+        linux = target_config.SshTarget("linux", "linux", Path("linux.conf"))
         with mock.patch.object(offload, "mirror_selector_script",
-                               return_value=linux_runner.mirror_selector_script(str(self.mirror))):
+                               return_value=linux_runner.mirror_selector_script(str(self.mirror))), \
+                mock.patch.object(eligibility, "configured_ssh_target", return_value=linux):
             script = offload.leftover_check_script(
                 eligibility.KnownRepository("hana", "https://example.invalid/hana"), "linux",
                 mode=offload.LeftoverCheckMode.SIGNAL_MIRROR_PROCESSES)
@@ -743,7 +746,7 @@ class LinuxCopyTests(unittest.TestCase):
         _ = registry.write_text("targets=linux\nkind.linux=ssh\nplatform.linux=linux\nsettings.linux=linux.conf\n"
                                 + UNREACHABLE_WAIT_FIXTURE)
         _ = write_config_fixture(self.root / "mac_test.conf", template="mac_test")
-        _ = write_config_fixture(self.root / "linux.conf", "host=fake-linux\noffload=on\n", template="mac_test")
+        _ = write_config_fixture(self.root / "linux.conf", "host=fake-linux\n", template="mac_test")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             "CONF_DIR": str(self.root),
         })))

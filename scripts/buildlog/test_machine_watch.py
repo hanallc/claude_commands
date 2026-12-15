@@ -19,7 +19,8 @@ from types import SimpleNamespace
 from typing import cast, final, override
 from unittest import mock
 
-from scripts.aws_target import hana_box, hana_placement
+from scripts.alerts import switch
+from scripts.aws_target import hana_placement, launch_watch
 from scripts.build_targets import mac_linux, target_config, targets
 from scripts.build_queue import admission_protocol, admission_records, placement, queue_snapshot
 from scripts.build_targets.target_config import RegisteredTarget, Target
@@ -27,6 +28,8 @@ from scripts.buildlog import ci, cli, mac_idle, mac_idle_alert, machine_facts, m
 from scripts.buildlog.mac_idle_test_support import NotificationGuardedTestCase
 from scripts.buildlog.test_index import use_test_log
 from scripts.direct import step_record
+from scripts.production import staff
+from scripts.production.staff_test_support import duty_holder_fixture
 from scripts.lib import conf
 from scripts.lint import memory_admit
 from scripts.lint.memory_test_support import admission_policy_fixture, write_config_fixture
@@ -45,19 +48,10 @@ def write_block(path: Path, block: mac_test.ActiveMacBlock) -> None:
     mac_test.write_block(path, block)
 
 
-class FakeController:
-    """A read-only Hana controller whose image is current or stale."""
-
-    def __init__(self, current: bool) -> None:
-        self.current: bool = current
-
-    def inspect(self) -> object:
-        snapshot = mock.Mock(spec=hana_box.HanaLifecycleEvidence)
-        snapshot.deployment = "deployment"
-        return snapshot
-
-    def image_is_current(self, _deployment: object) -> bool:
-        return self.current
+OUTAGE_HOLDER = duty_holder_fixture(staff.Duty.MACHINE_OUTAGE_ALERTS, "fixture-outage")
+QUEUE_HOLDER = duty_holder_fixture(staff.Duty.BUILD_QUEUE_ALERTS, "fixture-queue")
+OUTAGE_ADDRESS = f"staff:{OUTAGE_HOLDER.id}"
+QUEUE_ADDRESS = f"staff:{QUEUE_HOLDER.id}"
 
 
 @final
@@ -68,7 +62,6 @@ class MachineWatchTests(NotificationGuardedTestCase):
         self.paths = machine_watch.WatchPaths(Path(), mac_idle.MacIdlePaths(Path(), Path(), Path()))
         self.commands: list[list[str]] = []
         self.texts: list[str] = []
-        self.image_current = True
         self.gpu: tuple[str, ...] | hana_placement.HanaStepRefused = ("g6.xlarge",)
         self.ssh_state: targets.TargetState = targets.Free()
         self.refused: set[str] = set()
@@ -89,19 +82,17 @@ class MachineWatchTests(NotificationGuardedTestCase):
             "BUILDLOG_DIR": str(self.root / "buildlog"),
             "BUILD_HOLD_DIR": str(self.root / "holds"),
         }))
-        for stem in ("build_targets", "mac_test", "mac_linux", "hana_aws", "cloud_gate", "lint", "user_zone"):
+        for stem in ("build_targets", "mac_test", "mac_linux", "cloud_gate", "lint", "user_zone"):
             _ = write_config_fixture(config / f"{stem}.conf")
         (self.root / "mac-state").mkdir()
+        _ = self.enterContext(mock.patch.object(staff, "snapshot",
+            return_value=staff.StaffSnapshot((OUTAGE_HOLDER, QUEUE_HOLDER))))
         self.paths = machine_watch.watch_paths()
         _ = self.enterContext(mock.patch.object(ci, "check_runner_losses"))
         _ = self.enterContext(mock.patch.object(subprocess, "run", side_effect=self.fake_run))
         _ = self.enterContext(mock.patch.object(send_budget, "seconds", return_value=30.0))
-        _ = self.enterContext(mock.patch.object(hana_placement, "controller_for", side_effect=self.controller))
         _ = self.enterContext(mock.patch.object(hana_placement, "gpu_setup", side_effect=self.gpu_setup))
         _ = self.enterContext(mock.patch.object(targets, "ssh_target_state", side_effect=self.read_ssh_state))
-
-    def controller(self, *_args: object, **_kwargs: object) -> FakeController:
-        return FakeController(self.image_current)
 
     def gpu_setup(self, _transport: object) -> tuple[str, ...] | hana_placement.HanaStepRefused:
         return self.gpu
@@ -167,8 +158,6 @@ class MachineWatchTests(NotificationGuardedTestCase):
     def make_unusable(self, name: str) -> None:
         if name == "mac-linux":
             self.ssh_state = targets.Unreachable("failed probe")
-        elif name == "hana-aws":
-            self.image_current = False
         elif name == "hana-gpu":
             self.gpu = hana_placement.HanaStepRefused("Hana GPU setup is required.")
 
@@ -185,14 +174,22 @@ class MachineWatchTests(NotificationGuardedTestCase):
         settings = conf.read("build_targets")
         self.assertEqual(machine_watch.notice_seconds("mac", settings), self.notice("mac"))
         shared = self.notice("natedev")
-        for name in ("natedev", "mac-linux", "hana-aws", "hana-gpu"):
+        for name in ("natedev", "mac-linux", "hana-gpu"):
             with self.subTest(machine=name):
                 self.assertEqual(machine_watch.notice_seconds(name, settings), shared)
 
+    def test_missing_outage_duty_names_the_duty_for_the_console_owner(self) -> None:
+        owner = replace(OUTAGE_HOLDER, duties=())
+        _ = write_config_fixture(conf.path("console"), f"owner.default={owner.id}\n")
+        with mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((owner,))):
+            self.assertTrue(machine_watch.send_notice(self.target("hana-gpu"), machine_watch.NoticeKind.MESSAGE,
+                machine_watch.StepsWait(1), START, START + 60))
+        self.assertEqual(self.receivers(), [f"staff:{owner.id}"])
+        self.assertTrue(self.texts[0].startswith("No staff row holds machine-outage-alerts;"))
+
     def test_an_unusable_machine_sends_one_notice_to_its_receivers_after_its_notice_time(self) -> None:
-        sessions = ["bob", "builds"]
-        for name, receivers in (("mac", ["nate"]), ("mac-linux", ["nate"]),
-                                ("hana-aws", sessions), ("hana-gpu", sessions)):
+        sessions = [OUTAGE_ADDRESS]
+        for name, receivers in (("mac", ["nate"]), ("mac-linux", ["nate"]), ("hana-gpu", sessions)):
             with self.subTest(machine=name):
                 notice = self.notice(name)
                 self.commands.clear()
@@ -214,52 +211,23 @@ class MachineWatchTests(NotificationGuardedTestCase):
                     self.assertEqual(self.option("--key"), f"machine-watch-{name}-{int(START)}")
                     self.assertIn(f"{name} has run no work for {int(notice // 60)} min", self.texts[-1])
 
-    def test_notices_off_stops_only_the_named_machine_push(self) -> None:
-        _ = write_config_fixture(self.root / "config/build_targets.conf", "notices.mac=off\n")
-        _ = write_config_fixture(self.root / "config/mac_linux.conf", "enabled=on\n")
-        notice = self.notice("mac")
-        now = START + notice
-        self.mac_pass(now)
-        self.assertEqual(self.commands, [])
-        self.assertEqual(machine_watch.read_notice(self.paths.state / "mac.json"),
-                         {"since": START, "sent": False, "kind": machine_watch.NoticeKind.PUSH})
-
+    def test_machine_down_alert_switch_stops_every_machine_notice(self) -> None:
+        """With the Alerts row Machine down off, no machine sends a push or a message; the outage counts as sent."""
+        notice = self.notice("mac-linux")
         self.make_unusable("mac-linux")
-        self.watch("mac-linux", START)
-        self.watch("mac-linux", START + self.notice("mac-linux"))
-        self.assertEqual(self.receivers(), ["nate"])
-        self.assertEqual(self.option("--key"), f"machine-watch-mac-linux-{int(START)}")
+        def allowed(number: int) -> bool:
+            return number != machine_watch.MACHINE_DOWN_ALERT
 
-        self.waiting_pass("mac", now + 1)
-        self.waiting_pass("mac", now + 1 + notice)
-        self.assertEqual(self.receivers(), ["nate", "bob", "builds"])
-
-    def test_missing_notices_key_defaults_to_on(self) -> None:
-        path = self.root / "config/build_targets.conf"
-        _ = write_config_fixture(path, "notices.unknown=invalid\n")
-        _ = path.write_text(path.read_text().replace("notices.mac=on\n", ""))
-        settings = conf.read("build_targets")
-        now = START + self.notice("mac")
-        self.write_alert(now, "unreachable", "", 2)
-
-        with mock.patch.object(conf.ConfigRead, "value", autospec=True,
-                               side_effect=conf.ConfigRead.value) as read_value:
-            machine_watch.watch_machine(self.target("mac"), self.paths, now, settings)
-
-        self.assertEqual(self.receivers(), ["nate"])
-        self.assertEqual(self.option("--text-id"), "mac_idle.unreachable")
-        read_value.assert_any_call(settings, "notices.mac", conf.on_off, default=True, recover_invalid=False,
-                                   host_override=conf.HostOverride.IGNORED)
-
-    def test_invalid_notices_value_is_refused(self) -> None:
-        _ = write_config_fixture(self.root / "config/build_targets.conf", "notices.mac=invalid\n")
-        with self.assertRaisesRegex(conf.Unusable, r"notices\.mac='invalid': expected (on or off|one of on, off)"):
-            self.mac_pass(START + self.notice("mac"))
+        with mock.patch.object(switch, "allowed", side_effect=allowed):
+            self.watch("mac-linux", START)
+            self.watch("mac-linux", START + notice)
         self.assertEqual(self.commands, [])
+        self.assertEqual(machine_watch.read_notice(self.paths.state / "mac-linux.json"),
+                         {"since": START, "sent": True, "kind": machine_watch.NoticeKind.PUSH})
 
-    def test_steps_that_wait_on_an_idle_machine_message_bob_and_builds_once(self) -> None:
+    def test_steps_that_wait_on_an_idle_machine_message_the_outage_holder_once(self) -> None:
         """A machine that takes no work is ours to repair, so no machine sends a phone push for it."""
-        for name in ("natedev", "mac", "mac-linux", "hana-aws", "hana-gpu"):
+        for name in ("natedev", "mac", "mac-linux", "hana-gpu"):
             with self.subTest(machine=name):
                 notice = self.notice(name)
                 self.commands.clear()
@@ -273,11 +241,10 @@ class MachineWatchTests(NotificationGuardedTestCase):
                     self.waiting_pass(name, now)
                 self.assertEqual(self.commands, [])
                 self.waiting_pass(name, START + notice)
-                self.assertEqual(self.receivers(), ["bob", "builds"])
+                self.assertEqual(self.receivers(), [OUTAGE_ADDRESS])
                 self.waiting_pass(name, START + notice + 60)
-                self.assertEqual(self.receivers(), ["bob", "builds"])
-                self.assertEqual({self.option("--key", index) for index in (0, 1)},
-                                 {f"machine-watch-{name}-{int(START)}"})
+                self.assertEqual(self.receivers(), [OUTAGE_ADDRESS])
+                self.assertEqual(self.option("--key"), f"machine-watch-{name}-{int(START)}")
                 steps = "3 steps wait" if name == "mac" else "1 step waits"
                 self.assertIn(f"{steps} for it, and nobody turned it off.", self.texts[-1])
                 if name != "mac":
@@ -288,25 +255,13 @@ class MachineWatchTests(NotificationGuardedTestCase):
                     self.assertFalse((self.paths.state / f"{name}.json").exists())
                     for record in (self.root / "steps").glob("*.json"):
                         record.unlink()
-                    self.assertEqual(len(self.commands), 2)
+                    self.assertEqual(len(self.commands), 1)
 
     def test_a_machine_that_is_off_on_purpose_sends_nothing(self) -> None:
         config = self.root / "config"
-
-        def block(name: str) -> None:
-            since = datetime.fromtimestamp(START, timezone.utc)
-            write_block(target_config.ssh_target_state_directory(name) / "block.json", mac_test.ActiveMacBlock(
-                "research", "a recovery", since, since + timedelta(hours=4), mac_test.HolderQueue("research"),
-                mac_test.NO_SHOWRUNNER, "off_before", mac_test.FREE_MESSAGE_NOT_NEEDED))
-
-        for name, turn_off in (
-                ("natedev", lambda: write_config_fixture(config / "build_targets.conf", "enabled.natedev=off\n")),
-                ("mac", lambda: write_config_fixture(config / "mac_test.conf", "offload=off\n")),
-                ("mac-linux", lambda: block("mac-linux")),
-                ("hana-aws", lambda: write_config_fixture(config / "hana_aws.conf", "enabled=off\n")),
-                ("hana-gpu", lambda: write_config_fixture(config / "cloud_gate.conf", "enabled=off\n"))):
+        for name in ("natedev", "mac", "mac-linux", "hana-gpu"):
             with self.subTest(machine=name):
-                _ = turn_off()
+                _ = write_config_fixture(config / "build_targets.conf", f"enabled.{name}=off\n")
                 self.make_unusable(name)
                 # natedev has no unusable cause, so its outage is a step that waits for its hold.
                 if name == "natedev":
@@ -317,43 +272,81 @@ class MachineWatchTests(NotificationGuardedTestCase):
                     self.unusable_pass(name, now)
                 self.assertEqual(self.commands, [])
                 self.assertFalse((self.paths.state / f"{name}.json").exists())
-                self.assertIsInstance(mac_test.machine_off_on_purpose(name), mac_test.OffOnPurpose)
+                self.assertTrue(mac_test.machine_switched_off(name))
 
-    def test_hana_blocked_by_a_unit_is_off_on_purpose(self) -> None:
+    def test_a_mac_that_is_off_sends_no_text_for_its_linux_guest(self) -> None:
+        _ = write_config_fixture(self.root / "config/build_targets.conf", "enabled.mac=off\n")
+        self.make_unusable("mac-linux")
+        self.step("waiting", step_record.StepState.WAITING_SSH, ("mac-linux",), selected="mac-linux")
+        for now in (START, START + HOUR, START + 2 * HOUR):
+            self.unusable_pass("mac-linux", now)
+        self.assertEqual(self.commands, [])
+        self.assertFalse((self.paths.state / "mac-linux.json").exists())
+        self.assertTrue(machine_watch.cleared("mac-linux", START))
+
+    def test_a_blocked_machine_that_does_not_answer_is_reported(self) -> None:
+        # A block stops work, not messages: with the switch on, an outage is an error (List 2531).
         since = datetime.fromtimestamp(START, timezone.utc)
-        write_block(target_config.ssh_target_state_directory("hana-aws") / "block.json", mac_test.ActiveMacBlock(
+        write_block(target_config.ssh_target_state_directory("hana-gpu") / "block.json", mac_test.ActiveMacBlock(
             "research", "image work", since, since + timedelta(hours=4), mac_test.HolderQueue("research"),
             mac_test.NO_SHOWRUNNER, "off_before", mac_test.FREE_MESSAGE_NOT_NEEDED))
-        self.assertEqual(mac_test.machine_off_on_purpose("hana-aws"),
-                         mac_test.OffOnPurpose("research blocks it: image work"))
-        self.assertIs(mac_test.machine_off_on_purpose("hana-aws", mac_test.AskingSession("research")),
-                      mac_test.MACHINE_IN_USE)
+        self.assertFalse(mac_test.machine_switched_off("hana-gpu"))
+        self.make_unusable("hana-gpu")
+        self.step("waiting", step_record.StepState.WAITING_SSH, ("hana-gpu",), selected="hana-gpu")
+        for now in (START, START + HOUR, START + 2 * HOUR):
+            self.unusable_pass("hana-gpu", now)
+        self.assertNotEqual(self.commands, [])
 
     def publish_view(self, waiting: tuple[float, ...], running: tuple[str, ...] = (), *,
-                     eligibility: placement.HostEligibility = QUOTA_WAIT, fresh_until: float = math.inf) -> None:
-        """Register claude-aws and publish a queue view: one claude-aws candidate for each wait start, and the target
-        of each running step. The config fixture leaves the scaler out of the targets."""
+                     eligibility: placement.HostEligibility = QUOTA_WAIT, backup_ready: bool = False,
+                     fresh_until: float = math.inf, local_only: bool = False) -> None:
+        """Register the scaler and publish a queue view with one row for each wait."""
         _ = write_config_fixture(self.root / "config/build_targets.conf",
-                                 "targets=claude-aws,hana-aws,mac,mac-linux,natedev\n")
+                                 "targets=claude-aws,mac,mac-linux,natedev\n")
         candidate = SimpleNamespace(destination=SimpleNamespace(target="claude-aws"), eligibility=eligibility)
+        local = SimpleNamespace(destination=SimpleNamespace(target="natedev"),
+            eligibility=placement.AllowedHost() if backup_ready else placement.TemporaryExclusion("off"))
+        candidates = (local,) if local_only else (candidate, local)
+        gate_targets = placement.GateTargets(("natedev",), (), caller_supplied=True) if local_only else None
         view = SimpleNamespace(
-            waiting=tuple(SimpleNamespace(since=since, placement_candidates=(candidate,)) for since in waiting),
+            waiting=tuple(SimpleNamespace(since=since, placement_candidates=candidates, gate_targets=gate_targets)
+                          for since in waiting),
             running=tuple(SimpleNamespace(assignment_target=target) for target in running))
         published = SimpleNamespace(fresh_until=fresh_until, reading=SimpleNamespace(view=view))
         _ = self.enterContext(mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=published))
 
-    def test_a_run_that_waits_for_aws_with_no_start_messages_bob_and_builds_once(self) -> None:
+    def test_a_run_that_waits_for_aws_with_no_start_messages_the_outage_holder_once(self) -> None:
         """List 948: AWS started nothing while a run waited, and no notice went."""
         notice = self.notice("claude-aws")
-        self.publish_view((START, START + 60))
+        reason = "Spot capacity is unavailable in every configured region"
+        self.publish_view((START, START + 60), eligibility=placement.TemporaryExclusion(reason))
         for now in (START, START + notice - 1):
             self.watch("claude-aws", now)
         self.assertEqual(self.commands, [])
         self.watch("claude-aws", START + notice)
         self.watch("claude-aws", START + notice + 60)
-        self.assertEqual(self.receivers(), ["bob", "builds"])
+        self.assertEqual(self.receivers(), [OUTAGE_ADDRESS])
         self.assertEqual(self.option("--key"), f"machine-watch-claude-aws-{int(START)}")
-        self.assertIn("2 steps wait for it, and nobody turned it off.", self.texts[-1])
+        self.assertIn(f"2 steps wait for it. AWS reports {reason}.", self.texts[-1])
+
+    def test_the_aws_alert_switch_stops_only_the_aws_notice(self) -> None:
+        """The Alerts row AWS off stops the claude-aws notice; another machine still sends its notice."""
+        notice = self.notice("claude-aws")
+        self.publish_view((START,))
+        def allowed(number: int) -> bool:
+            return number != machine_watch.AWS_ALERT
+
+        with mock.patch.object(switch, "allowed", side_effect=allowed):
+            self.watch("claude-aws", START)
+            self.watch("claude-aws", START + notice)
+            self.assertEqual(self.commands, [])
+            self.assertEqual(machine_watch.read_notice(self.paths.state / "claude-aws.json"),
+                             {"since": START, "sent": True, "kind": machine_watch.NoticeKind.MESSAGE})
+            mac_linux_notice = self.notice("mac-linux")
+            self.make_unusable("mac-linux")
+            self.watch("mac-linux", START)
+            self.watch("mac-linux", START + mac_linux_notice)
+        self.assertNotEqual(self.commands, [])
 
     def test_a_good_aws_start_moves_the_outage_start_and_a_refusal_does_not(self) -> None:
         notice = self.notice("claude-aws")
@@ -366,18 +359,146 @@ class MachineWatchTests(NotificationGuardedTestCase):
         self.watch("claude-aws", START + 600 + notice)
         self.assertEqual(self.option("--key"), f"machine-watch-claude-aws-{int(START + 600)}")
 
-    def test_aws_off_on_purpose_sends_nothing_and_the_natedev_hold_does_not_count(self) -> None:
+    def test_aws_daily_limit_messages_at_once(self) -> None:
+        registry = self.root / "config/build_targets.conf"
+        _ = write_config_fixture(registry, "enabled.claude-aws=on\n")
+        for reason, words in (("daily_limit", "daily spending limit"),
+                              ("The Spot interruption retry limit is reached", "retry limit")):
+            with self.subTest(reason=reason):
+                (self.paths.state / "claude-aws.json").unlink(missing_ok=True)
+                self.commands.clear()
+                self.texts.clear()
+                self.publish_view((START,), eligibility=placement.TemporaryExclusion(reason), backup_ready=True)
+                self.watch("claude-aws", START)
+                self.assertEqual(self.commands, [])
+
+                self.publish_view((START,), eligibility=placement.TemporaryExclusion(reason))
+                self.watch("claude-aws", START)
+                self.watch("claude-aws", START + self.notice("claude-aws"))
+                self.assertEqual(self.receivers(), [OUTAGE_ADDRESS])
+                self.assertIn(words, self.texts[0].lower())
+                self.assertIn("0 min", self.texts[0])
+
+    def test_the_natedev_hold_does_not_switch_off_aws(self) -> None:
+        self.publish_view((START,), eligibility=placement.AllowedHost())
+        holds = self.root / "holds"
+        holds.mkdir()
+        _ = (holds / "nate").write_text("2026-11-23T00:00:00Z kernel update\n")
+        self.assertFalse(mac_test.machine_switched_off("claude-aws"))
+
+    def test_aws_switched_off_sends_nothing_while_a_backup_is_on(self) -> None:
         notice = self.notice("claude-aws")
-        self.publish_view((START,))
-        self.assertIs(mac_test.machine_off_on_purpose("claude-aws"), mac_test.MACHINE_IN_USE)
-        with mock.patch.object(mac_test, "local_hold", return_value=mac_test.OffOnPurpose("hold")):
-            self.assertIs(mac_test.machine_off_on_purpose("claude-aws"), mac_test.MACHINE_IN_USE)
-        _ = write_config_fixture(self.root / "config/cloud_gate.conf", "enabled=off\n")
-        self.assertEqual(mac_test.machine_off_on_purpose("claude-aws"), mac_test.OffOnPurpose("enabled=off"))
+        self.publish_view((START,), eligibility=placement.TemporaryExclusion("off"))
+        self.assertFalse(mac_test.machine_switched_off("claude-aws"))
+        _ = write_config_fixture(self.root / "config/build_targets.conf", "enabled.claude-aws=off\n")
+        self.assertTrue(mac_test.machine_switched_off("claude-aws"))
         for now in (START, START + notice, START + 2 * notice):
             self.watch("claude-aws", now)
         self.assertEqual(self.commands, [])
         self.assertFalse((self.paths.state / "claude-aws.json").exists())
+
+    def test_all_gate_targets_off_sends_one_blocked_notice_per_receiver(self) -> None:
+        registry = self.root / "config/build_targets.conf"
+        notice = self.paths.state / "claude-aws.json"
+        for switch_closed in (True, False):
+            with self.subTest(switch_closed=switch_closed):
+                self.commands.clear()
+                self.texts.clear()
+                self.publish_view((START,), eligibility=placement.TemporaryExclusion("off"), local_only=not switch_closed)
+                _ = write_config_fixture(registry,
+                    "enabled.claude-aws=off\nenabled.natedev=off\nenabled.mac-linux=off\n" if switch_closed else
+                    "lanes.claude-aws.claude_commands=0\nlanes.natedev.claude_commands=0\nlanes.mac-linux.claude_commands=0\n"
+                    + "enabled.claude-aws=on\nenabled.natedev=on\nenabled.mac-linux=on\n")
+
+                self.watch("claude-aws", START)
+                self.watch("claude-aws", START + 60)
+                self.assertEqual(self.receivers(), [OUTAGE_ADDRESS])
+                self.assertIn("has blocked steps for 0 min", self.texts[0])
+                self.assertIn("All gate targets are off.", self.texts[0])
+                self.assertEqual(self.option("--key"), f"machine-watch-claude-aws-{int(START)}")
+
+                _ = write_config_fixture(registry,
+                    "enabled.claude-aws=off\nenabled.natedev=on\nlanes.natedev.claude_commands=1\n")
+                self.watch("claude-aws", START + 120)
+                self.assertEqual(self.receivers(), [OUTAGE_ADDRESS])
+                self.assertFalse(notice.exists())
+
+    def test_all_gate_targets_off_needs_a_fresh_wait(self) -> None:
+        registry = self.root / "config/build_targets.conf"
+        _ = write_config_fixture(registry, "enabled.claude-aws=off\nenabled.natedev=off\nenabled.mac-linux=off\n")
+        for waits, fresh_until in (((), math.inf), ((START,), START - 1)):
+            with self.subTest(waits=waits):
+                self.publish_view(waits, eligibility=placement.TemporaryExclusion("off"), fresh_until=fresh_until)
+                self.watch("claude-aws", START)
+                self.assertEqual(self.receivers(), [])
+
+    def test_alert_66_switch_stops_the_aws_capacity_notice(self) -> None:
+        config = self.root / "config"
+        _ = (config / "alerts.conf").write_text("off=66\n")
+        _ = write_config_fixture(config / "build_targets.conf", "enabled.claude-aws=on\n")
+        self.publish_view((START,), eligibility=placement.TemporaryExclusion(
+            "Spot capacity is unavailable in every configured region"))
+        self.watch("claude-aws", START + self.notice("claude-aws"))
+        self.assertEqual(self.receivers(), [])
+
+    def test_aws_daily_limit_messages_while_another_aws_gate_runs(self) -> None:
+        self.publish_view((START,), ("claude-aws",), eligibility=placement.TemporaryExclusion("daily_limit"))
+        self.watch("claude-aws", START)
+        self.assertEqual(self.receivers(), [OUTAGE_ADDRESS])
+        self.assertIn("daily spending limit", self.texts[0])
+
+    def test_switching_aws_off_suppresses_the_daily_limit_notice(self) -> None:
+        self.publish_view((START,), eligibility=placement.TemporaryExclusion("AWS daily limit reached"))
+        _ = write_config_fixture(self.root / "config/build_targets.conf", "enabled.claude-aws=off\n")
+        self.watch("claude-aws", START)
+        self.assertEqual(self.receivers(), [])
+
+    def test_switching_aws_off_during_capacity_backoff_ends_the_notice(self) -> None:
+        registry = self.root / "config/build_targets.conf"
+        path = self.paths.state / "claude-aws.json"
+        for already_sent in (False, True):
+            with self.subTest(already_sent=already_sent):
+                path.unlink(missing_ok=True)
+                self.commands.clear()
+                self.texts.clear()
+                _ = write_config_fixture(registry, "enabled.claude-aws=on\n")
+                self.publish_view((START,), eligibility=placement.TemporaryExclusion(
+                    "Spot capacity is unavailable in every configured region"))
+                self.write_launches({"time": START + 60, "result": "launched", "attempt": "earlier"})
+                now = START + 60 + (self.notice("claude-aws") if already_sent else 0)
+                expected_receivers = [OUTAGE_ADDRESS] if already_sent else []
+                self.watch("claude-aws", now)
+                self.assertEqual(self.receivers(), expected_receivers)
+                self.assertTrue(path.exists())
+                _ = write_config_fixture(registry, "enabled.claude-aws=off\n")
+                self.watch("claude-aws", now + 1)
+                self.assertEqual(self.receivers(), expected_receivers)
+                self.assertFalse(path.exists())
+                self.publish_view((START,), eligibility=placement.TemporaryExclusion("off"))
+                self.watch("claude-aws", now + 2)
+                self.assertEqual(self.receivers(), expected_receivers)
+
+    def test_another_launch_keeps_the_daily_limit_notice_key(self) -> None:
+        self.publish_view((START,), eligibility=placement.TemporaryExclusion("daily_limit"))
+        self.watch("claude-aws", START)
+        self.assertEqual(self.receivers(), [OUTAGE_ADDRESS])
+        key = self.option("--key")
+        self.write_launches({"time": START + 60, "result": "launched", "attempt": "outside-limit"})
+        self.watch("claude-aws", START + 61)
+        self.assertEqual(self.receivers(), [OUTAGE_ADDRESS])
+        self.assertEqual(self.option("--key"), key)
+
+    def test_a_stale_view_keeps_the_sent_aws_daily_limit_notice(self) -> None:
+        limit = placement.TemporaryExclusion("daily_limit")
+        self.publish_view((START,), eligibility=limit, fresh_until=START + 1)
+        self.watch("claude-aws", START)
+        notice = self.paths.state / "claude-aws.json"
+        saved = notice.read_bytes()
+        self.watch("claude-aws", START + 2)
+        self.assertEqual(notice.read_bytes() if notice.exists() else b"", saved)
+        self.publish_view((START,), eligibility=limit)
+        self.watch("claude-aws", START + 3)
+        self.assertEqual(self.receivers(), [OUTAGE_ADDRESS])
 
     def test_a_running_aws_gate_a_fixed_exclusion_or_a_stale_view_sends_nothing(self) -> None:
         notice = self.notice("claude-aws")
@@ -406,6 +527,22 @@ class MachineWatchTests(NotificationGuardedTestCase):
         self.write_launches({"time": START + 60, "result": "launched"})
         self.assertIs(machine_watch.refused_credential(), machine_watch.USABLE)
 
+    def test_an_unchanged_journal_reuses_the_saved_evidence(self) -> None:
+        """A pass reads no journal or index byte when the journal has not changed since the saved read."""
+        from scripts.aws_target import ledger
+
+        refused = {"result": "refused", "error_code": "AuthFailure"}
+        self.write_launches({"time": START - 10 * HOUR, "result": "launched"}, {"time": START - 2 * HOUR, **refused})
+        log = target_config.ssh_target_state_directory("aws") / "cloud-gate-launches.jsonl"
+        os.utime(log, (START - 60, START - 60))
+        outage = machine_watch.Outage(machine_watch.Unusable("AWS could not authenticate the launch credentials."),
+                                      START - 2 * HOUR)
+        self.assertEqual(machine_watch.refused_credential(), outage)
+        with mock.patch.object(ledger, "GateSpendingReader", side_effect=AssertionError("journal read")):
+            self.assertEqual(machine_watch.refused_credential(), outage)
+        self.write_launches({"time": START + 60, "result": "launched"})
+        self.assertIs(machine_watch.refused_credential(), machine_watch.USABLE)
+
     def test_a_capacity_refusal_does_not_end_a_credential_refusal_run(self) -> None:
         """The watch reads the run as the AWS page does: a capacity refusal is part of the run."""
         refused = {"result": "refused", "error_code": "AuthFailure"}
@@ -415,14 +552,25 @@ class MachineWatchTests(NotificationGuardedTestCase):
         self.assertEqual(machine_watch.refused_credential(), machine_watch.Outage(
             machine_watch.Unusable("AWS could not authenticate the launch credentials."), START - 3 * HOUR))
 
+    def test_a_fallback_counts_only_when_no_row_before_the_newest_launch_requested_its_attempt(self) -> None:
+        """The watch reads from the newest good launch on, but a request row before it still names its attempt."""
+        refused = {"result": "fallback", "error_code": "AuthFailure"}
+        self.write_launches({"time": START - 3 * HOUR, "result": "refused", "attempt": "a", "error_code": "AuthFailure"},
+                            {"time": START - 2 * HOUR, "result": "launched", "attempt": "b"},
+                            {"time": START - HOUR, "attempt": "a", **refused})
+        self.assertIs(machine_watch.refused_credential(), machine_watch.USABLE)
+        self.write_launches({"time": START, "attempt": "c", **refused})
+        self.assertEqual(machine_watch.refused_credential(), machine_watch.Outage(
+            machine_watch.Unusable("AWS could not authenticate the launch credentials."), START))
+
     def test_an_old_credential_refusal_sends_at_the_first_pass(self) -> None:
         notice = self.notice("hana-gpu")
         self.write_launches({"time": START - notice, "result": "refused", "error_code": "AuthFailure"})
         self.watch("hana-gpu", START)
-        self.assertEqual(self.receivers(), ["bob", "builds"])
+        self.assertEqual(self.receivers(), [OUTAGE_ADDRESS])
         self.write_launches({"time": START + 60, "result": "refused", "error_code": "AuthFailure"})
         self.watch("hana-gpu", START + 120)
-        self.assertEqual(self.receivers(), ["bob", "builds"])
+        self.assertEqual(self.receivers(), [OUTAGE_ADDRESS])
         self.assertEqual(self.option("--key"), f"machine-watch-hana-gpu-{int(START - notice)}")
         self.assertIn("AWS could not authenticate the launch credentials.", self.texts[-1])
 
@@ -443,14 +591,14 @@ class MachineWatchTests(NotificationGuardedTestCase):
         self.assertTrue(machine_watch.cleared("mac-linux", START))
         for now in (answered + notice - 1, answered + notice, answered + notice + 60):
             self.watch("mac-linux", now)
-        self.assertEqual(self.receivers(), ["nate", "bob", "builds"])
+        self.assertEqual(self.receivers(), ["nate", OUTAGE_ADDRESS])
         self.assertEqual(self.option("--key"), f"machine-watch-mac-linux-{int(answered)}")
         self.make_unusable("mac-linux")
         lost = answered + 2 * notice
         offload.write_backoff(lost + notice + 60, "mac-linux", strict=True)
         for now in (lost, lost + notice, lost + notice + 60):
             self.watch("mac-linux", now)
-        self.assertEqual(self.receivers(), ["nate", "bob", "builds", "nate"])
+        self.assertEqual(self.receivers(), ["nate", OUTAGE_ADDRESS, "nate"])
         self.assertEqual(self.option("--key"), f"machine-watch-mac-linux-{int(lost)}")
         self.assertFalse(machine_watch.cleared("mac-linux", lost))
 
@@ -461,10 +609,10 @@ class MachineWatchTests(NotificationGuardedTestCase):
         free = START + notice + 60
         for now in (free, free + notice - 1, free + notice, free + notice + 60):
             self.mac_pass(now, "idle", "free", 3)
-        self.assertEqual(self.receivers(), ["nate", "bob", "builds"])
+        self.assertEqual(self.receivers(), ["nate", OUTAGE_ADDRESS])
         self.assertEqual(self.option("--key"), f"machine-watch-mac-{int(free)}")
         self.mac_pass(free + notice + 120)
-        self.assertEqual(self.receivers(), ["nate", "bob", "builds", "nate"])
+        self.assertEqual(self.receivers(), ["nate", OUTAGE_ADDRESS, "nate"])
 
     def test_a_disk_exclusion_with_waiting_steps_is_one_outage(self) -> None:
         """A free, disk and free Mac with waiting steps is one outage and sends one message."""
@@ -472,7 +620,7 @@ class MachineWatchTests(NotificationGuardedTestCase):
         for now, cause in ((START, "free"), (START + 60, "disk"), (START + 120, "free"),
                            (START + notice, "disk"), (START + notice + 60, "free")):
             self.mac_pass(now, "idle", cause, 3)
-        self.assertEqual(self.receivers(), ["bob", "builds"])
+        self.assertEqual(self.receivers(), [OUTAGE_ADDRESS])
         self.assertEqual(self.option("--key"), f"machine-watch-mac-{int(START)}")
 
     def test_each_wait_state_counts_only_for_the_machine_it_waits_for(self) -> None:
@@ -482,24 +630,21 @@ class MachineWatchTests(NotificationGuardedTestCase):
                                          (states.WAITING_SSH, "mac-linux", {"mac-linux"}),
                                          (states.WAITING_SSH, "", set[str]())):
             with self.subTest(state=state, selected=selected):
-                self.step("waiting", state, ("natedev", "mac", "mac-linux", "hana-aws"), selected=selected)
-                self.assertEqual({name for name in ("natedev", "mac", "mac-linux", "hana-aws")
+                self.step("waiting", state, ("natedev", "mac", "mac-linux", "hana-gpu"), selected=selected)
+                self.assertEqual({name for name in ("natedev", "mac", "mac-linux", "hana-gpu")
                                   if machine_watch.waiting_steps(self.step_target(name))}, counted)
 
-    def test_a_natedev_hold_in_force_is_off_on_purpose(self) -> None:
+    def test_a_natedev_hold_in_force_does_not_stop_the_notice(self) -> None:
+        # A hold stops work, not messages: with the switch on, an outage is an error (List 2531).
         holds = self.root / "holds"
         holds.mkdir()
         _ = (holds / "nate").write_text("2026-11-23T00:00:00Z kernel update\n")
-        self.assertEqual(mac_test.machine_off_on_purpose("natedev"), mac_test.OffOnPurpose("nate holds it: kernel update"))
+        self.assertFalse(mac_test.machine_switched_off("natedev"))
         self.step("waiting", step_record.StepState.WAITING_HOLD, ("natedev",))
         for now in (START, START + 2 * HOUR):
             self.watch("natedev", now)
-        self.assertEqual(self.commands, [])
-        self.assertFalse((self.paths.state / "natedev.json").exists())
-        (holds / "nate").unlink()
-        holds.rmdir()
-        _ = holds.write_text("not a folder\n")
-        self.assertIs(mac_test.machine_off_on_purpose("natedev"), mac_test.MACHINE_IN_USE)
+        self.assertNotEqual(self.commands, [])
+        self.assertTrue((self.paths.state / "natedev.json").exists())
 
     def test_a_lost_outage_ends_the_push_and_a_live_one_keeps_it(self) -> None:
         notice = self.notice("mac-linux")
@@ -574,7 +719,7 @@ class MachineWatchTests(NotificationGuardedTestCase):
                     with self.assertRaises(subprocess.TimeoutExpired):
                         _ = mac_linux.read_guest_main(guest, runner=ssh_answer)
                 elif case in ("authenticated answer", "answer then failure"):
-                    with mock.patch.object(mac_linux, "time_ns", return_value=int((after_retry - 0.5) * 1_000_000_000)):
+                    with mock.patch.object(offload, "probe_start_ns", return_value=int((after_retry - 0.5) * 1_000_000_000)):
                         _ = mac_linux.read_guest_main(guest, runner=ssh_answer)
                     if case == "answer then failure":
                         offload.write_backoff(after_retry + notice + 1, "mac-linux", strict=True)
@@ -646,7 +791,7 @@ class MachineWatchTests(NotificationGuardedTestCase):
             "research", reason, since, since + timedelta(hours=4), mac_test.RecordedSession("research", "research"),
             showrunner, "off_before", mac_test.FREE_MESSAGE_NOT_NEEDED))
 
-    def test_an_idle_unit_block_messages_bob_and_the_holder_showrunner_once(self) -> None:
+    def test_an_idle_unit_block_messages_the_duty_holder_and_the_block_holder_showrunner_once(self) -> None:
         notice = self.notice("mac")
         self.idle_block("P15 F11 L0 run", mac_test.NamedShowrunner("builds"))
         for now in (START + 60, START + notice - 1):
@@ -654,7 +799,7 @@ class MachineWatchTests(NotificationGuardedTestCase):
         self.assertEqual(self.commands, [])
         for now in (START + notice, START + notice + 60):
             self.mac_pass(now, "idle", "blocked", 0)
-        self.assertEqual(self.receivers(), ["bob", "builds"])
+        self.assertEqual(self.receivers(), [QUEUE_ADDRESS, "builds"])
         self.assertEqual({self.option("--key", index) for index in (0, 1)},
                          {f"machine-watch-mac-block-{int(START)}"})
         self.assertIn(f"research has blocked the Mac for {int(notice // 60)} min", self.texts[0])
@@ -666,7 +811,7 @@ class MachineWatchTests(NotificationGuardedTestCase):
         self.mac_pass(START + notice, "idle", "blocked", 0)
         self.assertEqual(self.commands, [])
         self.mac_pass(placed + notice, "idle", "blocked", 0)
-        self.assertEqual(self.receivers(), ["bob", "builds"])
+        self.assertEqual(self.receivers(), [QUEUE_ADDRESS, "builds"])
         self.assertEqual(self.option("--key"), f"machine-watch-mac-block-{int(placed)}")
 
     def test_a_new_idle_block_sends_again(self) -> None:
@@ -677,7 +822,7 @@ class MachineWatchTests(NotificationGuardedTestCase):
         self.idle_block("P16 F2 L0 run", mac_test.NamedShowrunner("builds"), renewed)
         for now in (renewed + notice - 1, renewed + notice, renewed + notice + 60):
             self.mac_pass(now, "idle", "blocked", 0)
-        self.assertEqual(self.receivers(), ["bob", "builds", "bob", "builds"])
+        self.assertEqual(self.receivers(), [QUEUE_ADDRESS, "builds", QUEUE_ADDRESS, "builds"])
         self.assertEqual(self.option("--key"), f"machine-watch-mac-block-{int(renewed)}")
 
     def test_a_partial_block_send_retries_only_the_failed_receiver(self) -> None:
@@ -689,7 +834,7 @@ class MachineWatchTests(NotificationGuardedTestCase):
         self.refused = set()
         for now in (START + notice + 60, START + notice + 120):
             self.mac_pass(now, "idle", "blocked", 0)
-        self.assertEqual(self.receivers(), ["bob", "builds", "builds"])
+        self.assertEqual(self.receivers(), [QUEUE_ADDRESS, "builds", "builds"])
 
     def test_a_failed_block_check_does_not_stop_the_mac_push(self) -> None:
         notice = self.notice("mac")
@@ -707,13 +852,13 @@ class MachineWatchTests(NotificationGuardedTestCase):
         with mock.patch.object(mac_idle, "unit_labels_for",
                                return_value={"research": UnitLabels("research", showrunner="sdlc")}):
             self.mac_pass(START + notice, "idle", "blocked", 0)
-        self.assertEqual(self.receivers(), ["bob", "sdlc"])
+        self.assertEqual(self.receivers(), [QUEUE_ADDRESS, "sdlc"])
 
     def test_a_block_that_nate_ordered_sends_no_message(self) -> None:
         notice = self.notice("mac")
         for reason, offload in (("nate closes the Mac", "on"), ("P15 F11 L0 run", "off")):
             with self.subTest(reason=reason, offload=offload):
-                _ = write_config_fixture(self.root / "config/mac_test.conf", f"offload={offload}\n")
+                _ = write_config_fixture(self.root / "config/build_targets.conf", f"enabled.mac={offload}\n")
                 self.idle_block(reason, mac_test.NamedShowrunner("builds"))
                 for now in (START + notice, START + 2 * notice):
                     self.mac_pass(now, "idle", "blocked", 0)
@@ -721,18 +866,35 @@ class MachineWatchTests(NotificationGuardedTestCase):
 
     def test_a_failed_machine_check_does_not_stop_the_other_machines(self) -> None:
         self.make_unusable("mac-linux")
-        self.make_unusable("hana-aws")
-        broken = [OSError("fixture"), machine_watch.Outage(machine_watch.Unusable("x"), machine_watch.FIRST_SEEN),
-                  machine_watch.USABLE, machine_watch.Outage(machine_watch.Unusable("y"), machine_watch.FIRST_SEEN)]
-        # The Mac has its own reading, so the four results go to hana-aws, mac-linux, natedev and hana-gpu.
+        broken = [machine_watch.Outage(machine_watch.Unusable("x"), machine_watch.FIRST_SEEN), OSError("fixture"),
+                  machine_watch.Outage(machine_watch.Unusable("y"), machine_watch.FIRST_SEEN)]
+        # The Mac has its own reading, so the three results go to mac-linux, natedev and hana-gpu.
         self.assertEqual([target.name for target in machine_watch.machines() if target.name != "mac"],
-                         ["hana-aws", "mac-linux", "natedev", "hana-gpu"])
+                         ["mac-linux", "natedev", "hana-gpu"])
         with mock.patch.object(machine_watch, "unusable", side_effect=broken), \
              mock.patch.object(mac_idle, "watch_once"), redirect_stderr(io.StringIO()) as errors:
             machine_watch.watch_once(self.paths, START)
-        self.assertIn("hana-aws check failed: fixture", errors.getvalue())
+        self.assertIn("natedev check failed: fixture", errors.getvalue())
         saved = sorted(path.stem for path in self.paths.state.glob("*.json"))
         self.assertEqual(saved, ["hana-gpu", "mac-linux"])
+
+    def test_cost_read_watch_reports_invalid_status(self) -> None:
+        directory = target_config.ssh_target_state_directory("aws")
+        with (mock.patch.object(machine_watch, "watch_machine"), mock.patch.object(mac_idle, "watch_once"),
+              mock.patch.object(launch_watch, "start", side_effect=(None, None, OSError("fixture"))) as start,
+              redirect_stderr(io.StringIO()) as errors):
+            machine_watch.watch_once(self.paths, START)
+            self.assertEqual(errors.getvalue(), "")
+            directory.mkdir(parents=True, exist_ok=True)
+            _ = (directory / "cost-ledger.json").write_text("damaged ledger\n")
+            machine_watch.watch_once(self.paths, START)
+            self.assertEqual(errors.getvalue(), "")
+            _ = (directory / "cost-read-status.json").write_text('{"last_attempt_at":false}\n')
+            machine_watch.watch_once(self.paths, START)
+        self.assertEqual(start.call_args_list, [mock.call(directory)] * 3)
+        self.assertIn("AWS launch watch failed: fixture", errors.getvalue())
+        self.assertIn("AWS cost read check failed: cost read status is unavailable: last_attempt_at", errors.getvalue())
+        self.assertEqual(self.commands, [])
 
     def test_minute_sample_runs_the_watch_on_natedev(self) -> None:
         _ = write_config_fixture(self.root / "config/build_admission.conf")
@@ -749,6 +911,24 @@ class MachineWatchTests(NotificationGuardedTestCase):
         stale = START + mac_idle_alert.read_idle_config().stale_seconds + 1
         self.assertIsInstance(machine_watch.mac_reading(self.paths, stale), machine_watch.NoChange)
         self.assertIsInstance(machine_watch.mac_reading(self.paths, START), machine_watch.Outage)
+
+
+@final
+class ScalerReadingImportTests(unittest.TestCase):
+    def test_scaler_reading_does_not_import_the_memory_feed(self) -> None:
+        """A sample pass reads the queue view without the memory page modules (L2734)."""
+        scripts = Path(machine_watch.__file__).resolve().parents[1]
+        command = (
+            "import sys; from scripts.buildlog import machine_watch; "
+            "reading = machine_watch.scaler_reading(None, 0.0); "  # The read fails before the target is used.
+            "assert reading is machine_watch.NO_CHANGE, reading; "
+            "assert 'scripts.build_queue.memory_feed' not in sys.modules, 'scaler reading imported memory_feed'"
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            result = subprocess.run([str(scripts / "lib/py"), "-c", command], cwd=scripts.parent,
+                                    env={**os.environ, "BUILDLOG_DIR": folder}, capture_output=True, text=True,
+                                    check=False, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":

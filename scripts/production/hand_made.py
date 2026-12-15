@@ -40,7 +40,7 @@ from typing import BinaryIO, Literal, cast
 
 from scripts.accounts.role_map import ClaudeGroup
 from scripts.build_hold.owning_session import owning_session
-from scripts.build_queue import admission_client, admission_protocol as wire, execution_identity, placement, queue_place
+from scripts.build_queue import admission_client, admission_protocol as wire, admission_records, execution_identity, placement, queue_place
 from scripts.build_queue.queue_place import HeldReservation, QueuePlaceRefused
 from scripts.build_targets import build_targets
 from scripts.build_targets.mac_linux import (BWRAP_FAILED, BWRAP_MISSING, COMPILED_START, TOOL_FOLDERS, bindable,
@@ -788,7 +788,7 @@ class PlacementLine:
 
 def placement_request(request: Request, local: wire.AdmitRequest) -> wire.PlacementRequest:
     """One placement request with a candidate for each named machine; the first free machine takes the run."""
-    constraints = build_targets.fixed_placement_constraints(request.repo, "", build_targets.HAND_MADE_KIND,
+    constraints = build_targets.fixed_placement_constraints(request.repo, "", placement.HAND_MADE_KIND,
         request.argv, owning_session(), execution_identity.SourceKeyUnavailable("a hand made run names no commit"))
     candidates = tuple(item for item in constraints.candidates if item.destination.target in request.machines)
     missing = [name for name in request.machines if all(item.destination.target != name for item in candidates)]
@@ -796,8 +796,10 @@ def placement_request(request: Request, local: wire.AdmitRequest) -> wire.Placem
         raise Refused(f"queue place: no line for {', '.join(missing)} in build_targets.conf")
     owner = placement.SubmittingOwner(store.host_name(), local.owner.pid, local.owner.start_time)
     return wire.PlacementRequest(local.episode, owner, local.since, local.profile,
-        replace(constraints, candidates=candidates), identity=local.identity, run=local.run,
-        local=queue_place.local_context(local))
+        replace(constraints, candidates=candidates), run=local.run,
+        # The named machines are the caller's own word; the queue keeps only their candidates (List 2760).
+        identity=replace(local.identity, asked=wire.AskedMachines(tuple(request.machines))),
+        local=queue_place.local_context(local), plan=local.plan)
 
 
 @contextmanager
@@ -807,7 +809,9 @@ def placement_line(request: Request) -> Generator[Line]:
         with queue_place.place_setup(HAND_MADE.step, request.repo) as setup:
             refresh = setup.request
             assert refresh is not None, "a named place takes a reservation"
-            yield PlacementLine(placement_request(request, refresh()), setup)
+            with admission_client.declared_step(admission_records.StepPlan(1, 1)):
+                local = refresh()
+            yield PlacementLine(placement_request(request, local), setup)
     except wire.AdmissionUnavailable as error:
         raise Refused(f"queue place: {error.reason}") from error
 

@@ -18,6 +18,11 @@ The keys are in KEYS_FILE (PUSHOVER_USER, PUSHOVER_TOKEN; 0600, filled in by the
 user). Nothing here prints them. (user, 2026-10-05) Each LOG_FILE JSON line
 holds the local time, source, priority, posted title and message, and outcome.
 
+The phone message and its delivery log show one empty line between the action and the body.
+Kept and held messages use a single line break before the body.
+The aws.snapshot_failed template names the refused read and its region.
+Its action points to For you on the console. Its body includes the For you link when available.
+
 Every posted push ends with one line after review: "Sent by: <sender> · Template: <text id>",
 or "Sent by: <sender> · Template: none (free text)" for a legacy kept push. The
 sender is the source; "send.py in hana" shows as "hana". A long body is cut so that last line
@@ -642,7 +647,7 @@ def send(argv: list[str], keys_file: Path = KEYS_FILE, post: Post = http_post) -
 def request_template_fix(record: ReviewedPushRecord) -> None:
     """Direct timer callers use the sender's daily repair-notice handler too."""
     try:
-        _ = subprocess.Popen(session_send.send_argv("template-fix", json.dumps(record)),
+        _ = subprocess.Popen(session_send.send_argv("template-fix", json.dumps(record), urgent=False),
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, start_new_session=True)
     except OSError as error:
