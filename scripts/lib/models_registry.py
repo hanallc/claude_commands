@@ -3081,8 +3081,8 @@ def pilot_profile_commit(registry: Path, pilot: PilotProfilePublication) -> Pend
     from scripts.lib import main_push_lock
 
     _, target = _pilot_repository(registry)
-    if main_push_lock.merge_running(target.repository):
-        raise OSError("pilot profile publication is pending during the running merge")
+    if (production := main_push_lock.running_merge(target.repository)) is not None:
+        raise OSError(f"A merge of {production} runs now. Run the same command again when it ends.")
     repo = target.repository
     head = _git(repo, "rev-parse", "HEAD")
     commit = _pilot_commit(repo, head, pilot)

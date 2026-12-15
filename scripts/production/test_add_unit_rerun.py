@@ -1236,7 +1236,8 @@ class AddUnitRerunTests(AddUnitTestCase):
         with main_push_lock.merge_lock(registry_checkout, "pilot-retry-test"):
             pending_publication = pilot_cli(self, pilot.name, *options)
         self.assertIn("publication is pending", pending_publication.stderr)
-        self.assertIn("merge", pending_publication.stderr)
+        self.assertIn("A merge of pilot-retry-test runs now. Run the same command again when it ends.",
+                      pending_publication.stderr)
         self.assertEqual(intent.read_bytes(), saved_intent)
         self.assertEqual(self.staff.staff_file.read_bytes(), staff_before)
         self.assertFalse(worktree.exists())
