@@ -390,24 +390,42 @@ def _queue_finish(path: Path) -> None:
 
 
 # Take the machine lock before loading the completion code. Keep the lock across exec.
-FINISH_LAUNCH = """import fcntl, os, sys
-queue, python, script, record, watch = sys.argv[1:]
+# A live finisher can hold the lock for hours. One standby waits behind it in the small shell
+# form and finishes what it leaves, also after a killed finisher. Other launchers exit.
+FINISH_STANDBY = """exec 8>>"$1/.finish.standby.lock"
+"$4" -n 8 || exit 0
+exec 9>>"$1/.finish.lock"
+"$4" 9 || exit 1
+exec 8>&-
+while :; do
+    "$2" "$3" finish-pending 9
+    status=$?
+    [ "$status" -gt 128 ] || exit "$status"
+done
+"""
+
+FINISH_LAUNCH = """import fcntl, os, shutil, sys
+queue, python, script, record, watch, standby = sys.argv[1:]
+os.chdir('/')
 if os.getsid(0) != os.getpid():
     if os.getpgrp() == os.getpid() and os.fork():
         sys.exit(0)
     os.setsid()
+for name in ('VERIFY_PY_ENTRY', 'VERIFY_SCRIPT_PIN', 'VERIFY_SCRIPT_REPO',
+             'VERIFY_SCRIPT_COMMIT', 'VERIFY_SCRIPT_PIN_IDENTITY'):
+    os.environ.pop(name, None)
 with open(os.path.join(queue, '.finish.lock'), 'a') as lock:
+    flock = None if watch else shutil.which('flock')
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if watch else 0))
+        fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if watch or flock else 0))
     except BlockingIOError:
-        sys.exit(0)
+        if watch:
+            sys.exit(0)
+        os.execv('/bin/sh', ['sh', '-c', standby, 'finish-standby', queue, python, script, flock])
     pending = os.path.isfile(record[:-5] + '.exit') if record else any(
         os.path.isfile(os.path.splitext(os.path.realpath(entry.path))[0] + '.exit')
         for entry in os.scandir(queue) if entry.name.endswith('.json') and entry.is_symlink())
     if watch or pending:
-        for name in ('VERIFY_PY_ENTRY', 'VERIFY_SCRIPT_PIN', 'VERIFY_SCRIPT_REPO',
-                     'VERIFY_SCRIPT_COMMIT', 'VERIFY_SCRIPT_PIN_IDENTITY'):
-            os.environ.pop(name, None)
         os.set_inheritable(lock.fileno(), True)
         command = [python, script, 'finish-pending', str(lock.fileno())]
         while True:
@@ -421,7 +439,21 @@ with open(os.path.join(queue, '.finish.lock'), 'a') as lock:
 def _finish_launch_arguments(source: Path, record: Path | None = None, *, watch: bool = False) -> list[str]:
     return [sys.executable, "-IS", "-c", FINISH_LAUNCH, str(_finish_queue()), str(source / "scripts/lib/py"),
             str(source / "scripts/agents/detached_runs.py"), str(record) if record is not None else "",
-            "watch" if watch else ""]
+            "watch" if watch else "", FINISH_STANDBY]
+
+
+def _main_checkout(tree: Path) -> Path:
+    """The main checkout of a Git work tree, so the code that a work tree changes never finishes a run."""
+    try:
+        marker = (tree / ".git").read_text() if (tree / ".git").is_file() else ""
+        if not marker.startswith("gitdir: "):
+            return tree
+        private = Path(marker.removeprefix("gitdir: ").strip())
+        common = (private / (private / "commondir").read_text().strip()).resolve()
+    except OSError:
+        return tree
+    main = common.parent
+    return main if common.name == ".git" and (main / "scripts/agents/detached_runs.py").is_file() else tree
 
 
 def _finish_records() -> list[Path]:
@@ -3451,7 +3483,7 @@ def command_start(args: argparse.Namespace) -> int:
     tree_key = treekey.tree_key(cwd) or ""
     reaped = OrphanReapResult()
     cleanup_log: Path | None = None
-    finish_source = Path(__file__).resolve().parents[2]
+    finish_source = _main_checkout(Path(__file__).resolve().parents[2])
     try:
         with contextlib.ExitStack() as locks:
             if isinstance(target, PaneRunSeat):
@@ -5357,14 +5389,18 @@ def _finish_command(path: Path, *, first: bool, signaled: bool) -> int:
 def _waiter_completion_retry(path: Path) -> int:
     """Request one more completion attempt, or end the waiter when no attempt can change the result."""
     current = _read_record_if_present(path)
-    if current is not None and _completion_waits_on_closed_worker(current):
+    if current is not None and _completion_waits_on_next_worker_turn(current):
         # completion_pending stays. The next worker turn end or a reap completes the pass (List 2876).
         return 0
     return FINISH_RETRY
 
 
-def _completion_waits_on_closed_worker(record: RunRecord) -> bool:
-    """A delivered result whose worker has no open pane: only a worker turn can complete the pass."""
+# A worker in these states takes no turn until a new prompt arrives, and that turn end completes the pass.
+_WORKER_BETWEEN_TURNS = frozenset({"idle", "done"})
+
+
+def _completion_waits_on_next_worker_turn(record: RunRecord) -> bool:
+    """A delivered result whose worker is not in a turn: only the next worker turn can complete the pass."""
     if (_cancels_pass(record) or not _result_delivery_accepted(record.get("delivery", ""))
             or _waiter_result_retry_pending(record)):
         return False
@@ -5381,6 +5417,8 @@ def _completion_waits_on_closed_worker(record: RunRecord) -> bool:
         state = worker_panes.observe_worker(holder.id, member, membership)
     except (OSError, ValueError, subprocess.SubprocessError, staff.StaffUnreadable, herdr_types.HerdrFailure):
         return False
+    if isinstance(state, worker_panes.OpenWorker):
+        return state.status.value in _WORKER_BETWEEN_TURNS
     return isinstance(state, (worker_panes.StoppedWorker, worker_panes.ClosedWorker))
 
 
