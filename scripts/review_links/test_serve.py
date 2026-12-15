@@ -627,6 +627,17 @@ class ReviewLinksServerTests(unittest.TestCase):
         _ = fields.pop("assignment")
         return json.dumps(fields, ensure_ascii=False, separators=(",", ":")).encode()
 
+    def test_studio_watch_reuses_local_staff_until_the_file_changes(self) -> None:
+        path = staff.record_path()
+        watched = self.server.studio_watch_inputs()
+        self.assertIs(self.server.studio_watch_inputs().members, watched.members)
+
+        producer = fixture_member("producer", name="watch-producer")
+        _ = path.write_text(replace(watched.members, rows=(producer,)).encode())
+        changed = self.server.studio_watch_inputs().members
+        self.assertEqual(changed.rows, (producer,))
+        self.assertIs(self.server.studio_watch_inputs().members, changed)
+
     def assert_no_saved_submission_page(self, path: Path) -> None:
         note = Issue(path, record_store.read_header(path, strict=True))
         if note.value("record_type") == "question":
@@ -8800,6 +8811,33 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             r'<input type="hidden" name="(keeper|id|request|token|change_read)" value="([^"]+)">', panel[1])}
         self.assertIn("change_read", fields)
         return fields
+
+    def test_studio_delivered_seen_refuses_invalid_posts(self) -> None:
+        self.server.verified_tailscale_address = "127.0.0.1"
+        path = f"{studio_page.PAGE_PATH}?{list_page.DELIVERED_SEEN_QUERY}"
+        origin = f"http://127.0.0.1:{self.port}"
+        keeper, item = self.list_keeper_item("Current Studio delivery")
+        with patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot((keeper,))):
+            item = the_list.update(keeper.id, item.id, {"state": the_list.ItemState.DELIVERED}, source="morty")
+        delivered = item.state_entered
+        assert isinstance(delivered, datetime)
+        key = f"{keeper.id}/{item.id}/{delivered.isoformat()}"
+        keys = frozenset({key})
+        token = self.server.new_item_token
+        cases = (
+            ("missing origin", "", {"keys": ["fixture/L499"]}, 403),
+            ("different origin", "http://example.invalid", {"keys": ["fixture/L499"]}, 403),
+            ("invalid keys", origin, {"token": token, "keys": [499]}, 400),
+            ("missing token", origin, {"keys": [key]}, 403),
+            ("valid token", origin, {"token": token, "keys": [key]}, 200),
+        )
+        for case, request_origin, payload, expected in cases:
+            with self.subTest(case=case):
+                status, body = self.post(path, json.dumps(payload), origin=request_origin,
+                                         headers={"Content-Type": "application/json"})
+                self.assertEqual(status, expected, body)
+                self.assertEqual(console.item_news(self.root, list_page.DELIVERED_NEWS_SCOPE, keys),
+                                 frozenset() if expected == 200 else keys)
 
     def test_legacy_delivered_refresh_keeps_published_keys_until_repair(self) -> None:
         keeper = self.configure_list_keeper()
@@ -21560,7 +21598,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                   patch.object(run_out, "READINGS_LOG", self.root / "readings.jsonl"),
                   patch.object(accounts_page, "active_faults", return_value=""),
                   patch.object(login_sittings, "login_requests",
-                               return_value=login_sittings.LoginRequests((), login_sittings.NoLoginRequest(), False)),
+                               return_value=login_sittings.LoginRequests((), login_sittings.NoLoginRequest())),
                   patch.dict(os.environ, {"AGENT_NOTES_DIR": str(self.root / "agents")})):
                 running = self.request(f"{accounts_page.PAGE_PATH}?view=move-form")
             self.assertEqual(running.status, 200)
@@ -22274,18 +22312,16 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
         state_path = self.root / "login_sittings.json"
         local_end = login_sittings.LoginEnd("natedev", "claude1", datetime(2026, 12, 28, tzinfo=timezone.utc))
         local = Mock(return_value=(local_end,))
-        peer = Mock(return_value=login_sittings.PeerLoginDates((), login_sittings.ReminderCopyStatus.SAVED))
         read_now = partial(login_sittings.read_now, state_path=state_path, machine=lambda: "natedev",
-                           peer_machine=lambda: "mac", read_local=local, read_peer=peer)
+                           read_local=local)
 
         def run_reader(argv: tuple[str, ...], *, capture_output: bool, timeout: float,
                        check: bool) -> subprocess.CompletedProcess[bytes]:
             self.assertEqual(argv[-2:], ("scripts.accounts.login_sittings", "read-now"))
             self.assertTrue(capture_output)
             self.assertFalse(check)
-            self.assertEqual(timeout, conf.read("accounts").whole("login_peer_read_timeout_seconds")
-                             + conf.read("review_links").number("accounts_page_seconds"))
-            status = login_sittings.main(["read-now"], StringIO(), StringIO(), StringIO())
+            self.assertEqual(timeout, conf.read("review_links").number("accounts_page_seconds"))
+            status = login_sittings.main(["read-now"], StringIO())
             return subprocess.CompletedProcess(argv, status, b"", b"")
 
         origin = f"http://127.0.0.1:{self.port}"
@@ -22299,14 +22335,12 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
                 self.assertEqual((status, json.loads(content)), (400, {"reason": "A login date read is in progress."}))
                 self.assertFalse(state_path.exists())
                 local.assert_not_called()
-                peer.assert_not_called()
             cache = self.server.accounts_cache
             status, content = self.post(accounts_page.PAGE_PATH, "read_logins=now", origin=origin)
         self.assertEqual((status, json.loads(content)), (200, {"state": "saved"}))
         self.assertIsNot(self.server.accounts_cache, cache)
-        self.assertEqual(login_sittings.load_state(state_path).local, (local_end,))
+        self.assertEqual(login_sittings.load_state(state_path, "natedev").local, (local_end,))
         local.assert_called_once_with("natedev")
-        peer.assert_called_once()
 
     def test_accounts_post_returns_live_credit_use_after_a_tune_failure(self) -> None:
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):

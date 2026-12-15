@@ -907,15 +907,20 @@ def _test_session_kind(session: str) -> bool:
     return member is not None and is_test_kind(member.kind)
 
 
-def _pane_composer_region(client: Herdr, pane: str, screen: str, *, codex: bool) -> ComposerRegion | NoComposer:
+def _pane_composer_region(client: Herdr, pane: str, screen: str, *, codex: bool,
+                          owner_kind: staff.Kind | None = None, target: str = "") -> ComposerRegion | NoComposer:
     def test_kind() -> bool:
+        if target:
+            return _test_session_kind(target)
         try:
             row = client.pane_row(pane)
         except (HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
             return False
         return not isinstance(row, NoPane) and _test_session_kind(pane_session(row))
 
-    return _composer_region(screen, codex=codex, test_kind=test_kind)
+    if owner_kind is None:
+        return _composer_region(screen, codex=codex, test_kind=test_kind)
+    return _composer_region(screen, codex=codex, test_kind=(lambda: True) if is_test_kind(owner_kind) else None)
 
 
 def prompt_recipient_process(session_id: str) -> PromptRecipientProcess | PromptRecipientUnavailable:
@@ -3860,7 +3865,8 @@ class Herdr:
         if self.command_terminal(pane) != terminal:
             raise HerdrFailure(f"{pane}: the terminal changed", "wrong_target")
 
-    def footer(self, pane: str, *, codex: bool) -> tuple[str, ...]:
+    def footer(self, pane: str, *, codex: bool, owner_kind: staff.Kind | None = None,
+               target: str = "") -> tuple[str, ...]:
         """Read the footer from the active terminal screen."""
         if _pane_observations.get() is not None and not os.environ.get("HERDR_BIN"):
             try:
@@ -3870,12 +3876,13 @@ class Herdr:
                 screen = self.run("pane", "read", pane, "--source", "detection")
         else:
             screen = self.run("pane", "read", pane, "--source", "detection")
-        composer = _pane_composer_region(self, pane, screen, codex=codex)
+        composer = _pane_composer_region(self, pane, screen, codex=codex, owner_kind=owner_kind, target=target)
         return tuple(screen.splitlines()[composer.end:]) if isinstance(composer, ComposerRegion) else ()
 
-    def command_footer(self, pane: str, terminal: str, *, target: str, codex: bool) -> tuple[str, ...]:
+    def command_footer(self, pane: str, terminal: str, *, target: str, codex: bool,
+                       owner_kind: staff.Kind | None = None) -> tuple[str, ...]:
         """Read the footer from the active terminal screen for the verified conversation."""
-        footer = self.footer(pane, codex=codex)
+        footer = self.footer(pane, codex=codex, owner_kind=owner_kind, target=target)
         try:
             self.check_command_target(pane, terminal, target=target, codex=codex)
         except subprocess.TimeoutExpired:
@@ -5234,8 +5241,11 @@ def check_target(target: str | AgentProcessIdentity, *, action: Literal["signal"
             if isinstance(recipient, PromptRecipientUnavailable):
                 return retain("recipient is unknown; input retained")
             if recipient.pid != observed.pid:
-                if isinstance(observed, CodexPaneSession):
-                    raise HerdrFailure(f"recipient changed; would {verb} another process in session {target}", "wrong_target")
+                if isinstance(observed, CodexPaneSession) and _test_session_kind(observed.session_id):
+                    current = client.pane_agent_process(place.pane, actual_terminal)
+                    if current.pid == observed.pid and isinstance(current.start_ticks, int):
+                        raise HerdrFailure(f"recipient changed; would {verb} another process in session {target}",
+                                           "wrong_target")
                 return retain("recorded recipient does not match the foreground agent; input retained")
         if keys:
             if isinstance(recipient, PromptRecipientProcess):
@@ -6828,14 +6838,8 @@ def agent_process_identity(pid: int) -> AgentProcessIdentity | None:
 
 def local_process_generation_matches(process: AgentProcessIdentity) -> bool:
     """Check one PID without reading Herdr or scanning process placement."""
-    if not isinstance(process.start_ticks, int):
-        return False
-    if _platform() == "darwin":
-        return _darwin_process_generation(process.pid) == process.start_ticks
-    try:
-        return _LinuxStartupProcesses().identity(process.pid) == process
-    except (OSError, ValueError, IndexError, _StartupProcessGone):
-        return False
+    return (isinstance(process.start_ticks, int)
+            and staff.UnitProcess(process.pid, process.start_ticks).matches_here())
 
 
 def _track_startup_identity(tracked: set[AgentProcessIdentity], identity: AgentProcessIdentity) -> None:

@@ -148,7 +148,7 @@ Accepted limits for Mac stops
 
 ## Claude login reminders
 
-The notes timer checks stored Claude login end dates on natedev and the Mac.
+The notes timer checks stored Claude login end dates on natedev.
 `login_sitting_interval_days` sets the interval between sittings.
 Each sitting selects the account with the earliest unreported end.
 The push names that account and its unreported ends.
