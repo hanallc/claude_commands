@@ -33,6 +33,7 @@ def _usage() -> str:
   agents move SESSION_OR_GROUP ACCOUNT_OR_GROUP [--dry-run] [--why TEXT]
   agents reboot [--dry-run]
   agents restart [ACCOUNT] [--all] [--dry-run] [--only ID[,ID...]] [--here]
+  agents restart-one STAFF_ID --why REASON
   agents stop SESSION [--dry-run] | --all [--dry-run] [--only ID[,ID...]] [--account ACCOUNT]
   agents remove-stray NAME SESSION
   agents transfer NAME
@@ -963,6 +964,9 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     _ = command.add_argument("--only", default="")
     _ = command.add_argument("--here", action="store_true")
     _ = command.add_argument("account", nargs="?")
+    command = commands.add_parser("restart-one", help="Restart one idle agent in its pane.")
+    _ = command.add_argument("session", nargs="?", default="", metavar="STAFF_ID")
+    _ = command.add_argument("--why", default="", metavar="REASON")
     status_entry.add_arguments(commands.add_parser("status"))
     command = commands.add_parser("records")
     _ = command.add_argument("--json", action="store_true", dest="as_json")
@@ -1256,6 +1260,8 @@ def main(argv: list[str] | None = None) -> int:
                 dry_run=options.dry_run, here=options.here)
             return restart.run_command(lambda: restart.restart(stop_all=selection.all_rows, dry_run=selection.dry_run,
                                    only=selection.only, account=_restart_account(selection.account), why=selection.why), selection)
+        if options.command == "restart-one":
+            return restart.restart_one(options.session, options.why)
         if options.command == "records":
             print(json.dumps(shutdown_record.read()))
             return 0
