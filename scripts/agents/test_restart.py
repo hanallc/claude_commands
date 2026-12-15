@@ -6290,8 +6290,17 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         for row in self.rows:
             assert isinstance(row.home, staff.SessionHome)
             (row.home.path / "projects" / worktree_links.project_folder(self.root) / f"{row.current_session}.jsonl").unlink()
+        last = self.rows[-1]
+
+        def stop_with_inherited_lock(identity: str, **_options: object) -> stop_resume.Stopped:
+            if identity == last.current_session:
+                # Keep the descriptor open as if another row's subprocess inherited it.
+                descriptor = os.dup(int(os.environ[f"STAFF_ROW_FD_{last.id}"]))
+                _ = inherited_locks.callback(os.close, descriptor)
+            return self.stop(identity)
+
         for dry_run in (True, False):
-            with self.subTest(dry_run=dry_run):
+            with self.subTest(dry_run=dry_run), ExitStack() as inherited_locks:
                 records = self.records_for(self.running | {"orphan"})
                 records = [record for record in records if record["sessionId"] != self.rows[0].current_session]
                 orphan = next(record for record in records if record["sessionId"] == "orphan")
@@ -6303,6 +6312,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                         identities[str(self.rows[0].current_session)] = (123,)
                     return herdr.CodexConversations(identities, ())
                 with (patch.object(session_records, "read_registry", return_value=self.registry_for(records)),
+                      patch.object(stop_resume, "stop", side_effect=stop_with_inherited_lock),
                       patch.object(herdr, "codex_conversations", side_effect=codex_conversations),
                       patch.object(herdr, "running_codex_threads",
                                    return_value={str(self.rows[0].current_session), "orphan", "codex-orphan"}) as codex,
