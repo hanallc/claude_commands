@@ -3909,9 +3909,23 @@ def excluded_build_root_child(name: str) -> bool:
     return name in BUILD_ROOT_EXCEPTIONS or name.startswith("old-") or name in ("cargo", "paths", "hana-ci")
 
 
-def copy_numbers(parent: Path) -> dict[int, bool]:
-    """List copy numbers and whether each has a directory."""
+def _has_copy_layout(path: Path) -> bool:
+    """Check for copy metadata without requiring readable contents."""
+    for marker in (path.with_suffix(".lock"), lease_path(path), copy_keep_file(path), path / ".git"):
+        try:
+            _ = marker.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            pass
+        return True
+    return False
+
+
+def copy_numbers(parent: Path, *, require_layout: bool = False) -> dict[int, bool]:
+    """List numbered entries and whether each has a directory."""
     numbers: dict[int, bool] = {}
+    sidecars: set[int] = set()
     with os.scandir(parent) as entries:
         for entry in entries:
             name = metadata_folder_name(entry.name)
@@ -3919,13 +3933,18 @@ def copy_numbers(parent: Path) -> dict[int, bool]:
                 number = folder_publication.parse_folder_number(name)
             except ValueError:
                 continue
+            if require_layout and name != entry.name:
+                sidecars.add(number)
             numbers[number] = numbers.get(number, False) or (name == entry.name and entry.is_dir(follow_symlinks=False))
+    if require_layout:
+        return {number: exists for number, exists in numbers.items()
+                if number in sidecars or (exists and _has_copy_layout(parent / str(number)))}
     return numbers
 
 
 def _copy_leases_in_unit(unit: Path, root: Path, timing: build_folder_lock.ProbeTiming) -> Iterator[HeldFolderLease]:
     try:
-        numbers = copy_numbers(unit)
+        numbers = copy_numbers(unit, require_layout=True)
     except OSError as error:
         yield UnknownFolderLease(unit, str(error))
         return
@@ -3960,7 +3979,7 @@ def _copy_leases_in_unit(unit: Path, root: Path, timing: build_folder_lock.Probe
 def copy_unit_folders(root: Path, *,
                       exclude_root_child: Callable[[str], bool] = BUILD_ROOT_EXCEPTIONS.__contains__
                       ) -> Iterator[Path | UnknownFolderLease]:
-    """List unit directories or report the directory whose state is unreadable."""
+    """List possible unit directories, including empty units and unreadable paths."""
     try:
         repositories = list(root.iterdir())
     except FileNotFoundError:
@@ -4008,7 +4027,7 @@ def copy_folders(root: Path) -> Iterator[tuple[Path, BuildCopy]]:
         if isinstance(unit, UnknownFolderLease):
             continue
         try:
-            numbers = copy_numbers(unit)
+            numbers = copy_numbers(unit, require_layout=True)
         except OSError:
             continue
         for number, exists in numbers.items():
@@ -4204,7 +4223,7 @@ def numbered_copy_records() -> Iterator[NumberedSourceEvidence]:
             yield UnreadableNumberedCopySource(unit.path, unit.reason)
             continue
         try:
-            numbers = copy_numbers(unit)
+            numbers = copy_numbers(unit, require_layout=True)
         except OSError as error:
             yield UnreadableNumberedCopySource(unit, str(error))
             continue
