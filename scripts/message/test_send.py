@@ -4181,7 +4181,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             for _attempt in range(2):
                 with redirect_stderr(io.StringIO()) as errors:
                     self.assertEqual(send.deliver_kept(identity), send.EXIT["failed"])
-                self.assertIn(": failed: The recipient rejected the group.", errors.getvalue())
+                self.assertIn(f": failed: {send.BEFORE_ACCEPTANCE}The recipient rejected the group.", errors.getvalue())
                 entry, = self.kept_entries(member)
                 receipt = entry.get("kept_receipt", "")
                 self.assertTrue(receipt)
