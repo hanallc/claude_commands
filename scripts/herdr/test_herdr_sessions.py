@@ -18,6 +18,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from scripts.lib import autocompact, models_registry
+from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.script_envelope import script_prompt
 
 from datetime import datetime, timezone
@@ -946,7 +947,7 @@ class StandaloneLaunchTests(unittest.TestCase):
 
     def test_start_after_cutover_uses_showrunners_account_for_pane(self) -> None:
         directory = self.numbered_account()
-        groups = accounts.groups_file()
+        groups = checked_groups_file(accounts.groups_file())
         groups.parent.mkdir(parents=True, exist_ok=True)
         _ = groups.write_text(json.dumps({"showrunners": "claude4"}))
         _ = (Path.home() / ".claude.json").write_text("{}")

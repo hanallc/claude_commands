@@ -5,6 +5,7 @@ from __future__ import annotations
 from scripts.berth import work_name
 from scripts.direct import pass_record as pass_recorder
 from scripts.lib.fixture_test_support import set_up_fixture
+from scripts.lib.groups_file_test_support import checked_groups_file
 
 from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
 
@@ -7731,7 +7732,7 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
         _ = write_registry(Path.home() / ".claude/config/models.conf")
         write_text_atomic(Path.home() / ".claude.json", "{}")
         _ = write_config_fixture(self.fixture.root / "conf/accounts.conf", "claude_credit_accounts=none")
-        groups = accounts.groups_file()
+        groups = checked_groups_file(accounts.groups_file())
         groups.parent.mkdir(parents=True, exist_ok=True)
         write_text_atomic(groups, json.dumps({"units": "claude1"}))
         previous_home = accounts.account_dir("claude1")
@@ -7743,7 +7744,7 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
         def finish_command(command: list[str], environment: dict[str, str], log: Path) -> int:
             del command, environment, log
             _ = staff.update_current_session(old_session, new_session)
-            write_text_atomic(groups, json.dumps({"units": "claude3"}))
+            write_text_atomic(checked_groups_file(groups), json.dumps({"units": "claude3"}))
             return 0
 
         def relay_result(options: send.Options, *, membership: staff.StaffSnapshot) -> send.Result:

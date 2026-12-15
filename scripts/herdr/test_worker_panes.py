@@ -43,6 +43,7 @@ from scripts.production.staff_test_support import (
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib import models_registry, process_start, unit_runs
 from scripts.lib.conf_fixture import write_session_retries_fixture
+from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.message import sessions
 from scripts.message.codex_test_support import write_codex_account
 from scripts.whoami import quota_state
@@ -641,7 +642,7 @@ class WorkerPaneTests(StaffTestCase):
 
     @staticmethod
     def write_test_route(*, codex: str = "codex1") -> None:
-        groups = role_map.groups_file()
+        groups = checked_groups_file(role_map.groups_file())
         selections = cast(dict[str, object], json.loads(groups.read_text()))
         selections["test"] = {"claude": "claude2", "codex": codex}
         _ = groups.write_text(json.dumps(selections))
@@ -733,14 +734,15 @@ class WorkerPaneTests(StaffTestCase):
         _ = write_registry(self.root / "conf/models.conf", {"roles": {"worker.implement.model": "codex:gpt-test:high"}}, update=True)
         configuration = models_registry.launch_snapshot()
         name = staff.WorkerName.parse("i1716-fixture-new-worker")
-        with (patch.object(role_map, "groups_file", return_value=self.root / "groups.json"),
+        groups = checked_groups_file(self.root / "groups.json")
+        with (patch.object(role_map, "groups_file", return_value=groups),
               patch.object(role_map, "is_role_map_host", return_value=True),
               patch.object(role_map, "read_role_map", side_effect=AssertionError("read the live route"))):
             refused = self.start(name.value)
             assert isinstance(refused, worker_panes.StartRefused), refused
             self.assertIn("missing codex test account", refused.detail)
             self.assertEqual(self.world.launches, [])
-            _ = (self.root / "groups.json").write_text('{"test":{"codex":"codex9"}}')
+            _ = groups.write_text('{"test":{"codex":"codex9"}}')
             binding = worker_panes.bind_worker_launch(staff.snapshot(), self.parent, name, "impl", configuration=configuration)
         assert isinstance(binding, worker_panes.WorkerLaunchBinding), binding
         self.assertEqual(binding.configured.account.label, "codex9")
@@ -3599,7 +3601,7 @@ worker.{row.id}=320000
         self.assertIn("uses another home", wrong_home.detail)
         process.environment["CLAUDE_CONFIG_DIR"] = registered
         write_text_atomic(environment_file, original_environment)
-        groups = role_map.groups_file()
+        groups = checked_groups_file(role_map.groups_file())
         selections = cast(dict[str, object], json.loads(groups.read_text()))
         _ = selections.pop("test")
         _ = groups.write_text(json.dumps(selections))

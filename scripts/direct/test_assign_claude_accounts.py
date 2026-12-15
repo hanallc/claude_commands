@@ -6,6 +6,7 @@ import unittest
 import json
 from scripts.direct.assign_claude_native_test_support import ClaudeLauncherFixture
 from scripts.accounts import accounts
+from scripts.lib.groups_file_test_support import checked_groups_file
 import os
 from unittest.mock import patch
 
@@ -17,7 +18,7 @@ class AssignClaudeLauncherWorkerTests(ClaudeLauncherFixture):
             _ = (accounts.account_dir("claude2") / ".claude.json").write_text(json.dumps({
                 "oauthAccount": {"emailAddress": "worker@example.invalid"},
             }))
-            groups = accounts.groups_file()
+            groups = checked_groups_file(accounts.groups_file())
             groups.parent.mkdir(parents=True, exist_ok=True)
             _ = groups.write_text(json.dumps({"showrunners": "claude2"}))
         for cutover in (False, True):

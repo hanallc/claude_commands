@@ -30,6 +30,7 @@ from scripts.agents.stop_results import shutdown_state_root
 from scripts.herdr import herdr, herdr_types
 from scripts.lib import conf_fixture, models_registry, registry_rows, session_footer, user_zone
 from scripts.lib.fixture_test_support import set_up_fixture
+from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.test_models_registry import write_registry
 from scripts.lint import memory_test_support
 from scripts.message import codex_daemon, process_identity, sessions
@@ -1031,7 +1032,7 @@ unit.director=flex
         with (patch.dict(os.environ, {"HOME": str(self.root), "MODELS_CONFIG_PUBLISH": "1"}),
               patch.object(models_registry, "DEFAULT_PATH", self.registry)):
             accounts_file = worker_names.accounts_config_file()
-            groups_file = role_map.groups_file()
+            groups_file = checked_groups_file(role_map.groups_file())
             self.protect_profile_fixture(members, accounts_file, groups_file, cli, index, marker, remote_repo)
             accounts_file.parent.mkdir(parents=True)
             _ = accounts_file.write_text('{"workers":"codex2"}\n')
@@ -1581,6 +1582,7 @@ unit.director=flex
                            base_text=registry.read_text() + conf_fixture.APPROVED_MODEL_PROFILES)
         self.write_cache("gpt-test")
         role_map.write_role_map(role_map.RoleMapChange("workers", "codex2", "Fixture pool.", at.isoformat()))
+        _ = checked_groups_file(role_map.groups_file())
         role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude1", "Fixture pool.", at.isoformat()))
         scope = set_model.ProfileMoveScope("workers")
         named = set_model.ProfileMoveScope("workers", worker.name)
@@ -2222,7 +2224,7 @@ unit.director=flex
             accounts_file = worker_names.accounts_config_file()
             accounts_file.parent.mkdir(parents=True, exist_ok=True)
             _ = accounts_file.write_text('{"workers":"codex2"}\n')
-            groups_file = role_map.groups_file()
+            groups_file = checked_groups_file(role_map.groups_file())
             groups_file.parent.mkdir(parents=True, exist_ok=True)
             _ = groups_file.write_text('{"producers":"claude2"}\n')
             set_fixture_test_route(claude="claude3", codex="codex3")
@@ -2485,6 +2487,7 @@ class AccountProfileRetryTests(unittest.TestCase):
         registry = ProfileWorkerGroupTests.profile_registry(fixture, "claude")
         at = datetime.now(timezone.utc).isoformat()
         _ = staff.set_hold(worker.id, staff.Paused(at, "", "Fixture pause."))
+        _ = checked_groups_file(role_map.groups_file())
         role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude3", "Fixture account.", at))
         set_fixture_test_route(claude="claude1", codex="codex9")
         self.assertTrue(moves.pin_member(worker.id, "showrunners", "claude1", test_pin=True))
@@ -2534,6 +2537,7 @@ class AccountProfileRetryTests(unittest.TestCase):
         source_pid = fixture.world.foreground["w1:p1"][0]
         fixture.world.processes[source_pid].environment["CLAUDE_CONFIG_DIR"] = str(source)
         at = datetime.now(timezone.utc).isoformat()
+        _ = checked_groups_file(role_map.groups_file())
         role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude1", "Fixture group.", at))
         set_fixture_test_route(claude="claude2", codex="codex9")
         authority_store = moves.store_file()

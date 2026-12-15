@@ -1,6 +1,7 @@
 """Shell launchers select the caller's Claude account or the mapped Codex workers home."""
 from __future__ import annotations
 
+from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.helper_tree_test_support import copy_helpers
 
 from scripts.lib.test_models_registry import RegistryReadProbe, write_registry
@@ -175,7 +176,7 @@ class ClaudeLauncherTests(unittest.TestCase):
         _ = (self.home / ".claude.json").write_text("{}")
         for label in ("claude1", "claude3"):
             create_claude_account(label, f"{label}@example.invalid")
-        groups = accounts.groups_file()
+        groups = checked_groups_file(accounts.groups_file())
         groups.parent.mkdir(parents=True, exist_ok=True)
         _ = groups.write_text(json.dumps({"showrunners": "claude3"}))
         registry = self.home / "config/models.conf"
