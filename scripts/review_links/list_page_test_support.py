@@ -67,10 +67,12 @@ LAYOUT_PROOF_FONT = '<style>html:root,body .page-owner{font-family:"Noto Sans",s
 DELIVERED_SEEN_FETCH_STUB = f"""
 function withDeliveredSeenResponse(fetchAction){{
  return (path,options)=>{{
-  if(options?.method==='POST'){{
-   const target=new URL(path,location.href);
-   if(target.pathname==={json.dumps(studio_page.PAGE_PATH)}
-    && target.search==={json.dumps("?" + list_page.DELIVERED_SEEN_QUERY)}) return Promise.resolve(Response.json({{}}));
+  const target=new URL(path,location.href);
+  if(target.pathname==={json.dumps(studio_page.PAGE_PATH)}){{
+   if(options?.method==='POST' && target.search==={json.dumps("?" + list_page.DELIVERED_SEEN_QUERY)})
+    return Promise.resolve(Response.json({{}}));
+   if(!options?.method && target.search==={json.dumps("?" + list_page.DELIVERED_NEWS_QUERY)})
+    return Promise.resolve(Response.json({{seen:[]}}));
   }}
   return fetchAction(path,options);
  }};

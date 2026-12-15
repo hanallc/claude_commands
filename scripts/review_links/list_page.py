@@ -49,6 +49,7 @@ COUNTS_AND_LINKS_QUERY = COUNTS_QUERY + "&linked-reviews=1"
 # The page reads the Closed rows after its first paint.
 CLOSED_ROWS_QUERY = "closed-rows=1"
 DELIVERED_SEEN_QUERY = "delivered-seen=1"
+DELIVERED_NEWS_QUERY = "delivered-news=1"
 DELIVERED_NEWS_SCOPE = "studio-delivered"
 ROW_SEARCH_QUERY = "row-search=1"
 # Closed rows sort after every open row, and their panel ids never meet an open row's id.
@@ -505,12 +506,17 @@ def mark_delivered_seen(root: Path, shown: frozenset[str]) -> None:
     console.update_seen_items(root, DELIVERED_NEWS_SCOPE, update, recover_invalid=True)
 
 
-def _delivered_news_markup(root: Path, keys: frozenset[str]) -> str:
-    if not keys or not (fresh := console.item_news(root, DELIVERED_NEWS_SCOPE, keys, recover_invalid=True)):
-        return ''
-    stored = html.escape(json.dumps(sorted(fresh)), quote=True)
-    return (f'<template data-studio-delivery-news="{stored}">'
-            + '<span class="new-mark" role="img" aria-label="New">'
+def delivered_seen(root: Path) -> frozenset[str]:
+    """Read the saved Delivered keys. The first read saves the current deliveries as seen."""
+    def current() -> frozenset[str]:
+        scanned = the_list.display_list_records(include_closed=False)
+        return _delivered_item_keys(ListRecord(row.keeper, row.item) for row in scanned)
+
+    return console.seen_items(root, DELIVERED_NEWS_SCOPE, current, recover_invalid=True)
+
+
+def _delivered_news_markup() -> str:
+    return ('<template data-studio-delivery-news><span class="new-mark" role="img" aria-label="New">'
             + page_frame.icon_svg("sparkle") + '</span></template>')
 
 
@@ -5619,10 +5625,6 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     frozen_controls = (studio_page.tabs(producer_chips, producer_selected) + '<div class="studio-side">'
                        + record_table.words_box('list-search', 'Filter by number, owner, item or state', value=words)
                        + '<div data-list-count role="status" aria-live="polite"></div></div>')
-    # A published row keeps a short log, so its delivery time comes from the row facts.
-    delivery_news = _delivered_news_markup(root, frozenset(
-        delivery for entry in items
-        if (delivery := delivered_key(entry.key, entry.item.state, facts[entry.key]["state_entered"]))))
     content = (STYLE + studio_page.STYLE + page_frame.item_type_symbols() + TITLE_EDITOR_TEMPLATE
                + '<p data-review-refresh-error role="status" hidden></p>'
                + f'<div data-list data-list-path="{studio_page.PAGE_PATH}" data-refresh-seconds="{seconds}"'
@@ -5649,7 +5651,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + filter_line(owner_chips, owner_selected, selection.tags)
                + record_table.chip_row('Type', type_chips(chip_totals["type"], untyped=untyped), selection.selected["type"] or "all")
                + '<div class="list-show-filter"><div class="list-show-controls">' + record_table.chip_row('Show', shows, show_selected)
-               + delivery_news + '</div>'
+               + _delivered_news_markup() + '</div>'
                + page_frame.action_failure("delivered-seen-failure")
                + '<p data-hidden-action-status role="status" hidden></p></div></div>'
                + top_bands(top_items, today, names, producers) + read_status
@@ -8250,15 +8252,28 @@ const pendingDeliveries=new Set();
 const deliverySaveFailures=new Map();
 let visibleUnseenDeliveries=[];
 let savingDeliveredNews=false;
+// The seen keys come from their own request, so a seen save leaves the cached Studio page as it is.
+let deliveredSeen=null,deliveredSeenRead=0,deliveryView=null;
+async function loadDeliveredSeen(){
+ const read=++deliveredSeenRead;
+ try{
+  const response=await fetch(content.dataset.listPath+'?''' + DELIVERED_NEWS_QUERY + r'''',
+   {cache:'no-store',signal:listRequestSignal()});
+  if(!response.ok) return;
+  const {seen}=await response.json();
+  if(read!==deliveredSeenRead) return;
+  deliveredSeen=new Set(seen);
+ }catch(_){return;}
+ if(deliveryView) selectUnseenDeliveries(...deliveryView);
+}
 function selectUnseenDeliveries(rows,active,matches){
- const news=content.querySelector('[data-studio-delivery-news]');
- const unseen=new Set(news ? JSON.parse(news.dataset.studioDeliveryNews) : []);
+ deliveryView=[rows,active,matches];
  const delivered={...active,show:'delivered'};
  visibleUnseenDeliveries=[];
  for(const row of rows){
   const key=row.dataset.deliveryKey;
   if(!key) continue;
-  if(!unseen.has(key)) deliverySaveFailures.delete(key);
+  if(!deliveredSeen || deliveredSeen.has(key)) deliverySaveFailures.delete(key);
   else if(matches(row,delivered)) visibleUnseenDeliveries.push(key);
  }
  drawDeliveredMark();
@@ -10014,6 +10029,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  if(!response.ok && !unchanged) throw new Error('HTTP '+response.status);
  const answeredAt=Date.now()/1000;
  void linkedReviewSaveReports.flush();
+ void loadDeliveredSeen();
  const partial=response.headers?.get('Content-Type')===studioDeltaMedia;
  const delta=partial ? await response.json() : null;
  const markup=unchanged ? '' : delta ? delta.shell : await readCompleteDetail(response,'The Studio page is not available.');
@@ -11449,6 +11465,7 @@ if(window.frameElement?.hasAttribute('data-studio-card-host')){
  host.dispatchEvent(new Event('studio-card-ready'));
 }
 void loadListCounts();
+void loadDeliveredSeen();
 watchClosedRowsEnd();loadClosedRowsWhenShown();
 ''' + studio_page.ORG_SCRIPT + '''})();''')
 VERSION_PARTS = (change_page.DOCUMENT_ASSETS, STYLE, studio_page.STYLE, DIALOGS, SCHEDULE_TEMPLATES, SCRIPT)

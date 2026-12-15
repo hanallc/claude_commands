@@ -2796,6 +2796,20 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         server = cast(ReviewLinksServer, self.server)
         return isinstance(token, str) and token.isascii() and secrets.compare_digest(token, server.new_item_token)
 
+    def delivered_seen_get(self) -> None:
+        """Send the saved Delivered keys apart from the cached Studio page."""
+        server = cast(ReviewLinksServer, self.server)
+        started = time.monotonic()
+        try:
+            with server.list_store_access(), server.staff_read_scope():
+                seen = list_page.delivered_seen(server.root)
+        except (OSError, ValueError) as error:
+            self.log_error("Studio Delivered seen read: %s", error)
+            self.send_detail(self.path, b"{}", started, status=503, content_type="application/json")
+        else:
+            self.send_detail(self.path, json.dumps({"seen": sorted(seen)}).encode(), started,
+                             content_type="application/json")
+
     def delivered_seen_post(self) -> None:
         """Save the Delivered keys that the browser displayed."""
         server = cast(ReviewLinksServer, self.server)
@@ -3716,6 +3730,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         if query == list_page.CLOSED_ROWS_QUERY:
             self.list_closed_rows()
+            return
+        if query == list_page.DELIVERED_NEWS_QUERY:
+            self.delivered_seen_get()
             return
         if query == list_page.ROW_SEARCH_QUERY:
             started = time.monotonic()
