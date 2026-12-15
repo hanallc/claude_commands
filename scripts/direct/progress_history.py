@@ -7108,7 +7108,7 @@ def _finished_phase(events: list[dict[str, object]], phase_id: str) -> _Finished
 
 
 def _checkpoint_file(state: dict[str, object], event: dict[str, object], *,
-                     void: bool = False) -> None:
+                     void: bool = False, session_dir: Path | None = None, phase_working_dir: str = "") -> None:
     dropped = event.get("event_type") == "phase_dropped"
     if platform == "darwin" and not (void or dropped):
         return
@@ -7129,7 +7129,8 @@ def _checkpoint_file(state: dict[str, object], event: dict[str, object], *,
         elif dropped:
             checkpoint_store.remove_phase(directory, unit_id, event)
         else:
-            folder = checkpoint_store.event_repository(event, state)
+            folder = checkpoint_store.event_repository(event, state, session_dir=session_dir,
+                                                       phase_working_dir=phase_working_dir)
             _ = checkpoint_store.save(directory, checkpoint_store.from_event(unit_id, event, folder))
     except (*checkpoint_store.CHECKPOINT_ERRORS, RuntimeError) as error:
         print("checkpoint file: " + " ".join(str(error).split()), file=sys.stderr)
@@ -7145,6 +7146,8 @@ def _checkpoint_run(session_dir: Path) -> tuple[dict[str, object], list[dict[str
 def _checkpoint(args: argparse.Namespace) -> None:
     if os.environ.get(PROBE_ENV) == "1":
         return
+    from scripts.production import checkpoint_store
+
     session_dir = pass_recorder.argument_session_dir(args)
     state, all_events = _checkpoint_run(session_dir)
     events = pass_recorder.without_voided_checkpoints(all_events)
@@ -7168,12 +7171,13 @@ def _checkpoint(args: argparse.Namespace) -> None:
     for event in events:
         if (event.get("event_type") == "checkpoint" and event.get("checkpoint_commit") == commit
                 and event.get("phase_instance_id") == phase.get("instance_id")):
-            _checkpoint_file(state, event)
+            _checkpoint_file(state, event, session_dir=session_dir,
+                             phase_working_dir=_recorded_phase_working_dir(events, phase))
             print(pass_recorder.string(event.get("event_id")))
             return
     checked: list[str] = []
     for folder in _phase_working_dirs(session_dir, state, events, phase):
-        if _is_commit(folder, commit):
+        if checkpoint_store.is_commit(folder, commit):
             break
         checked.append(str(folder))
     else:
@@ -7190,15 +7194,19 @@ def _checkpoint(args: argparse.Namespace) -> None:
     print(event["event_id"])
 
 
+def _recorded_phase_working_dir(events: list[dict[str, object]], phase: dict[str, object]) -> str:
+    return next((pass_recorder.string(event.get("working_dir")) for event in events
+                 if event.get("event_type") == "phase_started"
+                 and event.get("phase_instance_id") == phase.get("instance_id")), "")
+
+
 def _phase_working_dirs(session_dir: Path, state: dict[str, object], events: list[dict[str, object]],
                         phase: dict[str, object]) -> Generator[Path]:
     """Yield the run folders before reading the saved checkout."""
-    recorded = next((pass_recorder.string(event.get("working_dir")) for event in events
-                     if event.get("event_type") == "phase_started"
-                     and event.get("phase_instance_id") == phase.get("instance_id")), "")
+    from scripts.production import checkpoint_store
     from scripts.worktree.worktree_records import resolve_saved_path
 
-    candidates = (recorded, pass_recorder.string(state.get("working_dir")))
+    candidates = (_recorded_phase_working_dir(events, phase), pass_recorder.string(state.get("working_dir")))
     folders: dict[Path, Path] = {}
     for folder in filter(None, candidates):
         path = resolve_saved_path(Path(folder))
@@ -7206,42 +7214,12 @@ def _phase_working_dirs(session_dir: Path, state: dict[str, object], events: lis
             _ = folders.setdefault(path.resolve(), path)
     yield from folders.values()
 
-    from scripts.direct import phase_reservation
-
-    phase_dir = phase_reservation.phase_directory(session_dir, pass_recorder.string(phase.get("id")))
-    try:
-        checkout = phase_reservation.phase_worktree_override(phase_dir)
-    except (OSError, UnicodeError):
-        checkout = None
-    if checkout is not None and checkout.is_dir():
-        root = checkout.resolve()
-        if root not in folders and _checkout_has_phase_baseline(root, phase_dir / phase_reservation.BASELINE_FILE):
-            yield checkout
-            return
+    checkout = checkpoint_store.phase_checkout_override(session_dir, pass_recorder.string(phase.get("id")))
+    if checkout is not None and checkout.resolve() not in folders:
+        yield checkout
+        return
     if not folders:
         yield Path.cwd()
-
-
-def _checkout_has_phase_baseline(checkout: Path, baseline_file: Path) -> bool:
-    from scripts.direct import phase_reservation
-
-    if not baseline_file.is_file():
-        return False
-    try:
-        baseline = phase_reservation.read_baseline_file(baseline_file)
-        _ = git_files.at(checkout)
-    except (OSError, UnicodeError, git_files.GitFilesError):
-        return False
-    return (baseline is not None and COMMIT_HASH_PATTERN.fullmatch(baseline) is not None
-            and _is_commit(checkout, baseline))
-
-
-def _is_commit(working_dir: Path, commit: str) -> bool:
-    """Check that the hash names a commit object in the repository."""
-    found = subprocess.run(["git", "-C", str(working_dir), "rev-parse", "--verify", "--quiet", "--end-of-options",
-                            f"{commit}^{{commit}}"],
-                           capture_output=True, text=True, check=False)
-    return found.returncode == 0 and found.stdout.strip() == commit
 
 
 def _void_checkpoint(args: argparse.Namespace) -> None:

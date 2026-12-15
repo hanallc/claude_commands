@@ -376,8 +376,9 @@ class ProducerAdmissionWorld:
                     opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout_ms: int, *,
                     publication: herdr.LaunchPublicationTiming = herdr.LaunchPublicationTiming.ON_START,
                     claude_pane: herdr.ClaudePaneLaunch | herdr.ClaudePaneData = herdr.ClaudePaneData.LOOK_UP_MEMBER,
+                    restart_pane: herdr.ScopedRestartPane | herdr.RegularPaneStart = herdr.RegularPaneStart.CURRENT,
                     ) -> herdr.PromptSubmissionNotRequired:
-        del name, timeout_ms, publication, claude_pane
+        del name, timeout_ms, publication, claude_pane, restart_pane
         self.openings.append(opening)
         if kind != self.kind or pane != self.pane:
             raise AssertionError("unexpected producer launch")
@@ -808,6 +809,7 @@ class StopResumeTests(unittest.TestCase):
                 def launch(name: str, pane: str, kind: Literal["claude", "codex"], agent_arguments: list[str],
                            opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout_ms: int, *,
                            claude_pane: herdr.ClaudePaneLaunch | herdr.ClaudePaneData = herdr.ClaudePaneData.LOOK_UP_MEMBER,
+                           restart_pane: herdr.ScopedRestartPane | herdr.RegularPaneStart = herdr.RegularPaneStart.CURRENT,
                            ) -> herdr.PromptSubmissionNotRequired:
                     if world.arguments:
                         self.assertEqual((kind, pane), (configured, world.pane))
@@ -821,7 +823,7 @@ class StopResumeTests(unittest.TestCase):
                         world.record_start(pane, agent_arguments)
                     else:
                         _ = world.start_agent(name, pane, kind, agent_arguments, opening, timeout_ms,
-                                              claude_pane=claude_pane)
+                                              claude_pane=claude_pane, restart_pane=restart_pane)
                     for row in case.client.rows:
                         if row["pane_id"] == pane:
                             row["agent_session"] = {"kind": "id", "value": world.identity}
@@ -1080,9 +1082,10 @@ class StopResumeTests(unittest.TestCase):
             def launch(name: str, pane: str, kind: str, agent_arguments: list[str],
                        opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout_ms: int, *,
                        claude_pane: herdr.ClaudePaneLaunch | herdr.ClaudePaneData = herdr.ClaudePaneData.LOOK_UP_MEMBER,
+                       restart_pane: herdr.ScopedRestartPane | herdr.RegularPaneStart = herdr.RegularPaneStart.CURRENT,
                        ) -> herdr.PromptSubmissionNotRequired:
                 outcome = world.start_agent(name, pane, kind, agent_arguments, opening, timeout_ms,
-                                            claude_pane=claude_pane)
+                                            claude_pane=claude_pane, restart_pane=restart_pane)
                 _ = write_registry(registry, {"producer_defaults": {"model": "codex:gpt-test:high"},
                                              "compact_windows": {"producer": "100000"}}, update=True)
                 return outcome

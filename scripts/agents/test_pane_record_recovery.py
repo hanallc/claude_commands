@@ -151,8 +151,9 @@ class FakeClient(herdr.Herdr):
                     publication: herdr.LaunchPublicationTiming = herdr.LaunchPublicationTiming.ON_START,
                     claude_pane: herdr.ClaudePaneLaunch | herdr.ClaudePaneData = herdr.ClaudePaneData.LOOK_UP_MEMBER,
                     codex_switch_terminal: str = "",
+                    restart_pane: herdr.ScopedRestartPane | herdr.RegularPaneStart = herdr.RegularPaneStart.CURRENT,
                     ) -> herdr.PromptSubmissionNotRequired:
-        _ = (kind, opening, timeout_ms, publication, claude_pane, codex_switch_terminal)
+        _ = (kind, opening, timeout_ms, publication, claude_pane, codex_switch_terminal, restart_pane)
         if not any(row["pane_id"] == pane for row in self.rows):
             self.rows.append({"pane_id": pane, "label": name, "workspace_id": "w1",
                               "terminal_id": pane + "-terminal"})
