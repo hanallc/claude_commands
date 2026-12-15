@@ -2635,7 +2635,23 @@ window.fixtureRefreshList=async()=>{
  }
  return true;
 })()""".replace("CONDITION", condition))
-        self.assertIs(result, True, condition)
+        if result is not True:
+            self.fail(f"{condition}\n{self.studio_wait_state(condition)}")
+
+    def studio_wait_state(self, condition: str) -> object:
+        """Describe the rows the condition names, the selected chips and the last Studio requests."""
+        numbers = sorted(set(re.findall(r'data-number="(\d+)"', condition)))
+        return self.studio_evaluate("""(()=>{
+ const rows=Object.fromEntries(NUMBERS.map(number=>{
+  const row=document.querySelector('[data-list-item][data-number="'+number+'"]');
+  return [number,row ? {hidden:row.hidden,...row.dataset} : null];
+ }));
+ const chips=[...document.querySelectorAll('[data-filter-row] [aria-pressed="true"]')].map(button=>button.id);
+ const requests=performance.getEntriesByType('resource').filter(entry=>entry.name.includes('/console/'))
+  .slice(-8).map(entry=>({path:new URL(entry.name).pathname+new URL(entry.name).search,
+   status:entry.responseStatus,start:Math.round(entry.startTime),ms:Math.round(entry.duration)}));
+ return JSON.stringify({now:Math.round(performance.now()),hash:location.hash,chips,rows,requests});
+})()""".replace("NUMBERS", json.dumps(numbers)))
 
     def answer_studio_question(self, item: the_list.ListItem) -> None:
         question, = the_list.load(MORTY.id, item.id).questions
