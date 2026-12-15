@@ -223,10 +223,15 @@ def _decode_state(document: object, machine: str) -> ReminderState:
                          accepted_batches=accepted_batches, local=local)
 
 
+def _same_login_end(first: LoginEnd, second: LoginEnd) -> bool:
+    return (first.machine == second.machine and first.account == second.account
+            and abs(first.at - second.at) < timedelta(seconds=1))
+
+
 def _observe_dates(state: ReminderState, dates: tuple[LoginEnd, ...], now: datetime) -> None:
-    current_ends = {(end.machine, end.account): end.at for end in dates}
+    current_ends = {(end.machine, end.account): end for end in dates}
     state.named = {end for end in state.named
-                   if current_ends.get((end.machine, end.account), end.at) == end.at}
+                   if _same_login_end(current_ends.get((end.machine, end.account), end), end)}
     for end in dates:
         key = end.machine, end.account
         previous = state.observed.get(key, ObservedLogin(end))
@@ -290,7 +295,7 @@ def _next_sitting(now: datetime, policy: SittingPolicy, state: ReminderState) ->
 def next_login_request(now: datetime, policy: SittingPolicy, state: ReminderState,
                        dates: tuple[LoginEnd, ...]) -> ScheduledLoginRequest | NoLoginRequest:
     """Select the next sitting or safety request from the unreported dates."""
-    candidates = tuple(end for end in dates if end not in state.named)
+    candidates = tuple(end for end in dates if not any(_same_login_end(end, named) for named in state.named))
     if not candidates:
         return NoLoginRequest()
     first = min(candidates, key=lambda end: (end.at, end.account))
@@ -319,8 +324,9 @@ def login_requests(reading: accounts.StatusReading, settings: conf.ConfigRead) -
                   and isinstance(label := note_file.parse_account_label(row.label), note_file.NumberedAccountLabel)
                   and label.tool == "claude")
     latest = {end.account: end for end in dates}
-    current = tuple(sorted((end for end in state.named if latest.get(end.account, end) == end),
-                           key=lambda end: (end.at, end.account)))
+    current = tuple(sorted(
+        (end for end in state.named if _same_login_end(latest.get(end.account, end), end)),
+        key=lambda end: (end.at, end.account)))
     upcoming = next_login_request(reading.checked_at, policy, state, dates) if current else NoLoginRequest()
     return LoginRequests(current, upcoming)
 
@@ -420,8 +426,8 @@ def _run_claimed(now: datetime, policy: SittingPolicy, path: Path, local_alias: 
         saved_ends = {identity: login.end for identity, login in state.observed.items()}
         batches = tuple(state.accepted_batches.items())
         for key, batch in batches:
-            if not all(end.machine != local_alias or saved_ends.get((end.machine, end.account), end) != end
-                       for end in batch):
+            if any(end.machine == local_alias and _same_login_end(saved_ends.get((end.machine, end.account), end), end)
+                   for end in batch):
                 continue
             outcome = retire(key)
             if isinstance(outcome, ReminderRetirementFailed):
