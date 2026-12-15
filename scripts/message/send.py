@@ -8858,17 +8858,20 @@ def undelivered_director_messages(batch: review_hold.ReservedMessageBatch, sessi
     remaining: list[review_hold.ReviewMessage] = []
     keys = tuple(director_fallback_receipt(message) for message in batch.messages)
     snapshot = read_key_states(require_readable=True)
+    receipts: dict[tuple[str, str], tuple[PendingDelivery, RelayTranscriptReceipt]] = {}
+    for key in keys:
+        state = snapshot.get(key, {"last": {}})
+        if state.get("once_accepted"):
+            continue
+        for recipient, attempt in pending_deliveries(state).items():
+            claim = attempt.get("postmaster")
+            if claim is not None and claim["stage"] == "relay-unconfirmed" and "transcript_receipt" in claim:
+                receipts[key, recipient] = (attempt, claim["transcript_receipt"])
     received: dict[tuple[str, str], PendingDelivery] = {}
-    with operation_deadline.within(time.monotonic() + delivery_timeout()):
-        for key in keys:
-            state = snapshot.get(key, {"last": {}})
-            if state.get("once_accepted"):
-                continue
-            for recipient, attempt in pending_deliveries(state).items():
-                claim = attempt.get("postmaster")
-                if (claim is not None and claim["stage"] == "relay-unconfirmed" and "transcript_receipt" in claim
-                        and relay_transcript_received(claim["transcript_receipt"])):
-                    received[key, recipient] = attempt
+    if receipts:
+        with operation_deadline.within(time.monotonic() + delivery_timeout()):
+            received = {target: attempt for target, (attempt, receipt) in receipts.items()
+                        if relay_transcript_received(receipt)}
     with key_states(require_readable=True, changed_keys=keys) as states:
         for key, message in zip(keys, batch.messages, strict=True):
             state = states.get(key, {"last": {}})

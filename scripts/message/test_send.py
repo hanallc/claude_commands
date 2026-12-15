@@ -7710,7 +7710,8 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             finally:
                 refusal.unlink()
             for fault in ("lock", "receipt", "batch", "directory"):
-                with self.subTest(fault=fault), ExitStack() as fault_context:
+                with (self.subTest(fault=fault), mock.patch.object(review_hold, "_start_release"),
+                      ExitStack() as fault_context):
                     for callback in timers.active_callbacks():
                         timers.stop(callback)
                     if fault == "lock":
