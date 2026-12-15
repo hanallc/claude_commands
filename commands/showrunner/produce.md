@@ -227,10 +227,10 @@ When you have no text for nate, end the turn with `—` alone.
     auto-mode refusal, an order relayed from a unit tab) goes in For you at
     once. A question in your own tab alone is not enough: the user may not
     look there. File it:
-    `~/.claude/scripts/lib/py -m scripts.for_you.action add --title "<name> waits for your word" --command "<exact words>" --tab "<name>" --you-approve "<what you approve>" --after-go "<what happens after go>" --if-nothing "<what happens if you do nothing>" --machine <host> --cwd <cwd> --requested-by <staff id> --reason "<why only the user>" --waits "<what waits>" --concerns <production> --dedupe-key <name>-word-<topic>`.
+    `env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.for_you.action add --title "<name> waits for your word" --command "<exact words>" --tab "<name>" --you-approve "<what you approve>" --after-go "<what happens after go>" --if-nothing "<what happens if you do nothing>" --machine <host> --cwd <cwd> --requested-by <staff id> --reason "<why only the user>" --waits "<what waits>" --concerns <production> --dedupe-key <name>-word-<topic>`.
     The add refuses tab directions in the command and sentences that fail the text check.
     Withdraw it the moment the word arrives or the wait ends:
-    `~/.claude/scripts/lib/py -m scripts.for_you.action withdraw --id <key> --requested-by <staff id> --reason "<why>"`
+    `env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.for_you.action withdraw --id <key> --requested-by <staff id> --reason "<why>"`
     (List 1068, 2026-12-01).
   - **A question between productions** (a Mac window, the order of two
     promotions) goes to your parent, not to the root.
@@ -254,10 +254,9 @@ When you have no text for nate, end the turn with `—` alone.
     words in `<why>`, or direct the unit to run it.
     Tests skip a held Mac by themselves,
     `/build:status` shows the hold, and it ends at its expiry. Never tell
-    units "make no Mac claim" or to run tests with `--local`: nothing records
-    that, and nothing ends it. On 2026-10-18 such a ruling, a day old, kept a
-    unit's tests waiting on a held natedev while the Mac was free. `verify.sh`
-    refuses a `--local` reason that names a reservation (user, 2026-10-18).
+    units "make no Mac claim": nothing records that, and nothing ends it.
+    On 2026-10-18 such a ruling, a day old, kept a unit's tests waiting on a
+    held natedev while the Mac was free (user, 2026-10-18).
   - **Your wrap holds while a lower showrunner still runs** and reports to
     you: its showrunner wraps first, or you detach it
     (`showrunners.py detach <child>`). Once it runs, wrap removes your link
@@ -489,7 +488,7 @@ At the start and on every resume, register this session:
 
 Registration retains a stopped `showrunner-<staff id>` timer for discovery and session ownership.
 The timer targets `session:<staff id>` and stores `PROMPT=scheduled`.
-Only timers for `i1716-` roles look up the recorded owner at delivery.
+Timers for staff with a test kind look up the recorded owner at delivery.
 Registration creates no prompt file.
 It sends no automatic report and ignores the production document's old Updates interval.
 Registration creates stall-watch only when absent.
@@ -540,7 +539,7 @@ Unit directors' messages and user input start turns. Use the table to handle eac
 | Arrival | Action |
 | --- | --- |
 | a checkpoint notice | <MergeCheckpoint/> |
-| a nightly red notice or unassigned alert | Assign the fix to the owning unit director of any production. Record the assignment with `gate.py nightly-assigned --result ID --unit UNIT` to stop a pending user push. |
+| a nightly red notice or unassigned alert | Assign the fix to the owning unit director of any production. Record the assignment with `gate.py nightly-assigned --result ID --unit UNIT` to stop a pending user push. The gate sends a user push when the nightly service finds a type failure with no assignment by the deadline. |
 | the user's words for a unit director | relay them (<Throughout/>) |
 | a unit waiting on another unit | <Dependencies/> |
 | a unit blocked on the showrunner | <LandingCall/> or answer it |
@@ -623,6 +622,7 @@ notice to the unit director before any merge command runs:
    Run `list` to get the split labels and record approval for each exact commit.
    Use `add --replace` for a free row with a new checkpoint.
    Use `withdraw` to remove a free row. Wait for a claimed group to finish before adding its replacement.
+   Use `return-member "<label>"` to take one claimed row out. Its group returns it after the current step.
 5. **No producer go.** No row waits for a producer go. The line claims, tests and merges each row without one.
    nate, Dec 11 (List 2467): "the code fix needs to be put out to production now without waiting".
 6. **Run the checkpoint.**
@@ -855,6 +855,8 @@ files for a small fix checkpoint. Log each point and its result. Pass
 
 **Mac run.** After every green CI on the merge branch, run its sha on the Mac
 in the background: `HANA_TEST_PURPOSE="CI promotion smoke" zsh ~/.claude/scripts/production/mac_run.sh <CHECKOUT> <sha> 60`.
+Each Mac run needs a producer's permission for the Mac first. Ask the producer to run
+`admission_client.py allow-machine <your staff name> mac --until <time> "<reason>"`. Without it, the run waits and the queue asks the producer.
 The run builds in a numbered copy under `~/build/hana/<unit>/<n>` on the Mac.
 It runs Hana for 60 s and each configured demo example for 20 s.
 The run returns the copy after SSH input closes and the checkout passes its process check.
@@ -1018,11 +1020,14 @@ Use `cargo-berth sequence` for merge order.
    13 hours overnight on one refused command). The user may be asleep or away,
    and units must keep working without them. On the first status check that shows a
    unit blocked on the user, do all of this in that turn:
-   Use `~/.claude/scripts/lib/py -m scripts.production.refused_actions pending` to list refusal IDs.
-   Run `~/.claude/scripts/lib/py -m scripts.production.refused_actions resumed <refusal-id>` when work continues.
+   Use `env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions pending` to list refusal IDs.
+   Run `env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions resumed <refusal-id>` when work continues.
    Use `resumed --all` when all work continues.
    File a For you question when a refusal stops work and you need Nate.
-   Run `~/.claude/scripts/lib/py -m scripts.production.refused_actions file <refusal-id> --action "<action>" --why "<why>" --answer "<answer>: <effect>" --answer "<answer>: <effect>"`.
+   Run `env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions file <refusal-id> --question "<question?>" --action "<action>" --why "<why>" --answer "<answer>: <effect>" --answer "<answer>: <effect>"`.
+   Use `--question` for the decision Nate must make. End it with a question mark.
+   Use `--action` for what the unit tried and `--why` for why it tried it.
+   Put the exact command in backticks in an answer that asks Nate to run it.
    For a unit's refusal, have that unit run the command.
    1. **Find the real cause** in the unit director's transcript, not in its
       one-line `blocked:`. Name the exact action that was refused and the

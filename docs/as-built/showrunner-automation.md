@@ -97,7 +97,8 @@ When the request omits a mode, `launch_request` reads it from the unit worktree'
 
 - **Steps**, each skipped when already done: the brief stub beside the production doc at `<its directory>/<branch>.md` (`## Source`, a zone stamp and the user's words); the unit staff row and its `.unit.toml`; commit `production(<showrunner name>): add unit <unit> (<plan|brief|standby|permanent>)` on the merge branch for a brief stub or a brief-to-plan switch, which is not pushed here and goes out with the next merge push (user, 2026-10-08); `git worktree add` from the local merge branch, with no push of the unit branch (the unit's first checkpoint push sets its upstream), plus `branch.<branch>.cargoBerthTarget` when the repo has `.claude/config/berth.toml`; the herdr session (Launch below); the wait for `/remote-control is active` (default 90 s, last 15 pane lines on timeout); one LOG line `added <unit> (<mode>), worktree <path>`. It prints `<unit> started: herdr session attach <name>`. Shutdown restart resumes the staff session directly.
 - **`--code-mode`** starts the unit in Code Mode. The launch sets `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1`, passes `-n <name>` with no `--remote-control`, and skips the wait for `/remote-control is active`. The staff row records `code_mode`, so `agents restart` and `restart.py` leave the unit alone. Without the option, the launch does not change.
- New units use the configured units account through `accounts.account_for_group_launch("unit", ...)`.
+ A new unit takes its test status from the parent showrunner.
+ The launcher uses the configured units account for a live unit and the saved test route for a test unit.
  Resumes use the pane launch's account when available and the configured units account otherwise.
  `--source-fallback` must name the pane launch's account.
  A resume uses the model and effort from the latest real assistant turn across the Claude homes.
@@ -308,6 +309,9 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
   Completion and delivery compare the current tip, pid, and process start under `checkpoint_gate.record_lock`.
   A replaced runner cannot publish a result or deliver a notice.
   Red results reach the unit and showrunner; green results reach the showrunner.
+  A gate blocked by a placement fault ran no tests.
+  `bump_gate.py --record <step record> --retry-placement` starts it once more in a new `builds.slice` scope.
+  The command refuses any other result, and a second placement fault.
   Delivery resolves current sessions from the recorded fixed owner and unit ids.
   Each successful recipient is saved, and a failed send gets one retry.
   `MERGE_CHECKPOINT_SEND` selects the sender for tests.
@@ -579,6 +583,9 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
   Writers take the directory lock before the image reference lock.
   Image rendering and Git commits run outside the image reference lock.
   Unknown image ids produce refusals and never produce empty image cells.
+  A readiness scan reports a refused image of a checkpoint only the first time; later scans do not report it again.
+  The merge stays unfinished, so a later scan writes the row when the image is back.
+  A commit trailer cannot change. When a line's image is gone and its merge's entry row has a picture that a merge tool put there, the line fills the entry with that picture. The merge then finishes, and no later scan reads the gone image.
   `list-ready` and `live` report imageless visible lines and add no rows, including for historical commits.
   Register an image with `change_review.py image --image <png>` or `--output <text file>`.
   Then pass the returned id with `--image`.
@@ -635,6 +642,7 @@ The caller's working directory stays unchanged.
 
 ### Production open, promote and wrap: `production_lifecycle.py`
 
+A new child showrunner takes its test status from the parent showrunner before account selection.
 `add_showrunner.finish_publication` completes an unknown staff home through `set_home(..., only_unknown=True)`.
 The staff transaction preserves a home that another writer records first.
 The admitted receipt keeps staff references and removes its `session_id`, `doc`, and `config_dir` copies.
@@ -1449,6 +1457,9 @@ An unstaffed session requires an explicit native id and an explicit unit name.
     `SentCommit` retains the checkpoint's `timestamp_epoch`, or `CheckpointTimeUnrecorded` when the event has no time.
     A checkpoint outside the line uses `Checkpoint <9 hash characters> at <time>; not in <production>'s merge line`.
     Without a production name, the text ends with `not in the merge line`.
+    Each local checkpoint file with a report time supplies one row for its unit and phase.
+    The row shows the checkpoint hash, checkpoint time, and report time.
+    The board reads the files without changing them.
     A finished phase counts as merged through checkpoint ancestry, a successful result for its unit and phase, or a matching merge subject.
     A finished phase also counts as merged when main has a non-merge commit with the same author time and subject as its checkpoint.
     The board reads main's non-merge commits once per render and caches each unresolved checkpoint's identity check.
@@ -1573,6 +1584,109 @@ A unit uses its Unit value or its current session name.
 `named_unit` (`scratch-test`, `eta-request`) refuses a retired unit as `unknown unit <name>`.
 
 ### Status and stall watch
+
+A checkpoint command writes the run history event first.
+On natedev it then saves one local JSON file per unit ID, phase, and commit in the stall-watch state directory.
+The command reads the unit ID and checkout path from local run data.
+It writes one diagnostic on stderr if the file write fails.
+A failed file write leaves the history event in place and the checkpoint command succeeds.
+When an older event lacks a repository path, the recorder and seed check the saved worktrees for the commit.
+They record the repository that contains the commit.
+On natedev, `void-checkpoint` restores the latest valid event for the same unit, phase, and commit.
+It excludes events at or before the latest phase drop.
+It removes the file when no valid event remains.
+If the earlier history is unreadable, it removes the voided file and prints a diagnostic.
+Run the seed command after the history becomes readable to restore proven checkpoints.
+`drop-phase` removes local checkpoint files for the phase that are no newer than the drop.
+
+Showrunner registration can install stall-watch on natedev and the Mac.
+Only natedev runs the checkpoint check, using its local files and merge line.
+The checkpoint watcher is off on the Mac.
+Mac checkpoint commands write the history event and skip the local checkpoint file.
+Mac checkpoints get no stranded notice.
+The natedev board can show Mac checkpoint history through its usual sources.
+It shows no Mac report time from the checkpoint watcher.
+The child process starts after pane alerts and RCA reminders.
+It has a separate deadline that leaves time before the notifier watchdog.
+It limits the time for each repository check and resumes after the last attempt on the next tick.
+The watcher defers the notice while the unit director or a unit worker has a live detached `gate.py` or `verify.sh` run.
+The watcher uses the saved finish time for each gate that ends.
+If a dead gate has no saved finish time, the watcher uses the modification time of its log.
+If the watcher cannot read the log time, it uses the modification time of the run record.
+If the watcher cannot read either time, it skips that run's end time.
+When the watcher detects the end of gate activity, it uses the later of the detection time and the latest gate end.
+The stall timer starts at the later of the checkpoint time and the gate end time.
+If the gate scan fails, the watcher prints a diagnostic and applies the stall timer with no live gate.
+A checkpoint must exceed `stall_minutes` at two consecutive ticks before it needs a fetch.
+The watcher follows the local move journal to resolve the repository path.
+The watcher checks the merge line before it fetches.
+It skips the checkpoint check if it cannot read the merge line.
+It fetches `origin/main` once per repository for eligible checkpoints outside the merge line.
+It removes a file when its commit is on `origin/main`.
+A reported file can close when the local tracking ref shows its commit on `origin/main`.
+A reported file does not cause a fetch.
+Main ancestry proves closure without a queue ancestry check.
+
+The watcher reads the merge line and active bump claims before it fetches main.
+For a direct land, the watcher reads the repository from the land process's open merge lock.
+The watcher defers checkpoint notices and closures for that repository during the land.
+If the watcher cannot identify the land repository, it prints a diagnostic and defers all checkpoint decisions for that tick.
+The watcher checks exact hashes before it opens destination documents.
+The destination identifies the repository for each merge row.
+The watcher can check ancestry in the destination checkout when the checkpoint repository lacks a tip.
+Each malformed row keeps its error and readable hashes.
+The watcher tries each destination checkout lookup once per tick.
+When a row has no verified repository scope, the tick sends no notices and closes no files.
+An unreadable batch for a known repository defers its notices.
+A failed file, Git, or queue read defers checks that need that evidence.
+An unreadable checkpoint file does not stop checks for other files.
+
+A checkpoint outside main and the merge line can get one notice.
+The watcher groups checkpoints by their unit's current showrunner.
+For a retired unit or a unit without a showrunner, it sends the notice to each showrunner that matches the repository.
+If the watcher finds no match, it prints a diagnostic.
+The board lists overdue local checkpoints without a unit showrunner when the merge line does not carry them.
+It verifies the repository and commit before it shows a pending report.
+It uses the local `origin/main` to hide pending reports for merged commits.
+It uses the Send check timeout for Git reads.
+It names the repository if a Git read times out.
+It shows recorded report times without a fetch.
+It sends one group per showrunner per tick.
+The watcher rotates the first showrunner and bounds each attempt with the configured Send timeout.
+The existing `director_batch_bytes` limit sets the message size.
+When the full list exceeds the limit, the message names the first checkpoint and counts the rest.
+If the limit cannot fit the full hash, the message uses a short hash or the checkpoint count.
+The watcher saves the report time after Send confirms delivery or durable handoff for each owner with a route.
+When the watcher saves the report time, it prints one diagnostic for the owners without a route.
+After a timeout or an unconfirmed result, the next tick checks main and the merge line before retrying.
+The Send key uses the sorted checkpoint file names.
+For a shared checkpoint, the key also uses the recipient's staff ID.
+A retry of the same group uses the same key and can recover durable acceptance.
+
+Run the seed command on natedev to recover files from its local histories.
+
+```sh
+~/.claude/scripts/lib/py ~/.claude/scripts/production/stranded_checkpoints.py seed
+```
+
+The command reads local run histories to find repositories.
+It uses local Git refs for each check and leaves all refs intact.
+It skips a repository if it cannot resolve the local `origin/main` commit.
+It uses the Send check timeout for Git commands.
+The seed selects the newest checkpoint for each unit and phase.
+It creates a missing file only if that commit is the checked-out branch head and is outside `origin/main`.
+The seed checks the verified unit worktree and registered phase worktrees of active units on natedev.
+It reads the histories again outside the checkpoint lock after it creates files.
+It removes files it created for events that the history no longer permits.
+It locks each file operation separately.
+It preserves existing files and their report times.
+It prints one count for checkpoints with missing or removed worktrees.
+It prints the number of files it creates.
+Read errors make the command exit with status 1.
+The watcher closes the files when their commits reach main.
+
+Add `--dry-run` to list the missing files without creating them.
+Each row gives the unit ID, phase, full commit hash, and branch name in tab-separated fields.
 
 The stall watch reads each live showrunner pane from the shared pane scan, including panes for wrapped productions.
 It checks the screen for a permission prompt and uses the same notice delay and phone alert grace as for a unit.

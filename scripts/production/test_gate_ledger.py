@@ -64,8 +64,6 @@ print("0 errors, 0 warnings, 0 notes")
 LEDGER_SETTINGS = {
     "buildlog": """# whole: 1..
 index_spill_pages=65536
-# range: 0..
-index_touch_minutes=60
 """,
     "codex_daemon": "# range: 0.001..\ntimeout_seconds=5\n",
     "gate": GATE_TEST_SETTINGS + """# one of: on, off
@@ -542,8 +540,10 @@ class MergeGateLedgerTests(MergeGateFixture):
         self.assertCountEqual(starts, [(suite, "test_first.py") for suite in self.suites]
                               + ([("lib", "test_second.py")] if "lib" in self.suites else [])
                               + [("hooks", "test_first.py")])
-        type_call, = [call for call in self.calls() if call["tool"] == "basedpyright"]
-        checkout = Path(type_call["cwd"])
+        type_calls = [call for call in self.calls() if call["tool"] == "basedpyright"]
+        self.assertCountEqual([call["args"][-1] for call in type_calls],
+                              ["scripts/hooks", "scripts/production", "scripts/test_times"])
+        checkout, = {Path(call["cwd"]) for call in type_calls}
         self.assertNotEqual(checkout, self.checkout)
         self.assertTrue(checkout.exists())
         self.assertEqual(build_folders.build_folder_state(checkout), "free")
@@ -678,13 +678,17 @@ class MergeGateLedgerTests(MergeGateFixture):
             state = self.state / case / "nightly-red"
             environment = {**self.environment, "GATE_STATE_DIR": str(state.parent)}
             args = gate.GateArguments(merge_branch="trial-branch" if case == "other branch" else "main",
-                                      types_only=True, prepared_copy=True)
+                                      types_only=True, prepared_copy=True, nightly_report=True)
             with (self.subTest(case=case), mock.patch.dict(os.environ, environment),
                   isolated_staff_file(state.parent / "staff.json", {}),
                   mock.patch.object(named_machines, "in_service", return_value=case != "trial"),
                   mock.patch.object(gate, "nightly_owner", return_value="quiet"),
                   mock.patch.object(gate, "nightly_owner_name", return_value="quiet"),
                   mock.patch.object(showrunners, "tell", return_value="told quiet") as notice,
+                  mock.patch.object(showrunners, "registered_showrunners", return_value=showrunners.ShowrunnerDiscovery([
+                      showrunners.Showrunner(name="quiet", session="quiet", socket="/fixture.sock", zone="", doc="")])) as discovery,
+                  mock.patch.object(showrunners, "send_to_address",
+                                    return_value=showrunners.NoticeDelivery(("told quiet",))),
                   mock.patch.object(push_texts, "user_send_argv", return_value=[
                       sys.executable, "-c", "print('SENT: fixture')"]) as send,
                   redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
@@ -697,7 +701,7 @@ class MergeGateLedgerTests(MergeGateFixture):
                 if case == "legacy":
                     state.mkdir(parents=True)
                     gate.save_nightly_red(state, gate.NightlyRedResult("legacy", "main", "trial-tree",
-                        (now - timedelta(days=1)).isoformat(), ("types/basedpyright",), "failed", "not part of this check",
+                        (now - timedelta(days=1)).isoformat(), ("types/basedpyright",), "failed", "passed",
                         delivery=gate.LegacyNightlyPushIneligible()))
                 else:
                     run = gate.GateRun((passed if case == "success" else failed,), 0, 0)
@@ -727,10 +731,10 @@ class MergeGateLedgerTests(MergeGateFixture):
                                         now=mock.Mock(return_value=now + timedelta(hours=1)))
                 with mock.patch.object(gate, "datetime", clock):
                     if case == "unassigned":
-                        notice.side_effect = OSError("Owner unavailable")
+                        discovery.side_effect = OSError("Owner unavailable")
                         self.assertEqual(gate.check_nightly_assignments(), 1)
                         send.assert_called_once()
-                        notice.side_effect = None
+                        discovery.side_effect = None
                     self.assertEqual(gate.check_nightly_assignments(), 0)
                     self.assertEqual(gate.check_nightly_assignments(), 0)
                 if case == "unassigned":

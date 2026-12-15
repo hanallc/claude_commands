@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import fcntl
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from typing import final, override
@@ -16,6 +17,10 @@ from scripts.copies import copies
 from scripts.lib import build_folder_lock, build_folders, folder_publication
 from scripts.lib.build_copies_test_support import private_copy_config
 from scripts.lib.git_test_support import commit_repository
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+
+
+PROBE_HELD = 3
 
 
 @final
@@ -97,9 +102,11 @@ class PublicationLockFileTests(unittest.TestCase):
 
             @contextmanager
             def tool_folder(tool: str, parent: Path | None = None, *,
-                            command_use: build_folders.CommandFolderUse) -> Generator[Path]:
-                with make_folder(tool, parent, command_use=command_use) as folder, lock.open("a+b") as cleanup:
-                    self.assertEqual(folder, first.parent)
+                            command_use: build_folders.CommandFolderUse, detached_removal: bool) -> Generator[Path]:
+                # The copies source asks for the removal service.
+                self.assertTrue(detached_removal)
+                # The first run's cleanup still holds the name when the second run allocates it.
+                with ExitStack() as scope, lock.open("a+b") as cleanup:
                     flock(cleanup.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
 
                     def finish_cleanup(descriptor: int, mode: int) -> None:
@@ -113,15 +120,65 @@ class PublicationLockFileTests(unittest.TestCase):
                             raise
 
                     with mock.patch.object(fcntl, "flock", finish_cleanup):
-                        yield folder
+                        folder = scope.enter_context(make_folder(tool, parent, command_use=command_use))
+                    self.assertEqual(folder, first.parent)
+                    yield folder
 
             with (mock.patch.object(build_folders, "tool_folder", tool_folder),
                   copies.requested_source(repository, policy, copies.NO_MERGE) as second):
                 self.assertEqual(second, first)
                 self.assertEqual((second / "fixture").read_text(), "snapshot\n")
-            self.assertEqual(refused_modes, [fcntl.LOCK_SH | fcntl.LOCK_NB])
+            self.assertEqual(refused_modes, [fcntl.LOCK_EX | fcntl.LOCK_NB])
             self.assertFalse(second.parent.exists())
             self.assertFalse(lock.exists())
+
+    def probe_name(self, folder: Path) -> int:
+        """Try the folder's publication name from a second process; return its exit status."""
+        source = (
+            "import sys\n"
+            "from pathlib import Path\n"
+            "from scripts.lib import build_folders\n"
+            "try:\n"
+            "    with build_folders.hold_publication_names(build_folders.path_change_names((Path(sys.argv[1]),))):\n"
+            "        pass\n"
+            "except build_folders.PublicationNameHeld:\n"
+            "    sys.exit(PROBE_HELD)\n"
+        ).replace("PROBE_HELD", str(PROBE_HELD))
+        package = Path(__file__).resolve().parents[2]
+        environment = {**os.environ, "PYTHONPATH": str(package)}
+        probe = subprocess.run([sys.executable, "-c", source, str(folder)], env=environment, cwd=package,
+                               capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+        if probe.returncode not in (0, PROBE_HELD):
+            raise AssertionError(probe.stderr)
+        return probe.returncode
+
+    def test_copy_source_name_stays_held_until_the_source_is_ready(self) -> None:
+        """A second process cannot take the copy source name between allocation and preparation (List 2887)."""
+        root = self.state.resolve()
+        configuration = private_copy_config(root)
+        with mock.patch.dict(os.environ, configuration.environment):
+            repository = root / "repo"
+            repository.mkdir()
+            _ = subprocess.run(["git", "init", "-q", repository], check=True, timeout=10)
+            _ = (repository / "fixture").write_text("snapshot\n")
+            policy = copies.CommittedSource(commit_repository(repository, "Add the fixture"))
+            make_folder = build_folders.tool_folder
+            probes: list[int] = []
+
+            @contextmanager
+            def tool_folder(tool: str, parent: Path | None = None, *,
+                            command_use: build_folders.CommandFolderUse, detached_removal: bool) -> Generator[Path]:
+                # The copies source asks for the removal service. The fixture removes its folder in the process.
+                self.assertTrue(detached_removal)
+                with make_folder(tool, parent, command_use=command_use) as folder:
+                    probes.append(self.probe_name(folder))
+                    yield folder
+
+            with (mock.patch.object(build_folders, "tool_folder", tool_folder),
+                  copies.requested_source(repository, policy, copies.NO_MERGE) as tree):
+                self.assertEqual((tree / "fixture").read_text(), "snapshot\n")
+            self.assertEqual(probes, [PROBE_HELD])
+            self.assertEqual(self.probe_name(tree.parent), 0)
 
     def test_prune_counts_then_removes_only_the_unheld_lock_files(self) -> None:
         self.prefixes.mkdir()

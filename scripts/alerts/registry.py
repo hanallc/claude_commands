@@ -31,6 +31,11 @@ class Setting:
     after: str = ""
 
 
+@dataclass(frozen=True, kw_only=True)
+class _IntervalWithTickGrace(Setting):
+    tick: Setting
+
+
 @dataclass(frozen=True)
 class Fixed:
     """A value that no config key holds; `source` names where it lives, if anywhere."""
@@ -45,6 +50,12 @@ Part = Setting | Fixed
 class LinuxAlias:
     before: str = ""
     after: str = ""
+
+
+@dataclass(frozen=True)
+class ConfigText:
+    file: str
+    key: str
 
 
 @dataclass(frozen=True)
@@ -83,7 +94,7 @@ class Alert:
     name: str
     starts: str | LinuxAlias
     threshold: tuple[Part, ...]
-    goes_to: str | LinuxAlias | DutyRoute
+    goes_to: str | LinuxAlias | ConfigText | DutyRoute
     repeats: tuple[Part, ...]
     clears: str
     program: str
@@ -126,9 +137,15 @@ class Configs:
         return next((entry.alias for entry in workstations if entry.platform == "linux"), "—")
 
 
-def row_text(value: str | LinuxAlias, configs: Configs) -> str:
+def row_text(value: str | LinuxAlias | ConfigText, configs: Configs) -> str:
     if isinstance(value, LinuxAlias):
         return value.before + configs.linux_alias + value.after
+    if isinstance(value, ConfigText):
+        settings = configs.file(value.file)
+        if settings is None:
+            return "—"
+        found = settings.origin(value.key, str)
+        return "—" if isinstance(found, conf.UnavailableValue) else found.value
     return value
 
 
@@ -168,7 +185,17 @@ def setting_text(part: Setting, configs: Configs) -> str:
     else:
         number = values.origin(part.key, float, use_file_limits=False)
         shown = "" if isinstance(number, conf.UnavailableValue) else shown_value(part.unit, number.value)
-    return part.before + shown + part.after if shown else "—"
+    if not shown:
+        return "—"
+    if isinstance(part, _IntervalWithTickGrace):
+        tick_config = configs.file(part.tick.file)
+        if tick_config is None:
+            return "—"
+        tick = tick_config.origin(part.tick.key, float, use_file_limits=False)
+        if isinstance(tick, conf.UnavailableValue):
+            return "—"
+        shown += f" + {shown_value(part.tick.unit, 2 * tick.value)}"
+    return part.before + shown + part.after
 
 
 def part_text(part: Part, configs: Configs) -> str:
@@ -180,7 +207,12 @@ def parts_text(parts: tuple[Part, ...], configs: Configs) -> str:
 
 
 def part_source(part: Part) -> str:
-    return f"{part.file}.conf {part.key}" if isinstance(part, Setting) else part.source
+    if isinstance(part, Fixed):
+        return part.source
+    source = f"{part.file}.conf {part.key}"
+    if isinstance(part, _IntervalWithTickGrace):
+        return f"{source} + 2 × {part_source(part.tick)}"
+    return source
 
 
 def parts_source(parts: tuple[Part, ...]) -> str:
@@ -219,19 +251,17 @@ NIXOS_ALERT_NUMBERS = {
     "nixos.ups_no_contact": 6,
     "nixos.gpu_stopped": 7,
 }
-LINUX_ALIAS = LinuxAlias()
-
 SECTIONS: tuple[Section, ...] = (
     Section("Machines and power", (
         Alert(1, "Machine down", "A machine does not answer, or runs no waiting step",
               (_seconds("build_targets", "excluded_notice_seconds"),
                _seconds("build_targets", "excluded_notice_seconds.mac", "Mac ")),
-              "Phone · bob, builds", _fixed("Once per outage"), "Machine answers", MACHINE_WATCH),
+              "Phone · machine-outage-alerts duty", _fixed("Once per outage"), "Machine answers", MACHINE_WATCH),
         Alert(2, "Mac held but idle", "A unit block holds the Mac with no work",
-              (_seconds("build_targets", "excluded_notice_seconds.mac"),), "bob, holder", _fixed("Once per block"),
+              (_seconds("build_targets", "excluded_notice_seconds.mac"),), "build-queue-alerts duty · holder’s showrunner", _fixed("Once per block"),
               "Block ends", MACHINE_WATCH),
         Alert(3, "Mac idle", LinuxAlias("No ", " job reaches the Mac"), (_seconds("mac_test", "alert_seconds"),),
-              "Phone · builds", (Setting("mac_test", "repeat_minutes", Unit.MINUTES, "Every "),), "Mac answers",
+              "Phone · build-queue-alerts duty", (Setting("mac_test", "repeat_minutes", Unit.MINUTES, "Every "),), "Mac answers",
               "scripts/buildlog/mac_idle.py"),
         Alert(4, "Mac claim idle", "A Mac claim or block is idle", (_minutes("mac_test", "block_warn_minutes"),),
               "Holder", _fixed("Once"), "Work starts", "scripts/mac_test/mac_test.py"),
@@ -244,20 +274,24 @@ SECTIONS: tuple[Section, ...] = (
               "/etc/nixos/modules/linux/gpu-watch.nix"),
         Alert(8, "Setup check", "A setup step nix cannot declare fails", _fixed("Every 24 h · Mac 8 h"), "Desktop",
               _fixed("When the list changes"), "Check passes", "/etc/nixos/modules/common/setup-check.nix"),
+        Alert(71, "Mac leftovers", "A Mac cleanup leaves processes that did not end", NONE,
+              "unrouted-alerts duty", _fixed("Once per set of processes"), "A person ends them",
+              "scripts/mac_test/leftover_alert.py"),
         Alert(9, "Mac battery", "No alert exists", NONE, "—", NONE, "—", "—",
               Missing("No program watches the Mac battery.", "A Mac on battery runs down with no notice.",
                       "Add a battery check with a phone notice to the Mac setup check."), Switch.LOCKED),
     )),
     Section("Disk", (
-        Alert(10, "Disk floor", "Free space is below the phone line after a sweep",
+        Alert(10, "Disk floor", "Free space is below the phone line at a buildlog disk check or after a sweep",
               (Setting("lint", "sweep_phone_floor_gib", Unit.GIB), Setting("lint", "sweep_free_floor_percent", Unit.PERCENT)),
-              LinuxAlias(after=" · Phone"), _fixed("Once per crossing"), "Space above floor", SWEEP),
+              "Check: machine-outage-alerts duty · Sweep: disk-floor-alerts duty · Phone", _fixed("Once per crossing"),
+              "Space above floor", SWEEP),
         Alert(11, "Floor lock held", "A sweep holds the floor lock too long",
-              (_minutes("lint", "floor_lock_alert_minutes"),), LINUX_ALIAS, _fixed("Once per holder"), "Lock released",
+              (_minutes("lint", "floor_lock_alert_minutes"),), "disk-floor-alerts duty", _fixed("Once per holder"), "Lock released",
               SWEEP),
         Alert(12, "NixOS disk low", "Text approved, no sender since Nov 21", NONE, "Phone", NONE, "—", "—",
               Missing("The phone text has an approval, but no program sends it since Nov 21.",
-                      "Low space on NixOS sends no phone notice of its own; the sweep disk floor alert still runs.",
+                      "Low space on NixOS sends no phone notice of its own; the buildlog disk floor check notifies the outage duty.",
                       "Remove the text, or add a sender to the NixOS config."), Switch.LOCKED),
         Alert(13, "Loose folders", "An idle folder with no unsaved work", _fixed("Daily"), "Maker", _fixed("Daily"),
               "Folder removed", "scripts/lint/folder_audit.py"),
@@ -267,10 +301,10 @@ SECTIONS: tuple[Section, ...] = (
         Alert(49, "Floor holder", "A sweep cannot reach the floor", NONE, "Each holder", _fixed("Once per holder"),
               "Floor reached", SWEEP),
         Alert(50, "Floor out of reach", "A sweep cannot reach the floor",
-              (_seconds("lint", "sweep_alert_interval_seconds"),), LINUX_ALIAS,
+              (_seconds("lint", "sweep_alert_interval_seconds"),), "disk-floor-alerts duty",
               (Setting("lint", "sweep_alert_interval_seconds", Unit.SECONDS, "Every "),), "Floor reached", SWEEP),
-        Alert(51, "Folder walk result", "A disk walk request ends", NONE, LINUX_ALIAS, _fixed("Per request"), "—", SWEEP),
-        Alert(52, "Sweep failure", "A sweep fails", NONE, LINUX_ALIAS, _fixed("Per failure"), "Next good sweep", SWEEP),
+        Alert(51, "Folder walk result", "A disk walk request ends", NONE, "disk-floor-alerts duty", _fixed("Per request"), "—", SWEEP),
+        Alert(52, "Sweep failure", "A sweep fails", NONE, "disk-floor-alerts duty", _fixed("Per failure"), "Next good sweep", SWEEP),
         Alert(54, "Mac floor wait", "The Mac floor sweep does not end", (_seconds("mac_test", "floor_sweep_timeout_s"),),
               "—", NONE, "—", "scripts/lib/build_folders.py",
               Missing("A stuck Mac floor sweep is only printed; nobody gets a notice.",
@@ -279,10 +313,10 @@ SECTIONS: tuple[Section, ...] = (
     )),
     Section("Builds", (
         Alert(15, "Queue service down", "The build queue service does not answer",
-              (_seconds("build_admission", "silence_seconds"),), "builds · Phone", _fixed("Once per outage"),
+              (_seconds("build_admission", "silence_seconds"),), "build-queue-alerts duty · Phone", _fixed("Once per outage"),
               "Service answers", "scripts/build_queue/admission_client.py"),
         Alert(16, "Queue head stall", "The head build does not start",
-              (_minutes("build_admission", "head_stall_alert_minutes"),), "builds, bob", _fixed("Once per stall"),
+              (_minutes("build_admission", "head_stall_alert_minutes"),), "build-queue-alerts duty", _fixed("Once per stall"),
               "Head starts", HEAD_STALL),
         Alert(67, "Head with no client", "A waiting run's queue client stops asking",
               (_seconds("build_admission", "estimate_refresh_seconds", "2 × "),), "Run owner", _fixed("Once per stop"),
@@ -301,24 +335,24 @@ SECTIONS: tuple[Section, ...] = (
               (Setting("send", "main_sync_repeat_minutes", Unit.MINUTES, "Every "),), "Sync works",
               "scripts/lib/main_sync.py"),
         Alert(55, "Queue reading", "The admission reading fails",
-              (_seconds("build_admission", "reading_alert_seconds"),), LINUX_ALIAS, _fixed("Once per outage"),
+              (_seconds("build_admission", "reading_alert_seconds"),), "build-reading-alerts duty", _fixed("Once per outage"),
               "Reading works", ADMISSION),
         Alert(56, "/build space low", "/build free space is below the floor",
-              (Setting("build_admission", "free_floor_gib", Unit.GIB),), "builds, bob", _fixed("Once per low spell"),
+              (Setting("build_admission", "free_floor_gib", Unit.GIB),), "build-queue-alerts duty", _fixed("Once per low spell"),
               "Space clear", HEAD_STALL),
         Alert(57, "/build space clear", "/build free space is back above the floor",
-              (Setting("build_admission", "free_floor_gib", Unit.GIB),), "builds, bob", _fixed("Once per low spell"),
+              (Setting("build_admission", "free_floor_gib", Unit.GIB),), "build-queue-alerts duty", _fixed("Once per low spell"),
               "—", HEAD_STALL),
-        Alert(58, "Placement recovery", "A placement settlement cannot finish", NONE, "builds", _fixed("Per case"),
+        Alert(58, "Placement recovery", "A placement settlement cannot finish", NONE, "build-queue-alerts duty", _fixed("Per case"),
               "Recovered", ADMISSION),
-        Alert(59, "Source refusal", "Admission refuses a source", NONE, "bob", _fixed("Once per key"), "—", ADMISSION),
-        Alert(60, "Memory stop", "earlyoom or the OOM killer stops build steps", NONE, "bob, builds",
+        Alert(59, "Source refusal", "Admission refuses a source", NONE, "build-queue-alerts duty", _fixed("Once per key"), "—", ADMISSION),
+        Alert(60, "Memory stop", "earlyoom or the OOM killer stops build steps", NONE, "machine-outage-alerts duty",
               _fixed("Each stop"), "—", "scripts/buildlog/memory_stop.py"),
-        Alert(61, "Gate memory stop", "A gate module is stopped for memory", NONE, "sdlc", _fixed("Each stop"), "—",
+        Alert(61, "Gate memory stop", "A gate module is stopped for memory", NONE, "gate-alerts duty", _fixed("Each stop"), "—",
               GATE),
         Alert(62, "Gate time limit", "A gate run reaches its time limit", NONE, "Run owner", _fixed("Once per repo"),
               "—", GATE),
-        Alert(63, "Nightly build sweep", "The nightly build folder sweep fails", NONE, "builds",
+        Alert(63, "Nightly build sweep", "The nightly build folder sweep fails", NONE, "build-folder-sweep-alerts duty",
               _fixed("Each failure"), "Next nightly", "scripts/lint/sweep.py"),
         Alert(64, "Kill notice", "A Builds row run is stopped", NONE, "Run owner", _fixed("Each kill"), "—",
               "scripts/build_queue/kill_action.py"),
@@ -337,7 +371,7 @@ SECTIONS: tuple[Section, ...] = (
               "Email", _fixed("Per step"), "Month end", "scripts/aws_target/config.py",
               switch=Switch.LOCKED, locked="AWS Budgets sends this email, not our code."),
         Alert(24, "Billed hours gap", "Billed Spot hours differ from the ledger",
-              (Setting("aws_target", "billed_hours_gap_max_ratio", Unit.RATIO),), "bob", _fixed("Once per day"), "—",
+              (Setting("aws_target", "billed_hours_gap_max_ratio", Unit.RATIO),), "aws-cost-changes duty", _fixed("Once per day"), "—",
               "scripts/aws_target/aws_target.py"),
         Alert(25, "Cost read limit", "Paid Cost Explorer reads reach the cap",
               (Setting("aws_target", "paid_calls.cost_explorer.daily_limit", Unit.COUNT, after="/day"),),
@@ -347,21 +381,33 @@ SECTIONS: tuple[Section, ...] = (
               (Setting("aws_target", "cost_explorer_unchanged_reads", Unit.COUNT, after=" reads"),),
               DutyRoute("aws_target", "cost_explorer_change_recipient"),
               _fixed("Per change"), "—", LEDGER),
+        Alert(73, "Cost read failed", "A paid Cost Explorer read fails", NONE,
+              DutyRoute("aws_target", "notification_recipient"),
+              _fixed("Per streak"), "Next good read", LEDGER),
+        Alert(74, "Cost read overdue", "A Cost Explorer read is overdue",
+              (_IntervalWithTickGrace("aws_target", "cost_explorer_interval_seconds", Unit.SECONDS,
+                                      tick=_seconds("aws_target", "account_refresh_interval_seconds")),),
+              DutyRoute("aws_target", "notification_recipient"),
+              _fixed("Per streak"), "Next recorded read result", LEDGER),
         Alert(27, "Snapshot failed", "AWS refuses the hourly snapshot",
-              (_seconds("aws_target", "snapshot_notification_timeout_s"),), "Phone", _fixed("Once per streak"),
+              (_seconds("aws_target", "snapshot_notification_timeout_s"),), "Phone", _fixed("Per streak"),
               "Next snapshot", "scripts/aws_target/aws_target.py"),
         Alert(28, "State backup failed", "The AWS history copy to the Mac fails", NONE, "Phone", _fixed("Once"),
               "Next backup", "scripts/backup/state_backup.py"),
-        Alert(66, "AWS machine watch", "AWS starts no run while a run waits",
-              (_seconds("build_targets", "excluded_notice_seconds"),), "bob, builds", _fixed("Once per outage"),
+        Alert(66, "AWS machine watch", "AWS starts no run while steps wait. Send at once for a switch, daily limit, or retry limit when no backup can take the run.",
+              (_seconds("build_targets", "excluded_notice_seconds"),), "machine-outage-alerts duty", _fixed("Once per outage"),
               "AWS starts a run", MACHINE_WATCH),
         Alert(68, "CPU gate images unavailable", "A gate region has no current CPU gate image, or an AWS read fails",
-              (_seconds("aws_target", "cpu_gate_image_check_interval_s", "Check every "),), "bob",
+              (_seconds("aws_target", "cpu_gate_image_check_interval_s", "Check every "),), "aws-gate-faults duty",
               (_seconds("aws_target", "cpu_gate_image_alert_repeat_s", "Every "),),
               "All gate regions have current images", "scripts/aws_target/aws_target.py"),
         Alert(69, "AWS page read failed", "An AWS read on the page fails", NONE,
               DutyRoute("aws_target", "notification_recipient"), _fixed("One group per publish"), "Next good read",
               "scripts/alerts/aws_reads.py"),
+        Alert(70, "AWS launch problem", "AWS refuses a test run for a cause other than no capacity",
+              NONE, DutyRoute("aws_target", "notification_recipient"), _fixed("Once per open cause"),
+              "bob clears the line",
+              "scripts/aws_target/launch_watch.py"),
     )),
     Section("Accounts and keys", (
         Alert(29, "Low quota", "An account is near its limit", (Setting("showrunners", "threshold_percent", Unit.PERCENT),),
@@ -374,7 +420,7 @@ SECTIONS: tuple[Section, ...] = (
         Alert(32, "Token end dates", "A GitHub runner token end is near",
               (Setting("showrunners", "token_expiry.lead_days", Unit.DAYS),), "Phone", _fixed("Each lead day"),
               "Token renewed", "scripts/whoami/token_expiry.py"),
-        Alert(33, "Five-hour limit", "A five-hour usage window is low", NONE, "Showrunners",
+        Alert(33, "Five-hour limit", "A five-hour usage window is low", NONE, "Showrunners · quota-notices duty",
               _fixed("Once per low spell"), "Window resets", "scripts/whoami/five_hour.py"),
         Alert(34, "GitHub keys cold", "gpg-agent is cold for git or gh", NONE, "Phone", _fixed("Once per subject"),
               "Keys warm", SEND),
@@ -415,6 +461,9 @@ SECTIONS: tuple[Section, ...] = (
               "nate types", "scripts/message/escalate.py"),
         Alert(48, "Phone silence", "nate is idle", _fixed("Idle time"), "Phone", _fixed("Per change"), "nate active",
               "scripts/notify/auto_silence.py"),
+        Alert(72, "Each finished change shows on its item", "A finished change does not show on its List item for checking", NONE,
+              DutyRoute("change_review", "change_record_alert_recipient"), _fixed("Once; again for a new missing change"),
+              "Each finished change shows on its item", "scripts/production/change_record_alert.py"),
     )),
 )
 

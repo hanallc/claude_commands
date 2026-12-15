@@ -8,6 +8,7 @@ try:
 except FileNotFoundError:
     pass
 
+from scripts.production.development_roles import base_kind
 from scripts.direct import pass_record as pass_recorder
 
 import argparse
@@ -1515,7 +1516,7 @@ def show_production(production_doc: Path) -> str:
 def _production_reference(plan_path: Path, *, resolver: session_staff.RowResolver | None = None) -> ProductionReference | PlanOutsideProduction:
     resolver = resolver if resolver is not None else session_staff.RowResolver(staff.snapshot())
     member = plan_history.plan_member(plan_path, resolver=resolver)
-    if isinstance(member, session_staff.NoSuchMember) or member.row.kind != "unit":
+    if isinstance(member, session_staff.NoSuchMember) or base_kind(member.row.kind) != "unit":
         return PlanOutsideProduction()
     doc = resolver.production_doc(member.row)
     if not isinstance(doc, session_staff.ProductionDoc):
@@ -1591,7 +1592,7 @@ def phase_note_ownership(text: str, record: staff.StaffSnapshot) -> NoteOwnershi
         return NoteWithoutPhaseTableOwnership()
     unit = fields.get("unit", "")
     row = record.by_id(staff.StaffId(unit))
-    if row is None or row.kind != "unit" or not isinstance(row.parent, staff.ReportsTo):
+    if row is None or base_kind(row.kind) != "unit" or not isinstance(row.parent, staff.ReportsTo):
         return NoteWithoutPhaseTableOwnership()
     owner = record.by_id(row.parent.id)
     if owner is None:

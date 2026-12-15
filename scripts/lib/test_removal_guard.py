@@ -198,6 +198,34 @@ class RemovalGuardTests(unittest.TestCase):
         self.assertFalse(self.target.exists())
         self.assertEqual(keep.read_text(), "outside")
 
+    def test_part_check_removes_only_a_part_inside_a_form(self) -> None:
+        part = self.target / "debug" / ".fingerprint"
+        (part / "unit").mkdir(parents=True)
+        keep = self.target / "debug" / "deps"
+        keep.mkdir()
+        with self.guard().check_part(self.target, part) as checked:
+            removal_guard.remove(checked)
+        self.assertFalse(part.exists())
+        self.assertTrue(keep.is_dir())
+
+    def test_part_check_refuses_a_link_an_outside_path_and_an_empty_form(self) -> None:
+        outside = self.home / "outside"
+        (outside / "deps").mkdir(parents=True)
+        (self.target / "debug").symlink_to(outside)
+        parent = self.root / "sample" / "unit"
+        cases = (
+            (self.target, self.target / "debug" / "deps"),
+            (self.target, self.root / "sample" / "other" / "deps"),
+            (self.target, self.target),
+            (self.target, self.target / ".." / "short"),
+            (parent, self.target / "deps"),
+        )
+        for anchor, path in cases:
+            with self.subTest(path=path), self.assertRaises((removal_guard.Refused, OSError)):
+                with self.guard().check_part(anchor, path):
+                    self.fail("the guard approved the part")
+        self.assertTrue((outside / "deps").is_dir())
+
     def test_mount_at_between_or_below_candidate_refuses(self) -> None:
         inner = self.target / "mounted"
         inner.mkdir()

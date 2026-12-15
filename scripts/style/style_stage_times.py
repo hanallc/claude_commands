@@ -17,7 +17,6 @@ from scripts.style.style_reader import json_list, json_object, json_text
 STAGE_DIRECTORY = "STYLE_STAGE_TIMES"
 ADAPTER_STAGES = ("start", "withdrawal", "proposals", "board", "dirty_paths", "cargo_style", "publication", "other")
 AdapterStage = Literal["withdrawal", "proposals", "board", "dirty_paths", "cargo_style", "publication"]
-RUST_STAGES = ("request", "ledger", "git", "cache", "facts", "selection", "reply")
 
 
 class StageTime(TypedDict):

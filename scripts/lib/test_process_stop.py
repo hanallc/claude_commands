@@ -174,7 +174,7 @@ class ProcessStopTests(unittest.TestCase):
                            "INVOCATION_ID": invocation}
             with (patch.dict(os.environ, environment),
                   patch.object(process_stop, "CGROUP_ROOT", cgroups),
-                  patch("scripts.lib.process_stop._cgroup_path", return_value=Path(relative) / "step.scope"),
+                  patch("scripts.lib.process_stop.cgroup_path", return_value=Path(relative) / "step.scope"),
                   patch.object(subprocess, "run", side_effect=systemctl)):
                 registry = root / "claude-gate-controllers" / run_slice.name
                 registry.mkdir(parents=True)
@@ -210,7 +210,7 @@ class ProcessStopTests(unittest.TestCase):
                 with redirect_stderr(errors):
                     process_stop.stop_slice(identity, 0, 0)
                     process_stop.stop_slice(identity, 0, 0)
-                self.assertIn(f"{unit}: AWS cleanup is not confirmed", errors.getvalue())
+                self.assertIn(f"Its cause is in the cleanup log: {unit}.", errors.getvalue())
                 self.assertEqual(len(errors.getvalue().splitlines()), 1)
                 self.assertEqual(process_stop.GateController.read(controller.record), controller)
                 self.assertEqual(list(process_stop.GateController.pending_in(root)), [])
@@ -344,6 +344,31 @@ class GateControllerLockTests(unittest.TestCase):
     def controller(self, timeout: float) -> process_stop.GateController:
         folder = Path(self.enterContext(TemporaryDirectory()))
         return process_stop.GateController(CONTROLLER_UNIT, timeout, folder / "gone.controller", folder)
+
+    def test_stop_reports_the_cleanup_log_until_it_has_a_matching_receipt(self) -> None:
+        controller = self.controller(5)
+        controller.record.touch()
+        invocation = "a" * 32
+        environment = {process_stop.GATE_CONTROLLER_ENV: str(controller.record), "INVOCATION_ID": invocation}
+        gone = process_stop.UserUnitReading(process_stop.UserUnitState.GONE, "", "")
+        with (patch.dict(os.environ, environment),
+              patch.object(process_stop, "read_user_unit", return_value=gone)):
+            self.assertTrue(process_stop.start_gate_controller())
+            for receipt in ("", "b" * 32):
+                with self.subTest(receipt=receipt):
+                    if receipt:
+                        with patch.dict(os.environ, {"INVOCATION_ID": receipt}):
+                            process_stop.record_gate_controller_cleanup()
+                    with self.assertRaises(process_stop.GateControllerCleanupUnconfirmed) as raised:
+                        controller.stop()
+                    self.assertEqual(str(raised.exception), "No cleanup receipt: the cleanup did not finish. "
+                                     + f"Its cause is in the cleanup log: {controller.unit}. "
+                                     + f"Read {controller.record.with_suffix('.log')}.")
+                    self.assertTrue(controller.record.exists())
+
+            process_stop.record_gate_controller_cleanup()
+            controller.stop()
+            self.assertFalse(controller.record.exists())
 
     def test_a_slice_stop_waits_for_a_submission_that_stops_its_own_unit(self) -> None:
         controller = self.controller(5)

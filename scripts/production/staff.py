@@ -49,7 +49,7 @@ from scripts.agents.staff_record import (
     retain_local_staff_read as retain_local_staff_read,
 )
 from scripts.lib import git_files, ssh_text
-from scripts.production.development_roles import is_test_role
+from scripts.production.development_roles import BaseKind, base_kind, is_test_kind, is_test_role, staff_kind
 
 # The status line imports this module on each refresh. Defer imports for other paths.
 if TYPE_CHECKING:
@@ -57,7 +57,7 @@ if TYPE_CHECKING:
     import argparse
 
 StaffId = NewType("StaffId", str)
-PAUSE_MESSAGE_KINDS: tuple[Kind, ...] = ("unit", "showrunner", "producer")
+PAUSE_MESSAGE_KINDS: tuple[BaseKind, ...] = ("unit", "showrunner", "producer")
 
 
 class Duty(StrEnum):
@@ -74,6 +74,18 @@ class Duty(StrEnum):
     SETTINGS_KEY_NOTICES = "settings-key-notices"
     AWS_SPENDING_GUARD_ALERTS = "aws-spending-guard-alerts"
     VAULT_SAVE_ALERTS = "vault-save-alerts"
+    ACCOUNT_LAUNCH_WARNINGS = "account-launch-warnings"
+    BUILD_FOLDER_SWEEP_ALERTS = "build-folder-sweep-alerts"
+    GATE_ALERTS = "gate-alerts"
+    TEMPLATE_FIX_NOTICES = "template-fix-notices"
+    QUOTA_NOTICES = "quota-notices"
+    AWS_GATE_FAULTS = "aws-gate-faults"
+    BUILD_QUEUE_ALERTS = "build-queue-alerts"
+    MACHINE_OUTAGE_ALERTS = "machine-outage-alerts"
+    DISK_FLOOR_ALERTS = "disk-floor-alerts"
+    NO_WORKER_MODE_NOTICES = "no-worker-mode-notices"
+    GO_COPIES = "go-copies"
+    CHANGE_RECORD_ALERTS = "change-record-alerts"
     BUILD_READING_ALERTS = "build-reading-alerts"
 
 
@@ -309,9 +321,16 @@ class RetirementCheckoutClaim:
 class ShowrunnerRetirementReceipt:
     token: str
     machine: str
+    test_names: tuple[str, ...] = ()
 
-    def to_json(self) -> dict[str, str]:
-        return {"token": self.token, "showrunner_machine": self.machine}
+    def to_json(self) -> dict[str, object]:
+        fields: dict[str, object] = {"token": self.token, "showrunner_machine": self.machine}
+        if self.test_names:
+            fields["test_names"] = list(self.test_names)
+        return fields
+
+    def matches(self, token: str, machine: str) -> bool:
+        return self.token == token and self.machine == machine
 
 
 @dataclass(frozen=True)
@@ -946,7 +965,7 @@ class StaffRow:
     @property
     def awaits_legacy_removal(self) -> bool:
         """Keep an old producer record available for removal."""
-        return self.kind == "producer" and (
+        return base_kind(self.kind) == "producer" and (
             isinstance(self.retirement, RetiredProducer) or LEGACY_PRODUCER_MARK in self.unknown_fields)
 
     def reports_to(self, identity: StaffId) -> bool:
@@ -959,7 +978,8 @@ class StaffRow:
     def to_json(self) -> dict[str, object]:
         value: dict[str, object] = {**self.unknown_fields, "id": self.id, "kind": self.kind, "name": self.name, "parent": self.parent.id if isinstance(self.parent, ReportsTo) else None, "current_session": self.current_session}
         _ = value.pop("unit_type", None)
-        if self.kind == "unit":
+        role = base_kind(self.kind)
+        if role == "unit":
             if not isinstance(self.unit_type, UnitDetails) or self.unit_type.value not in UNIT_TYPES:
                 raise StaffRefused("unit requires valid unit_type details")
             value["unit_type"] = self.unit_type.value
@@ -981,7 +1001,7 @@ class StaffRow:
             value["doc"] = {**self.doc.unknown_fields, "machine": self.doc.machine, "path": str(self.doc.path),
                             "state": "live" if isinstance(self.doc, LiveDoc) else "wrapped"}
         if isinstance(self.showrunner_log, ShowrunnerLog):
-            if self.kind != "showrunner":
+            if role != "showrunner":
                 raise StaffRefused(f"{self.kind} cannot hold showrunner_log")
             value["showrunner_log"] = self.showrunner_log.path.as_posix()
         if isinstance(self.paused, Paused):
@@ -1001,7 +1021,7 @@ class StaffRow:
         if isinstance(self.design_claim, DesignWorkerClaim):
             value["design_claim"] = str(self.design_claim)
         if isinstance(self.code_mode, CodeMode):
-            if self.kind not in {"unit", "showrunner"}:
+            if role not in {"unit", "showrunner"}:
                 raise StaffRefused(f"{self.kind} cannot hold code_mode")
             value["code_mode"] = True
         if self.duties or self.unknown_duties:
@@ -1012,7 +1032,7 @@ class StaffRow:
             value.update(self.ownership.to_json())
         if self.owner_receipts:
             value["owner_receipts"] = [receipt.to_json() for receipt in self.owner_receipts]
-        if is_test_role(self.name) and isinstance(self.job_binding, DocumentJobBinding):
+        if isinstance(self.job_binding, DocumentJobBinding):
             value["job_binding"] = self.job_binding.to_json()
         if self.delivery_receipts:
             value["delivery_ids"] = [
@@ -1033,7 +1053,7 @@ class StaffRow:
             raise StaffUnreadable(str(error)) from error
         fields = cast(dict[str, object], value)
         staff_id, kind, name, parent = checked["id"], checked["kind"], checked["name"], checked["parent"]
-        unit_type = UnitDetails(checked.get("unit_type", "direct")) if kind == "unit" else NotUnit()
+        unit_type = UnitDetails(checked.get("unit_type", "direct")) if base_kind(kind) == "unit" else NotUnit()
         current = checked.get("current_session", staff_id)
         run = checked.get("run")
         role, home = fields.get("role"), fields.get("home")
@@ -1061,7 +1081,7 @@ class StaffRow:
             known_fields.add("design_claim")
         retirement: RetiredProducer | Active = Active()
         profile = fields.get(LEGACY_PRODUCER_MARK)
-        if kind == "producer" and isinstance(profile, str) and profile:
+        if base_kind(kind) == "producer" and isinstance(profile, str) and profile:
             retirement = RetiredProducer(profile)
             known_fields.add(LEGACY_PRODUCER_MARK)
         top_item: TopItem | NoTopItem = NoTopItem()
@@ -1100,14 +1120,11 @@ class StaffRow:
         deliveries: dict[str, datetime | UndatedDeliveryReceipt] = {}
         settlements: dict[str, datetime] = {}
         pending_deliveries: dict[str, PendingDelivery] = {}
-        if is_test_role(name):
+        if is_test_kind(kind):
             ownership = _read_ownership(fields)
             if isinstance(ownership, RecordedOwnership):
                 known_fields.update(OWNERSHIP_FIELDS)
             known_fields.update(("owner_receipts", "delivery_ids", "pending_deliveries"))
-            if isinstance(ownership, RecordedOwnership) and "job_binding" in fields:
-                known_fields.add("job_binding")
-                binding = DocumentJobBinding.from_json(fields["job_binding"])
             try:
                 raw_receipts = cast(list[object], fields.get("owner_receipts", []))
                 receipts = tuple(OwnerReceipt.from_json(item) for item in raw_receipts)
@@ -1119,6 +1136,15 @@ class StaffRow:
                                       for key, attempt in cast(dict[str, object], pending).items()}
             except (TypeError, ValueError, KeyError) as error:
                 raise StaffUnreadable(f"{staff_id}: invalid owner evidence") from error
+        if "job_binding" in fields and (isinstance(ownership, RecordedOwnership)
+                                        or kind == "worker" and isinstance(_read_ownership(fields), RecordedOwnership)):
+            try:
+                binding = DocumentJobBinding.from_json(fields["job_binding"])
+            except StaffUnreadable:
+                if is_test_kind(kind):
+                    raise
+            else:
+                known_fields.add("job_binding")
         return cls(StaffId(staff_id), kind, name,
                    ReportsTo(StaffId(parent)) if isinstance(parent, str) else StaffRoot(), worktree, doc, current_session=StaffId(current),
                    role=parsed_role, home=parsed_home, launch_folder=launch_folder, unit_type=unit_type,
@@ -1187,7 +1213,7 @@ type OwnerResolution = StaffOwner | LegacyOwner | OwnerFenced | OwnerStopped | O
 def _resolve_owner(row: StaffRow | None, reference: str) -> OwnerResolution:
     if row is None or row.awaits_legacy_removal:
         return OwnerUnproved(f"{reference}: no current staff owner")
-    if not is_test_role(row.name):
+    if not is_test_kind(row.kind):
         return LegacyOwner(row)
     proof = row.ownership
     if isinstance(proof, LegacyOwnership):
@@ -1221,7 +1247,8 @@ class ActiveDocumentJob:
 def resolve_document_job(record: StaffSnapshot, native_session: str) -> ActiveDocumentJob | NoDocumentJob | OwnerUnproved:
     """Resolve the job only for the native owner that received it."""
     row = record.by_current_session(native_session)
-    if row is None or not is_test_role(row.name) or isinstance(row.job_binding, NoDocumentJob):
+    if (row is None or isinstance(row.job_binding, NoDocumentJob)
+            or not is_test_kind(row.kind)):
         return NoDocumentJob()
     owner = _resolve_owner(row, native_session)
     if not isinstance(owner, StaffOwner) or owner.generation != row.job_binding.generation:
@@ -1232,7 +1259,7 @@ def resolve_document_job(record: StaffSnapshot, native_session: str) -> ActiveDo
 def unit_command(unit: StaffRow | UnitType) -> str:
     """Select the command from a row, or its launch type before native admission."""
     if isinstance(unit, StaffRow):
-        if unit.kind != "unit" or not isinstance(unit.unit_type, UnitDetails):
+        if base_kind(unit.kind) != "unit" or not isinstance(unit.unit_type, UnitDetails):
             raise StaffRefused(f"{unit.kind} has no unit command")
         unit = unit.unit_type.value
     if unit not in UNIT_TYPES:
@@ -1345,6 +1372,7 @@ class StaffRecord(StaffDesignFields, total=False):
     pending_retire: list[StaffId]
     inputs: list[str]
     retirement_cleanup: dict[StaffId, object]
+    retired_test_model_keys: list[str]
     priority_request_proofs: dict[str, PriorityRequestOutcome]
     completeness: StaffCompleteness
     publication_receipts: dict[str, list[str]]
@@ -1363,6 +1391,7 @@ class StaffSnapshot:
     running_sessions: frozenset[str] | None = field(default=None, compare=False)
     retirement_cleanup: Mapping[StaffId, RetirementCleanupReceipt] = field(
         default_factory=lambda: dict[StaffId, RetirementCleanupReceipt](), kw_only=True)
+    retired_test_model_keys: frozenset[str] = field(default=frozenset(), kw_only=True)
 
     retired_producers: tuple[StaffRow, ...] = field(default=(), kw_only=True)
     priority_request_proofs: Mapping[PriorityRequestKey, PriorityRequestOutcome] = field(
@@ -1404,6 +1433,8 @@ class StaffSnapshot:
                                      **_design_worker_fields(self.design_workers, self.sealed_design_starts)}
         if self.retirement_cleanup:
             fields["retirement_cleanup"] = _retirement_receipts_json(self.retirement_cleanup)
+        if self.retired_test_model_keys:
+            fields["retired_test_model_keys"] = sorted(self.retired_test_model_keys)
         if self.publication_receipts:
             fields["publication_receipts"] = _publication_receipts_json(self.publication_receipts)
         return json.dumps(fields, sort_keys=True)
@@ -1446,7 +1477,7 @@ class StaffSnapshot:
     def owner_of(self, reference: str) -> StaffRow | None:
         """Return the member, or the parent unit when the member is a worker."""
         row = self.by_member_reference(reference)
-        return self.parent_of(row) if row is not None and row.kind == "worker" else row
+        return self.parent_of(row) if row is not None and base_kind(row.kind) == "worker" else row
 
     @cached_property
     def rows_by_current_session(self) -> dict[str, StaffRow]:
@@ -1483,7 +1514,7 @@ class StaffSnapshot:
     def by_worktree(self, machine: str, path: Path) -> StaffRow | None:
         """A producer's worktree is its launch folder and owns no path."""
         resolved = path.expanduser().resolve()
-        matches = [(row, folder) for row in self.rows if row.kind != "producer"
+        matches = [(row, folder) for row in self.rows if base_kind(row.kind) != "producer"
                    and isinstance(row.worktree, PresentWorktree) and row.worktree.machine == machine
                    and resolved.is_relative_to(folder := row.worktree.path.resolve())]
         return max(matches, key=lambda match: len(match[1].parts))[0] if matches else None
@@ -1491,7 +1522,7 @@ class StaffSnapshot:
     def unit_by_worktree(self, machine: str, path: Path) -> StaffRow | None:
         """A path that a live unit holds belongs to that unit; the newest row wins within each state."""
         resolved = path.expanduser().resolve()
-        matches = [row for row in reversed(self.rows) if row.kind == "unit"
+        matches = [row for row in reversed(self.rows) if base_kind(row.kind) == "unit"
                    and isinstance(row.worktree, (PresentWorktree, RemovedWorktree))
                    and row.worktree.machine == machine and row.worktree.path.resolve() == resolved]
         return next((row for row in matches if isinstance(row.worktree, PresentWorktree)),
@@ -1537,6 +1568,12 @@ class StaffSnapshot:
                 and (parent is None or row.parent == ReportsTo(parent))]
 
 
+    def children(self, parent: StaffId, kind: BaseKind) -> list[StaffRow]:
+        """Find child roles in the same family as the parent."""
+        owner = self.by_id(parent)
+        return self.find(kind=staff_kind(kind, test=owner is not None and is_test_kind(owner.kind)), parent=parent)
+
+
 def _current_staff_row(row: StaffRow) -> bool:
     return (not row.awaits_legacy_removal and not isinstance(row.worktree, RemovedWorktree)
             and not isinstance(row.doc, WrappedDoc))
@@ -1566,9 +1603,10 @@ def require_duty_holder(record: StaffSnapshot, duty: Duty) -> StaffRow:
 def showrunner_owner(reference: str, record: StaffSnapshot | None = None) -> StaffRow:
     """Find the showrunner row for a staff ID or production name."""
     record = record if record is not None else snapshot()
-    for row in record.find(kind="showrunner"):
-        if row.id == reference or row.name == reference:
-            return row
+    for kind in ("showrunner", "test_showrunner"):
+        for row in record.find(kind=kind):
+            if reference in (row.id, row.name):
+                return row
     raise ValueError(f"{reference}: no showrunner staff row")
 
 
@@ -1715,7 +1753,7 @@ def _retain_refusal_sessions(record: Path, original: StaffSnapshot, proposed: li
     for row in proposed:
         previous = original.by_id(row.id)
         if (previous is None or previous.current_session == row.current_session
-                or previous.kind not in ("unit", "showrunner", "producer")
+                or base_kind(previous.kind) not in ("unit", "showrunner", "producer")
                 or member_machine(previous) not in ("", OWNER_MACHINE)):
             continue
         marker = _refusal_handoff_folder(record, row.id) / previous.current_session
@@ -2268,7 +2306,17 @@ def operation() -> AbstractContextManager[None]:
 
 
 def _parent_kinds(kind: Kind) -> tuple[Kind, ...]:
-    return () if kind in ("producer", "session") else ("unit", "showrunner") if kind == "worker" else ("showrunner",)
+    match kind:
+        case "producer" | "test_producer" | "session":
+            return ()
+        case "worker":
+            return ("unit", "showrunner")
+        case "test_worker":
+            return ("test_unit", "test_showrunner")
+        case "test_unit" | "test_showrunner":
+            return ("test_showrunner",)
+        case "unit" | "showrunner":
+            return ("showrunner",)
 
 
 def validate_name(kind: Kind, name: str) -> None:
@@ -2277,7 +2325,7 @@ def validate_name(kind: Kind, name: str) -> None:
         ord(character) < 32 or ord(character) == 127 for character in name
     ):
         raise StaffRefused(f"invalid short staff name: {name!r}")
-    if kind == "worker":
+    if base_kind(kind) == "worker":
         _ = WorkerName.parse(name)
     if kind == "session":
         from scripts.message.address import reserved_recipient
@@ -2327,15 +2375,16 @@ def _validate(rows: list[StaffRow], unknown_rows: Sequence[dict[str, object]] = 
         if row.current_session in sessions:
             raise StaffRefused(f"duplicate current session: {row.current_session}")
         sessions.add(row.current_session)
-        if (row.kind == "session") != isinstance(row.launch_folder, SessionLaunchFolder):
+        role = base_kind(row.kind)
+        if (role == "session") != isinstance(row.launch_folder, SessionLaunchFolder):
             raise StaffRefused(f"{row.name}: only a session has a standalone launch folder")
-        if row.kind not in ("unit", "producer") and not isinstance(row.worktree, WorktreeUnfilled):
+        if role not in ("unit", "producer") and not isinstance(row.worktree, WorktreeUnfilled):
             raise StaffRefused(f"{row.kind} cannot hold worktree")
-        if row.kind not in ("showrunner", "producer") and not isinstance(row.doc, DocUnfilled):
+        if role not in ("showrunner", "producer") and not isinstance(row.doc, DocUnfilled):
             raise StaffRefused(f"{row.kind} cannot hold doc")
-        if isinstance(row.clone_of, ProducerClone) and (row.kind != "producer" or not isinstance(row.doc, DocUnfilled)):
+        if isinstance(row.clone_of, ProducerClone) and (role != "producer" or not isinstance(row.doc, DocUnfilled)):
             raise StaffRefused(f"{row.name}: a producer clone cannot own a document")
-        if row.kind != "producer" and isinstance(row.worktree, PresentWorktree):
+        if role != "producer" and isinstance(row.worktree, PresentWorktree):
             # Two producers can start in one folder; a producer's worktree owns no path.
             location = (row.worktree.machine, row.worktree.path)
             if location in worktrees:
@@ -2352,22 +2401,23 @@ def _validate(rows: list[StaffRow], unknown_rows: Sequence[dict[str, object]] = 
         folded_names.add(folded)
         for former_name in row.former_names:
             validate_name("unit", former_name)
-        key = (row.kind, None if row.kind == "showrunner" else row.parent, row.name)
+        key = (row.kind, None if role == "showrunner" else row.parent, row.name)
         if key in names:
             raise StaffRefused(f"{row.kind} name already exists: {row.name}")
         names.add(key)
     for row in rows:
         if isinstance(row.parent, StaffRoot):
-            if row.kind not in ("showrunner", "producer", "session"):
+            if base_kind(row.kind) not in ("showrunner", "producer", "session"):
                 raise StaffRefused(f"{row.kind} {row.name} requires a parent")
         elif row.kind == "session":
             raise StaffRefused(f"{row.name}: a session cannot have a parent")
         elif row.parent.id not in unknown:
             parent = indexed.get(row.parent.id)
             allowed = _parent_kinds(row.kind)
-            if (row.kind == "worker" and is_test_role(row.name) and isinstance(row.job_binding, DocumentJobBinding)
-                    and parent is not None and is_test_role(parent.name)):
+            if row.kind == "worker" and isinstance(row.job_binding, DocumentJobBinding):
                 allowed = (*allowed, "producer")
+            if row.kind == "test_worker" and isinstance(row.job_binding, DocumentJobBinding):
+                allowed = (*allowed, "test_producer")
             if parent is None or parent.kind not in allowed:
                 raise StaffRefused(f"{row.kind} {row.name} requires a {' or '.join(allowed)} parent: {row.parent.id}")
     # Once a chain is checked, every later chain reaching it is already known to end.
@@ -2510,7 +2560,7 @@ def _found_backends(rows: Sequence[StaffRow],
     wanted: dict[StaffId, StaffId] = {}
     found: dict[StaffId, ClaudeBackend | CodexBackend] = {}
     for row in rows:
-        if row.kind != "worker":
+        if base_kind(row.kind) != "worker":
             continue
         owner = _resolve_owner(row, row.id)
         if isinstance(owner, LegacyOwner):
@@ -2582,6 +2632,9 @@ def _snapshot_value(fields: dict[str, object]) -> StaffSnapshot:
         if isinstance(decoded, RetiredUnitCopyCleanup) and StaffId(identity) not in decoded.members:
             raise StaffUnreadable("invalid retired unit copy cleanup owner")
         cleanup[StaffId(identity)] = decoded
+    model_keys = fields.get("retired_test_model_keys", [])
+    if not isinstance(model_keys, list) or any(not isinstance(key, str) for key in cast(list[object], model_keys)):
+        raise StaffUnreadable("invalid retired test model keys")
     proofs = fields.get("priority_request_proofs", {})
     if not isinstance(proofs, dict):
         raise StaffUnreadable("invalid priority request proofs")
@@ -2600,6 +2653,7 @@ def _snapshot_value(fields: dict[str, object]) -> StaffSnapshot:
                          all("current_session" in item for item in cast(list[dict[str, object]], fields.get("rows", []))),
                          priority_request_proofs=priority_request_proofs,
                          retirement_cleanup=cleanup,
+                         retired_test_model_keys=frozenset(cast(list[str], model_keys)),
                          design_workers=_design_workers(fields, rows), sealed_design_starts=starts,
                          completeness=completeness,
                          publication_receipts=_decode_publication_receipts(fields.get("publication_receipts", {})))
@@ -2648,8 +2702,10 @@ def _retirement_receipt(value: object) -> RetirementCleanupReceipt:
                     and Path(path).is_absolute() and Path(recorded).is_absolute()):
                 return RetirementCheckoutClaim(token, machine, Path(path), Path(recorded))
         case {"token": str(token), "showrunner_machine": str(machine)}:
-            if re.fullmatch(r"[0-9a-f]{32}", token) and machine and machine == machine.strip():
-                return ShowrunnerRetirementReceipt(token, machine)
+            names = fields.get("test_names", [])
+            if (re.fullmatch(r"[0-9a-f]{32}", token) and machine and machine == machine.strip()
+                    and isinstance(names, list) and all(isinstance(name, str) and name for name in cast(list[object], names))):
+                return ShowrunnerRetirementReceipt(token, machine, tuple(cast(list[str], names)))
         case _:
             pass
     raise StaffUnreadable("invalid retirement cleanup receipt")
@@ -2928,14 +2984,14 @@ def _row_by_path(rows: Sequence[StaffRow], names: str) -> StaffRow | None:
     if not all(parts) or len(parts) > len(_KINDS):
         return None
     # A root kind starts its own path.
-    roots = [row for row in rows if row.kind in ("showrunner", "producer", "session") and row.name == parts[0]]
+    roots = [row for row in rows if base_kind(row.kind) in ("showrunner", "producer", "session") and row.name == parts[0]]
     row = roots[0] if len(roots) == 1 else None
     for name in parts[1:]:
         if row is None:
             return None
         parent = row.id
         matches = [member for member in rows
-                   if member.kind != "showrunner" and member.parent == ReportsTo(parent) and member.name == name]
+                   if base_kind(member.kind) != "showrunner" and member.parent == ReportsTo(parent) and member.name == name]
         row = matches[0] if len(matches) == 1 else None
     return row
 
@@ -2979,9 +3035,9 @@ def serving_merge_unit(production_staff_id: str, record: StaffSnapshot | None = 
     """Find the merge unit of the production or its nearest ancestor, in the given record or the current one."""
     record = record or snapshot()
     production = record.by_id(StaffId(production_staff_id))
-    merge_units = tuple(row for row in active(record, "unit") if row.unit_type == UnitDetails("merge"))
-    while production is not None and production.kind == "showrunner":
-        unit = next((row for row in merge_units if row.reports_to(production.id)), None)
+    while production is not None and base_kind(production.kind) == "showrunner":
+        unit = next((row for row in record.children(production.id, "unit")
+                     if _current_staff_row(row) and row.unit_type == UnitDetails("merge")), None)
         if unit is not None:
             return unit
         production = record.parent_of(production)
@@ -3002,6 +3058,26 @@ def _location_paths(row: StaffRow) -> tuple[Path, ...]:
                  if isinstance(location, (LiveDoc, WrappedDoc, PresentWorktree, RemovedWorktree, SessionLaunchFolder)))
 
 
+def _retired_test_model_keys(previous: StaffSnapshot, rows: Sequence[StaffRow]) -> frozenset[str]:
+    """Keep the model keys of removed test members."""
+    from scripts.lib import registry_rows
+
+    enrolled = {row.id for row in rows}
+    test_keys: set[str] = set()
+    live_keys: set[str] = set()
+    for row in previous.all_rows:
+        role = base_kind(row.kind)
+        if row.id in enrolled or role not in ("producer", "unit"):
+            continue
+        keys = test_keys if is_test_kind(row.kind) else live_keys
+        keys.update(registry_rows.RoleKey(role, (name,), "model").encoded()
+                    for name in row.current_and_former_names)
+        if role == "unit" and (parent := previous.parent_of(row)) is not None:
+            keys.update(registry_rows.RoleKey(role, (parent_name, name), "model").encoded()
+                        for parent_name in parent.current_and_former_names for name in row.current_and_former_names)
+    return (previous.retired_test_model_keys | test_keys) - live_keys
+
+
 def _store(rows: list[StaffRow], pending: set[StaffId], previous: StaffSnapshot, *,
            before_replace: Callable[[], None] | None = None) -> None:
     from scripts.lib import atomic_file
@@ -3020,6 +3096,8 @@ def _store(rows: list[StaffRow], pending: set[StaffId], previous: StaffSnapshot,
         document["pending_retire"] = sorted(pending)
     if previous.retirement_cleanup:
         document["retirement_cleanup"] = _retirement_receipts_json(previous.retirement_cleanup)
+    if model_keys := _retired_test_model_keys(previous, rows):
+        document["retired_test_model_keys"] = sorted(model_keys)
     if previous.priority_request_proofs:
         document["priority_request_proofs"] = {key.value: outcome
                                                for key, outcome in previous.priority_request_proofs.items()}
@@ -3160,7 +3238,8 @@ def _staff_transaction(
         publication_outcome: PublicationOutcome = PublicationOutcome.COMMITTED,
         before_replace: Callable[[], None] | None = None, report_unchanged: bool = True,
         profile_operation: str = "", check_profile_fence: Callable[[], bool] | None = None,
-        publication_ready: Callable[[_Result], bool] | None = None) -> _Result:
+        publication_ready: Callable[[_Result], bool] | None = None,
+        cleared_test_model_keys: frozenset[str] = frozenset()) -> _Result:
     from scripts.lib import atomic_file
     from scripts.agents import worker_lifecycle
 
@@ -3204,6 +3283,8 @@ def _staff_transaction(
             _require_unclaimed_worktrees(proposed, original, cleanup)
             _require_unreserved_identities(proposed, cleanup)
             updated = _seal_design_start(original, seal_design_start)
+            if updated.retired_test_model_keys & cleared_test_model_keys:
+                updated = replace(updated, retired_test_model_keys=updated.retired_test_model_keys - cleared_test_model_keys)
             if path.resolve() == _default_file().resolve():
                 previous = {row.id: row for row in original.all_rows}
                 for row in proposed:
@@ -3236,6 +3317,13 @@ def _staff_transaction(
         raise StaffUnreadable(f"cannot write staff record: {error}") from error
 
 
+def clear_retired_test_model_keys(keys: frozenset[str]) -> None:
+    """Clear evidence for model rows that cleanup removed."""
+    if keys:
+        _staff_transaction(lambda _rows, _pending, _cleanup, _proofs: None, report_unchanged=False,
+                           cleared_test_model_keys=keys)
+
+
 def _record_transaction(
         edit: Callable[[list[StaffRow], set[StaffId], dict[StaffId, RetirementCleanupReceipt]], _Result],
         *,
@@ -3247,8 +3335,10 @@ def _record_transaction(
 
 
 def _transaction(edit: Callable[[list[StaffRow]], _Result], *,
-                 publication: StaffPublication | OrdinaryStaffWrite = ORDINARY_STAFF_WRITE) -> _Result:
-    return _staff_transaction(lambda rows, pending, cleanup, proofs: edit(rows), publication=publication)
+                 publication: StaffPublication | OrdinaryStaffWrite = ORDINARY_STAFF_WRITE,
+                 before_replace: Callable[[], None] | None = None) -> _Result:
+    return _staff_transaction(lambda rows, pending, cleanup, proofs: edit(rows), publication=publication,
+                              before_replace=before_replace)
 
 
 @dataclass(frozen=True)
@@ -3457,6 +3547,7 @@ def _publish_staff_location(command: list[str], destination: PresentWorktree | R
                             prepare: Callable[[], object] | None = None,
                             recover: Callable[[StaffSnapshot], StaffRow | None] | None = None,
                             lock_row: StaffId | None = None, wait: bool = True,
+                            before_replace: Callable[[], None] | None = None,
                             remote_write: Callable[[list[str]], StaffRow] = _remote_row,
                             local_write: Callable[[StaffPublication | OrdinaryStaffWrite], StaffRow] | None = None
                             ) -> StaffRow:
@@ -3467,7 +3558,7 @@ def _publish_staff_location(command: list[str], destination: PresentWorktree | R
         with row_operation(lock_row) if lock_row is not None else nullcontext():
             if local_write is not None:
                 return local_write(publication)
-            return _transaction(edit, publication=publication)
+            return _transaction(edit, publication=publication, before_replace=before_replace)
 
     purpose = _publication_purpose(command)
     peer = _peer_staff_publication.get()
@@ -3545,7 +3636,7 @@ def _publish_staff_location(command: list[str], destination: PresentWorktree | R
         return result
 
 
-def _required(rows: list[StaffRow], staff_id: StaffId) -> StaffRow:
+def _required(rows: Sequence[StaffRow], staff_id: StaffId) -> StaffRow:
     row = _row_by_id(rows, staff_id)
     if row is None:
         raise StaffNotFound(staff_id)
@@ -3609,25 +3700,53 @@ _clone_start: ContextVar[NativeOwnerStart | UnprovedNativeStart | Literal["probe
     "_clone_start", default="probe")
 
 
+def admission_kind(kind: Kind, name: str, *, parent_kind: Kind | None = None) -> Kind:
+    """Choose the kind for a new member."""
+    test = is_test_kind(parent_kind) if parent_kind is not None else is_test_kind(kind) or is_test_role(name)
+    return staff_kind(base_kind(kind), test=test)
+
+
+def _admission_member(rows: Sequence[StaffRow], kind: Kind, name: str, parent: ReportsTo | StaffRoot) -> StaffRow | None:
+    exact = next((row for row in rows if (row.kind, row.name, row.parent) == (kind, name, parent)), None)
+    if exact is not None or is_test_kind(kind):
+        return exact
+    test_kind = staff_kind(base_kind(kind), test=True)
+    return next((row for row in rows if (row.kind, row.name, row.parent) == (test_kind, name, parent)), None)
+
+
 def _ensure_row(rows: list[StaffRow], kind: Kind, name: str, parent: ReportsTo | StaffRoot, *,
                 worktree: PresentWorktree | RemovedWorktree | WorktreeUnfilled = WORKTREE_UNFILLED,
                 doc: LiveDoc | WrappedDoc | DocUnfilled = DOC_UNFILLED,
                 showrunner_log: ShowrunnerLog | ShowrunnerLogUnfilled = SHOWRUNNER_LOG_UNFILLED,
                 runtime_id: str = "", unit_type: UnitType | None = None,
                 expected_owner: StaffRow | None = None,
-                owner_start: NativeOwnerStart | UnprovedNativeStart = UNPROVED_NATIVE_START,
+                owner_start: NativeOwnerStart | UnprovedNativeStart | Literal["probe"] = UNPROVED_NATIVE_START,
                 recover_committed: bool = False) -> StaffRow:
-    if unit_type is not None and (kind != "unit" or unit_type not in UNIT_TYPES):
+    if isinstance(parent, ReportsTo) and (owner := _row_by_id(rows, parent.id)) is not None:
+        kind = admission_kind(kind, name, parent_kind=owner.kind)
+    existing = _admission_member(rows, kind, name, parent)
+    if existing is not None:
+        kind = existing.kind
+    elif isinstance(parent, StaffRoot) and base_kind(kind) == "producer":
+        kind = admission_kind(kind, name)
+    if not is_test_kind(kind):
+        expected_owner = None
+    if kind != "test_producer":
+        start = UNPROVED_NATIVE_START
+    elif owner_start == "probe":
+        start = _producer_start(runtime_id) if runtime_id else UNPROVED_NATIVE_START
+    else:
+        start = owner_start
+    role = base_kind(kind)
+    if unit_type is not None and (role != "unit" or unit_type not in UNIT_TYPES):
         raise StaffRefused(f"{kind}: invalid unit_type")
-    if kind not in ("unit", "producer") and not isinstance(worktree, WorktreeUnfilled):
+    if role not in ("unit", "producer") and not isinstance(worktree, WorktreeUnfilled):
         raise StaffRefused(f"{kind} cannot hold worktree")
-    if kind not in ("showrunner", "producer") and not isinstance(doc, DocUnfilled):
+    if role not in ("showrunner", "producer") and not isinstance(doc, DocUnfilled):
         raise StaffRefused(f"{kind} cannot hold doc")
-    if kind != "showrunner" and isinstance(showrunner_log, ShowrunnerLog):
+    if role != "showrunner" and isinstance(showrunner_log, ShowrunnerLog):
         raise StaffRefused(f"{kind} cannot hold showrunner_log")
-    existing = next((row for row in rows
-                     if (row.kind, row.name, row.parent) == (kind, name, parent)), None)
-    if kind == "showrunner" and not isinstance(doc, DocUnfilled):
+    if role == "showrunner" and not isinstance(doc, DocUnfilled):
         if existing is not None:
             doc = _document_for_owner(rows, existing.id, doc)
         elif runtime_id:
@@ -3645,16 +3764,16 @@ def _ensure_row(rows: list[StaffRow], kind: Kind, name: str, parent: ReportsTo |
                 and existing.showrunner_log != showrunner_log):
             raise StaffRefused(f"{existing.id}: existing showrunner_log conflicts with admission")
         owner = existing
-        if runtime_id and is_test_role(name):
+        if runtime_id and is_test_kind(kind):
             if (recover_committed and expected_owner is not None
                     and existing.current_session == runtime_id != expected_owner.current_session):
-                committed = _changed_native_session(expected_owner, native_id(runtime_id), owner_start)
+                committed = _changed_native_session(expected_owner, native_id(runtime_id), start)
                 _check_handoff_owner(existing, committed)
                 return existing
             _check_handoff_owner(existing, expected_owner)
-            owner = _changed_native_session(existing, native_id(runtime_id), owner_start)
-            if kind == "producer" and isinstance(owner_start, NativeOwnerStart):
-                owner = _with_owner_receipt(owner, owner_start.family, owner_start.host, owner_start.started_at)
+            owner = _changed_native_session(existing, native_id(runtime_id), start)
+            if isinstance(start, NativeOwnerStart):
+                owner = _with_owner_receipt(owner, start.family, start.host, start.started_at)
         elif runtime_id:
             owner = replace(existing, current_session=native_id(runtime_id))
         admitted = replace(owner,
@@ -3665,7 +3784,9 @@ def _ensure_row(rows: list[StaffRow], kind: Kind, name: str, parent: ReportsTo |
         return admitted
     if expected_owner is not None:
         raise StaffRefused(f"{expected_owner.id}: owner changed")
-    if kind == "unit":
+    if is_test_kind(kind):
+        _require_available_current_name(name, (row for row in rows if not is_test_kind(row.kind)))
+    if role == "unit":
         validate_unit_name_for_write(name)
         require_available_name(name, rows)
     if not runtime_id:
@@ -3673,13 +3794,80 @@ def _ensure_row(rows: list[StaffRow], kind: Kind, name: str, parent: ReportsTo |
     staff_id = native_id(runtime_id)
     if _row_by_id(rows, staff_id) is not None or any(row.current_session == staff_id for row in rows):
         raise StaffRefused(f"{staff_id}: runtime identity already belongs to another member")
-    details = UnitDetails(unit_type or "direct") if kind == "unit" else NotUnit()
+    details = UnitDetails(unit_type or "direct") if role == "unit" else NotUnit()
     row = StaffRow(staff_id, kind, name, parent, worktree, doc, current_session=staff_id, unit_type=details,
                    showrunner_log=showrunner_log)
-    if kind == "producer" and isinstance(owner_start, NativeOwnerStart):
-        row = _with_owner_receipt(row, owner_start.family, owner_start.host, owner_start.started_at)
+    if isinstance(start, NativeOwnerStart):
+        row = _with_owner_receipt(row, start.family, start.host, start.started_at)
     rows.append(row)
     return row
+
+
+@dataclass(frozen=True)
+class UnitProcess:
+    pid: int
+    generation: int
+    local_probe: Callable[[], bool] | None = field(default=None, repr=False, compare=False)
+
+    def encode(self) -> str:
+        return f"{self.pid}:{self.generation}"
+
+    @classmethod
+    def decode(cls, value: object) -> UnitProcess | None:
+        if value == "":
+            return None
+        if not isinstance(value, str):
+            raise StaffRefused("invalid unit process generation")
+        pid, _, generation = value.partition(":")
+        if not pid.isascii() or not pid.isdecimal() or not generation.isascii() or not generation.isdecimal():
+            raise StaffRefused("invalid unit process generation")
+        try:
+            process = cls(int(pid), int(generation))
+        except ValueError as error:
+            raise StaffRefused("invalid unit process generation") from error
+        if process.pid <= 1 or process.generation <= 0:
+            raise StaffRefused("invalid unit process generation")
+        return process
+
+    def publication_check(self, machine: str) -> Callable[[], None] | None:
+        from scripts.agents import remote
+
+        if same_worktree_host(remote.local_machine(), machine):
+            return self.require_here
+        if _remote(["unit-process-proof", machine, self.encode()], machine=worktree_host(machine)) is not True:
+            raise StaffRefused("the Codex process generation changed before publication")
+        return None
+
+    def require_here(self) -> None:
+        probe = self.local_probe if self.local_probe is not None else self.matches_here
+        if not probe():
+            raise StaffRefused("the Codex process generation changed before publication")
+
+    def matches_here(self) -> bool:
+        """Compare one native process generation without reading the pane."""
+        try:
+            if os.environ.get("HERDR_PLATFORM", sys.platform) == "darwin":
+                return self._matches_darwin()
+            from scripts.lib import process_stat
+
+            fields = process_stat.process_fields(self.pid, Path(os.environ.get("HERDR_PROC", "/proc")))
+            return fields[0] != "Z" and int(fields[19]) == self.generation
+        except (OSError, ValueError, IndexError, AttributeError):
+            return False
+
+    def _matches_darwin(self) -> bool:
+        import ctypes
+        import struct
+
+        # PROC_PIDTBSDINFO contains the status, PID and start time.
+        layout = struct.Struct("=4xI4xI104xQQ")
+        buffer = ctypes.create_string_buffer(layout.size)
+        library = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+        read = cast(Callable[[int, int, ctypes.c_uint64, object, int], int], library.proc_pidinfo)
+        if read(self.pid, 3, ctypes.c_uint64(0), buffer, layout.size) != layout.size:
+            return False
+        status, pid, seconds, micros = cast(tuple[int, int, int, int], layout.unpack(buffer))
+        return pid == self.pid and status != 5 and micros < 1_000_000 and seconds * 1_000_000 + micros == self.generation
 
 
 def ensure(kind: Kind, *, name: str, parent: ReportsTo | StaffRoot = STAFF_ROOT,
@@ -3688,18 +3876,13 @@ def ensure(kind: Kind, *, name: str, parent: ReportsTo | StaffRoot = STAFF_ROOT,
            showrunner_log: ShowrunnerLog | ShowrunnerLogUnfilled = SHOWRUNNER_LOG_UNFILLED,
            runtime_id: str = "", unit_type: UnitType | None = None,
            producer_start: NativeOwnerStart | UnprovedNativeStart | Literal["probe"] = "probe",
-           expected_owner: StaffRow | None = None, recover_committed: bool = False) -> StaffRow:
+           expected_owner: StaffRow | None = None, recover_committed: bool = False,
+           unit_process: UnitProcess | None = None) -> StaffRow:
     """Admit the identity and its location in the same owner transaction."""
     if kind == "session":
         raise StaffRefused("use create-session to admit a session")
-    test_role = is_test_role(name)
-    test_producer = test_role and kind == "producer"
-    if test_producer and runtime_id and producer_start == "probe":
-        producer_start = _producer_start(runtime_id)
-    start = producer_start if test_producer and isinstance(producer_start, NativeOwnerStart) else UNPROVED_NATIVE_START
-    if not test_role:
+    if expected_owner is not None and not is_test_kind(expected_owner.kind):
         expected_owner = None
-        recover_committed = False
     arguments = ["ensure", kind, f"--name={name}", f"--runtime-id={runtime_id}"]
     if unit_type is not None:
         arguments.extend(("--unit-type", unit_type))
@@ -3708,24 +3891,43 @@ def ensure(kind: Kind, *, name: str, parent: ReportsTo | StaffRoot = STAFF_ROOT,
     if not isinstance(worktree, WorktreeUnfilled):
         arguments.extend(("--worktree", worktree.machine, str(worktree.path),
                           "present" if isinstance(worktree, PresentWorktree) else "removed"))
+    before_replace = None
+    if unit_process is not None:
+        if kind != "test_unit" or not isinstance(worktree, PresentWorktree):
+            raise StaffRefused("unit process proof requires a test unit with a present worktree")
+        arguments.extend(("--unit-process", unit_process.encode()))
+        if is_owner():
+            before_replace = unit_process.publication_check(worktree.machine)
     if not isinstance(doc, DocUnfilled):
         arguments.extend(("--doc", doc.machine, str(doc.path), "live" if isinstance(doc, LiveDoc) else "wrapped"))
     if isinstance(showrunner_log, ShowrunnerLog):
         arguments.append(f"--showrunner-log={showrunner_log.path.as_posix()}")
 
     def remote_write(command: list[str]) -> StaffRow:
+        start = producer_start
+        test_producer = kind == "test_producer" or (expected_owner is not None and expected_owner.kind == "test_producer")
+        if base_kind(kind) == "producer" and runtime_id and start == "probe":
+            if kind == "producer":
+                existing = None
+                with suppress(StaffAbsent):
+                    existing = _admission_member(authority_snapshot().all_rows, kind, name, parent)
+                test_producer = (existing.kind if existing is not None else admission_kind(kind, name)) == "test_producer"
+            if test_producer:
+                start = _producer_start(runtime_id)
         proof = start.encode() if isinstance(start, NativeOwnerStart) else ""
-        return _remote_handoff([*command, *([f"--producer-start={proof}"] if test_producer else []),
+        send_proof = base_kind(kind) == "producer" and (test_producer or isinstance(start, NativeOwnerStart))
+        return _remote_handoff([*command, *([f"--producer-start={proof}"] if send_proof else []),
                                 *(["--recover-committed"] if recover_committed and expected_owner is not None else [])],
                                expected_owner)
 
     def edit(rows: list[StaffRow]) -> StaffRow:
         return _ensure_row(rows, kind, name, parent, worktree=worktree, doc=doc, runtime_id=runtime_id,
                            unit_type=unit_type, showrunner_log=showrunner_log, expected_owner=expected_owner,
-                           owner_start=start, recover_committed=recover_committed)
+                           owner_start=producer_start, recover_committed=recover_committed)
 
     if not isinstance(worktree, WorktreeUnfilled):
-        return _publish_staff_location(arguments, worktree, edit, remote_write=remote_write)
+        return _publish_staff_location(arguments, worktree, edit, remote_write=remote_write,
+                                       before_replace=before_replace)
     return _transaction(edit) if is_owner() else remote_write(arguments)
 
 
@@ -3743,8 +3945,8 @@ def _confirmed_clone(record: StaffSnapshot, name: str, identity: StaffId,
     if row is None or (row.name, row.current_session, row.home, row.clone_of) != (name, identity, home, provenance):
         return None
     if isinstance(folder, SessionLaunchFolder):
-        return row if row.kind == "session" and row.launch_folder == folder else None
-    return row if row.kind == "producer" and row.worktree == folder else None
+        return row if base_kind(row.kind) == "session" and row.launch_folder == folder else None
+    return row if base_kind(row.kind) == "producer" and row.worktree == folder else None
 
 
 def recover_clone_publication(name: str, identity: StaffId, folder: SessionLaunchFolder | PresentWorktree,
@@ -3807,25 +4009,25 @@ def admit_producer_clone(name: str, identity: str, clone_of: ProducerClone, fold
                          home: SessionHome) -> StaffRow:
     """Admit a producer clone in one staff write."""
     start = _clone_start.get()
-    if not is_test_role(name):
-        start = UNPROVED_NATIVE_START
-    elif start == "probe":
+    if start == "probe":
         start = _producer_start(identity)
+    session_id = native_id(identity)
 
     def edit(rows: list[StaffRow]) -> StaffRow:
         source = _row_by_id(rows, clone_of.source)
-        if source is None or source.kind != "producer":
+        if source is None or base_kind(source.kind) != "producer":
             raise StaffRefused(f"{clone_of.source}: producer clone source is unavailable")
         if any(row.name.casefold() == name.casefold() for row in rows):
             raise StaffRefused(f"{name}: another staff row has this name")
-        row = _ensure_row(rows, "producer", name, STAFF_ROOT, worktree=folder, runtime_id=identity)
-        clone = replace(row, home=home, clone_of=clone_of)
-        if isinstance(start, NativeOwnerStart):
+        if any(session_id in (row.id, row.current_session) for row in rows):
+            raise StaffRefused(f"{session_id}: runtime identity already belongs to another member")
+        clone = StaffRow(session_id, source.kind, name, STAFF_ROOT, worktree=folder,
+                         current_session=session_id, home=home, clone_of=clone_of)
+        if clone.kind == "test_producer" and isinstance(start, NativeOwnerStart):
             clone = _with_owner_receipt(clone, start.family, start.host, start.started_at)
-        rows[rows.index(row)] = clone
+        rows.append(clone)
         return clone
 
-    session_id = native_id(identity)
     command = _clone_command(name, session_id, folder, home, clone_of)
 
     def remote_write(arguments: list[str]) -> StaffRow:
@@ -3862,7 +4064,7 @@ def ensure_worker(identity: StaffId, name: str, parent: StaffId, *,
             raise StaffRefused(f"{design_claim}: the design worker was already published")
         if design_claim in record.sealed_design_starts:
             raise StaffRefused(f"{design_claim}: the design startup has ended")
-        if any(row.kind == "worker" and row.name == name and row.reports_to(parent) for row in rows):
+        if _admission_member(rows, "worker", name, ReportsTo(parent)) is not None:
             raise StaffRefused(f"{name}: the worker slot already belongs to another claim")
         row = _ensure_row(rows, "worker", name, ReportsTo(parent), runtime_id=identity)
         published = replace(row, design_claim=design_claim)
@@ -3873,7 +4075,7 @@ def ensure_worker(identity: StaffId, name: str, parent: StaffId, *,
 
 
 def _bind_job_row(row: StaffRow, job_id: str, role: DocumentJobRole, generation: int) -> StaffRow:
-    if row.kind != "worker" or not is_test_role(row.name):
+    if row.kind != "test_worker":
         raise StaffRefused(f"{row.id}: a document job requires a test worker")
     binding = DocumentJobBinding.from_json({"job_id": job_id, "role": role, "owner_generation": generation})
     if isinstance(row.job_binding, DocumentJobBinding) and row.job_binding != binding:
@@ -3970,7 +4172,7 @@ def reserve_document_job_host(caller: StaffRow, job_id: str, digest: str, host: 
             or (request_digest and not re.fullmatch(r"[0-9a-f]{64}", request_digest))):
         raise StaffRefused("invalid document job request")
     current = authority_snapshot().by_id(caller.id)
-    if (current is None or not is_test_role(current.name) or current.kind not in ("producer", "showrunner", "unit")
+    if (current is None or not is_test_kind(current.kind) or base_kind(current.kind) not in ("producer", "showrunner", "unit")
             or not isinstance(_resolve_owner(current, current.id), (StaffOwner, LegacyOwner))):
         raise StaffRefused(f"{caller.id}: no verified document job caller")
     _check_owner_version(current, caller)
@@ -4050,7 +4252,7 @@ def publish_document_job_reply(caller: StaffId, source: StaffId | DocumentJobSta
     record = authority_snapshot()
     if isinstance(source, DocumentJobStartupExit):
         row = record.by_id(caller)
-        if row is None or not is_test_role(row.name) or reply.status != "interrupted":
+        if row is None or not is_test_kind(row.kind) or reply.status != "interrupted":
             return False
         try:
             request = _decode(_document_job_request_path(caller, job_id).read_text(encoding="utf-8"))
@@ -4089,7 +4291,7 @@ def publish_document_job(caller: StaffRow, native: StaffId, name: str, home: Ses
     def edit(rows: list[StaffRow]) -> StaffRow:
         parent = _required(rows, caller.id)
         _check_owner_version(parent, caller)
-        if (parent.kind not in ("producer", "showrunner", "unit") or not is_test_role(parent.name)
+        if (base_kind(parent.kind) not in ("producer", "showrunner", "unit") or not is_test_kind(parent.kind)
                 or not isinstance(_resolve_owner(parent, parent.id), (StaffOwner, LegacyOwner))):
             raise StaffRefused(f"{parent.id}: no verified document job caller")
         existing = _row_by_id(rows, native)
@@ -4099,9 +4301,9 @@ def publish_document_job(caller: StaffRow, native: StaffId, name: str, home: Ses
                     and existing.job_binding == DocumentJobBinding(job_id, role, 1)):
                 return existing
             raise StaffRefused(f"{native}: the native worker already has a staff row")
-        if any(row.kind == "worker" and row.name == name and row.reports_to(parent.id) for row in rows):
+        if any(row.kind == "test_worker" and row.name == name and row.reports_to(parent.id) for row in rows):
             raise StaffRefused(f"{name}: the document job slot is already in use")
-        row = _ensure_row(rows, "worker", name, ReportsTo(parent.id), runtime_id=native)
+        row = _ensure_row(rows, "test_worker", name, ReportsTo(parent.id), runtime_id=native)
         owner = replace(row, home=home, ownership=RecordedOwnership(1, proof.family, proof.host))
         changed = _bind_job_row(owner, job_id, role, 1)
         rows[rows.index(row)] = changed
@@ -4119,7 +4321,7 @@ def retire_document_job(native: StaffId, job_id: str) -> bool:
         row = _row_by_id(rows, native)
         if row is None:
             return True
-        if (row.kind != "worker" or not is_test_role(row.name) or row.current_session != native
+        if (base_kind(row.kind) != "worker" or not is_test_kind(row.kind) or row.current_session != native
                 or not isinstance(row.job_binding, DocumentJobBinding) or row.job_binding.job_id != job_id
                 or not isinstance(row.ownership, RecordedOwnership) or row.ownership.generation != row.job_binding.generation):
             return False
@@ -4279,7 +4481,7 @@ type DeliveryEvidence = DeliveryReceiptEvidence | PendingDelivery | DeliveryEvid
 
 
 def _saved_delivery_evidence(row: StaffRow | None, delivery_id: str) -> DeliveryEvidence:
-    if row is None or not is_test_role(row.name):
+    if row is None or not is_test_kind(row.kind):
         return DeliveryEvidenceUnavailable.ROLE_CHANGED
     receipt = row.delivery_receipts.get(delivery_id)
     if receipt is not None:
@@ -4404,9 +4606,9 @@ def _check_switch_version(row: StaffRow, expected: StaffRow) -> None:
 
 
 def _switch_ownership(row: StaffRow) -> RecordedOwnership:
-    if (not is_test_role(row.name) or row.kind not in ("producer", "showrunner", "unit", "worker")
+    if (not is_test_kind(row.kind) or base_kind(row.kind) not in ("producer", "showrunner", "unit", "worker")
             or isinstance(row.design_claim, DesignWorkerClaim)
-            or (row.kind == "worker" and isinstance(row.role, KnownWorkerRole)
+            or (base_kind(row.kind) == "worker" and isinstance(row.role, KnownWorkerRole)
                 and row.role.value in ("astra-designer", "astra-reviewer"))):
         raise StaffRefused(f"{row.id}: the member is outside the test switch")
     if not isinstance(row.ownership, RecordedOwnership):
@@ -4518,7 +4720,7 @@ def reserve_delivery(owner: StaffOwner, delivery_id: str) -> DeliveryReservation
 
     def edit(rows: list[StaffRow]) -> DeliveryReservation | DeliveryPending | DeliveryRecorded:
         row = _required(rows, owner.staff_id)
-        if not is_test_role(row.name):
+        if not is_test_kind(row.kind):
             raise StaffRefused(f"{row.id}: no active owner proof")
         position = rows.index(row)
         if row.delivery_receipts or row.pending_deliveries:
@@ -4649,7 +4851,7 @@ def release_delivery(reservation: DeliveryReservation) -> bool:
 
 
 def _with_owner_receipt(row: StaffRow, family: NativeFamily, host: str, started_at: datetime) -> StaffRow:
-    if not is_test_role(row.name):
+    if not is_test_kind(row.kind):
         return row
     receipt = OwnerReceipt(row.id, row.current_session, family, host, started_at)
     if receipt in row.owner_receipts:
@@ -4692,24 +4894,33 @@ def _changed_native_session(row: StaffRow, native_session: StaffId,
         raise StaffRefused(f"{row.id}: fence the current owner on {owner.host} before changing hosts")
     changed = replace(row, current_session=native_session,
                       ownership=RecordedOwnership(owner.generation + 1, start.family, start.host), exited=Active())
-    return _with_owner_receipt(changed, start.family, start.host, start.started_at) if row.kind == "producer" else changed
+    return _with_owner_receipt(changed, start.family, start.host, start.started_at) if base_kind(row.kind) == "producer" else changed
 
 
 def publish_owner(expected: StaffRow, native_session: StaffId, family: NativeFamily, host: str, *,
-                  started_at: datetime) -> StaffRow:
+                  started_at: datetime, unit_process: UnitProcess | None = None) -> StaffRow:
     """Publish the proved native owner only if the expected version still holds."""
-    if not is_test_role(expected.name):
+    if not is_test_kind(expected.kind):
         return expected
     _ = native_id(native_session)
     if not host or host != host.strip() or started_at.utcoffset() is None:
         raise StaffRefused(f"{expected.id}: incomplete native owner proof")
+    before_replace = None
+    if unit_process is not None:
+        if expected.kind != "test_unit" or family != "codex" or not isinstance(expected.worktree, PresentWorktree):
+            raise StaffRefused("unit process proof requires a Codex test unit with a present worktree")
+        if not same_worktree_host(host, expected.worktree.machine):
+            raise StaffRefused("the Codex owner host differs from the worktree host")
     if not is_owner():
         return StaffRow.from_json(_remote_owner_write("publish", expected, {
-            "native_session": native_session, "family": family, "host": host, "started_at": started_at.isoformat()}))
+            "native_session": native_session, "family": family, "host": host, "started_at": started_at.isoformat(),
+            **({"unit_process": unit_process.encode()} if unit_process is not None else {})}))
+    if unit_process is not None:
+        before_replace = unit_process.publication_check(host)
 
     def edit(rows: list[StaffRow]) -> StaffRow:
         row = _required(rows, expected.id)
-        if not is_test_role(row.name):
+        if not is_test_kind(row.kind):
             return row
         _check_owner_version(row, expected)
         current = _resolve_owner(row, row.id)
@@ -4730,12 +4941,13 @@ def publish_owner(expected: StaffRow, native_session: StaffId, family: NativeFam
             generation = previous.generation + 1 if isinstance(previous, RecordedOwnership) else 1
             changed = replace(row, current_session=native_session, ownership=RecordedOwnership(generation, family, host),
                               exited=Active())
-        if row.kind == "producer":
+        if base_kind(row.kind) == "producer":
             changed = _with_owner_receipt(changed, family, host, started_at)
         rows[rows.index(row)] = changed
         return changed
 
-    return _record_transaction(lambda rows, pending, cleanup: edit(rows), report_unchanged=False)
+    return _record_transaction(lambda rows, pending, cleanup: edit(rows), report_unchanged=False,
+                               before_replace=before_replace)
 
 
 def update_current_session(old_session: StaffId, new_session: StaffId, *,
@@ -4841,20 +5053,20 @@ def transfer_producer(identity: StaffId, session: StaffId, home: SessionHome, fo
     command = _transfer_producer_command(identity, session, home, folder)
     if not is_owner() and producer_start == "probe":
         observed = expected_owner if expected_owner is not None else _row_in_operation.get(None)
-        if observed is not None and observed.id == identity and is_test_role(observed.name):
+        if observed is not None and observed.id == identity and is_test_kind(observed.kind):
             producer_start = _producer_start(session)
 
     def remote_write(arguments: list[str]) -> StaffRow:
-        test_role = current is not None and is_test_role(current.name)
+        test_role = current is not None and is_test_kind(current.kind)
         if test_role and isinstance(producer_start, NativeOwnerStart):
             arguments = [*arguments, f"--producer-start={producer_start.encode()}"]
         return _remote_handoff(arguments, expected_owner if test_role else None)
 
     def recover(record: StaffSnapshot) -> StaffRow | None:
         row = record.by_id(identity)
-        if (row is not None and row.kind == "producer" and not row.awaits_legacy_removal
+        if (row is not None and base_kind(row.kind) == "producer" and not row.awaits_legacy_removal
                 and (row.current_session, row.home, row.worktree) == (session, home, folder)):
-            if is_test_role(row.name):
+            if is_test_kind(row.kind):
                 committed = expected_owner
                 if committed is not None:
                     start = _producer_start(session) if producer_start == "probe" else producer_start
@@ -4865,9 +5077,9 @@ def transfer_producer(identity: StaffId, session: StaffId, home: SessionHome, fo
 
     def edit(rows: list[StaffRow]) -> StaffRow:
         row = _required(rows, identity)
-        if row.kind != "producer" or row.awaits_legacy_removal:
+        if base_kind(row.kind) != "producer" or row.awaits_legacy_removal:
             raise StaffRefused("transfer-producer requires an active producer")
-        test_role = is_test_role(row.name)
+        test_role = is_test_kind(row.kind)
         if test_role:
             _check_handoff_owner(row, expected_owner)
         if any(session in (other.id, other.current_session) for other in rows if other.id != row.id):
@@ -4939,7 +5151,7 @@ class ProfileConversion:
 
 def _profile_conversion(row: StaffRow) -> ProfileConversion:
     if isinstance(row.parent, ReportsTo):
-        if isinstance(row.doc, LiveDoc) and row.kind == "showrunner":
+        if isinstance(row.doc, LiveDoc) and base_kind(row.kind) == "showrunner":
             return ProfileConversion(ShowrunnerRole(row.name, row.parent.id, row.doc, row.showrunner_log))
         if isinstance(row.worktree, PresentWorktree) and isinstance(row.unit_type, UnitDetails):
             return ProfileConversion(UnitRole(row.name, row.parent.id, row.worktree, row.unit_type.value))
@@ -5023,6 +5235,8 @@ class ProfileRowTransition(NamedTuple):
 
 
 class _ProfileRegistry(Protocol):
+    TEST_UNIT_PROFILE_SCOPE: str
+
     def registry_path(self) -> Path: ...
     def registry_text(self, registry: Path | None = None) -> str: ...
     def roles_configured(self, configuration: str) -> bool: ...
@@ -5107,8 +5321,6 @@ class ProfileOperationReceipt:
 
     @classmethod
     def decode(cls, value: object) -> ProfileOperationReceipt:
-        from scripts.production.development_roles import is_test_role
-
         fields = cast(dict[str, object], value)
         members = tuple(ProfileMemberChange(StaffRow.from_json(before), StaffRow.from_json(after),
                                             tuple(old_keys), tuple(new_keys))
@@ -5117,9 +5329,9 @@ class ProfileOperationReceipt:
         parents = tuple(StaffRow.from_json(row) for row in cast(list[object], fields["parents"]))
         approved_rename = fields.get("approved_rename") is True and fields["kind"] == "rename"
         if not members or (not approved_rename and not all(
-                is_test_role(row.name) for member in members for row in (member.before, member.after))):
+                is_test_kind(row.kind) for member in members for row in (member.before, member.after))):
             raise StaffRefused("the profile receipt does not contain only test members")
-        if not approved_rename and not all(is_test_role(parent.name) for parent in parents):
+        if not approved_rename and not all(is_test_kind(parent.kind) for parent in parents):
             raise StaffRefused("the profile receipt does not contain only test parents")
         after = members[0].after
         match fields["kind"]:
@@ -5218,12 +5430,21 @@ def _profile_aliases(receipt: ProfileOperationReceipt) -> set[str]:
 
 
 def pending_profile_owner(keys: Sequence[str], identity: StaffId, selector: str = "", *,
-                          operation: str = "") -> tuple[StaffId, ...]:
+                          operation: str = "", test_destination_only: bool = False) -> tuple[StaffId, ...]:
     """Return the IDs whose profile change holds this address."""
     if not is_owner():
+        request: list[object] = [keys, identity, selector, operation]
+        if test_destination_only:
+            request.append(True)
         value = _remote(["profile-operation", "read-fence"],
-                        input_text=json.dumps([keys, identity, selector, operation]))
+                        input_text=json.dumps(request))
         return tuple(StaffId(item) for item in cast(list[str], value))
+    if test_destination_only:
+        destinations = {*keys, *(key.removesuffix(".model") for key in keys)}
+        return tuple(dict.fromkeys(member.after.id for receipt in _profile_receipts()
+                                  if receipt.pending and receipt.identity != operation
+                                  for member in receipt.members if member.after.kind == "test_unit"
+                                  and destinations.intersection(member.new_keys)))
     return tuple(dict.fromkeys(member_id for receipt in _profile_receipts()
                               if receipt.pending and receipt.identity != operation
                                    and (identity in receipt.member_ids or receipt.keys.intersection(keys)
@@ -5244,7 +5465,7 @@ def _profile_staff_revision(rows: Sequence[StaffRow]) -> str:
 
 
 def _profile_children(rows: Sequence[StaffRow], identity: StaffId) -> frozenset[StaffId]:
-    return frozenset(row.id for row in rows if row.parent == ReportsTo(identity) and row.kind in {"unit", "showrunner"})
+    return frozenset(row.id for row in rows if row.parent == ReportsTo(identity) and base_kind(row.kind) in {"unit", "showrunner"})
 
 
 def _profile_cohort(rows: Sequence[StaffRow], receipt: ProfileOperationReceipt) -> tuple[StaffRow, ...]:
@@ -5255,12 +5476,10 @@ def _profile_cohort(rows: Sequence[StaffRow], receipt: ProfileOperationReceipt) 
 
 
 def _require_unfenced_staff(previous: Sequence[StaffRow], proposed: Sequence[StaffRow], operation: str) -> None:
-    from scripts.production.development_roles import is_test_role
-
     current = {row.id: row for row in previous}
     changed = {row.id: row for row in proposed}
     if not any((before := current.get(identity)) != (after := changed.get(identity))
-               and any(row is not None and is_test_role(row.name) for row in (before, after))
+               and any(row is not None and is_test_kind(row.kind) for row in (before, after))
                and (before is None or after is None or _profile_staff_fields(before) != _profile_staff_fields(after))
                for identity in current.keys() | changed.keys()):
         return
@@ -5268,24 +5487,33 @@ def _require_unfenced_staff(previous: Sequence[StaffRow], proposed: Sequence[Sta
         if receipt.identity == operation or not receipt.pending:
             continue
         main = receipt.members[0]
-        has_children = "showrunner" in (main.before.kind, main.after.kind)
+        has_children = "showrunner" in (base_kind(main.before.kind), base_kind(main.after.kind))
         if (_profile_cohort(previous, receipt) != _profile_cohort(proposed, receipt)
                 or has_children and _profile_children(previous, main.before.id) != _profile_children(proposed, main.before.id)):
             raise _profile_conflict(receipt, "profile change pending")
 
 
+def test_unit_profile_key(identity: StaffId) -> str:
+    from scripts.lib.registry_rows import RoleKey
+
+    return RoleKey("unit", (_profile_registry().TEST_UNIT_PROFILE_SCOPE, identity), "model").encoded()
+
+
 def _staff_profile_keys(row: StaffRow, record: StaffSnapshot) -> tuple[str, ...]:
     from scripts.lib.registry_rows import encode_component
 
-    if row.kind not in ("producer", "showrunner", "unit"):
+    if base_kind(row.kind) not in ("producer", "showrunner", "unit"):
         return ()
-    bare = f"{row.kind}.{encode_component(row.name)}.model"
-    if row.kind != "unit":
+    bare = f"{base_kind(row.kind)}.{encode_component(row.name)}.model"
+    if base_kind(row.kind) != "unit":
         return (bare,)
     parent = record.parent_of(row)
-    if parent is None or parent.kind != "showrunner":
+    if parent is None or base_kind(parent.kind) != "showrunner":
         raise StaffRefused(f"{row.id}: unit profile has no verified showrunner")
-    return f"unit.{encode_component(parent.name)}/{encode_component(row.name)}.model", bare
+    qualified = f"unit.{encode_component(parent.name)}/{encode_component(row.name)}.model"
+    if row.kind == "test_unit" and any(unit.name == row.name for unit in active(record, "unit")):
+        return (qualified,)
+    return qualified, bare
 
 
 def _profile_member_changes(original: StaffSnapshot, desired: StaffSnapshot,
@@ -5294,8 +5522,10 @@ def _profile_member_changes(original: StaffSnapshot, desired: StaffSnapshot,
     for identity in member_ids:
         before, after = original.by_id(identity), desired.by_id(identity)
         assert before is not None and after is not None
-        changes.append(ProfileMemberChange(before, after, _staff_profile_keys(before, original),
-                                           _staff_profile_keys(after, desired)))
+        old_keys = _staff_profile_keys(before, original)
+        if before.kind == "test_unit" and after.kind == "test_showrunner":
+            old_keys = (test_unit_profile_key(before.id), *old_keys)
+        changes.append(ProfileMemberChange(before, after, old_keys, _staff_profile_keys(after, desired)))
     return tuple(changes)
 
 
@@ -5305,6 +5535,7 @@ def _registry_profile_changes(text: str, members: Sequence[ProfileMemberChange],
 
     saved = registry_rows.role_values(text)
     role_first = _profile_registry().roles_configured(text)
+    approved = registry_rows.approved_role_form(text)
     edits: list[registry_rows.RowChange] = []
     targets: set[tuple[str, str]] = set()
     keys = sorted({setting for member in members for key in (*member.old_keys, *member.new_keys)
@@ -5315,10 +5546,16 @@ def _registry_profile_changes(text: str, members: Sequence[ProfileMemberChange],
             continue
         prior_keys = _profile_registry().member_profile_keys(original, member.before)
         owner_keys = _profile_registry().member_profile_keys(desired, member.after)
-        if member.before.kind == "unit" and member.after.kind == "unit":
-            # A qualified override keeps its scope. A bare override follows the verified owner.
-            pairs = ((old[0], new[0]), (old[-1], owner_keys[-1]))
-        elif member.after.kind == "unit":
+        staff_key = ""
+        preferred: set[str] = set()
+        if member.before.kind == "test_unit" and member.after.kind == "test_showrunner":
+            staff_key = test_unit_profile_key(member.before.id)
+            prior_keys = (*prior_keys, staff_key)
+        if base_kind(member.before.kind) == "unit" and base_kind(member.after.kind) == "unit":
+            pairs = ((old[0], new[0]),)
+            if len(old) > 1:
+                pairs = (*pairs, (old[-1], owner_keys[-1]))
+        elif base_kind(member.after.kind) == "unit":
             pairs = ((old[0], owner_keys[-1]),)
         else:
             pairs = tuple((source, owner_keys[0]) for source in old)
@@ -5327,23 +5564,31 @@ def _registry_profile_changes(text: str, members: Sequence[ProfileMemberChange],
                 raise StaffRefused(f"{member.before.id}: destination profile {key} already has a [roles] row")
         for source, target in pairs:
             old_role, new_role = registry_rows.parse_role_key(source), registry_rows.parse_role_key(target)
+            shadowed: set[tuple[str, str]] = set()
             for old_key, new_key in zip(old_role.settings(), new_role.settings(), strict=True):
                 if ("roles", old_key) not in saved:
                     continue
                 if source not in prior_keys:
                     namesakes = [row for row in original.rows
-                                 if row.kind == "unit" and row.name == member.before.name]
+                                 if base_kind(row.kind) == "unit" and row.name == member.before.name]
                     owners = ", ".join(f"{_staff_profile_keys(row, original)[0]} ({row.id})" for row in namesakes)
                     raise StaffRefused(f"ambiguous profile {source}: {owners}")
                 if source == target:
                     continue
+                if source == staff_key:
+                    preferred.add(new_key)
+                elif new_key in preferred:
+                    shadowed.add(registry_rows.role_write_address(registry_rows.parse_role_key(new_key),
+                                                                  role_first=role_first, approved=approved))
+                    continue
                 if ("roles", new_key) in targets:
                     raise StaffRefused(f"{member.before.id}: destination profile {new_key} already has a [roles] row")
                 targets.add(("roles", new_key))
-            edits.extend(registry_rows.move_role_rows(text, old_role, new_role, role_first=role_first))
+            edits.extend(change for change in registry_rows.move_role_rows(text, old_role, new_role, role_first=role_first)
+                         if (change.section, change.key) not in shadowed)
     wanted = registry_rows.role_values(registry_rows.replay_role_edits(text, edits))
     return tuple(ProfileRowTransition(*registry_rows.role_write_address(registry_rows.parse_role_key(key),
-            role_first=role_first, approved=registry_rows.approved_role_form(text)),
+            role_first=role_first, approved=approved),
                                       profile_row_presence(saved.get(("roles", key))),
                                       profile_row_presence(wanted.get(("roles", key)))) for key in keys)
 
@@ -5354,7 +5599,7 @@ def _tracked_profile_members(original: StaffSnapshot, desired: StaffSnapshot, he
     assert before is not None
     children = (row.id for row in original.rows if row.parent == ReportsTo(head)
                 and (isinstance(destination, ProfileConversion) and desired.by_id(row.id) != row
-                     or isinstance(destination, ProfileRename) and before.kind == "showrunner" and row.kind == "unit"))
+                     or isinstance(destination, ProfileRename) and base_kind(before.kind) == "showrunner" and base_kind(row.kind) == "unit"))
     return (head, *children)
 
 
@@ -5399,8 +5644,8 @@ def _profile_state(rows: Sequence[StaffRow], receipt: ProfileOperationReceipt, *
     if isinstance(receipt.destination, (ProfileConversion, ProfileRestore)):
         children = frozenset(row.id for row in wanted if row.parent == ReportsTo(head.id))
         return _profile_children(rows, head.id) == children
-    if isinstance(receipt.destination, ProfileRename) and head.kind == "showrunner":
-        return frozenset(row.id for row in rows if row.parent == ReportsTo(head.id) and row.kind == "unit") == (
+    if isinstance(receipt.destination, ProfileRename) and base_kind(head.kind) == "showrunner":
+        return frozenset(row.id for row in rows if row.parent == ReportsTo(head.id) and base_kind(row.kind) == "unit") == (
             frozenset(receipt.member_ids) - {head.id})
     return True
 
@@ -5466,17 +5711,15 @@ def _profile_edit(identity: StaffId, destination: ProfileDestination,
                   edit: Callable[[list[StaffRow]], StaffRow], *, operation: str = "",
                   expected_children: tuple[StaffId, ...] = (),
                   publication: StaffPublication | OrdinaryStaffWrite = ORDINARY_STAFF_WRITE) -> StaffRow:
-    from scripts.production.development_roles import is_test_role
-
     legacy = False
 
     def prepare(rows: list[StaffRow], _pending: set[StaffId],
                 _cleanup: dict[StaffId, RetirementCleanupReceipt]) -> StaffRow | ProfileOperationReceipt:
         nonlocal legacy
         before = _required(rows, identity)
-        named_role = before.kind in ("unit", "showrunner", "producer")
+        named_role = base_kind(before.kind) in ("unit", "showrunner", "producer")
         approved_rename = named_role and isinstance(destination, ProfileRename) and _approved_registry_profiles()
-        if not named_role or (not approved_rename and not is_test_role(before.name)):
+        if not named_role or (not approved_rename and not is_test_kind(before.kind)):
             legacy = True
             return edit(rows)
         proposed = list(rows)
@@ -5486,7 +5729,7 @@ def _profile_edit(identity: StaffId, destination: ProfileDestination,
         member_ids = _tracked_profile_members(original, desired, identity, destination)
         parents = _profile_parents(original, desired, member_ids)
         affected = (*[row for row in (*rows, *proposed) if row.id in member_ids], *parents)
-        if not approved_rename and not all(is_test_role(row.name) for row in affected):
+        if not approved_rename and not all(is_test_kind(row.kind) for row in affected):
             legacy = True
             rows[:] = proposed
             return after
@@ -5552,10 +5795,13 @@ def _approved_registry_profiles() -> bool:
 
 
 def _find_profile_rename(old: str, new: str, *, recover: bool) -> StaffRow | None:
-    from scripts.production.development_roles import is_test_role
-
-    if not is_test_role(new) and not _approved_registry_profiles():
-        return None
+    if not _approved_registry_profiles():
+        record = initial_snapshot()
+        row = record.resolve_member_reference(old)
+        if row is UnresolvedStaffName.UNLISTED:
+            row = record.resolve_member_reference(new)
+        if not isinstance(row, StaffRow) or not is_test_kind(row.kind):
+            return None
     if not is_owner():
         result = _remote(["profile-operation", "recover-rename" if recover else "pending-rename"],
                          input_text=json.dumps([old, new]))
@@ -5601,29 +5847,27 @@ class TransferProfileRecovery:
 
 def recover_profile_transfer(giving: StaffId, unit: str, receiving: StaffId) -> TransferProfileRecovery | None:
     """Recover a test transfer by the parent IDs and the original unit selector."""
-    from scripts.production.development_roles import is_test_role
-
     if not is_owner():
         result = _remote(["profile-operation", "recover-transfer"], input_text=json.dumps([giving, unit, receiving]))
         return None if result is None else TransferProfileRecovery.decode(result)
     record = authority_snapshot()
     if not all((parent := record.by_id(identity)) is not None
-               and parent.kind == "showrunner" and is_test_role(parent.name) for identity in (giving, receiving)):
+               and base_kind(parent.kind) == "showrunner" and is_test_kind(parent.kind) for identity in (giving, receiving)):
         return None
     selected = record.by_id(StaffId(unit))
-    if not (is_test_role(selected.name) if selected is not None else is_test_role(unit)):
+    if selected is not None and not is_test_kind(selected.kind):
         return None
     matches: list[ProfileOperationReceipt] = []
     for receipt in _profile_receipts():
         original = receipt.members[0].before
         if (receipt.destination != ProfileMove(ReportsTo(receiving)) or isinstance(receipt.stage, ProfileRejected)
                 or receipt.notice == ProfileNoticeState.PLACED or original.parent != ReportsTo(giving)
-                or original.kind != "unit" or unit not in (original.id, *original.current_and_former_names)):
+                or base_kind(original.kind) != "unit" or unit not in (original.id, *original.current_and_former_names)):
             continue
         if isinstance(receipt.stage, ProfileComplete) and not _profile_state(record.all_rows, receipt, after=True):
             continue
         member = record.by_id(original.id)
-        if member is not None and is_test_role(member.name):
+        if member is not None and is_test_kind(member.kind):
             matches.append(receipt)
     if not matches:
         return None
@@ -5654,18 +5898,14 @@ def record_profile_transfer_delivery(operation: str, state: ProfileNoticeState) 
 def test_director_group(record: StaffSnapshot, source: StaffRow, parent: StaffId,
                         children: Sequence[StaffId]) -> bool:
     """Check that the director and every affected member belong to development."""
-    from scripts.production.development_roles import is_test_role
-
-    return is_test_role(source.name) and all(
-        (row := record.by_id(identity)) is not None and is_test_role(row.name) for identity in (source.id, parent, *children))
+    return is_test_kind(source.kind) and all(
+        (row := record.by_id(identity)) is not None and is_test_kind(row.kind) for identity in (source.id, parent, *children))
 
 
 def restore_profile_directors(operation: str, source: StaffRow, children: tuple[StaffId, ...], *,
                               validate_only: bool = False) -> StaffRow:
     """Validate or restore the saved director group and its saved profile rows."""
-    from scripts.production.development_roles import is_test_role
-
-    if not is_test_role(source.name):
+    if not is_test_kind(source.kind):
         raise StaffRefused(f"{source.id}: profile restoration requires a test director")
     if not is_owner():
         response = _remote(["profile-operation", "restore-directors"],
@@ -5752,9 +5992,9 @@ def _plan_legacy_test_restore(original: StaffSnapshot, source: StaffRow,
             and _profile_children(original.rows, source.id) == frozenset(children)):
         return original, head
     ids = (source.id, *children)
-    if (head.kind != "unit" or head.name != source.name or head.parent != source.parent
+    if (base_kind(head.kind) != "unit" or head.name != source.name or head.parent != source.parent
             or _profile_children(original.rows, source.id)
-            or any((child := original.by_id(identity)) is None or child.kind not in ("unit", "showrunner")
+            or any((child := original.by_id(identity)) is None or base_kind(child.kind) not in ("unit", "showrunner")
                    or child.parent != source.parent for identity in children)):
         raise StaffRefused(f"legacy demotion ownership changed: {', '.join(ids)}")
     restored = replace(head, kind=source.kind, worktree=source.worktree, doc=source.doc,
@@ -5795,8 +6035,8 @@ def change_director(identity: StaffId, destination: ShowrunnerRole | UnitRole, *
 
     def edit(rows: list[StaffRow]) -> StaffRow:
         row = _required(rows, identity)
-        kind: Kind = "showrunner" if promoting else "unit"
         source = "unit" if promoting else "showrunner"
+        kind = staff_kind("showrunner" if promoting else "unit", test=is_test_kind(row.kind))
         doc = (_document_for_owner(rows, row.id, destination.doc)
                if isinstance(destination, ShowrunnerRole) else DOC_UNFILLED)
         log = SHOWRUNNER_LOG_UNFILLED
@@ -5812,7 +6052,7 @@ def change_director(identity: StaffId, destination: ShowrunnerRole | UnitRole, *
             return row
         if promoting and isinstance(previous, PresentWorktree) and row.worktree != previous:
             raise StaffRefused(f"{identity}: worktree changed before the role change")
-        if row.kind != source:
+        if base_kind(row.kind) != source:
             raise StaffRefused(f"{identity}: role change requires a {source}")
         if not promoting or destination.name != row.name:
             require_available_name(destination.name, (other for other in rows if other.id != row.id))
@@ -5821,7 +6061,7 @@ def change_director(identity: StaffId, destination: ShowrunnerRole | UnitRole, *
         if not promoting:
             # A unit cannot own other directors. Its workers retain their parent.
             rows[:] = [replace(child, parent=changed.parent)
-                       if child.parent == ReportsTo(identity) and child.kind in {"unit", "showrunner"}
+                       if child.parent == ReportsTo(identity) and base_kind(child.kind) in {"unit", "showrunner"}
                        else child for child in rows]
         return changed
 
@@ -5829,7 +6069,7 @@ def change_director(identity: StaffId, destination: ShowrunnerRole | UnitRole, *
         return _profile_edit(identity, ProfileConversion(destination), edit, operation=profile_operation,
                              expected_children=profile_children, publication=publication)
 
-    local_write = convert_profile if is_test_role(destination.name) else None
+    local_write = convert_profile if current is not None and is_test_kind(current.kind) else None
     if isinstance(destination, UnitRole):
         return _publish_staff_location(arguments, destination.worktree, edit, previous=previous, prepare=prepare,
                                        local_write=local_write)
@@ -5892,17 +6132,17 @@ def rename(staff_id: StaffId, new_name: str, *,
     else:
         def edit(rows: list[StaffRow]) -> StaffRow:
             row = _required(rows, staff_id)
-            if isinstance(showrunner_log, ShowrunnerLog) and row.kind != "showrunner":
+            if isinstance(showrunner_log, ShowrunnerLog) and base_kind(row.kind) != "showrunner":
                 raise StaffRefused(f"{row.kind} cannot hold showrunner_log")
             others = tuple(other for other in rows if other.id != row.id)
             former_names = row.former_names
-            if new_name != row.name and row.kind != "producer":
+            if new_name != row.name and base_kind(row.kind) != "producer":
                 require_available_name(new_name, others)
-            if row.kind == "unit":
+            if base_kind(row.kind) == "unit":
                 validate_unit_name_for_write(new_name)
                 if new_name != row.name and row.name not in former_names:
                     former_names = (*former_names, row.name)
-            elif row.kind == "producer":
+            elif base_kind(row.kind) == "producer":
                 validate_name(row.kind, new_name)
                 if row.name.casefold() == "morty" or row.awaits_legacy_removal:
                     raise StaffRefused(f"{row.name}: this producer cannot be renamed")
@@ -5910,14 +6150,11 @@ def rename(staff_id: StaffId, new_name: str, *,
                 require_available_name(new_name, others)
             renamed = replace(row, name=new_name, former_names=former_names, showrunner_log=showrunner_log
                               if isinstance(showrunner_log, ShowrunnerLog) else row.showrunner_log)
-            if is_test_role(row.name) and not is_test_role(new_name):
-                renamed = replace(renamed, ownership=LegacyOwnership(), owner_receipts=(),
-                                  delivery_receipts={}, delivery_settlements={}, pending_deliveries={})
             rows[rows.index(row)] = renamed
             return renamed
 
         renamed = _profile_edit(staff_id, ProfileRename(new_name), edit)
-    if renamed.kind == "worker":
+    if base_kind(renamed.kind) == "worker":
         herdr = import_module("scripts.herdr.herdr")
         herdr_types = import_module("scripts.herdr.herdr_types")
         client = cast(Callable[[str], object], herdr.Herdr)
@@ -5939,7 +6176,7 @@ def _add_former_name(staff_id: StaffId, name: str) -> StaffRow:
 
     def edit(rows: list[StaffRow]) -> StaffRow:
         row = _required(rows, staff_id)
-        if row.kind != "unit":
+        if base_kind(row.kind) != "unit":
             raise StaffRefused(f"{row.name}: adding a former name requires a unit")
         others = tuple(other for other in rows if other.id != row.id)
         _require_available_current_name(name, others)
@@ -5996,7 +6233,7 @@ def _pause_storage() -> _PauseStorage:
 def _hold_row(rows: Sequence[StaffRow], reference: str) -> StaffRow:
     row = _lookup(rows, reference)
     if row is None:
-        matches = [member for member in rows if member.kind == "unit" and member.name == reference]
+        matches = [member for member in rows if base_kind(member.kind) == "unit" and member.name == reference]
         row = matches[0] if len(matches) == 1 else None
     if row is None:
         raise StaffNotFound(StaffId(reference))
@@ -6008,7 +6245,7 @@ def _guard_hold_write(reference: str, command: list[str], write: Callable[[Staff
     from scripts.agents import remote
 
     row = _hold_row(initial_snapshot().rows, reference)
-    if row.kind not in PAUSE_MESSAGE_KINDS:
+    if base_kind(row.kind) not in PAUSE_MESSAGE_KINDS:
         return write(row)
     host = member_machine(row)
     if host and not _file_override():
@@ -6037,7 +6274,7 @@ def set_hold(reference: str, hold: Paused | Exited | Active) -> StaffRow:
     """Write a lifecycle state while the receiver excludes deliveries."""
     def write(row: StaffRow) -> StaffRow:
         mode = HoldWrite.OWNER
-        if row.kind in PAUSE_MESSAGE_KINDS:
+        if base_kind(row.kind) in PAUSE_MESSAGE_KINDS:
             if isinstance(hold, (Active, Exited)) and isinstance(row.paused, Paused):
                 saved = _pause_storage().PauseFiles(row.id, row.paused.resume_key(row.id))
                 saved.restore_legacy()
@@ -6126,7 +6363,7 @@ def _record_session_start(identity: StaffId, session: StaffId, started_at: datet
         if row is None or row.current_session != session:
             return
         started = row
-        if row.kind == "producer" and isinstance(producer_start, NativeOwnerStart):
+        if base_kind(row.kind) == "producer" and isinstance(producer_start, NativeOwnerStart):
             started = _with_owner_receipt(row, producer_start.family, producer_start.host, producer_start.started_at)
         if isinstance(row.exited, Exited):
             with suppress(ValueError):
@@ -6154,7 +6391,7 @@ def record_start(proof: ProvedSessionStart) -> None:
 
             row = local_snapshot().by_id(proof.staff_id)
             producer_start = UNPROVED_NATIVE_START
-            if row is not None and row.kind == "producer" and is_test_role(row.name):
+            if row is not None and base_kind(row.kind) == "producer" and is_test_kind(row.kind):
                 producer_start = _producer_start(proof.native_id, process=process)
                 if isinstance(producer_start, UnprovedNativeStart) or producer_start.family != proof.producer_family:
                     # Use whole seconds for repeat hooks from this process.
@@ -6235,7 +6472,8 @@ def _write_finish_resume(identity: StaffId, key: str, *, restore_pause: bool) ->
 
 
 def set_worktree(unit: StaffId, worktree: PresentWorktree | RemovedWorktree, *,
-                 expected: PresentWorktree | RemovedWorktree | WorktreeUnfilled) -> StaffRow:
+                 expected: PresentWorktree | RemovedWorktree | WorktreeUnfilled,
+                 unit_process: UnitProcess | None = None) -> StaffRow:
     """Set one unit's worktree through the existing owner transaction."""
     previous = (["--expected-state", "unfilled"] if isinstance(expected, WorktreeUnfilled) else
                 ["--expected-state", "present" if isinstance(expected, PresentWorktree) else "removed",
@@ -6246,20 +6484,31 @@ def set_worktree(unit: StaffId, worktree: PresentWorktree | RemovedWorktree, *,
         previous.extend(("--expected-branch", expected.branch.value))
     command = ["set-worktree", unit, "--machine", worktree.machine, "--path", str(worktree.path),
                "--state", "present" if isinstance(worktree, PresentWorktree) else "removed", *branch, *previous]
+    before_replace = None
+    if unit_process is not None:
+        if not isinstance(worktree, PresentWorktree):
+            raise StaffRefused("unit process proof requires a present worktree")
+        command.extend(("--unit-process", unit_process.encode()))
+        if is_owner():
+            if _required(local_snapshot().all_rows, unit).kind != "test_unit":
+                raise StaffRefused("unit process proof requires a test unit")
+            before_replace = unit_process.publication_check(worktree.machine)
 
     def edit(rows: list[StaffRow]) -> StaffRow:
         row = _required(rows, unit)
-        if row.kind not in ("unit", "producer"):
+        if base_kind(row.kind) not in ("unit", "producer"):
             raise StaffRefused("set-worktree requires a unit or producer")
         if row.worktree == worktree:
             return row
         if row.worktree != expected:
             raise StaffRefused(f"{unit}: worktree differs from the expected value {expected!r}; found {row.worktree!r}")
+        if unit_process is not None and row.kind != "test_unit":
+            raise StaffRefused("unit process proof requires a test unit")
         changed = replace(row, worktree=_keep_location_fields(worktree, row.worktree))
         rows[rows.index(row)] = changed
         return changed
 
-    return _publish_staff_location(command, worktree, edit, previous=expected)
+    return _publish_staff_location(command, worktree, edit, previous=expected, before_replace=before_replace)
 
 
 def set_code_mode(identity: StaffId) -> StaffRow:
@@ -6269,7 +6518,7 @@ def set_code_mode(identity: StaffId) -> StaffRow:
 
     def edit(rows: list[StaffRow]) -> StaffRow:
         row = _required(rows, identity)
-        if row.kind not in {"unit", "showrunner"}:
+        if base_kind(row.kind) not in {"unit", "showrunner"}:
             raise StaffRefused("set-code-mode requires a unit or showrunner")
         if isinstance(row.code_mode, CodeMode):
             return row
@@ -6287,7 +6536,7 @@ def clear_code_mode(identity: StaffId) -> StaffRow:
 
     def edit(rows: list[StaffRow]) -> StaffRow:
         row = _required(rows, identity)
-        if row.kind not in {"unit", "showrunner"}:
+        if base_kind(row.kind) not in {"unit", "showrunner"}:
             raise StaffRefused("clear-code-mode requires a unit or showrunner")
         if isinstance(row.code_mode, NoCodeMode):
             return row
@@ -6325,7 +6574,7 @@ def _require_document_change(row: StaffRow, destination: LiveDoc | WrappedDoc | 
     from scripts.agents import remote
 
     previous = row.doc
-    if row.kind != "showrunner" or isinstance(previous, DocUnfilled) or previous == destination:
+    if base_kind(row.kind) != "showrunner" or isinstance(previous, DocUnfilled) or previous == destination:
         return
     if previous.machine == remote.local_machine() or (_file_override() and _file().resolve() != _default_file().resolve()):
         _verify_document_change(row.id, previous, destination, conditional)
@@ -6347,9 +6596,9 @@ def set_doc(showrunner: StaffId, doc: LiveDoc | WrappedDoc, *,
 
     def edit(rows: list[StaffRow]) -> StaffRow:
         row = _required(rows, showrunner)
-        if row.kind not in ("showrunner", "producer"):
+        if base_kind(row.kind) not in ("showrunner", "producer"):
             raise StaffRefused("set-doc requires a showrunner or producer")
-        location = _document_for_owner(rows, row.id, doc) if row.kind == "showrunner" else doc
+        location = _document_for_owner(rows, row.id, doc) if base_kind(row.kind) == "showrunner" else doc
         if row.doc == location:
             return row
         conditional = not isinstance(expected, NoExpectedDocument)
@@ -6405,7 +6654,7 @@ def _write_producer_top_item(identity: StaffId, top_item: TopItem, *, clear: boo
 
     def edit(rows: list[StaffRow]) -> StaffRow:
         row = _required(rows, identity)
-        if row.kind != "producer" or row.awaits_legacy_removal:
+        if base_kind(row.kind) != "producer" or row.awaits_legacy_removal:
             raise StaffRefused(f"{row.name}: a top item requires an active producer")
         if clear:
             if isinstance(row.top_item, NoTopItem):
@@ -6443,7 +6692,7 @@ def settle_priority_request(key: PriorityRequestKey,
         outcome = PriorityRequestOutcome.NOT_SAVED
         if isinstance(command, ApplyPriorityRequest) and command.item.number > 0:
             row = _row_by_id(rows, command.producer)
-            if row is not None and row.kind == "producer" and not row.awaits_legacy_removal:
+            if row is not None and base_kind(row.kind) == "producer" and not row.awaits_legacy_removal:
                 rows[rows.index(row)] = replace(row, top_item=command.item.next_assignment())
                 outcome = PriorityRequestOutcome.SAVED
         proofs[key] = outcome
@@ -6547,7 +6796,7 @@ def retire(staff_id: StaffId) -> StaffRow | None:
     if removed is not None:
         _forget_restart([staff_id])
         # A caller with the row lock removes this state after local cleanup.
-        if removed.kind == "producer" and not _joined_operation(*_row_lock(staff_id)):
+        if base_kind(removed.kind) == "producer" and not _joined_operation(*_row_lock(staff_id)):
             forget_retired_producer_state(removed)
     return removed
 
@@ -6559,9 +6808,9 @@ def retire_unit(expected: StaffRow, *, expected_workers: Sequence[StaffRow] | No
         row = record.by_id(expected.id)
         if row is None:
             return
-        if row.kind != "unit" or row.to_json() != expected.to_json():
+        if base_kind(row.kind) != "unit" or row.to_json() != expected.to_json():
             raise StaffRefused(f"{expected.name}: the unit changed before retirement")
-        workers = record.find(kind="worker", parent=row.id)
+        workers = record.children(row.id, "worker")
         if expected_workers is not None and {worker.id: worker.to_json() for worker in workers} != {
                 worker.id: worker.to_json() for worker in expected_workers}:
             raise StaffRefused(f"{row.name}: the unit's workers changed before retirement")
@@ -6608,11 +6857,11 @@ def remove_unit_for_retirement(unit: StaffRow, parent: StaffRow, workers: Sequen
             cleanup[unit.id] = claim
             return
         current = _required(rows, unit.id)
-        if (unit.kind != "unit" or current.to_json() != unit.to_json() or parent.kind != "showrunner"
+        if (base_kind(unit.kind) != "unit" or current.to_json() != unit.to_json() or base_kind(parent.kind) != "showrunner"
                 or current.parent != ReportsTo(parent.id) or (owner := _row_by_id(rows, parent.id)) is None
                 or owner.to_json() != parent.to_json()):
             raise StaffRefused(f"{unit.name}: the unit or its production changed before retirement")
-        if (any(worker.kind != "worker" or not worker.reports_to(unit.id) for worker in workers)
+        if (any(base_kind(worker.kind) != "worker" or not worker.reports_to(unit.id) for worker in workers)
                 or {row.id: row.to_json() for row in rows if row.reports_to(unit.id)} != {
                     worker.id: worker.to_json() for worker in workers}):
             raise StaffRefused(f"{unit.name}: the unit's workers changed before retirement")
@@ -6629,8 +6878,8 @@ def remove_unit_for_retirement(unit: StaffRow, parent: StaffRow, workers: Sequen
 def require_showrunner_retirable(showrunner: StaffRow, rows: Sequence[StaffRow]) -> None:
     children = [row for row in rows if row.reports_to(showrunner.id)]
     units = sorted(row.name for row in children
-                   if row.kind == "unit" and not isinstance(row.worktree, RemovedWorktree))
-    showrunners = sorted(row.name for row in children if row.kind == "showrunner")
+                   if base_kind(row.kind) == "unit" and not isinstance(row.worktree, RemovedWorktree))
+    showrunners = sorted(row.name for row in children if base_kind(row.kind) == "showrunner")
     reasons: list[str] = []
     if units:
         reasons.append(f"Retire or transfer these units first: {', '.join(units)}.")
@@ -6642,11 +6891,12 @@ def require_showrunner_retirable(showrunner: StaffRow, rows: Sequence[StaffRow])
 
 def remove_showrunner_for_retirement(showrunner: StaffRow, workers: Sequence[StaffRow], token: str) -> None:
     """Remove the showrunner and its workers with one cleanup receipt."""
-    if showrunner.kind != "showrunner" or not re.fullmatch(r"[0-9a-f]{32}", token):
+    if base_kind(showrunner.kind) != "showrunner" or not re.fullmatch(r"[0-9a-f]{32}", token):
         raise StaffRefused("invalid showrunner retirement receipt")
     if isinstance(showrunner.doc, DocUnfilled):
         raise StaffRefused(f"{showrunner.name}: the showrunner's session machine is unknown")
-    receipt = ShowrunnerRetirementReceipt(token, showrunner.doc.machine)
+    test_names = showrunner.current_and_former_names if showrunner.kind == "test_showrunner" else ()
+    receipt = ShowrunnerRetirementReceipt(token, showrunner.doc.machine, test_names)
     if not is_owner():
         _ = _remote(["retirement-cleanup", showrunner.id, "remove-showrunner", token], input_text=json.dumps({
             "showrunner": showrunner.to_json(), "workers": [worker.to_json() for worker in workers],
@@ -6656,7 +6906,7 @@ def remove_showrunner_for_retirement(showrunner: StaffRow, workers: Sequence[Sta
             if _required(rows, showrunner.id).to_json() != showrunner.to_json():
                 raise StaffRefused(f"{showrunner.name}: the showrunner changed before retirement")
             require_showrunner_retirable(showrunner, rows)
-            retired = sorted(row.name for row in rows if row.kind == "unit" and row.reports_to(showrunner.id))
+            retired = sorted(row.name for row in rows if base_kind(row.kind) == "unit" and row.reports_to(showrunner.id))
             if retired:
                 raise StaffRefused(f"{showrunner.name}: retired unit records remain: {', '.join(retired)}")
             pending_copies = sorted(identity for identity, pending_receipt in cleanup.items()
@@ -6664,7 +6914,7 @@ def remove_showrunner_for_retirement(showrunner: StaffRow, workers: Sequence[Sta
                                     and pending_receipt.parent == showrunner.id)
             if pending_copies:
                 raise StaffRefused(f"{showrunner.name}: copy cleanup pending for {', '.join(pending_copies)}")
-            actual = {row.id: row.to_json() for row in rows if row.kind == "worker" and row.reports_to(showrunner.id)}
+            actual = {row.id: row.to_json() for row in rows if base_kind(row.kind) == "worker" and row.reports_to(showrunner.id)}
             if actual != {worker.id: worker.to_json() for worker in workers}:
                 raise StaffRefused(f"{showrunner.name}: the showrunner's workers changed before retirement")
             if showrunner.id in cleanup:
@@ -6881,7 +7131,7 @@ def remove_retired_unit(expected: StaffRow, origin: RetiredUnitOrigin) -> Retire
 
 def _remove_retired_unit(expected: StaffRow, origin: RetiredUnitOrigin) -> RetiredUnitRemoval:
     location = expected.worktree
-    if (expected.kind != "unit" or not isinstance(location, RemovedWorktree)
+    if (base_kind(expected.kind) != "unit" or not isinstance(location, RemovedWorktree)
             or not isinstance(location.branch, ParkedBranch) or not isinstance(expected.parent, ReportsTo)):
         raise StaffRefused(f"{expected.name}: removal requires a retired unit with a recorded branch")
     branch = location.branch
@@ -6902,7 +7152,7 @@ def _remove_retired_unit(expected: StaffRow, origin: RetiredUnitOrigin) -> Retir
             return RetiredUnitAlreadyAbsent()
         if unit.to_json() != expected.to_json():
             raise _RetiredUnitMembersChanged(f"{expected.name}: the unit changed before removal")
-        workers = record.find(kind="worker", parent=unit.id)
+        workers = record.children(unit.id, "worker")
         for worker in workers:
             _ = locks.enter_context(slot_operation(worker.id, worker.name))
         removed = (unit, *workers)
@@ -7001,7 +7251,7 @@ def _retire_row(rows: list[StaffRow], staff_id: StaffId) -> StaffRow | None:
     row = _row_by_id(rows, staff_id)
     if row is None:
         return None
-    if row.kind not in ("worker", "producer"):
+    if base_kind(row.kind) not in ("worker", "producer"):
         raise StaffRefused("retire requires a worker or producer; retain units and showrunners with their location state")
     rows.remove(row)
     return row
@@ -7013,7 +7263,7 @@ def _lock_deferred_units(record: StaffSnapshot, ids: Sequence[StaffId]) -> Gener
     from scripts.agents import remote
 
     candidates = tuple(row for identity in sorted(set(ids))
-                       if (row := record.by_id(identity)) is not None and row.kind == "unit"
+                       if (row := record.by_id(identity)) is not None and base_kind(row.kind) == "unit"
                        and worktree_machine(row) == remote.local_machine()
                        and not any(child.reports_to(identity) for child in record.rows))
     checkouts = tuple(row.worktree.path for row in candidates if not isinstance(row.worktree, WorktreeUnfilled))
@@ -7064,7 +7314,7 @@ def _retire_absent_unit(rows: list[StaffRow], pending: set[StaffId], row: StaffR
             raise StaffRefused("the unit or its workers changed before the retirement check")
         _require_absent_checkout(location.path)
         parent = _row_by_id(rows, row.parent.id) if isinstance(row.parent, ReportsTo) else None
-        if parent is None or parent.kind != "showrunner" or isinstance(parent.doc, DocUnfilled):
+        if parent is None or base_kind(parent.kind) != "showrunner" or isinstance(parent.doc, DocUnfilled):
             raise StaffRefused("the production document is unfilled")
         if parent.doc.machine != location.machine:
             raise StaffRefused(f"the production document is on {parent.doc.machine}")
@@ -7082,10 +7332,10 @@ def _retire_absent_unit(rows: list[StaffRow], pending: set[StaffId], row: StaffR
 
 def _wrap_pending_showrunner(rows: list[StaffRow], row: StaffRow) -> bool:
     """Wrap the document when no current unit or worker depends on the row."""
-    if row.kind != "showrunner":
+    if base_kind(row.kind) != "showrunner":
         raise StaffRefused("pending retirement is for units and showrunners")
-    if any(child.reports_to(row.id) and (child.kind == "worker"
-           or child.kind == "unit" and not isinstance(child.worktree, RemovedWorktree)) for child in rows):
+    if any(child.reports_to(row.id) and (base_kind(child.kind) == "worker"
+           or base_kind(child.kind) == "unit" and not isinstance(child.worktree, RemovedWorktree)) for child in rows):
         return False
     if isinstance(row.doc, DocUnfilled):
         print(f"staff: keeping {row.id}: doc is unfilled", file=sys.stderr)
@@ -7111,7 +7361,7 @@ def defer_retire(staff_ids: Sequence[StaffId]) -> None:
         for staff_id in staff_ids:
             row = _row_by_id(rows, staff_id)
             if row is not None:
-                if row.kind == "worker":
+                if base_kind(row.kind) == "worker":
                     raise StaffRefused("pending retirement is for units and showrunners")
                 pending.add(staff_id)
 
@@ -7131,12 +7381,12 @@ def retire_pending() -> tuple[StaffId, ...]:
 
     def edit(rows: list[StaffRow], pending: set[StaffId], _cleanup: dict[StaffId, RetirementCleanupReceipt]) -> tuple[StaffId, ...]:
         ordered = sorted(pending, key=lambda key: (0 if (row := _row_by_id(rows, key)) is None
-                                                     or row.kind == "unit" else 1, key))
+                                                     or base_kind(row.kind) == "unit" else 1, key))
         for staff_id in ordered:
             row = _row_by_id(rows, staff_id)
             if row is None:
                 pending.remove(staff_id)
-            elif row.kind == "unit":
+            elif base_kind(row.kind) == "unit":
                 if _retire_absent_unit(rows, pending, row, locked):
                     removed.append(staff_id)
             elif _wrap_pending_showrunner(rows, row):
@@ -7181,7 +7431,7 @@ def apply_seed(seed_input: SeedInput) -> StaffSnapshot:
                 row = _required(rows, entry.match)
                 if row.kind != entry.kind:
                     raise StaffRefused(f"seed member has the wrong kind: {row.id}")
-            elif entry.kind in ("showrunner", "producer"):
+            elif base_kind(entry.kind) in ("showrunner", "producer"):
                 row = next((row for row in rows if row.kind == entry.kind and row.name == entry.name), None)
                 if row is None:
                     row = _ensure_row(rows, entry.kind, entry.name, StaffRoot(), runtime_id=entry.runtime_id)
@@ -7213,7 +7463,7 @@ def apply_seed(seed_input: SeedInput) -> StaffSnapshot:
             row = _row_by_id(rows, staff_id)
             if row is None:
                 continue
-            if row.kind != "unit" or staff_id in retained:
+            if base_kind(row.kind) != "unit" or staff_id in retained:
                 raise StaffRefused(f"seed can retire only an absent unit: {staff_id}")
             if row.parent != ReportsTo(retirement.parent):
                 print(f"seed: keeping unit {row.name}: parent changed", file=sys.stderr)
@@ -7237,7 +7487,7 @@ def _paths(rows: list[StaffRow]) -> dict[StaffId, str]:
     for row in rows:
         chain: list[str] = [row.name]
         member = row
-        while (member.kind not in ("showrunner", "producer") and isinstance(member.parent, ReportsTo)
+        while (base_kind(member.kind) not in ("showrunner", "producer") and isinstance(member.parent, ReportsTo)
                and member.parent.id in indexed):
             member = indexed[member.parent.id]
             chain.append(member.name)
@@ -7287,6 +7537,7 @@ class _Arguments:
     verb: str = ""
     kind: Kind | None = None
     unit_type: UnitType | None = None
+    unit_process: str = ""
     under: str | None = None
     target: str = ""
     destination: str | None = None
@@ -7327,6 +7578,10 @@ def _parser() -> argparse.ArgumentParser:
         _ = action.add_argument("publication_request")
         _ = action.add_argument("publication_purpose")
         _ = action.add_argument("--json", action="store_true")
+    process_proof = verbs.add_parser("unit-process-proof", help=argparse.SUPPRESS)
+    _ = process_proof.add_argument("machine")
+    _ = process_proof.add_argument("unit_process")
+    _ = process_proof.add_argument("--json", action="store_true")
     profiles = verbs.add_parser("profile-operation", help=argparse.SUPPRESS)
     _ = profiles.add_argument("profile_action", choices=("read-fence", "pending-rename", "recover-rename",
                                                          "recover-transfer", "transfer-delivery", "restore-directors"))
@@ -7392,6 +7647,7 @@ def _parser() -> argparse.ArgumentParser:
     _ = add.add_argument("--parent")
     _ = add.add_argument("--unit-type", choices=UNIT_TYPES)
     _ = add.add_argument("--worktree", nargs=3, metavar=("MACHINE", "PATH", "STATE"))
+    _ = add.add_argument("--unit-process", default="", help=argparse.SUPPRESS)
     _ = add.add_argument("--doc", nargs=3, metavar=("MACHINE", "PATH", "STATE"))
     _ = add.add_argument("--showrunner-log", default="")
     _ = add.add_argument("--row-write", action="store_true", help=argparse.SUPPRESS)
@@ -7514,6 +7770,7 @@ def _parser() -> argparse.ArgumentParser:
         _ = location_parser.add_argument("--path", required=command != "verify-doc-change", default="")
         _ = location_parser.add_argument("--state", required=True, choices=states)
         if command == "set-worktree":
+            _ = location_parser.add_argument("--unit-process", default="", help=argparse.SUPPRESS)
             _ = location_parser.add_argument("--expected-state", required=True, choices=("unfilled", "present", "removed"))
             _ = location_parser.add_argument("--expected-machine", default="")
             _ = location_parser.add_argument("--expected-path", default="")
@@ -7644,7 +7901,8 @@ def _mutate(arguments: _Arguments, seed_text: str) -> StaffRow | StaffSnapshot |
                     if arguments.expected_state == "present" else
                     RemovedWorktree(arguments.expected_machine, Path(arguments.expected_path),
                                     ParkedBranch(arguments.expected_branch) if arguments.expected_branch else BranchUnrecorded()))
-        return set_worktree(StaffId(arguments.target), worktree, expected=expected)
+        return set_worktree(StaffId(arguments.target), worktree, expected=expected,
+                            unit_process=UnitProcess.decode(arguments.unit_process))
     if arguments.verb == "set-doc":
         doc = (LiveDoc(arguments.machine, Path(arguments.path)) if arguments.state == "live"
                else WrappedDoc(arguments.machine, Path(arguments.path)))
@@ -7682,7 +7940,7 @@ def _mutate(arguments: _Arguments, seed_text: str) -> StaffRow | StaffSnapshot |
                       showrunner_log=arguments.log_binding(),
                       producer_start=_producer_start_argument(arguments.producer_start),
                       expected_owner=StaffRow.from_json(_decode(seed_text)) if arguments.expected_owner_stdin else None,
-                      recover_committed=arguments.recover_committed)
+                      recover_committed=arguments.recover_committed, unit_process=UnitProcess.decode(arguments.unit_process))
     if arguments.verb == "promote-unit":
         assert arguments.parent is not None
         return change_director(StaffId(arguments.target),
@@ -7798,7 +8056,8 @@ def _owner_write(action: str, value: object) -> StaffRow | bool | str | dict[str
         if (not isinstance(family, str) or family not in ("claude", "codex") or not isinstance(host, str)
                 or not isinstance(session, str) or not isinstance(started_at, str)):
             raise StaffRefused("incomplete native owner proof")
-        return publish_owner(expected, native_id(session), family, host, started_at=datetime.fromisoformat(started_at))
+        return publish_owner(expected, native_id(session), family, host, started_at=datetime.fromisoformat(started_at),
+                             unit_process=UnitProcess.decode(fields.get("unit_process", "")))
     owner = _resolve_owner(expected, expected.id)
     if not isinstance(owner, StaffOwner):
         raise StaffRefused(f"{expected.id}: no active owner proof")
@@ -7821,6 +8080,9 @@ def _profile_owner_command(action: str, request: object) -> object:
             return row.to_json() if row is not None else None
         case "read-fence", [keys, str() as identity, str() as selector, str() as operation] if isinstance(keys, list):
             return pending_profile_owner(cast(list[str], keys), StaffId(identity), selector, operation=operation)
+        case "read-fence", [keys, str() as identity, str() as selector, str() as operation, True] if isinstance(keys, list):
+            return pending_profile_owner(cast(list[str], keys), StaffId(identity), selector, operation=operation,
+                                         test_destination_only=True)
         case "recover-transfer", [str() as giving, str() as unit, str() as receiving]:
             saved = recover_profile_transfer(StaffId(giving), unit, StaffId(receiving))
             return saved.encode() if saved is not None else None
@@ -7837,6 +8099,15 @@ def _profile_owner_command(action: str, request: object) -> object:
 
 
 def _main(arguments: _Arguments) -> int:
+    if arguments.verb == "unit-process-proof":
+        from scripts.agents import remote
+
+        process = UnitProcess.decode(arguments.unit_process)
+        if process is None or not same_worktree_host(remote.local_machine(), arguments.machine):
+            raise StaffRefused("the unit process proof requires its local host")
+        process.require_here()
+        print(json.dumps(True))
+        return 0
     if arguments.verb == "profile-operation":
         print(json.dumps(_profile_owner_command(arguments.profile_action, _decode(sys.stdin.read()))))
         return 0
@@ -8000,12 +8271,12 @@ def _main(arguments: _Arguments) -> int:
         return 0
     if arguments.verb == "retire" and (arguments.row_write or arguments.worker_row):
         row = by_id(StaffId(arguments.target))
-        if arguments.row_write and row is not None and row.kind != "worker":
+        if arguments.row_write and row is not None and base_kind(row.kind) != "worker":
             raise StaffRefused("row writes are for worker admission and retirement")
         if arguments.worker_row:
-            arguments.row_write = row is None or row.kind == "worker"
+            arguments.row_write = row is None or base_kind(row.kind) == "worker"
     if arguments.row_write and not (arguments.verb in ("retire", "ensure-worker", "update-current-session") or
-                                    arguments.verb == "ensure" and arguments.kind == "worker"):
+                                    arguments.verb == "ensure" and arguments.kind in ("worker", "test_worker")):
         raise StaffRefused("row writes are for worker admission and retirement")
     seed_text = (sys.stdin.read() if arguments.expected_owner_stdin
                  or arguments.verb in ("apply-seed", "remove-retired-unit") else "")

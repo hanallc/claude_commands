@@ -125,6 +125,7 @@ class UnitRenameFixture(StaffTestCase):
         for path in (self.checkout, self.home / ".claude", self.root / "state/sessions", self.root / "scratch",
                      self.root / "proc"):
             path.mkdir(parents=True)
+        fake_herdr.write_argv(self.root / "proc", 998041, ["claude"], parent=998040)
         self.write(self.root / "herdr-responses.json",
                    json.dumps({"default": {"stdout": '{"sessions": []}', "code": 0}}))
         _ = self.git("init", "--bare", str(self.origin))

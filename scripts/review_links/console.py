@@ -21,7 +21,7 @@ from urllib.parse import unquote, urlsplit, urlunsplit
 from scripts.accounts import accounts, moves, refusals
 from scripts.lib import atomic_file, conf, file_lock, models_registry, registry_rows
 from scripts.production import staff
-from scripts.production.development_roles import is_test_role
+from scripts.production.development_roles import is_test_kind
 from scripts.production.change_review import ChangeReviewError
 from scripts.production.production_doc import Refusal
 from scripts.review_links import (
@@ -111,6 +111,11 @@ def _move_id(value: object) -> str:
     return identifier
 
 
+def _test_named_profile(record: staff.StaffSnapshot, name: str) -> bool:
+    member = record.resolve_member_reference(name)
+    return isinstance(member, staff.StaffRow) and is_test_kind(member.kind)
+
+
 def accounts_move_request(value: object) -> AccountsMoveRequest:
     fields = _move_object(value)
     action = AccountsMoveAction(_move_text(fields.get("action")))
@@ -127,8 +132,6 @@ def accounts_move_request(value: object) -> AccountsMoveRequest:
         if role not in DOCUMENT_PROFILE_ROLES or not separator:
             raise ValueError("Select an exact named designer or reviewer profile.")
         member = _move_text(registry_rows.decode_component(component))
-        if not is_test_role(member):
-            raise ValueError("The named profile must belong to a test role.")
     elif scope.keys() == {"group", "member"}:
         role = ACCOUNT_MOVE_GROUPS.get(_move_text(scope["group"]), "")
         member = _move_text(scope["member"])
@@ -307,10 +310,15 @@ def accounts_move(request: AccountsMoveRequest) -> dict[str, object]:
         report = _move_report(saved)
         _verify_move_family(request, report)
     else:
-        if not request.profile_key and request.scope.member:
-            row = staff.initial_snapshot().by_id(staff.StaffId(request.scope.member))
-            if row is None or not moves.is_test_profile_member(row, request.scope.role):
-                raise ValueError("Select a current test member by its ID.")
+        if request.scope.member:
+            record = staff.initial_snapshot()
+            if request.profile_key:
+                if not _test_named_profile(record, request.scope.member):
+                    raise ValueError("The named profile must belong to a test role.")
+            else:
+                row = record.by_id(staff.StaffId(request.scope.member))
+                if row is None or not moves.is_test_profile_member(row, request.scope.role):
+                    raise ValueError("Select a current test member by its ID.")
         if isinstance(request, AccountsMoveSubmission) and not request.profile_key:
             result = accounts.apply_move(request.preview_id, request.request_id, scope=request.scope, target=request.target,
                                          digest=True, family=request.family, pilot=True)
@@ -464,7 +472,7 @@ def accounts_move_data() -> dict[str, object]:
             key = owner.key.removesuffix(".model")
             members.append(dict(id=key, name=key, group=role, profile_key=key, account="", profile=profile.triple.value(),
                                 source=profile.key, override=profile.key == owner.key, revision=revision,
-                                editable=is_test_role(name)))
+                                editable=_test_named_profile(record, name)))
     profiles = _accounts_profile_choices(snapshot)
     labels = _profile_model_labels(snapshot)
     capacity_error = ""
@@ -665,13 +673,17 @@ def news(root: Path, pages: tuple[ConsolePage, ...], opened: str) -> tuple[str, 
     return _record_news(root, pages, opened, item_sets)
 
 
-def _read_seen(folder: Path) -> dict[str, frozenset[str]]:
+def _read_seen(folder: Path, *, recover_invalid: bool = False) -> dict[str, frozenset[str]]:
     try:
         stored = cast(object, json.loads((folder / SEEN_NAME).read_text(encoding="utf-8")))
+        if not isinstance(stored, dict):
+            raise ValueError(f"{SEEN_NAME}: expected an object")
     except FileNotFoundError:
         return {}
-    if not isinstance(stored, dict):
-        raise ValueError(f"{SEEN_NAME}: expected an object")
+    except (ValueError, RecursionError):
+        if recover_invalid:
+            return {}
+        raise
     return {page: frozenset(str(key) for key in cast(list[object], keys))
             for page, keys in cast(dict[str, object], stored).items() if isinstance(keys, list)}
 
@@ -679,6 +691,29 @@ def _read_seen(folder: Path) -> dict[str, frozenset[str]]:
 def _write_seen(folder: Path, seen: dict[str, frozenset[str]]) -> None:
     atomic_file.write_text_atomic(folder / SEEN_NAME, json.dumps(
         {page: sorted(keys) for page, keys in seen.items()}, indent=1) + "\n")
+
+
+def _unseen_items(seen: NewsItemSets, scope: str, items: frozenset[str]) -> frozenset[str]:
+    return items - seen.get(scope, frozenset())
+
+
+def item_news(root: Path, scope: str, items: frozenset[str], *, recover_invalid: bool = False) -> frozenset[str]:
+    """Read the new rows without changing the seen record."""
+    seen = _read_seen(root / change_page.CONSOLE_FOLDER, recover_invalid=recover_invalid)
+    return _unseen_items(seen, scope, items)
+
+
+def update_seen_items(root: Path, scope: str, update: Callable[[frozenset[str]], frozenset[str]], *,
+                      recover_invalid: bool = False) -> None:
+    """Read, update and save the seen keys under one lock."""
+    folder = change_page.console_folder(root)
+    with file_lock.exclusive(folder / SEEN_LOCK):
+        seen = _read_seen(folder, recover_invalid=recover_invalid)
+        previous = seen.get(scope, frozenset())
+        items = update(previous)
+        if items != previous:
+            seen[scope] = items
+            _write_seen(folder, seen)
 
 
 def remove_delivered_state(root: Path) -> None:
@@ -714,7 +749,7 @@ def _record_news(root: Path, pages: tuple[ConsolePage, ...], opened: str,
             # A page with no record starts from its current item keys.
             if identity == opened or identity not in updated:
                 updated[identity] = items
-            elif items - updated[identity]:
+            elif _unseen_items(updated, identity, items):
                 fresh.append(identity)
         if updated != seen:
             _write_seen(folder, updated)
@@ -901,6 +936,7 @@ def render(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | Unavailable
                    + f'data-url="{for_you_page.PAGE_PATH}" data-title="For you" aria-label="For you" hidden>'
                    + icon_svg("inbox") + '<span class="entry-label">For you</span><b data-for-you-count></b></a>')
     content = (DOCUMENT.replace("<!-- ENTRIES -->", "\n".join(entries))
+               .replace("/* New marks. */", page_frame.NEW_MARK_STYLE)
                .replace("/* Quota tokens. */", console_theme.QUOTA_TOKENS).replace("/* Shell tokens. */", SHELL_TOKENS)
                .replace("/* Tooltip style. */", console_theme.TOOLTIP_STYLE))
     rebuilds_path = rebuilds.path if isinstance(rebuilds, AvailablePage) else ""
@@ -1057,7 +1093,7 @@ DOCUMENT = """<!doctype html>
 :root{font:14px/1.5 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
 --bg:var(--page);--card:var(--nav);--line:var(--border);--ink:var(--text);--ink-2:var(--muted);--ink-3:var(--muted)}
 *{box-sizing:border-box}body{margin:0;background:var(--page);color:var(--text);overflow:hidden}
-.shell{display:grid;grid-template-columns:244px minmax(0,1fr);height:100vh;height:100dvh}
+.shell{display:grid;grid-template-columns:/* Page list width */ minmax(0,1fr);height:100vh;height:100dvh}
 .shell.collapsed{grid-template-columns:72px minmax(0,1fr)}
 .sidebar{background:var(--nav);border-right:1px solid var(--border);display:flex;flex-direction:column;
 min-width:0;min-height:0;z-index:3;scrollbar-color:var(--scrollbar-thumb) var(--nav)}
@@ -1077,7 +1113,7 @@ color:var(--muted);text-decoration:none;font-weight:550;white-space:nowrap}
 .nav-entry[aria-current=page]:before{content:"";position:absolute;left:-12px;top:13px;bottom:13px;width:3px;background:var(--accent);border-radius:0 3px 3px 0}
 :focus-visible{outline:2px solid var(--accent);outline-offset:3px}
 .unavailable-dot{width:6px;height:6px;border-radius:50%;background:var(--muted);margin:0 4px 0 auto}
-.new-mark{display:grid;place-items:center;margin-left:auto;color:var(--accent)}.new-mark svg{width:14px;height:14px;fill:currentColor}
+/* New marks. */
 .collapsed .new-mark{position:absolute;top:7px;left:33px;margin:0}.collapsed .new-mark svg{width:11px;height:11px}
 #nav-quota{display:grid;place-items:center;margin-left:auto}
 #nav-quota svg{width:19px;height:19px;display:block}
@@ -1102,7 +1138,7 @@ color:var(--muted);text-decoration:none;font-weight:550;white-space:nowrap}
 .unavailable-owners>[data-unavailable-owner]{min-width:0}
 .empty{height:100%;display:grid;place-content:center;text-align:center;padding:24px;color:var(--muted)}
 .empty h3{font-size:20px;color:var(--text);margin:0 0 8px}.empty p{max-width:30ch;margin:0}
-.rebuild-slot{position:fixed;left:0;bottom:0;width:244px;padding:12px;z-index:4}.collapsed .rebuild-slot{width:72px}
+.rebuild-slot{position:fixed;left:0;bottom:0;width:/* Page list width */;padding:12px;z-index:4}.collapsed .rebuild-slot{width:72px}
 .rebuild-link{position:relative;display:flex;gap:12px;align-items:center;width:100%;min-height:46px;padding:11px 14px;border:0;border-radius:9px;
 background:var(--notice);color:var(--notice-text);font-weight:600;text-align:left;text-decoration:none;cursor:pointer}
 .rebuild-link[aria-current=page]{box-shadow:inset 0 0 0 2px var(--notice-text)}
@@ -1120,7 +1156,7 @@ background:var(--nav);border-bottom:1px solid var(--border);z-index:4}
 border-radius:9px;background:var(--hover);color:var(--text);font-size:12px;font-weight:600;text-decoration:none}
 .mobile-for-you[aria-current=page],.mobile-for-you:hover{background:var(--active);color:var(--accent)}
 .collapsed .mobile-for-you [data-for-you-count]{position:static}
-.sidebar{position:fixed;inset:56px auto 0 0;width:244px;box-shadow:10px 0 32px #0002;overflow-y:auto}
+.sidebar{position:fixed;inset:56px auto 0 0;width:/* Page list width */;box-shadow:10px 0 32px #0002;overflow-y:auto}
 .sidebar .brand,.collapsed .sidebar{display:none}
 .workspace{flex:1;width:100%}
 .shell:not(.collapsed) .dismiss{display:block;position:fixed;inset:56px 0 0;border:0;background:#0003;z-index:2}
@@ -1551,4 +1587,4 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
   scheduleRebuilds();
 })();
 </script></body></html>
-"""
+""".replace("/* Page list width */", console_theme.PAGE_LIST_WIDTH)

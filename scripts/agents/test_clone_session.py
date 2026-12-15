@@ -3,20 +3,23 @@ from __future__ import annotations
 
 from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, contextmanager, nullcontext, redirect_stderr
+from datetime import datetime, timezone
 from functools import cached_property
 import io
 import json
 import os
+import time
 from pathlib import Path
 from typing import Literal, cast, final, override
 from unittest.mock import ANY, Mock, call, patch
 
+from scripts.accounts.test_role_map import set_fixture_test_route
 from scripts.agents import member_account, pane_record, restart, shutdown, shutdown_record, stop_resume
 from scripts.herdr import herdr, pane_launch
 from scripts.lib import build_folders, conf, copy_record, models_registry, scratch, session_folder
 from scripts.lib.test_models_registry import write_registry
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
-from scripts.message import codex_daemon, roster, send, sessions
+from scripts.message import codex_daemon, process_identity, roster, send, sessions
 from scripts.message.codex_test_support import write_codex_account
 from scripts.message.review_hold import SessionMessageKind
 from scripts.production import broadcast, staff
@@ -98,11 +101,11 @@ class CloneCommandTests(StaffTestCase):
     def source(self, kind: Literal["claude", "codex"], home: Path, args: list[str], *,
                footer: str = "", clone_home: Path | None = None, implicit_account: bool = False,
                clone_uses_explicit_account: bool = False, identity: str = SOURCE,
-               fork_identity: str = FORK, fork_options: tuple[str, ...] = ()) -> None:
+               fork_identity: str = FORK, fork_options: tuple[str, ...] = (), started: str = "source-start") -> None:
         key = "CLAUDE_CONFIG_DIR" if kind == "claude" else "CODEX_HOME"
         account = {"HOME": str(home.parent)} if implicit_account else {key: str(home)}
         clone_account = {key: str(clone_home or home)} if clone_home or clone_uses_explicit_account else account
-        origin = herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), "source-start", {**account, "STAFF_ID": SOURCE})
+        origin = herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), started, {**account, "STAFF_ID": SOURCE})
         fork = herdr.NativeAgentProcess(herdr.PaneSessionReport(fork_identity), "fork-start", clone_account)
 
         def foreground_launch(pane: str, _kind: str) -> herdr.ForegroundLaunch:
@@ -249,7 +252,7 @@ class CloneCommandTests(StaffTestCase):
         hold = build_folders.hold_checkout_publication
         for index, prefix in enumerate(("fixture-i1716-owner-5", "i1716-owner-5"), start=1):
             with self.subTest(prefix=prefix):
-                source_name, clone_name = f"{prefix}-source", f"{prefix}-clone"
+                source_name, clone_name = f"{prefix}-source", f"i1716-owner-{index}-clone"
                 identity, moved, fork = (f"019b3a40-4250-7000-8000-0000000003{index}{suffix}" for suffix in "123")
                 owner = staff.ensure("producer", name=source_name, runtime_id=identity,
                                      worktree=staff.PresentWorktree("natedev", self.folder))
@@ -284,6 +287,7 @@ class CloneCommandTests(StaffTestCase):
                     launch.assert_called_once()
                     clone = staff.initial_snapshot().by_current_session(fork)
                     assert clone is not None
+                    self.assertEqual(clone.kind, "producer")
                     self.assertEqual(clone.clone_of, staff.ProducerClone(owner.id))
                 else:
                     self.assertEqual(result, 2)
@@ -305,11 +309,12 @@ class CloneCommandTests(StaffTestCase):
 
     def check_named_producer_fork(self, family: Literal["claude", "codex"], origin: str, destination: str,
                                   default: str, override: str, options: tuple[str, ...]) -> None:
-        source_name = f"i1716-fork-5-source-{family}"
-        clone_name = f"i1716-fork-5-clone-{family}"
+        set_fixture_test_route(Path.home(), claude="claude4", codex="codex1")
+        source_name = f"test-fork-source-{family}"
+        clone_name = f"test-fork-clone-{family}"
         self.folder = self.clone_scratch / source_name
         self.folder.mkdir()
-        producer = staff.ensure("producer", name=source_name, runtime_id=origin,
+        producer = staff.ensure("test_producer", name=source_name, runtime_id=origin,
                                 worktree=staff.PresentWorktree("natedev", self.folder))
         registry = self.root / "models.conf"
         profiles = {f"producer.{source_name}.model": override}
@@ -317,8 +322,17 @@ class CloneCommandTests(StaffTestCase):
             profiles[f"producer.{clone_name}.model"] = "codex:gpt-test:medium"
         _ = write_registry(registry, {"producer_defaults": {"model": default}, "roles": profiles})
         before = registry.read_bytes()
-        home = self.clone_scratch / f".{family}4"
-        self.source(family, home, [family], identity=producer.current_session, fork_identity=destination, fork_options=options)
+        notes = Path.home() / "account-notes"
+        _ = self.enterContext(patch.dict(os.environ, {"AGENT_NOTES_DIR": str(notes)}))
+        if family == "codex":
+            home = Path.home() / ".codex1"
+            write_codex_account(home, notes, "codex1")
+            source_home = self.clone_scratch / ".codex4"
+        else:
+            create_staff_launch_claude_account("claude4", "claude4@example.invalid")
+            home = source_home = Path.home() / ".claude4"
+        self.source(family, source_home, [family], identity=producer.current_session, fork_identity=destination,
+                    clone_home=home, fork_options=options)
         cast(Mock, self.native).side_effect = None
         cast(Mock, self.native).return_value = destination
         cast(Mock, self.client.tab_sessions).return_value = [herdr.TabSession(PANE, source_name, "workspace", origin)]
@@ -343,6 +357,7 @@ class CloneCommandTests(StaffTestCase):
             assert clone is not None
             published = pane_record.publication_for_session(destination, record=record)
             assert published is not None
+            self.assertEqual(clone.kind, "test_producer")
             self.assertEqual(clone.clone_of, staff.ProducerClone(producer.id))
             self.assertEqual(clone.home, staff.SessionHome(home))
             self.assertTrue(published.entry.get("producer_binding"))
@@ -351,6 +366,8 @@ class CloneCommandTests(StaffTestCase):
                              ["resume", destination, "--model", "gpt-test", "-c", 'model_reasoning_effort="medium"'])
             launched = cast(Mock, self.launch).call_args
             assert launched is not None
+            prepared = cast(herdr.PreparedAgentEnvironment, launched.args[2])
+            self.assertEqual(prepared.env["CODEX_HOME" if family == "codex" else "CLAUDE_CONFIG_DIR"], str(home))
             argv = cast(list[str], launched.args[4])
             if family == "codex":
                 self.assertEqual(argv[:5], ["fork", origin, *options, "--"])
@@ -474,7 +491,7 @@ class CloneCommandTests(StaffTestCase):
                                       roster.NoShowrunner(), roster.NoDirector(), roster.NotAWorker(),
                                       session=roster.ClaudeSession(row.current_session)) for row in members]
         cast(Mock, roster.roster).return_value = roster.Roster(entries, [])
-        with patch.object(broadcast, "_send", return_value=("sent", "")) as deliver:
+        with patch.object(broadcast, "_send", return_value=broadcast.SendAttempt("sent", "")) as deliver:
             self.assertEqual(broadcast.main(["--here", "--from", "nate", "--producers", "Review update."]), 0)
         message = "Review update.\n\nSent directly to producers on this machine; do not pass it on."
         self.assertCountEqual(deliver.call_args_list, [
@@ -564,6 +581,46 @@ class CloneCommandTests(StaffTestCase):
         call = cast(Mock, self.launch).call_args
         assert call is not None
         self.assertIn('model_reasoning_effort="ultra"', cast(list[str], call.args[4]))
+
+    def test_real_codex_clone_reads_the_footer_without_listing_panes(self) -> None:
+        home = self.clone_scratch / ".codex"
+        self.source("codex", home, ["codex"], footer=" gpt-6.1-sol high")
+        with patch.object(self.client, "pane_row", side_effect=AssertionError("The footer listed the panes.")):
+            self.assertEqual(shutdown.main(["clone", SOURCE, "alpha-copy"]), 0)
+        self.assert_new_row(home)
+
+    def test_codex_clone_uses_the_current_rollout_when_the_footer_is_cut(self) -> None:
+        home = self.clone_scratch / ".codex4"
+        started = process_identity.process_start(os.getpid())
+        assert started is not None
+        self.source("codex", home, ["codex", "--model", "gpt-6-astra", "-c", 'model_reasoning_effort="low"'],
+                    footer="alpha showrunner for a long project name |\n  ~/worktrees/fixture/alpha/worktree…",
+                    started=started)
+        transcript = home / "sessions" / f"rollout-{SOURCE}.jsonl"
+        transcript.parent.mkdir(parents=True)
+        at = datetime.now(timezone.utc).isoformat()
+        rows = ({"type": "session_meta", "payload": {"id": SOURCE}},
+                {"type": "turn_context", "payload": {"model": "gpt-6.2-sol", "effort": "high"}})
+        _ = transcript.write_text("".join(json.dumps({**row, "timestamp": at}) + "\n" for row in rows))
+        diagnostic = io.StringIO()
+        with (patch.object(self.client, "command_footer", return_value=("alpha showrunner",)),
+              redirect_stderr(diagnostic)):
+            self.assertEqual(shutdown.main(["clone", SOURCE, "alpha-copy"]), 2)
+        self.assertIn("cannot prove the current model and effort", diagnostic.getvalue())
+        cast(Mock, self.launch).assert_not_called()
+        complete = transcript.read_text()
+        _ = transcript.write_text(complete + '{"type":')
+        with (patch.object(time, "sleep", side_effect=AssertionError("a live Codex clone waited")),
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(shutdown.main(["clone", SOURCE, "alpha-copy"]), 2)
+        self.assertIn("cannot prove the current model and effort", errors.getvalue())
+        _ = transcript.write_text(complete)
+        self.assertEqual(shutdown.main(["clone", SOURCE, "alpha-copy"]), 0)
+        call = cast(Mock, self.launch).call_args
+        assert call is not None
+        self.assertEqual(cast(list[str], call.args[4])[2:6],
+                         ["--model", "gpt-6.2-sol", "-c", 'model_reasoning_effort="high"'])
+        self.assert_new_row(home)
 
     def test_clone_refuses_an_unknown_saved_name_and_names_the_native_id_route(self) -> None:
         self.source("claude", self.clone_scratch / ".claude", ["claude"], footer="Opus 4.8 high")

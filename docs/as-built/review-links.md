@@ -496,6 +496,9 @@ The browser keeps the scroll place across the reload. The address keeps the open
 Accounts and List read their rendered page at `page_refresh_seconds` intervals.
 Review checks the snapshot version at that interval.
 It requests the compact index only when the version changes.
+The server starts the Review worker at startup. The worker prepares Question history before it builds a snapshot.
+Review requests use the published snapshot. They do not start the full Question scan.
+Studio reads only the requested Question keys when links are missing from the snapshot.
 Review rejects a snapshot with a read time earlier than the newest one it has seen.
 On machines that read staff over SSH, GET, HEAD, News polls, and background Review builds share a staff snapshot.
 The server reuses this snapshot for `staff_snapshot_seconds`.
@@ -946,10 +949,16 @@ A reply to an earlier Ask question keeps the latest question open.
 The native Question identifies the pending Ask if a stop advances the delivery slot before the Question save.
 The Review card shows on-time replies above their Asks in newest-first order.
 The card places a late reply below its Ask.
+Review uses the Ask ID to place a reply, including when two Asks have the same words.
+Review saves a reply from an earlier delivery slot even when it cannot identify the Ask in the log.
 For older replies, Review uses the saved exchange and any saved reply position.
+Review can match words to one unused Ask without an ID.
 An older reply with an ID and no position goes after the other replies to its Ask.
 Review preserves the Ask words, including a first line that starts with `For:`.
-The pending Studio message stores the question ID and the log position of its original Ask.
+The pending Review or Studio message stores its Ask ID and log position.
+The question queue saves the pending Ask and its log entry together. The delivery uses that log position.
+The saved reference survives a unit rename during the save.
+If the delivery slot write fails, Review uses the save receipt to restore the Ask reference and words before delivery.
 The first send and each retry use this same Ask ID in the sender log.
 A delayed message for a superseded Ask includes its original command and the supersession notice while the Question is open.
 A delayed message for a closed Question gives the closure notice and omits the reply command.
@@ -959,13 +968,18 @@ For a closed Question, the alert gives the closure notice and omits the reply co
 If the check cannot read the Question, Studio logs the error and continues with the next alert.
 If Studio cannot read the Question, it records the failure and keeps the Ask for retry.
 Review uses sent, queued and kept entries to recover an earlier Ask.
+Review reads these entries from the Ask log `message/review-asks.jsonl`, not from the whole message log.
+`send.py` adds each Review Ask message to the Ask log when it writes `log.jsonl`.
+The first read on a machine makes the Ask log with one scan of `log.jsonl` under the message state lock.
 A recorded Ask ID identifies the Ask even if other Asks have the same words.
 For a legacy entry without a recorded ID, Review renders each saved Ask with the current route and the send formatter.
 The comparison includes the Ask words, the command, and any delayed delivery notice. It normalizes whitespace.
 If no Ask matches, Review compares the original Ask text with the full message and then without the first routing line.
 If more than one Ask matches at one step, Review uses the current Ask when its ID and exact text match the delivery slot.
-If two legacy Asks have the same words, an earlier slot with the requested ID can identify the reply.
-Review refuses a legacy reply if it cannot identify one Ask.
+Review can pair earlier slots with superseded Asks in save order when their words and counts match.
+An accepted message and the current slot's saved reference can identify one earlier Ask when the slot counts differ.
+The reply log saves the ID of the Ask that the reply answers.
+A legacy reply needs a saved Ask or a matching delivery slot.
 Review skips the write if that Ask already has the same answer, including a legacy answer without an ID.
 Ordinary reminders serve the owner's session; Review excludes them from items and counts.
 Questions without an owner remain visible under Owner unavailable.
@@ -1315,8 +1329,17 @@ Efficiencies use a lime zap icon.
 The HTTP server retains one `ReviewSnapshot` with the records, index and shell.
 The worker records file timestamps and timestamps for directories it scans before each read.
 Files such as the console's news record do not trigger a build when they share a source's parent directory.
-The background worker checks source timestamps every half second.
-Each input of a build has a timestamp, so the worker has no timed full check.
+On Linux, one inotify reader watches directories for both the Review and Studio workers.
+A source event wakes its worker to check stamps. A queue overflow wakes both workers.
+The reader watches each symbolic link on a source path, including paths to missing targets.
+The workers use `source_link_scan_entries` in `review_links.conf` to limit a shared scan for symbolic links.
+If a directory exceeds the limit, the workers check each source individually.
+Both workers check stamps every 30 seconds when all their directory watches work.
+When a watch is unavailable, Review checks stamps every half second.
+The Review worker also retries a failed build on the half-second timer.
+An explicit request for a full build stays pending until the worker publishes the full snapshot.
+One missing ancestor confirms that its missing descendants still have no stamp.
+If the ancestor appears or its check fails, the worker checks those descendants in the same pass.
 The inputs include each change image folder, the reply proof folder, the configuration files and each document's `.git` entry.
 A moved timestamp starts a build only when a read can change (List 1104).
 A moved folder with the same entry names and inodes reads the same, so the worker keeps the snapshot with the new timestamp.
@@ -1568,6 +1591,7 @@ Investigations close or replace their open request.
 Proposals replace their review mark; efficiencies also clear a deferred ledger state.
 The primary button comes first.
 The shared sender handles all five types, including retries, owner alerts and startup recovery.
+Startup recovery and owner alerts skip a delivery file that does not hold one JSON object. They print the file name and continue with the next file.
 Send feedback sends the words to the owner.
 It finishes the item for questions, investigations, proposals and efficiencies.
 It transfers a change to the showrunner until the showrunner records what they did.
@@ -1778,15 +1802,13 @@ Failed renders add no render time.
 A cached Accounts response carries its render failure to the status line.
 
 The Logins card appears before Accounts. When Moves is present, it appears after Moves.
-It lists reported login ends in date order, with one row per account and machine.
-The card matches each row by SSH alias and account.
+On natedev, it lists reported login ends in date order, with one row per account.
 A row clears when its stored end changes. Each row gives the `/login` action.
 The card uses account colors and formats dates in the user's zone.
 `login_card.error_days` and `login_card.warning_days` set the color limits.
 The card uses the timer's selector for the next sitting or safety request.
-On the other machine, the card reads the copy from the sending machine's timer.
-It shows **Login requests unavailable.** if the copy is missing or older than two peer intervals plus the peer timeout.
-It shows **No login request.** when no requested date remains.
+The card shows **Login requests unavailable.** if it cannot read the reminder state.
+The card is hidden when no reported date remains or when the page runs on the Mac.
 
 The Accounts table has two swatch columns without a heading.
 The account swatch column is between **account** and **left**.
@@ -1809,11 +1831,19 @@ The sort and move dialog use the shown percent.
 It is empty for Codex accounts. It shows a dash for a Claude account when the cache has no current Fable window.
 The cell is dim, at 40% opacity, when the account's weekly **left** is `accounts_fable_dim_left_percent` or less (List 1055).
 The key is in `config/review_links.conf` and starts at 1. The dim cell's title names the limit.
+Both quota columns use the percentage they show to select the color (List 2571).
+They show red below `accounts_quota_urgent_percent` and yellow from that value through `accounts_quota_warning_percent`.
+Above the warning value, the color blends from yellow to green.
+Green starts at 25% or one percentage point above the warning value, whichever is greater, up to 100%.
+If the warning value is 100%, the yellow band includes 100%.
+The move editor uses the same bands for the shown percentages and shows the blend range in yellow.
+If the thresholds are unavailable, the percentages use the default text color.
+The light theme uses a darker green so the blend colors have at least 4.5:1 contrast against the card.
 The role swatch column is between **role** and **next**.
 At desktop widths, the Accounts card can extend to the right of the main column.
 The **role** and **credits** cells can wrap to keep **enabled** visible.
 On a phone, the table scrolls inside the card.
-The **empty at** forecast uses the **left** percentage color from the same row.
+The **empty at** forecast uses the measured weekly quota to select its color.
 **used / hour** and **empty at** show dashes on an idle account.
 The values return when a reading is in or after the start second of the earliest session still running on the account.
 Standalone Codex processes count when the page can verify their process and account.
@@ -2104,12 +2134,20 @@ The page has no age limit for a read.
 A background worker keeps the start query (no filters) and each query read in the last `studio_cache_warm_minutes` warm:
 - At live console start, it renders the start query before the first read. A fixture server renders only the queries it reads.
 - A pass with no query reads no settings.
+- Each pass checks the stamp of `review_links.conf` and reuses the parsed settings while the stamp matches.
+- Kept queries share input checks and file stamps within one pass. A render clears the shared checks.
+- The Studio worker reuses the last local staff read while the staff file stamp matches.
 - When the server closes, the worker stops. The close waits up to 5 seconds for a render in progress, so no render reads after the server closes.
 - After a write, it renders the query again before the next read.
+- The shared inotify reader wakes the Studio worker for a source event.
+- The Studio worker checks stamps as soon as its watch registration changes.
+- A change to the published Review version also wakes the Studio worker.
+- When a watch is unavailable, Studio checks its sources every second.
 - At `studio_cache_clock_seconds` of page age, it renders the query again, so time text such as an overdue ETA stays that new.
   A read during this render gets the kept page.
   The same render bounds a path that the render only tests for existence, which gets no stamp.
 The worker drops a query after its warm time, so the next read of that query renders.
+A clock or warm deadline can wake the worker while its file watches are quiet.
 A failed render keeps no page, and the next read tries again.
 A failed start render tries again at the clock age.
 The live console writes one journal line for each render (List 1104).
@@ -3175,7 +3213,9 @@ An accepted click does these steps in this order:
 3. The page applies the saved marks. The row can leave Needs me.
    A Go box changes to a green line: “Go sent to <agent>. This log shows when <agent> starts and when it is done.”
    An Approved box goes away.
-4. The server sends the target and morty one message through the List Tell sender.
+4. The server sends the Go to the ask target through the List Tell sender.
+   The `go-copies` duty holder gets a copy when the holder differs from the target.
+   If the duty has no holder, the console owner receives the copy.
    The message names What and includes the go id and the check command.
    The message includes any text from the box under `Nate's words:`.
    When the Go set Working, the producer gets one message.
@@ -3234,6 +3274,15 @@ The page title is The Studio.
 `list_page.render` provides the rows, filters, script and status line.
 The Studio menu entry uses `list_page.waiting_updates` for its New badge.
 The first news request moves the saved List seen set to Studio and keeps any unread updates.
+The Delivered pill shows New when its count includes an unseen delivery.
+Clicking Delivered saves only the unseen deliveries that match the active filters.
+The Studio sends the server request token with the save.
+The Studio treats an invalid seen record as empty.
+Each save of the seen record renders each cached Studio query again.
+Reloading or refreshing the Studio keeps the mark off until another delivery appears.
+The Studio keeps saved acknowledgments when a List record cannot load.
+If a save fails, the Studio shows a retry message whenever the failed delivery shows the mark.
+If the save succeeds after a timeout, the next refresh clears the mark and the retry message.
 The Filter line follows the Producer picture tabs.
 The Owner and Tag filters share the same picker as the item tags.
 Click or tab to a filter to open its menu.
@@ -3604,7 +3653,8 @@ A link to another number leaves the reserved destination in use.
 The fallback preserves the route for recovery if the keeper returns before the claim.
 The pending delivery marker remains if row verification or fallback saving fails.
 A reply to the native question or a Studio follow-up changes the item from **Working** to **Answered**.
-An **Answered** question item shows **Make it a work item ▾** after **Mark read**.
+An open question card shows **Make it a work item ▾** after an answer to its own source exchange or a Studio follow-up.
+The menu also shows under **Needs me**, after **Mark read**, and on **Delivered** and **Closed** questions.
 The open question item shows the words of the question one time (List 1029, nate 2026-12-01).
 The question card shows the question, so the body omits a description with the same words.
 A latest status that is empty or repeats the question shows `Answered by <name>.` or nothing.
@@ -3614,11 +3664,16 @@ A status with new facts stays.
 The log omits each field whose value is the question or its start.
 The open item uses the row for the State box (List 1030).
 The menu lists Bug, Enhancement, Investigation, Proposal and Efficiency.
+The menu opens next to its button and fits inside the browser window.
 A choice keeps the item number, its words and its log.
-The item becomes an ordinary item in **Working**, and its unread mark clears.
+The item saves the chosen type and moves to **Working**. Its unread mark clears.
+An open linked card immediately shows the saved type icon, title and tags.
+Efficiency saves the **Proposal** type and adds the `efficiency` tag.
 Bug and Enhancement put the kind before the title, for example `Bug: <title>`.
 Investigation, Proposal and Efficiency add the tag of the same name.
-The save sends no message. `the_list.make_work_item` refuses a closed item and an item that is not a question.
+The save sends no message. The converted item has no conversion menu.
+An older conversion could leave a stored **Question** type with no question source.
+The card uses the stored type and has no conversion menu in this case.
 Question rules follow the item's current type (List 1102).
 An item with a type other than Question keeps its question record but follows the ordinary item rules.
 An answer does not set **Answered**, and **Mark read** does not close it. A reopen passes.
@@ -3765,10 +3820,14 @@ The console lists it as **Mockups**, with the Lucide `image` icon.
 A showrunner or unit uses one command to register an image, a pair or a sequence.
 
 ```sh
-~/.claude/scripts/lib/py ~/.claude/scripts/review_links/images.py register (--image PATH [--two-halves] | --before PATH --after PATH | (--image PATH --name "NAME")...) --title "TITLE" [--look-for "POINT"]... --owner STAFF_ID (--change ID | --phase ID) [--list-item L<n>]
+~/.claude/scripts/lib/py ~/.claude/scripts/review_links/images.py register (--image PATH [--two-halves] | --before PATH --after PATH | (--image PATH --name "NAME")...) --title "TITLE" [--purpose "PURPOSE"] [--changes "CHANGES"] [--decision "DECISION"] [--look-for "POINT"]... --owner STAFF_ID (--change ID | --phase ID) [--list-item L<n>]
 ```
 
-- The title says what the image shows. Give one `--look-for` for each point the user needs to check.
+- Name the action and its result in the title. Give one `--look-for` for each additional point the user needs to check.
+- Supply the answers to **What is this for?**, **What changes?**, and **What do you decide?**.
+  The record stores these answers as `purpose`, `changes`, and `decision` in `review_brief`.
+  The card shows the answers above the picture. The card skips blank and missing answers.
+  A card with answers and a List link shows the List number and title below the picture title.
 - `max_chars.image_title` in `config/review_links.conf` sets the title limit. The default is 80 characters.
 - `scripts/review_links/reply_shot.py <markdown> <columns> <png>` renders a Markdown reply in the Claude Code terminal.
   It resumes a placeholder transcript in Xvfb and xterm, so no model call happens.
@@ -3880,7 +3939,7 @@ The card leaves the page when the shared Undo toast appears.
 **Undo** restores the card and focuses the feedback field with the typed words.
 The server saves no answer for an undone send.
 While a send runs, a refresh checks only the script version.
-An image leaves the page while each open question has a live sender or confirmed acceptance.
+An image leaves the page while each open question has a live sender or confirmed acceptance and no feedback needs delivery.
 The page also hides an image while the server recovers its verified delivery on startup.
 A failed or unconfirmed delivery returns the card.
 Only a confirmed failure shows the shared question failure line.
@@ -3918,12 +3977,19 @@ For a removed picture it gives the picture id.
 The message includes the List id for a linked picture.
 
 A private answer record outside the picture folder saves the words, delivery key and recipients whose messages the transport accepted.
-A retry uses the saved delivery key. It sends only to recipients whose messages the transport has yet to accept.
-An accepted pause hold completes the handoff for that recipient.
-A retry uses Send's saved acceptance result for the same delivery key.
-If Send cannot confirm acceptance, Mockups keeps the draft and returns HTTP 202.
-Mockups shows any wait that Send reports.
+The server checks saved feedback during its maintenance pass.
+It uses the saved delivery key to send the words again.
+The server doubles the delay after each recovery attempt that still needs delivery.
+The recovery delay starts at 5 seconds and stops increasing at 300 seconds.
+If the picture owner is unavailable, the server sends the feedback and the reason to the item's producer or the Mockups unit.
+If delivery fails after the save, Mockups returns HTTP 503 with a receipt for the saved words.
+The page clears the submitted draft and shows the saved words with their delivery status.
+Send uses the shared staff receipt to confirm acceptance if it cannot read the handoff on the recipient's machine.
+Mockups shows that picture's wait through refresh and reload.
+The wait clears when Send confirms delivery to the recipient.
+A repeat guard hold keeps the feedback pending until Send can retry it after the guard window.
 The message system releases the original words with the resume continuation.
+If a picture returns, the server uses its registration for new feedback and keeps the saved route for earlier feedback.
 The live picture gets `feedback_at` after the transport accepts the answer for every recipient.
 The page then hides the card unless a new question answer needs review.
 Delete creates the empty `removed_from_mockups` file in the picture folder while it holds `images/.review-link-images.lock`.
@@ -3948,16 +4014,17 @@ An open List overlay refreshes the Links box when its rows change.
 The Links box omits removed pictures. Picture links in item text still open the kept files.
 Recovery closes unsent questions for removed pictures.
 An open card can still send an answer after deletion.
-The page shows only the fading Undo message, which names the recipients.
+The toast shows **Sending.** during the send.
+The send receipt shows **Sent to** with the recipient names.
+If the picture record is unreadable, Mockups shows it as unreadable.
 If a save or delivery fails, the server answers 503 and names the step or recipient.
 On reload, one card groups the saved attempts for a removed picture under one title and set of look-for points.
-Each attempt shows its saved words, **Not sent yet**, and a **Retry** button.
+Each pending attempt shows its saved words and status.
 The same card shows a different draft when the draft can still be sent.
 The card folds earlier questions when the picture record remains.
 An image link opens the picture on that card with its saved attempts and draft.
 Older records without a saved title show the picture id.
-The page also shows Retry if the picture folder remains after its record is removed.
-When a send succeeds, the card keeps any other saved attempt and its Retry button.
+The page also shows the pending attempt if the picture folder remains after its record is removed.
 The browser keeps editable drafts separate from saved answer attempts.
 Each edit saves the draft in the tab.
 Before each submit, the browser saves the draft and the action and round for an unchanged answer.

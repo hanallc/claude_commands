@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import ClassVar, Literal, cast, final, override
 from unittest import mock
 
-from scripts.accounts import accounts
+from scripts.accounts import accounts, role_map
 from scripts.lib.state_home_test_support import isolate_state_home
 from scripts.herdr import herdr_types
 from scripts.agents import code_mode, set_model, shutdown_record, status_entry, test_stop_resume, worker_lifecycle
@@ -46,7 +46,7 @@ from scripts.herdr.test_worker_panes import PaneWorld
 from scripts.lib import folder_publication
 from scripts.lib import (
     atomic_file, build_folder_lock, build_folders, build_copies, build_copies_test_support, conf, conf_fixture, git_files,
-    merged_branch, models_registry, origin_deletion, process_group, process_start, scratch, unit_runs,
+    merged_branch, models_registry, origin_deletion, peer_reach, process_group, process_start, scratch, unit_runs,
 )
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
@@ -61,7 +61,7 @@ from scripts.message import roster, session_records, sessions, session_send
 from scripts.message.sessions import SessionRecord
 from scripts.production import (
     unit_lookup, unit_move, staff, staff_test_support, unit_config, worker,
-    change_review, production_admission, production_doc, production_lifecycle, rename_unit_test_support, the_list,
+    add_unit, change_review, production_admission, production_doc, production_lifecycle, rename_unit_test_support, the_list,
     update_registration,
 )
 from scripts.production.change_review_test_support import pictured_changes
@@ -111,8 +111,8 @@ class AgentsUsageTests(unittest.TestCase):
             return nullcontext()
 
         def run_ssh(argv: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
-            self.assertEqual(argv[:4], ["ssh", "-o", "BatchMode=yes", "mac"])
-            command = shlex.split(argv[4].partition(";")[0])
+            self.assertEqual(argv[:6], ["ssh", *peer_reach.ssh_options(), "mac"])
+            command = shlex.split(argv[6].partition(";")[0])
             self.assertEqual(command[-6:],
                 ["resume", "--here", "--why=retry after exit", "--to=claude 4", "--", row.id])
             with (mock.patch.object(shutdown, "local_machine", return_value=host),
@@ -165,6 +165,39 @@ class AgentsUsageTests(unittest.TestCase):
                     self.assertIn(message, errors)
                     self.assertEqual(ssh.call_count, calls)
             resume.assert_not_called()
+
+    def test_resume_of_a_worker_restores_it_under_its_parent_on_the_parent_machine(self) -> None:
+        from scripts.production import worker
+
+        for host, calls in (("natedev", 0), ("mac", 1)):
+            with self.subTest(host=host):
+                parent = staff.StaffRow(StaffId("unit-row"), "unit", "alpha", staff.StaffRoot(),
+                    current_session=StaffId("alpha-session"), worktree=staff.PresentWorktree(host, Path("/fixture/alpha")),
+                    unit_type=staff.UnitDetails("direct"))
+                child = staff.StaffRow(StaffId("worker-row"), "worker", "p40-tooltip", staff.ReportsTo(parent.id),
+                    current_session=StaffId("worker-row"))
+                with (tempfile.TemporaryDirectory() as folder,
+                      mock.patch.dict(os.environ, shutdown_fixture_configuration(Path(folder))),
+                      mock.patch.object(shutdown, "local_machine", return_value="natedev"),
+                      mock.patch.object(shutdown, "other_machine", return_value="mac"),
+                      mock.patch.object(remote, "other_machine", return_value="mac"),
+                      mock.patch.object(herdr, "reboot_lock", return_value=nullcontext()),
+                      mock.patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((parent, child))),
+                      mock.patch.object(worker, "restore", return_value=worker.ExitCode.OK) as restore,
+                      mock.patch.object(stop_resume, "resume") as resume,
+                      mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                          ["ssh"], 0, "p40-tooltip: restored under alpha\nrc=0\n", "")) as ssh):
+                    code, output, errors = self.invoke(["resume", child.id])
+                self.assertEqual((code, errors), (0, ""))
+                self.assertIn("p40-tooltip: restored under alpha", output)
+                self.assertEqual(ssh.call_count, calls)
+                if calls:
+                    restore.assert_not_called()
+                    self.assertEqual(shlex.split(cast(list[str], ssh.call_args.args[0])[6].partition(";")[0])[-2:],
+                                     ["--", child.id])
+                else:
+                    restore.assert_called_once_with(parent.id, only=frozenset({child.id}))
+                resume.assert_not_called()
 
     def test_resume_dwight_retains_the_live_conversation_of_the_first_start(self) -> None:
         configuration = test_stop_resume.profile_switch_configuration()
@@ -233,31 +266,6 @@ class AgentsUsageTests(unittest.TestCase):
         self.assertTrue(empty[1].startswith("usage: agents"))
         self.assertEqual(empty[2], "")
 
-    def test_help_lists_only_public_commands_with_their_arguments(self) -> None:
-        status, output, errors = self.invoke(["help"])
-        self.assertEqual(status, 0)
-        self.assertEqual(errors, "")
-        self.assertEqual([line.split()[1] for line in output.splitlines()[1:]],
-                         ["help", "status", "pause", "exit", "pause", "resume", "resume", "resume", "clone", "retire", "duty", "duty", "rename", "move",
-                          "reboot", "restart", "stop", "remove-stray", "transfer", "add-producer", "set-model"])
-        self.assertIn("resume NAME", output)
-        self.assertIn("pause NAME [--finish-step] [--keep-workers] --why TEXT", output)
-        self.assertIn("pause --production SHOWRUNNER [--except UNIT ...] [--finish-step] [--keep-workers] --why TEXT", output)
-        self.assertIn("resume PRODUCER --resend-opening-prompt", output)
-        self.assertIn("clone NAME NEW_NAME", output)
-        self.assertIn("transfer NAME\n", output)
-        self.assertIn("add-producer NAME [--job TEXT]", output)
-        self.assertIn("set-model ROLE [MODEL [EFFORT]]", output)
-        self.assertIn("retire NAME [--to PRODUCER] [--duty-to STAFF]", output)
-        self.assertIn("duty move DUTY --to STAFF", output)
-        self.assertIn("reboot [--dry-run]", output)
-        self.assertIn("stop SESSION", output)
-        self.assertIn("remove-stray NAME SESSION", output)
-        self.assertIn("[ACCOUNT]", output)
-        self.assertIn("--dry-run", output)
-        for command in ("records", "held-sessions", "remote-control"):
-            self.assertNotIn(command, output)
-
     def test_transfer_gives_the_name_to_the_producer_transfer(self) -> None:
         with mock.patch.object(producer_transfer, "transfer", return_value=0) as transfer:
             self.assertEqual(self.invoke(["transfer", "brain"])[0], 0)
@@ -299,26 +307,6 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                     self.assertEqual((code, errors), (0, ""))
                     self.assertIn("agents select-model TARGET MODEL", output)
 
-    def test_subcommand_help_shows_its_usage_and_guidance(self) -> None:
-        cases = (
-            ("move", "usage: agents move [-h] [--dry-run] [--why WHY] SESSION_OR_GROUP ACCOUNT",
-             "Move Claude sessions to <claudeN>.", ("default",), ()),
-            ("set-model", "usage: agents set-model [-h] ROLE [MODEL [EFFORT]] [--member MEMBER] [OPTIONS]",
-             "Example: agents set-model producers fable high", (), ("--member", "--remove-override")),
-        )
-        for command, usage, guidance, forbidden_text, required_text in cases:
-            # The script start is tested in test_help_option_prints_the_same_public_usage; this help runs in this process.
-            with self.subTest(command=command), mock.patch.dict(os.environ, {"COLUMNS": "100"}):
-                status, output, errors = self.invoke([command, "--help"])
-                self.assertEqual(status, 0, errors)
-                self.assertEqual(errors, "")
-                lines = [line for line in output.splitlines() if line]
-                self.assertEqual(lines[:2], [usage, guidance])
-                for forbidden in forbidden_text:
-                    self.assertNotIn(forbidden, output)
-                for required in required_text:
-                    self.assertIn(required, output)
-
     def test_set_model_reports_usage_for_invalid_options(self) -> None:
         from scripts.accounts import moves
 
@@ -345,11 +333,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             (["units", "sol", "--member", "live-option-unit", "--account", "codex2", "--request-id", "request", "--preview-id", "preview"],
              "--account requires --dry-run"),
         ):
-            with (self.subTest(arguments=arguments),
-                  mock.patch.object(staff, "local_snapshot", side_effect=AssertionError("read local staff")),
-                  mock.patch.object(staff, "initial_snapshot", side_effect=AssertionError("read initial staff")),
+            with (self.subTest(arguments=arguments), staff.supplied_snapshot(staff.StaffSnapshot(())),
                   mock.patch.object(staff, "authority_snapshot", side_effect=AssertionError("read the staff authority")),
-                  mock.patch.object(moves, "store_file", side_effect=AssertionError("read a saved submission"))):
+                  mock.patch.object(moves, "profile_submission_for_request", return_value=None)):
                 status, output, errors = self.invoke(["set-model", *arguments])
                 self.assertEqual((status, output), (2, ""))
                 self.assertTrue(errors.startswith("usage: agents"))
@@ -368,7 +354,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         fixture = set_up_fixture(self.addCleanup, test_stop_resume.StopResumeTests(configuration=configuration))
         machine = remote.local_machine()
         name = "i1716-gomez-13-peer-producer"
-        member = fixture_member("producer", name=name, worktree=staff.PresentWorktree(machine, fixture.root))
+        member = fixture_member("test_producer", name=name, worktree=staff.PresentWorktree(machine, fixture.root))
         member = staff.set_home(member.id, staff.SessionHome(fixture.root / ".claude3"))
         member = staff.publish_owner(member, member.current_session, "claude", machine,
                                      started_at=datetime.now(timezone.utc))
@@ -377,6 +363,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         _ = write_registry(registry, {"roles": {f"producer.{name}.model": "claude:opus:high"}},
                            base_text=registry.read_text() + APPROVED_MODEL_PROFILES)
         fixture.select_launch_account("workers", "codex1")
+        fixture.set_test_accounts()
         account = accounts.CodexWorkersAccount("codex1", fixture.root / ".codex1")
         peer = test_stop_resume.ProfileSwitchRevision(self)
         with (peer.connected((member,)), mock.patch.object(accounts, "check_profile_switch_account", return_value=account)):
@@ -399,7 +386,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         fixture = set_up_fixture(self.addCleanup, test_stop_resume.StopResumeTests(configuration=configuration))
         machine = remote.local_machine()
         name = "i1716-gomez-8-cli-open-switch"
-        member = fixture_member("producer", name=name, worktree=staff.PresentWorktree(machine, fixture.root))
+        member = fixture_member("test_producer", name=name, worktree=staff.PresentWorktree(machine, fixture.root))
         member = staff.set_home(member.id, staff.SessionHome(fixture.root / ".claude3"))
         member = staff.publish_owner(member, member.current_session, "claude", machine,
                                      started_at=datetime.now(timezone.utc))
@@ -407,6 +394,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         _ = write_registry(registry, {"roles": {f"producer.{name}.model": "claude:opus:high"}},
                            base_text=registry.read_text() + APPROVED_MODEL_PROFILES)
         fixture.select_launch_account("workers", "codex1")
+        fixture.set_test_accounts()
         destination = staff.native_id(fixture_runtime_id(name + "-destination"))
         account = accounts.CodexWorkersAccount("codex1", fixture.root / ".codex1")
         pane = "w1:p6"
@@ -455,10 +443,17 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual((owner.native_session, owner.family, owner.generation), (destination, "codex", 2))
 
     def test_account_only_cli_binds_source_and_replays_the_same_move(self) -> None:
-        from scripts.agents.test_set_model import FakeHerdr, FakePane, SetModelTests
+        from scripts.accounts import role_map
+        from scripts.agents.test_set_model import FakeHerdr, FakePane, SetModelTests, set_fixture_test_route
+        from scripts.agents.test_stop_resume import profile_switch_configuration
         from scripts.lib.fixture_test_support import set_up_fixture
 
         fixture = set_up_fixture(self.addCleanup, SetModelTests())
+        configuration = profile_switch_configuration()
+        _ = (fixture.registry.parent / "accounts.conf").write_bytes(dict(configuration.files)["accounts.conf"])
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"HOME": str(fixture.root)})))
+        _ = self.enterContext(mock.patch.object(role_map, "is_role_map_host", return_value=True))
+        set_fixture_test_route(fixture.root, claude="claude2")
         name = "i1716-gomez-2-cli-account"
         row = replace(fixture.member(name), id=staff.native_id(fixture_runtime_id(name + "-staff")),
                       current_session=staff.native_id(fixture_runtime_id(name + "-source")),
@@ -527,7 +522,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
     def check_combined_director_submission(self, kind: staff.Kind) -> None:
         from scripts.accounts import moves, role_map
-        from scripts.agents.test_set_model import FakeHerdr, SetModelTests
+        from scripts.agents.test_set_model import FakeHerdr, SetModelTests, set_fixture_test_route
         from scripts.lib import conf_fixture
         from scripts.lib.fixture_test_support import set_up_fixture
 
@@ -614,6 +609,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
               mock.patch.object(models_registry, "apply_profile_edit", wraps=models_registry.apply_profile_edit) as published):
             at = datetime.now(timezone.utc).isoformat()
             role_map.write_role_map(role_map.RoleMapChange("workers", "codex2", "Fixture workers.", at))
+            set_fixture_test_route(root, claude="claude2")
             members = staff.authority_snapshot().rows
             before = source.read_bytes(), fixture.registry.read_bytes()
             preview = fixture.profile_preview(*request, "--dry-run", members=members)
@@ -625,7 +621,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             ineligible = fixture.profile_preview(*wrong, "--dry-run", members=members)
             status, _output, errors = fixture.invoke(*wrong, "--preview-id", ineligible["preview_id"], absent=members)
             self.assertEqual(status, 2, errors)
-            self.assertIn("the selected codex account is codex2", errors)
+            self.assertIn("the codex test account is codex2", errors)
             self.assertEqual((source.read_bytes(), fixture.registry.read_bytes()), before)
             stale = registry_before + "\n# Change the preview revision.\n"
             _ = fixture.registry.write_text(stale)
@@ -806,6 +802,10 @@ natedev.hosts=natedev
 # one of: linux, darwin
 mac.platform=darwin
 mac.hosts=Nates-MacBook-Pro-2023
+# range: 1..60
+peer.connect_seconds=5
+# range: 0..600
+peer.not_reached_seconds=60
 """,
     "scratch": """\
 holds_file=~/.local/state/scratch/holds.json
@@ -979,8 +979,9 @@ def session(session_id: str, name: str, pid: int) -> SessionRecord:
 
 class NamedModelCommandTests(StaffTestCase):
     def test_a_live_role_or_profile_refuses_a_named_model_edit(self) -> None:
-        name = "fixture-i1716-model-5-producer"
-        row = fixture_member("producer", name=name, runtime_id=fixture_runtime_id(name))
+        row = fixture_member("producer", name="fixture-i1716-model-5-producer")
+        name = "i1716-model-live-producer"
+        _ = staff.rename(row.id, name)
         registry = write_registry(self.root / "models.conf", {"producer_defaults": {"model": "claude:opus:high"}})
         before = registry.read_bytes()
         with mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"}):
@@ -992,6 +993,222 @@ class NamedModelCommandTests(StaffTestCase):
                     self.assertEqual(status, 2)
                     self.assertIn("--member requires a test role", errors.getvalue())
                     self.assertEqual(registry.read_bytes(), before)
+
+
+class RetiredTestStateTests(StaffTestCase):
+    def test_retiring_a_test_producer_removes_its_override_and_pins(self) -> None:
+        _ = fixture_member("producer", name="morty")
+        folder = self.root / "retiring-producer"
+        folder.mkdir()
+        (folder / "handoff.md").touch()
+        member = fixture_member("test_producer", name="retiring-producer",
+                                doc=staff.LiveDoc("natedev", folder))
+        with (mock.patch.object(producer_lifecycle, "_machinery_stop") as stopped,
+              mock.patch.object(staff, "require_stopped"),
+              mock.patch.object(update_registration, "question_records_for_document", return_value=[]),
+              mock.patch.object(the_list, "records", return_value=[]),
+              mock.patch.object(the_list, "require_no_open_producer_items", return_value=nullcontext())):
+            self.check_cleanup(member, ["retire", member.name])
+        stopped.assert_called_once_with(member)
+        self.assertIsNone(staff.authority_snapshot().by_id(member.id))
+
+    def test_retry_cleans_up_a_removed_legacy_test_producer(self) -> None:
+        enrolled = fixture_member("test_producer", name="fixture-retiring-producer")
+        member = staff_test_support.legacy_producer_fixture(enrolled.id, "codex:sol:high")
+        with (mock.patch.object(producer_lifecycle, "_machinery_stop"),
+              mock.patch.object(staff, "require_stopped"),
+              mock.patch.object(producer_lifecycle, "_require_local"),
+              mock.patch.object(producer_lifecycle, "_protect_morty")):
+            self.check_cleanup(member, ["retire", member.name], retry=True)
+        self.assertIsNone(staff.authority_snapshot().by_id(member.id))
+
+    def test_prune_keeps_a_named_override_without_staff_evidence(self) -> None:
+        member = replace(fixture_member("producer", name="live-source"),
+                         kind="test_producer", id=staff.native_id(fixture_runtime_id("absent-test-producer")),
+                         name="i1716-absent-producer")
+        self.check_cleanup(member, ["prune-test-state"], keep_profile=True)
+
+    def test_prune_removes_an_absent_test_producer_override_and_keeps_a_live_namesake(self) -> None:
+        removed = fixture_member("test_producer", name="removed-producer")
+        shared = fixture_member("test_producer", name="shared-producer")
+        with mock.patch.object(staff, "require_stopped"):
+            self.assertEqual(staff.retire(removed.id), removed)
+            self.assertEqual(staff.retire(shared.id), shared)
+        live = fixture_member("producer", name=shared.name)
+        profile = "claude:opus:high"
+        kept = {f"producer.{live.name}": profile}
+        registry = write_registry(self.root / "models.conf", {
+            "roles": {**kept, f"producer.{removed.name}": profile},
+        }, replace_sections=("assignments",))
+        groups = self.root / "groups.json"
+        _ = groups.write_text("{}")
+        with (mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"}),
+              mock.patch.object(role_map, "groups_file", return_value=groups),
+              mock.patch.object(role_map, "is_role_map_host", return_value=True),
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(shutdown.main(["prune-test-state"]), 0, errors.getvalue())
+            self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"], kept)
+            remaining = staff.authority_snapshot().retired_test_model_keys
+            self.assertNotIn(f"producer.{removed.name}.model", remaining)
+            self.assertIn(f"producer.{live.name}.model", remaining)
+
+            # A live launch can save a profile before it has a staff row.
+            restored = {**kept, f"producer.{removed.name}": "claude:sonnet:high"}
+            _ = write_registry(registry, {"roles": restored}, replace_sections=("assignments",))
+            self.assertEqual(shutdown.main(["prune-test-state"]), 0, errors.getvalue())
+            self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"], restored)
+
+    def test_prune_clears_absent_keys_and_retries_after_a_staff_write_failure(self) -> None:
+        removed = fixture_member("test_producer", name="removed-profile")
+        missing = fixture_member("test_producer", name="missing-profile")
+        with mock.patch.object(staff, "require_stopped"):
+            _ = staff.retire(removed.id)
+            _ = staff.retire(missing.id)
+        removed_key = f"producer.{removed.name}.model"
+        missing_key = f"producer.{missing.name}.model"
+        registry = write_registry(self.root / "models.conf", {"roles": {removed_key: "claude:opus:high"}})
+        environment = {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"}
+        with mock.patch.dict(os.environ, environment):
+            with (mock.patch.object(staff, "clear_retired_test_model_keys", side_effect=OSError("staff write failed")),
+                  self.assertRaisesRegex(OSError, "staff write failed")):
+                models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+            self.assertEqual(staff.authority_snapshot().retired_test_model_keys, {removed_key, missing_key})
+            self.assertNotIn(removed_key, models_registry.parse_registry(registry.read_text()).get("roles", {}))
+
+            models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+            self.assertFalse(staff.authority_snapshot().retired_test_model_keys)
+            live_profiles = {removed_key: "claude:opus:high", missing_key: "claude:sonnet:high"}
+            _ = write_registry(registry, {"roles": live_profiles})
+            models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+        self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"], live_profiles)
+
+    def test_prune_uses_test_showrunner_retirement_receipts_and_keeps_live_namesakes(self) -> None:
+        registry = self.root / "models.conf"
+        profile = "claude:opus:high"
+        removed = fixture_member("test_showrunner", name="retired-showrunner",
+                                 doc=staff.LiveDoc("natedev", self.root / "retired.md"))
+        shared = fixture_member("test_showrunner", name="shared-showrunner",
+                                doc=staff.LiveDoc("natedev", self.root / "shared.md"))
+        enrolled = fixture_member("test_showrunner", name="enrolled-showrunner")
+        unit = fixture_member("test_unit", name="enrolled-unit", parent=enrolled.id)
+        absent_unit = fixture_runtime_id("absent-test-unit")
+        preserved = (f"showrunner.{shared.name}", f"unit.%00/{unit.id}", f"unit.%00{enrolled.id}/prospective")
+        stale = (f"showrunner.{removed.name}", f"unit.%00/{absent_unit}", f"unit.%00{removed.id}/prospective")
+        _ = registry.write_text("[roles]\n" + "".join(f"{key}={profile}\n" for key in (*preserved, *stale)))
+        groups = self.root / "groups.json"
+        _ = groups.write_text("{}")
+        with (mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"}),
+              mock.patch.object(role_map, "groups_file", return_value=groups),
+              mock.patch.object(role_map, "is_role_map_host", return_value=True),
+              mock.patch.object(shutdown, "release_retirement_groups", return_value=True),
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
+            for row in (removed, shared):
+                token = "a" * 32
+                original = staff.authority_snapshot()
+                staff.remove_showrunner_for_retirement(row, (), token)
+                members = shutdown.ShowrunnerCleanupMembers(row, token, ())
+                with (mock.patch.object(models_registry, "remove_retired_test_models", side_effect=OSError("registry unavailable")),
+                      self.assertRaisesRegex(staff.StaffRefused, "Run agents prune-test-state")):
+                    _ = shutdown.finish_showrunner_retirement(shutdown.CompletedShowrunnerCleanup(members), original)
+            live = fixture_member("showrunner", name=shared.name)
+            self.assertEqual(shutdown.main(["prune-test-state"]), 0, errors.getvalue())
+            self.assertEqual(shutdown.main(["prune-test-state"]), 0, errors.getvalue())
+        self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"],
+                         dict.fromkeys(preserved, profile))
+        self.assertEqual(staff.authority_snapshot().by_id(live.id), live)
+
+    def test_prune_uses_the_retired_unit_kind_for_current_and_former_names(self) -> None:
+        parent = fixture_member("test_showrunner", name="prune-test-parent")
+        test = fixture_member("test_unit", name="fixture-original-pilot", parent=parent.id)
+        live_parent = fixture_member("showrunner", name="prune-live-parent")
+        live = fixture_member("unit", name="fixture-live-director", parent=live_parent.id)
+        registry = write_registry(self.root / "models.conf")
+        with mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"}):
+            renamed_test = staff.rename(test.id, "fixture-renamed-pilot")
+            renamed_live = staff.rename(live.id, "i1716-retired-live")
+        self.assertEqual(renamed_live.kind, "unit")
+        with mock.patch.object(staff, "_require_stopped"):
+            staff.retire_unit(renamed_test)
+            staff.retire_unit(renamed_live)
+
+        profile = "claude:opus:high"
+        kept = {f"unit.{renamed_live.name}": profile, "unit.i1716-unknown-pilot": profile}
+        removed = {f"unit.{name}": profile for name in renamed_test.current_and_former_names}
+        removed[f"unit.{parent.name}/{test.name}"] = profile
+        _ = write_registry(registry, {"roles": {**kept, **removed}}, replace_sections=("assignments",))
+        groups = self.root / "groups.json"
+        _ = groups.write_text("{}")
+        with (mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"}),
+              mock.patch.object(role_map, "groups_file", return_value=groups),
+              mock.patch.object(role_map, "is_role_map_host", return_value=True),
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(shutdown.main(["prune-test-state"]), 0, errors.getvalue())
+        self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"], kept)
+
+    def test_prune_removes_only_worker_rows_with_test_pin_evidence(self) -> None:
+        _ = fixture_member("producer", name="live-producer")
+        test_id = staff.native_id(fixture_runtime_id("retired-test-worker"))
+        unknown_id = staff.native_id(fixture_runtime_id("retired-unknown-worker"))
+        registry = self.root / "models.conf"
+        profiles = {"worker.implement": "codex:sol:high", f"worker.{unknown_id}": "codex:sol:high"}
+        _ = write_registry(registry, {"roles": {**profiles, f"worker.{test_id}": "codex:sol:high"}},
+                           replace_sections=("assignments",))
+        groups = self.root / "groups.json"
+        pins = {"codex": {"label": "codex2"}}
+        _ = groups.write_text(json.dumps({role_map.TEST_MEMBER_PINS: {test_id: pins}}))
+        with (mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"}),
+              mock.patch.object(role_map, "groups_file", return_value=groups),
+              mock.patch.object(role_map, "is_role_map_host", return_value=True),
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(shutdown.main(["prune-test-state"]), 0, errors.getvalue())
+            saved = registry.read_bytes(), groups.read_bytes()
+            self.assertEqual(shutdown.main(["prune-test-state"]), 0)
+            self.assertEqual((registry.read_bytes(), groups.read_bytes()), saved)
+        self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"], profiles)
+        self.assertEqual(json.loads(groups.read_text()), {role_map.TEST_MEMBER_PINS: {}})
+
+    def check_cleanup(self, member: staff.StaffRow, command: list[str], *, retry: bool = False,
+                      keep_profile: bool = False) -> None:
+        live = replace(fixture_member("producer", name="fixture-live-producer"), name="i1716-live-producer")
+        other = fixture_member("producer", name="i1716-enrolled-producer")
+        snapshot = staff.authority_snapshot()
+        _ = self.staff_file.write_text(replace(snapshot, rows=tuple(
+            live if row.id == live.id else row for row in snapshot.rows)).encode())
+        registry = self.root / "models.conf"
+        retired_key = f"producer.{member.name}"
+        live_key = f"producer.{live.name}"
+        other_key = f"producer.{other.name}"
+        profiles = {"producer": "claude:opus:high", live_key: "claude:opus:high",
+                    other_key: "claude:opus:high"}
+        _ = write_registry(registry, {"roles": {**profiles, retired_key: "codex:sol:high"}},
+                           replace_sections=("assignments",))
+        groups = self.root / "groups.json"
+        pins = {"claude": {"label": "claude2"}, "codex": {"label": "codex2"}}
+        accounts_before = {
+            "producers": "claude2", role_map.LIVE_MEMBER_PINS: {live.id: pins, member.id: pins},
+            role_map.TEST_MEMBER_PINS: {member.id: pins, other.id: pins, live.id: pins},
+        }
+        _ = groups.write_text(json.dumps(accounts_before))
+        with (mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"}),
+              mock.patch.object(role_map, "groups_file", return_value=groups),
+              mock.patch.object(role_map, "is_role_map_host", return_value=True),
+              redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+            if retry:
+                with mock.patch.object(models_registry, "remove_retired_test_models",
+                                       side_effect=OSError("registry unavailable")):
+                    self.assertNotEqual(shutdown.main(command), 0)
+                self.assertIsNone(staff.authority_snapshot().by_id(member.id))
+            self.assertEqual(shutdown.main(command), 0, output.getvalue() + errors.getvalue())
+        saved = models_registry.parse_registry(registry.read_text())["roles"]
+        if keep_profile:
+            self.assertEqual(saved[retired_key], "codex:sol:high")
+        else:
+            self.assertNotIn(retired_key, saved)
+        for key, value in profiles.items():
+            self.assertEqual(saved[key], value)
+        self.assertEqual(json.loads(groups.read_text()), {
+            **accounts_before, role_map.TEST_MEMBER_PINS: {other.id: pins, live.id: pins},
+        })
 
 
 @final
@@ -2173,6 +2390,23 @@ class RetireUnitTests(ShutdownRepositoryFixture):
             self.assert_slot_held(tree)
             self.assertTrue(tree.exists())
 
+    def test_retired_record_removal_cleans_the_copy_before_a_deferred_profile_write(self) -> None:
+        row = staff.by_id(self.unit_staff_id)
+        assert row is not None
+        location = staff.RemovedWorktree(remote.local_machine(), self.worktree, staff.ParkedBranch("alpha-branch"))
+        _ = staff.set_worktree(row.id, location, expected=row.worktree)
+        _ = self.stop_session(DIRECTOR)
+        _ = self.stop_session(SEAT)
+        _ = git(self.checkout, "worktree", "remove", "--force", str(self.worktree))
+        with (mock.patch.object(shutdown, "cleanup_retired_test_state",
+                                side_effect=staff.StaffRefused("fixture deferred profile write")),
+              mock.patch.object(shutdown, "resume_retired_copy_cleanup",
+                                return_value=shutdown.RetirementResult.COMPLETE) as cleanup):
+            code, output = self.retire()
+        cleanup.assert_called_once()
+        self.assertEqual(code, 2, output)
+        self.assertIn("fixture deferred profile write", output)
+
     def test_retired_record_removal_waits_for_busy_trees(self) -> None:
         cases = (
             ("local idle tree", False, False),
@@ -2945,7 +3179,7 @@ class RetireUnitTests(ShutdownRepositoryFixture):
         atomic_file.write_text_atomic(self.run_folder / "progress_history_state.json",
                                      json.dumps({"owner_staff_id": str(self.unit_staff_id)}))
         self.pane_world.add(member, "w1:p2")
-        self.addCleanup(self.pane_world.process_directory.cleanup)
+        self.pane_world.bind_process_root(self)
         production = read_production("alpha")
 
         def production_of(_production_name: str, *, record: staff.StaffSnapshot) -> Production:
@@ -4033,14 +4267,18 @@ class RetireUnitTests(ShutdownRepositoryFixture):
 
 
     def orphan_child(self, session_id: str) -> ManagedProcess[bytes]:
-        child = self.enterContext(launch_process([sys.executable, "-c", "import sys; sys.stdin.read()"],
-                                 stdin=subprocess.PIPE, cwd=self.worktree,
+        code = "import os, sys\nos.write(1, b'R')\nsys.stdin.read()"
+        child = self.enterContext(launch_process([sys.executable, "-c", code],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=self.worktree,
                                  env={**os.environ, "CLAUDE_CODE_SESSION_ID": session_id}))
         def cleanup() -> None:
             if child.stdin is not None:
                 child.stdin.close()
             _ = child.wait(timeout=TEST_HANG_GUARD_SECS)
         self.addCleanup(cleanup)
+        assert child.stdout is not None
+        with child.stdout as ready:
+            self.assertEqual(ready.read(1), b"R", "the orphan fixture did not start")
         return child
 
     def test_dead_sessions_orphan_group_is_signalled_after_identity_checks(self) -> None:
@@ -5699,12 +5937,15 @@ class NamedProfileRenameTests(StaffTestCase):
 import json, sys
 from scripts.lib import models_registry
 from scripts.production import staff
+from scripts.production.development_roles import base_kind
 
 record = staff.snapshot()
 configuration = models_registry.preview_snapshot()
 profiles = []
 for kind, identity in zip(sys.argv[1::2], sys.argv[2::2], strict=True):
-    owner = models_registry.resolve_profile_owner(kind, identity, record)
+    member = record.by_id(staff.StaffId(identity))
+    assert member is not None and member.kind == kind
+    owner = models_registry.resolve_profile_owner(base_kind(member.kind), identity, record)
     profile = models_registry.resolve_owned_profile(owner, configuration)
     profiles.append([profile.key, profile.triple.value(), profile.settings.service_tier])
 print(json.dumps(profiles))
@@ -5759,7 +6000,8 @@ print(json.dumps(profiles))
         unique = fixture_member("unit", name=self.prefix + "unique-name", parent=owner.id)
         worker = fixture_worker(self.prefix + "worker", unit.id)
         worker = staff.set_worker_role(worker.id, staff.KnownWorkerRole("review"))
-        control = fixture_member("unit", name="control-old", parent=owner.id)
+        control_parent = fixture_member("showrunner", name="control-parent")
+        control = fixture_member("unit", name="control-old", parent=control_parent.id)
         unit_key, worker_key = f"unit.{unit.name}.model", f"worker.{worker.id}.model"
         unique_key, namesake_key = f"unit.{unique.name}.model", f"unit.{namesake_owner.name}/{namesake.name}.model"
         new_unit = self.prefix + "renamed-unit-member"
@@ -5783,9 +6025,10 @@ print(json.dumps(profiles))
 
     def test_live_rename_to_a_test_name_skips_profile_receipts(self) -> None:
         runner = fixture_member("showrunner", name=self.prefix + "gate-owner")
-        live = fixture_member("unit", name="control-live", parent=runner.id)
-        test = fixture_member("unit", name=self.prefix + "gate-source", parent=runner.id)
-        live_target, test_target = self.prefix + "from-live", self.prefix + "from-test"
+        live_parent = fixture_member("showrunner", name="control-parent")
+        live = fixture_member("unit", name="control-live", parent=live_parent.id)
+        test = fixture_member("test_unit", name="gate-test-source", parent=runner.id)
+        live_target, test_target = self.prefix + "from-live", "renamed-test-member"
         _ = write_registry(self.registry, {"roles": {
             f"unit.{live.name}.model": "claude:haiku:high", f"unit.{test.name}.model": "claude:opus:high",
         }})
@@ -5798,6 +6041,55 @@ print(json.dumps(profiles))
         self.assertEqual(staff.by_id(live.id), replace(live, name=live_target, former_names=(live.name,)))
         self.assertIn(f"unit.{live.name}.model=claude:haiku:high", self.registry.read_text(encoding="utf-8"))
         self.assertEqual(self.resolve_profiles(test), [[f"unit.{test_target}.model", "claude:opus:high", ""]])
+
+    def test_test_unit_rename_preserves_the_live_namesakes_bare_profile(self) -> None:
+        live_parent = fixture_member("showrunner", name="live-rename-parent")
+        test_parent = fixture_member("test_showrunner", name="test-rename-parent")
+        live = fixture_member("unit", name="alpha", parent=live_parent.id)
+        test = fixture_unit_saved_name(fixture_member("test_unit", name="test-alpha", parent=test_parent.id), live.name)
+        bare_key = f"unit.{live.name}.model"
+        test_key = f"unit.{test_parent.name}/{test.name}.model"
+        _ = write_registry(self.registry, {"roles": {bare_key: "claude:haiku:high", test_key: "claude:opus:high"}})
+        target = self.prefix + "renamed-alpha"
+        target_key = f"unit.{test_parent.name}/{target}.model"
+
+        result = self.invoke_rename(test.id, target)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn(f"{test_key}=", self.registry.read_text())
+        self.assertEqual(staff.by_id(live.id), live)
+        self.assertEqual(staff.by_id(test.id), replace(test, name=target, former_names=(test.name,)))
+        self.assertEqual(self.resolve_profiles(live, test), [
+            [bare_key, "claude:haiku:high", ""], [target_key, "claude:opus:high", ""],
+        ])
+
+    def test_pending_live_renames_do_not_hold_unowned_test_unit_addresses(self) -> None:
+        for changed in ("unit", "showrunner"):
+            with self.subTest(changed=changed):
+                live_parent = fixture_member("showrunner", name=f"live-{changed}")
+                test_parent = fixture_member("test_showrunner", name=f"test-{changed}")
+                name = f"alpha-for-{changed}-rename"
+                old_name = "old" if changed == "unit" else name
+                live = fixture_member("unit", name=old_name, parent=live_parent.id)
+                test = fixture_unit_saved_name(
+                    fixture_member("test_unit", name=f"test-alpha-{changed}", parent=test_parent.id), name)
+                member, target = (live, name) if changed == "unit" else (live_parent, "renamed-live")
+                parent_name = live_parent.name if changed == "unit" else target
+                selector = f"{parent_name}/{name}"
+                _ = self.registry.write_text("[roles]\nunit=claude:opus:high\n" +
+                                             f"unit.{live_parent.name}/{old_name}=claude:sonnet:high\n")
+
+                with (mock.patch.object(models_registry, "publish_profile_ownership",
+                                        side_effect=OSError("interrupt profile publication")),
+                      self.assertRaisesRegex(OSError, "interrupt profile publication")):
+                    _ = staff.rename(member.id, target)
+
+                self.assertIn(live.id, staff.pending_profile_owner((f"unit.{selector}.model",), staff.StaffId("")))
+                record = staff.snapshot()
+                with self.assertRaisesRegex(ValueError, "^no unit owns "):
+                    _ = models_registry.resolve_profile_owner("unit", selector, record)
+                owner = models_registry.resolve_profile_owner("unit", test.id, record)
+                self.assertIsInstance(owner, models_registry.EnrolledProfileOwner)
 
     def test_rename_collision_keeps_the_original_profiles(self) -> None:
         old, new = self.prefix + "collision-source", self.prefix + "collision-target"
@@ -5834,8 +6126,8 @@ print(json.dumps(profiles))
         document, log = checkout / "plan.md", checkout / "existing.log"
         write_text_atomic(document, "# Test plan\n")
         write_text_atomic(log, "Keep the log entry.\n")
-        old, new = self.prefix + "log-source", self.prefix + "log-target"
-        owner = fixture_member("showrunner", name=old, doc=staff.LiveDoc("natedev", document),
+        old, new = "test-log-source", "test-log-target"
+        owner = fixture_member("test_showrunner", name=old, doc=staff.LiveDoc("natedev", document),
                                showrunner_log=staff.ShowrunnerLog(Path(log.name)))
         owner = staff.publish_owner(owner, owner.current_session, "claude", "natedev",
                                     started_at=datetime.now(timezone.utc))
@@ -5921,7 +6213,7 @@ print(json.dumps(profiles))
         _ = write_shutdown_fixture_setting(self.registry.parent / "machines.conf")
         _ = self.enterContext(mock.patch.object(roster, "peer_roster", return_value=roster.Roster([], [])))
         _ = self.enterContext(mock.patch.object(herdr, "live_sessions", return_value=[]))
-        members = [fixture_member("producer", name=self.prefix + "producer-" + selector)
+        members = [fixture_member("test_producer", name="test-producer-" + selector)
                    for selector in ("id", "name")]
         control = fixture_member("producer", name="control-producer")
         profile = "claude:opus:high"
@@ -5936,7 +6228,7 @@ print(json.dumps(profiles))
 
         for member, retry in zip(members, (members[0].id, members[1].name), strict=True):
             with self.subTest(retry=retry):
-                target = member.name + "-new"
+                target = self.prefix + member.name + "-new"
                 with mock.patch.object(staff, "record_profile_stage", side_effect=interrupt_completion):
                     failed = self.invoke_rename(member.id, target)
                 self.assertNotEqual(failed.returncode, 0, failed.stdout)

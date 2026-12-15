@@ -6,6 +6,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from enum import StrEnum
+from functools import cache
 import html
 import json
 from math import ceil
@@ -16,22 +17,26 @@ from statistics import median
 import subprocess
 import sys
 import time
-from typing import Literal, TypedDict, cast
+from typing import TYPE_CHECKING, Literal, TypedDict, cast
 
-from scripts.accounts import account_faults, accounts, login_sittings, moves, next_moves, refusals, role_activity, session_state
+from scripts.accounts import account_faults, accounts, login_sittings, moves, next_moves, refusals, role_activity, role_map, session_state
+from scripts.accounts.accounts import InvalidQuotaThresholds as InvalidQuotaThresholds
 from scripts.hooks import context_usage
-from scripts.lib import atomic_file, autocompact, conf, file_lock, live_settings, models_registry, registry_rows, waiting_rows
+from scripts.lib import atomic_file, autocompact, conf, file_lock, models_registry, registry_rows
 from scripts.production import development_roles, staff
-from scripts.review_links import change_page, console_theme, console_tune, page_frame, page_version, review_link, setting_controls
-from scripts.review_links.console_tune import Refused as Refused, Saved as Saved, SaveFailed as SaveFailed
+from scripts.review_links import console_theme, page_frame, page_version, review_link, setting_controls
+from scripts.review_links.console_paths import CONSOLE_FOLDER
 from scripts.review_links.quota_badge import QuotaLevel as QuotaLevel, quota_icon as quota_icon
 from scripts.whoami import agent_accounts, github_unlock, mac_fallback_token, quota_alert, run_out, token_expiry
-from scripts.whoami.note_file import InvalidAccountLabel, NoResetKnown
+from scripts.whoami.note_file import InvalidAccountLabel, NoResetKnown, NumberedAccountLabel, parse_account_label
 # The alias keeps the module apart from this page's quota_state() path function.
 from scripts.whoami import quota_state as worker_quota_state
 
+if TYPE_CHECKING:
+    from scripts.review_links.console_tune import Refused as Refused, Saved as Saved, SaveFailed as SaveFailed
+
 PAGE_NAME = "accounts.html"
-PAGE_PATH = f"/{change_page.CONSOLE_FOLDER}/{PAGE_NAME}"
+PAGE_PATH = f"/{CONSOLE_FOLDER}/{PAGE_NAME}"
 # The child process keeps the status read's stderr capture away from the server's request log.
 MOVES_DIALOG = "accounts-moves-dialog"
 FAULTS_DIALOG = "accounts-faults-dialog"
@@ -51,9 +56,32 @@ class MoveInProgress:
     """An active move blocks a new Move now request."""
 
 
-@dataclass(frozen=True)
-class MoveCapacityRefused(Refused):
-    """The target has an empty quota window for this role."""
+if TYPE_CHECKING:
+    @dataclass(frozen=True)
+    class MoveCapacityRefused(Refused):
+        """The target has an empty quota window for this role."""
+
+
+@cache
+def _move_capacity_refused_type() -> type[MoveCapacityRefused]:
+    from scripts.review_links.console_tune import Refused
+
+    @dataclass(frozen=True)
+    class CapacityRefused(Refused):
+        """The target has an empty quota window for this role."""
+
+    return cast("type[MoveCapacityRefused]", CapacityRefused)
+
+
+def __getattr__(name: str) -> object:
+    """Load action results on first use."""
+    if name == "MoveCapacityRefused":
+        return _move_capacity_refused_type()
+    if name in {"Refused", "Saved", "SaveFailed"}:
+        from scripts.review_links import console_tune
+
+        return cast(object, getattr(console_tune, name))
+    raise AttributeError(name)
 
 
 QUOTA_CLEAR_FILE = ".accounts-quota-cleared.json"
@@ -105,25 +133,19 @@ class NavQuota(TypedDict):
     name: str
 
 
-class InvalidQuotaThresholds(ValueError):
-    """The warning threshold must exceed the urgent threshold."""
-
-
 class UnreadableQuotaState(ValueError):
     """The clear records could not be read or parsed."""
 
 
-def quota_alert_settings() -> QuotaAlertSettings:
-    settings = conf.read("review_links")
-    warning = settings.whole("accounts_quota_warning_percent")
-    urgent = settings.whole("accounts_quota_urgent_percent")
-    if warning <= urgent:
-        raise InvalidQuotaThresholds("accounts_quota_warning_percent must be greater than accounts_quota_urgent_percent.")
-    return QuotaAlertSettings(warning, urgent, settings.whole("accounts_quota_same_window_seconds"))
+def quota_alert_settings(settings: conf.ConfigRead | None = None) -> QuotaAlertSettings:
+    if settings is None:
+        settings = conf.read("review_links")
+    thresholds = accounts.quota_thresholds(settings)
+    return QuotaAlertSettings(thresholds.warning, thresholds.urgent, settings.whole("accounts_quota_same_window_seconds"))
 
 
 def quota_state(root: Path) -> Path:
-    return root / change_page.CONSOLE_FOLDER / QUOTA_CLEAR_FILE
+    return root / CONSOLE_FOLDER / QUOTA_CLEAR_FILE
 
 
 def account_label(label: str) -> bool:
@@ -177,7 +199,8 @@ def active_quotas(quotas: Mapping[str, accounts.WeeklyQuota], settings: QuotaAle
 def nav_quota(root: Path) -> NavQuota:
     cleared = cleared_quotas(quota_state(root))
     settings = quota_alert_settings()
-    alerts = active_quotas(accounts.stored_weekly_quotas(datetime.now(timezone.utc)), settings, cleared)
+    alerts = active_quotas(accounts.stored_weekly_quotas(datetime.now(timezone.utc), source=accounts.AccountsPageUsage()),
+                           settings, cleared)
     if not alerts:
         return {"level": QuotaLevel.NONE, "name": ""}
     alert = min(alerts.values(), key=lambda alert: (alert.level is not QuotaLevel.URGENT, alert.left))
@@ -186,6 +209,8 @@ def nav_quota(root: Path) -> NavQuota:
 
 def clear_quota(root: Path, label: str, level: str, reset: str) -> Saved | Refused | SaveFailed:
     """Clear the alert if the request names the current level and window."""
+    from scripts.review_links.console_tune import Refused, SaveFailed, Saved
+
     if not account_label(label) or level not in (QuotaLevel.WARNING, QuotaLevel.URGENT):
         return Refused("Use an account label and a warning or urgent level.")
     path = quota_state(root)
@@ -222,6 +247,10 @@ def _quota_button(label: str, alert: QuotaAlert) -> str:
 
 def save_color(key: str, value: str) -> Saved | Refused | SaveFailed:
     """Validate the color and publish it through this checkout's tune."""
+    from scripts.review_links.console_tune import Refused, SaveFailed
+
+    from scripts.lib import waiting_rows
+
     try:
         if host := waiting_rows.model_color_host(key):
             return Refused(f".{host} is a host override, not a model color.")
@@ -233,6 +262,8 @@ def save_color(key: str, value: str) -> Saved | Refused | SaveFailed:
         return Refused("The page has no configured color for that key.")
     if not waiting_rows.model_color_value(value):
         return Refused("Use a color in #rrggbb format.")
+    from scripts.review_links import console_tune
+
     return console_tune.publish_setting("statusline", key, value,
         why="The user chose this color with the Accounts page color chooser.",
         user_words=f"{key} set to {value} with Save on the console Accounts page")
@@ -240,6 +271,10 @@ def save_color(key: str, value: str) -> Saved | Refused | SaveFailed:
 
 def save_credit_use(label: str, on: str) -> Saved | Refused | SaveFailed | CreditUseSaveFailed:
     """Save credit use for one account on the page."""
+    from scripts.review_links.console_tune import Refused, SaveFailed, Saved
+
+    from scripts.lib import live_settings
+
     if on not in ("on", "off"):
         return Refused("Use on or off for credit use.")
     account = live_settings.credit_use_account(label)
@@ -253,6 +288,8 @@ def save_credit_use(label: str, on: str) -> Saved | Refused | SaveFailed | Credi
             return Refused("The page has no account with that label.")
     except (OSError, ValueError) as error:
         return SaveFailed(" ".join(str(error).split()))
+    from scripts.review_links import console_tune
+
     result = console_tune.publish_credit_use(label, on,
         why="The user switched credit use on the console Accounts page.",
         user_words=f"{label} credit use {on} with the switch on the console Accounts page")
@@ -266,6 +303,8 @@ def save_credit_use(label: str, on: str) -> Saved | Refused | SaveFailed | Credi
 
 
 def save_next_move_settings(group: str, target: str, percent: str, measure: str) -> Saved | Refused | SaveFailed:
+    from scripts.review_links.console_tune import Refused, SaveFailed, Saved
+
     try:
         value = float(percent)
         next_moves.check_next_move_percent(value)
@@ -292,6 +331,8 @@ def save_next_move_settings(group: str, target: str, percent: str, measure: str)
 
 def save_reset_move(group: str, target: str, reset: str, now: datetime | None = None) -> Saved | Refused | SaveFailed:
     """Set the group's first entry to move when the target's weekly quota resets."""
+    from scripts.review_links.console_tune import Refused, SaveFailed, Saved
+
     try:
         at = next_moves.TargetReset(datetime.fromisoformat(reset))
     except (ValueError, next_moves.NextMoveError):
@@ -313,6 +354,8 @@ def save_reset_move(group: str, target: str, reset: str, now: datetime | None = 
 
 def move_group_now(group: str, target: str) -> Saved | Refused | SaveFailed | MoveInProgress:
     """Start the accounts hand move outside the request."""
+    from scripts.review_links.console_tune import Refused, SaveFailed, Saved
+
     from scripts.agents import stop_resume
 
     move_group = moves.claude_move_group(group)
@@ -331,7 +374,7 @@ def move_group_now(group: str, target: str) -> Saved | Refused | SaveFailed | Mo
             return MoveInProgress()
         if (move_group is not None and directory is not None
                 and (refusal := accounts.stored_hand_move_capacity_refusal(move_group, target, directory))):
-            return MoveCapacityRefused(refusal.reason)
+            return _move_capacity_refused_type()(refusal.reason)
         _ = next_moves.read_next_moves()
         program = Path(quota_alert.__file__) if group == "workers" else Path(accounts.__file__)
         _ = stop_resume.detach(["console-group-move", group, target], "move",
@@ -348,6 +391,8 @@ def move_group_now(group: str, target: str) -> Saved | Refused | SaveFailed | Mo
 
 def clear_next_move(group: str) -> Saved | Refused | SaveFailed:
     """Remove the group's first entry and retain later entries."""
+    from scripts.review_links.console_tune import Refused, SaveFailed, Saved
+
     if group not in ("units", "showrunners", "producers", "workers"):
         return Refused("Choose units, showrunners, producers, or workers.")
     try:
@@ -361,6 +406,8 @@ def clear_next_move(group: str) -> Saved | Refused | SaveFailed:
 
 def clear_moves(batch: str) -> Saved | Refused | SaveFailed:
     """Handle a Moves card action through its same-origin POST form."""
+    from scripts.review_links.console_tune import Refused, SaveFailed, Saved
+
     action, separator, identity = batch.partition("/")
     if separator and action == "stop":
         group = moves.claude_move_group(identity)
@@ -380,6 +427,8 @@ def clear_moves(batch: str) -> Saved | Refused | SaveFailed:
 
 def stop_move(group: accounts.ClaudeGroup) -> Saved | Refused | SaveFailed:
     """Stop the group shown on the progress row."""
+    from scripts.review_links.console_tune import Refused, SaveFailed, Saved
+
     try:
         _ = accounts.stop_group_move(group)
     except (FileNotFoundError, ValueError, accounts.AccountsError) as error:
@@ -391,6 +440,8 @@ def stop_move(group: accounts.ClaudeGroup) -> Saved | Refused | SaveFailed:
 
 def move_back(batch_id: str) -> Saved | Refused | SaveFailed:
     """Start a normal move of the members that moved in this batch."""
+    from scripts.review_links.console_tune import Refused, SaveFailed, Saved
+
     from scripts.agents import stop_resume
 
     try:
@@ -421,6 +472,8 @@ class AccountsRender:
 
 def page_url() -> str:
     """Return the fixed Accounts page path for config/console.conf."""
+    from scripts.review_links import change_page
+
     _ = change_page.console_folder(review_link.review_root().resolve())
     return PAGE_PATH
 
@@ -514,8 +567,10 @@ def _next_sort_value(move: NextMove) -> str | None:
     return None if move == "unselected" else move
 
 
-def _legacy_workers_target() -> str:
+def _legacy_workers_target(reading: accounts.StatusReading) -> str:
     """Resolve the default Claude account for the saved workers choice."""
+    if reading.legacy_workers_target is not None:
+        return reading.legacy_workers_target
     try:
         selected = accounts.account_for_unscoped_launch(os.environ, prepare=False)
     except accounts.AccountsError:
@@ -618,6 +673,8 @@ class ContextWindowSaved:
 
 
 def save_context(role: str, tokens: str) -> ContextWindowSaved | Refused | SaveFailed:
+    from scripts.review_links.console_tune import Refused, SaveFailed
+
     if role not in models_registry.COMPACT_ROLES:
         return Refused("Choose a role for max context.")
     try:
@@ -694,8 +751,11 @@ def _forecast_dash(reason: str) -> str:
 
 
 def _shown_lines(lines: list[accounts.BoardRow]) -> list[accounts.BoardRow]:
-    """The role lines of one account; an account with no role but spare keeps its first line."""
-    return [line for line in lines if line["cells"]["roles"][0]["text"] != "spare"] or lines[:1]
+    """Keep the spare line when the account has no live role."""
+    roles = [line["cells"]["roles"][0]["text"] for line in lines]
+    if all(role == "spare" or role in development_roles.TEST_KINDS for role in roles):
+        return lines
+    return [line for line, role in zip(lines, roles, strict=True) if role != "spare"]
 
 
 def _shown_moves(reading: accounts.StatusReading, rows_by_account: dict[str, list[accounts.BoardRow]],
@@ -952,13 +1012,18 @@ def _shown_fable_left(row: accounts.StatusRow, measured_left: float, inputs: acc
     return round(estimated, 1)
 
 
-def _left_spans(spans: list[accounts.BoardSpan], weekly_left: float | None, positive_balance: bool) -> list[accounts.BoardSpan]:
-    """Show the weekly percent left with one decimal place."""
-    if weekly_left is None:
-        return spans
-    text = f"{weekly_left:.1f}%"
-    first: accounts.BoardSpan = {**spans[0], "text": "<0.1%" if positive_balance and text == "0.0%" else text}
-    return [first, *spans[1:]]
+def _quota_percent_span(text: str, left: float, tone: accounts.BoardTone,
+                        thresholds: accounts.QuotaThresholds | conf.UnavailableValue,
+                        *, dim_title: str = "") -> str:
+    css = f"{tone} fable-dim" if dim_title else tone
+    title = f' title="{dim_title}"' if dim_title else ""
+    style = ""
+    if tone == "success":
+        style = ' style="color:var(--quota-green)"'
+    elif tone == "warning" and isinstance(thresholds, accounts.QuotaThresholds) and left > thresholds.warning:
+        green = 100 * (left - thresholds.warning) / (thresholds.green_at - thresholds.warning)
+        style = f' style="color:color-mix(in srgb,var(--quota-green) {green:.8g}%,var(--warning))"'
+    return f'<span class="{css}"{title}{style}>{html.escape(text)}</span>'
 
 
 FABLE_DIM_LEFT_KEY = "accounts_fable_dim_left_percent"
@@ -968,13 +1033,15 @@ FABLE_DIM_TITLE = "Dimmed: this account has {limit}% or less left."
 def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, list[accounts.BoardRow]],
                     labels: dict[str, accounts.BoardSpan], alerts: Mapping[str, QuotaAlert],
                     colors: Mapping[str, str],
-                    role_arrivals: Sequence[run_out.RoleArrival], *, pilot_groups: Sequence[str] = (),
-                    pilot_enabled: bool = False) -> str:
-    settings = conf.read("accounts")
-    fable_dim_left = conf.read("review_links").whole(FABLE_DIM_LEFT_KEY)
+                    role_arrivals: Sequence[run_out.RoleArrival], *, thresholds: accounts.QuotaThresholds | conf.UnavailableValue,
+                    pilot_groups: Sequence[str] = (), pilot_enabled: bool = False, account_settings: conf.ConfigRead,
+                    page_settings: conf.ConfigRead) -> str:
+    settings = account_settings
+    fable_dim_left = page_settings.whole(FABLE_DIM_LEFT_KEY)
     now = reading.checked_at
     rate_inputs = accounts.read_account_usage_rate_inputs(reading.rows, now, account_config=settings,
-                                                         role_arrivals=role_arrivals)
+                                                         role_arrivals=role_arrivals,
+                                                         history_source=accounts.RateHistorySource.PAGE)
     rows: list[str] = []
     values: list[SortValues] = []
     labels_in_row_order: list[str] = []
@@ -997,18 +1064,18 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
     for label, lines in rows_by_account.items():
         row, cells = facts[label], lines[0]["cells"]
         dot = "Current reading" if cells["dot"][0]["tone"] == "success" else "Reading unavailable or stale"
-        left_tone = cells["left"][0]["tone"]
+        measured_left_tone = cells["left"][0]["tone"]
         fable = row.fable_left_percent if row.tool == "claude" and isinstance(row.fable_left_percent, (int, float)) else None
         shown_fable = _shown_fable_left(row, fable, rate_inputs) if fable is not None else None
         fable_left = f"{shown_fable}%" if shown_fable is not None else "—"
         if shown_fable == 0 and fable is not None and fable > 0:
             fable_left = "<0.1%"
         fable_text = "" if row.tool == "codex" else DASH
-        if fable is not None:
-            fable_tone = "success" if fable > 0 else "error" if fable == 0 else "default"
+        fable_tone = accounts.weekly_left_tone(shown_fable, thresholds) if shown_fable is not None else "default"
+        if shown_fable is not None:
             dim = (isinstance(row.weekly_left_percent, (int, float)) and row.weekly_left_percent <= fable_dim_left)
-            fable_text = (f'<span class="{fable_tone} fable-dim" title="{FABLE_DIM_TITLE.format(limit=fable_dim_left)}">'
-                          if dim else f'<span class="{fable_tone}">') + f'{html.escape(fable_left)}</span>'
+            fable_text = _quota_percent_span(fable_left, shown_fable, fable_tone, thresholds,
+                                            dim_title=FABLE_DIM_TITLE.format(limit=fable_dim_left) if dim else "")
         reset_count = row.limit_reset_count if isinstance(row.limit_reset_count, int) else None
         reset_count_text = DASH if reset_count is None else str(reset_count)
         fable_count = row.fable_reset_count if row.tool == "claude" and isinstance(row.fable_reset_count, int) else None
@@ -1043,11 +1110,19 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             forecast, rate, empty_title = run_out.NoUsageRate(), None, ""
             if isinstance(empty, run_out.RunOutAt):
                 empty = run_out.weekly_run_out(forecast, reset, current, now)
-        empty_text = _empty_cell(empty, reading.zone, now, tone=left_tone, title=empty_title)
+        empty_text = _empty_cell(empty, reading.zone, now, tone=measured_left_tone, title=empty_title)
         rate_text = f"{rate:.1f}{rate_unit}" if rate is not None else _forecast_dash("No usage rate is available.")
-        weekly_positive = isinstance(row.weekly_left_percent, (int, float)) and row.weekly_left_percent > 0
-        left_spans = _left_spans(cells["left"], weekly_left, weekly_positive)
-        left = _spans(left_spans)
+        if weekly_left is None:
+            weekly_text = "".join(span["text"] for span in cells["left"])
+            left = _spans(cells["left"])
+            left_tone = measured_left_tone
+        else:
+            weekly_text = f"{weekly_left:.1f}%"
+            if weekly_text == "0.0%" and isinstance(row.weekly_left_percent, (int, float)) and row.weekly_left_percent > 0:
+                weekly_text = "<0.1%"
+            shown_weekly = round(weekly_left, 1)
+            left_tone = accounts.weekly_left_tone(shown_weekly, thresholds)
+            left = _quota_percent_span(weekly_text, shown_weekly, left_tone, thresholds)
         if alert := alerts.get(label):
             left = _quota_button(label, alert) + left
         rate_title = _usage_rate_title(forecast, reading.zone)
@@ -1089,15 +1164,14 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             }
             if denied:
                 move_refusals[label] = denied
-        color = accounts.account_color(labels[label].get("color", ""))
-        weekly_reset = row.resets_at if isinstance(row.resets_at, datetime) and row.resets_at > now else None
         workers_target = workers_picker and accounts.has_move_target(label, row.tool)
         scheduled_target = pilot_enabled and (workers_target or accounts.has_move_target(label, row.tool))
         if row.tool == "claude" or workers_target or scheduled_target:
-            target: MoveTarget = (label, "".join(span["text"] for span in left_spans),
+            color = accounts.account_color(labels[label].get("color", ""))
+            weekly_reset = row.resets_at if isinstance(row.resets_at, datetime) and row.resets_at > now else None
+            target: MoveTarget = (label, weekly_text,
                                   color.css if isinstance(color, accounts.AccountColor) else "", left_tone,
-                                  fable_left if row.tool == "claude" else "",
-                                  accounts.weekly_left_tone(fable) if fable is not None else "default",
+                                  fable_left if row.tool == "claude" else "", fable_tone,
                                   weekly_reset.isoformat() if weekly_reset else "",
                                   _reset_text(weekly_reset, reading.zone) if weekly_reset else "")
             if row.tool == "claude":
@@ -1107,15 +1181,20 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             if scheduled_target:
                 scheduled_targets.append(target)
         name = _account_name(row, cells["label"])
+        fable_cell = _cell(fable_text, "right fable-positive" if fable is not None and fable > 0 else "right")
         account_start = (
             _cell(f'<span title="{dot}" aria-label="{dot}">{_spans(cells["dot"])}</span>')
             + f'<td class="left" data-account-name>{name}</td>'
-            + _cell(_swatch(cells["label"])) + _cell(left, "right") + _cell(fable_text, "right")
+            + _cell(_swatch(cells["label"])) + _cell(left, "right") + fable_cell
             + _cell(rate_text, "right", title=rate_title) + _cell(empty_text, "right")
         )
+        try:
+            account = parse_account_label(label)
+        except ValueError:
+            account = InvalidAccountLabel(label)
         enabled = (setting_controls.switch(f"Credit use for {label}", on=credit_use,
                     binding=setting_controls.SwitchData(setting_controls.SwitchHook.CREDIT_ACCOUNT, label))
-                   if live_settings.is_credit_account_label(label, row.tool)
+                   if isinstance(account, NumberedAccountLabel) and account.tool == row.tool and account.label == label
                    else _spans(cells["enabled"]))
         reset_span_attributes = reset_attributes.get(label, ' class="weekly-reset-unknown"')
         reset_text = f'<span{reset_span_attributes}>{_spans(cells["resets"])}</span>'
@@ -1156,7 +1235,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
                 measure = entry.measure if isinstance(entry, next_moves.ClaudeGroupMove) else next_moves.QuotaMeasure.ALL_MODELS
                 next_settings[group] = [next_moves.format_next_move_percent(entry.at_percent), measure.value, "", ""]
                 if isinstance(entry, next_moves.WorkersMove) and next_moves.target_label(entry) == "claude":
-                    next_settings[group].append(_legacy_workers_target())
+                    next_settings[group].append(_legacy_workers_target(reading))
     settings_json = html.escape(json.dumps(next_settings), quote=True)
     pilot_next = f' data-pilot-next-groups="{html.escape(" ".join(pilot_groups), quote=True)}"' if pilot_groups else ""
     descending = ("credits", "enabled")
@@ -1419,7 +1498,14 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
         move = (_line_next_move(selected_assignment[1], facts[selected_assignment[0]], reading.first_next_moves)
                 if selected_assignment else "unselected")
         next_text = DASH if move == "unselected" else _next_text(move, labels, reading.zone)
-        if selected_assignment is None:
+        if role in development_roles.TEST_KINDS:
+            families = {facts[label].tool for label, _ in assignments}
+            routed = sorted(label for family in ("claude", "codex")
+                            if family in families and (label := role_map.reserved_test_label(reading.test_routes, family)))
+            name = (", ".join(_spans([accounts.account_label_span(label, colors)]) for label in routed)
+                    or '<span class="inactive">no account</span>')
+            account_value = ", ".join(routed).casefold() or None
+        elif selected_assignment is None:
             name = '<span class="inactive">no account</span>'
             account_value = None
         else:
@@ -1506,21 +1592,21 @@ def _move_form_document_jobs(reading: accounts.StatusReading, record: staff.Staf
     jobs = observed.document_workers.copy()
     for row in reading.rows:
         folder = Path(row.folder).expanduser()
+        observed_workers = observed.counts.get((folder, "workers"), {})
         worker_states: dict[str, session_state.SessionState] = {
-            identity: state for identity, state in observed.counts.get((folder, "workers"), {}).items()
-            if identity in jobs or development_roles.is_test_role(names.get((folder, identity), ""))
+            identity: state for identity, state in observed_workers.items() if identity in jobs
         }
+        test_states = observed.counts.get((folder, "test_worker"), {}).copy()
         live_states: dict[str, session_state.SessionState] = {
             session["session"]: session["state"] for session in row.sessions
         }
-        for identity, state in (observed.counts.get((folder, "workers"), {}) | live_states).items():
+        for identity, state in (observed_workers | test_states | live_states).items():
             member = record.by_current_session(identity)
-            if member is None or member.kind != "worker":
+            if member is None or member.kind not in ("worker", "test_worker"):
                 continue
-            test_worker = development_roles.is_test_role(member.name)
+            test_worker = member.kind == "test_worker"
             if not test_worker and identity not in live_states:
                 continue
-            worker_states[identity] = state
             names[folder, identity] = member.name
             if not test_worker:
                 _ = models.pop((folder, identity), None)
@@ -1532,7 +1618,15 @@ def _move_form_document_jobs(reading: accounts.StatusReading, record: staff.Staf
                 role = member.role.value.removeprefix("astra-")
                 if role == "designer" or role == "reviewer":
                     jobs[identity] = accounts.DocumentJobSession(role, member.name)
+            if test_worker:
+                test_states[identity] = state
+                _ = worker_states.pop(identity, None)
+            else:
+                worker_states[identity] = state
+                _ = test_states.pop(identity, None)
         counts[folder, "workers"] = worker_states
+        if test_states or (folder, "test_worker") in counts:
+            counts[folder, "test_worker"] = test_states
     return replace(observed, counts=counts, models=models, model_session_names=names, document_workers=jobs)
 
 
@@ -1549,11 +1643,14 @@ def _document_role_row(row: accounts.StatusRow, observed: accounts.LocalRoleSess
               for index in range(len(roles))]
     folder = Path(row.folder).expanduser()
     ordinary = observed.counts.get((folder, "workers"), {}).copy()
-    separated: dict[str, dict[str, session_state.SessionState]] = {}
+    separate_roles = (*DOCUMENT_ROLES, *development_roles.TEST_KINDS)
+    separated = {role: observed.counts[folder, role].copy() for role in separate_roles
+                 if (folder, role) in observed.counts}
     for identity, job in observed.document_workers.items():
         if identity in ordinary:
             separated.setdefault(job.role, {})[identity] = ordinary.pop(identity)
-    if separated and "workers" in roles:
+    if "workers" in roles and (any(role in separated for role in DOCUMENT_ROLES)
+                               or (folder, "workers") in observed.counts and "test_worker" in separated):
         separated["workers"] = ordinary
     for role in DOCUMENT_ROLES:
         legacy = f"astra-{role}"
@@ -1565,7 +1662,7 @@ def _document_role_row(row: accounts.StatusRow, observed: accounts.LocalRoleSess
         if role in separated:
             separated[role] = (observed.counts.get((folder, legacy), {})
                                | observed.counts.get((folder, role), {}) | separated[role])
-    for role in (*DOCUMENT_ROLES, "workers"):
+    for role in (*separate_roles, "workers"):
         if role not in separated:
             continue
         members = separated[role]
@@ -1600,8 +1697,18 @@ def _document_role_row(row: accounts.StatusRow, observed: accounts.LocalRoleSess
 
 def _board(reading: accounts.StatusReading, alerts: Mapping[str, QuotaAlert] | None,
            role_arrivals: Sequence[run_out.RoleArrival], context: RoleContextWindows | RoleCountsOnly, *,
-           pilot_groups: Sequence[str] = (), pilot_enabled: bool = False) -> str:
-    lines = accounts.status_board(reading, include_empty_total=True)["rows"]
+           pilot_groups: Sequence[str] = (), pilot_enabled: bool = False,
+           account_settings: conf.ConfigRead | None = None, page_settings: conf.ConfigRead | None = None,
+           colors: dict[str, str] | None = None) -> str:
+    if account_settings is None:
+        account_settings = conf.read("accounts")
+    if page_settings is None:
+        page_settings = conf.read("review_links")
+    if colors is None:
+        colors = accounts.role_colors()
+    thresholds = accounts.quota_tone_thresholds(page_settings)
+    lines = accounts.status_board(reading, account_config=account_settings, include_empty_total=True, colors=colors,
+                                  thresholds=thresholds)["rows"]
     rows_by_account: dict[str, list[accounts.BoardRow]] = {}
     labels: dict[str, accounts.BoardSpan] = {}
     groups: dict[str, list[tuple[str, accounts.BoardRow]]] = {}
@@ -1616,10 +1723,10 @@ def _board(reading: accounts.StatusReading, alerts: Mapping[str, QuotaAlert] | N
         if role and role != "spare":
             groups.setdefault(role, []).append((label, line))
     selected = {row.label: row.selected_roles for row in reading.rows}
-    colors = accounts.role_colors()
     samples = role_activity.read(reading.checked_at)
     return (_accounts_table(reading, rows_by_account, labels, alerts or {}, colors, role_arrivals,
-                            pilot_groups=pilot_groups, pilot_enabled=pilot_enabled)
+                            thresholds=thresholds, pilot_groups=pilot_groups, pilot_enabled=pilot_enabled,
+                            account_settings=account_settings, page_settings=page_settings)
             + _roles_table(reading, groups, labels, selected, lines[-1], colors, samples, context))
 
 
@@ -1633,8 +1740,9 @@ def _model_cell(row: accounts.ModelsBoardRow, column: accounts.BoardColumn) -> s
     return f'<td class="{column["align"]}"{attributes}>{_spans(spans)}</td>'
 
 
-def models_board(reading: accounts.StatusReading) -> str:
-    colors = accounts.role_colors()
+def models_board(reading: accounts.StatusReading, *, colors: dict[str, str] | None = None) -> str:
+    if colors is None:
+        colors = accounts.role_colors()
     table = accounts.models_board(reading, colors)
     jobs = tuple(role for role in DOCUMENT_ROLES if any(role in row.roles for row in reading.rows))
     columns = (*accounts.MODEL_COLUMNS[:-1],
@@ -2190,47 +2298,44 @@ def moves_dialog(history: Sequence[moves.MoveProgress], zone: tzinfo,
     return page_frame.console_dialog(MOVES_DIALOG, "accounts-moves-title", "Moves", body)
 
 
-def _login_read_seconds(settings: conf.ConfigRead) -> float:
-    peer_seconds = settings.whole("login_peer_read_timeout_seconds")
-    local_seconds = conf.read("review_links").number("accounts_page_seconds")
-    return peer_seconds + local_seconds
-
-
-def logins_board(reading: accounts.StatusReading) -> str:
+def logins_board(reading: accounts.StatusReading, *, settings: conf.ConfigRead | None = None,
+                 page_settings: conf.ConfigRead | None = None, colors: dict[str, str] | None = None) -> str:
     heading = '<section class="card lg-card"><h2>Logins</h2>'
     try:
-        settings = conf.read("accounts")
+        if settings is None:
+            settings = conf.read("accounts")
         requests = login_sittings.login_requests(reading, settings)
         if not requests.current:
             return ""
         thresholds = login_sittings.LoginCardThresholds.read(settings)
-        if requests.can_read_now:
-            timeout_ms = ceil(_login_read_seconds(settings) * 1000)
-            heading = ('<section class="card lg-card"><div class="lg-heading"><h2>Logins</h2>'
-                       f'<button type="button" data-read-logins data-login-read-timeout-ms="{timeout_ms}">'
-                       'Read now</button></div>'
-                       '<p class="lg-next error" data-login-read-error role="status" hidden></p>')
+        if page_settings is None:
+            page_settings = conf.read("review_links")
+        timeout_ms = ceil(page_settings.number("accounts_page_seconds") * 1000)
+        heading = ('<section class="card lg-card"><div class="lg-heading"><h2>Logins</h2>'
+                   f'<button type="button" data-read-logins data-login-read-timeout-ms="{timeout_ms}">'
+                   'Read now</button></div>'
+                   '<p class="lg-next error" data-login-read-error role="status" hidden></p>')
     except (OSError, ValueError):
         return heading + '<p class="lg-next next-muted">Login requests unavailable.</p></section>'
-    colors = accounts.role_colors()
+    if colors is None:
+        colors = accounts.role_colors()
     rows: list[str] = []
     for end in requests.current:
         account = _spans([accounts.account_label_span(end.account, colors)])
-        machine = html.escape(end.machine)
         at = end.at.astimezone(reading.zone)
         remaining = end.at - reading.checked_at
         tone = "error" if remaining < thresholds.error else "warning" if remaining < thresholds.warning else "default"
         when = f'<time datetime="{end.at.isoformat()}"><span class="{tone}">{at:%a %m-%d %H:%M %Z}</span></time>'
-        action = f"/login in a {html.escape(end.account)} session on {machine}"
-        rows.append("<tr>" + _cell(account) + _cell(machine) + _cell(when) + _cell(action) + "</tr>")
+        action = f"/login in a {html.escape(end.account)} session"
+        rows.append("<tr>" + _cell(account) + _cell(when) + _cell(action) + "</tr>")
     upcoming = ""
     if isinstance(requests.upcoming, login_sittings.ScheduledLoginRequest):
-        next_end = min(requests.upcoming.batch.ends, key=lambda end: (end.at, end.account, end.machine))
+        next_end = min(requests.upcoming.batch.ends, key=lambda end: (end.at, end.account))
         at = requests.upcoming.at.astimezone(reading.zone)
-        upcoming = (f'<p class="lg-next next-muted">Next request: {html.escape(next_end.account)} '
-                    f'on {html.escape(next_end.machine)}, {at:%a %m-%d}</p>')
+        upcoming = (f'<p class="lg-next next-muted">Next request: {html.escape(next_end.account)}, '
+                    f'{at:%a %m-%d}</p>')
     headers = "".join(f'<th class="left" scope="col">{name}</th>'
-                      for name in ("account", "machine", "login ends", "action"))
+                      for name in ("account", "login ends", "action"))
     return (heading + '<div class="scroll"><table aria-label="Logins">'
             + f'<thead><tr>{headers}</tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
             + upcoming + "</section>")
@@ -2238,15 +2343,16 @@ def logins_board(reading: accounts.StatusReading) -> str:
 
 def read_logins_now() -> Saved | Refused | SaveFailed:
     """Read login dates in a child process."""
+    from scripts.review_links.console_tune import Refused, SaveFailed, Saved
+
     try:
         done = subprocess.run((*CHILD[:2], "scripts.accounts.login_sittings", "read-now"),
-                              capture_output=True, timeout=_login_read_seconds(conf.read("accounts")), check=False)
+                              capture_output=True, timeout=conf.read("review_links").number("accounts_page_seconds"),
+                              check=False)
     except (OSError, ValueError, subprocess.SubprocessError):
         return SaveFailed("The login dates could not be read.")
     if done.returncode == login_sittings.LoginReadExit.SAVED:
         return Saved()
-    if done.returncode == login_sittings.LoginReadExit.PEER_FAILED:
-        return SaveFailed("The Mac login dates could not be read.")
     if done.returncode == login_sittings.LoginReadExit.BUSY:
         return Refused("A login date read is in progress.")
     if done.returncode == login_sittings.LoginReadExit.WRONG_HOST:
@@ -2296,9 +2402,10 @@ def _pilot_next_groups(record: staff.StaffSnapshot, snapshot: models_registry.Re
     profile_snapshot = models_registry.ReadOnlyProfileSnapshot(
         snapshot.path, snapshot.text, registry_rows.configuration_rows(snapshot.text), frozen_catalog=True)
 
-    def pilot_group(kind: staff.Kind) -> bool:
-        members = staff.active(record, kind)
-        return bool(members) and all(moves.is_test_profile_member(row, kind) for row in members)
+    def pilot_group(kind: development_roles.BaseKind) -> bool:
+        members = staff.active(record, development_roles.staff_kind(kind, test=True))
+        return (bool(members) and not staff.active(record, kind)
+                and all(moves.is_test_profile_member(row, kind) for row in members))
 
     ready: list[str] = []
     for role, group, _, _ in moves.PROFILE_ROLES:
@@ -2339,8 +2446,15 @@ def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | Do
         context = RoleContextWindows.from_registry(snapshot.text)
     except (OSError, ValueError) as error:
         raise ValueError(f"Cannot read max context from the model registry. {error}") from error
+    account_settings = conf.read("accounts")
+    settings = conf.read("review_links")
+    colors = accounts.role_colors()
     with snapshot.share():
-        reading = accounts.read_status(source=accounts.StoredUsageOnly(), include_models=True, include_upcoming_move_lines=False)
+        configured = os.environ.get("CLAUDE_CONFIG_DIR")
+        home = (agent_accounts.ClaudeConfigHome(Path(configured).expanduser(), agent_accounts.ClaudeConfigLayout.EXPLICIT)
+                if configured else None)
+        reading = accounts.read_status(source=accounts.AccountsPageUsage(home), include_models=True,
+                                       include_upcoming_move_lines=False, account_config=account_settings)
     private_move = serve_move_form or not isinstance(document_jobs, DocumentJobDisplay) or isinstance(profile_revision, int)
     record = document_jobs if isinstance(document_jobs, staff.StaffSnapshot) else None
     pilot_enabled = serve_move_form and moves.is_profile_pilot_registry(snapshot.path)
@@ -2353,7 +2467,7 @@ def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | Do
                                               for row in reading.rows))
     try:
         cleared = cleared_quotas(quota_state(review_link.review_root()))
-        alerts = active_quotas(accounts.weekly_quotas(reading.rows), quota_alert_settings(), cleared)
+        alerts = active_quotas(accounts.weekly_quotas(reading.rows), quota_alert_settings(settings), cleared)
     except (UnreadableQuotaState, InvalidQuotaThresholds) as error:
         reading = replace(reading, notes=(*reading.notes, str(error)), hand_steps=(*reading.hand_steps, str(error)))
         alerts = {}
@@ -2364,17 +2478,18 @@ def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | Do
                                      preview=MOVE_PREVIEW if private_move else "")
     with snapshot.share():
         board = _board(reading, alerts, accounts.read_role_arrivals(history, reading.checked_at), context,
-                       pilot_groups=pilot_groups, pilot_enabled=pilot_enabled)
-    body = (moves_board(history, reading.checked_at, reading.zone, retryable=retryable)
-            + logins_board(reading)
-            + github_unlock_board(reading, notice_days=accounts.github_unlock_notice_days())
+                       pilot_groups=pilot_groups, pilot_enabled=pilot_enabled, account_settings=account_settings,
+                       page_settings=settings, colors=colors)
+    shown_after = timedelta(minutes=settings.whole(MOVES_SHOWN_AFTER_END_KEY))
+    body = (moves_board(history, reading.checked_at, reading.zone, retryable=retryable, shown_after_end=shown_after)
+            + logins_board(reading, settings=account_settings, page_settings=settings, colors=colors)
+            + github_unlock_board(reading, notice_days=account_settings.whole("github_unlock_notice_days"))
             + board
-            + profiles + models_board(reading) + tokens_board(reading))
-    settings = conf.read("review_links")
+            + profiles + models_board(reading, colors=colors) + tokens_board(reading))
     refresh_seconds = settings.number("page_refresh_seconds")
     move_refresh_seconds = settings.number(MOVE_REFRESH_KEY)
     request_timeout = settings.whole("page_request_timeout_seconds")
-    stop_timeout = request_timeout + conf.read("accounts").whole("group_stop_drain_seconds")
+    stop_timeout = request_timeout + account_settings.whole("group_stop_drain_seconds")
     retry_failure = html.escape(move_failure_text(moves.MoveFailureKind.OTHER), quote=True)
     retry_refusals = html.escape(json.dumps([reason.value for reason in moves.MoveRetryRefusal]), quote=True)
     endpoint = ' data-accounts-move-endpoint' if serve_move_form else ''
@@ -2568,7 +2683,8 @@ tbody tr td{border-top:1px solid var(--line)}
 .roles-table tbody tr[data-summary] td{border-top:1px solid var(--ink-3)}
 tbody tr:hover td{background:var(--hover)}
 .bold{font-weight:600}.success{color:var(--room)}.error{color:var(--error)}.warning{color:var(--warning)}
-.accounts-table{--reset-green:light-dark(color-mix(in srgb,var(--room) 60%,var(--ink)),
+.accounts-table{--quota-green:light-dark(color-mix(in srgb,var(--room) 60%,var(--ink)),var(--room));
+--reset-green:light-dark(color-mix(in srgb,var(--room) 60%,var(--ink)),
 color-mix(in srgb,var(--room) 75%,var(--ink)));
 --reset-orange:light-dark(color-mix(in srgb,var(--warning) 94%,var(--ink)),var(--warning))}
 .weekly-reset-ready{color:var(--reset-green)}
@@ -2602,6 +2718,7 @@ background:var(--bg);color:var(--ink);cursor:pointer}
 .color-swatch:focus-visible,.color-picker :focus-visible{outline:2px solid var(--accent);outline-offset:3px}
 /* A thin red or amber digit falls under 4.5:1; the heavier stroke keeps it at the token contrast. */
 .error,.warning{font-weight:600}
+.fable-positive > :is(.error,.warning){font-weight:inherit}
 .next-cell{white-space:nowrap}.next-muted{color:var(--ink-2)}
 .next-button{display:inline-flex;vertical-align:middle;margin-left:5px;padding:2px;border:0;border-radius:4px;
 background:transparent;color:var(--ink-2);cursor:pointer}

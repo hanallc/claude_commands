@@ -820,7 +820,7 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         args, key = self.changed_range()
         transcript = self.transcript(self.typed_turn("Move at once."))
         _ = self.write(self.home / ".claude/docs/decision_criteria.md", "Retain the saved decisions.\n")
-        caller = replace(self.producer, name=f"i1716-{uuid4().hex[:8]}-producer")
+        caller = replace(self.producer, kind="test_producer", name=f"i1716-{uuid4().hex[:8]}-producer")
         membership = staff.StaffSnapshot((caller, self.keeper))
         profile = astra_work.JobProfile("codex", "gpt-6-astra", "xhigh", "", "codex1")
         starts: list[Path] = []

@@ -54,8 +54,10 @@ Outside this repo, `/etc/nixos/modules/common/shell.nix` defines `herdr-claude` 
   - herdr 0.9.5 runs `$SHELL` with no arguments for a pane. A systemd-run service gets the user manager's environment, so the start sets both values: `SHELL` is the wrapper, and `HERDR_PANE_SHELL` is the caller's `SHELL` when it is an absolute, executable file that is not the wrapper, else `/bin/sh`.
   - The wrapper (`_PANE_SHELL_SCRIPT`) removes `HERDR_PANE_SHELL`, sets `SHELL` back to the real shell, and execs `systemd-run --user --scope --quiet --collect --slice=app-agents.slice <memory properties> -- <shell>`. The systemd-run path is absolute when it resolves. The scope runs in place, so the shell pid does not change and the scope is `run-p<pid>`. `SHELL` is reset because Claude's Bash tool reads it: the wrapper there would start a scope on each command.
   - When the probe or the write fails, one stderr line says so, and the server starts without the two values. Then panes run the plain shell inside the unit.
-  - Pane memory limit (List 890). `agent_scope.agent_memory_properties()` reads `agent_memory.high_gib`, `agent_memory.max_gib` and `agent_memory.swap_max_gib` in `codex_daemon.conf` (6, 10 and 2). Each scope gets `MemoryHigh`, `MemoryMax`, `MemorySwapMax` and `OOMPolicy=continue`. Above 6 GiB the kernel slows the pane. Above 10 GiB plus 2 GiB swap it stops the largest process in the pane, and the other processes continue. Claude and Codex panes take the same limit. Builds and tests in `builds.slice` do not take it.
-  - herdr upkeep calls `refresh_pane_shell()` each run. When the wrapper exists and its text differs from the current settings, it probes and writes the wrapper again. New panes then take a changed limit without a server restart. Open panes keep the limit of their scope. `systemctl --user set-property --runtime run-p<pid>.scope MemoryHigh=... MemoryMax=... MemorySwapMax=...` changes an open pane.
+  - Pane memory limit (List 890). `agent_scope.agent_memory_properties()` reads `agent_memory.high_gib`, `agent_memory.max_gib` and `agent_memory.swap_max_gib` in `codex_daemon.conf` (10, 10 and 2). Each scope gets `MemoryHigh`, `MemoryMax`, `MemorySwapMax` and `OOMPolicy=continue`. With high equal to max, the kernel does not slow the pane before the stop. Above 10 GiB plus 2 GiB swap it stops the largest process in the pane, and the other processes continue. Claude and Codex panes take the same limit. Builds and tests in `builds.slice` do not take it.
+  - herdr upkeep calls `refresh_pane_shell()` each run. If the wrapper exists and the settings change its text, upkeep probes and writes the wrapper again. New panes use the changed limits without a server restart.
+  - A live change to an `agent_memory` key starts the `agent-scopes` reader. On Linux, `agent_scope.py apply` updates the three memory limits at once for running scopes directly in `agents_slice`. A scope with `memory.high` set to `max` keeps its limits.
+  - On Linux, each managed agent launch applies the current limits from inside the destination pane. This includes restarts, resumes, account moves, worker restores, and clones. The launch changes only its own agent scope. A refusal prints one line and the launch continues.
   - A second Hana, or another large program, in a pane starts in its own scope: `~/.claude/scripts/lib/py ~/.claude/scripts/lib/agent_scope.py run -- <command> [args...]`. The program does not count against the pane limit, and it has its own limit of the same size. Do not use `systemd-run --user --pty`: it starts a service that the pane does not own and that the pane cannot stop.
   - A container (List 2431) does not stay in the scope of its launcher: podman makes its own scope. Its launcher gives the same limit to the container: `--memory=10g --memory-swap=12g --cgroup-conf=memory.high=<6 GiB in bytes>`, with the values from the same three keys. natedev has no container program today.
   - The cargo wrapper starts `sccache.service` before a build when the service is not active, so the shared sccache server does not start in a pane scope (`build-memory-admission.md`, "Cargo wrapper").
@@ -258,6 +260,10 @@ These calls complete a pane publication that preceded its staff row.
 `Place = HerdrPlace` identifies the session and pane.
 `Claude = LiveClaude | ClaudeNotRunning | ClaudeUnknown` describes the observed process state.
 
+On Linux, Herdr supplies the foreground PID. Each argv read uses `/proc/<pid>/cmdline`.
+The reader checks `/proc/<pid>/stat` before and after the argv read. It discards argv if the start time changes.
+On the Mac, Herdr supplies both the PID and argv.
+
 1. Read the native runtime id from the process evidence.
 2. Select the staff row through `StaffSnapshot.by_current_session`.
 3. Read the name and parent from the selected row.
@@ -413,6 +419,10 @@ Run these modules through the queue from the repository root on natedev.
 - Trust counts only on an exact key: the folder, its toplevel, or its main checkout. An accepted ancestor folder never counts.
 - The trust survey prints only the key, accepted and kind fields of `.claude.json`, never any other field.
 - One prompt per launch, never sent twice. `agent start` carries no prompt; the opening prompt goes through `agent prompt` once the agent is ready. Callers choose `OpeningPrompt` or `NoOpeningPrompt` explicitly.
+- For a live Codex role, `herdr.py` retains the opening prompt when the foreground PID changes.
+  It checks again until the original recipient returns or the opening deadline expires.
+  This restores the wait from before L2836.
+  Commit `c80853b9c6` on main refused the opening immediately.
 - Prompt input requires an agent status of `working`, `idle`, or `done` and an empty visible composer. An absent `interactive_ready` permits input. A boolean value controls input. A non-boolean value prints one readiness anomaly and prevents input. No Remote Control turn is required. A Codex worker prompt delivery returns the launcher only after its transcript records the prompt, within `worker_settle_seconds`; without that proof the launcher returns 8. A Claude delivery returns before its transcript must contain the prompt. A matching transcript prompt prevents replay. A matching final transcript reply proves completion. With a matching transcript prompt, the hook can use its own DONE reply before the final transcript record appears. A live detached run still holds completion. A failed delivery command returns an error. An unreadable transcript prevents a retry. Both `idle` and `done` permit retyping after the settle time.
 - Each composer read uses `pane read --source visible --format ansi` and removes faint text. SGR 2 starts faint text. SGR 22 or 0 ends faint text. The parser skips colour arguments for SGR 38, 48, and 58. A faint hint can appear in an empty composer.
 

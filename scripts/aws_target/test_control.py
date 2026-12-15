@@ -16,7 +16,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-from typing import cast, override
+from typing import ClassVar, cast, override
 import unittest
 from unittest import mock
 
@@ -32,6 +32,8 @@ from scripts.lib import atomic_file, conf
 from scripts.message import send_budget
 from scripts.notify import push_texts
 from scripts.notify.user_action import ActionRequired
+from scripts.production import staff
+from scripts.production.staff_test_support import duty_holder_fixture
 from scripts.review_links import console_theme, review_link
 
 
@@ -811,8 +813,8 @@ region_transfer_usd={"us-west-1":0.00015}
                          + ' daily limit (the highest limit that day). 7 runs.')
         self.assertEqual(data['tiles'][2]['note'], 'UTC 2026-01, of the $400.00 monthly limit. The monthly limit counts both amounts.')
         # The page and the buildlog report share one month calculation.
-        self.assertEqual(data['forecast'], 'Month forecast: $57.00 at $3.00 a day, the average of the last 2 billed days. '
-                         + '32-CPU gate compute is 67% of the spend on those days.')
+        self.assertEqual(data['forecast'], 'Month forecast: $57.00 at $3.00 a day, the average of the last 2 days with a bill. '
+                         + '32-CPU gate compute is 67% of the spend on the last 2 days with a bill.')
         no_bill = aws_page.spend_data(spend.Spend(read.days[:1], Decimal(35), Decimal(400)), now, 2)
         self.assertEqual([tile['usd'] for tile in no_bill['tiles']], ['$2.00', '—', '—'])
         self.assertEqual(no_bill['forecast'], '')
@@ -1493,6 +1495,7 @@ class HoursCheckTests(CostFixture):
     observations: list[ledger.InstanceObservation] = []
     reservations: list[ledger.GateReservation] = []
     notice_commands: list[tuple[str, ...]] = []
+    notice_holder: ClassVar[staff.StaffRow] = duty_holder_fixture(staff.Duty.AWS_COST_CHANGES)
 
     @override
     def setUp(self) -> None:
@@ -1517,6 +1520,7 @@ class HoursCheckTests(CostFixture):
         self.observations = []
         self.limit = conf.decimal(configuration.text('billed_hours_gap_max_ratio'))
         self.reservations, self.notice_commands = [], []
+        _ = self.enterContext(staff.supplied_snapshot(staff.StaffSnapshot((self.notice_holder,))))
 
         def evidence(_book: ledger.CostLedger) -> ledger.LedgerEvidence:
             return ledger.LedgerEvidence(observations=list(self.observations), gate_reservations=list(self.reservations))
@@ -1662,7 +1666,7 @@ class HoursCheckTests(CostFixture):
         day = one.date().isoformat()
         self.assertEqual(len(self.notice_commands), 1)
         self.assertEqual(self.notice_commands[0][2:], (
-            '--to', 'staff:a898cb38-dbac-4751-b72b-d0b14ab9c38d', '--from', 'AWS hours check',
+            '--to', f'staff:{self.notice_holder.id}', '--from', 'AWS hours check',
             '--timeout', '5', '--text',
             'AWS Spot hours differ from the cost ledger.\n'
             + f'On {day} UTC, AWS billed 1.30 h of {self.size} Spot in {self.home}.\n'

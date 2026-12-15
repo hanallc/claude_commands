@@ -18,6 +18,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from scripts.lib import autocompact, models_registry
+from scripts.lib.groups_file_test_support import fixture_groups_file
 from scripts.lib.script_envelope import script_prompt
 
 from datetime import datetime, timezone
@@ -371,7 +372,7 @@ class HerdrSessionsTests(unittest.TestCase):
                 herdr.PaneSessionReport(identity) if kind == "codex" else herdr.EnvironmentThread(identity),
                 "0", {})
 
-        with (codex_foreground_cases(self.root, proc_has_codex_arguments=True) as cases,
+        with (codex_foreground_cases(self.root, proc=self.proc) as cases,
               patch.object(herdr, "native_process", side_effect=read_native)):
             for case in cases:
                 with self.subTest(case=case.name):
@@ -946,7 +947,7 @@ class StandaloneLaunchTests(unittest.TestCase):
 
     def test_start_after_cutover_uses_showrunners_account_for_pane(self) -> None:
         directory = self.numbered_account()
-        groups = accounts.groups_file()
+        groups = fixture_groups_file(self.root / "home")
         groups.parent.mkdir(parents=True, exist_ok=True)
         _ = groups.write_text(json.dumps({"showrunners": "claude4"}))
         _ = (Path.home() / ".claude.json").write_text("{}")
@@ -1032,18 +1033,18 @@ class StandaloneLaunchTests(unittest.TestCase):
         _ = prompt.write_text("first line\nsecond line\n")
         self.destination()
         transcript = directory / "projects/fixture/recorded-id.jsonl"
-        fake_unit_host.process(os.environ, 101, 100, ["claude"], {}, started="fixture-start")
+        fake_unit_host.process(os.environ, 101, 100, ["claude"], {}, started="101")
         registry = runtime_sessions.sessions_dir() / "101.json"
         self.responses["--session agents pane process-info --pane w1:p1"] = CommandResponse(
             code=0, stdout=json.dumps({"result": {"process_info": {
                 "shell_pid": 100, "foreground_process_group_id": 101,
                 "foreground_processes": [{"pid": 101, "name": "claude", "argv": ["claude"]}]}}}),
-            write_files={str(registry): json.dumps({"pid": 101, "procStart": "fixture-start",
+            write_files={str(registry): json.dumps({"pid": 101, "procStart": "101",
                 "name": "solo", "sessionId": "recorded-id", "updatedAt": 1, "messagingSocketPath": ""})},
         )
         def native_process(pid: int, kind: str) -> herdr.NativeAgentProcess:
             self.assertEqual((pid, kind), (101, "claude"))
-            return herdr.NativeAgentProcess(herdr.EnvironmentThread("recorded-id"), "fixture-start", {})
+            return herdr.NativeAgentProcess(herdr.EnvironmentThread("recorded-id"), "101", {})
         _ = self.enterContext(patch.object(herdr, "native_process", side_effect=native_process))
         self.responses["--session agents pane read w1:p1 --source visible --format ansi"] = CommandResponse(
             code=0, stdout="────────\n❯ \n────────")

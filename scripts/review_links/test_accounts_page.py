@@ -3,8 +3,8 @@ from __future__ import annotations
 from scripts.lint.memory_test_support import write_config_fixture
 
 from collections import Counter
-from collections.abc import Callable
-from contextlib import redirect_stderr, redirect_stdout
+from collections.abc import Callable, Iterable, Mapping
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import fcntl
@@ -16,6 +16,7 @@ from io import StringIO
 import json
 import os
 import re
+import runpy
 from pathlib import Path
 import platform
 import shutil
@@ -39,6 +40,7 @@ from scripts.agents.test_support import write_machine_config
 from scripts.astra import astra_work
 from scripts.herdr import herdr, pane_launch, worker_panes
 from scripts.lib import atomic_file, conf, conf_reads, live_settings, machines, main_publish, models_registry, tune, waiting_rows
+from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.message import session_records, sessions
 from scripts.production import document_job, staff, worker_admission
@@ -61,8 +63,6 @@ LOGIN_CARD_SETTINGS = (
     "login_sitting_machine=natedev\nlogin_sitting_first=2026-11-15T07:00:00-08:00\n"
     "# whole: 1..\nlogin_sitting_interval_days=5\n"
     "# whole: 1..\nlogin_safety_margin_days=3\n"
-    "# whole: 1..\nlogin_peer_read_minutes=60\n"
-    "# whole: 1..\nlogin_peer_read_timeout_seconds=30\n"
     "# whole: 1..\nlogin_card.error_days=2\n"
     "# whole: 1..\nlogin_card.warning_days=6\n"
 )
@@ -805,8 +805,12 @@ class AccountsPageTests(unittest.TestCase):
             self.test_dialog_posts_save_clear_and_hand_move_through_the_accounts_route.__name__,
             self.test_shared_move_form_previews_and_submits_accounts_and_profiles.__name__,
             self.test_live_astra_designer_appears_in_the_move_form_designer_column.__name__,
-            self.test_move_form_classifies_live_workers_with_an_unreadable_claude_registry.__name__,
+            self.test_move_form_separates_test_jobs_with_an_unreadable_claude_registry.__name__,
+            self.test_accounts_move_form_keeps_a_test_worker_out_of_the_live_workers_line.__name__,
             self.test_document_jobs_show_local_counts_and_names_independently_of_the_peer.__name__,
+            self.test_roles_shows_the_test_route_without_changing_live_rows.__name__,
+            self.test_roles_shows_a_changed_test_route_before_sessions_move.__name__,
+            self.test_codex_pair_keeps_its_test_worker_account.__name__,
             self.test_served_profile_dialog_uses_the_shared_account_frame.__name__,
             self.test_pilot_model_search_fits_the_next_dialog.__name__,
             self.test_pilot_account_selects_its_family_default.__name__,
@@ -829,7 +833,7 @@ class AccountsPageTests(unittest.TestCase):
             _ = self.enterContext(patch.object(accounts_page, "active_faults", return_value=""))
             _ = self.enterContext(patch.object(github_unlock, "read_all", return_value=()))
             _ = self.enterContext(patch.object(login_sittings, "login_requests",
-                return_value=login_sittings.LoginRequests((), login_sittings.NoLoginRequest(), False)))
+                return_value=login_sittings.LoginRequests((), login_sittings.NoLoginRequest())))
             _ = self.enterContext(patch.object(accounts, "roles_history_file", return_value=scratch / "roles.jsonl"))
         else:
             source_config = Path(__file__).resolve().parents[2] / "config"
@@ -853,6 +857,12 @@ class AccountsPageTests(unittest.TestCase):
         note_file.notes_dir().mkdir(exist_ok=True)
         for label in labels:
             _ = note_file.note_path(label).write_text(f"---\nlogin: {label}@example.invalid\n---\n", encoding="utf-8")
+
+    def publish_rate_history(self, records: Iterable[Mapping[str, object]]) -> None:
+        rows = list(records)
+        path = run_out.READINGS_LOG
+        _ = path.write_text("".join(json.dumps(dict(row)) + "\n" for row in rows), encoding="utf-8")
+        run_out.publish_page_history(path, path.stat(), rows, AT, account_config=conf.read("accounts"))
 
     def test_page_reads_move_progress_above_accounts_and_uses_the_configured_wait(self) -> None:
         move = move_progress_fixture()
@@ -1354,38 +1364,46 @@ window.fetch=(path,options)=>{
                 "move", initiator=moves.MoveInitiator.CONSOLE)
 
     def login_card_reading(self) -> accounts.StatusReading:
-        urgent = login_sittings.LoginEnd("mac", "claude2", AT + timedelta(days=1, hours=2))
+        urgent = login_sittings.LoginEnd("natedev", "claude2", AT + timedelta(days=1, hours=2))
         warning = login_sittings.LoginEnd("natedev", "claude1", AT + timedelta(days=2))
-        default = login_sittings.LoginEnd("mac", "claude1", AT + timedelta(days=6))
-        next_mac = login_sittings.LoginEnd("mac", "claude3", AT + timedelta(days=9))
+        default = login_sittings.LoginEnd("natedev", "claude5", AT + timedelta(days=6))
+        legacy = {"machine": "mac", "label": "claude3", "login_ends_at": (AT + timedelta(days=9)).isoformat()}
         login_sittings.save_state(self.reminder_state, login_sittings.ReminderState(
-            sitting=AT, named={default, warning, urgent}, peer=(default, next_mac, urgent)))
+            sitting=AT, named={default, warning, urgent}))
+        saved = cast(dict[str, object], json.loads(self.reminder_state.read_text(encoding="utf-8")))
+        cast(list[object], saved["named"]).append(legacy)
+        saved["peer"] = [legacy]
+        _ = self.reminder_state.write_text(json.dumps(saved), encoding="utf-8")
         rows = (
             replace(status_row("claude3"), login_ends_at=agent_accounts.LoginEndKnown(AT + timedelta(days=10))),
-            replace(status_row("claude1"), login_ends_at=agent_accounts.LoginEndKnown(warning.at)),
+            *(replace(status_row(end.account), login_ends_at=agent_accounts.LoginEndKnown(end.at))
+              for end in (warning, urgent, default)),
         )
         return accounts.StatusReading(rows, (), (), ZoneInfo("America/Los_Angeles"), AT)
 
     def test_login_card_shows_reported_dates_in_end_order_and_the_following_request(self) -> None:
         reading = self.login_card_reading()
-        with (patch.object(remote, "local_machine", return_value="natedev"),
+        with (patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": ""}),
+              patch.object(remote, "local_machine", return_value="natedev"),
               patch.object(accounts, "read_status", return_value=reading) as status):
             page = accounts_page.page().decode()
         start = page.index('<h2>Logins</h2>')
         card = page[start:page.index("</section>", start)]
         self.assertLess(start, page.index('<h2>Accounts</h2>'))
         self.assertEqual(re.findall(r'<th class="left" scope="col">(.*?)</th>', card),
-                         ["account", "machine", "login ends", "action"])
+                         ["account", "login ends", "action"])
         self.assertEqual(re.findall(r'/login in a [^<]+', card), [
-            "/login in a claude2 session on mac",
-            "/login in a claude1 session on natedev",
-            "/login in a claude1 session on mac",
+            "/login in a claude2 session",
+            "/login in a claude1 session",
+            "/login in a claude5 session",
         ])
         self.assertIn('style="color:#b294bb" data-color-text="account.claude2">claude2</span>', card)
-        self.assertIn('Next request: claude3 on mac, Fri 11-20', card)
+        self.assertIn('Next request: claude3, Fri 11-20', card)
+        self.assertNotIn("natedev", card)
         self.assertNotIn("fixture@example.invalid", card)
-        self.assertIn('<button type="button" data-read-logins data-login-read-timeout-ms="60000">Read now</button>', card)
-        status.assert_called_once_with(source=accounts.StoredUsageOnly(), include_models=True, include_upcoming_move_lines=False)
+        self.assertIn('<button type="button" data-read-logins data-login-read-timeout-ms="30000">Read now</button>', card)
+        status.assert_called_once_with(source=accounts.AccountsPageUsage(), include_models=True,
+                                       include_upcoming_move_lines=False, account_config=ANY)
 
     def test_login_card_uses_configured_tones_and_the_user_zone(self) -> None:
         reading = self.login_card_reading()
@@ -1397,19 +1415,16 @@ window.fetch=(path,options)=>{
             ("default", "Sat 11-21 07:00 PST"),
         ])
 
-    def test_login_card_removes_only_the_machine_date_that_changes(self) -> None:
+    def test_login_card_removes_only_the_account_date_that_changes(self) -> None:
         reading = self.login_card_reading()
-        state = login_sittings.load_state(self.reminder_state)
-        state.local = tuple(end for end in state.named if end.machine == "natedev")
-        login_sittings.save_state(self.reminder_state, state)
         original = self.reminder_state.read_bytes()
         for days in (1, 30):
             with self.subTest(days=days):
                 changed = replace(reading.rows[1], login_ends_at=agent_accounts.LoginEndKnown(AT + timedelta(days=days)))
-                card = accounts_page.logins_board(replace(reading, rows=(reading.rows[0], changed)))
-                self.assertNotIn("/login in a claude1 session on natedev", card)
-                self.assertIn("/login in a claude1 session on mac", card)
-                self.assertIn("/login in a claude2 session on mac", card)
+                card = accounts_page.logins_board(replace(reading, rows=(reading.rows[0], changed, *reading.rows[2:])))
+                self.assertNotIn("/login in a claude1 session", card)
+                self.assertIn("/login in a claude2 session", card)
+                self.assertIn("/login in a claude5 session", card)
         self.assertEqual(self.reminder_state.read_bytes(), original)
 
     def test_login_card_is_hidden_when_no_login_is_due(self) -> None:
@@ -1419,7 +1434,6 @@ window.fetch=(path,options)=>{
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required")
     def test_read_now_shows_failures_enables_retry_and_removes_the_empty_card(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "page_refresh_seconds=15\naccounts_page_seconds=2.5\n")
-        _ = write_config_fixture(conf.path("accounts"), "login_peer_read_timeout_seconds=11\n")
         reading = self.login_card_reading()
         with patch.object(accounts, "read_status", return_value=reading):
             page = accounts_page.page().decode()
@@ -1447,16 +1461,16 @@ window.fetch=(url,options)=>{{
   button.focus();button.click();button.dispatchEvent(new MouseEvent('click',{bubbles:true}));
   check(button.disabled && requests.length===1,'One read starts while the button is disabled.');
   check(requests[0].body==='read_logins=now','The read uses the Accounts POST.');
-  requests[0].reply({ok:false,json:async()=>({reason:'The Mac login dates could not be read.'})});
+  requests[0].reply({ok:false,json:async()=>({reason:'The login dates could not be read.'})});
   await paint();
   check(!button.disabled && !message.hidden,'A failed read enables the button and shows a message.');
-  check(message.textContent==='The Mac login dates could not be read.','The card shows one short message.');
+  check(message.textContent==='The login dates could not be read.','The card shows one short message.');
   check(document.querySelector('.lg-card tbody').textContent===rows,'A failed read keeps the rows.');
   const timeout=AbortSignal.timeout, deadline=new AbortController();
   let timeoutMs;
   AbortSignal.timeout=ms=>{timeoutMs=ms;return deadline.signal;};
   try{button.click();}finally{AbortSignal.timeout=timeout;}
-  check(timeoutMs===13500,'The deadline uses the configured peer and local read limits.');
+  check(timeoutMs===2500,'The deadline uses the configured Accounts page limit.');
   const pending=requests[1];
   check(pending.signal===deadline.signal,'The POST uses the deadline signal.');
   pending.reply({ok:true,json:()=>new Promise((resolve,reject)=>{
@@ -1485,51 +1499,23 @@ window.fetch=(url,options)=>{{
             with self.subTest(ends_in=ends_in):
                 row = replace(status_row("claude4"), login_ends_at=agent_accounts.LoginEndKnown(AT + timedelta(days=ends_in)))
                 card = accounts_page.logins_board(replace(reading, rows=(*reading.rows, row)))
-                self.assertIn(f"Next request: claude4 on natedev, {requests_on}", card)
+                self.assertIn(f"Next request: claude4, {requests_on}", card)
 
     def test_login_card_uses_account_label_fallback_for_missing_and_invalid_colors(self) -> None:
         reading = self.login_card_reading()
         with patch.object(accounts, "role_colors", return_value={"account.claude2": "invalid"}):
             card = accounts_page.logins_board(reading)
-        self.assertEqual(card.count('<span class="default bold">claude1</span>'), 2)
+        self.assertIn('<span class="default bold">claude1</span>', card)
         self.assertIn('<span class="default bold">claude2</span>', card)
         self.assertNotIn("data-color-text", card)
 
-    def test_mac_login_card_reads_the_local_copy_until_it_is_stale(self) -> None:
-        leader_reading = self.login_card_reading()
-        state = login_sittings.load_state(self.reminder_state)
-        state.local = tuple(login_sittings.LoginEnd("natedev", row.label, row.login_ends_at.at)
-                            for row in leader_reading.rows
-                            if isinstance(row.login_ends_at, agent_accounts.LoginEndKnown))
-        mac_rows = tuple(replace(status_row(end.account), login_ends_at=agent_accounts.LoginEndKnown(end.at))
-                         for end in state.peer)
+    def test_mac_login_card_is_hidden_without_reading_reminder_state(self) -> None:
+        reading = self.login_card_reading()
         with (patch.object(remote, "local_machine", return_value="fixture-mac-host"),
               patch.object(machines, "sys", SimpleNamespace(platform="darwin")),
-              patch.object(accounts, "read_status", return_value=replace(leader_reading, rows=mac_rows)),
-              patch.object(subprocess, "run", side_effect=AssertionError("unexpected process"))):
-            self.assertEqual(remote.local_machine(), "fixture-mac-host")
-            self.assertEqual(remote.this_machine(), "mac")
-            mac_reading = replace(leader_reading, rows=mac_rows)
-            self.assertIn("Login requests unavailable.", accounts_page.logins_board(mac_reading))
-            copy = login_sittings.ReminderStateCopy("natedev", AT, state)
-            self.assertEqual(login_sittings.main(["exchange"], io.StringIO(copy.encode()), io.StringIO(), io.StringIO()), 0)
-            card = accounts_page.logins_board(mac_reading)
-            self.assertEqual(accounts_page.logins_board(replace(mac_reading, rows=())), card)
-            renewed = tuple(replace(row, login_ends_at=agent_accounts.LoginEndKnown(AT + timedelta(days=30)))
-                            if row.label == "claude1" else row for row in mac_rows)
-            renewed_card = accounts_page.logins_board(replace(mac_reading, rows=renewed))
-            self.assertNotIn("/login in a claude1 session on mac", renewed_card)
-            self.assertIn("/login in a claude1 session on natedev", renewed_card)
-            boundary = AT + timedelta(hours=2, seconds=30)
-            boundary_card = accounts_page.logins_board(replace(mac_reading, checked_at=boundary))
-            self.assertIn("Next request: claude3 on mac, Fri 11-20", boundary_card)
-            self.assertIn("/login in a claude1 session on natedev", boundary_card)
-            stale = accounts_page.logins_board(replace(mac_reading, checked_at=boundary + timedelta(seconds=1)))
-            self.assertIn("Login requests unavailable.", stale)
-            self.assertNotIn("<table", stale)
-        self.assertNotIn("Read now", card)
-        leader_card = accounts_page.logins_board(leader_reading)
-        self.assertEqual(card.split("<table", 1)[1], leader_card.split("<table", 1)[1])
+              patch.object(login_sittings, "load_state") as load):
+            self.assertEqual(accounts_page.logins_board(reading), "")
+        load.assert_not_called()
 
     def test_page_reads_quota_clear_state_from_the_fixture_root(self) -> None:
         reading = accounts.StatusReading((replace(status_row("claude1"), weekly_left_percent=4),),
@@ -1564,34 +1550,6 @@ window.fetch=(url,options)=>{{
         short_card = shorter.split('<h2>GitHub unlock</h2>', 1)[1].split("</section>", 1)[0]
         self.assertEqual(re.findall(r'<tr><td class="left">(.*?)</td>', short_card), ["mac"])
         self.assertEqual(unlocks.call_args_list, [call(AT), call(AT)])
-
-    def test_github_unlock_matches_the_logins_card_width(self) -> None:
-        observations = (github_unlock.MachineUnlock("natedev", github_unlock.Locked()),)
-        with (patch.object(accounts, "read_status", return_value=sort_reading()),
-              patch.object(github_unlock, "read_all", return_value=observations)):
-            page = accounts_page.page().decode()
-        # The Logins card shows only while a login request is open, so the probe adds an empty one.
-        unlock = '<section class="card github-unlock-card">'
-        page = page.replace(unlock, '<section class="card lg-card"><h2>Logins</h2></section>' + unlock, 1)
-        probe = """<script>
-const failures=[];
-const cards=[...document.querySelectorAll('.lg-card,table[aria-label="GitHub unlock"]')]
- .map(element=>element.closest('.card'));
-function checkWidths(frameWidth){
- frameElement.style.width=frameWidth+'px';
- const boxes=cards.map(card=>card.getBoundingClientRect());
- if(boxes.length!==2 || !boxes.every(box=>box.left===boxes[0].left && box.right===boxes[0].right))
-  failures.push('The two cards have different widths at '+frameWidth+' px.');
- if(boxes.some(box=>box.right>document.documentElement.clientWidth))
-  failures.push('A card extends past the viewport at '+frameWidth+' px.');
- return boxes[0]?.width;
-}
-const desktop=checkWidths(1100);
-const phone=checkWidths(344);
-if(!(phone<desktop)) failures.push('The cards do not shrink on the phone.');
-fetch('/results',{method:'POST',body:JSON.stringify(failures)});
-</script>"""
-        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
 
     def test_github_unlock_shows_locked_rows_and_hides_unknown_rows(self) -> None:
         observations = (
@@ -1634,23 +1592,132 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         cells = {label: re.findall(r"<td[^>]*>(.*?)</td>", page.split(f'data-account-row="{label}">', 1)[1].split("</tr>", 1)[0])[4]
                  for label in ("claude1", "claude2", "claude3")}
         title = accounts_page.FABLE_DIM_TITLE.format(limit=3)
-        self.assertEqual(cells["claude1"], f'<span class="success fable-dim" title="{title}">40%</span>')
-        self.assertEqual(cells["claude2"], '<span class="success">40%</span>')
+        self.assertEqual(cells["claude1"], f'<span class="success fable-dim" title="{title}"'
+                         + ' style="color:var(--quota-green)">40%</span>')
+        self.assertEqual(cells["claude2"], '<span class="success" style="color:var(--quota-green)">40%</span>')
         self.assertEqual(cells["claude3"], '<span class="next-muted">—</span>')
 
-    def test_fable_left_is_green_above_zero_and_red_at_zero(self) -> None:
+    def test_quota_columns_use_the_configured_color_bands(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
+        reset = AT + timedelta(days=2)
+        records = [
+            ("claude1", age, left)
+            for age, left in ((60, 12), (50, 12), (40, 11), (30, 11), (20, 11), (15, 10), (5, 10))
+        ] + [("claude2", age, 6) for age in range(60, 0, -5)]
+        self.publish_rate_history({
+            "account": label, "at": (AT - timedelta(minutes=age)).isoformat(),
+            "fable_remaining": left, "fable_reset": reset.isoformat(),
+        } for label, age, left in records)
         reading = replace(sort_reading(), rows=(
-            replace(status_row("claude1"), fable_left_percent=1),
-            replace(status_row("claude2"), fable_left_percent=0),
-            status_row("claude3"),
+            replace(status_row("claude1"), weekly_left_percent=9.5, fable_left_percent=10,
+                    fable_observation_time=accounts.FableObservationTime(AT, reset)),
+            replace(status_row("claude2"), weekly_left_percent=5, fable_left_percent=5,
+                    fable_observation_time=accounts.FableObservationTime(AT, reset)),
+            replace(status_row("claude3"), weekly_left_percent=3, fable_left_percent=3),
+            replace(status_row("claude4"), weekly_left_percent=40, fable_left_percent=40),
+            replace(status_row("claude5"), weekly_left_percent=12, fable_left_percent=12),
+            replace(status_row("claude6"), weekly_left_percent=10, fable_left_percent=10),
+            replace(status_row("claude7"), fable_left_percent=0),
+            status_row("claude8"),
         ))
-        page = accounts_page.board(reading)
-        for label, value in (("claude1", '<span class="success">1%</span>'),
-                             ("claude2", '<span class="error">0%</span>'),
-                             ("claude3", '<span class="next-muted">—</span>')):
-            with self.subTest(label=label):
+        yellow, red, green = "var(--warning)", "var(--error)", "var(--quota-green)"
+        class_colors = {"warning": yellow, "error": red, "success": "var(--room)"}
+        for warning, urgent, colors in (
+            (10, 5, (yellow, yellow, red, green,
+                     "color-mix(in srgb,var(--quota-green) 13.333333%,var(--warning))", yellow)),
+            (9, 2, ("color-mix(in srgb,var(--quota-green) 3.125%,var(--warning))", yellow, yellow, green,
+                    "color-mix(in srgb,var(--quota-green) 18.75%,var(--warning))",
+                    "color-mix(in srgb,var(--quota-green) 6.25%,var(--warning))")),
+        ):
+            _ = write_config_fixture(conf.path("review_links"),
+                f"accounts_quota_warning_percent={warning}\naccounts_quota_urgent_percent={urgent}\n")
+            page = accounts_page.board(reading)
+            encoded = re.search(r'data-move-targets="([^"]+)"', page)
+            assert encoded is not None
+            targets = {target[0]: target for target in cast(
+                list[accounts_page.MoveTarget], json.loads(html.unescape(encoded[1])))}
+            for index, (percent_texts, color) in enumerate(zip((
+                ("9.5%", "9.5%"), ("5.0%", "5.0%"), ("3.0%", "3%"), ("40.0%", "40%"),
+                ("12.0%", "12%"), ("10.0%", "10%"),
+            ), colors, strict=True), start=1):
+                row = page.split(f'data-account-row="claude{index}">', 1)[1].split("</tr>", 1)[0]
+                cells = [match[1] for match in re.finditer(r"<td[^>]*>(.*?)</td>", row)][3:5]
+                for column, (cell, text) in enumerate(zip(cells, percent_texts, strict=True)):
+                    with self.subTest(warning=warning, urgent=urgent, label=index, column=column):
+                        span = re.fullmatch(r'<span class="([^"]+)"(?: style="color:([^"]+)")?>([^<]+)</span>', cell)
+                        assert span is not None, cell
+                        self.assertEqual(span[3], text)
+                        self.assertEqual(span[2] or class_colors[span[1]], color)
+                tone = "error" if color == red else "success" if color == green else "warning"
+                target = targets[f"claude{index}"]
+                self.assertEqual((target[3], target[5]), (tone, tone))
+            for label, expected in (("claude7", '<span class="error">0%</span>'),
+                                    ("claude8", '<span class="next-muted">—</span>')):
                 row = page.split(f'data-account-row="{label}">', 1)[1].split("</tr>", 1)[0]
-                self.assertEqual(re.findall(r"<td[^>]*>(.*?)</td>", row)[4], value)
+                self.assertEqual(re.findall(r"<td[^>]*>(.*?)</td>", row)[4], expected)
+
+    def test_quota_columns_blend_above_a_high_warning_threshold(self) -> None:
+        yellow, green = "var(--warning)", "var(--quota-green)"
+        for warning, cases in (
+            (24, ((24, yellow), (24.5, "50"), (25, green))),
+            (25, ((25, yellow), (25.5, "50"), (26, green))),
+            (98, ((98, yellow), (98.5, "50"), (99, green))),
+            (99, ((99, yellow), (99.5, "50"), (100, green))),
+            (100, ((100, yellow),)),
+        ):
+            _ = write_config_fixture(conf.path("review_links"), f"accounts_quota_warning_percent={warning}\n")
+            for left, color in cases:
+                with self.subTest(warning=warning, left=left):
+                    row = replace(status_row("claude1"), weekly_left_percent=left, fable_left_percent=left)
+                    with patch.object(accounts_page, "_shown_fable_left", return_value=left):
+                        page = accounts_page.board(replace(sort_reading(), rows=(row,)))
+                    markup = page.split('data-account-row="claude1">', 1)[1].split("</tr>", 1)[0]
+                    cells = [match[1] for match in re.finditer(r"<td[^>]*>(.*?)</td>", markup)][3:5]
+                    if color == yellow:
+                        attributes = 'class="warning"'
+                    elif color == green:
+                        attributes = 'class="success" style="color:var(--quota-green)"'
+                    else:
+                        attributes = ('class="warning" style="color:color-mix(in srgb,'
+                                      f'var(--quota-green) {color}%,var(--warning))"')
+                    self.assertEqual(len(cells), 2)
+                    for cell in cells:
+                        self.assertTrue(cell.startswith(f"<span {attributes}>"), cell)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser contrast")
+    def test_light_quota_gradient_colors_contrast_with_the_card(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "accounts_quota_warning_percent=10\n")
+        rows = tuple(replace(status_row(f"claude{left}"), weekly_left_percent=left, fable_left_percent=left)
+                     for left in range(10, 26))
+        reading = replace(sort_reading(), rows=rows)
+        probe = """<script>
+const failures=[];
+try{
+ const table=document.querySelector('.accounts-table');
+ const context=document.createElement('canvas').getContext('2d',{willReadFrequently:true});
+ const luminance=color=>{
+  context.fillStyle=color;
+  context.fillRect(0,0,1,1);
+  const channels=[...context.getImageData(0,0,1,1).data].slice(0,3).map(value=>value/255);
+  const linear=channels.map(value=>value<=0.04045 ? value/12.92 : ((value+0.055)/1.055)**2.4);
+  return linear[0]*0.2126+linear[1]*0.7152+linear[2]*0.0722;
+ };
+ const base=luminance(getComputedStyle(table.closest('.card')).backgroundColor);
+ const columns=['left','Fable left'].map(name=>table.querySelector('[data-account-sort="'+name+'"]').cellIndex);
+ for(const row of table.querySelectorAll('[data-account-row]')){
+  for(const column of columns){
+   const cell=row.cells[column].lastElementChild;
+   const ink=luminance(getComputedStyle(cell).color);
+   const contrast=(Math.max(base,ink)+0.05)/(Math.min(base,ink)+0.05);
+   if(contrast<4.5) failures.push(column+' '+cell.textContent+' '+contrast.toFixed(2));
+  }
+ }
+}catch(error){failures.push(String(error));}
+fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+</script>"""
+        page = ('<!doctype html><html data-theme="light"><head>' + accounts_page.STYLE + '</head><body>'
+                + accounts_page.board(reading) + probe + '</body></html>').encode()
+        self.assertEqual(firefox_probe_results(page), [[]])
 
     def test_page_shows_token_states_and_renewal_steps_below_models(self) -> None:
         notes = self.review_root.parent / "agents"
@@ -1806,6 +1873,7 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
               patch.object(time, "monotonic", return_value=100),
               patch.object(accounts_page, "render_with_facts", side_effect=render_fixture)):
             create_claude_account("claude4", login)
+            accounts.record_accounts_page_observation()
             self.assertTrue(usage_store.store_file().is_relative_to(home))
             stored_room(login, warning + 1, resets_at)
             self.assertFalse(marker in cache.get())
@@ -1959,7 +2027,8 @@ window.fetch=(url,options)=>options?.method==='POST'
         self.assertIn('data-role-sort="role" tabindex="0" aria-sort="ascending"', roles_table)
         self.assertIn('style="color:#af875f" data-color-text="account.claude1">claude1</span>', account_table)
         self.assertIn('data-color-key="account.claude1"', account_table)
-        self.assertIn('<td class="right"><span class="success">60.0%</span></td>', account_table)
+        self.assertIn('<td class="right"><span class="success" style="color:var(--quota-green)">60.0%</span></td>',
+                      account_table)
         self.assertIn('data-color-text="role.unit-director">units</span>', roles_table)
         self.assertIn('data-color-key="role.unit-director"', roles_table)
         self.assertIn('title="Not the selected account for a role"', account_table)
@@ -2445,7 +2514,7 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         stored = {claude_key: usage_store.StoredUsage(weekly=weekly_claude),
                   codex_key: usage_store.StoredUsage(weekly=weekly_codex)}
 
-        def refresh_store(reading: accounts.StatusReading) -> str:
+        def refresh_store(reading: accounts.StatusReading, **_settings: object) -> str:
             refreshed_at = (reading.checked_at + timedelta(seconds=1)).isoformat()
             updated = usage_store.StoredUsage(weekly={**weekly_codex, "at": refreshed_at})
             with usage_store.read_lock():
@@ -2468,6 +2537,7 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
               patch.object(accounts_page, "logins_board", side_effect=refresh_store) as refresh):
             with usage_store.read_lock():
                 usage_store.write(stored)
+            accounts.record_accounts_page_observation()
             page = accounts_page.page()
         refresh.assert_called_once()
         load.assert_called_once_with()
@@ -2612,7 +2682,8 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         readings = (replace(status_row("claude1"), claude_credit_use=agent_accounts.CreditsOn()),
                     replace(status_row("codex1"), tool="codex"),
                     replace(status_row("codex2"), tool="codex", use_credits=True),
-                    replace(status_row("~/.codex4"), tool="codex"), status_row("claude2"))
+                    replace(status_row("~/.codex4"), tool="codex"), status_row("claude2"),
+                    replace(status_row("codex 3"), tool="codex"), status_row("codex4"))
         markup = accounts_page.board(accounts.StatusReading(readings, (), (), timezone.utc, AT))
         for label, state in (("claude1", "true"), ("claude2", "false"), ("codex1", "false"), ("codex2", "true")):
             with self.subTest(label=label):
@@ -2624,6 +2695,8 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         unnamed = re.search(r'<tr[^>]*data-account-row="~/\.codex4">(.+?)</tr>', markup, re.S)
         assert unnamed is not None
         self.assertTrue(unnamed[1].endswith('<td class="left"><span class="default"></span></td>'))
+        for label in ("codex 3", "codex4"):
+            self.assertNotIn(f'data-credit-account="{label}"', markup)
         order = rendered_sort_orders(markup, "accounts")["enabled"]
         labels = re.findall(r'data-account-row="([^"]+)"', markup)
         for enabled, disabled in (("claude1", "claude2"), ("codex2", "codex1")):
@@ -2647,7 +2720,7 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         })
         with (patch.object(accounts, "read_status",
                            return_value=replace(reading, rows=rows, zone=ZoneInfo("America/New_York"))),
-              patch.object(run_out, "read_account_history", return_value=history)):
+              patch.object(run_out, "read_page_history", return_value=history)):
             page = accounts_page.page()
         self.assertIn(b">100.0 credits</td>", page)
         probe = b"""<script>
@@ -2996,18 +3069,16 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
         self.assertIn("Invalid model registry section header", errors.getvalue())
 
     def test_accounts_refresh_gives_the_context_snapshot_to_each_registry_reader(self) -> None:
-        home = self.review_root.parent / "home"
-        (home / ".claude").mkdir(parents=True)
-        _ = (home / ".claude.json").write_text("{}", encoding="utf-8")
-        configuration = Path(os.environ["CONF_DIR"])
-        write_machine_config(configuration)
-        first = "[compact_windows]\nunit=283800\n[claude.families]\nopus=claude-opus-5-5\n"
-        newer = "[compact_windows]\nunit=308000\n[claude.families]\nsonnet=claude-sonnet-4-6\n"
-        registry = configuration / "models.conf"
+        families = "[claude.families]\nfable=fable\nopus=claude-opus-5-5\n"
+        first = "[compact_windows]\nunit=283800\n[production.claude]\ndirector=fable:high\n" + families
+        newer = "[compact_windows]\nunit=308000\n[production.claude]\ndirector=opus:high\n" + families
+        registry = Path(os.environ["MODELS_CONFIG_FILE"])
         physical_reads = iter((first, newer))
         read_paths: list[Path] = []
         read_file = conf_reads.read_text
-        observed: list[str] = []
+        reading = accounts.StatusReading(
+            (replace(status_row("claude1"), selected_roles=("units",)),), (), (), timezone.utc, AT,
+            first_next_moves=accounts.FirstNextMoveEntries())
 
         def read_text(path: str | os.PathLike[str]) -> str:
             if Path(path) == registry:
@@ -3015,24 +3086,11 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
                 return next(physical_reads)
             return read_file(path)
 
-        def observe(groups: accounts.GroupAccounts, *, include_workers: bool, include_models: bool,
-                    include_session_starts: bool, model_reader: accounts.SessionModelReader) -> accounts.LocalRoleSessions:
-            self.assertIsInstance(groups, dict)
-            self.assertTrue(include_workers and include_models and include_session_starts)
-            del model_reader
-            observed.append(models_registry.registry_text(registry))
-            return accounts.LocalRoleSessions({}, {}, (), (), (), False, frozenset())
-
-        with (scratch_account_home(home, {"REVIEW_LINKS_ROOT": str(self.review_root), "USER_ZONE": "UTC"}),
-              patch.dict(os.environ, {"CONF_DIR": str(configuration)}),
-              patch.object(role_map, "is_role_map_host", return_value=True),
-              patch.object(role_map, "ssh_role_map", side_effect=AssertionError("unexpected SSH")),
-              patch.object(accounts, "_start_session_counts_fetch", return_value=False),
-              patch.object(accounts, "_observed_role_sessions", side_effect=observe),
+        with (patch.object(accounts, "read_status", return_value=reading),
               patch.object(conf_reads, "read_text", side_effect=read_text)):
             page = accounts_page.page()
         self.assertIn(b'data-context-value="283800"', page)
-        self.assertEqual(observed, [first])
+        self.assertIn(b'data-move-group="units" data-move-default-measure="fable"', page)
         self.assertEqual(read_paths, [registry])
 
     def test_max_context_tooltips_distinguish_the_saved_window_from_the_next_save(self) -> None:
@@ -3058,6 +3116,50 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
                 saved = accounts_page.save_context("unit", "251000")
                 self.assertEqual(saved, accounts_page.ContextWindowSaved("unit", 284000))
                 self.assertEqual(models_registry.parse_registry(registry.read_text(encoding="utf-8")), expected)
+
+    def test_roles_shows_the_test_route_without_changing_live_rows(self) -> None:
+        live = replace(status_row("claude1"), roles=("producers",), selected_roles=("producers",))
+        test = replace(status_row("claude3"), roles=("test_producer",),
+                       named_sessions_by_role={"test_producer": (accounts.NamedSession("fixture-producer", "busy"),)})
+        reading = accounts.StatusReading((live, test), (), (), timezone.utc, AT,
+                                         first_next_moves=first_moves(claude_move("producers", "claude2")))
+        routes = role_map.test_accounts({"test": {"claude": "claude3", "codex": "codex1"}})
+
+        def role_row(reading: accounts.StatusReading, role: str) -> str:
+            table = accounts_page.board(reading).split('<h2>Roles</h2>', 1)[1]
+            return table.split(f">{role}</span>", 1)[1].split("</tr>", 1)[0]
+
+        routed = replace(reading, test_routes=routes)
+        test_row = role_row(routed, "test_producer")
+        self.assertIn('<td class="left"><span class="default bold">claude3</span></td>', test_row)
+        self.assertNotIn("no account", test_row)
+        for role in ("producers", "showrunners", "units", "workers"):
+            with self.subTest(role=role):
+                self.assertEqual(role_row(routed, role), role_row(reading, role))
+
+    def test_roles_shows_a_changed_test_route_before_sessions_move(self) -> None:
+        claude = replace(status_row("claude3"), roles=("test_producer",),
+                         named_sessions_by_role={"test_producer": (accounts.NamedSession("claude-producer", "busy"),)})
+        codex = replace(status_row("codex1"), tool="codex", roles=("test_producer", "test_unit"),
+                        role_counts=(accounts.RoleSessionCounts(1, 0, 0, 0), accounts.RoleSessionCounts(1, 0, 0, 0)))
+        reading = accounts.StatusReading((claude, codex), (), (), timezone.utc, AT)
+
+        def row(role: str, route: role_map.TestAccounts) -> str:
+            table = accounts_page.board(replace(reading, test_routes=route)).split('<h2>Roles</h2>', 1)[1]
+            return table.split(f">{role}</span>", 1)[1].split("</tr>", 1)[0]
+
+        def account_cell(*labels: str) -> str:
+            spans = ", ".join(rf'<span class="default bold"[^>]*>{re.escape(label)}</span>' for label in labels)
+            return f'<td class="left">{spans}</td>'
+
+        self.assertRegex(row("test_producer", role_map.TestAccounts("claude3", "codex1")), account_cell("claude3", "codex1"))
+        changed = role_map.TestAccounts("claude4", "codex2")
+        producer = row("test_producer", changed)
+        self.assertRegex(producer, account_cell("claude4", "codex2"))
+        self.assertNotIn("no account", producer)
+        self.assertRegex(row("test_unit", changed), account_cell("codex2"))
+        self.assertIn('<td class="left"><span class="inactive">no account</span></td>',
+                      row("test_unit", role_map.TestAccounts(claude="claude4")))
 
     def test_roles_shows_each_account_and_keeps_the_total(self) -> None:
         rows = (
@@ -3125,6 +3227,7 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
 
     def test_roles_count_live_code_mode_sessions_by_role_and_in_total(self) -> None:
         from scripts.herdr import herdr, pane_launch
+        from scripts.lib import transcripts
         from scripts.message import sessions
 
         def member(index: int, name: str, kind: staff.Kind) -> staff.StaffRow:
@@ -3155,7 +3258,10 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
               patch.object(accounts, "_session_config_dir", return_value=account.ConfiguredClaudeFolder(directory)),
               patch.object(herdr, "process_environment",
                            side_effect=[{code_mode.CODE_MODE_ENV: value} for value in ("0", "1", "0")]),
-              patch.object(accounts.SessionModelReader, "claude", return_value=accounts.SessionModelUnknown())):
+              patch.object(accounts.SessionModelReader, "claude", return_value=accounts.SessionModelUnknown()),
+              patch.object(transcripts, "open_transcript", side_effect=AssertionError("status opened a transcript")),
+              patch.object(transcripts, "transcript_paths", side_effect=AssertionError("status searched transcripts")),
+              patch.object(code_mode, "transcript_paths", side_effect=AssertionError("Code Mode searched transcripts"))):
             observed = scan(accounts.GroupAccounts(units="claude1", showrunners="claude1"),
                             include_workers=False, include_models=True, model_reader=accounts.SessionModelReader())
         rows, _ = count((replace(status_row("claude1"), folder=str(directory)),), observed)
@@ -3412,6 +3518,28 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
         self.assertEqual(warning(total), "4 not running: 3 paused (tile, 2 names unknown), 1 exited (fix2)")
         self.assertEqual(roles_table.count('<span class="not-running" id="role-not-running-'), 3)
 
+    def test_codex_pair_keeps_its_test_worker_account(self) -> None:
+        home = self.review_root.parent / ".codex1"
+        observed = accounts.LocalRoleSessions({(home, "test_worker"): {"fixture-worker": "busy"}},
+                                              {}, (), (), (), False, frozenset())
+        for working in ("codex1", "codex2"):
+            with self.subTest(working=working):
+                rows = tuple(replace(status_row(label), tool="codex", folder=str(home.with_name(f".{label}")),
+                                     roles=("workers" if label == working else "spare",))
+                             for label in ("codex1", "codex2"))
+                counted, _ = accounts._count_role_sessions(rows, observed, include_test=True)  # pyright: ignore[reportPrivateUsage]
+                reading = accounts.StatusReading(counted, (), (), timezone.utc, AT, test_routes=role_map.TestAccounts(codex="codex1"),
+                                                 first_next_moves=accounts.FirstNextMoveEntries())
+                with patch.object(quota_state, "no_worker_mode", return_value=False):
+                    table = accounts_page.board(reading).split('<h2>Roles</h2>', 1)[0]
+                tip = f"codex1 and codex2 alternate when available. {working} is working right now."
+                self.assertEqual(table.count(tip), 2)
+                self.assertIn('id="pair-auto-codex1-tip"', table)
+                self.assertIn('id="pair-auto-codex2-tip"', table)
+                test_row, = [row for row in table.split("</tr>") if ">test_worker</span>" in row]
+                self.assertIn('data-account-row="codex1"', test_row)
+                self.assertNotIn("pair-auto-", test_row)
+
     def test_codex_pair_rows_carry_the_tint_and_the_hover_text(self) -> None:
         statusline = Path(os.environ["CONF_DIR"]) / "statusline.conf"
         base = statusline.read_text(encoding="utf-8")
@@ -3587,10 +3715,10 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                      "claude4": history(40, 10, 16),
                      "codex1": history(40, 15), "codex2": history(40, 5)}
         reading = accounts.StatusReading(rows, (), (), ZoneInfo("America/New_York"), AT)
-        with (patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory(histories, {})) as read,
+        with (patch.object(run_out, "read_page_history", return_value=run_out.AccountReadingHistory(histories, {})) as read,
               patch.object(accounts, "read_status", return_value=reading)):
             markup = accounts_page.page().decode()
-        read.assert_called_once_with(run_out.READINGS_LOG)
+        read.assert_called_once_with(run_out.READINGS_LOG, ANY)
 
         table = markup.split('aria-label="Accounts"', 1)[1].split("</table>", 1)[0]
         lines = table.split("<tbody>", 1)[1].split("</tr>")[:-1]
@@ -3633,7 +3761,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         )
         for name, state, stored, rate, empty in scenarios:
             history = run_out.AccountReadingHistory({"claude6": stored}, {})
-            with self.subTest(name=name), patch.object(run_out, "read_account_history", return_value=history):
+            with self.subTest(name=name), patch.object(run_out, "read_page_history", return_value=history):
                 reading = accounts.StatusReading((state,), (), (), timezone.utc, AT)
                 markup = accounts_page.board(reading)
                 line = markup.split('data-account-row="claude6"', 1)[1].split("</tr>", 1)[0]
@@ -3647,12 +3775,53 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         row = replace(status_row("claude6"), running_since=AT + timedelta(milliseconds=200))
         history = run_out.AccountReadingHistory({row.label: [
             run_out.Reading(AT - timedelta(minutes=age), 40 - age / 5) for age in range(60, 0, -10)]}, {})
-        with patch.object(run_out, "read_account_history", return_value=history):
+        with patch.object(run_out, "read_page_history", return_value=history):
             reading = accounts.StatusReading((row,), (), (), timezone.utc, AT + timedelta(milliseconds=800))
             markup = accounts_page.board(reading)
         line = markup.split('data-account-row="claude6"', 1)[1].split("</tr>", 1)[0]
         self.assertIn(">12.0%</td>", line)
         self.assertIn('<time datetime="2026-11-15T20:00:', line)
+
+    def test_page_uses_only_the_recent_history_snapshot(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
+        row = status_row("claude1")
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
+        old = {"account": row.label, "at": (AT - timedelta(days=2)).isoformat(), "remaining": 85}
+        recent = [{"account": row.label, "at": (AT - timedelta(minutes=age)).isoformat(),
+                   "remaining": 60 + age / 6} for age in range(60, 0, -10)]
+        path = run_out.READINGS_LOG
+        snapshot = path.with_suffix(".page-history-v1")
+        full_cache = path.with_suffix(".history-v1.json")
+        self.publish_rate_history([*([old] * 34_000), *recent])
+        _ = run_out.read_account_history(path)
+        self.assertGreater(path.stat().st_size, 2_000_000)
+        self.assertGreater(full_cache.stat().st_size, 1_000_000)
+        saved = snapshot.read_bytes()
+        self.assertLess(len(saved), 4096)
+
+        for state in ("current", "missing", "damaged", "stale"):
+            with self.subTest(state=state):
+                if state == "missing":
+                    snapshot.unlink()
+                elif state == "damaged":
+                    _ = snapshot.write_bytes(b"{")
+                elif state == "stale":
+                    _ = snapshot.write_bytes(saved)
+                    with path.open("a", encoding="utf-8") as log:
+                        _ = log.write(json.dumps(recent[-1]) + "\n")
+                with (patch.object(Path, "open", autospec=True, side_effect=Path.open) as opened,
+                      patch.object(accounts, "read_status", return_value=reading)):
+                    markup = accounts_page.page().decode()
+                opened_paths = [entry.args[0] for entry in opened.call_args_list]
+                self.assertNotIn(path, opened_paths)
+                self.assertNotIn(full_cache, opened_paths)
+                cell = markup.split('data-account-row="claude1"', 1)[1].split("</tr>", 1)[0]
+                if state == "current":
+                    self.assertIn(">10.0%</td>", cell)
+                else:
+                    self.assertIn('title="No usage rate is available."', cell)
+                if state == "missing":
+                    self.assertFalse(snapshot.exists())
 
     def test_claude_account_shows_a_projection_past_its_reset(self) -> None:
         _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
@@ -3661,7 +3830,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         records = ({"account": row.label, "at": (AT - timedelta(minutes=age)).isoformat(),
                     "remaining": 30 + age // 30}
                    for age in range(60, -1, -10))
-        _ = run_out.READINGS_LOG.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+        self.publish_rate_history(records)
         reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
         with patch.object(accounts, "read_status", return_value=reading):
             markup = accounts_page.page().decode()
@@ -3673,8 +3842,10 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
 
     def test_empty_at_uses_the_weekly_reset_format_and_left_color(self) -> None:
         _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
-        for after, expected, left, tone in ((timedelta(hours=12), "22:00", 7, "error"),
-                                            (timedelta(days=6), "Sat 10:00", 18, "warning"),
+        _ = write_config_fixture(conf.path("review_links"),
+                                 "accounts_quota_warning_percent=18\naccounts_quota_urgent_percent=3\n")
+        for after, expected, left, tone in ((timedelta(hours=12), "22:00", 2, "error"),
+                                            (timedelta(days=6), "Sat 10:00", 8, "warning"),
                                             (timedelta(days=7), "22 Nov", 60, "success")):
             with self.subTest(after=after, left=left):
                 at = AT + after
@@ -3683,7 +3854,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                 with patch.object(run_out, "weekly_run_out", return_value=run_out.RunOutAt(at)):
                     markup = accounts_page.board(reading)
                 line = markup.split('data-account-row="codex1"', 1)[1].split("</tr>", 1)[0]
-                self.assertIn(f'<span class="{tone}">{left:.1f}%</span>', line)
+                self.assertRegex(line, fr'<span class="{tone}"(?: style="[^"]+")?>{left}\.0%</span>')
                 self.assertIn(f'<td class="right"><time datetime="{at.isoformat()}" class="{tone}" '
                               + f'title="At this rate, quota lasts until the weekly reset.">{expected}</time></td>', line)
                 self.assertIn(f">{expected}</span></span></td>", line)
@@ -3710,7 +3881,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                 if scenario == "weekly only":
                     for record in found:
                         del record["claude_spend"]
-                _ = run_out.READINGS_LOG.write_text("".join(json.dumps(record) + "\n" for record in found))
+                self.publish_rate_history(found)
                 view = row
                 if scenario == "local switch off":
                     view = replace(row, claude_credit_use=agent_accounts.CreditsOff())
@@ -3742,7 +3913,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         records = ({"account": row.label, "at": (AT - timedelta(minutes=age)).isoformat(),
                     "remaining": 0, "credits": 1200 + age * 10}
                    for row in rows for age in range(60, -1, -10))
-        _ = run_out.READINGS_LOG.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+        self.publish_rate_history(records)
         reading = accounts.StatusReading(rows, (), (), timezone.utc, AT)
         with patch.object(accounts, "read_status", return_value=reading):
             markup = accounts_page.page().decode()
@@ -3764,7 +3935,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                       credits=1100, read_at=AT - timedelta(minutes=10), running_since=start)
         histories = run_out.AccountReadingHistory({}, {"codex2": credit_history})
         for age in (10, 5):
-            with self.subTest(age=age), patch.object(run_out, "read_account_history", return_value=histories):
+            with self.subTest(age=age), patch.object(run_out, "read_page_history", return_value=histories):
                 current = replace(row, credit_read_at=AT - timedelta(minutes=age))
                 reading = accounts.StatusReading((current,), (), (), timezone.utc, AT)
                 markup = accounts_page.board(reading)
@@ -3782,7 +3953,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         row = replace(status_row("claude1"), weekly_left_percent=60)
         records = ({"account": "claude1", "at": (AT - timedelta(minutes=age)).isoformat(), "remaining": remaining}
                    for age, remaining in ((60, 62), (50, 62), (40, 61), (30, 61), (20, 60), (10, 60)))
-        _ = run_out.READINGS_LOG.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+        self.publish_rate_history(records)
         reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
         with patch.object(accounts, "read_status", return_value=reading):
             markup = accounts_page.page().decode()
@@ -3790,7 +3961,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         claude1 = markup.split('data-account-row="claude1"', 1)[1].split("</tr>", 1)[0]
         # Two points in the last hour; the value last changed 20 minutes ago, so 0.7 points are gone.
         self.assertIn("2.0%</td>", claude1)
-        self.assertIn('<span class="success">59.3%</span>', claude1)
+        self.assertIn('<span class="success" style="color:var(--quota-green)">59.3%</span>', claude1)
         self.assertEqual(rendered_sort_orders(markup, "accounts")["left"], [0])
 
     def _fable_status_row(self, label: str, *, observed: datetime, reset: datetime | note_file.NoResetKnown,
@@ -3813,7 +3984,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                     "fable_remaining": left, "fable_reset": reset.isoformat()}
                    for age in (39, 30, 21, 12, 3)
                    for label, left in (("claude1", earlier_left if age > 12 else 42), ("claude2", 42)))
-        _ = run_out.READINGS_LOG.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+        self.publish_rate_history(records)
         return accounts.StatusReading(tuple(
             self._fable_status_row(label, observed=AT, reset=reset) for label in ("claude1", "claude2")
         ), (), (), timezone.utc, AT)
@@ -3828,7 +3999,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                 targets = cast(list[accounts_page.MoveTarget], json.loads(html.unescape(encoded[1])))
                 for label, text in (("claude1", expected), ("claude2", "42%")):
                     row = markup.split(f'data-account-row="{label}"', 1)[1].split("</tr>", 1)[0]
-                    self.assertIn(f'<span class="success">{text}</span>', row)
+                    self.assertIn(f'<span class="success" style="color:var(--quota-green)">{text}</span>', row)
                     self.assertEqual(next(target[4] for target in targets if target[0] == label), text)
                 orders = rendered_sort_orders(markup, "accounts")
                 self.assertEqual(orders["Fable left"], [0, 1])
@@ -3864,13 +4035,12 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                     if isinstance(sample_reset, datetime):
                         record["fable_reset"] = sample_reset.isoformat()
                     records.append(record)
-                _ = run_out.READINGS_LOG.write_text("".join(json.dumps(record) + "\n" for record in records),
-                                                    encoding="utf-8")
+                self.publish_rate_history(records)
                 row = self._fable_status_row("claude1", observed=AT, reset=current_reset, left=100)
                 reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
                 markup = accounts_page.board(reading)
                 cell = markup.split('data-account-row="claude1"', 1)[1].split("</tr>", 1)[0]
-                self.assertIn('<span class="success">100%</span>', cell)
+                self.assertIn('<span class="success" style="color:var(--quota-green)">100%</span>', cell)
 
     def test_credit_rate_uses_the_store_time_and_shows_a_forecast_past_reset(self) -> None:
         _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
@@ -3878,13 +4048,13 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                       credits=1100, credit_read_at=AT - timedelta(minutes=5), resets_at=AT + timedelta(hours=1))
         records = ({"account": row.label, "at": (AT - timedelta(minutes=age)).isoformat(),
                     "remaining": 0, "credits": 1200} for age in range(60, 0, -10))
-        _ = run_out.READINGS_LOG.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+        self.publish_rate_history(records)
         reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
         with (patch.object(accounts, "read_status", return_value=reading),
-              patch.object(run_out, "read_account_history", wraps=run_out.read_account_history) as read):
+              patch.object(run_out, "read_page_history", wraps=run_out.read_page_history) as read):
             markup = accounts_page.page().decode()
 
-        read.assert_called_once_with(run_out.READINGS_LOG)
+        read.assert_called_once_with(run_out.READINGS_LOG, ANY)
         codex2 = markup.split('data-account-row="codex2"', 1)[1].split("</tr>", 1)[0]
         self.assertIn('to Sun 11-15 14:55 UTC.">109.1 credits</td>', codex2)
         empty_at = AT + timedelta(hours=10, minutes=5)
@@ -3925,7 +4095,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         row = replace(status_row(destination), weekly_left_percent=96 if partial else 100, selected_roles=("units",),
                       login="", read_at=read_at, role_counts=(accounts.RoleSessionCounts(member_count, 0, 0, 0),))
         reading = accounts.StatusReading((row,), (), (), ZoneInfo("America/New_York"), AT)
-        with (patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory(readings, {})),
+        with (patch.object(run_out, "read_page_history", return_value=run_out.AccountReadingHistory(readings, {})),
               patch.object(accounts, "read_status", return_value=reading),
               patch.object(moves, "read_move_progress", return_value=history) as read_moves):
             markup = accounts_page.page().decode()
@@ -3945,7 +4115,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         exhausted_at = moved_at + timedelta(minutes=5)
         self._write_rate_role_selections(("units", "claude2", moved_at))
         histories = {"claude2": [run_out.Reading(moved_at, 98), run_out.Reading(exhausted_at, 100)]}
-        with patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory(histories, {})):
+        with patch.object(run_out, "read_page_history", return_value=run_out.AccountReadingHistory(histories, {})):
             for checked_at in (exhausted_at, AT):
                 with self.subTest(checked_at=checked_at):
                     row = replace(status_row("claude2"), selected_roles=("units",), weekly_left_percent=0,
@@ -3985,7 +4155,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         history = [run_out.Reading(moved_at - timedelta(minutes=age), 98 - age / 5) for age in reversed(ages)]
         with (patch.object(accounts, "read_status", return_value=reading),
               patch.object(moves, "read_move_progress", return_value=(move,)),
-              patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory({"claude1": history}, {}))):
+              patch.object(run_out, "read_page_history", return_value=run_out.AccountReadingHistory({"claude1": history}, {}))):
             markup = accounts_page.page().decode()
         self.assertIn('title="Last known good: units used 12.0%/hour on claude1 until Sun 11-15 14:50 UTC."', markup)
         self.assertIn(">23:20</time>", markup)
@@ -4013,7 +4183,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
         with (patch.object(accounts, "read_status", return_value=reading),
               patch.object(moves, "read_move_progress", return_value=(automatic, console)),
-              patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory(histories, {}))):
+              patch.object(run_out, "read_page_history", return_value=run_out.AccountReadingHistory(histories, {}))):
             markup = accounts_page.page().decode()
         line = markup.split('data-account-row="claude2"', 1)[1].split("</tr>", 1)[0]
         self.assertIn('title="Last known good: units used 12.0%/hour on claude1 until Sun 11-15 14:50 UTC.">12.0%</td>',
@@ -4037,7 +4207,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
         self.assertEqual(moves.read_move_progress(), ())
         with (patch.object(accounts, "read_status", return_value=reading),
-              patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory(histories, {}))):
+              patch.object(run_out, "read_page_history", return_value=run_out.AccountReadingHistory(histories, {}))):
             markup = accounts_page.page().decode()
         self.assertIn('title="Last known good: units used 12.0%/hour on claude1 until Sun 11-15 14:50 UTC.">12.0%</td>',
                       markup)
@@ -4063,7 +4233,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
         with (patch.object(accounts, "read_status", return_value=reading),
               patch.object(moves, "read_move_progress", return_value=(move,)) as read_moves,
-              patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory({"claude1": readings}, {})),
+              patch.object(run_out, "read_page_history", return_value=run_out.AccountReadingHistory({"claude1": readings}, {})),
               patch.object(accounts, "roles_history_file", return_value=path) as history_path):
             markup = accounts_page.page().decode()
         read_moves.assert_called_once_with()
@@ -4110,7 +4280,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
         with (patch.object(accounts, "read_status", return_value=reading),
               patch.object(moves, "read_move_progress", return_value=(later,)),
-              patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory(histories, {}))):
+              patch.object(run_out, "read_page_history", return_value=run_out.AccountReadingHistory(histories, {}))):
             markup = accounts_page.page().decode()
         line = markup.split('data-account-row="claude2"', 1)[1].split("</tr>", 1)[0]
         self.assertIn('title="Last known good: units used 12.0%/hour on claude1 until Sun 11-15 14:50 UTC.">12.0%</td>',
@@ -4138,7 +4308,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         row = replace(status_row("claude2"), selected_roles=("units",), weekly_left_percent=58, read_at=read_at)
         reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
         with (patch.object(accounts, "read_status", return_value=reading),
-              patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory(histories, {}))):
+              patch.object(run_out, "read_page_history", return_value=run_out.AccountReadingHistory(histories, {}))):
             markup = accounts_page.page().decode()
         line = markup.split('data-account-row="claude2"', 1)[1].split("</tr>", 1)[0]
         self.assertIn('title="Partial data: 5 min of readings since Sun 11-15 14:34 UTC, '
@@ -4162,7 +4332,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         destination = replace(status_row("claude2"), login="", selected_roles=("units",), weekly_left_percent=100)
         reading = accounts.StatusReading((source, destination), (), (), timezone.utc, AT)
         with (patch.object(accounts, "read_status", return_value=reading),
-              patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory({"claude1": history}, {}))):
+              patch.object(run_out, "read_page_history", return_value=run_out.AccountReadingHistory({"claude1": history}, {}))):
             for offset, expected_time, expected_rate in ((-2, "14:51", 12.0), (2, "14:55", 13.2)):
                 with self.subTest(offset=offset):
                     moved_at = reset + timedelta(minutes=offset)
@@ -4189,7 +4359,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         reading = accounts.StatusReading((destination,), (), (), timezone.utc, AT)
         with (patch.object(accounts, "read_status", return_value=reading),
               patch.object(moves, "read_move_progress", return_value=()),
-              patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory({"claude1": history}, {}))):
+              patch.object(run_out, "read_page_history", return_value=run_out.AccountReadingHistory({"claude1": history}, {}))):
             markup = accounts_page.page().decode()
         line = markup.split('data-account-row="claude2"', 1)[1].split("</tr>", 1)[0]
         self.assertIn('title="Last known good: producers used 12.0%/hour on claude1 until Sun 11-15 14:50 UTC.">12.0%</td>',
@@ -4214,7 +4384,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
         with (patch.object(accounts, "read_status", return_value=reading),
               patch.object(moves, "read_move_progress", return_value=()),
-              patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory(histories, {}))):
+              patch.object(run_out, "read_page_history", return_value=run_out.AccountReadingHistory(histories, {}))):
             markup = accounts_page.page().decode()
         line = markup.split('data-account-row="claude2"', 1)[1].split("</tr>", 1)[0]
         self.assertIn('title="Last known good: producers used 12.0%/hour on claude1 until Sun 11-15 14:50 UTC.">12.0%</td>',
@@ -4224,7 +4394,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         lookback = 40
         _ = write_config_fixture(conf.path("accounts"), f"rate.lookback_minutes={lookback}\n")
         moved_at = AT - timedelta(minutes=10)
-        map_path = accounts.groups_file()
+        map_path = checked_groups_file(accounts.groups_file())
         map_path.parent.mkdir(parents=True, exist_ok=True)
         _ = map_path.write_text(json.dumps({"showrunners": "claude1"}))
         with patch.object(role_map, "is_role_map_host", return_value=True):
@@ -4243,8 +4413,10 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
             "group": "producers", "label": "claude3", "source_account": "claude2",
             "at": (AT - timedelta(minutes=2)).isoformat(), "move_id": "b" * 32, "stopped": True,
         }) + "\n"
+        rates = run_out.AccountReadingHistory({"claude1": history}, {})
         with (patch.object(accounts, "read_status", return_value=reading),
-              patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory({"claude1": history}, {})),
+              patch.object(run_out, "read_page_history", return_value=rates),
+              patch.object(run_out, "read_account_history", return_value=rates),
               patch.object(accounts, "_stored_claude_rate_rows", return_value=(row,))):
             for batches, stopped in (((), ""), ((newer,), ""), ((), stopped_entry)):
                 with (self.subTest(batches=batches, stopped=bool(stopped)),
@@ -4272,7 +4444,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                    for step in range(12, -1, -1)]
         histories = {"claude1": [*history, run_out.Reading(reset, 1)], "claude2": history}
         reading = accounts.StatusReading(rows, (), (), timezone.utc, AT)
-        with patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory(histories, {})):
+        with patch.object(run_out, "read_page_history", return_value=run_out.AccountReadingHistory(histories, {})):
             markup = accounts_page.board(reading)
 
         table = markup.split('aria-label="Accounts"', 1)[1].split("</table>", 1)[0]
@@ -4429,7 +4601,7 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
         model = "gpt-6.2-sol"
         arguments = ["codex", f"--model={model}", "--config=model_reasoning_effort=high"]
         with (patch.object(reader, "_footer", side_effect=[(f"{model} high · fixture",), ()]),
-              patch.object(reader, "_worker_launch", return_value=(arguments, accounts.NoRunningSessionStart()))):
+              patch.object(reader, "_worker_launch", return_value=accounts.WorkerModelLaunch(arguments, 42, "start"))):
             footer = reader.worker(home, "fixture-footer", "codex", staff_pane="fixture:footer")
             launch = reader.worker(home, "fixture-launch", "codex", staff_pane="fixture:launch")
         assert isinstance(footer, accounts.ObservedSessionModel)
@@ -4452,6 +4624,64 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
                       model_row)
         self.assertIn(f'id="model-count-{model}-high-designer" tabindex="0" aria-label="1: design-job"', model_row)
         self.assertIn(">total</span>", summary)
+
+    def test_page_uses_the_saved_worker_model_with_a_hidden_footer(self) -> None:
+        from scripts.lib import transcripts
+
+        configuration = Path(os.environ["CONF_DIR"])
+        write_machine_config(configuration)
+        home = self.review_root.parent / "home"
+        codex = home / ".codex1"
+        director_id, worker_id = staff.StaffId(str(uuid4())), staff.StaffId(str(uuid4()))
+        director = staff.StaffRow(director_id, "unit", "fixture-unit", staff.StaffRoot(),
+                                  current_session=director_id, worktree=staff.PresentWorktree("natedev", home))
+        worker = staff.StaffRow(worker_id, "worker", "fixture-worker", staff.ReportsTo(director_id),
+                                current_session=worker_id, home=staff.SessionHome(codex),
+                                ownership=staff.RecordedOwnership(1, "codex", "natedev"))
+        source = codex / "sessions" / f"rollout-{worker.current_session}.jsonl"
+        source.parent.mkdir(parents=True)
+        _ = source.write_text(json.dumps({"type": "turn_context", "timestamp": AT.isoformat(),
+            "payload": {"model": "gpt-6.2-astra", "effort": "xhigh"}}) + "\n", encoding="utf-8")
+        snapshot = staff.StaffSnapshot((director, worker))
+        opened = worker_panes.OpenWorker(worker, "fixture:worker", "fixture:terminal", herdr.AgentStatus.IDLE)
+        launch = accounts.WorkerModelLaunch(["codex"], 42, "start")
+        account_row = accounts.CodexStatus("~/.codex1", codex, True, True, "codex1",
+                                           "fixture@example.invalid", "workers", (), ())
+        with (scratch_account_home(home, {"USER_ZONE": "UTC"}, clear=False),
+              patch.dict(os.environ, {"CONF_DIR": str(configuration)}),
+              patch.object(staff, "local_snapshot", return_value=snapshot),
+              patch.object(worker_panes, "observe_parents", return_value={director.id: [opened]}),
+              patch.object(session_state, "running_detached_work", return_value=session_state.NO_DETACHED_WORK),
+              patch.object(accounts.SessionModelReader, "_footer", return_value=()),
+              patch.object(accounts.SessionModelReader, "_worker_launch", return_value=launch) as launched,
+              patch.object(accounts, "_session_started_at", return_value=AT - timedelta(minutes=1)),
+              patch.object(accounts, "_local_codex_processes", return_value={}),
+              patch.object(accounts._codex_loaded_starts, "read", return_value={}),  # pyright: ignore[reportPrivateUsage]
+              patch.object(accounts, "account_statuses", return_value=[]),
+              patch.object(accounts, "codex_statuses", return_value=[account_row]),
+              patch.object(accounts, "_status_workers_account",
+                           return_value=accounts.CodexWorkersAccount("codex1", codex)),
+              patch.object(accounts, "group_accounts", return_value=accounts.GroupAccounts()),
+              patch.object(accounts, "_start_session_counts_fetch", return_value=False),
+              patch.object(accounts, "_codex_home_login", return_value=""),
+              patch.object(role_map, "is_role_map_host", return_value=True),
+              patch.object(role_map, "ssh_role_map", side_effect=AssertionError("unexpected SSH"))):
+            accounts.record_accounts_page_observation()
+            with ExitStack() as render:
+                _ = render.enter_context(patch.object(transcripts, "open_transcript",
+                                        side_effect=AssertionError("render opened a transcript")))
+                for name in ("_read_local_role_sessions", "account_statuses", "codex_statuses", "_codex_home_login",
+                             "_default_claude_login", "_start_session_counts_fetch"):
+                    _ = render.enter_context(patch.object(accounts, name, side_effect=AssertionError(f"render called {name}")))
+                page = accounts_page.page()
+            launched.return_value = replace(launch, started="new launch")
+            source.unlink()
+            accounts.record_accounts_page_observation()
+            restarted = accounts_page.page()
+
+        self.assertIn(b'id="model-count-gpt-6.2-astra-xhigh-workers" tabindex="0" aria-label="1: fixture-worker"', page)
+        self.assertIn(b'id="model-count-unknown---workers" tabindex="0" aria-label="1: fixture-worker"', restarted)
+        self.assertNotIn(b'id="model-count-gpt-6.2-astra-xhigh-workers"', restarted)
 
     def test_models_table_total_tooltips_use_each_session_name_once(self) -> None:
         model = accounts.ObservedSessionModel("gpt-6.2-sol", "high")
@@ -4724,7 +4954,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_role_sort_preserves_the_empty_at_color(self) -> None:
-        row = replace(status_row("claude1"), roles=("units", "showrunners"), weekly_left_percent=18)
+        row = replace(status_row("claude1"), roles=("units", "showrunners"), weekly_left_percent=8)
         reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
         forecast = run_out.RunOutAt(AT + timedelta(hours=3))
         with (patch.object(accounts, "read_status", return_value=reading),
@@ -5182,7 +5412,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
         # A reset at the reading time has passed, so claude2 offers no reset.
         targets = json.dumps([["claude1", "60.0%", "#af875f", "success", "—", "default",
                                "2026-11-16T15:00:00+00:00", "Mon 11-16 15:00 UTC"],
-                              ["claude2", "12.4%", "#b294bb", "warning", "8%", "error", "", ""],
+                              ["claude2", "12.4%", "#b294bb", "warning", "8%", "warning", "", ""],
                               ["claude4", "60.0%", "", "success", "—", "default",
                                "2026-11-16T15:00:00+00:00", "Mon 11-16 15:00 UTC"]])
         self.assertIn('data-move-percent="0"', markup)
@@ -5888,17 +6118,17 @@ fetch('/results',{method:'POST',body:JSON.stringify(errors)});
         if empty_units:
             rows = tuple(replace(row, role_counts=()) if "units" in row.roles else row for row in rows)
         reading = accounts.StatusReading(rows, (), (), timezone.utc, AT, first_next_moves=first_moves(*entries))
-        unit = staff.StaffRow(staff.StaffId("test-unit-0"), "unit", "i1716-fixture-unit", staff.StaffRoot(),
+        unit = staff.StaffRow(staff.StaffId("test-unit-0"), "test_unit", "i1716-fixture-unit", staff.StaffRoot(),
                               current_session=staff.StaffId("fixture-unit-session"))
         roster = () if empty_units else (unit,)
         if mixed_showrunners:
-            roster += (staff.StaffRow(staff.StaffId("test-showrunner"), "showrunner", "i1716-fixture-showrunner",
+            roster += (staff.StaffRow(staff.StaffId("test-showrunner"), "test_showrunner", "i1716-fixture-showrunner",
                                      staff.StaffRoot(), current_session=staff.StaffId("test-showrunner-session")),)
         if mixed_showrunners or live_showrunner:
             roster += (staff.StaffRow(staff.StaffId("live-showrunner"), "showrunner", "live-showrunner",
                                      staff.StaffRoot(), current_session=staff.StaffId("live-showrunner-session")),)
         if pilot_workers:
-            worker = staff.StaffRow(staff.StaffId("test-worker"), "worker", "i1716-fixture-worker", staff.ReportsTo(unit.id),
+            worker = staff.StaffRow(staff.StaffId("test-worker"), "test_worker", "i1716-fixture-worker", staff.ReportsTo(unit.id),
                                     current_session=staff.StaffId("fixture-worker-session"),
                                     role=staff.KnownWorkerRole("impl"))
             roster = (unit, worker)
@@ -7067,13 +7297,13 @@ window.fetch=async(path,options)=>{
         self.assertNotIn('id="model-count-gpt-6.2-astra-xhigh-workers"', markup)
         self.assertNotIn(stale.name, markup)
 
-    def test_move_form_classifies_live_workers_with_an_unreadable_claude_registry(self) -> None:
+    def test_move_form_separates_test_jobs_with_an_unreadable_claude_registry(self) -> None:
         director = staff.StaffRow(staff.StaffId(str(uuid4())), "unit", "fixture-director", staff.StaffRoot(),
                                   current_session=staff.StaffId(str(uuid4())), unit_type=staff.UnitDetails("direct"))
         workers = tuple(staff.StaffRow(staff.StaffId(str(uuid4())), "worker", f"fixture-{role}",
             staff.ReportsTo(director.id), current_session=staff.StaffId(str(uuid4())), role=staff.KnownWorkerRole(role))
             for role in ("astra-designer", "astra-reviewer"))
-        test_worker = replace(workers[0], id=staff.StaffId(str(uuid4())),
+        test_worker = replace(workers[0], id=staff.StaffId(str(uuid4())), kind="test_worker",
                               name=f"i1716-{uuid4().hex}-4-observed-designer",
                               current_session=staff.StaffId(str(uuid4())))
         home = self.review_root.parent / ".claude1"
@@ -7087,13 +7317,17 @@ window.fetch=async(path,options)=>{
         with (patch.object(accounts, "read_status", return_value=reading),
               patch.object(quota_state, "no_worker_mode", return_value=False)):
             markup = accounts_page.page(document_jobs=staff.StaffSnapshot((director, *workers, test_worker)), serve_move_form=True).decode()
+        roles = re.search(r'<table\b[^>]* aria-label="Roles">.*?</table>', markup, re.S)
+        models = re.search(r'<table\b[^>]* aria-label="Models">.*?</table>', markup, re.S)
+        assert roles is not None and models is not None
+        rows = cast(list[str], re.findall(r'<tr\b[^>]*>.*?</tr>', roles[0], re.S))
+        test_row, = [line for line in rows if 'aria-label="test_worker busy sessions' in line]
+        self.assertIn('id="role-count-test_worker-busy" tabindex="0" aria-label="1: claude1: 1"', test_row)
+        self.assertNotIn(test_worker.name, models[0])
         for role in ("designer", "reviewer"):
             with self.subTest(role=role):
-                self.assertIn(f'data-model-sort="{role}"', markup)
-                count = 2 if role == "designer" else 1
-                self.assertIn(f'aria-label="{count}:', markup)
-                self.assertIn(f"fixture-astra-{role}", markup)
-        self.assertIn(f"fixture-astra-designer, {test_worker.name}", markup)
+                self.assertIn(f'data-model-sort="{role}"', models[0])
+                self.assertIn(f'aria-label="1: fixture-astra-{role}"', models[0])
 
     def test_document_jobs_show_local_counts_and_names_independently_of_the_peer(self) -> None:
         models = Path(os.environ["MODELS_CONFIG_FILE"])
@@ -7102,24 +7336,71 @@ window.fetch=async(path,options)=>{
                 _ = models.write_text(profiles.format(effort="xhigh"), encoding="utf-8")
                 self.assert_document_job_counts_and_names(source)
 
+    def test_accounts_move_form_keeps_a_test_worker_out_of_the_live_workers_line(self) -> None:
+        live = staff.StaffRow(staff.StaffId(str(uuid4())), "worker", "fixture-live-worker", staff.STAFF_ROOT,
+                              current_session=staff.StaffId(str(uuid4())))
+        test = replace(live, id=staff.StaffId(str(uuid4())), kind="test_worker",
+                       name="fixture-renamed-test-worker", current_session=staff.StaffId(str(uuid4())),
+                       paused=staff.Paused(AT.isoformat(), "fixture", "fixture hold"))
+        record = staff.StaffSnapshot((live, test))
+        model = accounts.ObservedSessionModel("gpt-6.2-astra", "xhigh")
+        root = self.review_root.parent
+        home = root / ".claude1"
+        running = [sessions.SessionRecord(pid=pid, sessionId=member.current_session, name=member.name,
+                    messagingSocketPath="", updatedAt=1, tmux="", formerNames=[], status="busy")
+                   for pid, member in enumerate((live, test), start=100)]
+        with (patch.object(staff, "local_snapshot", return_value=record),
+              patch.object(sessions, "sessions_dir", return_value=root / "sessions"),
+              patch.object(sessions, "read_registry", return_value=sessions.RegistryRead((), ())),
+              patch.object(sessions, "running_sessions", return_value=running),
+              patch.object(pane_launch, "record_directory", return_value=root / "launches"),
+              patch.object(accounts, "_session_config_dir", return_value=account.ConfiguredClaudeFolder(home)),
+              patch.object(accounts.SessionModelReader, "worker", return_value=model),
+              patch.object(herdr, "process_environment", return_value={}),
+              patch.object(session_state, "running_detached_work", return_value=session_state.NO_DETACHED_WORK)):
+            observed = accounts._read_local_role_sessions(accounts.GroupAccounts(), include_models=True)  # pyright: ignore[reportPrivateUsage]
+        row = replace(status_row("claude1"), folder=str(home), roles=("workers",))
+        counted, _ = accounts._count_role_sessions((row,), observed, include_test=True)  # pyright: ignore[reportPrivateUsage]
+        reading = accounts.StatusReading(counted, (), (), timezone.utc, AT, local_sessions=observed)
+        with (patch.object(accounts, "read_status", return_value=reading),
+              patch.object(quota_state, "no_worker_mode", return_value=False)):
+            markup = accounts_page.page(document_jobs=record, serve_move_form=True).decode()
+        roles = re.search(r'<table\b[^>]* aria-label="Roles">.*?</table>', markup, re.S)
+        assert roles is not None
+        rows = cast(list[str], re.findall(r'<tr\b[^>]*>.*?</tr>', roles[0], re.S))
+        live_row, = [line for line in rows if 'aria-label="workers busy sessions' in line]
+        test_row, = [line for line in rows if 'aria-label="test_worker busy sessions' in line]
+        self.assertEqual(counted[0].named_sessions_by_role["workers"], (accounts.NamedSession(live.name, "busy"),))
+        self.assertNotIn(test.name, live_row)
+        self.assertIn(test.name, test_row)
+        models = re.search(r'<table\b[^>]* aria-label="Models">.*?</table>', markup, re.S)
+        assert models is not None
+        self.assertIn(f'aria-label="1: {live.name}"', models[0])
+        self.assertNotIn(test.name, models[0])
+
     def assert_document_job_counts_and_names(self, source: str) -> None:
         prefix = f"i1716-{uuid4().hex}-4"
-        showrunner = staff.StaffRow(staff.StaffId(str(uuid4())), "showrunner", f"{prefix}-showrunner", staff.StaffRoot(),
+        showrunner = staff.StaffRow(staff.StaffId(str(uuid4())), "test_showrunner", f"{prefix}-showrunner", staff.StaffRoot(),
                                     current_session=staff.StaffId(str(uuid4())))
-        director = staff.StaffRow(staff.StaffId(str(uuid4())), "unit", f"{prefix}-director", staff.ReportsTo(showrunner.id),
+        director = staff.StaffRow(staff.StaffId(str(uuid4())), "test_unit", f"{prefix}-director", staff.ReportsTo(showrunner.id),
                                   current_session=staff.StaffId(str(uuid4())), unit_type=staff.UnitDetails("direct"),
                                   worktree=staff.PresentWorktree("natedev", self.review_root.parent / "unit"))
 
-        second_director = replace(director, id=staff.StaffId(str(uuid4())), name=f"{prefix}-other-director",
+        live_showrunner = replace(showrunner, id=staff.StaffId(str(uuid4())), name="fixture-live-showrunner",
+                                  kind="showrunner", current_session=staff.StaffId(str(uuid4())))
+        second_director = replace(director, id=staff.StaffId(str(uuid4())), name="fixture-live-director",
+                                  kind="unit", parent=staff.ReportsTo(live_showrunner.id),
                                   current_session=staff.StaffId(str(uuid4())),
                                   worktree=staff.PresentWorktree("natedev", self.review_root.parent / "other-unit"))
         staff_file = Path(os.environ["STAFF_FILE"])
-        _ = staff_file.write_text(staff.StaffSnapshot((showrunner, director, second_director)).encode(), encoding="utf-8")
+        owners = (showrunner, director, live_showrunner, second_director)
+        _ = staff_file.write_text(staff.StaffSnapshot(owners).encode(), encoding="utf-8")
         folder = self.review_root.parent / "codex1"
         launch_records = self.review_root.parent / "launch-records"
 
         def worker(name: str, role: staff.WorkerRole, parent: staff.StaffRow = director) -> staff.StaffRow:
-            start = worker_admission.WorkerStartAllowed(f"{prefix}-{name}", parent.id, self.review_root.parent,
+            worker_name = f"{prefix}-{name}" if parent.kind == "test_unit" else f"fixture-{name}"
+            start = worker_admission.WorkerStartAllowed(worker_name, parent.id, self.review_root.parent,
                                                        worker_admission.NewWorkerSlot())
             with patch.object(pane_launch, "record_directory", return_value=launch_records):
                 admitted = worker_admission.publish_created(start, str(uuid4()),
@@ -7154,10 +7435,10 @@ window.fetch=async(path,options)=>{
         peer = bind_job(worker("peer-design", "astra-designer"), "designer")
         completed_jobs = (bind_job(worker("completed-design", "review"), "designer", completed=True),
                           bind_job(worker("completed-review", "review"), "reviewer", completed=True))
-        finished = replace(bind_job(worker("finished", "astra-designer"), "designer"),
+        finished = replace(worker("finished", "astra-designer", second_director),
                            exited=staff.Exited(AT.isoformat(), "fixture", "Job finished."))
-        unbound = worker("unbound", "astra-reviewer")
-        membership = staff.StaffSnapshot((showrunner, director, second_director, designer, reviewer, ordinary,
+        unbound = worker("unbound", "astra-reviewer", second_director)
+        membership = staff.StaffSnapshot((*owners, designer, reviewer, ordinary,
                                           finished, unbound, *completed_jobs))
         for member in completed_jobs:
             self.assertIsInstance(staff.resolve_document_job(membership, member.current_session), staff.ActiveDocumentJob)
@@ -7166,17 +7447,17 @@ window.fetch=async(path,options)=>{
         astra = accounts.ObservedSessionModel("gpt-6.2-astra", "xhigh")
         sol = accounts.ObservedSessionModel("gpt-6.2-sol", "high")
         non_job_model = accounts.ObservedSessionModel("gpt-6.2-sol", "medium")
-        states: dict[str, session_state.SessionState] = {
-            member.current_session: "paused" if member == reviewer else "busy"
-            for member in (designer, reviewer, ordinary, finished, unbound, *completed_jobs)}
         fixture = replace(status_row("codex1"), tool="codex", folder=str(folder), roles=("workers",),
                           selected_roles=("workers",),
-                          role_counts=(accounts.RoleSessionCounts(6, 0, 1, 0),))
-        panes_by_member = ((designer, "w1:p1"), (reviewer, "w1:p2"), (finished, "w1:p3"),
-                           (unbound, "w1:p4"), (completed_jobs[0], "w1:p5"),
-                           (completed_jobs[1], "w1:p6"), (ordinary, "w1:p7"))
+                          role_counts=(accounts.RoleSessionCounts(3, 0, 0, 0),))
+        panes_by_member = ((designer, "w1:p1"), (reviewer, "w1:p2"),
+                           (completed_jobs[0], "w1:p5"), (completed_jobs[1], "w1:p6"),
+                           (finished, "w1:p3"), (unbound, "w1:p4"), (ordinary, "w1:p7"))
+        completed_states: dict[str, session_state.SessionState] = {member.current_session: "busy" for member in completed_jobs}
         observed = accounts.LocalRoleSessions(
-            counts={(folder, "workers"): states},
+            counts={(folder, "workers"): {member.current_session: "busy" for member in (ordinary, finished, unbound)},
+                    (folder, "designer"): {designer.current_session: "busy"},
+                    (folder, "reviewer"): {reviewer.current_session: "paused"}},
             members={}, inputs=(), session_lines=(), continuation_lines=(), claude_registry_unreadable=False,
             running_claude_sessions=frozenset(),
             models={(folder, designer.current_session): astra, (folder, reviewer.current_session): astra,
@@ -7225,7 +7506,13 @@ window.fetch=async(path,options)=>{
 
         def read_status(**_options: object) -> accounts.StatusReading:
             local = accounts._read_local_role_sessions(accounts.GroupAccounts(), include_models=True)  # pyright: ignore[reportPrivateUsage]
-            counted, _ = accounts._count_role_sessions((with_peer.rows[0],), local)  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual(local.counts, {
+                (folder, "workers"): observed.counts[folder, "workers"],
+                (folder, "test_worker"): {designer.current_session: "busy", reviewer.current_session: "paused",
+                                           **completed_states},
+            })
+            self.assertEqual(local.document_workers, observed.document_workers)
+            counted, _ = accounts._count_role_sessions((with_peer.rows[0],), local, include_test=True)  # pyright: ignore[reportPrivateUsage]
             return accounts.StatusReading((*counted, peer_row), without_peer.problems, (), timezone.utc, AT,
                                           local_sessions=local)
 
@@ -7274,7 +7561,12 @@ window.fetch=async(path,options)=>{
         self.assertNotIn('<section class="card role-profiles"', live)
         self.assertIn('<section class="card role-profiles"', move_form)
         expected_move_form = render(without_peer, capacity=True, document_jobs=replace(
-            observed, document_workers={**observed.document_workers,
+            observed, counts={
+                (folder, "workers"): observed.counts[folder, "workers"],
+                (folder, "test_worker"): {designer.current_session: "busy", reviewer.current_session: "paused",
+                                           **completed_states},
+            },
+            document_workers={**observed.document_workers,
                 finished.current_session: accounts.DocumentJobSession("designer", finished.name),
                 unbound.current_session: accounts.DocumentJobSession("reviewer", unbound.name),
             }))
@@ -7291,9 +7583,10 @@ window.fetch=async(path,options)=>{
 
         live_models = re.search(r'<table aria-label="Models">.*?</table>', live, re.S)
         assert live_models is not None
-        worker_names = ", ".join(sorted((designer.name, reviewer.name)))
-        self.assertIn(f'id="model-count-{astra.model}-{astra.effort}-workers" tabindex="0"'
-                      + f' aria-label="2: {worker_names}"', live_models[0])
+        self.assertIn(f'id="model-count-{sol.model}-{sol.effort}-workers" tabindex="0"'
+                      + f' aria-label="1: {ordinary.name}"', live_models[0])
+        for member in (designer, reviewer, *completed_jobs):
+            self.assertNotIn(member.name, live_models[0])
         for role in ("designer", "reviewer"):
             self.assertNotIn(f'data-model-sort="{role}"', live_models[0])
 
@@ -7328,8 +7621,8 @@ window.fetch=async(path,options)=>{
                 self.assertIn(f'id="model-count-{model.model}-{model.effort}-{role}" tabindex="0"'
                               + f' aria-label="1: {member.name}" data-model-sessions="{member.name}"', markup)
         self.assertNotIn("held", markup.casefold())
-        non_jobs = ", ".join(sorted(member.name for member in (finished, unbound, *completed_jobs)))
-        self.assertIn(f'aria-label="4: {non_jobs}"', markup)
+        non_jobs = ", ".join(sorted(member.name for member in (finished, unbound)))
+        self.assertIn(f'aria-label="2: {non_jobs}"', markup)
         for role in ("designer", "reviewer"):
             self.assertNotIn(f'id="model-count-{non_job_model.model}-{non_job_model.effort}-{role}"', markup)
         self.assertIn(f"1 paused ({reviewer.name})", available)
@@ -7358,12 +7651,15 @@ window.fetch=async(path,options)=>{
             for seconds in (15, 37):
                 with self.subTest(refresh_seconds=seconds):
                     _ = write_config_fixture(settings, f"page_refresh_seconds={seconds}\naccounts_move_refresh_seconds=3\n")
+                    claude_home = Path(temporary) / ".claude-fixture"
+                    source = accounts.AccountsPageUsage(agent_accounts.ClaudeConfigHome(
+                        claude_home, agent_accounts.ClaudeConfigLayout.EXPLICIT))
                     with (patch.object(accounts, "read_status", return_value=reading) as status,
-                          patch.dict(os.environ, {"CONF_DIR": temporary, "USER_ZONE": "UTC"})):
+                          patch.dict(os.environ, {"CONF_DIR": temporary, "USER_ZONE": "UTC",
+                                                  "CLAUDE_CONFIG_DIR": str(claude_home)})):
                         page = accounts_page.page().decode()
-                    source: object = status.call_args.kwargs["source"]  # pyright: ignore[reportAny]
-                    self.assertIsInstance(source, accounts.StoredUsageOnly)
-                    status.assert_called_once_with(source=accounts.StoredUsageOnly(), include_models=True, include_upcoming_move_lines=False)
+                    status.assert_called_once_with(source=source, include_models=True,
+                                                   include_upcoming_move_lines=False, account_config=ANY)
                     self.assertIn("<div data-accounts>", page)
                     self.assertIn(console_theme.CSS, page)
                     self.assertIn(page_frame.STYLE, page)
@@ -7458,6 +7754,19 @@ window.fetch=async(path,options)=>{
         with (patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired((), 30)),
               self.assertRaisesRegex(OSError, "took longer than 30 s")):
             _ = accounts_page.render()
+
+    def test_render_entry_point_keeps_console_actions_out_of_the_child(self) -> None:
+        import sys
+
+        output = io.BytesIO()
+        reading = accounts.StatusReading((status_row("claude1"),), (), (), timezone.utc, AT)
+        with (patch.dict(sys.modules, {"scripts.review_links.console_tune": None, "scripts.review_links.change_page": None}),
+              patch.object(sys, "stdout", SimpleNamespace(buffer=output)),
+              patch.object(accounts, "read_status", return_value=reading),
+              self.assertRaises(SystemExit) as result):
+            _ = runpy.run_path(accounts_page.__file__, run_name="__main__")
+        self.assertEqual(result.exception.code, 0)
+        self.assertIn(b'data-account-row="claude1"', output.getvalue())
 
     def test_new_item_opens_above_the_color_picker_and_its_screenshot_shows_the_picker(self) -> None:
         from scripts.review_links.test_page_frame import PAGE_OWNER, WINDOW_BROWSERS, WINDOW_PROBE, window_probe_results

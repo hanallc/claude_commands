@@ -144,10 +144,10 @@ class NoShownOwner:
 
 def console_owner(members: staff.StaffSnapshot, identity: staff.StaffId) -> staff.OwnerResolution:
     """Resolve test ownership and keep the existing route for live rows."""
-    from scripts.production.development_roles import is_test_role
+    from scripts.production.development_roles import is_test_kind
 
     row = members.by_id(identity)
-    if row is not None and not is_test_role(row.name):
+    if row is not None and not is_test_kind(row.kind):
         return staff.LegacyOwner(row)
     return staff.resolve_owner(members, identity)
 
@@ -459,6 +459,12 @@ ITEM_TYPE_STYLES = {"bug": ("bug", "#ed876b"), "enhancement": ("sparkles", "#efb
                     "investigation": ("microscope", "#1cc1b5"), "proposal": ("lamp", "#ed7da9"),
                     "question": ("circle-help", "#af90ed"), "task": ("list-checks", "#4fd1d9")}
 
+NEW_MARK_STYLE = """
+.new-mark{display:grid;place-items:center;margin-left:auto;color:light-dark(#2849a3,#c2d4ff)}
+.new-mark svg{width:14px;height:14px;fill:currentColor}
+:root[data-theme="contrast"] .new-mark{color:#8cd2ff}
+"""
+
 
 def icon_svg(name: str) -> str:
     """Read a Lucide icon without a path outside the icon folder."""
@@ -502,9 +508,16 @@ if (window.frameElement?.consoleLinkHandler) {
 </script>"""
 
 
+def warning_box(words: str) -> str:
+    """The one warning box at the top of a console page; empty when there is no warning."""
+    if not words:
+        return ''
+    return f'<div class="page-warning" role="alert" data-page-warning><b>Warning</b><span>{html.escape(words)}</span></div>'
+
+
 def title(text: str, page: str, version: str = "", *, status_companion: str = "",
-          frozen_controls: str = "", status_options: Mapping[str, object] | None = None) -> str:
-    """Build the title, refresh status, and optional frozen controls."""
+          frozen_controls: str = "", status_options: Mapping[str, object] | None = None, warning: str = "") -> str:
+    """Build the warning box, the title, refresh status, and optional frozen controls."""
     options = dict(status_options) if status_options is not None else {}
     if status_options is None:
         settings = conf.read_or_repository("console")
@@ -521,7 +534,7 @@ def title(text: str, page: str, version: str = "", *, status_companion: str = ""
                         ('Failed', 'triangle-alert'), ('Paused', 'circle-pause')))
     heading = f'<h1 class="page-title">{html.escape(text)}</h1>'
     controls = f'<div data-page-top-controls>{frozen_controls}</div>' if frozen_controls else ''
-    return ((CONSOLE_LINK_SCRIPT if page == "review" else '') + PAGE_TOP + heading
+    return ((CONSOLE_LINK_SCRIPT if page == "review" else '') + warning_box(warning) + PAGE_TOP + heading
             + '<p class="page-status" data-page-status data-state="Reading" role="status" aria-live="off" '
             + f'data-status-options="{html.escape(json.dumps(options), quote=True)}" '
             + (f'data-script-version="{version}" ' if version else '') + 'data-page-facts>'
@@ -869,6 +882,14 @@ def copy_code_block(text: str) -> str:
             + '</code></pre>' + COPY_BUTTON + '</div>')
 
 
+def refused_command_detail(command: str, *, tool: str = "", reason: str = "") -> str:
+    """Keep a refused command, its tool and the permission check reason in one closed detail."""
+    label = f'<div class="refusal-tool">{html.escape(tool)}</div>' if tool else ''
+    words = f'<p class="refusal-reason">{reason}</p>' if reason else ''
+    return ('<details class="refusal-command"><summary>Refused command</summary><div class="refusal-code">'
+            + words + label + copy_code_block(command) + '</div></details>')
+
+
 def render_code_blocks(text: str, render_text: Callable[[str], str]) -> str:
     """Render code blocks and pass the text between them to the caller's renderer."""
     content: list[str] = []
@@ -912,6 +933,10 @@ STYLE = (BUTTON_STATES
 .page-status{display:flex;align-items:center;flex-wrap:wrap;gap:6px 0;font:14px/1.5 system-ui,sans-serif;
 color:var(--ink-2);margin:0 0 20px;min-height:21px;background:var(--bg,Canvas)}
 .action-failure{color:var(--error);white-space:pre-line;overflow-wrap:anywhere}
+.page-warning{display:flex;align-items:baseline;gap:12px;margin:0 0 16px;padding:12px 16px;border-radius:10px;
+font:15px/1.45 system-ui,sans-serif;color:var(--ink,CanvasText);
+border:1px solid color-mix(in srgb,var(--warning) 45%,var(--line));background:color-mix(in srgb,var(--warning) 8%,var(--card))}
+.page-warning b{color:var(--warning);font-size:12px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;white-space:nowrap}
 [data-send-held],[data-record-motion]:has([data-send-held]){display:none!important}
 .page-status>[hidden],.page-status [hidden]{display:none!important}
 .page-status>span:not(.page-status-announcement){white-space:nowrap;display:inline-flex;align-items:center;gap:6px}
@@ -1729,11 +1754,11 @@ function showFiledReceipt(toast,text,message,remove){
  text.textContent=message;toast.hidden=false;
  fadeSendToast(toast,3000).finished.then(remove,remove);
 }
-async function showImmediateReceipt(request,response,filedReceipt){
- if(!filedReceipt || !response.ok || request.closed) return;
+async function showImmediateReceipt(response,filedReceipt,isCurrent){
+ if(!filedReceipt || !response.ok || !isCurrent()) return;
  const result=await response.clone().json().catch(()=>null);
  const message=filedReceiptText(response,result,filedReceipt);
- if(!message || request.closed) return;
+ if(!message || !isCurrent()) return;
  const {toast,text}=createSendToast();
  showFiledReceipt(toast,text,message,()=>toast.remove());
 }
@@ -1872,7 +1897,7 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
  const holdStatus=first.headers.get('X-Send-Hold');
  if(holdStatus!=='held'){
   if(first.status<500 || holdStatus==='refused') request.finish();
-  if(filedReceipt) await showImmediateReceipt(request,first,filedReceipt);
+  if(filedReceipt) await showImmediateReceipt(first,filedReceipt,()=>!request.closed);
   return first;
  }
  const {hold,seconds}=await first.json();
@@ -1906,7 +1931,7 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
  }
  if(undo===true){request.finish();throw new SendUndone();}
  const result=await readHeldResult(hold,request,undo,resumable,{requestTimeoutSeconds,undoExpired,onPending});
- if(filedReceipt && !undo) await showImmediateReceipt(request,result,filedReceipt);
+ if(filedReceipt && !undo) await showImmediateReceipt(result,filedReceipt,()=>!request.closed);
  return result;
 }
 async function readHeldResult(hold,request,undo,resumable,
@@ -1959,6 +1984,7 @@ async function readHeldResult(hold,request,undo,resumable,
  }
 }
 heldFetch.newId=newHoldId;
+heldFetch.showReceipt=showImmediateReceipt;
 heldFetch.resume=(id,limits)=>{
  const request=heldRequests.get(id);
  return readHeldResult(request?.hold ?? id,request,false,true,limits);

@@ -211,8 +211,6 @@ if [[ -r "$cgroup_file" ]]; then
         fi
     done < "$cgroup_file"
 fi
-(( in_build_scope )) && exec "$real_cargo" "$@"
-
 
 # Read the layout settings that the fast path can verify.
 cargo_output_roots() {
@@ -265,8 +263,11 @@ cargo_git_config_current() {
 }
 
 cargo_output_fast_path() {
-    [[ ! ${CARGO_TARGET_DIR+x} && ! ${CARGO_BUILD_TARGET_DIR+x} &&
-       ! ${CARGO_BUILD_BUILD_DIR+x} && ! ${CARGO_HOME+x} ]] || return 1
+    [[ ! ${CARGO_HOME+x} ]] || return 1
+    if (( ! in_build_scope )); then
+        [[ ! ${CARGO_TARGET_DIR+x} && ! ${CARGO_BUILD_TARGET_DIR+x} &&
+           ! ${CARGO_BUILD_BUILD_DIR+x} ]] || return 1
+    fi
     local arg
     for arg in "$@"; do
         case "$arg" in
@@ -305,6 +306,8 @@ cargo_output_fast_path() {
        ! -e "$HOME/.cargo/config.toml" && ! -L "$HOME/.cargo/config.toml" ]] || return 1
     output=$(readlink -- "$checkout/target") || return 1
     [[ "$output" == /* && -d "$output" ]] || return 1
+    [[ "${CARGO_TARGET_DIR-$output}" == "$output" && "${CARGO_BUILD_TARGET_DIR-$output}" == "$output" &&
+       "${CARGO_BUILD_BUILD_DIR-$output}" == "$output" && "${CARGO_BUILD_BUILD_DIR-}" != *'{'* ]] || return 1
     local build_root workspace_root claude_repo_word=
     cargo_output_roots || return 1
     [[ "$output" == "$build_root/"* ]] || return 1
@@ -351,8 +354,18 @@ cargo_output_fast_path() {
     return 1
 }
 
-wrapper_path=$(readlink -f -- "${BASH_SOURCE[0]}") || exit 1
+wrapper_path=$(readlink -f -- "${BASH_SOURCE[0]}") || {
+    (( in_build_scope )) && exec "$real_cargo" "$@"
+    exit 1
+}
 wrapper_dir=${wrapper_path%/*}
+if (( in_build_scope )); then
+    # A fast-path miss must not start Python or send this step to the queue.
+    if [[ "$subcommand" != install ]]; then
+        cargo_output_fast_path "$@" || true
+    fi
+    exec "$real_cargo" "$@"
+fi
 route=direct
 if [[ "$OSTYPE" == linux* ]]; then
     hold_dir=${BUILD_HOLD_DIR:-$HOME/.local/state/build-hold}

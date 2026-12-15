@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import ast
 from concurrent.futures import ThreadPoolExecutor
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Collection, Generator, Sequence
 from datetime import datetime, timezone
 import os
 import errno
@@ -11,6 +11,7 @@ import fcntl
 import io
 import json
 import select
+import shlex
 import signal
 import shutil
 from pathlib import Path
@@ -1290,6 +1291,13 @@ for path in (original, staged, original.parent, staged / "child"):
         with folders.numbered_copy_use_lease(copy) as use:
             self.assertIsInstance(use, folders.NumberedCopyUseRefused)
 
+    def test_numbered_folder_without_copy_metadata_stays_out_of_copy_inventories(self) -> None:
+        root = folders.build_root()
+        (root / "copies-1689" / "python-objects" / "10").mkdir(parents=True)
+        self.assertEqual(list(folders.held_folder_leases()), [])
+        self.assertEqual(list(folders.copy_folders(root)), [])
+        self.assertEqual(list(folders.numbered_copy_records()), [])
+
     def test_a_damaged_lease_is_unknown_only_while_its_copy_is_held(self) -> None:
         from scripts.lib import build_copies
 
@@ -1303,6 +1311,11 @@ for path in (original, staged, original.parent, staged / "child"):
         self.assertEqual(list(folders.held_folder_leases()), [])
         with copy.path.with_suffix(".lock").open("r+b") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            lease.unlink()
+            lease.symlink_to(self.root / "missing-lease")
+            unreadable, = folders.held_folder_leases()
+            self.assertIsInstance(unreadable, folders.UnknownFolderLease)
+            self.assertEqual(unreadable.path, copy.path)
             lease.unlink()
             for fields in ("", "{invalid", '{"pid": 1}'):
                 with self.subTest(fields=fields):
@@ -1319,19 +1332,25 @@ for path in (original, staged, original.parent, staged / "child"):
     def test_lease_inventory_checks_the_lock_when_the_copy_folder_is_absent(self) -> None:
         path = folders.copy_path("claude", "proof", 1)
         path.parent.mkdir(parents=True)
+        (path.parent / "10").mkdir()
         sidecar = folders.lease_path(path)
         now = datetime.now(timezone.utc)
         started = process_start(os.getpid())
         assert isinstance(started, Started)
         owner = folders.KnownFolderLease(path, os.getpid(), started.start, now, "proof", "claude", "a" * 40, now)
-        _ = sidecar.write_text(json.dumps({
-            "pid": owner.pid, "process_start": owner.process_start, "start_time": now.isoformat(),
-            "last_use": now.isoformat(), "unit": owner.unit, "repository": owner.repository,
-            "commit": owner.commit, "released": False, "ready": False,
-        }))
         lock = path.with_suffix(".lock")
         with lock.open("xb") as descriptor:
             fcntl.flock(descriptor, fcntl.LOCK_EX)
+            build_folder_lock.mark_lock(descriptor.fileno())
+            with self.subTest(lock="held before checkout and lease creation"):
+                allocating, = folders.held_folder_leases()
+                self.assertIsInstance(allocating, folders.UnknownFolderLease)
+                self.assertEqual(allocating.path, path)
+            _ = sidecar.write_text(json.dumps({
+                "pid": owner.pid, "process_start": owner.process_start, "start_time": now.isoformat(),
+                "last_use": now.isoformat(), "unit": owner.unit, "repository": owner.repository,
+                "commit": owner.commit, "released": False, "ready": False,
+            }))
             with self.subTest(lock="held"):
                 self.assertEqual(list(folders.held_folder_leases()), [owner])
         with self.subTest(lock="free"):
@@ -3697,6 +3716,48 @@ os.execv(os.environ['EDITABLE_REAL_GIT'], [os.environ['EDITABLE_REAL_GIT'], *arg
         self.assertFalse(local.with_name(local.name + ".lock").exists())
         with self.assertRaises(StopIteration):
             _ = folders.build_folder_lock_fd(local)
+
+    def assert_cli_keeps_numbered_copy(self, *, dirty: bool) -> None:
+        from scripts.lib import build_copies
+
+        source, tip, bare = self.editable_source()
+        _ = subprocess.run(["git", "-C", str(source), "remote", "add", "origin", str(bare)],
+                           check=True, capture_output=True)
+        with build_copies.take_copy(source, tip, showrunner="tools", unit="proof",
+                                    work="test", purpose="test CLI removal") as copy:
+            path = copy.path
+        self.assertEqual(folders.build_folder_state(path), "free")
+        self.assertIsInstance(folders.numbered_copy_record(path), folders.NumberedCopySource)
+
+        nested = path / "work" / "draft"
+        targets = [path]
+        if dirty:
+            nested.mkdir(parents=True)
+            _ = (nested / "draft.txt").write_text("Uncommitted work.\n")
+            targets.append(nested)
+
+        def git_status() -> str:
+            return subprocess.check_output(["git", "-C", str(path), "status", "--porcelain"], text=True)
+
+        before = git_status()
+        self.assertEqual(bool(before), dirty, before)
+        removal = f"Use copies.py remove --copy {shlex.quote(str(path))} for a numbered build copy."
+        for target in targets:
+            with self.subTest(target=target):
+                result = self.command("remove", str(target))
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(result.stderr, f"build folders: {target}: {removal}\n")
+                self.assertTrue(target.is_dir())
+                self.assertEqual(git_status(), before)
+        if dirty:
+            self.assertEqual((nested / "draft.txt").read_text(), "Uncommitted work.\n")
+
+    def test_cli_remove_keeps_a_numbered_copy_with_uncommitted_work(self) -> None:
+        self.assert_cli_keeps_numbered_copy(dirty=True)
+
+    def test_cli_remove_keeps_a_clean_numbered_copy(self) -> None:
+        self.assert_cli_keeps_numbered_copy(dirty=False)
 
     def test_cli_call_releases_the_locks_it_took_and_keeps_the_callers(self) -> None:
         kept = folders.create_build_folder(folders.UniqueBuildFolder("kept-cli-"))
@@ -6656,6 +6717,55 @@ os._exit(0)
             _ = (path / "output").write_text("x")
         self.assertEqual(sorted(entry.name for entry in self.root.iterdir()), [])
 
+    def detached_tool_folder(self, systemd_run: Callable[[list[str]], subprocess.CompletedProcess[str]]) -> Path:
+        original = subprocess.run
+
+        def run(argv: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if argv[0] == "systemd-run":
+                return systemd_run(argv)
+            return cast(subprocess.CompletedProcess[str], original(argv, **options))  # pyright: ignore[reportArgumentType, reportCallIssue]
+
+        with (mock.patch.object(folders, "active_test_run_folder", return_value=None),
+              mock.patch.object(subprocess, "run", side_effect=run)):
+            with folders.tool_folder("copies-source", detached_removal=True) as path:
+                _ = (path / "output").write_text("x")
+        return path
+
+    def test_a_detached_removal_keeps_one_stage_for_the_removal_service(self) -> None:
+        calls: list[list[str]] = []
+
+        def started(argv: list[str]) -> subprocess.CompletedProcess[str]:
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0)
+
+        path = self.detached_tool_folder(started)
+        self.assertFalse(path.exists())
+        (stage,) = [entry for entry in self.root.iterdir() if entry.name.startswith(".removing-") and entry.is_dir()]
+        self.assertEqual((stage / "output").read_text(), "x")
+        info = stage.stat()
+        (call,) = calls
+        self.assertEqual(call[:5], ["systemd-run", "--user", "--collect", "--no-block", "--quiet"])
+        command = call[call.index("--") + 1:]
+        self.assertEqual(command[3:], ["remove-stage", str(path), stage.name, str(info.st_dev), str(info.st_ino)])
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(folders.main([*command[3:-1], str(info.st_ino + 1)]), 1)
+        self.assertIn(f"kept {stage}", errors.getvalue())
+        self.assertTrue(stage.is_dir())
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(folders.main(command[3:]), 0)
+        self.assertEqual(output.getvalue(), f"removed {stage}\n")
+        self.assertEqual(sorted(entry.name for entry in self.root.iterdir()), [])
+
+    def test_a_detached_removal_whose_service_does_not_start_removes_the_stage_here(self) -> None:
+        def refused(_argv: list[str]) -> subprocess.CompletedProcess[str]:
+            raise OSError("no user manager")
+
+        with redirect_stderr(io.StringIO()) as errors:
+            path = self.detached_tool_folder(refused)
+        self.assertIn("did not start (no user manager); removing it here", errors.getvalue())
+        self.assertFalse(path.exists())
+        self.assertEqual(sorted(entry.name for entry in self.root.iterdir()), [])
+
     def test_a_second_run_at_once_gets_a_number_and_the_name_is_free_again_after(self) -> None:
         with folders.tool_folder("verify") as first, folders.tool_folder("verify") as second:
             with folders.tool_folder("verify") as third:
@@ -6681,6 +6791,24 @@ os._exit(0)
             self.assertEqual(path, self.root / "verify-2")
         self.assertTrue((self.root / "verify").is_dir())
 
+    def test_a_name_made_between_the_check_and_the_lock_is_passed_over(self) -> None:
+        # Group 8 s50, Dec 12: another run made copies-source-3 after this run checked the name.
+        root = folders.build_root().resolve()
+        root.mkdir(parents=True, exist_ok=True)
+        made = root / "copies"
+        check_roots = folder_publication.check_publication_roots
+
+        def another_run_makes_the_folder(state: Path, names: Collection[folder_publication.VerifiedPublicationName], *,
+                                         bind: bool) -> None:
+            if not made.exists():
+                made.mkdir()
+            check_roots(state, names, bind=bind)
+
+        with (mock.patch.object(folder_publication, "check_publication_roots", another_run_makes_the_folder),
+              folders.tool_folder("copies", root) as path):
+            self.assertEqual(path, root / "copies-2")
+        self.assertTrue(made.is_dir())
+
     def test_a_folder_without_a_lease_record_is_kept_and_passed_over(self) -> None:
         held = self.root / "report"
         held.mkdir()
@@ -6702,14 +6830,16 @@ os._exit(0)
         self.assertEqual(list(parent.iterdir()), [])
 
     def test_cli_tool_prints_the_folder_under_the_named_parent(self) -> None:
-        parent = self.root / "session parent"
-        parent.mkdir()
+        parent = folders.build_root() / "session parent"
+        parent.mkdir(parents=True)
         made = self.command("tool", "--tool", "verify", "--parent", str(parent), "--owner-pid", str(os.getpid()))
         self.assertEqual(made.returncode, 0, made.stderr)
         self.assertEqual(made.stdout, f"{parent / 'verify'}\n")
         self.assertTrue((parent / "verify").is_dir())
+        _ = (parent / "verify" / "output").write_text("Verify output.\n")
         removed = self.command("remove", str(parent / "verify"))
         self.assertEqual(removed.returncode, 0, removed.stderr)
+        self.assertEqual(removed.stderr, "")
         self.assertEqual(list(parent.iterdir()), [])
 
 

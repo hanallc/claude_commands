@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, cast
 from scripts.herdr import herdr
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import staff
-from scripts.production.development_roles import is_test_role
+from scripts.production.development_roles import is_test_kind
 from scripts.production.staff import StaffRow
 
 
@@ -61,12 +61,12 @@ class ProfileSwitchJournal:
 
     @property
     def needs_preflight(self) -> bool:
-        return (self.exported is not None and is_test_role(self.source.name)
+        return (self.exported is not None and is_test_kind(self.source.kind)
                 and self.step in (ProfileSwitchStep.ADMITTED, ProfileSwitchStep.FENCED))
 
     @property
     def needs_export(self) -> bool:
-        return (self.exported is False and is_test_role(self.source.name)
+        return (self.exported is False and is_test_kind(self.source.kind)
                 and self.step in (ProfileSwitchStep.STOPPED, ProfileSwitchStep.PANE_RESERVED, ProfileSwitchStep.DESTINATION_PROVED))
 
     @classmethod
@@ -77,7 +77,7 @@ class ProfileSwitchJournal:
             return cls(source, datetime.now(timezone.utc))
         raw = herdr.json_object(fields.get("source"), "profile switch source")
         saved = staff.StaffRow.from_json(raw)
-        if saved.id != source.id or saved.name != source.name or not is_test_role(saved.name):
+        if saved.id != source.id or saved.name != source.name or not is_test_kind(saved.kind):
             raise ValueError("the profile switch source changed")
         rollback_owner = (staff.StaffRow.from_json(fields["rollback_owner"]) if "rollback_owner" in fields
                           else NoProfileRollbackFence.UNFENCED)

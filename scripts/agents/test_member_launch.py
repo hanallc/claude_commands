@@ -30,6 +30,7 @@ from scripts.hooks import codex_hooks
 from scripts.lib import agent_program, models_registry, nix_env, relaunch, session_folder
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import document_job, staff, worker_admission
+from scripts.whoami import note_file
 
 
 _CODEX_FLAG = re.compile(r"--(?:sandbox|ask-for-approval|approval-policy|no-daemon|ephemeral)\b"
@@ -1109,6 +1110,7 @@ gpt-test=medium,high
                         allowed = worker_admission.WorkerStartAllowed(turn.name, self.row.id, turn.run,
                                                                       worker_admission.NewWorkerSlot())
                         with (patch.object(subprocess, "Popen", side_effect=run_accounts_child),
+                              staff.supplied_snapshot(staff.StaffSnapshot((self.row,))),
                               patch.object(worker_admission, "admit", return_value=allowed),
                               patch.object(worker_admission, "switch_worker", side_effect=start_worker),
                               patch.object(worker_admission, "assignment_id"),
@@ -1204,6 +1206,8 @@ gpt-test=medium,high
         profile = astra_work.JobProfile("claude", "fable", "high", "", "claude1")
         job = astra_work.reserve_document_job(folder, brief, profile)
         with (patch.object(accounts, "claude_account_dir", return_value=home),
+              patch.object(role_map, "read_authoritative_role_map", return_value=role_map.RoleMap(
+                  role_map.StoredGroupSelections(), "", test=role_map.TestAccounts(claude="claude1"))),
               patch.object(codex_hooks, "document_job_hooks", return_value=folder / "job-settings.json")):
             environment, arguments = document_job.document_job_launch_options(job, folder)
 
@@ -1392,32 +1396,74 @@ gpt-test=medium,high
         _ = self.groups.write_text(json.dumps(document))
         self.assertEqual(member_launch.configured_launch(self.row.id).account.label, "claude2")
 
-    def test_a_test_role_launch_reads_the_base_pin_on_an_old_authority(self) -> None:
-        row = replace(self.row, name="i1716-gomez-6-launch-director", id=staff.StaffId(self.conversation))
-        base_read = ("member-pin-read", row.id, "units")
-        test_read = (*base_read, "test-role")
-        _ = self.groups.write_text(json.dumps({"units": "claude2", "member_pins": {row.id: {
-            "group": "units", "label": "claude3", "selection": "claude2",
-        }}}))
-        requests: list[tuple[str, ...]] = []
+    def test_unit_launch_intent_checks_the_enrolled_kind(self) -> None:
+        settings = models_registry.LaunchSettings("claude", "opus", "high", "")
+        profile = models_registry.ResolvedProfile(models_registry.role_profile("claude", "opus", "high"),
+                                                  "unit.model", "opus", "revision", settings)
+        parent = staff.StaffId("parent")
+        routes = role_map.RoleMap({"units": "claude2"}, "")
+        intent = member_launch.UnitLaunchIntent("intent", parent, "unused", "", self.unit, "enrollment",
+            note_file.NumberedAccountLabel("claude", 2), self.home, profile, "unit@example.invalid")
+        cases: tuple[tuple[str, staff.Kind, staff.Kind | None, bool], ...] = (
+            ("i1716-live", "showrunner", "unit", False),
+            ("test-unit", "test_showrunner", "test_unit", True),
+            ("new-unit", "test_showrunner", None, True),
+            ("i1716-new", "showrunner", None, False),
+        )
+        for name, parent_kind, kind, test in cases:
+            owner = staff.StaffRow(parent, parent_kind, "parent", staff.STAFF_ROOT, current_session=parent)
+            members = () if kind is None else (
+                replace(self.row, kind=kind, name=name, parent=staff.ReportsTo(parent)),)
+            record = staff.StaffSnapshot((owner, *members))
+            with (self.subTest(name=name),
+                  patch.object(accounts, "read_authoritative_role_map", return_value=routes),
+                  patch.object(accounts, "profile_preview_account", return_value=intent.account) as select,
+                  patch.object(accounts, "claude_account_dir", return_value=intent.home),
+                  patch.object(accounts, "check", return_value=[]),
+                  patch.object(accounts, "claude_login", return_value=intent.login)):
+                accounts.validate_unit_launch_account(replace(intent, name=name), record=record)
+                select.assert_called_once_with(routes, "claude", "units", requested="claude2", test_role=test)
 
-        def old_authority(arguments: tuple[str, ...]) -> str:
-            requests.append(arguments)
-            if arguments == test_read:
-                raise role_map.RemoteCommandRefused("accounts: invalid member pin request")
-            self.assertEqual(arguments, base_read)
-            with (patch.object(role_map, "is_role_map_host", return_value=True),
-                  redirect_stdout(io.StringIO()) as output):
-                self.assertEqual(accounts.main(list(arguments)), 0)
-            return output.getvalue()
+    def test_named_producer_launch_uses_the_enrolled_kind(self) -> None:
+        settings = models_registry.LaunchSettings("claude", "opus", "high", "")
+        routes = role_map.RoleMap({"producers": "claude2"}, "", test=role_map.TestAccounts(claude="claude9"))
+        cases: tuple[tuple[staff.Kind, str, str], ...] = (
+            ("producer", "i1716-live-producer", "claude2"), ("test_producer", "test-producer", "claude9"))
+        for kind, name, expected in cases:
+            row = replace(self.row, kind=kind, name=name)
+            with (self.subTest(name=name),
+                  patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((row,))),
+                  patch.object(models_registry, "producer_launch_settings", return_value=settings),
+                  patch.object(role_map, "read_role_map", return_value=routes),
+                  patch.object(role_map, "read_authoritative_role_map", return_value=routes)):
+                self.assertEqual(member_launch.producer_launch(name).account.label, expected)
 
+    def test_a_test_role_launch_refuses_an_old_authority_without_a_test_route(self) -> None:
+        row = replace(self.row, kind="test_unit", name="i1716-gomez-6-launch-director", id=staff.StaffId(self.conversation))
         with (patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((row,))) as read,
               patch.object(role_map, "is_role_map_host", return_value=False),
-              patch.object(role_map, "ssh_role_map", side_effect=old_authority)):
-            launch = member_launch.configured_launch(row.id)
-        self.assertEqual(launch.account.label, "claude3")
-        self.assertEqual(requests, [test_read, base_read])
+              patch.object(role_map, "ssh_role_map", return_value='{"groups":{"units":"claude2"},"workers":"codex2"}') as ssh,
+              self.assertRaisesRegex(member_launch.LaunchConfigurationRefused, "missing claude test account")):
+            _ = member_launch.configured_launch(row.id)
+        ssh.assert_called_once_with(("role-map-read",), record_timeout=False)
         read.assert_called_once_with()
+
+    def test_a_test_role_launch_uses_its_family_test_account(self) -> None:
+        row = replace(self.row, kind="test_unit", name="i1716-fixture-unit")
+        _ = self.groups.write_text(json.dumps({"units": "claude2", "test": {"claude": "claude9", "codex": "codex9"}}))
+        cases: tuple[tuple[member_launch.Family, str], ...] = (("claude", "claude9"), ("codex", "codex9"))
+        for family, label in cases:
+            with (self.subTest(family=family),
+                  patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((row,))),
+                  patch.object(member_launch, "staff_launch_settings",
+                               return_value=models_registry.LaunchSettings(family, "fixture-model", "high", ""))):
+                self.assertEqual(member_launch.configured_launch(row.id).account.label, label)
+
+    def test_document_job_launch_uses_the_test_account(self) -> None:
+        routes = role_map.RoleMap({}, "codex2", test=role_map.TestAccounts(codex="codex9"))
+        settings = models_registry.LaunchSettings("codex", "fixture-model", "high", "")
+        with patch.object(role_map, "read_authoritative_role_map", return_value=routes):
+            self.assertEqual(member_launch.document_job_account(settings).account.label, "codex9")
 
     def test_a_staff_role_without_effort_refuses_a_start(self) -> None:
         _ = self.registry.write_text("[production.claude]\ndirector=opus\n[claude.agents]\nopus=xhigh\n")

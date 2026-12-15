@@ -14,14 +14,14 @@ import secrets
 import shlex
 import subprocess
 import sys
-from collections.abc import Callable, Generator
-from contextlib import ExitStack, closing, contextmanager, redirect_stderr
+from collections.abc import Callable, Generator, Iterator
+from contextlib import ExitStack, contextmanager, redirect_stderr
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, time
 from enum import Enum, IntEnum, StrEnum
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, Protocol, cast
+from typing import TYPE_CHECKING, BinaryIO, Literal, Protocol, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from scripts.agents import catch_up, staff_record
@@ -31,9 +31,8 @@ from scripts.lib.user_zone import user_zone
 from scripts.message import send_result
 from scripts.production import (
     investigation, list_exchange, nate_turns, producer_map, prompt_record, record_store, repeat_rule, staff, the_list,
-    worker_admission,
 )
-from scripts.production.development_roles import is_test_role
+from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.review_links import change_page, for_you, list_draft, new_item_dialog, page_frame, review_actions, review_items, review_page, review_submissions
 from scripts.console_text import check as console_text
 
@@ -383,7 +382,7 @@ def filing_receipt(assignment: str, identity: str) -> str:
 
 def producer_line(member: staff.StaffRow, mapped: producer_map.MappedProducer) -> str:
     """Name the producer selected for a new filing."""
-    if member.kind == "producer":
+    if base_kind(member.kind) == "producer":
         return ""
     why = "set for" if mapped.set_by == member else "from"
     return f" Producer: {mapped.producer.name} ({why} {mapped.set_by.name})."
@@ -867,7 +866,7 @@ class ScheduledFiling:
              requested_by: the_list.ListRequester = the_list.RequestedBy.NATE) -> the_list.ListItem:
         changes: the_list.ItemChanges = {
             "state": the_list.ItemState.SCHEDULED, "schedule": self.schedule, "producer": self.producer,
-            "unit": self.member.name if self.member.kind == "unit" else "", "item_type": the_list.ItemType.TASK,
+            "unit": self.member.name if base_kind(self.member.kind) == "unit" else "", "item_type": the_list.ItemType.TASK,
         }
         return the_list.add(self.keeper, self.title, owner=self.member.id, source=source, changes=changes,
                             new_item_draft_id=new_item_draft_id, assignee_copy=assignee_copy, before_save=before_save,
@@ -912,7 +911,7 @@ def _assignment_notices(title: str, producer_id: staff.StaffId, keeper: staff.St
     if producer_assigns:
         return (review_submissions.ListAssignmentNotice(producer.id, "producer", f"{title} You assign it."),), ""
     showrunner = producer_map.showrunner_of(member, members)
-    if showrunner.kind == "showrunner":
+    if base_kind(showrunner.kind) == "showrunner":
         notices = (
             review_submissions.ListAssignmentNotice(producer.id, "producer", f"{title} Its showrunner is {showrunner.name}."),
             review_submissions.ListAssignmentNotice(showrunner.id, "showrunner", f"{title} "
@@ -992,7 +991,7 @@ def submit_scheduled(request: new_item_dialog.ScheduledSubmission, *,
         with investigation.recipient_locks(request.recipient_id):
             members = staff.snapshot()
             recipient = review_submissions.selected_recipient(request.recipient_id, members)
-            if request.producer_route and recipient.kind != "producer":
+            if request.producer_route and base_kind(recipient.kind) != "producer":
                 raise record_store.SubmissionError("Pick a producer.")
             producer = recipient if request.producer_route else None
             owner = review_submissions.assigned_member(request.assignment, recipient, members)
@@ -1020,8 +1019,10 @@ def deliver_scheduled_notices(root: Path, draft_id: new_item_dialog.ScheduledDra
     review_submissions.deliver_list_notices(root, draft_id, _deliver_scheduled_notice)
 
 
-def recover_scheduled_notices(root: Path) -> None:
-    for draft_id in review_submissions.pending_scheduled_notices(root):
+def recover_scheduled_notices(root: Path, *, stopping: Callable[[], bool] = lambda: False) -> None:
+    for draft_id in review_submissions.pending_scheduled_notices(root, stopping=stopping):
+        if stopping():
+            return
         try:
             deliver_scheduled_notices(root, draft_id)
         except (OSError, ValueError) as error:
@@ -1083,6 +1084,36 @@ def resend_reply(arguments: list[str]) -> int:
     return Outcome.FILED
 
 
+def _newest_transcript_lines(stream: BinaryIO) -> Iterator[bytes]:
+    """Yield lines from the end of the transcript, including a line without a final newline."""
+    position = stream.seek(0, os.SEEK_END)
+    fragments: list[bytes] = []
+    while position:
+        size = min(position, 64 * 1024)
+        position -= size
+        _ = stream.seek(position)
+        parts = stream.read(size).split(b"\n")
+        if len(parts) == 1:
+            fragments.append(parts[0])
+            continue
+        fragments.append(parts[-1])
+        yield b"".join(reversed(fragments))
+        yield from reversed(parts[1:-1])
+        fragments = [parts[0]]
+    if fragments:
+        yield b"".join(reversed(fragments))
+
+
+def _newest_transcript_rows(stream: BinaryIO) -> Iterator[dict[str, object]]:
+    for line in _newest_transcript_lines(stream):
+        try:
+            row = transcripts.transcript_fields(line)
+        except RecursionError:
+            continue
+        if row is not None:
+            yield row
+
+
 def _filing_words(session: str, description: str) -> new_item_dialog.FilingWords:
     if not session or os.environ.get("CODEX_THREAD_ID"):
         return new_item_dialog.FilingWords.FILER
@@ -1094,9 +1125,8 @@ def _filing_words(session: str, description: str) -> new_item_dialog.FilingWords
         ledger = prompt_ledger.Index.current()
         refreshed = False
         description = " ".join(description.split())
-        matched = False
-        with closing(worker_admission.transcript_records(source)) as rows:
-            for turn in nate_turns.transcript_prompts(rows, all_ages=False):
+        with transcripts.open_transcript(source) as stream:
+            for turn in nate_turns.transcript_prompts(_newest_transcript_rows(stream), all_ages=False):
                 if description not in " ".join(turn.text.split()):
                     continue
                 recorded = ledger.has(session, turn.full_text, turn.time)
@@ -1104,8 +1134,9 @@ def _filing_words(session: str, description: str) -> new_item_dialog.FilingWords
                     prompt_record.record_queued(source)
                     ledger, refreshed = prompt_ledger.Index.current(), True
                     recorded = ledger.has(session, turn.full_text, turn.time)
-                matched |= recorded
-        return new_item_dialog.FilingWords.NATE if matched else new_item_dialog.FilingWords.FILER
+                if recorded:
+                    return new_item_dialog.FilingWords.NATE
+        return new_item_dialog.FilingWords.FILER
     except (OSError, ValueError, RuntimeError, catch_up.NoSavedTranscript, subprocess.CalledProcessError):
         return new_item_dialog.FilingWords.FILER
 
@@ -1119,16 +1150,13 @@ def _command_filing(session: str, words: new_item_dialog.FilingWords,
     return new_item_dialog.CommandFiling(origin, words)
 
 def test_filing_caller(session: str) -> bool:
-    """Check the exported name or read the caller's local staff row."""
-    name = os.environ.get("CLAUDE_SESSION_NAME", "")
-    if name:
-        return is_test_role(name)
+    """Read the stored kind of the calling session."""
     try:
         with redirect_stderr(io.StringIO()):
             row = staff.local_by_current_session(staff.native_id(session))
     except (OSError, ValueError, staff.StaffRefused):
         return False
-    return row is not None and is_test_role(row.name)
+    return row is not None and is_test_kind(row.kind)
 
 
 def forward_filing(arguments: list[str], session: str, ssh_program: str) -> int:

@@ -25,6 +25,7 @@ from scripts.agents.test_support import ShutdownSendLeaf, ShutdownTestCase
 from scripts.production.staff_test_support import fixture_member, fixture_worker
 from scripts.agents import shutdown, restart, shutdown_record, stop_resume, inventory, remote, status_entry
 from scripts.accounts import role_map
+from scripts.lib.groups_file_test_support import fixture_groups_file
 from scripts.herdr import herdr, worker_panes
 from scripts.production import staff, session_staff
 from scripts.whoami.account import UnreadableAccount
@@ -320,6 +321,56 @@ else:
 
         self.assertEqual(result, 0)
         self.assertIn("natedev:\n  no sessions on claude2\n", standard_output.getvalue())
+
+    def test_status_shows_the_recorded_test_kind(self) -> None:
+        session = complete_session(host={"kind": "terminal"})
+        session.update(kind="test_producer", name="fixture-test-producer")
+        report = inventory.parse_inventory(json.dumps({**empty_inventory(), "sessions": [session]}))
+        with (patch.object(status_entry, "inventory", return_value=report),
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(shutdown.main(["status", LOGIN, "--here"]), 0)
+        self.assertIn("\n  test_producer fixture-test-producer ", output.getvalue())
+        self.assertNotIn("\n  producer fixture-test-producer ", output.getvalue())
+
+    def test_peer_status_omits_the_test_route(self) -> None:
+        route = role_map.RoleMap({}, "codex1", test=role_map.TestAccounts("claude2", "codex3"))
+        payload = status_entry.PeerStatusAuthority(staff.StaffSnapshot(()), route).encode()
+        self.assertNotIn('"test"', payload)
+        self.assertIn('"test"', role_map.encode_role_map(route))
+        received = status_entry.decode_peer_status_authority(payload)
+        assert isinstance(received, status_entry.PeerStatusAuthority)
+        self.assertEqual(received.accounts.workers, "codex1")
+
+    def test_status_preserves_live_routes_without_a_test_key(self) -> None:
+        groups = fixture_groups_file(self.root)
+        groups.parent.mkdir(parents=True)
+        _ = groups.write_text('{"units":"claude2"}\n')
+        _ = groups.with_name("accounts.json").write_text('{"workers":"codex1"}\n')
+        session = complete_session(host={"kind": "terminal"})
+        session.update(kind="unit", name="live-director")
+        local = inventory.parse_inventory(json.dumps({**empty_inventory(), "sessions": [session]}))
+        peer = empty_inventory("Mac")
+
+        def read_local(login: str) -> Inventory:
+            self.assertEqual(login, LOGIN)
+            self.assertEqual(role_map.read_role_map(), role_map.RoleMap({"units": "claude2"}, "codex1"))
+            return local
+
+        def read_peer(arguments: list[str], *, stdin: str,
+                      cancellation: remote.RemoteCallCancellation | None = None) -> tuple[int, str]:
+            del cancellation
+            self.assertEqual(arguments, ["status", LOGIN, "--json", "--here"])
+            payload = cast(dict[str, str], json.loads(stdin))
+            self.assertEqual(cast(object, json.loads(payload["role_map"])),
+                             {"groups": {"units": "claude2"}, "workers": "codex1"})
+            return 0, json.dumps(peer)
+
+        with (patch.object(staff, "provides_peer_authority", return_value=True),
+              patch.object(status_entry, "inventory", side_effect=read_local),
+              patch.object(remote, "run_remote", side_effect=read_peer),
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(shutdown.main(["status", LOGIN, "--json"]), 0)
+        self.assertEqual(cast(object, json.loads(output.getvalue())), [local, peer])
 
     def test_status_names_the_workers_kept_by_the_director_pause(self) -> None:
         owner = fixture_member("showrunner", name="production")

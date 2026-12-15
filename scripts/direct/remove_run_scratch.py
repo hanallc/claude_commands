@@ -16,7 +16,6 @@ except FileNotFoundError:
 
 import argparse
 import fcntl
-import os
 import re
 import shutil
 import subprocess
@@ -27,42 +26,14 @@ from typing import cast
 from scripts.direct import recorder_state, workers
 from scripts.lib import git_files, scratch
 
-VERIFY_CACHE = "verify_cache"
 ASSIGNMENT_PROMPT_LOCK = "assignment_prompts.lock"
-# A folder holding any of these is a checkout or a cargo target.
-COPY_MARKERS = (".git", ".rustc_info.json", "CACHEDIR.TAG")
-
-
-def is_copy(folder: str) -> bool:
-    return any(os.path.lexists(os.path.join(folder, marker)) for marker in COPY_MARKERS)
 
 
 def scratch_folders(run: Path) -> list[Path]:
     """verify_cache/ and each outermost checkout or cargo target under run, never run itself."""
     if run.is_symlink() or not run.is_dir():
         return []
-    protected = workers.protected_working_directories(run)
-    found: list[Path] = []
-    frontier = [str(run)]
-    while frontier:
-        current = frontier.pop()
-        try:
-            with os.scandir(current) as entries:
-                listed = list(entries)
-                folders = {entry.path for entry in listed if entry.is_dir(follow_symlinks=False)}
-        except OSError:
-            continue
-        for folder in sorted(folders):
-            candidate = Path(folder).resolve()
-            if candidate in protected:
-                continue
-            if ((current == str(run) and os.path.basename(folder) == VERIFY_CACHE)
-                    or is_copy(folder) or scratch.removal_mark(Path(folder)).exists()):
-                if not any(candidate in cwd.parents for cwd in protected):
-                    found.append(Path(folder))
-            else:
-                frontier.append(folder)
-    return found
+    return scratch.run_scratch_folders(run, workers.protected_working_directories(run))
 
 
 def worktree_source(folder: Path) -> Path | None:
