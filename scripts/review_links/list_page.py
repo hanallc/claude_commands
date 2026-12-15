@@ -418,9 +418,13 @@ class ListRecord(NamedTuple):
 
     @property
     def delivery_key(self) -> str:
-        if self.item.state is the_list.ItemState.DELIVERED and isinstance(delivered := self.item.state_entered, datetime):
-            return f"{self.key}/{delivered.isoformat()}"
-        return ""
+        entered = self.item.state_entered
+        return delivered_key(self.key, self.item.state, entered.isoformat() if isinstance(entered, datetime) else "")
+
+
+def delivered_key(key: str, state: the_list.ItemState, entered: str) -> str:
+    """Identify one delivery by its item and the time it became Delivered."""
+    return f"{key}/{entered}" if state is the_list.ItemState.DELIVERED and entered else ""
 
 
 class TopPriority(Enum):
@@ -501,8 +505,7 @@ def mark_delivered_seen(root: Path, shown: frozenset[str]) -> None:
     console.update_seen_items(root, DELIVERED_NEWS_SCOPE, update, recover_invalid=True)
 
 
-def _delivered_news_markup(root: Path, entries: Iterable[ListRecord]) -> str:
-    keys = _delivered_item_keys(entries)
+def _delivered_news_markup(root: Path, keys: frozenset[str]) -> str:
     if not keys or not (fresh := console.item_news(root, DELIVERED_NEWS_SCOPE, keys, recover_invalid=True)):
         return ''
     stored = html.escape(json.dumps(sorted(fresh)), quote=True)
@@ -3497,7 +3500,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         "title": search_text.title, "owner-name": search_text.owner,
         "order": str(index), "sort-values": json.dumps(values, ensure_ascii=False),
     }
-    if delivery := entry.delivery_key:
+    if delivery := delivered_key(key, item.state, facts["state_entered"]):
         attributes["delivery-key"] = delivery
     for name, active in (
         ("keeper-produces", item.producer == entry.keeper), ("open-followup", open_followup),
@@ -5616,7 +5619,10 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     frozen_controls = (studio_page.tabs(producer_chips, producer_selected) + '<div class="studio-side">'
                        + record_table.words_box('list-search', 'Filter by number, owner, item or state', value=words)
                        + '<div data-list-count role="status" aria-live="polite"></div></div>')
-    delivery_news = _delivered_news_markup(root, items)
+    # A published row keeps a short log, so its delivery time comes from the row facts.
+    delivery_news = _delivered_news_markup(root, frozenset(
+        delivery for entry in items
+        if (delivery := delivered_key(entry.key, entry.item.state, facts[entry.key]["state_entered"]))))
     content = (STYLE + studio_page.STYLE + page_frame.item_type_symbols() + TITLE_EDITOR_TEMPLATE
                + '<p data-review-refresh-error role="status" hidden></p>'
                + f'<div data-list data-list-path="{studio_page.PAGE_PATH}" data-refresh-seconds="{seconds}"'

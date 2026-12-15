@@ -9780,7 +9780,7 @@ document.body.append(result);
         if not shutil.which("google-chrome"):
             self.skipTest("Chrome is required for the Delivered pill checks")
         bob_id = staff.StaffId("952ff96e-88c7-4662-bad4-b46b1ffce3c2")
-        bob = replace(MORTY, id=bob_id, name="bob", current_session=bob_id)
+        bob = replace(MORTY, id=bob_id, name="bob", current_session=bob_id, duties=())
         _ = (self.root / "staff.json").write_text(json.dumps({"schema": 1, "rows": [
             row.to_json() for row in (MORTY, DWIGHT, OWNER, OTHER, bob)]}))
         question = self.add("Bob's delivered question with an unread reply", the_list.ItemState.DELIVERED,
