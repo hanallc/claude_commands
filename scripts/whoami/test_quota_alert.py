@@ -120,7 +120,7 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
         source = self.root / ".codex"
         destination = self.root / ".codex3"
         (source / "sessions").mkdir(exist_ok=True)
-        set_fixture_test_route(claude="claude9", codex="codex3")
+        set_fixture_test_route(self.root, claude="claude9", codex="codex3")
         prefix = f"i1716-{uuid4().hex[:8]}-1"
         parent = fixture_member("test_showrunner", name=f"{prefix}-showrunner")
         director = fixture_member("test_unit", name=f"{prefix}-director", parent=parent.id)

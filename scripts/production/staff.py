@@ -3731,7 +3731,8 @@ def ensure(kind: Kind, *, name: str, parent: ReportsTo | StaffRoot = STAFF_ROOT,
            showrunner_log: ShowrunnerLog | ShowrunnerLogUnfilled = SHOWRUNNER_LOG_UNFILLED,
            runtime_id: str = "", unit_type: UnitType | None = None,
            producer_start: NativeOwnerStart | UnprovedNativeStart | Literal["probe"] = "probe",
-           expected_owner: StaffRow | None = None, recover_committed: bool = False) -> StaffRow:
+           expected_owner: StaffRow | None = None, recover_committed: bool = False,
+           check_process: Callable[[], None] | None = None) -> StaffRow:
     """Admit the identity and its location in the same owner transaction."""
     if kind == "session":
         raise StaffRefused("use create-session to admit a session")
@@ -3764,6 +3765,8 @@ def ensure(kind: Kind, *, name: str, parent: ReportsTo | StaffRoot = STAFF_ROOT,
                                expected_owner)
 
     def edit(rows: list[StaffRow]) -> StaffRow:
+        if check_process is not None:
+            check_process()
         return _ensure_row(rows, kind, name, parent, worktree=worktree, doc=doc, runtime_id=runtime_id,
                            unit_type=unit_type, showrunner_log=showrunner_log, expected_owner=expected_owner,
                            owner_start=start, recover_committed=recover_committed)
@@ -6266,7 +6269,8 @@ def _write_finish_resume(identity: StaffId, key: str, *, restore_pause: bool) ->
 
 
 def set_worktree(unit: StaffId, worktree: PresentWorktree | RemovedWorktree, *,
-                 expected: PresentWorktree | RemovedWorktree | WorktreeUnfilled) -> StaffRow:
+                 expected: PresentWorktree | RemovedWorktree | WorktreeUnfilled,
+                 check_process: Callable[[], None] | None = None) -> StaffRow:
     """Set one unit's worktree through the existing owner transaction."""
     previous = (["--expected-state", "unfilled"] if isinstance(expected, WorktreeUnfilled) else
                 ["--expected-state", "present" if isinstance(expected, PresentWorktree) else "removed",
@@ -6286,6 +6290,8 @@ def set_worktree(unit: StaffId, worktree: PresentWorktree | RemovedWorktree, *,
             return row
         if row.worktree != expected:
             raise StaffRefused(f"{unit}: worktree differs from the expected value {expected!r}; found {row.worktree!r}")
+        if check_process is not None:
+            check_process()
         changed = replace(row, worktree=_keep_location_fields(worktree, row.worktree))
         rows[rows.index(row)] = changed
         return changed

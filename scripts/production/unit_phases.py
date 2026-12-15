@@ -45,7 +45,8 @@ from scripts.style import style_config
 from scripts.direct import phase_table, phase_waits
 from scripts.direct import plan_history, recorder_state
 
-from scripts.production import display_cells, land_queue, land_runs
+from scripts.production import checkpoint_store, display_cells, land_queue, land_runs, stranded_checkpoints
+from scripts.production.stall_watch_config import stall_watch_state_dir
 from scripts.production import unit_queue, waits_on
 from scripts.lib import unit_runs
 from scripts.whoami import quota_state
@@ -481,6 +482,7 @@ class UnitMergeNotes(NamedTuple):
     entries: tuple[WorkItem, ...]
     pending: bool
     wait_targets: frozenset[str]
+    reported_checkpoints: tuple[WorkItem, ...] = ()
 
 
 def merge_state_text(state: land_queue.LandState, production: str) -> str:
@@ -528,10 +530,13 @@ def unit_lands(unit: str, land: land_queue.LandView, *, open_sent: dict[str, Pha
                production: str = "", merged_ids: Collection[str] = (), dropped_ids: Collection[str] = (),
                repository_available: bool = True,
                destination_lands: Mapping[str, RecordedDestinationLand] = NO_RECORDED_DESTINATION_LANDS,
-               checkpoint_merged: Callable[[str, str], bool] | None = None) -> UnitMergeNotes:
+               checkpoint_merged: Callable[[str, str], bool] | None = None,
+               stored: Sequence[checkpoint_store.Checkpoint] = ()) -> UnitMergeNotes:
     """Describe each merge group once and retain failed results without open rows."""
     prefix = f"{unit} "
-    hidden = set(merged_ids) | set(dropped_ids)
+    stored = tuple(checkpoint for checkpoint in stored if checkpoint.reported is not None)
+    stored_phases = {checkpoint.phase for checkpoint in stored}
+    hidden = set(merged_ids) | set(dropped_ids) | stored_phases
     titles = dict(phase_titles)
     phase_ids = set(titles) | set(open_sent)
     phase_ids.update(result["phase"] for result in land.results.values() if result["unit"] == unit)
@@ -589,7 +594,7 @@ def unit_lands(unit: str, land: land_queue.LandView, *, open_sent: dict[str, Pha
         previous_result = newest_results.get(phase)
         if previous_result is None or result["time"] > previous_result["time"]:
             newest_results[phase] = result
-    wait_targets: set[str] = set()
+    wait_targets = set(stored_phases)
     holds: dict[str, phase_waits.UnitWait] = {}
     for wait in unit_waits:
         if helper(wait.target) or wait.target in hidden:
@@ -665,7 +670,14 @@ def unit_lands(unit: str, land: land_queue.LandView, *, open_sent: dict[str, Pha
                 and not merged(phase, result["commit"])):
             parts.append(WorkItem(named(phase), merge_state_text(land_queue.LandEnded(result), production)))
             pending = True
-    return UnitMergeNotes(frozenset(grouped), tuple(parts), pending, frozenset(wait_targets))
+    reported_rows: list[WorkItem] = []
+    for checkpoint in stored:
+        when = event_time({"timestamp_epoch": checkpoint.time}, now=now, zone=zone)
+        reported = event_time({"timestamp_epoch": checkpoint.reported}, now=now, zone=zone)
+        reported_rows.append(WorkItem(named(checkpoint.phase),
+                                      f"Checkpoint {checkpoint.commit[:9]} at {when}; reported {reported}"))
+        pending = True
+    return UnitMergeNotes(frozenset(grouped), tuple(parts), pending, frozenset(wait_targets), tuple(reported_rows))
 
 
 def completed_unit_phases(events: Sequence[dict[str, object]]) -> dict[str, PhaseSentWork]:
@@ -1015,7 +1027,7 @@ class UnitBoardState(NamedTuple):
     def nothing_to_do(self) -> bool:
         """Readable sources show no current task, merge, hold, or next work."""
         return (not isinstance(self.owner, unit_lookup.UnknownUnit) and not self.director_work_unknown and self.readable
-                and not self.has_open and not self.tasks and not self.merge.entries
+                and not self.has_open and not self.tasks and not self.merge.entries and not self.merge.reported_checkpoints
                 and not self.held and isinstance(self.next_work.first, NoNextWork))
 
     @property
@@ -1378,6 +1390,7 @@ def unit_block(state: UnitBoardState, *, columns: int | None) -> str:
             if line not in lines:
                 lines.append(line)
     current = [WorkItem(work, "\n".join(lines)) for work, lines in states.items()]
+    current.extend(state.merge.reported_checkpoints)
     next_item = state.next_work
     pending = list(next_item.queue)
     if isinstance(next_item.plan, WorkItem):
@@ -1615,6 +1628,14 @@ def table(units: list[live_units.LiveUnit], records: dict[str, object], *,
             wait_states[key] = found, land
         return wait_states[key]
 
+    checkpoints, problems = checkpoint_store.read_all(stall_watch_state_dir())
+    stored_checkpoints: dict[str, list[checkpoint_store.Checkpoint]] = {}
+    for problem in problems:
+        print(f"unit_phases: checkpoint file: {problem}", file=sys.stderr)
+    for checkpoint in checkpoints:
+        if checkpoint.reported is not None:
+            stored_checkpoints.setdefault(checkpoint.unit_id, []).append(checkpoint)
+
     machines = display_cells.machine_column([unit.machine for unit in units])
     owner_machine = remote.local_machine()
     no_workers = quota_state.no_worker_mode()
@@ -1721,7 +1742,8 @@ def table(units: list[live_units.LiveUnit], records: dict[str, object], *,
                            unit_waits=waits, done_ids=tuple(done), phase_titles=tuple(titles.items()),
                            production=production_name, merged_ids=frozenset(merged_phases), dropped_ids=dropped,
                            repository_available=repository_available, destination_lands=destination_lands,
-                           checkpoint_merged=lambda phase, commit: checkpoint_merged(unit.unit, phase, commit, source))
+                           checkpoint_merged=lambda phase, commit: checkpoint_merged(unit.unit, phase, commit, source),
+                           stored=stored_checkpoints.get(member.id, ()) if isinstance(member, staff.StaffRow) else ())
         open_ids = tuple(dict.fromkeys([*(phase.phase for phase in phases),
                                        *(attempt.phase for attempt in facts.attempts)]))
         next_item = next_work(queue, record, open_ids=open_ids, read_plan=read_plan,
@@ -1852,6 +1874,21 @@ def send_anomalies(lines: tuple[str, ...]) -> None:
         print(f"anomaly: could not send unit anomalies: {' '.join(str(error).splitlines())}")
 
 
+def orphan_checkpoint_lines(checkpoints: Sequence[checkpoint_store.Checkpoint], snapshot: staff.StaffSnapshot,
+                            *, now: float, zone: ZoneInfo) -> list[str]:
+    lines: list[str] = []
+    for checkpoint in checkpoints:
+        member = snapshot.by_id(staff.StaffId(checkpoint.unit_id))
+        if stranded_checkpoints.checkpoint_showrunner(member, snapshot) is not None:
+            continue
+        name = member.name if member is not None else checkpoint.unit_id
+        when = event_time({"timestamp_epoch": checkpoint.time}, now=now, zone=zone)
+        reported = event_time({"timestamp_epoch": checkpoint.reported}, now=now, zone=zone)
+        status = f"reported {reported}" if checkpoint.reported is not None else "report pending"
+        lines.append(f"{name} phase {checkpoint.phase}: checkpoint {checkpoint.commit[:9]} at {when}; {status}")
+    return lines
+
+
 def main(arguments: list[str], columns: int | None = None) -> int:
     match arguments:
         case ["--help"] | ["-h"]:
@@ -1906,6 +1943,11 @@ def main(arguments: list[str], columns: int | None = None) -> int:
                         from scripts.production import style_units
                         sections.append(style_units.table(ticket_units, records, doc=doc, ledger_paths=paths))
                     output = "\n\n".join(sections)
+                checkpoints, _ = checkpoint_store.read_all(stall_watch_state_dir())
+                orphaned = orphan_checkpoint_lines(checkpoints, snapshot, now=pass_recorder.now_epoch(),
+                                                  zone=production.zone)
+                if orphaned:
+                    output += "\n\nCheckpoints without a unit showrunner\n" + "\n".join(orphaned)
         except recorder_state.OldRecorderState as error:
             print(str(error), file=sys.stderr)
             return 1

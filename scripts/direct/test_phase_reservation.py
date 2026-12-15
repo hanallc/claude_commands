@@ -3008,6 +3008,7 @@ class HeldForTicketTests(unittest.TestCase):
         from scripts.herdr import herdr, pane_launch
         from scripts.lib import models_registry
 
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"HOME": str(self.root)})))
         config = self.root / "switch-config"
         profile_switch_configuration().copy_to(config)
         staff_file = self.root / "staff.json"
@@ -3016,7 +3017,7 @@ class HeldForTicketTests(unittest.TestCase):
         }))
         _ = self.enterContext(mock.patch.object(staff, "is_owner", return_value=True))
         _ = staff_file.write_text(json.dumps({"schema": 2, "rows": []}))
-        set_fixture_test_route(claude="claude2")
+        set_fixture_test_route(self.root, claude="claude2")
         parent = fixture_member("test_showrunner", name="i1716-gomez-3-berth-parent")
         unit = fixture_unit_location(parent, "i1716-gomez-3-berth-director", self.repo)
         unit = staff.set_home(unit.id, staff.SessionHome(self.root / ".claude2"))

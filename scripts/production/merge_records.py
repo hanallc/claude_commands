@@ -29,7 +29,7 @@ from scripts.production.delivery_store import NoVisibleChange as NoVisibleChange
 from scripts.production.delivery_store import load, record_path, records_for_merge, save
 from scripts.production.delivery_store import records as records
 from scripts.production.item_refs import phase_item as phase_item
-from scripts.production.item_refs import ItemConflict
+from scripts.production.item_refs import ItemConflict, explicit_work_items
 from scripts.production.item_refs import resolve_items as resolve_items
 
 PUBLISHED = "origin/main"
@@ -443,6 +443,36 @@ def record_commit(repo: Path, kind: DeliveryKind, commit: str, branch: str, item
     for record in planned.unsaved:
         save(record)
     return planned.records
+
+
+def unchecked(repo: Path, delivery: Delivery, published: Collection[tuple[str, str]]) -> tuple[str, ...]:
+    """The List items of a delivery with no record that have a visible change and no entry for it (List 2607).
+
+    A commit with a visible change names its item in its item line, or the merge phase names it (l123).
+    A delivery that names no List item, or whose commits have no visible change, needs no entry.
+    A commit that reached main inside another merge is covered by the entry of that merge.
+    """
+    parents = _git(repo, "rev-list", "--parents", "-n", "1", delivery.commit, "--").split()
+    span = [f"{parents[1]}..{parents[2]}"] if len(parents) > 2 else ["-1", delivery.commit]
+    phase = _MERGE_PHASE.match(delivery.subject) if delivery.kind is DeliveryKind.MERGE else None
+    from_phase = phase_item(phase[1]) if phase else ""
+    changes: dict[str, list[str]] = {}
+    for row in _git(repo, "log", "--format=%H%x1f%B%x1e", *span, "--").split("\x1e"):
+        sha, _, message = row.strip().partition("\x1f")
+        if not any(isinstance(entry, change_review.Visible) for entry in change_review.entries(message)):
+            continue
+        named = {item.identity for item in explicit_work_items([message])} or ({from_phase} if from_phase else set())
+        for item in named:
+            changes.setdefault(item, []).append(sha)
+    return tuple(sorted(item for item, shas in changes.items()
+                        if not change_review.entry_added(published, item, delivery.commit)
+                        and not all(any(key == item and _contains(repo, merge, sha) for key, merge in published)
+                                    for sha in shas)))
+
+
+def _contains(repo: Path, merge: str, commit: str) -> bool:
+    return subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", commit, merge], capture_output=True,
+                          check=False).returncode == 0
 
 
 @dataclass(frozen=True)

@@ -6601,7 +6601,8 @@ const refresh = createPageRefresh(tick);
                     _ = write_config_fixture(fixture.root / "build_targets.conf", "lanes.natedev.fixture=1\n")
                     _ = only_admitted(fixture.server.handle_request(fixture.request(step="test-affected", need=gib)))
                     fixture.allow_next_start()
-                    expected = f"behind builds: test-affected, which waits for 1 of 1 fixture runs on {fixture.server.host}"
+                    expected = (f"behind builds: test-affected, which waits for 1 of 1 fixture runs on {fixture.server.host}"
+                                " (fixture test-affected)")
                 else:
                     _ = fixture.occupy_host()
                     fixture.free(0)
@@ -6731,7 +6732,8 @@ const refresh = createPageRefresh(tick);
             self.assertEqual(row["pid"], request.owner.pid)
             self.assertEqual(row.get("runs_on"), "natedev or mac")
             self.assertEqual(row.get("targets"), ["natedev", "mac"])
-            self.assertEqual(row.get("candidate_reasons"), f"natedev: {admission_records.run_limit_text(limit)} · mac: busy")
+            named = replace(limit, holders=("fixture test-affected",))
+            self.assertEqual(row.get("candidate_reasons"), f"natedev: {admission_records.run_limit_text(named)} · mac: busy")
 
     def mac_wait_during_local_pressure_page(self) -> memory_feed.MemoryPage:
         from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, placement_request, publish_candidate

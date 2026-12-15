@@ -527,7 +527,7 @@ class SnapshotCodecTests(unittest.TestCase):
         reply = replace(wait_reply(status), snapshot=snapshot)
         line = wire.encode_reply(reply)
         written = cast(dict[str, object], cast(dict[str, object], codec.snapshot_value(snapshot))["decision"])
-        self.assertEqual(written["gpu"], {"kind": "GpuSlotWait", "used": 1, "slots": 1})
+        self.assertEqual(written["gpu"], {"kind": "GpuSlotWait", "used": 1, "slots": 1, "holders": []})
         self.assertNotIn("gpu" + codec.GPU_SLOT_SUFFIX, written)
         self.assertEqual(wire.parse_reply(line), reply)
         for revision in OLDER_CLIENTS:

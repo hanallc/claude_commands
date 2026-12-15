@@ -784,8 +784,10 @@ The command prints one line to stderr and exits 2.
 Read-only reviewers run single test functions directly. Send detached run work to a worker with write access.
 A unit director or showrunner gives `detached_runs.py start` its own folder with `--session-dir`.
 The run record saves the caller's staff ID. The waiter starts in a separate process session.
-After the waiter starts, `start` prints the start line and cleans up old runs.
-An error when it finishes old run results or prunes finished runs prints one warning line, and the start still exits 0 (List 433).
+After the waiter starts, `start` saves its identity and prints the start line.
+When old runs need cleanup, `start` launches `reap` in a separate process session and exits.
+The cleanup process delivers old results and prunes finished runs.
+The run log records cleanup errors (List 433).
 `send.py` uses the saved staff ID to deliver the result to the current session or queue it during a move.
 `detached_wait.sh` waits for the command. The waiter starts no Python process.
 The command waits for `start` to save its PID, group, and start identity before it can run.

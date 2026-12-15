@@ -1333,6 +1333,9 @@ The local import and type checks after the cloud result still need the local cal
 
 A surviving run keeps its memory queue place and its age.
 A new process does not take over the place of a dead waiter.
+A restart can kill a shell waiter after its command ends but before its finish step.
+Then `detached_runs.py reap` runs the gate controller cleanup of that step and finishes the record.
+A command that still runs in the run slice keeps its record and its gate controllers.
 
 A session restart is not a machine restart. A reboot or power-off can end local supervisors and waiting processes.
 

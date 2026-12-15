@@ -1,6 +1,7 @@
 """Check the shell waiter's memory, module budgets, and result recovery."""
 
 from concurrent.futures import Future, ThreadPoolExecutor
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -18,7 +19,7 @@ from unittest.mock import patch
 from scripts.agents import detached_run_process, detached_run_record, detached_runs
 from scripts.agents.detached_wait_test_support import private_waiter
 from scripts.direct.wait_for_test_state import wait_until
-from scripts.lib import conf, module_budget, process_start
+from scripts.lib import conf, module_budget, process_group, process_start
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lint.memory_test_support import copy_config_file_fixture
 from scripts.message.process_test_support import fixture_descendant_programs
@@ -78,6 +79,8 @@ class DetachedWaitTests(unittest.TestCase):
                             self.assertTrue(select.select([ready_pipe], [], [], 20)[0])
                             self.assertEqual(ready_pipe.read(5), b"ready")
                             self.assertIs(detached_run_process.supervisor_match(process.pid, path), True)
+                            saved = detached_run_record.read_detached_record(path)
+                            self.assertIn(saved.get("command_pid"), fixture_descendant_programs(process))
                         finally:
                             _ = control_pipe.write(b"done\n")
                             self.assertEqual(process.wait(timeout=30), 0, path.with_suffix(".log").read_text())
@@ -129,18 +132,66 @@ class DetachedWaitTests(unittest.TestCase):
         return peak, programs, peak_sample
 
     def test_verify_waiter_removes_its_pin_after_stop(self) -> None:
+        cases = ((signal.SIGTERM, "leader"), (signal.SIGINT, "leader"), (signal.SIGHUP, "leader"),
+                 (signal.SIGTERM, "resistant leader"), (signal.SIGTERM, "resistant descendant"),
+                 (signal.SIGTERM, "waiter gone"), (signal.SIGTERM, "unreadable identity"))
+        for number, command in cases:
+            with self.subTest(number=number, command=command):
+                self.check_verify_waiter_stop(number, command)
+
+    def check_verify_waiter_stop(self, number: signal.Signals, command: str) -> None:
         with tempfile.TemporaryDirectory(prefix="waiter-pin-", dir="/tmp") as directory:
             root = Path(directory)
             pin = root / "verify-scripts.fixture"
             source = root / "source"
             entry = Path("scripts/direct/verify.sh")
-            ready = root / "ready"
+            ready, control, descendant = (root / name for name in ("ready", "control", "descendant"))
+            address = root / "escalate"
+            retry = root / "identity-miss"
+            source_finished = root / "source-finished"
             os.mkfifo(ready)
+            os.mkfifo(control)
             _ = private_waiter(pin / "scripts", "raise AssertionError('the waiter launched Python')\n")
-            _ = private_waiter(source / "scripts", "from scripts.agents import detached_runs\n"
-                               + "raise SystemExit(detached_runs.main(sys.argv[1:]))\n")
+            script = f"""from pathlib import Path
+from scripts.agents import detached_runs
+from scripts.lib import process_start
+from unittest.mock import patch
+detached_runs._scope_stop_graces = lambda: (0.1, 0.1)
+escalate = detached_runs.command_escalate_stop
+def check_stop(args):
+    if {command == "waiter gone"!r}:
+        import socket
+        with socket.socket(socket.AF_UNIX) as peer:
+            peer.settimeout(20)
+            peer.connect({str(address)!r})
+            peer.recv(1)
+    if {command == "unreadable identity"!r} and not Path({str(retry)!r}).exists():
+        with patch.object(detached_runs, '_saved_process', return_value=process_start.Unreadable('fixture identity')):
+            assert escalate(args) == detached_runs.FINISH_RETRY
+        Path({str(retry)!r}).touch()
+        return detached_runs.FINISH_RETRY
+    status = escalate(args)
+    if {command == "waiter gone"!r}:
+        from scripts.lib.atomic_file import write_text_atomic
+        write_text_atomic(Path({str(root / "escalated")!r}), str(status))
+    return status
+detached_runs.command_escalate_stop = check_stop
+if sys.argv[1] == 'finish':
+    record = Path(sys.argv[2])
+    Path({str(source_finished)!r}).write_text(record.with_suffix('.exit').read_text())
+raise SystemExit(detached_runs.main(sys.argv[1:]))
+"""
+            _ = private_waiter(source / "scripts", script)
             (pin / entry).parent.mkdir()
-            write_text_atomic(pin / entry, 'trap "" TERM; printf ready > "$1"; exec sleep 120\n')
+            workload = 'printf ready > "$1"; read -r line < "$2"\n'
+            if command == "resistant descendant":
+                workload = """trap 'exit 143' TERM
+sh -c 'trap "" TERM; printf "%s\n" "$$" > "$3"; printf ready > "$1"; read -r line < "$2"' fixture "$@" &
+wait
+"""
+            elif command != "leader":
+                workload = "trap '' TERM\n" + workload
+            write_text_atomic(pin / entry, workload)
             _ = (pin / ".verify-source").write_bytes(os.fsencode(source) + b"\0" + b"a" * 40 + b"\0")
             write_text_atomic(pin / ".verify-owner", f"{os.getpid()}\n")
             environment = {**os.environ, "BUILDLOG_SCOPE": "0", "XDG_STATE_HOME": str(root / "state"),
@@ -150,32 +201,108 @@ class DetachedWaitTests(unittest.TestCase):
                   patch.object(detached_runs, "__file__", str(pin / "scripts/agents/detached_runs.py")),
                   patch.object(detached_runs, "caller_from_environment",
                                return_value=detached_runs.DirectorCaller("fixture", staff.StaffId("fixture"))),
-                  ready.open("r+b", buffering=0) as ready_pipe):
+                  ready.open("r+b", buffering=0) as ready_pipe, control.open("r+b", buffering=0) as control_pipe,
+                  socket.socket(socket.AF_UNIX) as escalation):
+                escalation.bind(str(address))
+                escalation.listen()
+                escalation.settimeout(20)
                 write_text_atomic(root / "staff.json", '{"schema": 2, "rows": []}')
                 for name in ("detached_runs.conf", "shutdown.conf"):
                     _ = copy_config_file_fixture(CONFIG.with_name(name), Path(os.environ["CONF_DIR"]) / name)
+                start = detached_runs._launch_supervisor  # pyright: ignore[reportPrivateUsage]
                 processes: list[subprocess.Popen[bytes]] = []
-                spawn = cast(Callable[..., subprocess.Popen[bytes]], subprocess.Popen)
 
-                def capture(arguments: list[str], **options: object) -> subprocess.Popen[bytes]:
-                    process = spawn(arguments, **options)
-                    if Path(arguments[0]).name == "detached_wait.sh":
-                        processes.append(process)
+                def capture(*args: object, **options: object) -> subprocess.Popen[bytes]:
+                    process = cast(Callable[..., subprocess.Popen[bytes]], start)(*args, **options)
+                    processes.append(process)
                     return process
 
-                with patch.object(subprocess, "Popen", side_effect=capture):
-                    self.assertEqual(detached_runs.main(["start", "--session-dir", directory,
-                                                        "--", "bash", str(source / entry), str(ready)]), 0)
+                with patch.object(detached_runs, "_launch_supervisor", side_effect=capture):
+                    self.assertEqual(detached_runs.main(["start", "--session-dir", directory, "--",
+                                                        "bash", str(source / entry), str(ready), str(control),
+                                                        str(descendant)]), 0)
                 path, = (root / detached_runs.DETACHED_RUNS_DIR).glob("*.json")
                 process, = processes
-                self.assertTrue(select.select([ready_pipe], [], [], 20)[0])
-                self.assertEqual(ready_pipe.read(5), b"ready")
-                self.assertTrue((pin / ".detached").exists())
-                process.send_signal(signal.SIGTERM)
-                self.assertEqual(process.wait(timeout=30), 0)
-                self.wait_for_finishes([path], lambda: not pin.exists())
+                with process:
+                    try:
+                        self.assertTrue(select.select([ready_pipe], [], [], 20)[0])
+                        self.assertEqual(ready_pipe.read(5), b"ready")
+                        self.assertTrue((pin / ".detached").exists())
+                        saved = detached_run_record.read_detached_record(path)
+                        if command == "resistant descendant":
+                            child = int(descendant.read_text())
+                            self.assertEqual(os.getpgid(child), saved.get("command_group"))
+                        process.send_signal(number)
+                        if command == "waiter gone":
+                            child = saved.get("command_pid")
+                            assert child is not None
+                            with process_group.watch_process_exit(child, "fixture command") as command_exited:
+                                with escalation.accept()[0]:
+                                    process.kill()
+                                    self.assertEqual(process.wait(timeout=20), -signal.SIGKILL)
+                                command_exited(20)
+                            escalated = root / "escalated"
+                            wait_until(escalated.exists, root)
+                            self.assertEqual(escalated.read_text(), "0")
+                            self.assertFalse(source_finished.exists())
+                            return
+                        self.assertEqual(process.wait(timeout=30), 0)
+                    finally:
+                        _ = control_pipe.write(b"done\n")
+                self.wait_for_finishes([path], lambda: not pin.exists() and not path.with_suffix(".exit").exists())
+                status = 137 if command in ("resistant leader", "unreadable identity") else 143
                 saved = detached_run_record.read_detached_record(path)
-                self.assertEqual((saved["status"], saved.get("exit_code")), ("finished", 137))
+                self.assertEqual((saved["status"], saved.get("exit_code")), ("finished", status))
+                self.assertEqual(source_finished.read_text(), f"{status}\n")
+                if command == "resistant descendant":
+                    self.assertIsInstance(process_start.process_start(int(descendant.read_text())),
+                                          (process_start.Gone, process_start.Zombie))
+                self.assertEqual(retry.exists(), command == "unreadable identity")
+
+    def test_the_finisher_retries_when_the_first_finish_cannot_import(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="waiter-", dir="/tmp") as directory:
+            root = Path(directory)
+            address = root / "import-failed"
+            repaired = root / "repaired"
+            source = f"""from pathlib import Path
+if sys.argv[1] == 'finish' and not Path({str(repaired)!r}).exists():
+    import socket
+    with socket.socket(socket.AF_UNIX) as peer:
+        peer.settimeout(20)
+        peer.connect({str(address)!r})
+        peer.sendall(b'x')
+        peer.recv(1)
+    raise ImportError('fixture completion import failed')
+from scripts.agents import detached_runs
+raise SystemExit(detached_runs.main(sys.argv[1:]))
+"""
+            entry = private_waiter(root / "tools/scripts", source).with_name("detached_runs.py")
+            environment = {**os.environ, "BUILDLOG_SCOPE": "0", "XDG_STATE_HOME": str(root / "state"),
+                           "SHUTDOWN_STATE_DIR": str(root / "shutdown")}
+            with (isolated_staff_file(root / "staff.json", environment), patch.dict(os.environ, environment),
+                  patch.object(detached_runs, "__file__", str(entry)),
+                  patch.object(detached_runs, "caller_from_environment",
+                               return_value=detached_runs.DirectorCaller("fixture", staff.StaffId("fixture"))),
+                  socket.socket(socket.AF_UNIX) as failed):
+                failed.bind(str(address))
+                failed.listen()
+                failed.settimeout(20)
+                write_text_atomic(root / "staff.json", '{"schema": 2, "rows": []}')
+                _ = copy_config_file_fixture(CONFIG, Path(os.environ["CONF_DIR"]) / CONFIG.name)
+                self.assertEqual(detached_runs.main(["start", "--session-dir", directory, "--",
+                                                    "sh", "-c", "printf 'recorded output'; exit 23"]), 0)
+                path, = (root / detached_runs.DETACHED_RUNS_DIR).glob("*.json")
+                log = path.with_suffix(".log")
+                with failed.accept()[0] as connection:
+                    connection.settimeout(20)
+                    self.assertEqual(connection.recv(1), b"x")
+                    self.assertEqual(path.with_suffix(".exit").read_text(), "23\n")
+                    self.assertIn("recorded output", log.read_text())
+                    repaired.touch()
+                self.wait_for_finishes([path], lambda: not path.with_suffix(".exit").exists())
+                saved = detached_run_record.read_detached_record(path)
+                self.assertEqual((saved["status"], saved.get("exit_code")), ("finished", 23))
+                self.assertIn("fixture completion import failed", log.read_text())
 
     def test_a_dead_finisher_is_started_again_and_delivers(self) -> None:
         self.check_machine_finisher(1)
@@ -257,6 +384,17 @@ raise SystemExit(detached_runs.main(sys.argv[1:]))
                 parent = fixture_member("showrunner", name="waiter-fixture")
                 environment.update(CODEX_THREAD_ID=parent.current_session, CLAUDE_CODE_SESSION_ID="")
                 _ = copy_config_file_fixture(CONFIG, Path(environment["CONF_DIR"]) / CONFIG.name)
+                runs = root / detached_runs.DETACHED_RUNS_DIR
+                runs.mkdir()
+                old_path = runs / "old-result.json"
+                old: detached_runs.RunRecord = {
+                    "run_id": old_path.stem, "status": "finished", "session_dir": directory, "worker": "old-worker",
+                    "staff_id": "old-owner", "label": "old result", "log": str(old_path.with_suffix(".log")),
+                    "command": ["true"], "started_at": 0, "pid": 0, "director_dir": directory,
+                    "done_message_file": "", "exit_code": 1,
+                    "delivery": detached_runs.FAILED_RESULT_PUSH + "fixture failure",
+                }
+                write_text_atomic(old_path, json.dumps(old))
                 done = root / "success-only"
                 with socket.socket(socket.AF_UNIX) as ready:
                     address = root / "module-finish"
@@ -269,11 +407,21 @@ raise SystemExit(detached_runs.main(sys.argv[1:]))
                                + "    peer.connect(sys.argv[1])\n"
                                + "    peer.recv(1)\n"
                                + "raise SystemExit(23)", str(address)]
-                    start_modules = module_budget.loaded_modules(SCRIPT, command, environment)
-                    connection = ready.accept()[0]
-                    connection.close()
+                    with (runs / f".{old_path.stem}.delivery.lock").open("a") as delivery_lock:
+                        fcntl.flock(delivery_lock, fcntl.LOCK_EX)
+                        try:
+                            start_modules = module_budget.loaded_modules(SCRIPT, command, environment)
+                            with ready.accept()[0]:
+                                path = next(path for path in runs.glob("*.json") if path != old_path)
+                                saved = detached_run_record.read_detached_record(path)
+                                self.assertNotIn("exit_code", saved)
+                        finally:
+                            old["delivery"] = "sent: fixture receipt"
+                            write_text_atomic(old_path, json.dumps(old))
                     self.assertEqual(module_budget.extra_modules(start_modules, detached_runs.START_MODULES), [])
                     count = sum(module.startswith("scripts.") for module in start_modules)
                     print(f"start: {count} repo modules")
-                path, = (root / detached_runs.DETACHED_RUNS_DIR).glob("*.json")
-                wait_until(lambda: detached_run_record.read_detached_record(path)["status"] == "finished", path.parent)
+                wait_until(lambda: not old_path.exists(), runs)
+                self.wait_for_finishes([path], lambda: detached_run_record.read_detached_record(path)["status"]
+                                       == "finished" and not path.with_suffix(".exit").exists())
+                self.assertEqual(detached_run_record.read_detached_record(path).get("exit_code"), 23)

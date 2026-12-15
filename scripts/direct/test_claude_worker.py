@@ -1,6 +1,7 @@
 """Background Claude publishes its observed identity before the opening work."""
 from __future__ import annotations
 
+from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.process_supervisor import launch as launch_process
 
 from functools import cached_property
@@ -226,7 +227,7 @@ class NativeClaudeWorkerTests(StaffTestCase):
         self.write_json(home / ".claude.json", {"oauthAccount": {"emailAddress": "fixture@example.invalid"}})
         (home / ".claude2").mkdir()
         self.write_json(home / ".claude2/.claude.json", {"oauthAccount": {"emailAddress": "worker@example.invalid"}})
-        groups = home / ".local/state/accounts/groups.json"
+        groups = checked_groups_file(home / ".local/state/accounts/groups.json")
         groups.parent.mkdir(parents=True, exist_ok=True)
         self.write_json(groups, {"showrunners": "claude2"})
         work = self.root / "project"
@@ -536,7 +537,7 @@ class NativeClaudeWorkerTests(StaffTestCase):
         test_account = home / ".claude9"
         test_account.mkdir()
         self.write_json(test_account / ".claude.json", {"oauthAccount": {"emailAddress": "test@example.invalid"}})
-        self.write_json(home / ".local/state/accounts/groups.json",
+        self.write_json(checked_groups_file(home / ".local/state/accounts/groups.json"),
                         {"showrunners": "claude2", "test": {"claude": "claude9"}})
         launched = subprocess.run(command, cwd=self.fixture.work, env=environment, capture_output=True,
                                   text=True, timeout=TEST_HANG_GUARD_SECS)
@@ -551,7 +552,7 @@ class NativeClaudeWorkerTests(StaffTestCase):
         test_account = home / ".claude9"
         test_account.mkdir()
         self.write_json(test_account / ".claude.json", {"oauthAccount": {"emailAddress": "test@example.invalid"}})
-        self.write_json(home / ".local/state/accounts/groups.json",
+        self.write_json(checked_groups_file(home / ".local/state/accounts/groups.json"),
                         {"showrunners": "claude2", "test": {"claude": "claude9"}})
         runner = fixture_member("test_showrunner", name="i1716-launch-runner")
         director = fixture_member("test_unit", name="i1716-launch-director", parent=runner.id)

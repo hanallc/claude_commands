@@ -3044,11 +3044,11 @@ def wait_why(reason: admission_records.WaitingStepReason) -> str:
         case admission_records.MemoryPressure():
             return "memory pressure"
         case placement.CargoFolderWait():
-            return "the build in the same Cargo folder"
+            return "the build in the same Cargo folder" + admission_records.holders_text(reason.holders)
         case admission_records.BuildSpaceLow() | admission_records.BuildSpaceUnreadable():
             return "build space"
         case admission_records.GpuSlotWait():
-            return "GPU slot"
+            return "GPU slot" + admission_records.holders_text(reason.holders)
         case admission_records.RunLimitWait():
             return admission_records.run_limit_text(reason)
         case admission_records.EstimateExpired():

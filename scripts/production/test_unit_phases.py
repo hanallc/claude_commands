@@ -34,6 +34,7 @@ from scripts.message import send as message_send
 from scripts.production import showrunners
 from scripts.production import unit_lookup
 from scripts.production import session_staff, unit_config
+from scripts.production import checkpoint_store
 from scripts.production import waits_on
 from scripts.astra import astra_work
 from scripts.herdr import herdr, worker_panes
@@ -164,6 +165,7 @@ class UnitPhasesTests(unittest.TestCase):
         sessions = self.root / "sessions"
         sessions.mkdir()
         self.enterContext(patch.dict(os.environ, {"NOTIFIER_SESSIONS_DIR": str(sessions),
+                                                    "STALL_WATCH_STATE_DIR": str(self.root / "stall-watch"),
                                                     "UNIT_HISTORY_DIR": str(self.root / "history"),
                                                     "UNIT_QUEUE_STATE_DIR": str(self.root / "queue"),
                                                     "XDG_STATE_HOME": str(self.root / "state"),
@@ -1299,6 +1301,45 @@ class UnitPhasesTests(unittest.TestCase):
                                        now=now, zone=ZoneInfo("UTC"), on_main=lambda _: False)
         self.assertEqual(result.entries, (unit_phases.WorkItem("Acctload",
                          "Checkpoint e34ccac01 at 17:20; not in the merge line"),))
+
+    def test_board_lists_each_reported_local_checkpoint_file(self) -> None:
+        member = self.member("devtools")
+        _ = self.repository()
+        now = datetime(2026, 11, 15, 18, tzinfo=UTC).timestamp()
+        _ = self.write_run(member, "checkpoint", [
+            ("acctload", "Load the account"), ("release", "Release the package")], [
+            self.phase_event("checkpoint", "acctload", checkpoint_commit="a" * 40, timestamp_epoch=now - 600),
+            self.phase_event("checkpoint", "release", checkpoint_commit="b" * 40, timestamp_epoch=now - 300)])
+        state = self.root / "stall-watch"
+        first = checkpoint_store.Checkpoint(
+            member.id, "acctload", "a" * 40, now - 600, self.root, "first", reported=now - 120)
+        second = first._replace(commit="c" * 40, time=now - 540, event_id="second")
+        unreported = first._replace(phase="release", commit="d" * 40, event_id="unreported", reported=None)
+        for record in (first, second, unreported):
+            self.assertTrue(checkpoint_store.save(state, record))
+        before = {path: path.read_bytes() for path in state.rglob("*.json")}
+        view = land_queue.LandView({}, {}, {}, frozenset(), {})
+        with patch.object(land_queue, "land_view", return_value=view):
+            rows = detail_rows(self.blocks([member], {}), member.name)
+        self.assertCountEqual([row.state for row in rows if row.work == "Load the account (acctload)"], [
+            "Checkpoint aaaaaaaaa at 17:50; reported 17:58",
+            "Checkpoint ccccccccc at 17:51; reported 17:58",
+        ])
+        self.assertEqual([row.state for row in rows if row.work == "Release the package (release)"],
+                         ["Checkpoint bbbbbbbbb at 17:55; not in sdlc's merge line"])
+        self.assertEqual({path: path.read_bytes() for path in state.rglob("*.json")}, before)
+
+    def test_board_lists_checkpoints_without_a_unit_showrunner(self) -> None:
+        member = self.member("devtools")
+        snapshot = staff.StaffSnapshot((member,))
+        now = datetime(2026, 11, 15, 18, tzinfo=UTC).timestamp()
+        pending = checkpoint_store.Checkpoint(member.id, "6", "a" * 40, now - 600, self.root, "first")
+        reported = pending._replace(phase="7", commit="b" * 40, event_id="second", reported=now - 120)
+        self.assertEqual(unit_phases.orphan_checkpoint_lines([pending, reported], snapshot,
+                                                            now=now, zone=ZoneInfo("UTC")), [
+            "devtools phase 6: checkpoint aaaaaaaaa at 17:50; report pending",
+            "devtools phase 7: checkpoint bbbbbbbbb at 17:50; reported 17:58",
+        ])
 
     def test_finished_checkpoints_remain_visible_until_they_merge(self) -> None:
         member = self.member("finished")

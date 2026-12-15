@@ -276,7 +276,9 @@ A delivery that already has a record is not listed.
 
 At the end of each merge tool (merge_checkpoint, gate.py and fast_track), and in the nightly run, `change_record_alert.py` counts the deliveries to main.
 The count starts on `change_record_count_since` in `config/change_review.conf`.
-A delivery with no record or no entry on its List item is a problem.
+A finished change counts when it has a visible Change-Review line and no entry on its List item.
+A record that waits for its reviewer does not count. A delivery that needs no entry does not count: all lines say none, it names no item, or an outer merge to main has its entry.
+The number counts changes: one change for two items counts once.
 The holder of the duty in `change_record_alert_recipient` gets alert 72 once, and again only for a new missing change.
 While the alert is active, a warning box at the top of the Studio names the items and the holder.
 A clean count clears the box. A fault in the count is named on stderr and does not stop the merge tool.
