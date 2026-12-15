@@ -27,7 +27,7 @@ from scripts.lib import conf, models_registry, process_start
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import process_table, session_records, sessions
 from scripts.message.codex_test_support import write_codex_account
-from scripts.production import session_staff, staff
+from scripts.production import development_roles, session_staff, staff
 from scripts.whoami import account, agent_accounts
 
 NOW = datetime(2026, 10, 16, 18, tzinfo=timezone.utc)
@@ -389,10 +389,11 @@ class StatusBoardTests(unittest.TestCase):
                 after = observed
                 if not unreadable:
                     live_staff = staff.StaffSnapshot(tuple(
-                        replace(member, kind="producer", name=member.name.removeprefix("i1716-"),
-                                ownership=staff.RecordedOwnership(2, "claude", "other-host", fenced=True))
-                        if member.kind == "test_producer" else replace(member, kind="worker")
-                        if member.kind == "test_worker" else member for member in membership.rows))
+                        replace(member, kind=development_roles.base_kind(member.kind),
+                                name=member.name.removeprefix("i1716-"),
+                                ownership=staff.RecordedOwnership(2, "claude", "other-host", fenced=True)
+                                if member.kind == "test_producer" else member.ownership)
+                        if development_roles.is_test_kind(member.kind) else member for member in membership.rows))
                     missing = make_member("producer", "fixture-producer-without-home")
                     if family == "codex":
                         live_staff = replace(live_staff, rows=(*live_staff.rows, missing))
