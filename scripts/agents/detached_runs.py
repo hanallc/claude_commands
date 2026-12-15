@@ -5290,7 +5290,7 @@ def _finish_command(path: Path, *, first: bool, signaled: bool) -> int:
             return int(bool(record.get("scope_error")))
         if completion == CompletionReplay.RETRY:
             if record.get("shell_waiter"):
-                return FINISH_RETRY
+                return _waiter_completion_retry(path)
             if _needs_stopped_result_completion(current):
                 return 1
         if _waiter_result_retry_pending(current):
@@ -5312,9 +5312,39 @@ def _finish_command(path: Path, *, first: bool, signaled: bool) -> int:
         if not _worker_result_pending(saved.get("delivery", "")) and _needs_completion(saved):
             completion = _finish_record(path, saved)
             if completion == CompletionReplay.RETRY and saved.get("shell_waiter"):
-                return FINISH_RETRY
+                return _waiter_completion_retry(path)
     saved = _read_record_if_present(path)
     return int(saved is not None and bool(saved.get("scope_error") or _result_push_failed(saved.get("delivery", ""))))
+
+
+def _waiter_completion_retry(path: Path) -> int:
+    """Request one more completion attempt, or end the waiter when no attempt can change the result."""
+    current = _read_record_if_present(path)
+    if current is not None and _completion_waits_on_closed_worker(current):
+        # completion_pending stays. The next worker turn end or a reap completes the pass (List 2876).
+        return 0
+    return FINISH_RETRY
+
+
+def _completion_waits_on_closed_worker(record: RunRecord) -> bool:
+    """A delivered result whose worker has no open pane: only a worker turn can complete the pass."""
+    if (_cancels_pass(record) or not _result_delivery_accepted(record.get("delivery", ""))
+            or _waiter_result_retry_pending(record)):
+        return False
+    from scripts.herdr import herdr_types, worker_panes
+
+    try:
+        membership = staff.local_snapshot()
+        member = _run_owner(record, membership)
+        if isinstance(member, RunOwnerUnavailable) or base_kind(member.kind) != "worker":
+            return False
+        holder = membership.parent_of(member)
+        if holder is None:
+            return False
+        state = worker_panes.observe_worker(holder.id, member, membership)
+    except (OSError, ValueError, subprocess.SubprocessError, staff.StaffUnreadable, herdr_types.HerdrFailure):
+        return False
+    return isinstance(state, (worker_panes.StoppedWorker, worker_panes.ClosedWorker))
 
 
 class WaiterPinCleanupInterrupted(SystemExit):
