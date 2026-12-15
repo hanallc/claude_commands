@@ -16,7 +16,7 @@ from unittest import mock
 from typing import final
 
 from scripts.direct import tree_watch
-from scripts.lib import module_budget, waits
+from scripts.lib import module_budget, process_group, waits
 from scripts.lib.cargo_output import CargoOutputRoots, CargoOutputUnavailable
 
 from scripts.direct.tree_watch_test_support import (
@@ -59,9 +59,9 @@ class TreeWatchTests(TreeWatchFixture):
         if paced:
             startup = folder / "bash-env"
             _ = startup.write_text("""
-if [[ "$0" == */wait.sh ]]; then
+if [[ "$0" == */tree_watch.sh ]]; then
     read() {
-        if [[ "${2:-}" == -t ]]; then
+        if [[ "${2:-}" == -t && "${!#}" == _ ]]; then
             printf '%s\\n' "$3" > "$TREE_WAIT_INTERVAL_FILE"
             printf . >&"$TREE_READY_FD"
             builtin read -r -u "$TREE_WAIT_FD" _ || :
@@ -185,6 +185,53 @@ fi
         self.assert_shell_fires(process, fired, before)
         self.assertEqual(fired.with_name(fired.name + ".path").read_text(), relative + "\n")
 
+    def test_startup_discards_details_that_omit_a_key_input(self) -> None:
+        source = self.root / "sample/src/created.rs"
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory(dir=self.root.parent)))
+        start = folder / "start"
+        prepare_stats = tree_watch.prepare_watch_stats
+
+        def add_source(inputs: tree_watch.TreeInputs, start: Path) -> Path:
+            state = prepare_stats(inputs, start)
+            _ = source.write_text("// created during startup\n")
+            return state
+
+        with mock.patch.object(tree_watch, "prepare_watch_stats", side_effect=add_source):
+            _ = self.key(start=str(start))
+        self.assertIn("sample/src/created.rs", start.with_suffix(".paths").read_text())
+        self.assertFalse((start.with_suffix(".stat") / "values").exists())
+
+    def test_stopping_the_watcher_kills_a_stalled_git_check(self) -> None:
+        git = shutil.which("git")
+        assert git is not None
+        blocked = self.root / "git-blocked"
+        fifo = self.root / "git-wait"
+        ready = self.root / "git-ready"
+        os.mkfifo(fifo)
+        os.mkfifo(ready)
+        ready_fd = os.open(ready, os.O_RDWR | os.O_NONBLOCK)
+        self.addCleanup(os.close, ready_fd)
+        wrapper = self.root / "tools/git"
+        _ = wrapper.write_text("#!/usr/bin/env bash\n"
+            + f"if [[ -e {shlex.quote(str(blocked))} ]]; then\n"
+            + f'    printf "%s\\n" "$BASHPID" > {shlex.quote(str(ready))}\n'
+            + f"    exec cat {shlex.quote(str(fifo))}\n"
+            + "fi\n"
+            + f"exec {shlex.quote(git)} \"$@\"\n")
+        wrapper.chmod(0o755)
+        watcher, fired, _ = self.shell_watcher(os.getpid())
+        blocked.touch()
+        watcher.advance()
+        readable, _, _ = select.select([ready_fd], [], [], WATCH_DEADLINE)
+        self.assertTrue(readable, "Git did not start the stalled check.")
+        child = int(os.read(ready_fd, 64))
+        with process_group.fixture_process_cleanup((child,)):
+            watcher.process.terminate()
+            # The stalled Git child also holds the output pipes open.
+            output, errors = watcher.process.communicate(timeout=WATCH_DEADLINE)
+        self.assertEqual(watcher.process.returncode, 0, output + errors)
+        self.assertFalse(fired.exists())
+
     def test_watched_change_stops_the_workload_without_signalling_verify(self) -> None:
         signals: list[int] = []
         previous = signal.signal(signal.SIGUSR2, lambda received, _: signals.append(received))
@@ -251,7 +298,7 @@ fi
         used = memory.pss_kb + memory.swap_kb
         print(f"tree watch Pss plus swap {used} kB, limit {limit} kB", file=sys.__stdout__)
         self.assertLessEqual(used, limit)
-        self.assertIn(b"wait.sh", Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[1])
+        self.assertIn(b"tree_watch.sh", Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[1])
         self.assertEqual(Path(f"/proc/{pid}/task/{pid}/children").read_text().strip(), "")
 
     def test_in_scope_edit_table_fires(self) -> None:

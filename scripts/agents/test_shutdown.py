@@ -48,7 +48,7 @@ NATIVE_PROCESS = herdr.native_process
 
 
 class DirectorGroupRecoveryShellTests(StaffTestCase):
-    def recovery_command(self, *paths: Path) -> list[str]:
+    def recovery_command(self) -> list[str]:
         agents, lib = self.root / "agents", self.root / "lib"
         agents.mkdir()
         lib.mkdir()
@@ -57,26 +57,37 @@ class DirectorGroupRecoveryShellTests(StaffTestCase):
         python = lib / "py"
         _ = python.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\" >> " + shlex.quote(str(self.root / "calls")) + "\n")
         python.chmod(0o755)
-        return [str(launcher), "director", *(str(path) for path in paths)]
+        self.enterContext(patch.dict(os.environ, HOME=str(self.root), XDG_STATE_HOME=str(self.root / "xdg")))
+        return [str(launcher), "director"]
 
     def test_no_saved_group_starts_no_python(self) -> None:
-        result = subprocess.run(self.recovery_command(self.root / "missing.json"), capture_output=True, text=True,
+        result = subprocess.run(self.recovery_command(), capture_output=True, text=True,
                                 check=False, timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
         self.assertFalse((self.root / "calls").exists())
 
-    def test_saved_groups_start_recovery_once(self) -> None:
-        first, second = self.root / "first group.json", self.root / "second.json"
-        first.touch()
-        second.touch()
-        command = self.recovery_command(self.root / "missing.json", first, second)
+    def test_each_timer_tick_finds_new_groups_and_the_staff_mailbox(self) -> None:
+        command = self.recovery_command()
+        groups = self.root / ".local/state/adhoc_review/.batches"
+        groups.mkdir(parents=True)
+        damaged = groups / "director:damaged.json"
+        _ = damaged.write_text("{")
+        _ = subprocess.run(command, check=True, timeout=TEST_HANG_GUARD_SECS)
+        damaged.unlink()
+        saved = groups / "director:later.json"
+        saved.touch()
+        _ = subprocess.run(command, check=True, timeout=TEST_HANG_GUARD_SECS)
+        saved.unlink()
+        mailbox = self.root / "xdg/message/queue/staff_director.jsonl"
+        mailbox.parent.mkdir(parents=True)
+        mailbox.touch()
         _ = subprocess.run(command, check=True, timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual((self.root / "calls").read_text().splitlines(),
-                         [str(self.root / "agents/shutdown.py"), "_recover-director-groups", "director"])
+                         [str(self.root / "agents/shutdown.py"), "_recover-director-groups", "director"] * 3)
 
     @unittest.skipUnless(sys.platform == "linux", "requires Linux memory accounting")
     def test_empty_recovery_tick_shell_memory_stays_below_the_limit(self) -> None:
-        command = self.recovery_command(self.root / "missing.json")
+        command = self.recovery_command()
         # Keep this shell open after the empty check so the test can measure it.
         with subprocess.Popen(["/bin/sh", "-c", '. "$0"; printf "ready\\n"; read -r _', *command],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as process:

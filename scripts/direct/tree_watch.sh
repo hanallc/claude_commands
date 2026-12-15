@@ -12,35 +12,70 @@ if [[ "${1:-}" == --stat ]]; then
 fi
 
 script=$0
-direct=${script%/*}
-if [[ "${1:-}" == --finish ]]; then
-    case "${WAIT_END:-}" in
-        "step 10") exit 0 ;;
-        *) exit 3 ;;
-    esac
-fi
-
 mode=${1:-}
 shift
 python=$1 tree=$2 start=$3 fired=$4 parent=$5 metadata=$6
 shift 6
-if [[ "$mode" == --check ]]; then
-    kill -0 "$parent" 2>/dev/null || exit 3
+
+parent_alive() {
+    kill -0 "$parent" 2>/dev/null || return 1
+    local proc_stat
+    if { IFS= read -r proc_stat < "/proc/$parent/stat"; } 2>/dev/null; then
+        proc_stat=${proc_stat##*) }
+        [[ "${proc_stat%% *}" != [ZX] ]] || return 1
+    fi
+}
+
+check_tree() {
+    parent_alive || return 3
     if [[ -r "$start.stat/values" ]] &&
         "$script" --stat "$start.stat/paths" > "$start.stat/current" 2>/dev/null &&
         cmp -s "$start.stat/values" "$start.stat/current"; then
-        exit 0
+        return 0
     fi
     "$python" "$tree" --watch-key --watch-finish "$start" "$fired" "$parent" "$@" < "$metadata"
     case $? in
-        0) exit 10 ;;
-        3) exit 3 ;;
-        *) exit 0 ;;
+        0) return 10 ;;
+        3) return 3 ;;
+        *) return 0 ;;
     esac
+}
+
+if [[ "$mode" == --check ]]; then
+    check_tree "$@"
+    exit $?
 fi
 
 IFS= read -r interval < "$start.interval" || exit 3
-printf -v step '%q ' "$script" --check "$python" "$tree" "$start" "$fired" "$parent" "$metadata" "$@"
-printf -v finish '%q ' "$script" --finish
-exec "$direct/../lib/wait.sh" --interval "$interval" --pid "$parent" --step "$step" \
-    --on-stop 'exit 0' --finish "$finish"
+exec {check_fd}<> <(:)
+check_pid=
+stopping=0
+trap 'stopping=1; printf "\n" >&"$check_fd"' INT HUP TERM
+trap 'if [[ -n "$check_pid" ]]; then kill -KILL -- "-$check_pid" 2>/dev/null; fi' EXIT
+
+# Give each check a separate process group. Use the pipe to detect parent exit during a check.
+set -m
+while (( ! stopping )) && parent_alive; do
+    (
+        set +m
+        check_tree "$@"
+        printf '%s\n' "$?" >&"$check_fd"
+    ) &
+    check_pid=$!
+    while (( ! stopping )); do
+        IFS= read -r -t "$interval" -u "$check_fd" status && break
+        parent_alive || exit 3
+    done
+    (( ! stopping )) || exit 0
+    wait "$check_pid" 2>/dev/null
+    (( ! stopping )) || exit 0
+    check_pid=
+    case "$status" in
+        10) exit 0 ;;
+        3) exit 3 ;;
+    esac
+    (( ! stopping )) || exit 0
+    read -r -t "$interval" -u "$check_fd" _ 2>/dev/null
+done
+(( ! stopping )) && exit 3
+exit 0

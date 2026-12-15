@@ -915,9 +915,12 @@ Lint watches only the clippy judgment after mend, fixes, and formatting.
 Other commands have no tree watcher.
 At startup, Python saves file details for the watched inputs and their directories.
 It also saves details for the global Git excludes file and its parent directory.
-`tree_watch.sh` uses `wait.sh` to check these details every five seconds.
+`tree_watch.sh` checks these details every five seconds.
 `VERIFY_TREE_WATCH_S` can change this interval.
 The shell starts Python when the details change.
+The shell uses Python on every check until the file details cover all key inputs.
+Each check runs in a separate process group.
+When Verify stops or exits, the watcher stops the check group before it exits.
 A changed nonempty key writes `FIRED` and records the changed path.
 Python stops the registered workload after it writes the result.
 Verify reads the result and cancels the run.

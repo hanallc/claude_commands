@@ -396,8 +396,13 @@ def prepare_watch_stats(inputs: TreeInputs, start: Path) -> Path:
     return state
 
 
-def save_watch_stats(state: Path) -> None:
-    _ = (state / "next.paths").replace(state / "paths")
+def save_watch_stats(state: Path, inputs: TreeInputs) -> None:
+    paths = state / "next.paths"
+    covered = set(paths.read_bytes().split(b"\0"))
+    if any(os.path.join(inputs.real_top, os.fsencode(path)) not in covered for path in inputs.watch_entries):
+        (state / "values").unlink(missing_ok=True)
+        return
+    _ = paths.replace(state / "paths")
     _ = (state / "next.values").replace(state / "values")
 
 
@@ -460,7 +465,7 @@ def finish_watch(args: list[str], metadata: str) -> int:
             return 1
         if key == start_key:
             if state is not None:
-                save_watch_stats(state)
+                save_watch_stats(state, inputs)
             return 1
         if not parent_alive(parent):
             return 3
@@ -509,7 +514,7 @@ def main(args: list[str]) -> int:
             _ = Path(start + ".paths").write_text(json.dumps(inputs.watch_entries))
             _ = Path(start + ".interval").write_text(watch_interval() + "\n")
             if state is not None:
-                save_watch_stats(state)
+                save_watch_stats(state, inputs)
             _ = Path(start).write_text(watched + "\n")
         print(cache if mode == "--key" else watched)
         if paired:

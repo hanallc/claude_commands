@@ -1179,18 +1179,22 @@ def _timer_command(command: list[str]) -> list[str]:
     return command
 
 
-def _run_timer(command: list[str], *, report_failure: bool = True) -> bool:
+def _timer_output(command: list[str], *, report_failure: bool) -> str | None:
     try:
         outcome = subprocess.run(_timer_command(command), stdin=subprocess.DEVNULL, capture_output=True,
                                  text=True, timeout=operation_deadline.remaining(2), check=False)
         if outcome.returncode == 0:
-            return True
+            return outcome.stdout
         if report_failure:
             print(f"producer batch timer: {outcome.stderr.strip()}", file=sys.stderr)
     except (OSError, subprocess.TimeoutExpired) as error:
         if report_failure:
             print(f"producer batch timer: {error}", file=sys.stderr)
-    return False
+    return None
+
+
+def _run_timer(command: list[str], *, report_failure: bool = True) -> bool:
+    return _timer_output(command, report_failure=report_failure) is not None
 
 
 def _timer_active(unit: str) -> bool:
@@ -1210,15 +1214,16 @@ def batch_retry_seconds() -> int:
     return conf.read("send").whole("director_batch_retry_seconds")
 
 
-def _launch_timer(unit: str, release: ProducerReleaseTime, invocation: list[str], *, report_failure: bool = True) -> bool:
+def _timer_invocation(invocation: list[str]) -> tuple[list[str], list[str]]:
     names = ("XDG_STATE_HOME", "CONF_DIR", "SHUTDOWN_STATE_DIR")
     environment = [f"{name}={os.environ[name]}" for name in names if name in os.environ]
     if sys.platform == "darwin":
-        command = ["ssh", "-o", "BatchMode=yes", "mac", shlex.join(["env", *environment, *invocation])]
-        environment = []
-    else:
-        command = invocation
-        environment = [f"--setenv={setting}" for setting in environment]
+        return ["ssh", "-o", "BatchMode=yes", "mac", shlex.join(["env", *environment, *invocation])], []
+    return invocation, [f"--setenv={setting}" for setting in environment]
+
+
+def _launch_timer(unit: str, release: ProducerReleaseTime, invocation: list[str], *, report_failure: bool = True) -> bool:
+    command, environment = _timer_invocation(invocation)
     delay = max(0.001, release.epoch - time())
     return _run_timer(["systemd-run", "--user", "--collect", f"--unit={unit}",
                        f"--on-active={delay:.6f}s", f"--on-unit-inactive={batch_retry_seconds()}s",
@@ -1368,6 +1373,10 @@ def _director_group_scan_unit() -> str:
     return f"director-group-scan-{sys.platform}"
 
 
+def _arm_director_scan_timer() -> bool:
+    return _arm_director_timer(_director_group_scan_unit(), _director_recovery_command("_scan-director-groups"))
+
+
 def arm_director_group_scan() -> None:
     """Arm the backstop scan only while a director group or a retirement journal is saved.
 
@@ -1376,7 +1385,7 @@ def arm_director_group_scan() -> None:
     scan = scan_director_batches()
     if not scan.groups and not scan.unreadable and scan.directory_error is None and not _retirement_journal_waits():
         return
-    if not _arm_director_timer(_director_group_scan_unit(), _director_recovery_command("_scan-director-groups")):
+    if not _arm_director_scan_timer():
         raise OSError("cannot start the director group scan timer")
 
 
@@ -1384,17 +1393,36 @@ def stop_director_group_scan() -> None:
     _ = _stop_timer(_director_group_scan_unit())
 
 
+def _director_retry_service(unit: str) -> dict[str, str]:
+    output = _timer_output(["systemctl", "--user", "show", "--property=ActiveState,ExecStart", f"{unit}.service"],
+                           report_failure=False)
+    return dict(line.split("=", 1) for line in (output or "").splitlines() if "=" in line)
+
+
+def _arm_director_retry(unit: str, invocation: list[str]) -> bool:
+    command, _ = _timer_invocation(invocation)
+    expected = f" ; argv[]={' '.join(command)} ; "
+    replacing = _timer_active(unit)
+    if replacing:
+        service = _director_retry_service(unit)
+        if expected in service.get("ExecStart", ""):
+            return True
+        # The scan retries migration after an active callback exits.
+        if not _arm_director_scan_timer():
+            return False
+        if service.get("ActiveState") not in ("inactive", "failed"):
+            return True
+        if not _stop_timer(unit):
+            return False
+    if _launch_timer(unit, ProducerReleaseTime(time() + 30), invocation, report_failure=False):
+        return True
+    # A tick can start before the stop takes effect. Let the scan retry.
+    return replacing or (_timer_active(unit) and expected in _director_retry_service(unit).get("ExecStart", ""))
+
+
 def arm_director_group_retry(identity: StaffId) -> None:
-    scan = scan_director_batches()
-    paths = [BatchRecipientKey.director(session).state_path for session, owner in scan.groups.items()
-             if owner == identity or isinstance(owner, NoDirectorBatchOwner)]
-    paths.extend(scan.unreadable)
-    if scan.directory_error is not None:
-        paths.append(_batch_directory())
-    # The queue file uses the staff ID and replaces the colon in its key with an underscore.
-    paths.append(message_state_directory() / "queue" / f"staff_{identity}.jsonl")
     shell = Path(__file__).resolve().parents[1] / "agents/director_group_recovery.sh"
-    if not _arm_director_timer(director_retry_unit(identity), [str(shell), identity, *map(str, paths)]):
+    if not _arm_director_retry(director_retry_unit(identity), [str(shell), identity]):
         raise OSError(f"cannot start the group retry timer for staff ID {identity}")
 
 

@@ -209,6 +209,10 @@ Typed input and session start update batches by staff ID. Director groups use se
 Session start arms a recurring timer for the director's staff ID before it tries delivery.
 Session start also arms one scan timer, but only when a file read finds a saved director group.
 The scan arms the timer of each owner. When no group or retirement journal waits, the scan stops its own timer.
+The retry timer passes only the staff ID to its shell command.
+The shell checks the current group directory and staff mailbox on each tick.
+Registration replaces older timer commands after their recovery service exits.
+The scan retries replacement when the service is still active.
 The timer checks saved conversations for that staff ID in sent order.
 The release checks current staff ownership and the live process before it sends.
 An earlier pending group delays a later group.

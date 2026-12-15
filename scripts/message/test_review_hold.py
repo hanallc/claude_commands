@@ -57,6 +57,8 @@ if command == "systemd-run":
         sys.exit(1)
     unit = next(arg.split("=", 1)[1] for arg in args if arg.startswith("--unit="))
     (root / (unit + ".timer")).touch()
+    start = next(index for index, arg in enumerate(args) if not arg.startswith("--"))
+    (root / (unit + ".service")).write_text(" ".join(args[start:]))
 else:
     timer = root / args[-1]
     if "stop" in args:
@@ -65,7 +67,10 @@ else:
         print("active" if timer.is_file() else "inactive")
         sys.exit(0 if timer.is_file() else 3)
     elif "show" in args:
-        print("active" if timer.is_file() else "inactive")
+        running = timer.with_suffix(".running").exists()
+        print("ActiveState=" + ("active" if running else "inactive"))
+        argv = timer.read_text() if timer.is_file() else ""
+        print(f"ExecStart={{ path=fixture ; argv[]={argv} ; ignore_errors=no }}")
     else:
         sys.exit(2)
 """
@@ -380,35 +385,48 @@ class ProducerBatchTests(unittest.TestCase):
         self.assertEqual(review_hold.scan_director_batches().unreadable, (path,))
         self.assertTrue(review_hold.director_batch_needs_retry("director"))
 
-    def test_director_retry_registers_the_shell_with_saved_group_paths(self) -> None:
+    def test_director_retry_registers_the_shell_with_only_the_staff_id(self) -> None:
         self.director_config(4096)
         identity = staff.StaffId("director-fixed")
-        saved: dict[str, Path] = {}
-        for session, owner in (
-            ("older-session", identity), ("current-session", identity),
-            ("another-director", staff.StaffId("other")), ("legacy", review_hold.NoDirectorBatchOwner.UNSAVED),
-        ):
-            key = review_hold.BatchRecipientKey.director(session)
-            _ = review_hold.keep_producer_message(
-                key, review_hold.ReviewMessage("impl", FIRST_AT, "Saved report."),
-                urgent=False, wait=review_hold.BatchWait.DIRECTOR, director_owner=owner,
-            )
-            saved[session] = key.state_path
-        unreadable = review_hold.BatchRecipientKey.director("damaged").state_path
-        _ = unreadable.write_text("{", encoding="utf-8")
+        review_hold.arm_director_group_retry(identity)
         review_hold.arm_director_group_retry(identity)
         unit = review_hold.director_retry_unit(identity)
         callback, = (timer for timer in FakeProducerTimers(self.root).callbacks() if timer.unit == unit)
         shell = Path(review_hold.__file__).resolve().parents[1] / "agents/director_group_recovery.sh"
         command = callback.arguments[callback.arguments.index(str(shell)):]
-        self.assertEqual(command[:2], [str(shell), identity])
-        self.assertCountEqual(command[2:], list(map(str, (
-            saved["older-session"], saved["current-session"], saved["legacy"], unreadable,
-            review_hold.message_state_directory() / "queue/staff_director-fixed.jsonl",
-        ))))
+        self.assertEqual(command, [str(shell), identity])
         self.assertIn("--on-active=30.000000s", callback.arguments)
         self.assertIn(f"--on-unit-inactive={review_hold.batch_retry_seconds()}s", callback.arguments)
 
+    def test_director_retry_replaces_the_legacy_command_after_recovery_exits(self) -> None:
+        self.director_config(4096)
+        identity = staff.StaffId("director-fixed")
+        unit = review_hold.director_retry_unit(identity)
+        timer = self.root / f"{unit}.timer"
+        service = self.root / f"{unit}.service"
+        running = service.with_suffix(".running")
+        legacy = "/old/python shutdown.py _recover-director-groups director-fixed"
+        _ = service.write_text(legacy)
+        timer.touch()
+        running.touch()
+        key = review_hold.BatchRecipientKey.director("director-session")
+        _ = review_hold.keep_producer_message(
+            key, review_hold.ReviewMessage("impl", FIRST_AT, "Saved report."), urgent=False,
+            wait=review_hold.BatchWait.DIRECTOR, director_owner=identity,
+        )
+        review_hold.arm_director_group_retry(identity)
+        self.assertTrue(timer.exists())
+        self.assertEqual(service.read_text(), legacy)
+        self.assertTrue((self.root / "director-group-scan-linux.timer").exists())
+
+        running.unlink()
+        from scripts.agents import shutdown
+
+        with mock.patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot(())):
+            self.assertEqual(shutdown.scan_director_group_recovery(), 0)
+        callback, = (timer for timer in FakeProducerTimers(self.root).active_callbacks() if timer.unit == unit)
+        self.assertTrue(service.read_text().endswith("/director_group_recovery.sh director-fixed"))
+        self.assertIn(f"--on-unit-inactive={review_hold.batch_retry_seconds()}s", callback.arguments)
 
 
 class ClearReviewHoldTests(StaffTestCase):
