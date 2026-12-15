@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
-"""Start a lower production's showrunner in a named herdr session, attached to this showrunner's production.
+"""Start a showrunner in a named herdr session.
 
 Usage: add_showrunner.py --production <child staff name> [--model <id> --effort <level>]
                          [--doc <path> [--log <relative path>]] [--resume <session id> --cwd <dir> [--account <label> | --config-dir <dir>]] [--check]
 
-The parent showrunner runs it. The session is named for the child's staff name and starts in the child's
+A producer starts a root showrunner. A showrunner starts a child showrunner.
+The session uses the staff name and starts in the production
 checkout with `/showrunner:produce <doc>`, or `/showrunner:produce <doc> resume` with --resume. It
-carries no unit mark. New and resumed sessions use the configured showrunners account. Once the child's showrunner runs, with an update
-timer addressed to a live session, the child is attached to the caller's production. --check runs
-every refusal and starts nothing.
+carries no unit mark. The stored kind sets the account route for a resumed showrunner.
+A new showrunner takes its test status from the caller.
+When a child registers an update timer, the command attaches it to the caller.
+Use --check to check the launch without starting a session.
 The launch writes folder trust in the selected account before Claude starts.
 
-Exit 0 when the child is attached, or --check found nothing in the way; 1 when the prompt was sent
-but the showrunner did not appear or attach (the session is left running); 2 on a refusal;
-3 (SESSION_NOT_READY) when the session is open but its opening prompt was not proven submitted.
+Exit 0 when a root starts, a child attaches, or --check succeeds.
+Exit 1 when the child stays open without attaching. Exit 2 on a refusal.
+Exit 3 (SESSION_NOT_READY) when the command cannot confirm the opening prompt.
 """
 from __future__ import annotations
 try:
@@ -106,6 +108,7 @@ NEW_SHOWRUNNER_LAUNCH = NewShowrunnerLaunch()
 class ShowrunnerLaunchOptions(TypedDict, total=False):
     test_role: bool
     retained_owner: staff.StaffRow
+    receipt_caller: str
 
 
 def finish_publication(receipt: completion_receipt.OwnedReceipt) -> completion_receipt.OwnedReceipt:
@@ -161,18 +164,19 @@ def running(production_name: str) -> bool:
     return bool(showrunners.current_address(production_name))
 
 
-def checked(child: ProductionDocument, caller: str, ending: EndingTab = NO_ENDING_TAB, start_in: Path | None = None, *, config_dir: Path) -> None:
+def checked(child: ProductionDocument, caller: str, ending: EndingTab = NO_ENDING_TAB, start_in: Path | None = None, *,
+            config_dir: Path, root: bool = False) -> None:
     """Check whether `child` can start; raise Refusal naming what is in the way.
 
     `ending` identifies the unit's tab that closes before launch, or says no tab ends.
     """
     del start_in, config_dir
 
-    if not caller:
+    if not caller and not root:
         raise Refusal(f"this session runs no production, so it has nothing to attach {child.name} to")
     if child.name == caller:
         raise Refusal(f"{child.name} is this session's own production")
-    if caller in showrunner_tree.descendants_of(child.name, record=staff.initial_snapshot()):
+    if caller and caller in showrunner_tree.descendants_of(child.name, record=staff.initial_snapshot()):
         raise Refusal(f"{caller} already reports to {child.name}, directly or through others")
     try:
         taken = running(child.name)
@@ -263,7 +267,7 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
            configuration: models_registry.LaunchModelConfiguration | None = None,
            profile: models_registry.ResolvedProfile | None = None,
            retained_owner: staff.StaffRow | None = None,
-           test_role: bool = False,
+           test_role: bool = False, receipt_caller: str = "",
            bind_recipient: Callable[[herdr.ClaimedPromptRecipient], None] | None = None,
            before_type: Callable[[], None] | None = None,
            opening_receipt: herdr.PromptSubmitted | None = None) -> herdr.PromptSubmitOutcome:
@@ -297,7 +301,7 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
             except herdr_types.HerdrFailure:
                 terminal = ""
             write_text_atomic(path, json.dumps({
-                "caller": showrunners.own_name(), "resume": resume or "", "home": str(selected.home),
+                "caller": receipt_caller or showrunners.own_name(), "resume": resume or "", "home": str(selected.home),
                 "profile": profile.triple.value(), "started_at": at.isoformat(),
                 "herdr_session": place.session, "pane": place.pane,
                 "terminal": terminal,
@@ -438,6 +442,9 @@ def _main(argv: list[str]) -> int:
 
         configuration = models_registry.optional_launch_snapshot() if model else models_registry.launch_snapshot()
         record = staff.initial_snapshot()
+        requester = record.by_current_session(staff.runtime_id()) if not caller else None
+        producer = requester if requester is not None and development_roles.base_kind(requester.kind) == "producer" else None
+        receipt_caller = producer.id if producer is not None else caller
         name = cast(str, args.production)
         doc = cast(Path | None, args.doc)
         log = cast(Path | None, args.log)
@@ -454,7 +461,7 @@ def _main(argv: list[str]) -> int:
                  else session_staff.production_session_directory(child.doc))
         owner = (child.owner if isinstance(child, Production)
                  else record.by_doc(local_machine(), child.doc) or _recorded_showrunner(child.name, record))
-        role_owner = owner
+        role_owner = owner if owner is not None else producer
         if role_owner is None and caller:
             parent = record.by_current_session(staff.runtime_id())
             role_owner = (parent if parent is not None and parent.name == caller
@@ -504,7 +511,7 @@ def _main(argv: list[str]) -> int:
             matches = (fields.get("doc") == str(child.doc) if isinstance(saved, completion_receipt.UnpublishedReceipt)
                        else development_roles.base_kind(saved.owner.kind) == "showrunner" and isinstance(saved.owner.doc, (staff.LiveDoc, staff.WrappedDoc))
                        and saved.owner.doc.path == child.doc)
-            if matches and fields.get("caller") == caller and fields.get("resume") == resume:
+            if matches and fields.get("caller") == receipt_caller and fields.get("resume") == resume:
                 if fields.get("family", "claude") != family:
                     raise Refusal(f"{child.name}: the pending launch uses another backend")
                 if isinstance(saved, completion_receipt.OwnedReceipt):
@@ -527,21 +534,21 @@ def _main(argv: list[str]) -> int:
                     if observed != identity.session_id:
                         raise Refusal(f"{child.name}: pending backend {identity.session_id} differs from {observed}")
                 if running(child.name):
-                    _ = ensure_staff_showrunner(child, caller, runtime_id=identity.session_id)
+                    _ = ensure_staff_showrunner(child, receipt_caller, runtime_id=identity.session_id)
                     print(f"{child.name} already started")
-                    return showrunners.main(["attach", child.name, caller])
+                    return 0 if producer is not None else showrunners.main(["attach", child.name, caller])
                 if (isinstance(place, herdr.HerdrPlace)
                         and herdr.Herdr(place.session).native_session(place.pane, family, 90) != identity.session_id):
                     raise Refusal(f"session {identity.session_id} does not own {child.name}'s tab")
         if (isinstance(place, herdr.NotInHerdr) and family == "codex" and profile is not None
                 and test_role and not cast(bool, args.check)):
-            pending = recover_pending_codex(child, caller, resume or "", home, profile, where)
+            pending = recover_pending_codex(child, receipt_caller, resume or "", home, profile, where)
             if not isinstance(pending, herdr.NotInHerdr):
                 pane, started_at, terminal = pending
                 place = pane.place
                 identity = ShowrunnerLaunch(pane.transcript.session_id, pane.transcript.config_dir, started_at)
         ending = EndingUnitTab(place.pane) if isinstance(place, herdr.HerdrPlace) else NO_ENDING_TAB
-        checked(child, caller, ending=ending, start_in=cwd, config_dir=home)
+        checked(child, caller, ending=ending, start_in=cwd, config_dir=home, root=producer is not None)
         if resume and isinstance(place, herdr.NotInHerdr):
             from scripts.message import sessions
             if family == "codex":
@@ -559,7 +566,8 @@ def _main(argv: list[str]) -> int:
         print(f"add_showrunner: {refusal}", file=sys.stderr)
         return 2
     if cast(bool, args.check):
-        print(f"check: ok — would start {child.name} in {where} and attach it to {caller}")
+        attachment = f" and attach it to {caller}" if producer is None else " as a root showrunner"
+        print(f"check: ok — would start {child.name} in {where}{attachment}")
         return 0
     codex_receipt: completion_receipt.OwnedReceipt | None = None
     recipient_fields: dict[str, object] = {}
@@ -602,7 +610,7 @@ def _main(argv: list[str]) -> int:
                     existing = staff.update_current_session(retained.current_session, native)
         owner = existing.id if existing is not None else native
         path = showrunners.SHOWRUNNER_STATE_DIR / owner / "add_showrunner.json"
-        fields: dict[str, object] = {"caller": caller, "resume": resume, "started_at": identity.started_at.isoformat()}
+        fields: dict[str, object] = {"caller": receipt_caller, "resume": resume, "started_at": identity.started_at.isoformat()}
         if profile is not None:
             fields.update({"family": family, "profile": profile.triple.value(), "revision": profile.revision})
         if family == "codex":
@@ -614,7 +622,7 @@ def _main(argv: list[str]) -> int:
         if family == "codex" and test_role:
             pending_codex_claim(child).unlink(missing_ok=True)
         try:
-            admitted = ensure_staff_showrunner(child, caller, runtime_id=native)
+            admitted = ensure_staff_showrunner(child, receipt_caller, runtime_id=native)
             if profile is not None:
                 _ = staff.publish_owner(admitted, native, family, local_machine(), started_at=identity.started_at)
         finally:
@@ -646,6 +654,8 @@ def _main(argv: list[str]) -> int:
                         place.pane, herdr.OpeningPrompt(prompt, transcript, may_type=False), identity.started_at, 90_000)
         else:
             launch_options: ShowrunnerLaunchOptions = {"test_role": True} if test_role else {}
+            if producer is not None:
+                launch_options["receipt_caller"] = producer.id
             if (owner is not None and development_roles.is_test_kind(owner.kind)
                     and isinstance(owner.run, staff.OpenRun) and owner.current_session == identity.session_id):
                 launch_options["retained_owner"] = owner
@@ -675,6 +685,8 @@ def _main(argv: list[str]) -> int:
         return SESSION_NOT_READY
     attach = herdr.attach_hint(child.name, child.name)
     print(f"started {child.name}: {attach}")
+    if producer is not None:
+        return 0
     later = (f"Its session is still running: look at it with `{attach}`, then run "
              + f"`showrunners.py attach {child.name} {caller}` once it has an update timer.")
     try:

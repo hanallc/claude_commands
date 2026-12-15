@@ -203,7 +203,9 @@ gomez phase 3 restores reservations. pugsley phase 5 supplies fresh jobs, recove
 
 **Goal:** Prove on natedev that a test role picks up its work correctly after a switch between Claude and Codex.
 
-**Test roles.** `i1716-pilot-producer`, `-showrunner`, `-unit` and `-worker` on natedev.
+**Test roles.** Start `i1716-pilot-producer` on natedev.
+From that producer session, run `add_showrunner.py --production pilot-showrunner --doc <path>`.
+Start the pilot unit and worker from their test parent sessions.
 
 **Spec:**
 
@@ -466,7 +468,9 @@ Phase 5 connects the endpoint and its recovery. This phase changes the live page
 
 **Spec:**
 
-1. `add-producer`, `add_showrunner`, `add_unit` and `worker.py add` give an `i1716-` name its test kind.
+1. `add-producer` uses the `i1716-` prefix for a new producer.
+   `add_showrunner`, `add_unit` and `worker.py add` take the test status from the parent.
+   Run `add_showrunner` from the test producer to start a root test showrunner.
 2. Each place that runs a role's own code reads `base_kind`: launch, resume, prompts, hooks, permissions, parent links, the production document, worker passes and catch-up.
 3. Replace each `is_test_role(row.name)` site (307 sites in 55 files) with a kind check. Keep `is_test_role` only for a name with no row.
 4. A place that selects a real group (`kind == "unit"`, `"showrunner"`, `"producer"`, `"worker"`) keeps the real kind. It never reads `base_kind`.

@@ -956,6 +956,41 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         self.assertEqual(owner.kind, "test_showrunner")
         self.assertEqual(owner.parent, staff.ReportsTo(staff.showrunner_owner("top").id))
 
+    def test_test_producer_starts_plain_name_root_showrunner_on_test_route(self) -> None:
+        producer = fixture_member("test_producer", name="i1716-root-producer")
+        self.env["CODEX_THREAD_ID"] = producer.current_session
+        test_home = self.named_account()
+        _ = self.configure_groups()
+        set_fixture_test_route(Path(self.env["HOME"]), claude="claude3")
+        name = "root-pilot"
+        session = fixture_runtime_id(name)
+        self.starts(session, registers=name)
+
+        result = self.run_command(name)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("CLAUDE_CONFIG_DIR=" + str(test_home), self.opened())
+        owner = staff.initial_snapshot().by_current_session(session)
+        assert owner is not None
+        self.assertEqual((owner.kind, owner.parent), ("test_showrunner", staff.StaffRoot()))
+        self.assertEqual(self.sent_to(), [])
+
+    def test_live_producer_starts_prefixed_root_showrunner_on_live_route(self) -> None:
+        producer = fixture_member("producer", name="live-root-producer")
+        self.env["CODEX_THREAD_ID"] = producer.current_session
+        name = "i1716-live-root"
+        session = fixture_runtime_id(name)
+        self.starts(session, registers=name)
+
+        result = self.run_command(name)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("CLAUDE_CONFIG_DIR=" + str(Path(self.env["HOME"]) / ".claude2"), self.opened())
+        owner = staff.initial_snapshot().by_current_session(session)
+        assert owner is not None
+        self.assertEqual((owner.kind, owner.parent), ("showrunner", staff.StaffRoot()))
+        self.assertEqual(self.sent_to(), [])
+
     def test_new_showrunner_reads_stored_showrunners_account_despite_better_unit_reading(self) -> None:
         directory = self.named_account()
         _ = self.env.pop("ADD_SHOWRUNNER_CLAUDE_JSON")

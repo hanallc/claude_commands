@@ -64,10 +64,13 @@ def ensure_staff_showrunner(child: ProductionDocument, caller: str = "", *, runt
     kind: staff.Kind = "showrunner"
     if caller:
         parent = record.by_current_session(staff.runtime_id())
-        if parent is None or parent.name != caller or base_kind(parent.kind) != "showrunner":
+        matches = parent is not None and (
+            (base_kind(parent.kind) == "producer" and parent.id == caller)
+            or (base_kind(parent.kind) == "showrunner" and parent.name == caller))
+        if not matches or parent is None:
             parent = showrunners.owner_for(caller, record)
         kind = staff.admission_kind(kind, child.name, parent_kind=parent.kind)
-    # Attachment records the parent and sends notices after admission.
+    # Attachment records the reporting link for a child showrunner.
     return pane_launch.staff_admitted(staff.ensure(kind, name=child.name, doc=location,
         showrunner_log=child.log_binding, runtime_id=runtime_id))
 
