@@ -15,7 +15,7 @@ from scripts.production import nightly_schedule, showrunners
 from scripts.production.gate_modules import GateRefused
 
 
-def git(repo: Path, *arguments: str) -> str:
+def git(repo: Path, *arguments: str, strip_output: bool = True) -> str:
     """Run git with no prompt, so a cold credential fails at once."""
     environment = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "Never",
                    "GIT_SSH_COMMAND": os.environ.get("GIT_SSH_COMMAND", "ssh") + " -oBatchMode=yes"}
@@ -23,7 +23,7 @@ def git(repo: Path, *arguments: str) -> str:
                             capture_output=True, text=True, timeout=300, check=False)
     if result.returncode:
         raise GateRefused(f"nightly git {' '.join(arguments)}: {result.stderr.strip()}")
-    return result.stdout.strip()
+    return result.stdout.strip() if strip_output else result.stdout
 
 
 def send_push(branch: str, text_id: str, values: Callable[[], dict[str, str]], *, result_id: str = "") -> bool:
