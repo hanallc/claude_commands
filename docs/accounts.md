@@ -14,7 +14,7 @@ The status line's first row shows its current staff assignment and path; its sec
 
 The first sitting is Tuesday, November 17, 2026, at 07:00 PST.
 `login_sitting_interval_days` in `config/accounts.conf` sets the interval between sittings.
-Each sitting selects the account with the earliest unreported login end on natedev or the Mac.
+Each sitting selects the account with the earliest unreported login end on natedev.
 The reminder includes only the unreported end dates for that account.
 When all stored ends are reported or no dates are available, the sitting sends no reminder.
 If the timer misses a sitting, it processes only the latest sitting.
@@ -23,17 +23,15 @@ For the selected account, follow these steps.
 
 1. Sign out of claude.ai in the browser.
 2. Sign in as that account.
-3. On each named machine, run `/login` in a Claude session on that account.
-4. On the natedev Accounts page, click **Read now** to read the latest saved usage on each machine.
+3. On natedev, run `/login` in a Claude session on that account.
+4. On the natedev Accounts page, select **Read now** to read the latest stored dates.
 
-A new login appears after that machine's next usage read.
-In `config/agent_notes.conf`, `mac_usage.interval_seconds` sets the Claude usage read interval on the Mac.
-On natedev, `parts.notes.interval_seconds` sets the interval for scheduled notes updates, which read usage.
-A renewed login leaves the Logins part. When no login is due, the part is hidden.
-If the Mac read fails, the part shows a message while a login is due.
+A new login appears after natedev's next usage read.
+In `config/agent_notes.conf`, `parts.notes.interval_seconds` sets the interval for scheduled notes updates, which read usage.
+A renewed login leaves the Logins card. The page hides the card when no login is due.
 
 A token refresh does not extend the server end date.
-The timer records when it first sees a later stored end on each machine.
+The timer records when it first sees a later stored end on natedev.
 The new end enters the reminder list in date order.
 The time from the observation to the new end gives the remaining login lifetime at observation.
 
@@ -42,8 +40,7 @@ Only the safety push can name more than one account.
 Both reminder types respect notification silence. Silence retains each batch under its own key.
 The timer retires a reminder batch when every end date in it has changed.
 It keeps a batch with a date that still needs a reminder.
-Only natedev sends these reminders.
-It reads Mac dates at the configured interval and retains the last successful dates if the Mac is unavailable.
+Natedev runs the login reminder checks and sends the reminders.
 
 ## Trusted worktrees
 

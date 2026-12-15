@@ -15,7 +15,7 @@ import sys
 import unittest
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AbstractContextManager, chdir, contextmanager, redirect_stderr, redirect_stdout
+from contextlib import AbstractContextManager, ExitStack, chdir, contextmanager, redirect_stderr, redirect_stdout
 from contextvars import Context
 from dataclasses import FrozenInstanceError, replace
 from datetime import datetime, timedelta, timezone, tzinfo
@@ -4562,17 +4562,20 @@ class StaffTests(StaffCommandTestCase):
         path = self.staff_file.parent / "rows" / f"{key}.lock"
         flock = fcntl.flock
         removed: list[os.stat_result] = []
+        # An unlocked handle keeps the removed file alive, so the new lock file cannot reuse its inode number.
+        kept = ExitStack()
 
         def remove_before_acquire(lock: int | IO[bytes], flags: int) -> None:
             descriptor = lock if isinstance(lock, int) else lock.fileno()
             if not removed and os.path.samestat(path.stat(), os.fstat(descriptor)):
+                _ = kept.enter_context(path.open("rb"))
                 with path.open("rb") as retiring:
                     flock(retiring.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                     removed.append(os.fstat(retiring.fileno()))
                     path.unlink()
             flock(descriptor, flags)
 
-        with mock.patch.object(fcntl, "flock", side_effect=remove_before_acquire), staff.slot_operation(key, "dwight"):
+        with kept, mock.patch.object(fcntl, "flock", side_effect=remove_before_acquire), staff.slot_operation(key, "dwight"):
             descriptor, = staff.operation_fds()
             self.assertTrue(os.path.samestat(path.stat(), os.fstat(descriptor)))
             self.assertFalse(os.path.samestat(path.stat(), removed[0]))
