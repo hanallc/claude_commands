@@ -87,6 +87,12 @@ class OutsideShortfall:
     largest: tuple[AgentScope, ...] = ()
 
 
+# What the duty holder does at once when no queue event ends the wait (bob, List 2856).
+ACT_NOW = ("Act now:",
+           "1. Read the live queue: admission_client.py explain.",
+           "2. Find the holds and the largest memory users: the holds in the queue and the agent sessions above.",
+           "3. Send a stop request to the owner of each.")
+
 # The alert names this many agent sessions, largest first.
 LARGEST_AGENT_SCOPES = 3
 
@@ -449,6 +455,7 @@ def _shortfall_lines(need: int, shortfall: OutsideShortfall) -> list[str]:
         lines.append("Largest agent sessions:")
         lines.extend(f"- {scope.program} (pid {scope.pid}): {gib(scope.bytes)}" for scope in shortfall.largest)
     lines.append("No queue event ends this wait. The head starts only when memory outside the build queue is freed.")
+    lines.extend(ACT_NOW)
     return lines
 
 
