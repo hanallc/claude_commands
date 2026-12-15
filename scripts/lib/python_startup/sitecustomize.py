@@ -66,7 +66,7 @@ TEST_RUNNER_FILES = (*STARTUP_FILES, "scripts/test_times/module_run.py", "script
                      "scripts/lib/conf_reads.py", "scripts/lib/conf_fixture.py", "scripts/lib/build_folders.py",
                      "scripts/lib/testing_marker.py", "scripts/lib/folder_publication.py",
                      "scripts/lib/build_folder_names.py",
-                     "scripts/lib/copy_record.py", "scripts/lib/path_within.py", "scripts/lib/build_folder_lock.py",
+                     "scripts/lib/copy_record.py", "scripts/lib/path_within.py", "scripts/lib/build_folder_lock.py", "scripts/lib/file_lock.py",
                      "scripts/lib/cargo_target_config.py", "scripts/lib/gate_state_paths.py",
                      "scripts/lib/removal_guard.py", "scripts/lib/atomic_file.py", "scripts/agents/staff_record.py",
                      "scripts/buildlog/repository.py", "scripts/buildlog/store.py", "scripts/production/staff.py",

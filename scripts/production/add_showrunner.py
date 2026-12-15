@@ -175,8 +175,8 @@ def checked(child: ProductionDocument, caller: str | staff.StaffRow, ending: End
     if isinstance(caller, str):
         if not caller:
             raise Refusal(f"this session runs no production, so it has nothing to attach {child.name} to. "
-                          "Run this command from a showrunner or test producer session. "
-                          f"For a live root, run `/showrunner:produce {child.doc}` in a session on the production merge branch.")
+                          + "Run this command from a showrunner or test producer session. "
+                          + f"For a live root, run `/showrunner:produce {child.doc}` in a session on the production merge branch.")
         if child.name == caller:
             raise Refusal(f"{child.name} is this session's own production")
         if caller in showrunner_tree.descendants_of(child.name, record=staff.initial_snapshot()):
@@ -421,7 +421,7 @@ def showrunner_appeared(production_name: str) -> bool:
 
 def _main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Start and attach a child showrunner in herdr. "
-                                     "A test producer can start a root showrunner.")
+                                     + "A test producer can start a root showrunner.")
     _ = parser.add_argument("--production", required=True)
     _ = parser.add_argument("--doc", type=Path, help="the production doc; needed only when the showrunner has no staff row yet")
     _ = parser.add_argument("--log", type=Path, help="the log path relative to the showrunner checkout")

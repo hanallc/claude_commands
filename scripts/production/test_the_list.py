@@ -40,7 +40,7 @@ from scripts.production import change_review, change_routing, delivery_state, go
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.staff_rows_test_support import OWNER, OTHER, RUNNER
 from scripts.review_links import list_question_delivery
-from scripts.review_links import change_page, go_ledger, image_store, images, list_page, new_item_dialog, question_record, review_items, review_submissions, staff_names, studio_cache
+from scripts.review_links import change_page, go_ledger, image_store, images, list_draft, list_page, new_item_dialog, question_record, review_items, review_submissions, staff_names, studio_cache
 
 MORTY = staff.StaffRow(staff.StaffId("536997b5-4415-4cb1-b683-d777e02e9a22"), "producer", "morty", staff.StaffRoot(),
                        current_session=staff.StaffId("20fa30c6-3cad-493a-b74a-0e408a93f865"))
@@ -1247,13 +1247,16 @@ class TheListTests(unittest.TestCase):
         self.assertEqual(list(the_list.log_field_changes(restored))[-1], {"next_step": "Read the page."})
 
     def test_log_field_changes_replays_the_saved_requester(self) -> None:
-        for requester in (*the_list.RequestedBy, staff.StaffId("s123456789ab")):
+        saved_staff = staff.StaffId("01a19d07-c162-7b43-bb48-3ee6c913b3f0")
+        for requester in (*the_list.RequestedBy, staff.StaffId("s123456789ab"), saved_staff):
             with self.subTest(requester=requester):
                 item = the_list.add(MORTY.id, "Track the requester", owner=RUNNER.id, source="nate",
                                     requested_by=requester, changes={})
                 _ = the_list.update(MORTY.id, item.id, {"requested_by": requester, "next_step": "Read the page."},
                                     source="morty")
-                added, updated = the_list.log_field_changes(the_list.load(MORTY.id, item.id))
+                saved = the_list.load(MORTY.id, item.id)
+                self.assertEqual(saved.requested_by, requester)
+                added, updated = the_list.log_field_changes(saved)
                 self.assertEqual(added["requested_by"], requester)
                 self.assertEqual(updated, {"next_step": "Read the page."})
 
@@ -4201,6 +4204,25 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(self.command("clean-evidence", "--source", "morty"), (0, "0 changed; 9 unchanged\n", ""))
         self.assertEqual([(path.read_bytes(), path.stat().st_mtime_ns) for path in paths], after)
 
+    def test_clean_evidence_refuses_a_recursive_row_before_changing_other_rows(self) -> None:
+        evidence = 'Source checkins.json item:\n\n{"owner": "sdlc"}\n'
+        cleanable = self.add("Cleanable item", changes={"evidence": evidence})
+        damaged = self.add("Unreadable item")
+        store = list_draft.list_records(MORTY.id, the_list.ListError)
+        fields, body = store.read(damaged.id)
+        depth = 20_000
+        fields["schedule"] = "[" * depth + "0" + "]" * depth
+        store.write(damaged.id, fields, body)
+        paths = (store.path(cleanable.id), store.path(damaged.id))
+        before = [path.read_bytes() for path in paths]
+
+        status, output, errors = self.command("clean-evidence", "--source", "morty")
+
+        for path, original in zip(paths, before, strict=True):
+            self.assertTrue(path.read_bytes() == original, f"{path.name} changed")
+        self.assertEqual((status, output), (1, ""))
+        self.assertIn(damaged.id, errors)
+
     def test_clean_evidence_removes_the_matching_row_copy_once(self) -> None:
         block = ("## {number}. The former title\n\n**List state:** Working\n\n"
                  + "- **Owner:** sdlc\n- **Next:** Check the result\n  on the other machine.\n")
@@ -4485,6 +4507,34 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 assert isinstance(verdict, the_list.ChangeVerdict)
                 self.assertEqual((verdict.evidence_key, verdict.words), (key, words))
 
+    def test_change_join_refuses_an_unreadable_report_or_log_reference(self) -> None:
+        key = "runner/C11"
+        item = self.add()
+        _ = the_list.file_change_verdict_report(item.id, key, "Check the margin.", title=item.title)
+        unlinked = the_list.unlink(MORTY.id, item.id, (key,), source="test")
+        self.assertEqual(unlinked.reviews, ())
+        store = list_draft.list_records(MORTY.id, the_list.ListError)
+        fields, body = store.read(item.id)
+        path = store.path(item.id)
+        reviews = self.root / "reviews"
+        names = change_routing.ListRowRemap(reviews / "change-review - joined.md",
+                                            {reviews / "change-review - runner.md": {"C11": "C2"}}, {})
+        log_only = {name: value for name, value in fields.items() if name != "report"}
+        for fault in ("recursive schedule", "unreadable report", "unreadable log"):
+            with self.subTest(fault=fault):
+                if fault == "recursive schedule":
+                    depth = 20_000
+                    store.write(item.id, {**fields, "schedule": "[" * depth + "0" + "]" * depth}, body)
+                    with self.assertRaises(RecursionError):
+                        _ = the_list.load(MORTY.id, item.id)
+                else:
+                    store.write(item.id, {**(fields if fault == "unreadable report" else log_only),
+                                          "state": "invalid"}, body)
+                before = path.read_bytes()
+                with self.assertRaisesRegex(the_list.IncompleteListScan, item.id):
+                    _ = the_list.remap_change_item_keys(names, {"joined/C2": key}, None)
+                self.assertEqual(path.read_bytes(), before)
+
     def test_repeat_change_link_skips_only_unrelated_damaged_items(self) -> None:
         item = self.add()
         unrelated = self.add()
@@ -4506,6 +4556,17 @@ the_list.fire_scheduled(timedelta(minutes=2))
         with self.assertRaisesRegex(the_list.IncompleteListScan, unrelated.id):
             _ = the_list.link(MORTY.id, item.id, (key,), source="test")
         self.assertEqual((target.read_bytes(), target.stat().st_mtime_ns), before)
+
+    def test_legacy_bug_ownership_refuses_an_unreadable_report(self) -> None:
+        item = self.add()
+        key = "investigation/owner/I1"
+        store = list_draft.list_records(MORTY.id, the_list.ListError)
+        fields, body = store.read(item.id)
+        report = json.dumps([the_list.ReportKind.BUG, key, "The bug report."])
+        store.write(item.id, {**fields, "report": report, "state": "invalid"}, body)
+
+        with self.assertRaisesRegex(the_list.IncompleteListScan, item.id):
+            _ = the_list.has_legacy_bug_report(key, "")
 
     def test_change_verdict_keeps_the_legacy_pick_for_two_open_or_closed_holders(self) -> None:
         for number, state in enumerate((the_list.ItemState.NEW, the_list.ItemState.CLOSED), start=11):
@@ -7491,15 +7552,42 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 sources.clear()
                 errors = io.StringIO()
                 with redirect_stderr(errors):
-                    self.assertEqual(the_list.records(MORTY.id, sources=sources), [item])
+                    self.assertEqual(the_list.records(MORTY.id, sources=sources, tolerate_read_errors=True), [item])
                 self.assertEqual(set(sources), {path.parent, path, path.parent / "L1.md"})
                 self.assertEqual(len(errors.getvalue().splitlines()), 1)
                 self.assertIn(str(path), errors.getvalue())
+                with self.assertRaisesRegex(the_list.ListError, "L2"):
+                    _ = the_list.records(MORTY.id)
                 with self.assertRaises(the_list.ListError):
                     _ = the_list.load(MORTY.id, "L2")
                 self.assertEqual(self.add().number, next_number)
                 self.assertEqual(path.read_bytes(), data)
                 (path.parent / f"L{next_number}.md").unlink()
+
+    def test_display_scans_report_a_damaged_row_and_keep_its_neighbors(self) -> None:
+        first = self.add("First item")
+        damaged = self.add("Damaged item")
+        last = self.add("Last item")
+        path = the_list.folder(MORTY.id) / f"{damaged.id}.md"
+        _ = path.write_text(path.read_text().replace('requested_by: "nate"', 'requested_by: "invalid requester"'))
+        for review in (False, True):
+            with self.subTest(review=review), redirect_stderr(io.StringIO()) as stderr:
+                failures = record_store.RecordReadFailures()
+                reported: list[Path] = []
+
+                def report(row: Path, error: Exception) -> None:
+                    self.assertIn("invalid requester", str(error))
+                    reported.append(row)
+
+                rows = (the_list.display_list_review_rows(sources=failures, aliases={}, on_read_error=report)
+                        if review else the_list.display_list_records(include_closed=True, sources=failures,
+                                                                    on_read_error=report))
+                self.assertEqual([row.item.id for row in rows], [first.id, last.id])
+                self.assertEqual(reported, [path])
+                self.assertEqual(failures.unavailable, {path})
+                self.assertEqual(stderr.getvalue(), "")
+        with self.assertRaisesRegex(the_list.ListError, "invalid requester"):
+            _ = the_list.load(MORTY.id, damaged.id)
 
     def test_report_reservation_and_filing_require_a_complete_list_scan(self) -> None:
         report = the_list.ListReport(the_list.ReportKind.CHANGE, "sdlc/C1", "Check the change.")

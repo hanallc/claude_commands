@@ -208,6 +208,29 @@ class LandQueueTests(unittest.TestCase):
         self.assertEqual(words[4:], [*shlex.split(self._invocation("builds fix", "c" * 40, red.id)), "--bump"])
         self.assertEqual(list(self._rows()), ["urgent l1", "builds ordinary"])
 
+    def test_take_bump_reports_a_damaged_bare_list_id(self) -> None:
+        self._private_list()
+        self._add_approved("builds fix", "c" * 40, item="L1")
+        self.assertEqual(self._rows()["builds fix"].get("item"), "L1")
+        red = self._blocker("Main fails a test")
+        path = the_list.folder(OTHER.id) / f"{red.id}.md"
+        original = path.read_bytes()
+        _ = path.write_bytes(b"missing frontmatter")
+        before = self._rows()
+
+        status, output, error = self.run_line("take-bump")
+
+        self.assertEqual(self._rows(), before)
+        self.assertEqual((status, output), (1, ""))
+        self.assertIn(red.id, error)
+        self.assertIn("missing frontmatter", error)
+        _ = path.write_bytes(original)
+        unrelated = self._blocker("Another test fails")
+        _ = (path.parent / f"{unrelated.id}.md").write_bytes(b"missing frontmatter")
+        status, output, error = self.run_line("take-bump")
+        self.assertEqual((status, error), (0, ""))
+        self.assertIn("c" * 40, output)
+
     def test_a_closed_blocking_item_makes_no_red_fix(self) -> None:
         self._private_list()
         red = self._blocker("Main fails a test")

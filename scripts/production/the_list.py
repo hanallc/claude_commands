@@ -1285,16 +1285,21 @@ def item_filing(item: ListItem) -> new_item_dialog.CommandFiling | new_item_dial
 
 def original_question_link(item: ListItem) -> str:
     """Find the Review link saved when this List item was added."""
-    if not item.log or isinstance(item.report, ListReport):
+    if isinstance(item.report, ListReport):
         return ""
-    added = item.log[0]
+    return _original_question_link(iter(item.log))
+
+
+def _original_question_link(log: Iterator[ItemChange]) -> str:
+    added = next(log, None)
+    if added is None:
+        return ""
     if (not is_page_source(added.source) and added.source not in ("nate via New item", "nate via /new_item")
-            and isinstance(item_filing(item), new_item_dialog.NoCommandFiling)):
+            and isinstance(new_item_dialog.command_filing_source(added.source), new_item_dialog.NoCommandFiling)):
         return ""
     if key := _added_review_link(added):
         return key
-    if not is_page_source(added.source) and len(item.log) > 1:
-        link = item.log[1]
+    if not is_page_source(added.source) and (link := next(log, None)) is not None:
         if (link.time == added.time and link.source == added.source and isinstance(link.what, ReviewLinksChanged)
                 and link.what.action == "Linked reviews" and len(link.what.keys) == 1):
             return link.what.keys[0]
@@ -3127,7 +3132,10 @@ def _read_report(value: str, review_key: str = "") -> ListReport | NoListReport:
         case _:
             raise ListError("invalid List report")
     if review_key and review_key != report.evidence_key:
+        _line(review_key, "report evidence key")
+        _line(report.evidence_key, "original report evidence key")
         return replace(report, evidence_key=review_key, original_evidence_key=report.evidence_key)
+    _line(report.evidence_key, "report evidence key")
     return report
 
 
@@ -3496,36 +3504,51 @@ def _publish_item(store: record_store.NumberedRecords, item: ListItem, text: rec
 def records(keeper: staff.StaffId, *, include_closed: bool = False,
             sources: list[Path] | None = None,
             on_read_error: Callable[[Path, Exception], None] | None = None,
-            only_items: frozenset[str] | AllItems = AllItems.INCLUDED) -> list[ListItem]:
-    """Read the available rows for display."""
+            only_items: frozenset[str] | AllItems = AllItems.INCLUDED,
+            tolerate_read_errors: bool = False) -> list[ListItem]:
+    """Read the selected List rows. Use the tolerant mode for display."""
     if only_items is not AllItems.INCLUDED and not only_items:
         return []
     store = _store(keeper)
     zone = _kept_zone()
 
-    def read(identity: str) -> ListItem | None:
-        if only_items is not AllItems.INCLUDED and identity not in only_items:
-            return None
-        try:
-            return _load(store, identity, zone)
-        except (OSError, ListError) as error:
-            if on_read_error is not None:
-                on_read_error(store.folder() / f"{identity}.md", error)
-            if isinstance(error, ListError):
-                raise
-            print(f"List item {keeper}/{identity}: {error}", file=sys.stderr)
-            return None
-
-    items = store.records(read, sources=sources)
-    visible: list[ListItem] = []
-    for item in items:
-        if item is None:
+    items: list[ListItem] = []
+    for path in issues.source_paths(store.folder(), "L*.md", sources=sources if sources is not None else []):
+        if sources is not None:
+            sources.append(path)
+        identity = path.stem
+        if not store.valid_id(identity) or (only_items is not AllItems.INCLUDED and identity not in only_items):
             continue
-        if isinstance(item.keyless_question_kind, QuestionItemKind):
+        try:
+            item = _load(store, identity, zone)
+        except (OSError, ListError, RecursionError) as error:
+            if not tolerate_read_errors:
+                if isinstance(error, RecursionError):
+                    raise store.invalid(identity, error) from error
+                raise
+            _report_display_read_error(path, error, sources, on_read_error)
+            continue
+        if tolerate_read_errors and isinstance(item.keyless_question_kind, QuestionItemKind):
             print(f"List question conversion for {keeper}/{item.id}: no saved source key.", file=sys.stderr)
         if include_closed or item.state is not ItemState.CLOSED:
-            visible.append(item)
-    return sorted(visible, key=lambda item: item.number)
+            items.append(item)
+    return sorted(items, key=lambda item: item.number)
+
+
+def read_records_for_write(keeper: staff.StaffId) -> list[ListItem]:
+    """Read all List rows for a keeper before a batch write."""
+    return records(keeper, include_closed=True)
+
+
+def _report_display_read_error(path: Path, error: Exception, sources: list[Path] | None,
+                               on_read_error: Callable[[Path, Exception], None] | None) -> None:
+    if isinstance(sources, record_store.RecordReadFailures):
+        sources.unavailable.add(path)
+    if on_read_error is not None:
+        on_read_error(path, error)
+    else:
+        detail = " ".join(str(error).splitlines())
+        print(f"List item {path}: {detail}", file=sys.stderr)
 
 
 class IncompleteListScan(OSError):
@@ -3560,7 +3583,7 @@ def display_list_records(*, include_closed: bool, sources: list[Path] | None = N
     def read_rows(keeper: staff.StaffId) -> list[ScannedListRow]:
         return [ScannedListRow(keeper, item) for item in records(
             keeper, include_closed=include_closed, sources=sources, on_read_error=on_read_error,
-            only_items=only_items)]
+            only_items=only_items, tolerate_read_errors=True)]
 
     return _display_list_folders(read_rows, sources=sources, aliases=aliases, on_read_error=on_read_error)
 
@@ -4080,10 +4103,8 @@ def display_list_review_rows(*, sources: list[Path], aliases: dict[Path, list[st
                     if isinstance(row, ListProjection) and not pending:
                         return ListReviewRow(keeper, row.studio.display, row.studio.facts["question_review_key"])
                 item = _load(store, identity, zone)
-            except (OSError, ListError) as error:
-                on_read_error(store.folder() / path.name, error)
-                if isinstance(error, ListError):
-                    raise
+            except (OSError, ListError, RecursionError) as error:
+                _report_display_read_error(store.folder() / path.name, error, sources, on_read_error)
                 return None
             return ListReviewRow(keeper, item, original_question_link(item))
 
@@ -4480,11 +4501,15 @@ def _handoff_list_records[T: ScannedListRow](keys: Collection[str], read_row: Ca
 
 
 def scan_list_records(*, require_root: bool = False,
-                      skip_unreadable: Callable[[staff.StaffId, str], bool] | None = None) -> tuple[ScannedListRow, ...]:
+                      only_items: frozenset[str] | AllItems = AllItems.INCLUDED,
+                      skip_unreadable: Callable[[staff.StaffId, str], bool] | None = None,
+                      skip_recursive_rows: bool = True) -> tuple[ScannedListRow, ...]:
     """Read List rows. Raise an error for unreadable rows unless the caller can skip them.
 
     A missing root is an incomplete scan when the caller requires the root.
     """
+    if only_items is not AllItems.INCLUDED and not only_items:
+        return ()
     rows: list[ScannedListRow] = []
     path = record_store.state_root()
     seen: set[Path] = set()
@@ -4507,17 +4532,20 @@ def scan_list_records(*, require_root: bool = False,
                 continue
             seen.add(physical)
             for row in sorted(path.iterdir()):
-                if row.suffix != ".md" or not store.valid_id(row.stem):
+                if (row.suffix != ".md" or not store.valid_id(row.stem)
+                        or only_items is not AllItems.INCLUDED and row.stem not in only_items):
                     continue
                 location = f"{keeper}/{row.stem}"
                 try:
                     rows.append(ScannedListRow(keeper, load(keeper, row.stem)))
-                except (OSError, ListError) as error:
+                except (OSError, ListError, RecursionError) as error:
+                    if isinstance(error, RecursionError) and not skip_recursive_rows:
+                        raise
                     if skip_unreadable is None or not skip_unreadable(keeper, row.stem):
                         raise
                     detail = " ".join(str(error).splitlines())
                     print(f"List item {location}: {detail}", file=sys.stderr)
-    except (OSError, ListError) as error:
+    except (OSError, ListError, RecursionError) as error:
         detail = " ".join(str(error).splitlines())
         raise IncompleteListScan(f"{location}: {detail}") from error
     return tuple(rows)
@@ -5702,6 +5730,69 @@ def _exchange_list_destinations(key: str, rows: tuple[ScannedListRow, ...]) -> t
     ))
 
 
+def _read_question_route_log(log: str, number: int) -> Iterator[ItemChange]:
+    def read(first_or_second: str) -> ItemChange:
+        change = _read_log_line(first_or_second.removesuffix("\r"), number,
+                                lambda value: _read_schedule(value, series_run_limit))
+        _validate_log_source(change.source)
+        _validate_time(change.time)
+        return change
+
+    first, _, rest = log.partition("\n")
+    if first.startswith("- {"):
+        entry = _json_fields(cast(object, json.loads(first[2:])))
+        if entry.get("action") == "Added":
+            # The source and evidence determine the route for an Added entry.
+            source = _field_text(entry["source"], "log source")
+            _validate_log_source(source)
+            time = _required_time(_field_text(entry["time"], "log time"))
+            _validate_time(time)
+            fields = _json_fields(entry["fields"])
+            evidence = _field_text(fields.get("evidence", ""), "evidence")
+            yield ItemChange(time, FieldChange("Added", {"evidence": evidence}), source)
+        else:
+            yield read(first)
+    else:
+        yield read(first)
+    if rest:
+        yield read(rest.partition("\n")[0])
+
+
+def scan_exchange_destinations(key: str, *, linked: investigation.ListDestination | NextNumber = NextNumber.AVAILABLE
+                               ) -> tuple[ScannedListRow, ...]:
+    """Read the List. Skip a damaged row only if its saved routes exclude this source."""
+    def unrelated(keeper: staff.StaffId, identity: str) -> bool:
+        try:
+            destination = investigation.ListDestination(keeper, int(identity[1:]))
+            reserved = exchange_reservation(key)
+            if (isinstance(linked, investigation.ListDestination) and same_destination(linked, destination)
+                    or isinstance(reserved, ExchangeDestination) and same_destination(reserved.destination, destination)):
+                return False
+            fields, body = _store(keeper).read(identity)
+            reviews = _review_keys(cast(object, json.loads(fields.get("reviews", "[]"))))
+            _validate_review_keys(reviews)
+            exchanges = list_exchange.decode(fields.get("filed_exchanges", "[]"))
+            report = _read_report(fields.get("report", ""), fields.get("report_review_key", ""))
+            if "question_kind" in fields and "question_source_key" not in fields:
+                _ = QuestionItemKind(fields["question_kind"])
+            else:
+                _ = _read_native_question(fields, exchanges)
+            if (int(fields["number"]) != destination.number or key in reviews
+                    or any(exchange.source_key == key for exchange in exchanges)
+                    or fields.get("question_source_key") == key):
+                return False
+            if isinstance(report, ListReport):
+                return key not in (report.evidence_key, report.original_evidence_key)
+            _, log = _item_sections(fields, body)
+            original = _original_question_link(_read_question_route_log(log, destination.number))
+            origin = question_origin_from_link(original)
+            return original != key and (not isinstance(origin, NativeQuestionItem) or origin.source_key != key)
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            return False
+
+    return scan_list_records(skip_unreadable=unrelated)
+
+
 class ReservedNewExchangeRow(Enum):
     CREATE = "create a List row at the reserved number"
 
@@ -5722,7 +5813,7 @@ def file_exchanges(source: LockedExchangeSource, exchanges: tuple[list_exchange.
     if not exchanges or any(exchange.source_key != key for exchange in exchanges):
         raise ListError("File one exchange source at a time.")
     filed = tuple(list_exchange.FiledExchange.from_exchange(exchange) for exchange in exchanges)
-    rows = scan_list_records()
+    rows = scan_exchange_destinations(key, linked=linked)
     journal = reservation.parent.parent / ".list-exchange-allocation"
     allocation = _read_exchange_allocation(journal)
     if isinstance(allocation, ExchangeAllocation) and allocation.digest == reservation.name:
@@ -6165,7 +6256,7 @@ def has_legacy_bug_report(evidence_key: str, scope: str) -> bool:
     """Check whether the List write of a legacy Bug move already succeeded."""
     return any(isinstance(report := entry.item.report, ListReport) and report.kind is ReportKind.BUG
                and (report.evidence_key == evidence_key or scope and report.submission_scope == scope)
-               for entry in display_list_records(include_closed=True))
+               for entry in scan_list_records())
 
 
 def moved_report_candidate(keeper: staff.StaffId, evidence_key: str) -> investigation.ListDestination:
@@ -6773,7 +6864,7 @@ def clean_evidence(keeper: staff.StaffId, *, source: str) -> tuple[int, int]:
     store = _store(keeper)
     changed = unchanged = 0
     with store.locked():
-        for item in records(keeper, include_closed=True):
+        for item in read_records_for_write(keeper):
             evidence = _without_checkins_copy(item.evidence)
             cleaned = _without_row_copy(evidence, item.number)
             if cleaned == item.evidence:
@@ -9413,7 +9504,7 @@ def reported_change_keys(keys: Collection[str]) -> frozenset[str]:
     """Name the change keys that a List report holds as its evidence."""
     wanted = frozenset(keys)
     reported: set[str] = set()
-    for row in _scan_change_links(wanted):
+    for row in _scan_change_links(wanted, include_report_and_log=True):
         if isinstance(report := row.item.report, ListReport):
             reported.update(wanted.intersection((report.evidence_key, report.original_evidence_key)))
     return frozenset(reported)
@@ -9433,23 +9524,46 @@ def _assigned_review_keys(keys: Iterable[str], identity: str, assigned: Mapping[
     return tuple(dict.fromkeys(key for key in keys if assigned.get(key, identity) == identity))
 
 
-def _scan_change_links(keys: Collection[str]) -> tuple[ScannedListRow, ...]:
-    """Skip damaged items unless their headers name a key in this write."""
+def _scan_change_links(keys: Collection[str], *, include_report_and_log: bool = False) -> tuple[ScannedListRow, ...]:
+    """Skip a damaged row only if its saved fields exclude the affected keys."""
+    def check_key(key: str) -> str:
+        _line(key, "change key")
+        return "" if key in keys else key
+
     def skip_unreadable(keeper: staff.StaffId, identity: str) -> bool:
         try:
-            with _store(keeper).path(identity).open(encoding="utf-8", errors="replace", newline="") as stream:
-                header = issues.read_numbered_header(stream)
-        except (OSError, ValueError):
-            return True
-        fields = issues.encoded_numbered_header_values(header, frozenset({"reviews"}))
-        for value in fields.get("reviews", []):
-            with suppress(ValueError):
-                reviews = _review_keys(cast(object, json.loads(issues.decode_numbered_field(value))))
-                if any(review in keys for review in reviews):
+            store = _store(keeper)
+            data = store.path(identity).read_bytes()
+            if not data.decode("utf-8", errors="ignore").strip():
+                # A file with no readable text holds no List fields.
+                return True
+            fields, body = store.parse_text(identity, data.decode("utf-8", errors="surrogateescape"))
+            number = int(fields["number"])
+            reviews = _review_keys(cast(object, json.loads(fields.get("reviews", "[]"))))
+            _validate_review_keys(reviews)
+            _ = "".join(reviews).encode()
+            if number != int(identity[1:]) or any(key in keys for key in reviews):
+                return False
+            if not include_report_and_log:
+                return True
+            report = _read_report(fields.get("report", ""), fields.get("report_review_key", ""))
+            if isinstance(report, ListReport):
+                _ = (report.evidence_key + report.original_evidence_key).encode()
+                if report.evidence_key in keys or report.original_evidence_key in keys:
                     return False
-        return True
+            _, log = _item_sections(fields, body)
+            _ = log.encode()
+            for line in log.removesuffix("\n").split("\n"):
+                entry = _read_log_line(line.removesuffix("\r"), number, lambda value: _read_schedule(value, series_run_limit))
+                _validate_log_source(entry.source)
+                _validate_time(entry.time)
+                if _remap_change_log(entry, check_key) != entry:
+                    return False
+            return True
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            return False
 
-    return scan_list_records(skip_unreadable=skip_unreadable)
+    return scan_list_records(skip_unreadable=skip_unreadable, skip_recursive_rows=False)
 
 
 @contextmanager
@@ -9520,7 +9634,7 @@ def remap_change_item_keys(names: change_routing.ListRowRemap,
         f"{path.stem.removeprefix(change_keys.CHANGE_LIST_PREFIX)}/{row}"
         for path, rows in names.rows.items() for row in rows
     }
-    records = _scan_change_links(required_keys)
+    records = _scan_change_links(required_keys, include_report_and_log=True)
     linked: dict[str, list[ScannedListRow]] = {original: [] for original in original_keys.values()}
     for row in records:
         for key in linked.keys() & row.item.reviews:
@@ -10227,12 +10341,22 @@ def _record_decision(edit: ListEdit) -> ListEdit:
     return edit
 
 
+def prepare_report_closure(kind: ReportKind, evidence_key: str, *, source: str) -> Callable[[str], None]:
+    """Check the List before preparing to close the open items for a report."""
+    destinations = tuple(entry.destination for entry in scan_list_records()
+                         if entry.item.state is not ItemState.CLOSED and isinstance(report := entry.item.report, ListReport)
+                         and report.kind is kind and report.evidence_key == evidence_key)
+
+    def close_items(words: str) -> None:
+        for destination in destinations:
+            _ = close(destination.keeper, f"L{destination.number}", words, source=source)
+
+    return close_items
+
+
 def close_reports(kind: ReportKind, evidence_key: str, words: str, *, source: str) -> None:
     """Close each open List item that holds this report."""
-    for entry in display_list_records(include_closed=False):
-        report = entry.item.report
-        if isinstance(report, ListReport) and report.kind is kind and report.evidence_key == evidence_key:
-            _ = close(entry.keeper, entry.item.id, words, source=source)
+    prepare_report_closure(kind, evidence_key, source=source)(words)
 
 
 def reopen(keeper: staff.StaffId, identity: str, *, source: str,
@@ -12099,7 +12223,8 @@ def _cli_item_eta(item: ListItem) -> str:
 
 
 def table(keeper: staff.StaffId, *, include_closed: bool = False, include_parked: bool = False) -> str:
-    return _format_table(records(keeper, include_closed=include_closed), staff.snapshot(), include_parked=include_parked)
+    return _format_table(records(keeper, include_closed=include_closed, tolerate_read_errors=True),
+                         staff.snapshot(), include_parked=include_parked)
 
 
 def _format_table(items: Sequence[ListItem], record: staff.StaffSnapshot, *, include_parked: bool,
@@ -13060,7 +13185,7 @@ def main(argv: list[str] | None = None) -> int:
         if name in ("list", "tags"):
             include_closed = name == "list" and cast(bool, args.all)
             if assigned_to is AllItems.INCLUDED:
-                items = records(keeper, include_closed=include_closed)
+                items = records(keeper, include_closed=include_closed, tolerate_read_errors=True)
                 incomplete = False
             else:
                 read = _producer_records(keeper, assigned_to, include_closed=include_closed)
