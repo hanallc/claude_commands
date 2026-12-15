@@ -25,7 +25,7 @@ from unittest import mock
 from scripts.production import gate
 from scripts.build_queue.step_estimator import read_measures
 from scripts.production.gate_modules import GateRefused
-from scripts.production.gate_test_support import SUITE_MODULE, gate_suites, wait_for_file
+from scripts.production.gate_test_support import SUITE_MODULE, fixture_type_folders, gate_suites, wait_for_file
 from scripts.production.gate_suites_test_support import GateSuitesFixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
@@ -299,8 +299,11 @@ class MergeGateResourcesTests(GateSuitesFixture):
         records = read_measures(cpu_path)
         results = {f"{job.suite}/{job.module}": job for job in run.jobs}
         self.assertEqual(set(results), {*workloads, "types/basedpyright"})
-        self.assertEqual(records, {**{key: job.cpu_seconds for key, job in results.items()},
+        attempts = {f"{job.suite}/{job.module}": job.cpu_seconds for job in run.executions}
+        self.assertEqual(records, {**attempts,
                                    "unselected/test_old.py": 7.0})
+        self.assertEqual(set(attempts), {*workloads, *(f"types/basedpyright/{folder}"
+                                                       for folder in fixture_type_folders(self.suites))})
         for key, work in workloads.items():
             measured = float((self.state / "cpu-measured" / key).read_text())
             self.assertGreaterEqual(measured, work["leader"] + work["child"])

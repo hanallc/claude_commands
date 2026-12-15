@@ -540,8 +540,10 @@ class MergeGateLedgerTests(MergeGateFixture):
         self.assertCountEqual(starts, [(suite, "test_first.py") for suite in self.suites]
                               + ([("lib", "test_second.py")] if "lib" in self.suites else [])
                               + [("hooks", "test_first.py")])
-        type_call, = [call for call in self.calls() if call["tool"] == "basedpyright"]
-        checkout = Path(type_call["cwd"])
+        type_calls = [call for call in self.calls() if call["tool"] == "basedpyright"]
+        self.assertCountEqual([call["args"][-1] for call in type_calls],
+                              ["scripts/hooks", "scripts/production", "scripts/test_times"])
+        checkout, = {Path(call["cwd"]) for call in type_calls}
         self.assertNotEqual(checkout, self.checkout)
         self.assertTrue(checkout.exists())
         self.assertEqual(build_folders.build_folder_state(checkout), "free")

@@ -90,6 +90,11 @@ Stored references keep the staff id and resolve current staff facts when used.
 `is_test_kind` in `scripts/production/development_roles.py` checks the stored staff kind.
 Live rows use the legacy route.
 
+A new child takes its test status from its parent's stored kind.
+A test producer can start a root showrunner with `add_showrunner.py --production NAME --doc PATH`.
+The root takes its test status from the producer's stored kind.
+The `i1716-` prefix selects the test kind for a new producer without a parent.
+
 | File | Function | Gate |
 |---|---|---|
 | `scripts/production/update_registration.py` | `register` | Accept Codex identity for a test showrunner. Store its kind in the timer. Require `CLAUDE_CODE_SESSION_ID` for a live showrunner. |
@@ -298,7 +303,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/agents/detached_runs.py` | read | local_snapshot, snapshot, supplied_snapshot |
 | `scripts/agents/restart_support.py` | read | Kind (type only); the continuation send names the recipient kind |
 | `scripts/agents/staff_folders.py` | read | Reads published folders from the local replica for discovery. Requires a complete authority snapshot before removal. |
-| `scripts/agents/staff_record.py` | read | Defines the default staff file path and validates staff rows. Retains staff file contents during a guard read phase. |
+| `scripts/agents/staff_record.py` | read | Defines the default staff file path and validates staff rows. Retains the staff file contents during a guard read. |
 | `scripts/agents/test_agent_exec.sh` | read | staff.json (shell) |
 | `scripts/alerts/github_sign_in.py` | read | Uses `Duty.UNROUTED_ALERTS` and `duty_alert.recipient` to find the GitHub sign-in alert recipient. |
 | `scripts/astra/astra_review.py` | read and write | runtime_id, snapshot and reserve_document_job_host |

@@ -96,7 +96,8 @@ from scripts.review_links import (
     placement_disk, refusal_answer_index, review_actions, review_events, review_later, review_page, review_items, review_save_bug, send_hold, serve,
     settings_page, studio_page, test_review_page,
 )
-from scripts.lib import atomic_file, conf, file_lock, models_registry, process_group, process_start, scratch, session_folder, user_zone
+from scripts.lib import atomic_file, conf, file_lock, live_settings, models_registry, process_group, process_start, scratch, session_folder, user_zone, zone
+from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lib.process_group import run_process_group
 from scripts.lib.socket_test_support import browser_socket_environment
 from scripts.lib.process_supervisor import launch as launch_process
@@ -1902,6 +1903,13 @@ addEventListener('DOMContentLoaded', async () => {
         return self.held_http("POST", settings_page.PAGE_PATH, body,
                               headers={"Content-Type": "application/x-www-form-urlencoded"})
 
+    def assert_undo_time_mark_is_hidden(self, body: bytes, seconds: int) -> None:
+        self.assertIn(
+            b'<span class="setting-slider-tick" aria-hidden="true" hidden></span>'
+            + b'<span class="setting-slider-now" id="undo-seconds-now" hidden>Now %d s</span>' % seconds,
+            body,
+        )
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the owner action tests.")
     def test_configured_and_server_only_owner_controls_read_the_current_test_owner(self) -> None:
         shared = set(page_frame.OWNER_PAGES)
@@ -2086,7 +2094,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(page.status, 200, page.body)
             self.assertIn(b'min="1" max="10" step="1" value="7" aria-valuetext="7 s"', page.body)
             self.assertIn(b'data-slider-value>7 s</output>', page.body)
-            self.assertIn(b'id="undo-seconds-now">Now 7 s</span>', page.body)
+            self.assert_undo_time_mark_is_hidden(page.body, 7)
             self.assertEqual(self.request("/" + settings_page.SETTINGS_FILE).status, 404)
             status, held, send = self.held_http("POST", images.PAGE_PATH, b"action=answer",
                                                headers={send_hold.HOLD_HEADER: "1"})
@@ -2179,6 +2187,123 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(self.held_http("POST", recent)[::2], (200, {"outcome": "undone"}))
             self.assertEqual(settings_page.undo_seconds(self.root, conf.read("review_links")), 7)
 
+    @contextmanager
+    def zone_fixture(self, before: str) -> Generator[None]:
+        checkout = self.root.parent
+        git_env = fixture_git_environment(checkout)
+        _ = subprocess.run(["git", "-C", str(checkout), "init", "-q"], check=True, env=git_env,
+                           timeout=TEST_HANG_GUARD_SECS)
+        _ = write_config_fixture(conf.path("user_zone"), f"zone={before}\n")
+        _ = commit_repository(checkout, "Set the fixture zone", "config/user_zone.conf", env=git_env)
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
+        with (patch.dict(os.environ, {"USER_ZONE": "", "GIT_CONFIG_GLOBAL": git_env["GIT_CONFIG_GLOBAL"],
+                                     "GIT_CONFIG_NOSYSTEM": "1"}),
+              patch("platform.system", return_value="Linux"),
+              patch.object(serve, "tailscale_ip", return_value="127.0.0.1")):
+            yield
+
+    def post_zone(self, name: str, token: str) -> tuple[int, dict[str, object]]:
+        body = urlencode({"zone": name, "token": token}).encode()
+        status, _, saved = self.held_http("POST", settings_page.PAGE_PATH, body,
+                                          headers={"Content-Type": "application/x-www-form-urlencoded"})
+        return status, saved
+
+    def finish_zone_delivery(self) -> None:
+        delivery = self.server.last_zone_delivery
+        if delivery is not None:
+            delivery.result(timeout=TEST_HANG_GUARD_SECS)
+
+    def test_settings_chooses_a_time_zone_and_undo_restores_it(self) -> None:
+        before, chosen = "America/New_York", "UTC"
+        token = self.server.new_item_token
+        with (self.zone_fixture(before),
+              patch.object(live_settings, "write_mac", return_value="mac: live now") as relay,
+              patch.object(zone, "broadcast", return_value=(True, "2 sent")) as broadcast,
+              patch.object(zone, "drain", return_value=[])):
+            page = self.request(settings_page.PAGE_PATH)
+            self.assertEqual(page.status, 200, page.body)
+            self.assertLess(page.body.index(b'id="theme"'), page.body.index(b'id="time-zone"'))
+            self.assertLess(page.body.index(b'id="time-zone"'), page.body.index(b'id="undo-time"'))
+            self.assertIn(b'id="time-zone-picker" data-zone="America/New_York"', page.body)
+            self.assertEqual(self.post_zone(chosen, "bad")[0], 403)
+            self.assertEqual(self.post_zone("Los Angeles", token)[0], 400)
+            relay.assert_not_called()
+            try:
+                status, saved = self.post_zone(chosen, token)
+            finally:
+                self.finish_zone_delivery()
+            self.assertEqual((status, saved.get("zone"), saved.get("previous")), (200, chosen, before), saved)
+            self.assertEqual(saved["label"], "UTC")
+            self.assertIn(saved["previous_label"], ("EST", "EDT"))
+            self.assertEqual(user_zone.user_zone_name(), chosen)
+            self.assertIn(b'id="time-zone-picker" data-zone="UTC"',
+                          self.request(settings_page.PAGE_PATH).body)
+            undo = f'{send_hold.HOLD_PATH}/{saved["hold"]}/undo'
+            try:
+                self.assertEqual(self.held_http("POST", undo)[::2], (200, {"outcome": "undone"}))
+            finally:
+                self.finish_zone_delivery()
+            self.assertEqual(self.held_http("POST", undo)[::2], (200, {"outcome": "undone"}))
+            self.assertEqual(user_zone.user_zone_name(), before)
+            self.assertEqual(relay.call_args_list, [
+                call("user_zone", "zone", chosen, order=ANY), call("user_zone", "zone", before, order=ANY)])
+            self.assertEqual(broadcast.call_count, 2)
+            self.assertIn(before, live_settings.journal_path().read_text(encoding="utf-8"))
+
+    def test_settings_zone_save_and_undo_reply_during_slow_delivery(self) -> None:
+        before, chosen = "America/New_York", "Asia/Dubai"
+        mac_started, release_mac = threading.Event(), threading.Event()
+        broadcast_started, release_broadcast = threading.Event(), threading.Event()
+        mac_reason = "mac: not live yet (fixture offline)"
+
+        def slow_mac(*_args: object, **_kwargs: object) -> str:
+            mac_started.set()
+            _ = release_mac.wait(20)
+            return mac_reason
+
+        def slow_broadcast(*_args: object, **_kwargs: object) -> tuple[bool, str]:
+            broadcast_started.set()
+            _ = release_broadcast.wait(20)
+            return False, "fixture notice failed"
+
+        with (self.zone_fixture(before),
+              patch.object(live_settings, "write_mac", side_effect=slow_mac) as relay,
+              patch.object(zone, "broadcast", side_effect=slow_broadcast) as broadcast,
+              patch.object(zone, "queue") as queue_mac,
+              patch("scripts.lib.mac_wake.start"),
+              patch.object(zone, "drain", side_effect=OSError("fixture drain failed")),
+              patch.object(serve, "journal_line", wraps=serve.journal_line) as log):
+            try:
+                start = time.monotonic()
+                status, saved = self.post_zone(chosen, self.server.new_item_token)
+                save_seconds = time.monotonic() - start
+                self.assertEqual(status, 200, saved)
+                self.assertEqual(user_zone.user_zone_name(), chosen)
+                self.assertIn("The Mac gets it when it is on.", str(saved["reason"]))
+                self.assertTrue(mac_started.wait(TEST_HANG_GUARD_SECS))
+                release_mac.set()
+                self.assertTrue(broadcast_started.wait(TEST_HANG_GUARD_SECS))
+                start = time.monotonic()
+                undo = self.held_http("POST", f'{send_hold.HOLD_PATH}/{saved["hold"]}/undo')
+                undo_seconds = time.monotonic() - start
+                print(f"Zone save response {save_seconds:.3f} s. Zone Undo response {undo_seconds:.3f} s.")
+                self.assertLess(save_seconds, 1.0)
+                self.assertLess(undo_seconds, 1.0)
+                self.assertEqual(undo[::2], (200, {"outcome": "undone"}))
+                self.assertEqual(user_zone.user_zone_name(), before)
+                self.assertEqual(relay.call_count, 1)
+            finally:
+                release_mac.set()
+                release_broadcast.set()
+                self.finish_zone_delivery()
+            self.assertEqual(relay.call_args_list, [
+                call("user_zone", "zone", chosen, order=ANY), call("user_zone", "zone", before, order=ANY)])
+            self.assertEqual(broadcast.call_count, 2)
+            self.assertEqual(queue_mac.call_count, 2)
+            self.assertIn(call(mac_reason), log.call_args_list)
+            self.assertIn(call("broadcast: fixture notice failed"), log.call_args_list)
+            self.assertIn(call("zone delivery: fixture drain failed"), log.call_args_list)
+
     def test_settings_confirms_visible_state_after_folder_sync_failure(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
         token = self.server.new_item_token
@@ -2188,7 +2313,7 @@ addEventListener('DOMContentLoaded', async () => {
             status, _, saved = self.post_undo_time("7", token=token)
             self.assertEqual((status, saved["seconds"], saved["previous"]), (503, 7, 10))
             sync.assert_called_once_with(self.root)
-            self.assertIn(b'>Now 7 s</span>', self.request(settings_page.PAGE_PATH).body)
+            self.assert_undo_time_mark_is_hidden(self.request(settings_page.PAGE_PATH).body, 7)
             status, _, retry = self.post_undo_time("7", token=token)
             self.assertEqual((status, retry["hold"], retry["previous"]), (503, saved["hold"], 10))
             self.assertEqual(sync.call_count, 2)
@@ -2197,7 +2322,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual((status, reply["outcome"]), (503, "undone"))
             self.assertIn("could not confirm the save", str(reply["reason"]))
             self.assertEqual(sync.call_count, 3)
-            self.assertIn(b'>Now 10 s</span>', self.request(settings_page.PAGE_PATH).body)
+            self.assert_undo_time_mark_is_hidden(self.request(settings_page.PAGE_PATH).body, 10)
             self.assertEqual(self.held_http("POST", undo)[0], 503)
             self.assertEqual(sync.call_count, 4)
             sync.side_effect = sync_folder
@@ -2228,6 +2353,7 @@ addEventListener('DOMContentLoaded', async () => {
 (async()=>{
  const form=document.getElementById('undo-time'),error=document.getElementById('settings-error');
  const input=form.querySelector('input[type=range]'),now=form.querySelector('.setting-slider-now'),attempts=[];
+ const tick=form.querySelector('.setting-slider-tick');
  const nativeFetch=window.fetch;
  window.fetch=(...args)=>{
   const response=nativeFetch(...args);
@@ -2245,7 +2371,7 @@ addEventListener('DOMContentLoaded', async () => {
  for(let attempt=0;attempt<2;attempt++){
   await choose();
   const toast=document.querySelector('[data-send-undo]');
-  if(now.textContent!=='Now 7 s' || !error.hidden ||
+  if(now.textContent!=='Now 7 s' || !now.hidden || !tick.hidden || !error.hidden ||
      !toast?.textContent.includes('The server could not confirm the save.') ||
      toast.querySelector('button')?.textContent!=='Undo')
    throw new Error('Settings shows the active choice and the sync error.');
@@ -2275,7 +2401,9 @@ addEventListener('DOMContentLoaded', async () => {
 (async()=>{
  const form=document.getElementById('undo-time'),error=document.getElementById('settings-error');
  const input=form.querySelector('input[type=range]'),now=form.querySelector('.setting-slider-now');
- const shows=seconds=>now.textContent==='Now '+seconds+' s' && input.value===String(seconds);
+ const tick=form.querySelector('.setting-slider-tick');
+ const matchesSaved=seconds=>now.textContent==='Now '+seconds+' s' && input.value===String(seconds)
+  && now.hidden && tick.hidden;
  const message='The server could not confirm the save.';
  const removed=(target,done)=>new Promise(resolve=>{
   const observer=new MutationObserver(()=>{
@@ -2289,7 +2417,7 @@ addEventListener('DOMContentLoaded', async () => {
   input.dispatchEvent(new Event('change',{bubbles:true}));
   await saved;
   const toast=document.querySelector('[data-send-undo]');
-  if(!shows(seconds) || !error.hidden ||
+  if(!matchesSaved(seconds) || !error.hidden ||
      !toast?.querySelector('[role=alert]')?.textContent.includes(message) ||
      toast.querySelector('button')?.textContent!=='Undo' || !toast.querySelector('[data-send-undo-bar]'))
    throw new Error('The sync error and Undo appear in the same message.');
@@ -2299,7 +2427,7 @@ addEventListener('DOMContentLoaded', async () => {
  const undone=removed(first.parentElement,()=>!first.isConnected);
  first.querySelector('button').click();
  await undone;
- if(!shows(10) || !error.hidden)
+ if(!matchesSaved(10) || !error.hidden)
   throw new Error('Undo restores the previous choice and clears the error.');
  const second=await choose(5);
  const expired=removed(second.parentElement,()=>!second.isConnected);
@@ -2476,7 +2604,8 @@ addEventListener('DOMContentLoaded', async () => {
  input.dispatchEvent(new Event('change',{bubbles:true}));
  await saved;
  const toast=document.querySelector('[data-send-undo]');
- if(form.querySelector('.setting-slider-now').textContent!=='Now 5 s' || toast?.textContent!=='Saved.' ||
+ const caption=form.querySelector('.setting-slider-now'),tick=form.querySelector('.setting-slider-tick');
+ if(caption.textContent!=='Now 5 s' || !caption.hidden || !tick.hidden || toast?.textContent!=='Saved.' ||
     toast.querySelector('button,[data-send-undo-bar]'))
   throw new Error('The save shows Saved without Undo after the deadline.');
 })();
@@ -2576,17 +2705,20 @@ addEventListener('DOMContentLoaded', async () => {
  window.settingsDocument=frame.contentDocument;
  const input=settingsDocument.querySelector('#undo-time input[type=range]');
  window.settingsNow=settingsDocument.querySelector('#undo-time .setting-slider-now');
+ window.settingsTick=settingsDocument.querySelector('#undo-time .setting-slider-tick');
  settingsCheck(innerWidth===1440 && innerHeight===900 && matchMedia('(prefers-color-scheme:dark)').matches,
   'The browser uses the dark 1440 x 900 view.');
  settingsCheck(settingsDocument.querySelector('h1').textContent==='Settings' && input.min==='1' && input.max==='10'
-  && input.step==='1' && input.value==='10' && settingsNow.textContent==='Now 10 s',
-  'Settings shows the Undo time slider from 1 to 10 seconds at the saved time.');
+  && input.step==='1' && input.value==='10' && settingsNow.textContent==='Now 10 s'
+  && settingsNow.hidden && settingsTick.hidden,
+  'Settings shows the Undo time slider at the saved time and hides the tick and caption.');
  input.value='4';
  input.dispatchEvent(new Event('input',{bubbles:true}));
  settingsCheck(settingsDocument.querySelector('#undo-time output').value==='4 s','The value follows the slider.');
  input.dispatchEvent(new Event('change',{bubbles:true}));
  await settingsWhen(document.body,()=>document.querySelector('[data-send-undo] button'));
- settingsCheck(settingsNow.textContent==='Now 4 s','The Now mark shows the saved 4 s.');
+ settingsCheck(settingsNow.textContent==='Now 4 s' && settingsNow.hidden && settingsTick.hidden,
+  'The saved 4 s matches the slider, so the tick and caption stay hidden.');
  const toast=document.querySelector('[data-send-undo]');
  settingsCheck(toast.querySelector('span').textContent==='Saved.' && toast.querySelector('button').textContent==='Undo',
   'The shared Saved. message offers Undo.');
@@ -2600,6 +2732,7 @@ addEventListener('DOMContentLoaded', async () => {
 (async()=>{
  document.querySelector('[data-send-undo] button').click();
  await settingsWhen(settingsDocument.body,()=>settingsNow.textContent==='Now 10 s');
+ settingsCheck(settingsNow.hidden && settingsTick.hidden,'Undo restores the saved time and keeps the tick and caption hidden.');
  settingsCheck(!document.querySelector('[data-send-undo]'),'Undo removes the saved message.');
 })();
 """)

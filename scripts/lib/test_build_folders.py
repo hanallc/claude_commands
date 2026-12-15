@@ -1291,6 +1291,13 @@ for path in (original, staged, original.parent, staged / "child"):
         with folders.numbered_copy_use_lease(copy) as use:
             self.assertIsInstance(use, folders.NumberedCopyUseRefused)
 
+    def test_numbered_folder_without_copy_metadata_stays_out_of_copy_inventories(self) -> None:
+        root = folders.build_root()
+        (root / "copies-1689" / "python-objects" / "10").mkdir(parents=True)
+        self.assertEqual(list(folders.held_folder_leases()), [])
+        self.assertEqual(list(folders.copy_folders(root)), [])
+        self.assertEqual(list(folders.numbered_copy_records()), [])
+
     def test_a_damaged_lease_is_unknown_only_while_its_copy_is_held(self) -> None:
         from scripts.lib import build_copies
 
@@ -1304,6 +1311,11 @@ for path in (original, staged, original.parent, staged / "child"):
         self.assertEqual(list(folders.held_folder_leases()), [])
         with copy.path.with_suffix(".lock").open("r+b") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            lease.unlink()
+            lease.symlink_to(self.root / "missing-lease")
+            unreadable, = folders.held_folder_leases()
+            self.assertIsInstance(unreadable, folders.UnknownFolderLease)
+            self.assertEqual(unreadable.path, copy.path)
             lease.unlink()
             for fields in ("", "{invalid", '{"pid": 1}'):
                 with self.subTest(fields=fields):
@@ -1320,19 +1332,25 @@ for path in (original, staged, original.parent, staged / "child"):
     def test_lease_inventory_checks_the_lock_when_the_copy_folder_is_absent(self) -> None:
         path = folders.copy_path("claude", "proof", 1)
         path.parent.mkdir(parents=True)
+        (path.parent / "10").mkdir()
         sidecar = folders.lease_path(path)
         now = datetime.now(timezone.utc)
         started = process_start(os.getpid())
         assert isinstance(started, Started)
         owner = folders.KnownFolderLease(path, os.getpid(), started.start, now, "proof", "claude", "a" * 40, now)
-        _ = sidecar.write_text(json.dumps({
-            "pid": owner.pid, "process_start": owner.process_start, "start_time": now.isoformat(),
-            "last_use": now.isoformat(), "unit": owner.unit, "repository": owner.repository,
-            "commit": owner.commit, "released": False, "ready": False,
-        }))
         lock = path.with_suffix(".lock")
         with lock.open("xb") as descriptor:
             fcntl.flock(descriptor, fcntl.LOCK_EX)
+            build_folder_lock.mark_lock(descriptor.fileno())
+            with self.subTest(lock="held before checkout and lease creation"):
+                allocating, = folders.held_folder_leases()
+                self.assertIsInstance(allocating, folders.UnknownFolderLease)
+                self.assertEqual(allocating.path, path)
+            _ = sidecar.write_text(json.dumps({
+                "pid": owner.pid, "process_start": owner.process_start, "start_time": now.isoformat(),
+                "last_use": now.isoformat(), "unit": owner.unit, "repository": owner.repository,
+                "commit": owner.commit, "released": False, "ready": False,
+            }))
             with self.subTest(lock="held"):
                 self.assertEqual(list(folders.held_folder_leases()), [owner])
         with self.subTest(lock="free"):
@@ -6697,6 +6715,55 @@ os._exit(0)
             self.assertEqual(path, self.root / "fast-track")
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o700)
             _ = (path / "output").write_text("x")
+        self.assertEqual(sorted(entry.name for entry in self.root.iterdir()), [])
+
+    def detached_tool_folder(self, systemd_run: Callable[[list[str]], subprocess.CompletedProcess[str]]) -> Path:
+        original = subprocess.run
+
+        def run(argv: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if argv[0] == "systemd-run":
+                return systemd_run(argv)
+            return cast(subprocess.CompletedProcess[str], original(argv, **options))  # pyright: ignore[reportArgumentType, reportCallIssue]
+
+        with (mock.patch.object(folders, "active_test_run_folder", return_value=None),
+              mock.patch.object(subprocess, "run", side_effect=run)):
+            with folders.tool_folder("copies-source", detached_removal=True) as path:
+                _ = (path / "output").write_text("x")
+        return path
+
+    def test_a_detached_removal_keeps_one_stage_for_the_removal_service(self) -> None:
+        calls: list[list[str]] = []
+
+        def started(argv: list[str]) -> subprocess.CompletedProcess[str]:
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0)
+
+        path = self.detached_tool_folder(started)
+        self.assertFalse(path.exists())
+        (stage,) = [entry for entry in self.root.iterdir() if entry.name.startswith(".removing-") and entry.is_dir()]
+        self.assertEqual((stage / "output").read_text(), "x")
+        info = stage.stat()
+        (call,) = calls
+        self.assertEqual(call[:5], ["systemd-run", "--user", "--collect", "--no-block", "--quiet"])
+        command = call[call.index("--") + 1:]
+        self.assertEqual(command[3:], ["remove-stage", str(path), stage.name, str(info.st_dev), str(info.st_ino)])
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(folders.main([*command[3:-1], str(info.st_ino + 1)]), 1)
+        self.assertIn(f"kept {stage}", errors.getvalue())
+        self.assertTrue(stage.is_dir())
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(folders.main(command[3:]), 0)
+        self.assertEqual(output.getvalue(), f"removed {stage}\n")
+        self.assertEqual(sorted(entry.name for entry in self.root.iterdir()), [])
+
+    def test_a_detached_removal_whose_service_does_not_start_removes_the_stage_here(self) -> None:
+        def refused(_argv: list[str]) -> subprocess.CompletedProcess[str]:
+            raise OSError("no user manager")
+
+        with redirect_stderr(io.StringIO()) as errors:
+            path = self.detached_tool_folder(refused)
+        self.assertIn("did not start (no user manager); removing it here", errors.getvalue())
+        self.assertFalse(path.exists())
         self.assertEqual(sorted(entry.name for entry in self.root.iterdir()), [])
 
     def test_a_second_run_at_once_gets_a_number_and_the_name_is_free_again_after(self) -> None:

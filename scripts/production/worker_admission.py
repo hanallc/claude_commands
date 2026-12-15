@@ -358,11 +358,16 @@ def transcript_records(source: Path, *, offset: int = 0,
 
 
 def transcript_stream_records(stream: BinaryIO, *, offset: int = 0,
-                              boundary: TranscriptRecordBoundary = TranscriptRecordBoundary.ALL_RECORDS
+                              boundary: TranscriptRecordBoundary = TranscriptRecordBoundary.ALL_RECORDS,
+                              checkpoint: Callable[[int], None] | None = None,
                               ) -> Generator[dict[str, object] | TornTranscriptRecord]:
     """Read records from the supplied byte boundary in an open transcript."""
     _ = stream.seek(offset)
     for line in stream:
+        if checkpoint is not None:
+            checkpoint(offset)
+            if line.endswith(b"\n"):
+                offset += len(line)
         if boundary is not TranscriptRecordBoundary.ALL_RECORDS and not line.endswith(b"\n"):
             if boundary is TranscriptRecordBoundary.COMPLETE_LINES_WITH_TAIL:
                 yield IncompleteTranscriptTail()
@@ -374,6 +379,8 @@ def transcript_stream_records(stream: BinaryIO, *, offset: int = 0,
             continue
         if isinstance(fields, dict):
             yield cast(dict[str, object], fields)
+    if checkpoint is not None:
+        checkpoint(offset)
 
 
 def transcript_entries(source: Path, changed: set[str]) -> Generator[str | TornTranscriptRecord]:

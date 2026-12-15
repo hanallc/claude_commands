@@ -1435,7 +1435,7 @@ unit.director=flex
         destination = staff.native_id(fixture_runtime_id(member.name + "-destination"))
         profiles = REGISTRY.replace("sol=gpt-6.1-sol", "sol=gpt-6.2-sol") + conf_fixture.APPROVED_MODEL_PROFILES
         _ = write_registry(self.registry, base_text=profiles)
-        fixture.select_launch_account("workers", "codex1")
+        fixture.select_launch_account("workers", "codex2")
         set_fixture_test_route(fixture.root, claude="claude3", codex="codex1")
         account = accounts.CodexWorkersAccount("codex1", fixture.root / ".codex1")
         watchdog = unit_watchdog._restart  # pyright: ignore[reportPrivateUsage]

@@ -33,11 +33,31 @@ from scripts.production.gate_modules import GateRefused
 from scripts.production.gate_routes import GateResultUnknown
 from scripts.production.cli_fixture import invoke_cli
 from scripts.production.gate_test_support import (
-    gate_suites, nightly_child_checkout, nightly_child_process, prepared_gate_main, wait_for_file,
+    fixture_type_folders, gate_suites, nightly_child_checkout, nightly_child_process, prepared_gate_main,
 )
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.production.gate_suites_test_support import GateSuitesFixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+
+
+@final
+class TypeCheckGroupingTests(unittest.TestCase):
+    def test_group_inputs_by_top_level_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = Path(temporary)
+            for name in ("scripts/a/nested/a.py", "scripts/a/other/a.py", "scripts/z/b.py", "scripts/empty/readme"):
+                path = repo / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                _ = path.touch()
+            cases = (
+                (("scripts",), [("scripts/a",), ("scripts/z",)]),
+                (("scripts/a/nested",), [("scripts/a/nested",)]),
+                (("scripts/z", "scripts/a/other", "scripts/a/nested"),
+                 [("scripts/a/nested", "scripts/a/other"), ("scripts/z",)]),
+            )
+            for directories, expected in cases:
+                with self.subTest(directories=directories):
+                    self.assertEqual([group.directories for group in gate.type_check_groups(repo, directories)], expected)
 
 
 @final
@@ -62,10 +82,12 @@ class MergeGateTypesTests(GateSuitesFixture):
         result = self.run_nightly()
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        type_call, = [call for call in self.calls() if call["tool"] == "basedpyright"]
+        type_calls = [call for call in self.calls() if call["tool"] == "basedpyright"]
         python = self.state / "runner/typecheck-venv/bin/python"
-        self.assertEqual(type_call["args"], ["--pythonpath", str(python), "scripts"])
-        checkout = Path(type_call["cwd"])
+        self.assertCountEqual([call["args"] for call in type_calls],
+                              [["--pythonpath", str(python), name] for name in fixture_type_folders(self.suites)])
+        checkouts = {Path(call["cwd"]) for call in type_calls}
+        checkout, = checkouts
         self.assertNotEqual(checkout, self.checkout)
         self.assertTrue(checkout.is_dir())
         self.assertEqual(build_folders.build_folder_state(checkout), "free")
@@ -221,6 +243,8 @@ class MergeGateTypesTests(GateSuitesFixture):
                         continue
                     shown = first_text.splitlines()[1:-1]
                     recheck = first_text.splitlines()[-1]
+                    if case == "wide files":
+                        _ = shown.pop()
                     expected = routed_lines[:limit]
                     if case in ("long report", "wide files"):
                         self.assertLessEqual(len(shown[2].encode()), byte_limit)
@@ -232,9 +256,10 @@ class MergeGateTypesTests(GateSuitesFixture):
                         self.assertEqual(recheck, "Run `basedpyright 'scripts/receipt detail.py' scripts/receipt.py` "
                                          + "to see every diagnostic in these files.")
                     elif case == "wide files":
-                        self.assertLessEqual(len(recheck.encode()), byte_limit + 80)
-                        self.assertTrue(recheck.startswith("Files include scripts/long"))
-                        self.assertIn("Run `basedpyright scripts` to see every diagnostic.", recheck)
+                        files_shown = first_text.splitlines()[-2]
+                        self.assertLessEqual(len(files_shown.encode()), byte_limit + 80)
+                        self.assertTrue(files_shown.startswith("Files include scripts/long"))
+                        self.assertIn("--repo <worktree> --commit <sha> -- ./scripts/lib/py scripts/production/gate.py --types-only", recheck)
                     else:
                         self.assertEqual(recheck, f"Run `basedpyright {source}` to see every diagnostic in these files.")
                     self.assertEqual(shown, expected)
@@ -347,13 +372,12 @@ class MergeGateTypesTests(GateSuitesFixture):
             job = start(suite, path, argv, repo, environment, log, kind=kind)
             if suite == "types":
                 types_pids.append(job.process.pid)
-                wait_for_file(self.state / "types-ran")
             return job
 
         with mock.patch.object(gate, "start_gate_job", side_effect=observed):
             result = self.run_nightly()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(len(types_pids), 1)
+        self.assertEqual(len(types_pids), len(fixture_type_folders(self.suites)))
         self.assertEqual(self.jobserver_tokens(), b"T")
 
     def test_the_type_check_venv_is_built_once_with_the_pinned_stubs(self) -> None:
@@ -437,15 +461,33 @@ class MergeGateTypesTests(GateSuitesFixture):
         result = self.run_types_only()
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        type_call, = [call for call in self.calls() if call["tool"] == "basedpyright"]
+        type_calls = [call for call in self.calls() if call["tool"] == "basedpyright"]
         python = self.state / "runner/typecheck-venv/bin/python"
-        self.assertEqual(type_call["args"], ["--pythonpath", str(python), "scripts"])
+        self.assertCountEqual([call["args"] for call in type_calls],
+                              [["--pythonpath", str(python), name] for name in fixture_type_folders(self.suites)])
         self.assertEqual(self.module_events(), [])
         self.assertIn("basedpyright: OK", result.stdout)
         push = cast(mock.MagicMock, gate.push_nightly_result)
         push.assert_not_called()
         self.assertFalse((self.state / "runner/nightly-red").exists())
         self.assertEqual(self.git(self.origin, "rev-parse", "main"), self.base)
+
+    def test_types_only_fails_on_one_group_and_prints_shared_diagnostic_once(self) -> None:
+        self.write(self.bin / "basedpyright", "#!" + sys.executable + '''
+import sys
+print("scripts/shared.py:1:1 - warning: shared diagnostic")
+if sys.argv[-1] == "scripts/hooks":
+    print("scripts/hooks/test_first.py:1:1 - error: bad override")
+    print("1 error, 1 warning, 0 notes")
+    raise SystemExit(1)
+print("0 errors, 0 warnings, 0 notes")
+''')
+        result = self.run_types_only()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.count("basedpyright: RED"), 1)
+        self.assertEqual(result.stdout.count("shared diagnostic"), 1)
+        self.assertIn("bad override", result.stdout)
+        self.assertEqual(self.module_events(), [])
 
     def test_types_only_red_tells_the_owner_and_keeps_the_full_required_marker(self) -> None:
         failing_file = "scripts/fixture.py"

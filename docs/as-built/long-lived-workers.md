@@ -409,6 +409,8 @@ A family change preserves the fixed staff id.
 The [staff design](staff-accessors.md#staff-identity-and-backends) defines the row fields and backend evidence.
 
 `worker_admission.admit(name, run, *, reference="")` returns `WorkerStartAllowed` before a backend starts.
+The launcher uses the stored kind for an existing worker.
+For a new worker, it uses the parent's kind to select the account route.
 Its slot is `NewWorkerSlot` or `ExistingWorkerSlot(row)`.
 `PublishedWorker(row, handoff)` means that staff publication succeeds.
 Only successful publication permits successful dispatch.
@@ -799,6 +801,7 @@ If the scope fails before admission, the waiter starts the unscoped command once
 The waiter records the unscoped command's exit. This gives the same result as finish outcome 79 for an older waiter.
 On TERM, INT, or HUP, the waiter records the signal in the machine queue.
 The finisher uses the saved process identity to send TERM to the command group.
+If the command group already ended, the finisher completes the saved exit and sends no signal.
 It checks the identity again before it sends KILL after `stop_grace_seconds`.
 The waiter saves the group leader's exit status in a file beside the run record with an atomic rename.
 The waiter exits. Its shell launcher waits for that exit, moves to `/`, enters a separate session, and tries the machine lock once.

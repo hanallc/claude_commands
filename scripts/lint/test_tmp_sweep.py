@@ -332,7 +332,7 @@ class CopyTests(TmpSweepCase):
 
         result = self.sweep()
 
-        self.assertEqual([entry["path"] for entry in result.deleted], [str(lock)])
+        self.assertEqual([entry["path"] for entry in result.review], [str(lock)])
         self.assertFalse(folder.exists())
         self.assert_reviewed(lock)
         self.assertEqual(lease.read_text(), "fresh lease")
@@ -506,7 +506,7 @@ class CopyTests(TmpSweepCase):
         result = self.sweep(True)
         self.assertTrue(live.is_dir())
         self.assertTrue(unknown.is_dir())
-        self.assertNotIn(str(live), [entry["path"] for entry in result.deleted])
+        self.assertNotIn(str(live), [entry["path"] for entry in result.review])
         self.assertTrue(any("record" in reason and str(unknown) in paths for reason, paths in result.kept.items()))
         _ = progress.write_text("bad progress")
         result = self.sweep()
@@ -559,7 +559,7 @@ class CopyTests(TmpSweepCase):
             result = self.sweep(True)
             query.assert_not_called()
         self.assertTrue(path.is_dir())
-        self.assertNotIn(str(path), [entry["path"] for entry in result.deleted])
+        self.assertNotIn(str(path), [entry["path"] for entry in result.review])
         self.assertTrue(any("a remote check is needed" in reason and str(path) in paths for reason, paths in result.kept.items()))
         self.assertNotIn("built-in: git fetch ", trace.read_text())
         self.assertNotIn("built-in: git ls-remote ", trace.read_text())
@@ -567,7 +567,7 @@ class CopyTests(TmpSweepCase):
               mock.patch.object(time_limit, "capture", wraps=time_limit.capture) as query):
             result = self.sweep()
             query.assert_called_once()
-        self.assertIn(str(path), [entry["path"] for entry in result.deleted])
+        self.assertIn(str(path), [entry["path"] for entry in result.review])
         self.assert_reviewed(path)
         self.assertNotIn("built-in: git fetch ", trace.read_text())
 
@@ -605,7 +605,7 @@ class IdleTests(TmpSweepCase):
         result = self.sweep()
 
         self.assert_reviewed(output.parent)
-        self.assertEqual([entry["path"] for entry in result.deleted], [str(output.parent)])
+        self.assertEqual([entry["path"] for entry in result.review], [str(output.parent)])
 
     def test_dry_run_keeps_stale_removal_evidence_for_a_plain_entry(self) -> None:
         path = self.tmp / "reused"
@@ -624,7 +624,7 @@ class IdleTests(TmpSweepCase):
 
         result = self.sweep(True)
 
-        self.assertIn(str(path), [entry["path"] for entry in result.deleted])
+        self.assertIn(str(path), [entry["path"] for entry in result.review])
         self.assertEqual(mark.read_bytes(), contents)
         self.assertTrue(output.is_file())
 
@@ -653,7 +653,7 @@ class IdleTests(TmpSweepCase):
         self.assert_reviewed(loose)
         self.assertTrue(busy.is_file())
         self.assertEqual(result.kept[tmp_sweep.RECENT], [str(self.tmp / "trace")])
-        self.assertEqual(sorted(entry["path"] for entry in result.deleted),
+        self.assertEqual(sorted(entry["path"] for entry in result.review),
                          [str(self.tmp / "notes.txt"), str(self.tmp / "shots")])
 
     def test_a_folders_own_time_does_not_count_unless_it_is_empty(self) -> None:
@@ -724,7 +724,7 @@ class NextestLogRetentionTests(TmpSweepCase):
         with mock.patch.object(tmp_sweep, "LSOF", scan):
             result = tmp_sweep.Sweep()
             tmp_sweep.remove_expired_nextest_logs(logs, self.now, True, result)
-            self.assertEqual([row["path"] for row in result.deleted], [str(expired)])
+            self.assertEqual([row["path"] for row in result.review], [str(expired)])
             self.assertFalse((Path.home() / removal_guard.LIST_DIRECTORY).exists())
             plan = removal_guard.RemovalList(removal_guard.Tool.TEMPORARY)
             result = tmp_sweep.Sweep()
@@ -831,7 +831,7 @@ class OwnerEndTests(TmpSweepCase):
         self.now = self.now + 8 * DAY
         result = self.sweep()
         self.assert_reviewed(folder)
-        self.assertEqual(result.deleted[0].get("reason"),
+        self.assertEqual(result.review[0].get("reason"),
                          "no record proves its owner ended; unchanged for 7 days and unused")
 
 
@@ -879,7 +879,7 @@ class ProcessUseTests(TmpSweepCase):
         with mock.patch.object(tmp_sweep, "LSOF", (str(self.tmp.parent / "no-lsof"),)):
             result = self.sweep()
         self.assertTrue(idle.is_file())
-        self.assertEqual(result.deleted, [])
+        self.assertEqual(result.review, [])
         self.assertIn(str(self.tmp / "idle"), result.kept[tmp_sweep.NO_PROC])
 
 
@@ -1568,7 +1568,7 @@ class ScratchRootTests(TmpSweepCase):
         self.assertTrue(live.is_dir())
         self.assert_reviewed(due)
         self.assertIn(str(live), result.kept[tmp_sweep.TASK_OPEN])
-        self.assertIn(str(due), [entry["path"] for entry in result.deleted])
+        self.assertIn(str(due), [entry["path"] for entry in result.review])
 
     def test_a_task_folder_stays_while_its_task_is_open_and_goes_when_its_time_passes(self) -> None:
         scratch_root = self.tmp / "scratch"
@@ -1588,7 +1588,7 @@ class ScratchRootTests(TmpSweepCase):
             if recent:
                 self.recent(file)
         planned = self.sweep(dry_run=True)
-        planned_paths = [entry["path"] for entry in planned.deleted]
+        planned_paths = [entry["path"] for entry in planned.review]
         for file, recent in files:
             with self.subTest(file=file.name, recent=recent):
                 self.assertTrue(file.is_file())
@@ -1714,7 +1714,7 @@ class TempFolderTests(TmpSweepCase):
         roots = tmp_sweep.default_roots(str(self.tmp.parent / "plain"), (), (), tuple(parents), (),
                                        tuple(parents), session_temp_roots=())
         result = tmp_sweep.sweep(False, roots, self.now, str(self.proc))
-        reviewed = {entry["path"] for entry in result.deleted}
+        reviewed = {entry["path"] for entry in result.review}
         for kind, previous, allocated in pairs:
             with self.subTest(kind=kind):
                 self.assertEqual(str(allocated) in reviewed, str(previous) in reviewed,
@@ -1743,7 +1743,7 @@ class TempFolderTests(TmpSweepCase):
         self.assertTrue(used.is_dir())
         for other in others:
             self.assertTrue(other.exists(), other)
-        self.assertEqual(sorted(entry["path"] for entry in result.deleted),
+        self.assertEqual(sorted(entry["path"] for entry in result.review),
                          sorted(str(gone) for gone in (idle, idle_mktemp, idle_python)))
         self.assertEqual(result.kept[tmp_sweep.IN_USE], [f"{used}: pid 10 works in it"])
         kept = [path for paths in result.kept.values() for path in paths]
@@ -1776,7 +1776,7 @@ class TempFolderTests(TmpSweepCase):
                                        session_temp_roots=())
 
         def wide_deleted(result: tmp_sweep.Sweep) -> list[str]:
-            return sorted(entry["path"] for entry in result.deleted if Path(entry["path"]).parent == wide)
+            return sorted(entry["path"] for entry in result.review if Path(entry["path"]).parent == wide)
 
         early = tmp_sweep.sweep(False, roots, time.time() + 5 * 3600, str(self.proc))
         self.assertEqual(wide_deleted(early), sorted([str(tempfile_folder), *map(str, logs)]))
@@ -1807,7 +1807,7 @@ class TempFolderTests(TmpSweepCase):
                                         memory_roots=(str(memory),))
         self.assertEqual(roots.memory, (str(memory),))
         result = tmp_sweep.sweep(False, roots, self.now, str(self.proc))
-        listed = sorted(entry["path"] for entry in result.deleted if Path(entry["path"]).parent == memory)
+        listed = sorted(entry["path"] for entry in result.review if Path(entry["path"]).parent == memory)
         self.assertEqual(listed, sorted([str(idle), str(idle_file)]))
         self.assertEqual(result.kept[tmp_sweep.IN_USE], [f"{used}: pid 12 works in it"])
         self.assertIn(str(recent), result.kept[tmp_sweep.RECENT])
@@ -1845,13 +1845,13 @@ class TempFolderTests(TmpSweepCase):
         soon_plan = removal_guard.RemovalList(removal_guard.Tool.TEMPORARY)
         soon = tmp_sweep.sweep(False, roots, time.time() + 60, str(self.proc), plan=soon_plan)
         self.assertCountEqual(soon_plan.rows, (reused, other, gone))
-        self.assertEqual(sorted(entry["path"] for entry in soon.deleted), sorted(map(str, (reused, other, gone))))
+        self.assertEqual(sorted(entry["path"] for entry in soon.review), sorted(map(str, (reused, other, gone))))
         self.assertEqual(soon.kept[tmp_sweep.VERIFY_RUNS], [str(live)])
         self.assertEqual(soon.kept[tmp_sweep.RECENT], [str(old_name)])
         later_plan = removal_guard.RemovalList(removal_guard.Tool.TEMPORARY)
         later = tmp_sweep.sweep(False, roots, time.time() + 8 * DAY, str(self.proc), plan=later_plan)
         self.assertCountEqual(later_plan.rows, (old_name, reused, other, gone))
-        self.assertCountEqual([entry["path"] for entry in later.deleted], map(str, (old_name, reused, other, gone)))
+        self.assertCountEqual([entry["path"] for entry in later.review], map(str, (old_name, reused, other, gone)))
         for row in (*soon_plan.rows.values(), *later_plan.rows.values()):
             self.assertEqual((row.tool, row.anchor, row.fingerprint), (removal_guard.Tool.TEMPORARY, wide, ""))
         self.assertTrue(all(folder.is_dir() for folder in (old_name, reused, other, gone)))
@@ -1871,13 +1871,13 @@ class TempFolderTests(TmpSweepCase):
                 roots = tmp_sweep.default_roots(str(self.tmp.parent / "plain"), (), (), (str(parent),), (),
                                                (str(parent),), session_temp_roots=())
                 soon = tmp_sweep.sweep(False, roots, time.time() + 60, str(self.proc))
-                self.assertEqual([entry["path"] for entry in soon.deleted], [str(ended)])
+                self.assertEqual([entry["path"] for entry in soon.review], [str(ended)])
                 self.assertEqual(soon.kept[tmp_sweep.VERIFY_RUNS], [str(live)])
                 self.assertEqual(soon.kept[tmp_sweep.RECENT], [str(unnamed)])
                 self.assertTrue((live / "output").is_file())
                 self.assertTrue(ended.exists())
                 later = tmp_sweep.sweep(False, roots, time.time() + 8 * DAY, str(self.proc))
-                self.assertEqual({entry["path"] for entry in later.deleted}, {str(unnamed), str(ended)})
+                self.assertEqual({entry["path"] for entry in later.review}, {str(unnamed), str(ended)})
                 self.assertTrue((live / "output").is_file())
 
     def test_ps_elapsed_time_reads_in_seconds(self) -> None:
@@ -1981,7 +1981,7 @@ class OwnerTests(TmpSweepCase):
         self.assert_reviewed(other.parent)
         self.assertEqual(result.kept[tmp_sweep.SESSION_RUNS], [str(live)])
         self.assertEqual(sorted(result.kept[tmp_sweep.SMALL_IN_LIVE_SESSION]), [str(small), str(output)])
-        self.assertIn(str(large), [entry["path"] for entry in result.deleted])
+        self.assertIn(str(large), [entry["path"] for entry in result.review])
 
     def session_parent_roots(self) -> tuple[Path, Path]:
         """A /session parent with one named session root, and a /tmp root, both of this user."""
@@ -2015,7 +2015,7 @@ class OwnerTests(TmpSweepCase):
         self.assertIn(f"kept {str(ended)!r}", self.approve(plan.publish()))
         self.assertTrue(ended.is_dir())
         self.assertEqual(result.kept[tmp_sweep.SESSION_RUNS], [str(live)])
-        reasons = {entry["path"]: entry["reason"] for entry in result.deleted}
+        reasons = {entry["path"]: entry["reason"] for entry in result.review}
         self.assertEqual(reasons[str(ended)], f"idle and unused for 7 days; tier A; session {ENDED_SESSION}")
 
     def test_session_rows_name_tier_b_and_clone_only_after_7_days(self) -> None:
@@ -2030,10 +2030,10 @@ class OwnerTests(TmpSweepCase):
         _ = subprocess.run(["git", "init", "-q", str(clone / "repo")], check=True, capture_output=True)
         for path in (clone, *clone.rglob("*")):
             os.utime(path, (time.time(), time.time()), follow_symlinks=False)
-        reasons = {entry["path"]: entry["reason"] for entry in self.sweep().deleted}
+        reasons = {entry["path"]: entry["reason"] for entry in self.sweep().review}
         self.assertEqual(reasons[str(large)], "idle and unused")
         self.now = time.time() + 8 * DAY
-        reasons = {entry["path"]: entry["reason"] for entry in self.sweep().deleted}
+        reasons = {entry["path"]: entry["reason"] for entry in self.sweep().review}
         self.assertEqual(reasons[str(large)], f"idle and unused for 7 days; tier B; session {LIVE_SESSION}")
         self.assertEqual(reasons[str(clone)], f"idle and unused for 7 days; tier clone; session {LIVE_SESSION}")
         self.assert_reviewed(clone)
@@ -2112,7 +2112,7 @@ class LogTests(TmpSweepCase):
 
         self.assertEqual(self.log(), [*records[2:], current])
         self.assertLessEqual(path.stat().st_size, 1 << 20)
-        big = tmp_sweep.RunRecord(at=current["at"], dry_run=False, freed_gib=0.0, deleted=[], failed=[],
+        big = tmp_sweep.RunRecord(at=current["at"], dry_run=False, review_gib=0.0, review=[], failed=[],
                                   kept={tmp_sweep.IN_USE: 1}, kept_paths={tmp_sweep.IN_USE: [filler * 4]})
         tmp_sweep.append_log(path, big, now, lint_settings=settings)
         self.assertEqual(self.log(), [big])
@@ -2269,7 +2269,7 @@ class RunFolderTests(TmpSweepCase):
                 write_text_atomic(run / unit_runs.STATE_FILE, json.dumps({unit_runs.OWNER_FIELD: unit.id}))
                 result = self.sweep()
                 self.assert_reviewed(run)
-                self.assertIn(str(run), [entry["path"] for entry in result.deleted])
+                self.assertIn(str(run), [entry["path"] for entry in result.review])
 
 
     def test_a_run_of_a_retired_owner_is_removed(self) -> None:
@@ -2282,7 +2282,7 @@ class RunFolderTests(TmpSweepCase):
                     write_text_atomic(run / unit_runs.STATE_FILE, json.dumps(
                         {unit_runs.OWNER_FIELD: "da82452f-3640-4dec-b6c5-0c783d77e79f", **fields}))
                     result = self.sweep()
-                    self.assertIn(str(run), [entry["path"] for entry in result.deleted])
+                    self.assertIn(str(run), [entry["path"] for entry in result.review])
                     self.assertNotIn(str(run), result.kept.get(tmp_sweep.RunKeepReason.UNREADABLE_RECORD.value, []))
 
 
@@ -2396,7 +2396,7 @@ class WorkerAndGitTests(TmpSweepCase):
         with mock.patch.object(Path, "iterdir", entries):
             result = tmp_sweep.sweep(False, roots, self.now + 8 * DAY, str(self.proc))
         self.assertEqual(result.failed, [{"path": str(unreadable), "error": f"{unreadable}: permission denied"}])
-        self.assertEqual([entry["path"] for entry in result.deleted], [str(obsolete)])
+        self.assertEqual([entry["path"] for entry in result.review], [str(obsolete)])
         self.assertTrue(unreadable.is_dir())
         self.assertTrue(obsolete.is_file())
 
@@ -2415,7 +2415,7 @@ class WorkerAndGitTests(TmpSweepCase):
                     }))
                 result = self.sweep()
                 self.assertNotIn(str(folder), result.kept.get(tmp_sweep.WORKER_USES, []))
-                self.assertIn(str(folder), [entry["path"] for entry in result.deleted])
+                self.assertIn(str(folder), [entry["path"] for entry in result.review])
                 self.assert_reviewed(folder)
 
     def test_a_killed_numbered_copy_stays_outside_scratch_expiry(self) -> None:
@@ -2474,7 +2474,7 @@ with copies.standing("verify-unit", source, copies.WorktreeSource("HEAD", source
                 self.assertEqual(list(roots.entries(build_unit)), [])
                 result = self.sweep()
                 self.assertTrue(folder.exists())
-                self.assertNotIn(str(folder), [entry["path"] for entry in result.deleted])
+                self.assertNotIn(str(folder), [entry["path"] for entry in result.review])
                 self.assertEqual(build_folders.build_folder_state(folder), "free")
 
     def git(self, repo: Path, *arguments: str) -> None:
@@ -2537,7 +2537,7 @@ with copies.standing("verify-unit", source, copies.WorktreeSource("HEAD", source
         repo = self.clone("pushed")
         result = self.sweep()
         self.assert_reviewed(repo.parent)
-        self.assertIn(str(repo.parent), [entry["path"] for entry in result.deleted])
+        self.assertIn(str(repo.parent), [entry["path"] for entry in result.review])
 
     def test_clone_source_refs_save_a_local_clone_without_remote_tracking_refs(self) -> None:
         for kind in ("local", "shared"):
@@ -2548,7 +2548,7 @@ with copies.standing("verify-unit", source, copies.WorktreeSource("HEAD", source
                     self.git(repo, "remote", "add", "origin", str(self.tmp.parent / f"source-{kind}"))
                 result = self.sweep()
                 self.assert_reviewed(repo.parent)
-                self.assertIn(str(repo.parent), [entry["path"] for entry in result.deleted])
+                self.assertIn(str(repo.parent), [entry["path"] for entry in result.review])
 
     def test_git_file_worktree_with_an_unsaved_edit_stays(self) -> None:
         repo = self.clone("linked-source")
@@ -2589,7 +2589,7 @@ with copies.standing("verify-unit", source, copies.WorktreeSource("HEAD", source
                 result = self.sweep()
                 if kind == "same-tag":
                     self.assert_reviewed(repo.parent)
-                    self.assertIn(str(repo.parent), [entry["path"] for entry in result.deleted])
+                    self.assertIn(str(repo.parent), [entry["path"] for entry in result.review])
                 else:
                     self.assertTrue(repo.exists())
                     self.assertIn(str(repo.parent), result.kept[tmp_sweep.UNSAVED_WORK])
@@ -2645,7 +2645,7 @@ with copies.standing("verify-unit", source, copies.WorktreeSource("HEAD", source
         }))
         result = self.sweep()
         self.assert_reviewed(folder)
-        self.assertIn(str(folder), [entry["path"] for entry in result.deleted])
+        self.assertIn(str(folder), [entry["path"] for entry in result.review])
 
     def test_active_run_detached_record_keeps_its_working_folder_under_any_root(self) -> None:
         folder = write(self.tmp / "copy" / "repo" / "file").parents[1]
@@ -2669,7 +2669,7 @@ with copies.standing("verify-unit", source, copies.WorktreeSource("HEAD", source
                 with redirect_stderr(errors):
                     result = self.sweep()
                 self.assert_reviewed(repo.parent)
-                self.assertIn(str(repo.parent), [entry["path"] for entry in result.deleted])
+                self.assertIn(str(repo.parent), [entry["path"] for entry in result.review])
                 self.assertEqual(errors.getvalue(), "")
 
     def test_unreadable_live_worker_record_keeps_scratch_and_plain_entries_and_names_record(self) -> None:
@@ -2684,7 +2684,7 @@ with copies.standing("verify-unit", source, copies.WorktreeSource("HEAD", source
         self.assertTrue(folder.exists())
         self.assertTrue(other.exists())
         self.assert_reviewed(temp)
-        self.assertIn(str(temp), [entry["path"] for entry in result.deleted])
+        self.assertIn(str(temp), [entry["path"] for entry in result.review])
         self.assertIn(str(broken), errors.getvalue())
         self.assertIn(str(folder), result.kept[tmp_sweep.UNREADABLE])
         self.assertIn(str(other), result.kept[tmp_sweep.UNREADABLE])

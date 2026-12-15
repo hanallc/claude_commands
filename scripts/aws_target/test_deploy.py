@@ -36,7 +36,7 @@ from scripts.aws_target.test_machines import machine_entries
 from scripts.aws_target.ledger_test_support import CostFixture, account_reply, text_setting
 from scripts.aws_target.measurement_test_support import DAY, narrow
 from scripts.aws_target.test_box import SYSTEM, FakeTailnet, write_aws_claim
-from scripts.lint.memory_test_support import write_config_fixture
+from scripts.lint.memory_test_support import write_config_fixture, write_private_build_roots
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib import atomic_file, conf, file_lock, user_zone
 from scripts.mac_test import mac_test
@@ -722,6 +722,8 @@ class DeploymentTests(CostFixture):
     def setUp(self) -> None:
         super().setUp()
         _ = cast(object, self.enterContext(mock.patch.object(box, 'urlopen', side_effect=AssertionError('tests require a fake tailnet transport'))))
+        _ = write_config_fixture(self.root / 'build_folders.conf')
+        write_private_build_roots(self.root / 'build_folders.conf', self.root / 'build')
         self.now = int(datetime.fromisoformat(DAY + "T23:59:00+00:00").timestamp())
         self.bundle = self.root / 'bundle'
         self.bundle.mkdir()
@@ -778,7 +780,6 @@ class DeploymentTests(CostFixture):
             'PATH': f'{bin_path}{os.pathsep}{os.environ["PATH"]}', 'DEPLOY_FIXTURE': str(self.root),
             'AWS_SHARED_CREDENTIALS_FILE': str(self.credentials),
             'BOX_REAL_GIT': shutil.which('git') or 'git',
-            'SCRATCH_ROOT': str(self.root / 'scratch'), 'SCRATCH_HOLDS': str(self.root / 'holds.json'),
         })))
         _ = cast(object, self.enterContext(mock.patch.object(target_config, 'ssh_target_state_directory', return_value=self.state)))
         self.set_clock(self.now)
@@ -2121,15 +2122,23 @@ sys.exit(7)
         uploads: list[str] = []
         submitted: set[str] = set()
         registrations: list[str] = []
+        work_folders: list[Path] = []
         stop = ''
 
         def execute(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
             args = list(arguments)
             reply: dict[str, object] = {}
             if args[0] == 'nix':
+                if 'convert' in args:
+                    raw = Path(args[-1])
+                    self.assertEqual(raw.parent.parent, self.root.resolve() / 'build/claude/.aws')
+                    self.assertFalse(raw.is_relative_to(subject.output))
+                    work_folders.append(raw.parent)
+                    _ = raw.write_bytes(b'fixture raw image')
                 stdout = '/nix/store/coldsnap\n' if 'build' in args else ''
                 return subprocess.CompletedProcess(args, 0, stdout, '')
             if args[0].endswith('/bin/coldsnap'):
+                self.assertEqual(Path(args[-1]).read_bytes(), b'fixture raw image')
                 self.assertEqual(args[args.index('--description') + 1], name)
                 self.assertIn(f'us-east-2:upload:{name}', remote.read_record(records))
                 snapshot = f'snap-{len(uploads) + 1:08x}'
@@ -2210,6 +2219,7 @@ sys.exit(7)
                         if stop == 'registration reply' and len(registrations) == 1:
                             self.assertTrue(teardown.remove_regional_gates(api, self.state, subject.image_removal))
                             self.assertFalse(image or snapshots)
+                    self.assertFalse(any(folder.exists() for folder in work_folders))
             self.assertEqual(len(uploads), 4)
             self.assertEqual(registrations, uploads[-2:])
             self.assertEqual(snapshots, {uploads[-1]: 'completed'})
@@ -4633,7 +4643,7 @@ sys.exit(7)
         folder.mkdir()
         manifest = gpu_size_trial.ValidatedTrialManifest(
             {'trial': folder.name},
-            gpu_size_trial.ValidatedManifestIdentity(folder.name, '', (0, 0, 0, 0, 0)))
+            gpu_size_trial.ValidatedManifestIdentity(folder.name, '', (0, 0, 0, 0, 0), folder))
         execute = mock.Mock(return_value=subprocess.CompletedProcess([], 0, '', ''))
         subject = deploy.Deployment(self.settings, self.state, self.bundle, execute=execute)
         with (mock.patch.dict(os.environ),

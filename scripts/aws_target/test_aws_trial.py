@@ -511,12 +511,13 @@ class Sample(unittest.TestCase):
         costs: list[Decimal] = []
         def racing_resolve(attempt: str, outcome: ledger.GateRunning | ledger.GateAbsent | ledger.GateTerminated,
                            *, expected_owner: ledger.GateWorkerOwner | ledger.GateOwnerUnknown,
-                           settings_path: Path) -> None:
+                           settings_path: Path, unsent_client_token: str | None = None) -> None:
             self.assertIsInstance(outcome, ledger.GateAbsent)
             self.assertEqual(settings_path, self.settings)
             resolve(attempt, confirmed, settings_path=settings_path)
             costs.append(trial.trial_cost(book, {attempt}, self.settings, now)[0])
-            resolve(attempt, outcome, expected_owner=expected_owner, settings_path=settings_path)
+            resolve(attempt, outcome, expected_owner=expected_owner, settings_path=settings_path,
+                    unsent_client_token=unsent_client_token)
         with (mock.patch.object(book, 'resolve_gate', side_effect=racing_resolve),
               mock.patch.object(worker.api, 'call', side_effect=AssertionError('unexpected AWS call'))):
             trial.sweep_trial_resources(current, worker)

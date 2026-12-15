@@ -1139,11 +1139,12 @@ hashlib.file_digest = slow_archive_checksum
                 'hana_nextest': request.fields()})
 
             def build(destination: Path, _source: Path, _env: Mapping[str, str], guest_toolchain: str, *,
-                      hana_nextest: bool, with_nvidia: bool) -> trial.BuiltGpuSystem:
+                      inputs: Path, hana_nextest: bool, with_nvidia: bool) -> trial.BuiltGpuSystem:
                 self.assertTrue(hana_nextest)
                 self.assertEqual(with_nvidia, expected_nvidia)
                 self.assertEqual(guest_toolchain, toolchain)
-                for name in ('closure.export', 'runtime.env', 'gpu-trial.nix'):
+                _ = (inputs / 'closure.export').write_text('fixture file\n')
+                for name in ('runtime.env', 'gpu-trial.nix'):
                     _ = (destination / name).write_text('fixture file\n')
                 trial.write_json(destination / 'closure.json', {'roots': ['/nix/store/fixture-system']})
                 return trial.BuiltGpuSystem('/nix/store/fixture-system', trial.digest(destination / 'closure.export'))
@@ -1287,7 +1288,7 @@ hashlib.file_digest = slow_archive_checksum
         manifest = trial.ValidatedTrialManifest(
             {'trial': trial_id, 'hana_nextest': {
                 'arguments': list(request.arguments), 'instance_types': list(request.instance_types)}},
-            trial.ValidatedManifestIdentity(trial_id, '', (0, 0, 0, 0, 0)))
+            trial.ValidatedManifestIdentity(trial_id, '', (0, 0, 0, 0, 0), trial.trial_root() / trial_id))
         with (mock.patch.dict(os.environ),
               mock.patch.object(trial, 'uuid4', return_value=UUID(hex=trial_id)),
               mock.patch.object(trial, 'prepare_locked'),
@@ -2135,7 +2136,12 @@ hashlib.file_digest = slow_archive_checksum
                 _ = trial.archive_tests(self.root, source, {}, ())
 
     def test_complete_prepare_and_comparison_use_fake_builds(self) -> None:
-        repo = self.root / 'repo'
+        for layout in ('legacy', 'build'):
+            with self.subTest(layout=layout):
+                self.check_complete_prepare_and_comparison(layout)
+
+    def check_complete_prepare_and_comparison(self, layout: str) -> None:
+        repo = self.root / (layout + '-repo')
         repo.mkdir()
         for name in ('Cargo.lock', 'flake.lock'):
             _ = (repo / name).write_text('fixture lock\n')
@@ -2145,17 +2151,18 @@ hashlib.file_digest = slow_archive_checksum
                      'user.email=fixture@example.invalid', 'commit', '-qm', 'Fixture source']):
             _ = subprocess.run(['git', *args], cwd=repo, check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
         commit = trial.checked(['git', 'rev-parse', 'HEAD'], repo)
-        folder = trial.trial_root() / 'trial'
-        folder.mkdir(parents=True)
-        outside = self.root / 'profile-target'
+        folder = trial.trial_root() / layout
+        inputs = folder
+        unit = self.root.resolve() / 'config/build/claude/.aws'
+        outside = self.root / (layout + '-profile-target')
         outside.mkdir()
         _ = (outside / 'keep').write_text('fixture runtime data')
-        for name in ('toolchain-profile', 'runtime-profile', 'runtime-profile-1-link', 'system-profile'):
-            (folder / name).symlink_to(outside, target_is_directory=True)
+        def add_profile_links() -> None:
+            for name in ('toolchain-profile', 'runtime-profile', 'runtime-profile-1-link', 'system-profile'):
+                (folder / name).symlink_to(outside, target_is_directory=True)
+
         limits = trial.settings()
-        trial.write_json(folder / 'request.json', {'repo': str(repo), 'commit': commit,
-            'limits': {'spot_max_usd_per_hour': {key: str(value) for key, value in limits.spot_max_usd_per_hour.items()}}})
-        cache = self.root / 'cargo'
+        cache = self.root / (layout + '-cargo')
         (cache / 'registry').mkdir(parents=True)
         _ = (cache / 'registry/dependency').write_text('cached source')
         _ = (cache / 'credentials.toml').write_text('private fixture token')
@@ -2203,7 +2210,7 @@ hashlib.file_digest = slow_archive_checksum
             if argv[-2:] == ['/nix/store/fixture-vulkan-tools/bin/vulkaninfo', '--summary']:
                 return HARDWARE + SOFTWARE
             if 'binaries-only' in argv:
-                target = folder / 'source/target'
+                target = inputs / 'source/target'
                 library = target / 'debug/deps/libbevy_dylib-fixture.so'
                 library.parent.mkdir(parents=True)
                 _ = library.write_bytes(b'fixture shared library')
@@ -2213,9 +2220,9 @@ hashlib.file_digest = slow_archive_checksum
                 config = Path(argv[argv.index('--tool-config-file') + 1].split(':', 1)[1])
                 self.assertIn('libbevy_dylib-fixture.so', config.read_text())
                 self.assertIn('--all-features', argv)
-                self.assertEqual(argv[argv.index('--config-file') + 1], str(folder / 'source/.config/nextest.toml'))
+                self.assertEqual(argv[argv.index('--config-file') + 1], str(inputs / 'source/.config/nextest.toml'))
                 self.assertEqual(argv[argv.index('--profile') + 1], trial.ARCHIVE_PROFILE)
-                _ = (folder / 'hana-tests.tar.zst').write_bytes(b'fixture archive')
+                _ = (inputs / 'hana-tests.tar.zst').write_bytes(b'fixture archive')
             if 'list' in argv:
                 return json.dumps({'rust-suites': {'fixture': {'testcases': {'test': {
                     'ignored': False, 'filter-match': {'status': 'matches'}}}}}})
@@ -2230,7 +2237,7 @@ hashlib.file_digest = slow_archive_checksum
                 commands.append(tuple(argv))
                 extraction = Path(argv[argv.index('--extract-to') + 1])
                 self.assertTrue(extraction.is_dir())
-                self.assertFalse((folder / 'source/target').exists())
+                self.assertFalse((inputs / 'source/target').exists())
                 if extraction.parent.name == '2':
                     self.assertFalse((extraction.parent.parent / '1/archive').exists())
                     self.assertFalse((extraction.parent.parent / '1/source').exists())
@@ -2241,8 +2248,19 @@ hashlib.file_digest = slow_archive_checksum
                 trial.write_json(samples / 'test.json', {'binary': 'fixture', 'test': 'test',
                     **asdict(trial.TestSample(0, 1.2, 1024))})
                 _ = (samples.parent / 'junit.xml').write_text('<testsuites/>')
-                self.assertNotEqual(cast(Path, kwargs['cwd']), folder / 'source')
+                self.assertNotEqual(cast(Path, kwargs['cwd']), inputs / 'source')
             return subprocess.CompletedProcess(argv, 0, b'', b'')
+
+        def start_worker(command: Sequence[str], **options: object) -> mock.Mock:
+            nonlocal inputs
+            self.assertEqual(options['stderr'], subprocess.STDOUT)
+            worker_folder = Path(command[-1])
+            request = trial.read_json(worker_folder / 'request.json')
+            self.assertEqual(request['commit'], commit)
+            inputs = unit / ('trial-' + worker_folder.name)
+            add_profile_links()
+            trial.prepare_worker(worker_folder)
+            return mock.Mock(wait=mock.Mock(return_value=0))
 
         with (mock.patch.object(trial, 'checked', side_effect=checked),
               mock.patch.object(subprocess, 'run', side_effect=execute),
@@ -2250,12 +2268,28 @@ hashlib.file_digest = slow_archive_checksum
               mock.patch.object(trial, 'scan_toolchain_wrappers'),
               mock.patch('shutil.which', side_effect=tool_path),
               mock.patch.dict(os.environ, {'CARGO_HOME': str(cache)})):
-            source = trial.export_source(repo, commit, folder)
-            request = trial.read_json(folder / 'request.json')
-            request['tools'] = trial.preflight(source, trial.trial_environment())
-            trial.write_json(folder / 'request.json', request)
-            trial.prepare_worker(folder)
+            if layout == 'legacy':
+                folder.mkdir(parents=True)
+                add_profile_links()
+                source = trial.export_source(repo, commit, folder)
+                trial.write_json(folder / 'request.json', {'repo': str(repo), 'commit': commit,
+                    'tools': trial.preflight(source, trial.trial_environment()),
+                    'limits': {'spot_max_usd_per_hour': {key: str(value) for key, value in limits.spot_max_usd_per_hour.items()}}})
+                trial.prepare_worker(folder)
+            else:
+                place = mock.Mock(popen=start_worker)
+                with (mock.patch.object(trial, 'preparation_place', return_value=nullcontext(place)),
+                      mock.patch.object(gate.BuildHoldWait, 'wait_until_free'), redirect_stdout(StringIO())):
+                    trial.prepare(repo, commit, folder)
         manifest = trial.read_json(folder / 'manifest.json')
+        prepared = trial.validate_prepared(folder)
+        self.assertEqual(prepared.identity.inputs, inputs)
+        if layout == 'build':
+            self.assertFalse(inputs.is_relative_to(trial.trial_root()))
+            self.assertFalse(trial.PREPARED_INPUT_NAMES & {path.name for path in folder.iterdir()})
+            exports = list((unit / 'closure-cache').glob('*/closure.export'))
+            export, = exports
+            self.assertTrue(export.samefile(inputs / 'closure.export'))
         self.assertEqual(manifest['state'], 'prepared')
         self.assertTrue({path.name for path in folder.iterdir()} <= trial.PREPARED_NAMES)
         self.assertEqual((outside / 'keep').read_text(), 'fixture runtime data')
@@ -2269,7 +2303,7 @@ hashlib.file_digest = slow_archive_checksum
             {'type': 'PHYSICAL_DEVICE_TYPE_CPU', 'name': 'llvmpipe'}])
         self.assertFalse(any(command[0] in ('nix', 'nix-store') for command in commands))
         self.assertEqual([command for command in commands if command[-1] == 'nixpkgs#vulkan-tools'], [
-            (nix, 'build', '--no-link', '--print-out-paths', '--inputs-from', str(folder / 'source'),
+            (nix, 'build', '--no-link', '--print-out-paths', '--inputs-from', str(inputs / 'source'),
              'nixpkgs#vulkan-tools')])
         self.assertEqual([command for command in commands if command[-1] == '--summary'], [
             (nix, 'develop', '--no-write-lock-file', '.#default', '-c',
@@ -2277,9 +2311,9 @@ hashlib.file_digest = slow_archive_checksum
         hashes = trial.mapping(manifest['sha256'])
         self.assertEqual(hashes['closure.json'], trial.digest(folder / 'closure.json'))
         for name, value in hashes.items():
-            self.assertEqual(trial.digest(folder / name), value)
-        self.assertFalse((folder / 'cargo-home/credentials.toml').exists())
-        self.assertEqual((folder / 'cargo-home/registry/dependency').read_text(), 'fresh source')
+            self.assertEqual(trial.digest((inputs if name in trial.PREPARED_INPUT_NAMES else folder) / name), value)
+        self.assertFalse((inputs / 'cargo-home/credentials.toml').exists())
+        self.assertEqual((inputs / 'cargo-home/registry/dependency').read_text(), 'fresh source')
         self.assertFalse(any('rustup' in command or 'add-path' in command for command in commands))
         runs = [command for command in commands if 'run' in command]
         self.assertEqual(len(runs), 2)
@@ -2304,6 +2338,12 @@ hashlib.file_digest = slow_archive_checksum
         self.assertIn('0 / missing', trial.compare(folder))
         (machine / 'machine.json').unlink()
         self.assertIn('| incomplete |', trial.compare(folder))
+        trial.remove_run_inputs(folder, 1, prepared.identity)
+        self.assertEqual(trial.read_json(folder / 'inputs-removed.json'), {'at': 1})
+        if layout == 'legacy':
+            self.assertFalse(trial.PREPARED_INPUT_NAMES & {path.name for path in inputs.iterdir()})
+        else:
+            self.assertFalse(inputs.exists())
 
     def test_toolchain_wrapper_has_no_home_dependency_and_uses_empty_home(self) -> None:
         toolchain = self.root / 'toolchain'

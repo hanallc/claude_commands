@@ -249,6 +249,7 @@ class RefusedActionTests(RefusedActionFixture):
 
         self.assertEqual(self.questions(), [])
         self.assertEqual(len(self.alerts), 4)
+        notice_command = "env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions"
         for tool_id, refused in (("close", close), ("resume", resume)):
             identity = self.identity(tool_id)
             messages = [command for command in self.alerts
@@ -262,8 +263,8 @@ class RefusedActionTests(RefusedActionFixture):
                 self.assertIn("--once-per-key", words)
                 self.assertIn(refused, message)
                 self.assertIn("[Git Destructive].", message)
-                self.assertIn(f"resumed {identity}", message)
-                self.assertIn(f"file {identity} --question", message)
+                self.assertIn(f"\n{notice_command} resumed {identity}\n", message)
+                self.assertIn(f"\n{notice_command} file {identity} --question", message)
                 self.assertIn("Put the exact command in backticks in an answer that asks Nate to run it.", message)
 
     def test_successful_retry_leaves_the_refusal_pending(self) -> None:
