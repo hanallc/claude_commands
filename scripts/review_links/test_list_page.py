@@ -15446,7 +15446,7 @@ document.body.append(result);
                     waiting = f'document.querySelector("#filter-show-{chip}")'
                     self.studio_wait(f'{row}.dataset.waitingForAnswer==="true"')
                     self.studio_click('document.querySelector("#filter-show-answering")')
-                    self.assertIs(self.studio_evaluate(f'!{row}.hidden && {row}.dataset.state==={json.dumps(state)}'), True)
+                    self.studio_wait(f'!{row}.hidden && {row}.dataset.state==={json.dumps(state)}')
 
                     if chip == "needs-me":
                         _ = the_list.update(MORTY.id, item.id, {"latest_status": "Review the new result."}, source="morty")
@@ -15455,7 +15455,7 @@ document.body.append(result);
                     answers = 'document.querySelector("#filter-show-answered")'
                     self.studio_wait(f'{row}.dataset.unreadAnswer==="true"')
                     self.studio_click(answers)
-                    self.assertIs(self.studio_evaluate(f'!{row}.hidden && {row}.dataset.state==={json.dumps(state)}'), True)
+                    self.studio_wait(f'!{row}.hidden && {row}.dataset.state==={json.dumps(state)}')
                     if not self.studio_evaluate(f'recordIsOpen({row})'):
                         self.studio_click(f'{row}.querySelector(".list-toggle")')
                     self.studio_wait(form)
@@ -15463,7 +15463,7 @@ document.body.append(result);
                     self.studio_click(f'{form}.querySelector(\'[value="read"]\')')
                     self.studio_wait(f'{row}.dataset.unreadAnswer==="false"')
                     self.studio_click(waiting)
-                    self.assertIs(self.studio_evaluate(f'!{row}.hidden'), True)
+                    self.studio_wait(f'!{row}.hidden')
                     saved = the_list.load(MORTY.id, item.id)
                     self.assertIs(saved.state, state)
                     self.assertFalse(the_list.unread_answer_ids(saved))
