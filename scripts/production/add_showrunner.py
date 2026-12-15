@@ -103,7 +103,8 @@ class NewShowrunnerLaunch:
 NEW_SHOWRUNNER_LAUNCH = NewShowrunnerLaunch()
 
 
-class ShowrunnerResumeOptions(TypedDict, total=False):
+class ShowrunnerLaunchOptions(TypedDict, total=False):
+    test_role: bool
     retained_owner: staff.StaffRow
 
 
@@ -262,6 +263,7 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
            configuration: models_registry.LaunchModelConfiguration | None = None,
            profile: models_registry.ResolvedProfile | None = None,
            retained_owner: staff.StaffRow | None = None,
+           test_role: bool = False,
            bind_recipient: Callable[[herdr.ClaimedPromptRecipient], None] | None = None,
            before_type: Callable[[], None] | None = None,
            opening_receipt: herdr.PromptSubmitted | None = None) -> herdr.PromptSubmitOutcome:
@@ -321,7 +323,7 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
                     member_launch.ModelId(profile.settings.model), member_launch.Effort(profile.settings.effort), selected.dir)
                   if profile is not None else
                   member_launch.configured_launch(owner.id) if owner is not None and development_roles.base_kind(owner.kind) == "showrunner"
-                  else member_launch.director_launch("showrunner"))
+                  else member_launch.director_launch("showrunner", test_role=test_role))
     if (model and model != configured.model) or (effort and effort != configured.effort):
         print(f"{child.name}: configured {configured.account.label}, {configured.model}, {configured.effort}. "
               + "Use /set_model, then restart to change the model or effort.", file=sys.stderr)
@@ -624,14 +626,14 @@ def _main(argv: list[str]) -> int:
                     outcome = herdr.Herdr(place.session).submit_opening_prompt(
                         place.pane, herdr.OpeningPrompt(prompt, transcript, may_type=False), identity.started_at, 90_000)
         else:
-            resume_options: ShowrunnerResumeOptions = {}
+            launch_options: ShowrunnerLaunchOptions = {"test_role": True} if test_role else {}
             if (owner is not None and development_roles.is_test_kind(owner.kind)
                     and isinstance(owner.run, staff.OpenRun) and owner.current_session == identity.session_id):
-                resume_options["retained_owner"] = owner
+                launch_options["retained_owner"] = owner
             outcome = launch(child, model, effort, resume, where, selected,
                              identity=identity, before_prompt=published, configuration=configuration, profile=profile,
                              bind_recipient=bind_recipient, before_type=remember_attempt, opening_receipt=opening_receipt,
-                             **resume_options)
+                             **launch_options)
         if recorded_attempt and outcome.state == "not_sent":
             write_attempt(False)
     except herdr.AgentNotReady as error:

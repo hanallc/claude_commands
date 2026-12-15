@@ -31,13 +31,13 @@ import unittest
 from unittest.mock import ANY, Mock, call, patch
 from uuid import UUID, uuid4
 
-from scripts.lib.groups_file_test_support import checked_groups_file
+from scripts.lib.groups_file_test_support import checked_groups_file, fixture_groups_file
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.agents import detached_run_process, detached_runs, restart_support, stop_resume, worker_lifecycle
 from scripts.agents import pane_record
 from scripts.astra import astra_roles
 from scripts.herdr import herdr_types, pane_launch
-from scripts.accounts import accounts, role_map
+from scripts.accounts import accounts, role_map, worker_names
 from scripts.accounts.nix_env_fake import installed_program
 from scripts.buildlog import treekey
 from scripts.herdr import test_worker_panes as pane_fixtures
@@ -9739,6 +9739,10 @@ class WorkerCommandTests(unittest.TestCase):
         from scripts.production.staff_test_support import use_test_tree
 
         _ = use_test_tree(self.fixture.parent)
+        routes = fixture_groups_file(Path.home())
+        selections = cast(dict[str, object], json.loads(routes.read_text()))
+        selections["showrunners"] = "claude3"
+        atomic_file.write_text_atomic(routes, json.dumps(selections))
         claude = self.fixture.worker("i1716-00e4a339-6-claude")
         codex = self.fixture.worker("i1716-00e4a339-6-codex")
         _ = staff.set_worker_role(claude.id, staff.KnownWorkerRole("impl"))
@@ -9762,7 +9766,9 @@ class WorkerCommandTests(unittest.TestCase):
         code, _, errors = self.command("add", "impl", "--name", claude.name)
         self.assertEqual(code, worker.ExitCode.OK, errors)
         self.assertEqual(len(self.fixture.world.launches), before + 1)
-        self.assertEqual(self.fixture.world.requests[-1][0], "claude")
+        family, _, environment = self.fixture.world.requests[-1]
+        self.assertEqual(family, "claude")
+        self.assertEqual(environment["CLAUDE_CONFIG_DIR"], str(Path.home() / ".claude2"))
         _ = write_registry(registry, {"roles": roles | {"worker.implement.model": "claude:opus:high"}}, update=True)
         state = self.run_dir / "progress_history_state.json"
         command = ("assign", "impl", str(self.prompt), "--session-dir", str(self.run_dir), "--slot", codex.name,
@@ -9794,6 +9800,8 @@ class WorkerCommandTests(unittest.TestCase):
         from scripts.production.staff_test_support import use_test_tree
 
         _ = use_test_tree(self.fixture.parent)
+        workers = worker_names.migrated_accounts_state(Path.home()).file
+        atomic_file.write_text_atomic(workers, '{"workers":"codex2"}')
         name = "i1716-00e4a339-6-explicit-model"
         row = self.fixture.worker(name, family="codex")
         current = staff.set_worker_role(row.id, staff.KnownWorkerRole("impl"))
@@ -9810,8 +9818,9 @@ class WorkerCommandTests(unittest.TestCase):
             row = staff.by_id(current.id)
             assert row is not None
             saved = pane_record.launch_for_session(str(row.current_session))
-        family, arguments, _ = self.fixture.world.requests[-1]
+        family, arguments, environment = self.fixture.world.requests[-1]
         self.assertEqual(family, "codex")
+        self.assertEqual(environment["CODEX_HOME"], str(Path.home() / ".codex1"))
         self.assertEqual(arguments[arguments.index("--model") + 1], "gpt-explicit")
         self.assertIn('model_reasoning_effort="medium"', arguments)
         assert saved is not None

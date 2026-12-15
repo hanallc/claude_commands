@@ -1395,7 +1395,8 @@ class UnitAdmissionOptions(TypedDict, total=False):
     check_process: Callable[[], None]
 
 
-class UnitResumeOptions(TypedDict, total=False):
+class UnitLaunchOptions(TypedDict, total=False):
+    test_role: bool
     retained_owner: staff.StaffRow
 
 
@@ -1615,6 +1616,7 @@ def launch_session(
     autocompact_window: str = "",
     intent: member_launch.UnitLaunchIntent | member_launch.NoUnitLaunchIntent = member_launch.NO_UNIT_LAUNCH_INTENT,
     retained_owner: staff.StaffRow | None = None,
+    test_role: bool = False,
 ) -> herdr.PromptSubmitOutcome:
     """Start the selected director in a tab of the shared Herdr session."""
     from scripts.accounts import accounts
@@ -1659,7 +1661,7 @@ def launch_session(
         owner = staff.initial_snapshot().by_id(staff.StaffId(request.unit_id))
     configured = (intent.launch() if isinstance(intent, member_launch.UnitLaunchIntent) else
                   member_launch.configured_launch(owner.id) if owner is not None and development_roles.base_kind(owner.kind) == "unit"
-                  else member_launch.director_launch("unit"))
+                  else member_launch.director_launch("unit", test_role=test_role))
     if model and model != configured.model:
         print(f"{request.identity.unit}: configured {configured.account.label}, {configured.model}, {configured.effort}. "
               + "Use /set_model, then restart to change the model or effort.", file=sys.stderr)
@@ -2528,7 +2530,7 @@ def _main(argv: list[str]) -> int:
     try:
         from scripts.accounts import moves
 
-        test_role = development_roles.is_test_role(unit)
+        test_role = development_roles.is_test_kind(staff.admission_kind("unit", unit))
         candidate = cast(str, args.profile)
         drop_intent = cast(bool, args.drop_launch_intent)
         if not test_role and (candidate or drop_intent):
@@ -2664,13 +2666,13 @@ def _main(argv: list[str]) -> int:
                 registry = snapshot.path if snapshot is not None else models_registry.registry_path()
                 intent = save_director_intent(request, registry, preparation, intent_id, unit_account, prior_intent, login, pilot)
             request = ready.launch
-            resume_options: UnitResumeOptions = {}
+            launch_options: UnitLaunchOptions = {"test_role": True} if test_role else {}
             if test_role and isinstance(request.session, ResumedSession):
                 owner = identity_record.by_current_session(request.session.session_id)
                 if (owner is not None and development_roles.base_kind(owner.kind) == "unit" and owner.name == request.unit_id
                         and owner.parent == staff.ReportsTo(request.production.owner.id)
                         and isinstance(owner.run, staff.OpenRun)):
-                    resume_options["retained_owner"] = owner
+                    launch_options["retained_owner"] = owner
             if isinstance(intent, member_launch.UnitLaunchIntent):
                 ready = ready._replace(director=director_agent(request, intent=intent))
             if isinstance(unit_account, accounts.CodexWorkersAccount):
@@ -2680,7 +2682,7 @@ def _main(argv: list[str]) -> int:
                 try:
                     recovered_codex = recover_codex_unit(request, intent)
                     outcome = (launch_session(request, ready.director, prompt_for(request), unit_account, intent=intent,
-                                              **resume_options)
+                                              **launch_options)
                                if isinstance(recovered_codex, NoPendingOpening) else recovered_codex)
                     if isinstance(outcome, herdr.PromptNotSubmitted):
                         raise Refusal(outcome.publication_error or outcome.reason)
@@ -2739,10 +2741,10 @@ def _main(argv: list[str]) -> int:
                 target = unit_account.label if isinstance(request.session, ResumedSession) else ""
                 if isinstance(intent, member_launch.UnitLaunchIntent):
                     outcome = launch_session(request, ready.director, prompt, unit_account, target=target,
-                        model=explicit_model, autocompact_window=resume_autocompact, intent=intent, **resume_options)
+                        model=explicit_model, autocompact_window=resume_autocompact, intent=intent, **launch_options)
                 else:
                     outcome = launch_session(request, ready.director, prompt, unit_account, target=target,
-                        model=explicit_model, autocompact_window=resume_autocompact, **resume_options)
+                        model=explicit_model, autocompact_window=resume_autocompact, **launch_options)
             elif opening_record(request.production, request.unit_id).exists():
                 recovered = finish_opening(request, labeled_session, intent=intent)
                 if not isinstance(recovered, NoPendingOpening):

@@ -415,12 +415,15 @@ def staff_launch_settings(row: staff.StaffRow, record: staff.StaffSnapshot,
     raise LaunchConfigurationRefused("the session has no configured role")
 
 
-def director_launch(role: DirectorRole) -> ConfiguredLaunch:
+def director_launch(role: DirectorRole, *, test_role: bool = False) -> ConfiguredLaunch:
     """Read the role settings for a director before staff admission."""
     try:
         configuration = models_registry.current_launch_snapshot()
         settings = director_launch_settings(role, configuration)
         tier = settings.service_tier if registry_rows.approved_role_form(configuration.text) else ""
+        if test_role:
+            account = role_map.read_authoritative_role_map().test.account(settings.kind)
+            return ConfiguredLaunch(account, ModelId(settings.model), Effort(settings.effort), service_tier=tier)
         return _launch_settings(settings, role_map.read_role_map(),
                                 "units" if role == "unit" else "showrunners", service_tier=tier)
     except (OSError, ValueError) as error:

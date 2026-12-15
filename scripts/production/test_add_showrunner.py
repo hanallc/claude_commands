@@ -26,6 +26,7 @@ from uuid import UUID, uuid4
 
 
 from scripts.accounts import accounts, role_map, worker_names
+from scripts.accounts.test_role_map import set_fixture_test_route
 from scripts.agents import member_launch, pane_record, worker_lifecycle
 from scripts.production import add_showrunner
 from scripts.production.production_doc import ProductionDocument, read_new_production, read_production
@@ -918,6 +919,23 @@ class AddShowrunnerTests(AddShowrunnerFixture):
             self.assertNotIn("--session-id", arguments)
             self.assertIsNotNone(opening.before_prompt)
         self.assertEqual(self.parent_of("kid"), "")
+
+    def test_new_claude_test_showrunner_starts_on_the_test_account(self) -> None:
+        from scripts.production.staff_test_support import use_test_tree
+
+        _ = use_test_tree(staff.showrunner_owner("top"))
+        test_home = self.named_account()
+        _ = self.configure_groups()
+        set_fixture_test_route(Path(self.env["HOME"]), claude="claude3")
+        name = "i1716-launch-showrunner"
+        session = fixture_runtime_id(name)
+        self.starts(session, registers=name)
+        result = self.run_command(name)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("CLAUDE_CONFIG_DIR=" + str(test_home), self.opened())
+        owner = staff.initial_snapshot().by_current_session(session)
+        assert owner is not None
+        self.assertEqual(owner.kind, "test_showrunner")
 
     def test_new_showrunner_reads_stored_showrunners_account_despite_better_unit_reading(self) -> None:
         directory = self.named_account()
