@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from scripts.direct import pass_record as pass_recorder
+from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.fixture_test_support import FixtureConfiguration, set_up_fixture
 from scripts.lint.memory_test_support import copy_config_file_fixture, config_environment, write_config_fixture
@@ -1713,7 +1714,7 @@ class AccountsTests(unittest.TestCase):
                     member = replace(member, doc=staff.LiveDoc("mac", self.root / "plan.md"))
                 elif state == "remote worktree":
                     member = replace(member, worktree=staff.PresentWorktree("mac", self.root))
-                accounts.groups_file().unlink(missing_ok=True)
+                checked_groups_file(accounts.groups_file()).unlink(missing_ok=True)
                 _ = accounts.set_group_account(group, "claude2", why="fixture")
                 records = self.root / "member-launches"
                 records.mkdir(exist_ok=True)
@@ -3312,7 +3313,7 @@ class AccountsTests(unittest.TestCase):
     def test_group_note_labels_resolve_a_stored_default_from_its_actual_login(self) -> None:
         self.write_note("claude2", "home@example.invalid")
         _ = (self.home / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": "home@example.invalid"}}))
-        path = accounts.groups_file()
+        path = checked_groups_file(accounts.groups_file())
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text('{"units": "default"}')
         self.assertEqual(accounts.group_note_labels(), {})
@@ -3407,7 +3408,7 @@ class AccountsTests(unittest.TestCase):
         config = accounts.accounts_config_file()
         config.parent.mkdir(parents=True, exist_ok=True)
         _ = config.write_text(json.dumps(accounts.AccountsConfiguration(unit=label)), encoding="utf-8")
-        path = accounts.groups_file()
+        path = checked_groups_file(accounts.groups_file())
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text(json.dumps({"units": label}))
 
@@ -3529,7 +3530,7 @@ class AccountsTests(unittest.TestCase):
         self.login_directory("claude2", "two@example.invalid")
         self.write_note("codex2", "worker@example.invalid")
         self.codex_login("worker@example.invalid", self.home / ".codex2")
-        groups, config, history = accounts.groups_file(), accounts.accounts_config_file(), accounts.roles_history_file()
+        groups, config, history = checked_groups_file(accounts.groups_file()), accounts.accounts_config_file(), accounts.roles_history_file()
         for path in (groups, config, history):
             path.parent.mkdir(parents=True, exist_ok=True)
         _ = groups.write_text('{"units": "claude 2", "showrunners": "claude 2"}\n')
@@ -4105,7 +4106,7 @@ class AccountsTests(unittest.TestCase):
         """The account resolver reports bad input without changing the group."""
         self.login_directory("claude2", "main@example.invalid", default=True)
         self.login_directory("claude3", "expected@example.invalid")
-        path = accounts.groups_file()
+        path = checked_groups_file(accounts.groups_file())
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text(json.dumps({"units": "claude3", "showrunners": "claude3"}))
         before = path.read_bytes()
@@ -4776,7 +4777,7 @@ class AccountsTests(unittest.TestCase):
         reset = datetime.now(timezone.utc) + timedelta(days=2)
         stored_room("swap-one@example.invalid", 90, reset)
         stored_room("swap-three@example.invalid", 80, reset)
-        path = accounts.groups_file()
+        path = checked_groups_file(accounts.groups_file())
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text('{"units":"claude1","showrunners":"claude3","producers":"claude2"}\n')
         return path
@@ -5453,7 +5454,7 @@ class AccountsTests(unittest.TestCase):
         inventory = import_module("scripts.agents.inventory")
         registrations = ShowrunnerRegistrations((ShowrunnerRegistration("unseen", "runner", "plan.md"),))
         for cause in ("missing folder", "unreadable record"):
-            accounts.groups_file().unlink(missing_ok=True)
+            checked_groups_file(accounts.groups_file()).unlink(missing_ok=True)
             registry = self.root / cause
             if cause == "unreadable record":
                 registry.mkdir()
@@ -7248,7 +7249,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
 
     def test_observed_role_problems_survive_the_next_role_inspection_failure(self) -> None:
         self.write_note("claude3", "fixture@notexample.com")
-        path = role_map.groups_file()
+        path = checked_groups_file(role_map.groups_file())
         path.parent.mkdir(parents=True, exist_ok=True)
         for mapped in (False, True):
             _ = path.write_text(json.dumps({"units": "claude3"} if mapped else {}))
@@ -7270,7 +7271,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         self.login_directory("claude2", "fixture@example.invalid")
         note = Path(os.environ["AGENT_NOTES_DIR"]) / "claude2.md"
         _ = note.write_text("---\nname: fixture\n---\n")
-        groups = role_map.groups_file()
+        groups = checked_groups_file(role_map.groups_file())
         groups.parent.mkdir(parents=True, exist_ok=True)
         _ = groups.write_text(json.dumps({"units": "claude2", "showrunners": "claude2"}))
         original = accounts.group_label
@@ -7617,7 +7618,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
     def test_selected_roles_name_the_missing_account_cause_once(self) -> None:
         for label in ("claude2", "claude3"):
             self.write_note(label, "fixture@notexample.com")
-        path = role_map.groups_file()
+        path = checked_groups_file(role_map.groups_file())
         path.parent.mkdir(parents=True, exist_ok=True)
         for different in (False, True):
             _ = path.write_text(json.dumps({"units": "claude2", "showrunners": "claude3" if different else "claude2"}))
@@ -7636,7 +7637,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
 
     def test_note_observation_is_shared_by_home_advice_and_real_role_selection(self) -> None:
         self.login_directory("claude2", "fixture@notexample.com")
-        path = role_map.groups_file()
+        path = checked_groups_file(role_map.groups_file())
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text(json.dumps({"units": "claude2", "showrunners": "claude2"}))
         note = Path(os.environ["AGENT_NOTES_DIR"]) / "claude2.md"
@@ -8305,7 +8306,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
 
     def test_corrupt_started_hold_state_lists_estimates_and_one_notice_on_both_machines(self) -> None:
         self.login_directory("claude1", "source@example.invalid")
-        groups = accounts.groups_file()
+        groups = checked_groups_file(accounts.groups_file())
         groups.parent.mkdir(parents=True, exist_ok=True)
         _ = groups.write_text(json.dumps({"units": "claude1"}))
         at = datetime(2026, 10, 17, tzinfo=timezone.utc)
@@ -8356,7 +8357,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
     def test_started_hold_row_is_shared_by_list_add_hold_reply_and_the_mac(self) -> None:
         self.login_directory("claude1", "source@example.invalid")
         self.login_directory("claude2", "target@example.invalid")
-        groups = accounts.groups_file()
+        groups = checked_groups_file(accounts.groups_file())
         groups.parent.mkdir(parents=True, exist_ok=True)
         _ = groups.write_text(json.dumps({"units": "claude1"}))
         at = datetime(2026, 10, 17, tzinfo=timezone.utc)
@@ -8405,7 +8406,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
     def test_started_fixed_expired_and_no_pace_holds_list_exact_rows_without_state_changes(self) -> None:
         self.login_directory("claude1", "source@example.invalid")
         self.login_directory("claude2", "target@example.invalid")
-        groups = accounts.groups_file()
+        groups = checked_groups_file(accounts.groups_file())
         groups.parent.mkdir(parents=True, exist_ok=True)
         _ = groups.write_text(json.dumps({"units": "claude1"}))
         at = datetime(2026, 10, 17, tzinfo=timezone.utc)
@@ -8549,7 +8550,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
     def test_mac_lists_the_hosts_half_point_estimate_despite_different_local_pace(self) -> None:
         self.login_directory("claude2", "target@example.invalid")
         self.login_directory("claude3", "next-target@example.invalid")
-        groups = accounts.groups_file()
+        groups = checked_groups_file(accounts.groups_file())
         groups.parent.mkdir(parents=True, exist_ok=True)
         _ = groups.write_text(json.dumps({"units": "claude2"}))
         code, _, error = self.run_cli("next", "add", "units", "1", "claude3", "--hold", "half-point")
@@ -8600,7 +8601,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
 
     def test_half_point_list_explains_the_default_when_history_is_missing(self) -> None:
         self.login_directory("claude2", "target@example.invalid")
-        groups = accounts.groups_file()
+        groups = checked_groups_file(accounts.groups_file())
         groups.parent.mkdir(parents=True, exist_ok=True)
         _ = groups.write_text(json.dumps({"units": "claude2"}))
         with patch.object(run_out, "READINGS_LOG", self.root / "no-history"):
@@ -8811,7 +8812,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
     @patch.object(accounts, "is_test_login", new=provider_fixture_login)
     def test_status_table_displays_both_groups_on_the_same_account_in_group_order(self) -> None:
         self.login_directory("claude2", "shared@example.invalid")
-        groups = accounts.groups_file()
+        groups = checked_groups_file(accounts.groups_file())
         groups.parent.mkdir(parents=True, exist_ok=True)
         _ = groups.write_text('{"showrunners": "claude2", "units": "claude2"}')
         code, output, error = self.run_cli("status", "--stored")
@@ -8885,7 +8886,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
             self.write_note(label, login)
             self.codex_login(login, self.home / f".{label}")
         self.write_note("codex1", "workers@example.invalid", use_credits="off")
-        groups = accounts.groups_file()
+        groups = checked_groups_file(accounts.groups_file())
         groups.parent.mkdir(parents=True, exist_ok=True)
         _ = groups.write_text('{"units": "claude2", "showrunners": "claude3"}')
         configuration = accounts.accounts_config_file()
@@ -9006,7 +9007,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
             self.assertNotIn(str(self.home), json.dumps(row))
             self.assertNotIn("~/.", json.dumps(row))
 
-        _ = accounts.groups_file().write_text('{"showrunners": "claude3", "units": "claude3"}')
+        _ = checked_groups_file(accounts.groups_file()).write_text('{"showrunners": "claude3", "units": "claude3"}')
         code, output, error = self.run_cli("status", "--json")
         self.assertEqual((code, error), (0, ""))
         changed = cast(list[dict[str, object]], json.loads(output)["accounts"])
@@ -10540,7 +10541,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
 
     def test_role_prefixes_use_the_explicit_claude_and_codex_selections(self) -> None:
         default, _ = self.workers_fixture()
-        path = accounts.groups_file()
+        path = checked_groups_file(accounts.groups_file())
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text(json.dumps({"units": "claude2"}))
         self.login_directory("claude2", "main@example.invalid", default=True)
@@ -12066,7 +12067,7 @@ class PaneWorkerMoveLaunchTests(unittest.TestCase):
             with self.subTest(role=role), ExitStack() as scope:
                 fixture = set_up_fixture(scope.callback, PaneWorkerMoveTests(test_roles=True))
                 name = f"i1716-00e4a339-6-{role}-move"
-                path = role_map.groups_file()
+                path = checked_groups_file(role_map.groups_file())
                 selections = cast(dict[str, object], json.loads(path.read_text()))
                 selections["test"] = {"claude": "claude2"}
                 _ = path.write_text(json.dumps(selections))
@@ -12186,7 +12187,7 @@ class PickerTests(unittest.TestCase):
         self.assertIn("invalid choice: 'pick'", error.getvalue())
 
     def groups(self, units: str = "claude1", showrunners: str = "claude3") -> Path:
-        path = self.home / ".local/state/accounts/groups.json"
+        path = checked_groups_file(self.home / ".local/state/accounts/groups.json")
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text(json.dumps({"units": units, "showrunners": showrunners}))
         return path
@@ -12255,7 +12256,7 @@ class PickerTests(unittest.TestCase):
             ({"units": "default", "showrunners": transition}, "showrunners", "claude3", "units"),
             ({"units": transition, "showrunners": "claude3"}, "showrunners", "claude2", "units"),
             ({"units": transition, "showrunners": "claude3"}, "units", "claude2", "showrunners"))
-        path = accounts.groups_file()
+        path = checked_groups_file(accounts.groups_file())
         path.parent.mkdir(parents=True, exist_ok=True)
         for selections, changed, target, sibling in cases:
             with self.subTest(changed=changed, sibling=selections[sibling]):
@@ -13190,7 +13191,7 @@ class PickerTests(unittest.TestCase):
         record = staff.StaffSnapshot((worker,))
         self.assert_picked("codex3", tool="codex", exclude=frozenset({"codex1"}))
         accounts.set_role("workers", "codex2")
-        path = role_map.groups_file()
+        path = checked_groups_file(role_map.groups_file())
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text('{"test":{"codex":"codex2"}}')
         self.assertEqual(moves.member_move_revision("workers", member=worker.id, target="codex3"), "")
@@ -13208,7 +13209,7 @@ class PickerTests(unittest.TestCase):
         row = staff.StaffRow(identity, "worker", "fixture-worker", staff.STAFF_ROOT, current_session=identity)
         record = staff.StaffSnapshot((row,))
         role_map.write_role_map(role_map.RoleMapChange("workers", "codex3", "Fixture selection.", self.now.isoformat()))
-        path = role_map.groups_file()
+        path = checked_groups_file(role_map.groups_file())
         path.parent.mkdir(parents=True, exist_ok=True)
         revision_line = (path.parent / "roles.jsonl").read_text().splitlines()[-1]
         pin = {"group": "workers", "selection": {"label": "codex3", "revision": revision_line},
@@ -13284,7 +13285,7 @@ class PickerTests(unittest.TestCase):
         unit = staff.StaffRow(identity, "test_unit", "i1716-fixture-1-director", staff.STAFF_ROOT,
                              current_session=identity)
         record = staff.StaffSnapshot((unit,))
-        path = role_map.groups_file()
+        path = checked_groups_file(role_map.groups_file())
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text('{"test":{"claude":"claude1"}}')
         self.assertTrue(moves.pin_member(unit.id, "units", "claude1", test_pin=True))
@@ -14157,7 +14158,7 @@ class StatusProblemCauseTests(unittest.TestCase):
         os.utime(identity, (stamp, stamp))
         note = self.home / "notes/claude2.md"
         note.parent.mkdir()
-        groups = role_map.groups_file()
+        groups = checked_groups_file(role_map.groups_file())
         groups.parent.mkdir(parents=True, exist_ok=True)
         _ = groups.write_text(json.dumps({"units": "claude2", "showrunners": "claude2"}))
         for contents in (b"---\nname: fixture\n---\n", b"\xff"):
@@ -14250,7 +14251,7 @@ class StatusProblemCauseTests(unittest.TestCase):
         _ = identity.write_text(json.dumps({"oauthAccount": {"emailAddress": "fixture@example.invalid"}}))
         stamp = datetime(2026, 10, 29, 1, 14, tzinfo=timezone.utc).timestamp()
         os.utime(identity, (stamp, stamp))
-        groups = role_map.groups_file()
+        groups = checked_groups_file(role_map.groups_file())
         groups.parent.mkdir(parents=True, exist_ok=True)
         _ = groups.write_text(json.dumps({"units": "claude2", "showrunners": "claude2"}))
         reading = accounts.read_status(source=accounts.StoredUsageOnly())

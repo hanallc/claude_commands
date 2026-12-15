@@ -19,6 +19,7 @@ from subprocess import CompletedProcess
 
 from scripts.production import add_unit
 from scripts.lib import autocompact, models_registry
+from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.test_models_registry import registry_text, write_registry
 from scripts.agents import inventory, member_launch, pane_record
 from scripts.accounts import accounts, role_map, worker_names
@@ -102,7 +103,7 @@ def write_pilot_account(environment: dict[str, str]) -> tuple[Path, Path, Path]:
 
 
 def write_test_codex_route(workers: Path, label: str) -> None:
-    groups = workers.with_name("groups.json")
+    groups = checked_groups_file(workers.with_name("groups.json"))
     stored = cast(dict[str, object], json.loads(groups.read_text())) if groups.exists() else {}
     stored["test"] = {"codex": label}
     _ = groups.write_text(json.dumps(stored))
@@ -427,7 +428,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
     def test_unconfigured_units_refuse_new_standby_and_resume_without_writes(self) -> None:
         """F004: every unit launch mode requires explicit configuration."""
         with patch.dict(os.environ, self.env):
-            accounts.groups_file().unlink()
+            checked_groups_file(accounts.groups_file()).unlink()
         document = self.doc.read_text()
         head = self.git("rev-parse", "HEAD")
         for mode in (("--plan", "docs/plans/given.md"), ("--standby",),
@@ -455,7 +456,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
         caller = self.prepare_unit_account("claude3")
         directory = self.prepare_unit_account("claude1")
         self.env["CLAUDE_CONFIG_DIR"] = str(caller)
-        path = Path(self.env["HOME"]) / ".local/state/accounts/groups.json"
+        path = checked_groups_file(Path(self.env["HOME"]) / ".local/state/accounts/groups.json")
         _ = path.write_text(json.dumps({"units": "claude1", "showrunners": "claude3"}))
         for name, mode in (("alpha", ("--plan", "docs/plans/given.md")), ("beta", ("--standby",))):
             with self.subTest(mode=mode):
@@ -486,7 +487,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
     def test_units_and_showrunners_may_share_the_launch_account(self) -> None:
         """F004: sharing one account is valid configuration."""
         directory = self.prepare_unit_account("claude1")
-        path = Path(self.env["HOME"]) / ".local/state/accounts/groups.json"
+        path = checked_groups_file(Path(self.env["HOME"]) / ".local/state/accounts/groups.json")
         _ = path.write_text(json.dumps({"units": "claude1", "showrunners": "claude1"}))
         _ = self.successful("alpha", "--plan", "docs/plans/given.md")
         self.assertEqual(self.pane_environment()["CLAUDE_CONFIG_DIR"], str(directory))

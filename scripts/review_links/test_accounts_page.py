@@ -40,6 +40,7 @@ from scripts.agents.test_support import write_machine_config
 from scripts.astra import astra_work
 from scripts.herdr import herdr, pane_launch, worker_panes
 from scripts.lib import atomic_file, conf, conf_reads, live_settings, machines, main_publish, models_registry, tune, waiting_rows
+from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.message import session_records, sessions
 from scripts.production import document_job, staff, worker_admission
@@ -4396,7 +4397,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         lookback = 40
         _ = write_config_fixture(conf.path("accounts"), f"rate.lookback_minutes={lookback}\n")
         moved_at = AT - timedelta(minutes=10)
-        map_path = accounts.groups_file()
+        map_path = checked_groups_file(accounts.groups_file())
         map_path.parent.mkdir(parents=True, exist_ok=True)
         _ = map_path.write_text(json.dumps({"showrunners": "claude1"}))
         with patch.object(role_map, "is_role_map_host", return_value=True):

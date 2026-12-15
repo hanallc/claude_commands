@@ -21,6 +21,7 @@ from typing import Literal, Self, cast, override
 from unittest.mock import MagicMock, Mock, patch
 from uuid import uuid4
 
+from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.signal_test_support import install_signal_pid_guard
 from scripts.accounts.home_test_support import scratch_account_home
 from scripts.accounts.move_test_support import write_claude_move_credentials
@@ -40,7 +41,7 @@ send_role_map_command = role_map.ssh_role_map
 
 
 def set_fixture_test_route(*, claude: str, codex: str = "codex2") -> None:
-    path = role_map.groups_file()
+    path = checked_groups_file(role_map.groups_file())
     groups = cast(dict[str, object], json.loads(path.read_text())) if path.exists() else {}
     groups["test"] = {"claude": claude, "codex": codex}
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -95,7 +96,7 @@ class RoleMapTests(unittest.TestCase):
 
     def test_preview_and_submit_the_test_route_on_the_authority(self) -> None:
         self.seed(self.server_home, groups={"units": "claude2"})
-        path = self.server_home / ".local/state/accounts/groups.json"
+        path = checked_groups_file(self.server_home / ".local/state/accounts/groups.json")
         before = path.read_bytes()
         with patch.object(role_map, "ssh_role_map", side_effect=self.remote) as transport:
             code, output, error = self.cli("test-accounts", "preview", "claude3", "codex3")
@@ -367,7 +368,7 @@ class RoleMapTests(unittest.TestCase):
         return output
 
     def seed(self, home: Path, *, groups: dict[str, str], workers: str = "codex1") -> None:
-        group_file = home / ".local/state/accounts/groups.json"
+        group_file = checked_groups_file(home / ".local/state/accounts/groups.json")
         group_file.parent.mkdir(parents=True, exist_ok=True)
         _ = group_file.write_text(json.dumps(groups))
         config = worker_names.migrated_accounts_state(home).file
@@ -819,7 +820,7 @@ class RoleMapTests(unittest.TestCase):
         atomic_file.write_text_atomic(self.server_home / "staff.json", json.dumps({
             "schema": 2, "rows": [parent.to_json(), unit.to_json(), worker.to_json()],
         }))
-        groups = self.server_home / ".local/state/accounts/groups.json"
+        groups = checked_groups_file(self.server_home / ".local/state/accounts/groups.json")
         claude_pin = {"group": "units", "selection": "claude2", "label": "claude3"}
         codex_pin = {"group": "workers", "selection": {"label": "codex1", "revision": ""}, "label": "codex3"}
         live_id = staff.StaffId(str(uuid4()))
@@ -885,7 +886,7 @@ class RoleMapTests(unittest.TestCase):
 
     def test_live_launch_reads_a_malformed_test_route_without_a_warning(self) -> None:
         self.seed(self.server_home, groups={"units": "claude2"}, workers="codex2")
-        _ = (self.server_home / ".local/state/accounts/groups.json").write_text('{"units":"claude2","test":null}')
+        _ = checked_groups_file(self.server_home / ".local/state/accounts/groups.json").write_text('{"units":"claude2","test":null}')
         identity = staff.StaffId(str(uuid4()))
         live = staff.StaffRow(identity, "unit", "fixture-unit", staff.STAFF_ROOT, current_session=identity)
         test = replace(live, kind="test_unit", name="i1716-fixture-unit")
@@ -901,7 +902,7 @@ class RoleMapTests(unittest.TestCase):
         identity = staff.StaffId(str(uuid4()))
         row = staff.StaffRow(identity, "unit", "director", staff.STAFF_ROOT, current_session=identity)
         self.seed(self.server_home, groups={"units": "claude2"})
-        groups = self.server_home / ".local/state/accounts/groups.json"
+        groups = checked_groups_file(self.server_home / ".local/state/accounts/groups.json")
         pin = {"group": "units", "selection": "claude2", "label": "claude3"}
         _ = groups.write_text(json.dumps({"units": "claude2", "member_pins": {identity: pin}}))
         with patch.object(role_map, "ssh_role_map", side_effect=self.remote) as send:
@@ -914,7 +915,7 @@ class RoleMapTests(unittest.TestCase):
         unit = staff.StaffId(f"{prefix}-unit")
         design_id = str(uuid4())
         self.seed(self.home, groups={"units": "claude3"}, workers="codex3")
-        groups = self.home / ".local/state/accounts/groups.json"
+        groups = checked_groups_file(self.home / ".local/state/accounts/groups.json")
         _ = groups.write_text('{"test":{"claude":"claude9","codex":"codex9"}}')
         for label in ("claude9", "codex9"):
             _ = (self.home / "notes" / f"{label}.md").write_text(f"---\nlogin: {label}@example.invalid\n---\n")

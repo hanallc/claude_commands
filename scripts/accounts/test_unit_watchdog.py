@@ -28,6 +28,7 @@ import sys
 
 GIT: str = shutil.which("git") or "git"
 
+from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.fixture_test_support import FixtureConfiguration, set_up_fixture
 from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
 from scripts.accounts import accounts, moves, next_moves, outage_alerts, refusal_watch, role_map, unit_watchdog
@@ -102,7 +103,7 @@ class QualifiedRecoveryTests(StaffTestCase):
                               worktree=staff.PresentWorktree("natedev", self.root / "live"))
         test = fixture_member("test_unit", name="fixture-test", parent=test_parent.id,
                               worktree=staff.PresentWorktree("natedev", self.root / "test"))
-        groups = role_map.groups_file()
+        groups = checked_groups_file(role_map.groups_file())
         groups.parent.mkdir(parents=True, exist_ok=True)
         _ = groups.write_text('{"units":"claude2","test":{"claude":"claude3"}}')
         sources = unit_watchdog._sources  # pyright: ignore[reportPrivateUsage]

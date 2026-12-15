@@ -7,6 +7,7 @@ from scripts.agents import remote
 from pathlib import Path
 
 
+from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.test_models_registry import write_registry
 
 from scripts.lib import names, session_folder
@@ -562,7 +563,7 @@ def submit_command(argv):
 
     def select_unit_account(self, label: str) -> Path:
         with patch.dict(os.environ, self.env):
-            path = accounts.groups_file()
+            path = checked_groups_file(accounts.groups_file())
             path.parent.mkdir(parents=True, exist_ok=True)
             _ = path.write_text(json.dumps({"units": label, "showrunners": "claude2"}))
             return accounts.account_dir(label)

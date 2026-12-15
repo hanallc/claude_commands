@@ -8,6 +8,7 @@ from scripts.production.staff_test_support import (
 )
 
 from scripts.lib import build_folders, names
+from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.test_names import fixture_names
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
@@ -359,7 +360,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
 
     def set_test_accounts(self) -> None:
         with patch.dict(os.environ, self.env):
-            path = role_map.groups_file()
+            path = checked_groups_file(role_map.groups_file())
         groups = cast(dict[str, object], json.loads(path.read_text()))
         groups["test"] = {"claude": "claude2", "codex": "codex2"}
         _ = path.write_text(json.dumps(groups))

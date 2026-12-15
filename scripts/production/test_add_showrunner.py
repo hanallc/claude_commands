@@ -45,6 +45,7 @@ from scripts.production import staff
 from scripts.production import completion_receipt
 from scripts.production.fake_unit_host import process as write_process
 from scripts.lib import models_registry, operation_deadline, script_prompts
+from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.test_models_registry import write_registry
 from scripts.message import sessions
@@ -139,7 +140,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         workers.parent.mkdir(parents=True, exist_ok=True)
         _ = workers.write_text('{"workers":"codex2"}')
         with patch.dict(os.environ, self.env):
-            groups = role_map.groups_file()
+            groups = checked_groups_file(role_map.groups_file())
         groups.parent.mkdir(parents=True, exist_ok=True)
         registry = write_registry(self.root / "director-models.conf",
             {"roles": {"showrunner.model": "claude:opus:high",
@@ -917,7 +918,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         directory = self.named_account()
         _ = self.env.pop("ADD_SHOWRUNNER_CLAUDE_JSON")
         home = Path(self.env["HOME"])
-        path = home / ".local/state/accounts/groups.json"
+        path = checked_groups_file(home / ".local/state/accounts/groups.json")
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text(json.dumps({"units": "claude1", "showrunners": "claude3"}))
         with patch.dict(os.environ, self.env, clear=True):
