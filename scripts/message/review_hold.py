@@ -1385,7 +1385,16 @@ def stop_director_group_scan() -> None:
 
 
 def arm_director_group_retry(identity: StaffId) -> None:
-    if not _arm_director_timer(director_retry_unit(identity), _director_recovery_command("_recover-director-groups", identity)):
+    scan = scan_director_batches()
+    paths = [BatchRecipientKey.director(session).state_path for session, owner in scan.groups.items()
+             if owner == identity or isinstance(owner, NoDirectorBatchOwner)]
+    paths.extend(scan.unreadable)
+    if scan.directory_error is not None:
+        paths.append(_batch_directory())
+    # The queue file uses the staff ID and replaces the colon in its key with an underscore.
+    paths.append(message_state_directory() / "queue" / f"staff_{identity}.jsonl")
+    shell = Path(__file__).resolve().parents[1] / "agents/director_group_recovery.sh"
+    if not _arm_director_timer(director_retry_unit(identity), [str(shell), identity, *map(str, paths)]):
         raise OSError(f"cannot start the group retry timer for staff ID {identity}")
 
 

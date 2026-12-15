@@ -3314,14 +3314,19 @@ start_tree_watch() {
     set_verdict_keys --watch-start "$TREE_WATCH_DIR/start"
     [[ -s "$TREE_WATCH_DIR/start" ]] || { remove_tree_watch; return 0; }
     local scope=() metadata_input=/dev/null
-    if [[ -r "${GATE_METADATA_FILE:-}" ]]; then metadata_input=$GATE_METADATA_FILE; fi
+    if [[ -r "${GATE_METADATA_FILE:-}" ]]; then
+        cp -- "$GATE_METADATA_FILE" "$TREE_WATCH_DIR/metadata" || { remove_tree_watch; return 0; }
+        metadata_input="$TREE_WATCH_DIR/metadata"
+    fi
     if [[ "$CMD" == test ]]; then if [[ -n "${ARGS[0]}" ]]; then scope=(--package "${ARGS[0]}"); fi; fi
+    trap 'cancel_tree_run' USR2
     (
         if [[ -n "${VERIFY_SESSION_TEMP_FD:-}" ]]; then eval "exec $VERIFY_SESSION_TEMP_FD<&-"; fi
         [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
-        exec "$PY" "$TREE_WATCH_SCRIPT" "$TREE_WATCH_DIR/start" "$TREE_WATCH_DIR/state.tree_changed" "$$" \
+        VERIFY_TREE_WATCH_NOTIFY=1 exec "${TREE_WATCH_SCRIPT%.py}.sh" --wait "$PY" "$TREE_WATCH_SCRIPT" \
+            "$TREE_WATCH_DIR/start" "$TREE_WATCH_DIR/state.tree_changed" "$$" "$metadata_input" \
             ${scope[@]+"${scope[@]}"} --
-    ) < "$metadata_input" >/dev/null 2>&1 &
+    ) >/dev/null 2>&1 &
     TREE_WATCH_PID=$!
 }
 

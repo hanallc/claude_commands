@@ -84,9 +84,18 @@ else:
             if include_scan:
                 actions.add("_scan-director-groups")
             action = next((arg for arg in args if arg in actions), "")
-            if args[0] == "systemd-run" and action:
-                unit = next(arg.removeprefix("--unit=") for arg in args if arg.startswith("--unit="))
-                callbacks.append(TimerCallback(args, unit, args[args.index(action):]))
+            if args[0] != "systemd-run":
+                continue
+            if action:
+                callback = args[args.index(action):]
+            else:
+                shell = next((index for index, arg in enumerate(args)
+                              if Path(arg).name == "director_group_recovery.sh"), None)
+                if shell is None:
+                    continue
+                callback = ["_recover-director-groups", args[shell + 1]]
+            unit = next(arg.removeprefix("--unit=") for arg in args if arg.startswith("--unit="))
+            callbacks.append(TimerCallback(args, unit, callback))
         return callbacks
 
     def stop(self, callback: TimerCallback) -> None:
@@ -370,6 +379,35 @@ class ProducerBatchTests(unittest.TestCase):
         _ = path.write_text(" \n", encoding="utf-8")
         self.assertEqual(review_hold.scan_director_batches().unreadable, (path,))
         self.assertTrue(review_hold.director_batch_needs_retry("director"))
+
+    def test_director_retry_registers_the_shell_with_saved_group_paths(self) -> None:
+        self.director_config(4096)
+        identity = staff.StaffId("director-fixed")
+        saved: dict[str, Path] = {}
+        for session, owner in (
+            ("older-session", identity), ("current-session", identity),
+            ("another-director", staff.StaffId("other")), ("legacy", review_hold.NoDirectorBatchOwner.UNSAVED),
+        ):
+            key = review_hold.BatchRecipientKey.director(session)
+            _ = review_hold.keep_producer_message(
+                key, review_hold.ReviewMessage("impl", FIRST_AT, "Saved report."),
+                urgent=False, wait=review_hold.BatchWait.DIRECTOR, director_owner=owner,
+            )
+            saved[session] = key.state_path
+        unreadable = review_hold.BatchRecipientKey.director("damaged").state_path
+        _ = unreadable.write_text("{", encoding="utf-8")
+        review_hold.arm_director_group_retry(identity)
+        unit = review_hold.director_retry_unit(identity)
+        callback, = (timer for timer in FakeProducerTimers(self.root).callbacks() if timer.unit == unit)
+        shell = Path(review_hold.__file__).resolve().parents[1] / "agents/director_group_recovery.sh"
+        command = callback.arguments[callback.arguments.index(str(shell)):]
+        self.assertEqual(command[:2], [str(shell), identity])
+        self.assertCountEqual(command[2:], list(map(str, (
+            saved["older-session"], saved["current-session"], saved["legacy"], unreadable,
+            review_hold.message_state_directory() / "queue/staff_director-fixed.jsonl",
+        ))))
+        self.assertIn("--on-active=30.000000s", callback.arguments)
+        self.assertIn(f"--on-unit-inactive={review_hold.batch_retry_seconds()}s", callback.arguments)
 
 
 
