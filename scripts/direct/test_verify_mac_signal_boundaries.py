@@ -128,9 +128,10 @@ trap before_mac_runner DEBUG
                 )
             if before_pid:
                 self.assertEqual(pid_boundary.read_text().strip(), "before:unassigned")
+                process.send_signal(signal_number)
             else:
                 self.assertGreater(int(pid_boundary.read_text().strip().removeprefix("after:")), 0)
-            process.send_signal(signal_number)
+                process.send_group_signal(signal_number)
             if before_pid:
                 (self.runner_state / "continue-parent").touch()
             # The parent removes the log after it stops the runner.
