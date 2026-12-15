@@ -295,14 +295,14 @@ class MemoryHoverTests(unittest.TestCase):
 
     def test_step_tooltip_shows_the_merge_group_size(self) -> None:
         fields = self.merge_step_tooltip(subset="g-fixture/s1", round=1, active=5, merged=0, sent_back=0, part="all")
-        now = "test run 1 of all 5 changes together, to check that the 5 changes pass"
-        self.assertEqual(fields[:2], ["", "5, from 2 units"])
+        self.assertEqual(fields[:2], ["", "5 from 2 units"])
+        now = "Test run 1 runs now. It tests all 5 changes together."
         self.assertIn(now, self.merge_step_tooltip(subset="g-fixture/s1", round=1, active=5, merged=0, sent_back=0,
                                                    part="all", now=now))
 
     def test_step_tooltip_shows_the_bisect_size_and_outcomes(self) -> None:
         fields = self.merge_step_tooltip(subset="g-fixture/s4", round=3, active=2, merged=1, sent_back=1, part="search")
-        self.assertEqual(fields[1:5], ["5, from 2 units", "1", "1", "5"])
+        self.assertEqual(fields[1:5], ["5 from 2 units", "1", "1", "5"])
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Scheduled runs view.")
     def test_scheduled_runs_switch_windows_and_request_only_the_visible_log_batch(self) -> None:

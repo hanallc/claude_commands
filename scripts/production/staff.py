@@ -2975,9 +2975,9 @@ def find(*, kind: Kind | None = None, parent: StaffId | None = None) -> list[Sta
     return snapshot().find(kind=kind, parent=parent)
 
 
-def serving_merge_unit(production_staff_id: str) -> StaffRow | None:
-    """Find the merge unit of the production or its nearest ancestor."""
-    record = snapshot()
+def serving_merge_unit(production_staff_id: str, record: StaffSnapshot | None = None) -> StaffRow | None:
+    """Find the merge unit of the production or its nearest ancestor, in the given record or the current one."""
+    record = record or snapshot()
     production = record.by_id(StaffId(production_staff_id))
     merge_units = tuple(row for row in active(record, "unit") if row.unit_type == UnitDetails("merge"))
     while production is not None and production.kind == "showrunner":

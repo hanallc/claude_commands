@@ -2035,6 +2035,16 @@ class FeedStaff:
             return None
         return {"unit": unit.name, "showrunner": labels.showrunner}
 
+    def merge_unit(self, merge_branch: str) -> tuple[str, str]:
+        """The merge unit that serves the production of a merge branch, and its showrunner.
+
+        A production with no merge unit shows the production name alone.
+        """
+        production = next((row for row in staff.active(self.members, "showrunner") if row.name == merge_branch), None)
+        unit = staff.serving_merge_unit(production.id, self.members) if production is not None else None
+        parent = self.members.parent_of(unit) if unit is not None else None
+        return (unit.name, parent.name if parent is not None else "") if unit is not None else (merge_branch, "")
+
     def fixed_owner_labels(self, staff_id: staff.StaffId) -> unit_labels.UnitLabels | None:
         return self.labels_by_id.get(staff_id)
 
@@ -2139,19 +2149,19 @@ class _MergeLine:
 def _merge_run_words(view: MergeGroup) -> str:
     """What the running test run tests, with each count named (nate via dwight, Dec 12 08:09, List 2696)."""
     run, waiting = view["round"], view["pending"]
+    # The user, Dec 15 (List 2696): the Now line reads as one plain sentence.
     match view["part"]:
         case "all":
-            return (f"test run {run} of all {view['changes']} changes together, "
-                    f"to check that the {view['changes']} changes pass")
+            return f"Test run {run} runs now. It tests all {view['changes']} changes together."
         case "main":
-            return (f"test run {run} of main alone, with none of the {waiting} waiting changes, "
-                    "to check that main passes by itself")
+            return f"Test run {run} runs now. It tests main with none of the waiting changes."
         case "search" if view["active"] == waiting:
-            return f"test run {run} of the {waiting} waiting changes together, to check that the {waiting} changes pass"
+            return f"Test run {run} runs now. It tests the {waiting} waiting changes together."
         case "search":
-            return f"test run {run} of {view['active']} of the {waiting} waiting changes, to find the change that fails"
+            return (f"Test run {run} runs now. "
+                    f"It tests {view['active']} of the {waiting} waiting changes to find the change that fails.")
         case "preparing":
-            return f"the merge unit prepares test run {run + 1}"
+            return f"The merge unit prepares test run {run + 1}."
 
 
 def _merge_group_state(group: merge_group_record.GroupRecord, view: MergeGroup, *, running: bool,
@@ -2170,13 +2180,14 @@ def _merge_group_state(group: merge_group_record.GroupRecord, view: MergeGroup, 
     return f"waits for the merge unit to start test run {group.run_count + 1}" if group.run_count else "waits for its first test run"
 
 
-def _merge_group_wait_row(key: str, group: MergeGroup, state: str) -> _WaitingMergeGroup:
-    """A claimed merge group waits as one row: its progress, then its state, timed from the time in its group ID."""
-    # nate via dwight, Dec 12 (List 2696): the row holds one short line; the hover holds the detail.
+def _merge_group_wait_row(key: str, group: MergeGroup, state: str, members: FeedStaff) -> _WaitingMergeGroup:
+    """A claimed merge group waits as one row: its merge unit and showrunner, timed from the time in its group ID."""
+    # The user, Dec 15 (List 2696): the row names the merge unit and its showrunner; the merge icon marks a merge.
     name = f"Merge group: {group['changes']} changes"
     since = group["since"]
+    unit, showrunner = members.merge_unit(group["runner"])
     return {**process_row_labels(ProcessName(name)), "key": f"land-group:{key}",
-            "item": admission_records.MISSING_ITEM, "showrunner": "", "unit": "", "pid": 0, "detail": "",
+            "item": admission_records.MISSING_ITEM, "showrunner": showrunner, "unit": unit, "pid": 0, "detail": "",
             "need": 0.0, "since": since, "reason": state, "fits": False, "why": state, "machine_waits": [],
             "merge_group": group, "place": 0}
 
@@ -2254,7 +2265,7 @@ def _process_land_group(processes: Mapping[int, gate.ProcessIdentity], lands: _L
     return _LandMatch.NO_RECORD
 
 
-def _land_queue_views(merge_archive: MergeArchive) -> tuple[_LandGroups, list[WaitRow], dict[str, _MergeOutcomes]]:
+def _land_queue_views(merge_archive: MergeArchive, members: FeedStaff) -> tuple[_LandGroups, list[WaitRow], dict[str, _MergeOutcomes]]:
     """Read the land line and give each active group one view."""
     lands = {(land["pid"], land["start"]): land.get("group_id", "") for land in land_runs.running_land_records()}
     running = {group_id for group_id in lands.values() if group_id}
@@ -2283,7 +2294,8 @@ def _land_queue_views(merge_archive: MergeArchive) -> tuple[_LandGroups, list[Wa
                       sum(views[key]["changes"] for key in running if key in views))
     for key in views:
         views[key]["now"] = _merge_group_state(visible[key], views[key], running=key in running, line=line)
-    rows: list[WaitRow] = [_merge_group_wait_row(key, views[key], views[key]["now"]) for key in visible if key in claimed]
+    rows: list[WaitRow] = [_merge_group_wait_row(key, views[key], views[key]["now"], members)
+                           for key in visible if key in claimed]
     land_groups: _LandGroups = {identity: views.get(group_id, _LandMatch.GROUP_UNAVAILABLE)
                                 if group_id else _LandMatch.STANDALONE for identity, group_id in lands.items()}
     return land_groups, rows, finished
@@ -5161,7 +5173,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         return step_job(step.step, step.pid, PROC, start_time=start)
 
     processes: dict[int, gate.ProcessIdentity] | None = None
-    land_groups, land_waits, finished_merge_groups = _land_queue_views(merge_archive or MergeArchive())
+    land_groups, land_waits, finished_merge_groups = _land_queue_views(merge_archive or MergeArchive(), members)
     has_running_group = any(not isinstance(group, _LandMatch) for group in land_groups.values())
 
     @lru_cache(maxsize=None)
