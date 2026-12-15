@@ -167,7 +167,9 @@ class PublicationLockFileTests(unittest.TestCase):
 
             @contextmanager
             def tool_folder(tool: str, parent: Path | None = None, *,
-                            command_use: build_folders.CommandFolderUse) -> Generator[Path]:
+                            command_use: build_folders.CommandFolderUse, detached_removal: bool) -> Generator[Path]:
+                # The copies source asks for the removal service. The fixture removes its folder in the process.
+                self.assertTrue(detached_removal)
                 with make_folder(tool, parent, command_use=command_use) as folder:
                     probes.append(self.probe_name(folder))
                     yield folder
