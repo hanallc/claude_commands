@@ -4640,6 +4640,7 @@ exec_verify_wait() {
         start_gate=(--step "$gate_start")
         stop="exec $fd>&-; verify_gate_opened=1; $stop"
     fi
+    # Keep Verify's stop traps active until exec. wait.sh installs its traps before parsing arguments.
     # A timed read in wait.sh returns nonzero while the child is still active.
     exec env -u SHELLOPTS "$BASH" "$waiter" --interval "$verify_wait_interval" --pid "$wait_pid" "${start_gate[@]}" \
         --on-stop "{ $stop; } 2>/dev/null || true" --finish "$finish"
