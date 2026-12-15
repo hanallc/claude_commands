@@ -6229,6 +6229,9 @@ class WorkerCommandTests(unittest.TestCase):
                 self.assertIn("Result: FAIL (exit 7)", saved)
                 self.assertIn("The check recorded a failure.", saved)
                 self.assertFalse(saved.rstrip().endswith(f"DONE {instance}"))
+                # Only a closed or stopped pane is unavailable; an idle pane ended its turn (List 2830).
+                self.assertTrue(saved.rstrip().endswith(
+                    worker.END_AFTER_TURN if pane_state == "idle" else worker.END_WITHOUT_DONE))
 
     def test_end_keeps_waiting_pass_when_worker_or_run_is_live(self) -> None:
         self.agent.finish_after = 1
@@ -6297,7 +6300,9 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual(progress_history.pass_for_finalization(self.run_dir, instance)["status"], "canceled")
         saved = self.reply.read_text()
         self.assertIn("The patch is ready. The capture waits for the queue.", saved)
-        self.assertIn(worker.END_WITHOUT_DONE, saved)
+        # The pane was open and idle, so the end line names the ended turn, not an unavailable pane.
+        self.assertIn(worker.END_AFTER_TURN, saved)
+        self.assertNotIn(worker.END_WITHOUT_DONE, saved)
 
     def assert_end_saves_what_an_ended_turn_left(self, error: dict[str, object] | None, line: str) -> None:
         # List 2830: a pass whose last turn ended with no DONE, for any reason, can be stopped.
@@ -6320,7 +6325,7 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual((code, errors), (worker.ExitCode.OK, ""))
         self.assertIsNone(staff.by_id(row.id))
         self.assertEqual(progress_history.pass_for_finalization(self.run_dir, instance)["status"], "canceled")
-        self.assertEqual(self.reply.read_text(), f"{line}\n\n{worker.END_WITHOUT_DONE}\n")
+        self.assertEqual(self.reply.read_text(), f"{line}\n\n{worker.END_AFTER_TURN}\n")
 
     def test_end_stops_a_pass_whose_turn_ended_with_an_error_and_no_reply(self) -> None:
         # The live case: Codex ended the turn with a cyber_policy error and no reply; end refused with exit 7.
@@ -6463,7 +6468,7 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertIn("The work is complete.", saved)
         self.assertIn("Detached run: late-result\n", saved)
         self.assertIn("private verification", saved)
-        self.assertIn(worker.END_WITHOUT_DONE, saved)
+        self.assertIn(worker.END_AFTER_TURN, saved)
         self.assertEqual([key for key, _ in notices], ["detached-turn-failed:late-result"])
         text = notices[0][1]
         self.assertIn("Detached run late-result. The worker took the result, and its turn ended with an error.", text)
@@ -6473,7 +6478,7 @@ class WorkerCommandTests(unittest.TestCase):
     def test_end_saves_the_result_of_a_failed_turn_with_a_blank_reply(self) -> None:
         saved, _ = self.end_after_failed_turn("")
         self.assertIn("Detached run: late-result\n", saved)
-        self.assertIn(worker.END_WITHOUT_DONE, saved)
+        self.assertIn(worker.END_AFTER_TURN, saved)
 
     def test_end_gives_no_answer_step_while_a_detached_run_is_live(self) -> None:
         self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)

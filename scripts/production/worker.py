@@ -3218,6 +3218,9 @@ def answer(parent: StaffId, name: WorkerName, text: str) -> ExitCode:
 
 
 END_WITHOUT_DONE = "The director ended the pass after the worker pane became unavailable."
+END_AFTER_TURN = "The director ended the pass; the last turn ended with no DONE."
+# The last line of a reply file that end saved; either one marks the saved results (List 2830).
+END_LINES = (END_WITHOUT_DONE, END_AFTER_TURN)
 TURN_ERROR_LINE = "The turn ended with an error: "
 NO_TURN_REPLY = "The turn left no reply."
 
@@ -3288,7 +3291,9 @@ def _stop_pass_with_finished_results(row: staff.StaffRow, director: staff.StaffR
         saved = artifacts.read(reply)
     sections = [saved.rstrip()] if saved else []
     saved_lines = saved.splitlines()
-    results_saved = END_WITHOUT_DONE in saved_lines
+    results_saved = any(line in saved_lines for line in END_LINES)
+    # An open idle pane ended its turn; only a stopped or closed pane is unavailable.
+    end_line = END_AFTER_TURN if pane_open else END_WITHOUT_DONE
     if not results_saved:
         sections.extend(turn_left(receipt))
     for run_id in runs:
@@ -3297,9 +3302,9 @@ def _stop_pass_with_finished_results(row: staff.StaffRow, director: staff.StaffR
             result = results[run_id].run
             sections.append(marker + "\n" + detached_runs.result_message(result, detached_runs.command_result(result)).rstrip())
     if not results_saved:
-        sections.append(END_WITHOUT_DONE)
+        sections.append(end_line)
     artifacts.reply(reply, "\n\n".join(sections))
-    stopped = progress_history.stop_dispatch(run, slot, instance, row, director.id, run_id="", reason=END_WITHOUT_DONE)
+    stopped = progress_history.stop_dispatch(run, slot, instance, row, director.id, run_id="", reason=end_line)
     if isinstance(stopped, progress_history.StopDispatchRefused):
         raise ValueError(stopped.value)
 
@@ -3309,7 +3314,7 @@ def _record_results_as_stopped_reply(director: staff.StaffRow, run: Path, passed
                                      completion: progress_history.HookCompletion) -> None:
     reply = Path(delivery.reply_file)
     saved = CompletionArtifacts(director, run).read(reply)
-    if END_WITHOUT_DONE not in saved.splitlines():
+    if not any(line in saved.splitlines() for line in END_LINES):
         raise ValueError("the saved detached run results are unavailable")
     progress_history.save_hook_completion(run, pass_recorder.string(passed.get("instance_id")), replace(
         completion, reply_file=str(reply), stopped_reply=progress_history.StoppedReplyDisposition.ENDED_WITHOUT_DONE))
@@ -3419,7 +3424,7 @@ def end(parent: StaffId, name: WorkerName, *,
                     passed = worker_panes.worker_pass(row, run, record=record)
                     completion = progress_history.hook_completion(passed)
                 if (passed.get("status") == "canceled" and isinstance(completion, progress_history.HookCompletion)
-                        and completion.outcome == "stopped" and completion.details == (END_WITHOUT_DONE,)
+                        and completion.outcome == "stopped" and completion.details in tuple((line,) for line in END_LINES)
                         and completion.stopped_reply is not progress_history.StoppedReplyDisposition.ENDED_WITHOUT_DONE):
                     _record_results_as_stopped_reply(director, run, passed, delivery, completion)
                 unfinished = isinstance(completion, progress_history.HookCompletion) and not completion.finished
