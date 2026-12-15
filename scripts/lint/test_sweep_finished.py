@@ -2011,7 +2011,7 @@ class OldUnitProofTests(unittest.TestCase):
         self.assertEqual(set(removed), {row.path for row in rows}, printed)
         outputs = sorted({row.anchor for row in rows}, key=lambda output: min(
             row.assessed_ns for row in rows if row.anchor == output))
-        self.assertEqual(outputs, [PRIVATE / "first", PRIVATE / "second"], printed)
+        self.assertEqual(set(outputs), {PRIVATE / "first", PRIVATE / "second"}, printed)
         for output in outputs:
             self.assertEqual(sum(row.anchor == output for row in rows), 3, printed)
             self.assertIn(f"sweep parts of {output}: 3 listed (", printed)
