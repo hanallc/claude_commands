@@ -3917,10 +3917,9 @@ def admit_producer_clone(name: str, identity: str, clone_of: ProducerClone, fold
                          home: SessionHome) -> StaffRow:
     """Admit a producer clone in one staff write."""
     start = _clone_start.get()
-    if not is_test_role(name):
-        start = UNPROVED_NATIVE_START
-    elif start == "probe":
+    if start == "probe":
         start = _producer_start(identity)
+    session_id = native_id(identity)
 
     def edit(rows: list[StaffRow]) -> StaffRow:
         source = _row_by_id(rows, clone_of.source)
@@ -3928,14 +3927,15 @@ def admit_producer_clone(name: str, identity: str, clone_of: ProducerClone, fold
             raise StaffRefused(f"{clone_of.source}: producer clone source is unavailable")
         if any(row.name.casefold() == name.casefold() for row in rows):
             raise StaffRefused(f"{name}: another staff row has this name")
-        row = _ensure_row(rows, "producer", name, STAFF_ROOT, worktree=folder, runtime_id=identity)
-        clone = replace(row, home=home, clone_of=clone_of)
-        if isinstance(start, NativeOwnerStart):
+        if any(session_id in (row.id, row.current_session) for row in rows):
+            raise StaffRefused(f"{session_id}: runtime identity already belongs to another member")
+        clone = StaffRow(session_id, source.kind, name, STAFF_ROOT, worktree=folder,
+                         current_session=session_id, home=home, clone_of=clone_of)
+        if clone.kind == "test_producer" and isinstance(start, NativeOwnerStart):
             clone = _with_owner_receipt(clone, start.family, start.host, start.started_at)
-        rows[rows.index(row)] = clone
+        rows.append(clone)
         return clone
 
-    session_id = native_id(identity)
     command = _clone_command(name, session_id, folder, home, clone_of)
 
     def remote_write(arguments: list[str]) -> StaffRow:

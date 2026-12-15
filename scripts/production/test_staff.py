@@ -3276,7 +3276,7 @@ class StaffTests(StaffCommandTestCase):
             with self.subTest(proved=proved):
                 prefix = f"i1716-{uuid4().hex[:8]}-1"
                 source = fixture_member("test_producer", name=f"{prefix}-producer")
-                name = f"{prefix}-clone"
+                name = f"fixture-clone-{prefix.removeprefix('i1716-')}"
                 identity = staff.native_id(fixture_runtime_id(name))
                 home = staff.SessionHome(self.root / name / ".codex4")
                 folder = staff.PresentWorktree("mac", self.root / name / "launch")

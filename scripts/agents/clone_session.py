@@ -11,13 +11,13 @@ from typing import Literal
 from urllib.parse import quote
 
 from scripts.accounts import accounts
-from scripts.agents import member_launch, pane_record, producer_creation, producer_lifecycle, remote, stop_resume
+from scripts.agents import member_account, member_launch, pane_record, producer_creation, producer_lifecycle, remote, stop_resume
 from scripts.herdr import herdr, herdr_types, pane_launch
 from scripts.lib import build_folders, claude_flags, models_registry, session_footer
 from scripts.message import sessions
 from scripts.production import staff
-from scripts.production.development_roles import base_kind, is_test_role
-from scripts.whoami.account import NAMED_ACCOUNT_VARIABLES
+from scripts.production.development_roles import base_kind
+from scripts.whoami.account import NAMED_ACCOUNT_VARIABLES, named_account_environment
 
 
 AgentKind = Literal["claude", "codex"]
@@ -59,6 +59,19 @@ class ProducerForkProfile:
     owner: staff.StaffRow
     configuration: models_registry.LaunchModelConfiguration
     settings: models_registry.LaunchSettings
+
+
+def _fork_account(source: CloneSource, home: Path, owner: staff.StaffRow | None) -> tuple[Path, dict[str, str]]:
+    environment = _account_environment(source.kind, source.launch.process)
+    if owner is None or owner.kind != "test_producer":
+        return home, environment
+    selected = member_account.resume_account(source.kind, owner)
+    target = selected.home if isinstance(selected, accounts.CodexWorkersAccount) else selected.dir
+    if target.resolve() == home.resolve():
+        return home, environment
+    retained = {"HOME": environment["HOME"]} if "HOME" in environment else {}
+    account = ({"CODEX_HOME": str(target)} if source.kind == "codex" else named_account_environment(target))
+    return target, {**retained, **account}
 
 
 def _source_id(reference: str, record: staff.StaffSnapshot) -> str:
@@ -317,8 +330,30 @@ def run(reference: str, name: str) -> int:
         producer_lifecycle.require_free_name(name, record)
         if producer_creation.record_path(name).exists():
             raise ValueError(f"{name}: producer creation is pending")
-        home = _account_home(source.kind, source.launch.process)
-        environment = _account_environment(source.kind, source.launch.process)
+        source_home = _account_home(source.kind, source.launch.process)
+        owner = None
+        configuration = None
+        profile: ProducerForkProfile | staff.NotAClone = staff.NotAClone()
+        if isinstance(source.producer_clone, staff.ProducerClone):
+            configuration = models_registry.launch_configuration(os.environ)
+            owner = record.by_id(source.producer_clone.source)
+            source_kind = owner.kind if owner is not None else None
+            bound = source_kind == "test_producer" and (
+                models_registry.producer_profile_is_bound(source.name, configuration, kind=source_kind)
+                or models_registry.producer_profile_is_bound(name, configuration, kind=source_kind))
+            settings = models_registry.producer_launch_settings(
+                name=source.name if bound else "", kind=source_kind if bound else None, configuration=configuration)
+            if bound and (owner is None or owner.current_session != source.identity):
+                raise ValueError(f"{source.name}: the producer owner changed before the fork")
+            if settings.kind != source.kind:
+                if not bound:
+                    raise ValueError(f"{source.name}: the producer family differs from the live conversation")
+                settings = _live_settings(source, client, source_home)
+            if bound and owner is not None:
+                profile = ProducerForkProfile(owner, configuration, settings)
+        else:
+            settings = _live_settings(source, client, source_home)
+        home, environment = _fork_account(source, source_home, owner)
         unset = _ACCOUNT_KEYS[source.kind].difference(environment)
         prepared = herdr.prepare_agent_environment(source.launch.cwd, environment, unset)
         if isinstance(prepared, herdr.nix_env.Refused):
@@ -328,28 +363,8 @@ def run(reference: str, name: str) -> int:
         prepared = replace(prepared, env={**{key: value for key, value in prepared.env.items() if key not in unset},
                                           **environment},
                            unset_environment=(prepared.unset_environment | unset).difference(environment))
-        profile: ProducerForkProfile | staff.NotAClone = staff.NotAClone()
-        if isinstance(source.producer_clone, staff.ProducerClone):
-            configuration = models_registry.launch_configuration(os.environ)
-            owner = record.by_id(source.producer_clone.source)
-            source_kind = owner.kind if owner is not None else None
-            bound = is_test_role(name) and (models_registry.producer_profile_is_bound(source.name, configuration,
-                                                                                    kind=source_kind)
-                                            or models_registry.producer_profile_is_bound(name, configuration,
-                                                                                        kind="test_producer"))
-            settings = models_registry.producer_launch_settings(
-                name=source.name if bound else "", kind=source_kind if bound else None, configuration=configuration)
-            if bound and (owner is None or owner.current_session != source.identity):
-                raise ValueError(f"{source.name}: the producer owner changed before the fork")
-            if settings.kind != source.kind:
-                if not bound:
-                    raise ValueError(f"{source.name}: the producer family differs from the live conversation")
-                settings = _live_settings(source, client, home)
-            if bound and owner is not None:
-                profile = ProducerForkProfile(owner, configuration, settings)
+        if configuration is not None:
             prepared = replace(prepared, env=configuration.environment(prepared.env))
-        else:
-            settings = _live_settings(source, client, home)
         if client.foreground_launch(source.pane, source.kind) != source.launch:
             raise ValueError(f"{reference}: source changed before the fork")
         arguments = _arguments(source, settings, name)

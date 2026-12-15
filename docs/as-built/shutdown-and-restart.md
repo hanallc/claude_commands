@@ -47,10 +47,12 @@ Claude uses `--resume --fork-session`.
 Codex uses `codex fork`.
 The first prompt names both sessions and asks the clone to wait for a request addressed to it.
 The command refuses occupied names and reserved message addresses.
-The fork uses the source account environment.
-An absent `CLAUDE_CONFIG_DIR` stays absent.
+The fork uses the source account environment for a live producer or a standalone session.
+A producer clone inherits the stored kind of its source.
+A test producer clone uses the saved test route for the source backend.
+A fork on the source account preserves an absent `CLAUDE_CONFIG_DIR`.
 Resume and restart keep the saved implicit Claude home unless an explicit account is selected.
-The command verifies the fork before it saves the launch or adds a root `session` row.
+The command verifies the fork before it saves the launch and adds a staff row.
 It saves the launch before the staff write.
 A definite refusal closes only the fork terminal.
 The staff owner checks the name and ID together before it creates the row.
