@@ -51,7 +51,7 @@ from scripts.whoami import agent_accounts, note_file, quota_state
 from scripts.whoami.account import Account, UnknownAccountName
 from scripts.message import codex_daemon
 from scripts.agents import member_account, shutdown_failures, shutdown_record, stop_resume, pane_record, worker_lifecycle
-from scripts.lib import agent_scope, conf, file_lock, limit_stops, models_registry, session_folder, unit_runs, resume_message
+from scripts.lib import conf, file_lock, limit_stops, models_registry, session_folder, unit_runs, resume_message
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.transcript_test_support import compressed_copy
@@ -399,7 +399,6 @@ class IdleRestartTests(RestartTestCase):
             self.assertTrue(stopped)
             self.assertEqual((server, destination.pane, destination.terminal), (pane.session, pane.pane, terminal))
             self.assertEqual((destination.identity, destination.why), (native, why))
-            self.assertEqual(destination.scope_prefix, tuple(agent_scope.agent_scope_command()))
             self.assertEqual(backend, kind)
             selector = "--resume" if kind == "claude" else "resume"
             self.assertEqual(arguments[arguments.index(selector) + 1], native)

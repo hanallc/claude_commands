@@ -1987,6 +1987,11 @@ class AgentLaunchCommand(list[str]):
     """A shell command that prepares or starts an agent."""
 
 
+def _agent_scope_helper(*arguments: str) -> list[str]:
+    helper = Path(agent_scope.__file__).resolve()
+    return [str(helper.with_name("py")), str(helper), *arguments]
+
+
 class Herdr:
     def __init__(self, session: str) -> None:
         self.binary: str = herdr_binary()
@@ -2039,8 +2044,7 @@ class Herdr:
             prefix, suffix = shlex.quote(exit_marker[:10]), shlex.quote(exit_marker[10:])
             line = rf"if {line}; then :; fi; printf '\n%s%s\n' {prefix} {suffix}"
         if isinstance(command, AgentLaunchCommand) and _platform() == "linux":
-            helper = Path(agent_scope.__file__).resolve()
-            apply = shlex.join([str(helper.with_name("py")), str(helper), "apply-current"])
+            apply = shlex.join(_agent_scope_helper("apply-current"))
             line = f"{apply} || :; {line}"
         _ = self.run("pane", "run", pane, line)
 
@@ -7944,18 +7948,17 @@ class ScopedRestartPane(ExistingPane):
 
     identity: str
     why: str
-    scope_prefix: tuple[str, ...]
 
     @classmethod
     def for_agent(cls, pane: str, terminal: str, identity: str, why: str) -> ScopedRestartPane:
         if _platform() != "linux":
             raise OSError("This machine has no agent scope limits")
-        return cls(pane, terminal, identity, why, tuple(agent_scope_command()))
+        return cls(pane, terminal, identity, why)
 
     def command(self, agent: list[str]) -> list[str]:
         line = f"Restarting this session. {self.why}"
         return ["/bin/sh", "-c", 'printf "%s\n" "$1"; shift; exec "$@"',
-                "restart-one", line, *self.scope_prefix, *agent]
+                "restart-one", line, *_agent_scope_helper("run", "--"), *agent]
 
 
 @dataclass(frozen=True)
