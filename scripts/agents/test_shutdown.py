@@ -29,7 +29,7 @@ from scripts.herdr.test_herdr import codex_foreground_cases
 from scripts.herdr.test_worker_panes import PaneWorld
 from scripts.lib import atomic_file, build_folders, conf, finished_output, git_exclude, waiting_rows
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
-from scripts.lib.groups_file_test_support import checked_groups_file
+from scripts.lib.groups_file_test_support import checked_groups_file, fixture_groups_file
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import roster, send as message_send, send_budget, sessions
 from scripts.production import (
@@ -815,7 +815,7 @@ class ProfileResumeTests(StaffTestCase):
         other_registry = self.root / "other-models.conf"
         _ = other_registry.write_bytes(before)
         if remote_receipt:
-            groups = checked_groups_file(role_map.groups_file())
+            groups = fixture_groups_file(fixture.root / "home")
             data = cast(dict[str, object], json.loads(groups.read_text()))
             pins = cast(dict[str, dict[str, object]], data["paused_profile_pins"])
             pins[member.id]["registry_host"] = "registry-fixture"

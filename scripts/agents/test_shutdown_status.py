@@ -25,7 +25,7 @@ from scripts.agents.test_support import ShutdownSendLeaf, ShutdownTestCase
 from scripts.production.staff_test_support import fixture_member, fixture_worker
 from scripts.agents import shutdown, restart, shutdown_record, stop_resume, inventory, remote, status_entry
 from scripts.accounts import role_map
-from scripts.lib.groups_file_test_support import checked_groups_file
+from scripts.lib.groups_file_test_support import fixture_groups_file
 from scripts.herdr import herdr, worker_panes
 from scripts.production import staff, session_staff
 from scripts.whoami.account import UnreadableAccount
@@ -342,7 +342,7 @@ else:
         self.assertEqual(received.accounts.workers, "codex1")
 
     def test_status_preserves_live_routes_without_a_test_key(self) -> None:
-        groups = checked_groups_file(role_map.groups_file())
+        groups = fixture_groups_file(self.root)
         groups.parent.mkdir(parents=True)
         _ = groups.write_text('{"units":"claude2"}\n')
         _ = groups.with_name("accounts.json").write_text('{"workers":"codex1"}\n')

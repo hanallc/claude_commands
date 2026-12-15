@@ -21,7 +21,7 @@ from unittest import mock
 from uuid import uuid4
 
 from scripts.lib import conf
-from scripts.lib.groups_file_test_support import checked_groups_file
+from scripts.lib.groups_file_test_support import fixture_groups_file
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
@@ -745,7 +745,7 @@ always=quota-notices
 
     def select_units(self, label: str) -> None:
         """Write the role map's units selection."""
-        path = checked_groups_file(role_map.groups_file())
+        path = fixture_groups_file(self.root)
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text(json.dumps({"units": label}) + "\n", encoding="utf-8")
 

@@ -8,7 +8,7 @@ from scripts.production.staff_test_support import (
 )
 
 from scripts.lib import build_folders, names
-from scripts.lib.groups_file_test_support import checked_groups_file
+from scripts.lib.groups_file_test_support import fixture_groups_file
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.test_names import fixture_names
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
@@ -359,11 +359,26 @@ class AddUnitLaunchTests(AddUnitTestCase):
         self.configure_main_checkout(self.checkout)
 
     def set_test_accounts(self) -> None:
-        with patch.dict(os.environ, self.env):
-            path = checked_groups_file(role_map.groups_file())
+        path = fixture_groups_file(Path(self.env["HOME"]))
         groups = cast(dict[str, object], json.loads(path.read_text()))
         groups["test"] = {"claude": "claude2", "codex": "codex2"}
         _ = path.write_text(json.dumps(groups))
+
+    def test_set_test_accounts_uses_the_fixture_home(self) -> None:
+        fixture_path = Path(self.env["HOME"]) / ".local/state/accounts/groups.json"
+        other_home = self.root / "other-home"
+        other_path = other_home / ".local/state/accounts/groups.json"
+        other_path.parent.mkdir(parents=True)
+        _ = other_path.write_text("{}")
+        with patch.object(Path, "home", return_value=other_home):
+            self.set_test_accounts()
+            with self.assertRaisesRegex(KeyError, "HOME"):
+                AddUnitLaunchTests().set_test_accounts()
+        groups = cast(dict[str, object], json.loads(fixture_path.read_text()))
+        self.assertEqual(groups, {
+            "units": "claude2", "showrunners": "claude2", "test": {"claude": "claude2", "codex": "codex2"},
+        })
+        self.assertEqual(other_path.read_text(), "{}")
 
     def configure_main_checkout(self, checkout: Path) -> None:
         write_main_checkout_fixture(Path(self.env["CONF_DIR"]), "origin", checkout)

@@ -5,7 +5,7 @@ from __future__ import annotations
 from scripts.berth import work_name
 from scripts.direct import pass_record as pass_recorder
 from scripts.lib.fixture_test_support import set_up_fixture
-from scripts.lib.groups_file_test_support import checked_groups_file
+from scripts.lib.groups_file_test_support import checked_groups_file, fixture_groups_file
 
 from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
 
@@ -7729,10 +7729,11 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
         path = Path(record["log"]).with_suffix(".json")
         notes = self.fixture.root / "notes"
         notes.mkdir()
-        _ = write_registry(Path.home() / ".claude/config/models.conf")
-        write_text_atomic(Path.home() / ".claude.json", "{}")
+        home = self.fixture.root / "home"
+        _ = write_registry(home / ".claude/config/models.conf")
+        write_text_atomic(home / ".claude.json", "{}")
         _ = write_config_fixture(self.fixture.root / "conf/accounts.conf", "claude_credit_accounts=none")
-        groups = checked_groups_file(accounts.groups_file())
+        groups = fixture_groups_file(home)
         groups.parent.mkdir(parents=True, exist_ok=True)
         write_text_atomic(groups, json.dumps({"units": "claude1"}))
         previous_home = accounts.account_dir("claude1")

@@ -30,7 +30,7 @@ from scripts.agents.stop_results import shutdown_state_root
 from scripts.herdr import herdr, herdr_types
 from scripts.lib import conf_fixture, models_registry, registry_rows, session_footer, user_zone
 from scripts.lib.fixture_test_support import set_up_fixture
-from scripts.lib.groups_file_test_support import checked_groups_file
+from scripts.lib.groups_file_test_support import checked_groups_file, fixture_groups_file
 from scripts.lib.test_models_registry import write_registry
 from scripts.lint import memory_test_support
 from scripts.message import codex_daemon, process_identity, sessions
@@ -1032,7 +1032,7 @@ unit.director=flex
         with (patch.dict(os.environ, {"HOME": str(self.root), "MODELS_CONFIG_PUBLISH": "1"}),
               patch.object(models_registry, "DEFAULT_PATH", self.registry)):
             accounts_file = worker_names.accounts_config_file()
-            groups_file = checked_groups_file(role_map.groups_file())
+            groups_file = fixture_groups_file(self.root)
             self.protect_profile_fixture(members, accounts_file, groups_file, cli, index, marker, remote_repo)
             accounts_file.parent.mkdir(parents=True)
             _ = accounts_file.write_text('{"workers":"codex2"}\n')
@@ -2224,7 +2224,7 @@ unit.director=flex
             accounts_file = worker_names.accounts_config_file()
             accounts_file.parent.mkdir(parents=True, exist_ok=True)
             _ = accounts_file.write_text('{"workers":"codex2"}\n')
-            groups_file = checked_groups_file(role_map.groups_file())
+            groups_file = fixture_groups_file(self.root)
             groups_file.parent.mkdir(parents=True, exist_ok=True)
             _ = groups_file.write_text('{"producers":"claude2"}\n')
             set_fixture_test_route(claude="claude3", codex="codex3")

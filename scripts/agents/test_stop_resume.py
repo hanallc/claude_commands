@@ -49,7 +49,7 @@ from scripts.agents import (code_mode, member_account, member_launch, producer_c
 from scripts.lib import (agent_program, atomic_file, autocompact, build_folders, conf, limit_stops, lock_holder, models_registry, operation_deadline,
                          process_start, process_stop, unit_runs)
 from scripts.lib.conf_fixture import TEST_CONFIG_DEFAULTS, write_session_retries_fixture
-from scripts.lib.groups_file_test_support import checked_groups_file
+from scripts.lib.groups_file_test_support import checked_groups_file, fixture_groups_file
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.transcript_test_support import compressed_copy
 from scripts.lib.fixture_test_support import FixtureConfiguration, set_up_fixture
@@ -793,7 +793,7 @@ class StopResumeTests(unittest.TestCase):
                 root = case.root
                 homes = {"claude": root / ".claude5", "codex": root / ".codex3"}
                 world.home = homes[previous]
-                atomic_file.write_text_atomic(checked_groups_file(accounts.groups_file()), json.dumps({"producers": "claude5"}))
+                atomic_file.write_text_atomic(fixture_groups_file(root), json.dumps({"producers": "claude5"}))
                 atomic_file.write_text_atomic(worker_names.accounts_config_file(), json.dumps({"workers": "codex3"}))
                 for label in ("claude5", "codex3"):
                     atomic_file.write_text_atomic(root / "notes" / f"{label}.md",
@@ -3552,7 +3552,7 @@ class StopResumeTests(unittest.TestCase):
                                                       datetime.now(timezone.utc).isoformat()))
 
     def set_test_accounts(self, *, claude: str = "claude3") -> None:
-        path = checked_groups_file(role_map.groups_file())
+        path = fixture_groups_file(self.root)
         groups = cast(dict[str, object], json.loads(path.read_text()))
         groups["test"] = {"claude": claude, "codex": "codex1"}
         atomic_file.write_text_atomic(path, json.dumps(groups))

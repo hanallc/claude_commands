@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from scripts.herdr import foreground_test_support
 from scripts.lib.fixture_test_support import set_up_fixture
-from scripts.lib.groups_file_test_support import checked_groups_file
+from scripts.lib.groups_file_test_support import checked_groups_file, fixture_groups_file
 from scripts.message.test_send_budget import write_configs
 from scripts.lint.memory_test_support import commit_config_fixture, write_config_fixture
 
@@ -1039,7 +1039,7 @@ send._bound_relay(message, 2, [], {}, attempt)
                         "provider_alias_targets": {"sonnet": {"default": f"claude-sonnet-{label}"}},
                         "models": [{"id": f"claude-sonnet-{label}", "min_claude_code_version": "2.1.319"}],
                     }}}))
-                groups = accounts.groups_file()
+                groups = fixture_groups_file(home)
                 groups.parent.mkdir(parents=True, exist_ok=True)
                 selections = {"showrunners": "claude3", "units": "claude2", "producers": "claude2"}
                 worker_routes = accounts.accounts_config_file()
@@ -2139,7 +2139,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                     write_text_atomic(self.root / ".claude.json", "{}")
                     self.assertEqual(accounts.setup("claude3"), [])
                     write_text_atomic(current_home / ".claude.json", '{"oauthAccount":{"emailAddress":"fixture@example.invalid"}}')
-                    write_text_atomic(checked_groups_file(accounts.groups_file()), json.dumps({"units": "claude3"}))
+                    write_text_atomic(fixture_groups_file(self.root), json.dumps({"units": "claude3"}))
                     _ = fixture.enter_context(mock.patch.object(send, "relay", REAL_RELAY))
                     _ = fixture.enter_context(mock.patch.object(send, "claude_binary", return_value="/fixture/claude"))
                     _ = fixture.enter_context(mock.patch.object(models_registry, "claude_model", return_value="sonnet"))
@@ -16333,7 +16333,7 @@ class AccountDaemonRoutingTests(unittest.TestCase):
         self.assertEqual(accounts.setup(label), [])
         claude_home = accounts.account_dir(label)
         write_text_atomic(claude_home / ".claude.json", json.dumps({"oauthAccount": {"emailAddress": login}}))
-        write_text_atomic(checked_groups_file(accounts.groups_file()), json.dumps({"units": label}))
+        write_text_atomic(fixture_groups_file(self.root), json.dumps({"units": label}))
         executable = self.root / ".local/bin/claude"
         executable.parent.mkdir(parents=True)
         _ = executable.write_text(python_tool_source(
