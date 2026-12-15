@@ -3628,7 +3628,8 @@ sys.exit(7)
             return list(cast(list[object], ledger.mapping(row).get('Users', [])))
         attached = [name for name, row in home.items() if ledger.text(ledger.mapping(row), 'Type') == 'AWS::IAM::ManagedPolicy'
                     and {'Ref': 'ScalerUser'} in users(ledger.mapping(row)['Properties'])]
-        self.assertEqual(sorted(attached), ['GateGpuTrialScalerPolicy', 'GateImageReadScalerPolicy', 'GateScalerPolicy'])
+        self.assertEqual(sorted(attached), ['DoorStartStopPolicy', 'GateGpuTrialScalerPolicy', 'GateImageReadScalerPolicy',
+                                            'GateScalerPolicy'])
         def block_users(row: object) -> list[object]:
             definition = ledger.mapping(ledger.mapping(ledger.mapping(row)['Properties'])['Definition'])
             return users(definition.get('IamActionDefinition', {}))
@@ -3638,12 +3639,12 @@ sys.exit(7)
                     if ledger.text(ledger.mapping(row), 'Type') in ('AWS::IAM::ManagedPolicy', 'AWS::IAM::Policy')]
         return len(attached) + len(blocks) + len(regional) * (regions - 1)
 
-    def test_scaler_user_keeps_three_gate_policies_and_the_budget_block_in_every_region_count(self) -> None:
+    def test_scaler_user_keeps_its_four_policies_and_the_budget_block_in_every_region_count(self) -> None:
         gates = conf.read(self.root / 'cloud_gate.conf')
         for key in ('regions', 'spot_candidate_regions'):
             with self.subTest(regions=len(gates.words(key))):
                 # AWS attaches at most 10 managed policies to one IAM user; the budget block needs a free slot.
-                self.assertEqual(self.scaler_policy_count(len(gates.words(key))), 4)
+                self.assertEqual(self.scaler_policy_count(len(gates.words(key))), 5)
 
     def test_gate_scaler_policy_for_every_candidate_region_fits_the_managed_policy_size(self) -> None:
         gates = conf.read(self.root / 'cloud_gate.conf')

@@ -713,6 +713,41 @@
         }
       }
     },
+    "DoorStartStopPolicy": {
+      "Type": "AWS::IAM::ManagedPolicy",
+      "Properties": {
+        "ManagedPolicyName": "natedev-door-start-stop",
+        "Description": "Start and stop only the natedev-door relay (List 2880).",
+        "Users": [
+          {
+            "Ref": "ScalerUser"
+          }
+        ],
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Action": [
+                "ec2:StartInstances",
+                "ec2:StopInstances"
+              ],
+              "Resource": {
+                "Fn::Sub": "arn:${AWS::Partition}:ec2:us-east-2:${AWS::AccountId}:instance/*"
+              },
+              "Condition": {
+                "StringEquals": {
+                  "aws:ResourceTag/Name": "natedev-door"
+                },
+                "Null": {
+                  "aws:ResourceTag/Workload": "true"
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
     "GateScalerPolicy": {
       "Type": "AWS::IAM::ManagedPolicy",
       "Condition": "Gates",
